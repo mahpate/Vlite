@@ -1,0 +1,23 @@
+{
+  "cases": [
+    { "name": "control.json", "valid": true },
+    { "name": "a", "valid": true },
+    { "name": "a/b.c_9-z", "valid": true },
+    { "name": "a", "repeat": 256, "valid": true },
+    { "name": "a", "repeat": 257, "valid": false },
+    { "name": "", "valid": false },
+    { "name": "/control.json", "valid": false },
+    { "name": "control//object", "valid": false },
+    { "name": "control/./object", "valid": false },
+    { "name": "control/../object", "valid": false },
+    { "name": "control.JSON", "valid": false },
+    { "name": "control?object", "valid": false },
+    { "name": "caf\u00e9", "valid": false },
+    { "name": "owner.json", "valid": false },
+    { "name": "catalog.json", "valid": false },
+    { "name": "authority.json", "valid": false },
+    { "name": "sets", "valid": true },
+    { "name": "setsx/record.json", "valid": true },
+    { "name": "sets/record.json", "valid": false }
+  ]
+}

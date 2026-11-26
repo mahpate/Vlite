@@ -612,6 +612,7 @@ function Assert-VLiteHaBlobPrefix {
     # Same rule as cloud_backup.rs valid_prefix; also excludes quotes, so a
     # prefix cannot alter the generated condition.
     if ($Prefix -cnotmatch '^[a-z0-9._/-]{1,200}\z' -or -not $Prefix.EndsWith('/') -or
+        $Prefix.Contains('//') -or
         @($Prefix.TrimEnd('/').Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -or
         $Prefix -eq '/') {
         throw "$Label prefix must be 1..200 chars of [a-z0-9._/-], end with '/', with no empty, '.' or '..' segments."
