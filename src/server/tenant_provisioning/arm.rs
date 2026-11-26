@@ -58,6 +58,8 @@ const UNMAPPED: &str = "unmapped";
 const CODE_MAX: usize = 128;
 /// The longest revision name addressed.
 const NAME_MAX: usize = 128;
+/// The ARM resource type of a listed revision.
+const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
 
 const ASYNC: &str = "async:";
 const LOCATION: &str = "location:";
@@ -1027,11 +1029,12 @@ fn owned(found: &Value, owner: &str) -> Result<(), ArmError> {
 
 /// One listed revision of the app at `id` with its `active` flag, `None`
 /// when malformed or not that app's: its name must be `prefix` (`{app}--`)
-/// and a nonempty suffix, and its ID, when listed, exactly
-/// `{id}/revisions/{name}` (both ASCII case-insensitively, as ARM compares
-/// them). It is active while flagged or still running replicas; a missing
-/// replica count is malformed, never zero. Its digest is the app's
-/// (`shadow`) with this revision's template.
+/// and a nonempty suffix, its ID, when listed, exactly
+/// `{id}/revisions/{name}`, and its type, when listed, `REVISION_TYPE` (all
+/// ASCII case-insensitively, as ARM compares them). It is active while
+/// flagged or still running replicas; a missing replica count is malformed,
+/// never zero. Its digest is the app's (`shadow`) with this revision's
+/// template.
 fn revision(
     item: &Value,
     id: &str,
@@ -1052,6 +1055,11 @@ fn revision(
         None => {}
         Some(Value::String(listed))
             if listed.eq_ignore_ascii_case(&format!("{id}/revisions/{name}")) => {}
+        Some(_) => return None,
+    }
+    match item.get("type") {
+        None => {}
+        Some(Value::String(listed)) if listed.eq_ignore_ascii_case(REVISION_TYPE) => {}
         Some(_) => return None,
     }
     let properties = item.get("properties")?;
@@ -3608,11 +3616,32 @@ mod tests {
             json!(7),
             Value::Null,
         ];
+        // ...and app-1--r1 listed as `listed_type` (when listed, a revision).
+        let typed = |listed_type: Option<Value>| {
+            let mut item = entry("app-1--r1", false, 0, IMAGE);
+            match listed_type {
+                Some(listed_type) => item["type"] = listed_type,
+                None => {
+                    item.as_object_mut().unwrap().remove("type");
+                }
+            }
+            item
+        };
+        let types = [
+            json!("Microsoft.App/containerApps"),
+            json!("Microsoft.App/containerApps/revisions/replicas"),
+            json!("Microsoft.App/jobs/revisions"),
+            json!("Microsoft.Web/containerApps/revisions"),
+            json!(""),
+            json!(7),
+            Value::Null,
+        ];
         let mut steps = vec![token()];
         for item in names
             .into_iter()
             .map(&named)
             .chain(ids.iter().cloned().map(&listed_as))
+            .chain(types.iter().cloned().map(Some).map(&typed))
         {
             steps.extend([ours(), listed(vec![item])]);
         }
@@ -3628,6 +3657,10 @@ mod tests {
         steps.extend([ours(), listed(vec![named("app-1--r1")])]);
         steps.extend([ours(), listed(vec![listed_as(json!(recased))])]);
         steps.extend([ours(), listed(vec![entry("APP-1--R1", false, 0, IMAGE)])]);
+        // So do types; the type is optional too.
+        let retyped = json!("microsoft.app/ContainerApps/REVISIONS");
+        steps.extend([ours(), listed(vec![typed(Some(retyped))])]);
+        steps.extend([ours(), listed(vec![typed(None)])]);
         steps.push(on(line("GET", &probe), ok(found(IMAGE, None))));
         steps.push(on(
             line("GET", &format!("{probe}/revisions")),
@@ -3643,6 +3676,7 @@ mod tests {
             .iter()
             .map(|name| name.to_string())
             .chain(ids.iter().map(Value::to_string))
+            .chain(types.iter().map(Value::to_string))
         {
             assert_eq!(revisions(), Revisions::Incomplete, "{case}");
         }
@@ -3654,7 +3688,13 @@ mod tests {
         // Another app's stopped revision never proves ours stopped.
         assert_eq!(arm.poll(&v1(format!("stop:{id}"))), Err(ArmError::Unknown));
         let digest = digest::config_digest(&desired(IMAGE));
-        for name in ["app-1--r1", "app-1--r1", "APP-1--R1"] {
+        for name in [
+            "app-1--r1",
+            "app-1--r1",
+            "APP-1--R1",
+            "app-1--r1",
+            "app-1--r1",
+        ] {
             assert_eq!(
                 revisions(),
                 Revisions::Complete(vec![Revision {
