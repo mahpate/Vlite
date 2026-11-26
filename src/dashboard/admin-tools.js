@@ -858,11 +858,11 @@
   // Any 404 means the route is not offered here (an older server or the HA gateway).
   const deploymentBlocked = (error) => error?.status === 404 ? DEPLOY_BLOCKED.not_found
     : typeof error?.code === "string" && error.code !== "not_found" && Object.hasOwn(DEPLOY_BLOCKED, error.code) ? DEPLOY_BLOCKED[error.code] : "";
-  function deploymentExplain(error) {
+  // `hints` maps error codes to explanations; a caller that knows more (the release-recovery cancel) passes its own table.
+  function deploymentExplain(error, hints = DEPLOY_HINTS) {
     const message = String(error?.message ?? error);
     const code = typeof error?.code === "string" ? error.code : "";
-    const hint = typeof error?.deployHint === "string" ? error.deployHint
-      : code && code !== "not_found" && Object.hasOwn(DEPLOY_HINTS, code) ? DEPLOY_HINTS[code]
+    const hint = code && code !== "not_found" && Object.hasOwn(hints, code) ? hints[code]
       : error?.status === 404 ? DEPLOY_BLOCKED.not_found
       : code ? "The dashboard has no explanation for this code. Select Load operations to see what is recorded; if it keeps failing, check the server log for this code."
       : "";
@@ -1088,6 +1088,8 @@
   // The same refusal comes from a release that finished in between (a release moves no generation) and from a
   // server that predates this recovery, so the text covers both; Cancel then stays off for this operation.
   const RELEASE_REFUSED = "The server refused a new cancel for this operation. Another administrator or tab may have just finished the release: select Check status, and if the reservation is now released, nothing more is needed. If it is still held, this server is older than the dashboard and accepts only an exact resend of the cancel it recorded. If another account sent that cancel from this tab and its session has not ended, that account can sign in here again to resend it; otherwise report the operation ID to the server operator. Cancel stays off for this operation until the page reloads or someone signs in again.";
+  // Explanations for a cancel sent while the release looked pending: operation_terminal then means RELEASE_REFUSED.
+  const RELEASE_HINTS = { ...DEPLOY_HINTS, operation_terminal: RELEASE_REFUSED };
   // Saved cancels (sessionStorage) are filed by API address, then owner:
   // TD_CANCEL_STORE + encodeURIComponent(address) + "/" + principal + "." + operation ID.
   const TD_CANCEL_STORE = "vlite.tenant-deployment.cancel.";
@@ -2141,6 +2143,8 @@
       }
       show(TD_MESSAGES.tdOperation, deploymentTerminal(op) ? "This operation has ended; it cannot be cancelled." : `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`);
     }, deploymentExplain);
+    // Cancels refused while their release looked pending; their explanation comes from RELEASE_HINTS.
+    const tdReleaseRefusals = new WeakSet();
     on(TD("cancel"), "tdOperation", async (mark) => {
       need("tenantDeployments");
       const id = tdOperationId();
@@ -2169,7 +2173,7 @@
         }
         // Refused while the release looked pending, whether the cancel was new or a saved one the server never recorded.
         const refused = releasing && error?.code === "operation_terminal";
-        if (refused) error.deployHint = RELEASE_REFUSED;
+        if (refused) tdReleaseRefusals.add(error);
         if (refused && current(mark)) { tdCancelRefused = id; gateTenantDeployments(); }
         if ((refused || error?.code === "operation_generation_stale") && current(mark)) focusAfterRun(TD("check"));
         throw error;
@@ -2194,7 +2198,7 @@
         ...(stillReserved ? [deploymentCancelScope(pending.principal, pending.scope)] : []),
       ].join("\n"));
       await tdReload(mark);
-    }, deploymentExplain);
+    }, (error) => deploymentExplain(error, tdReleaseRefusals.has(error) ? RELEASE_HINTS : DEPLOY_HINTS));
     // Choosing a file replaces the pasted text (and the other way round); any edit makes the next submission a new request.
     for (const p of TD_PROFILES) {
       $(TD(`${p}-file`)).addEventListener("change", () => {

@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import time
+from pathlib import Path
 from urllib.parse import quote
 
 from playwright.sync_api import expect, sync_playwright
@@ -889,7 +890,7 @@ def deployment(index, **extra):
         "created_unix_ms": CREATED,
         "desired": {"kind": "create", "name": f"tenant-{index}-" + "x" * 50, "max_vectors": None,
                     "writer_profile": "d" * 64, "initialization": "e" * 64, "resources": [], "secret_versions": 1},
-        "observed": {"reserved": True, "routed": False, "cancellation_requested": False,
+        "observed": {"reserved": True, "routed": False, "cancellation_requested": False, "release_pending": False,
                      "journal_steps": 2, "uncertain_steps": 0, "terminal": False},
     }
     return {**operation, **extra}
@@ -1049,12 +1050,21 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
         self.keys[body["idempotency_key"]] = (fingerprint, operation)
         return self.error(*failure[:2]) if failure else (202, {"duplicate": False, "operation": operation}, {})
 
+    @staticmethod
+    def release_pending(operation):
+        # As admin.rs `can_finish_cancel`: cancelled, and its reservation still records the cancellation and no receipt.
+        observed = operation["observed"]
+        return (operation["phase"] == "cancelled" and observed["terminal"] and observed["reserved"]
+                and observed["cancellation_requested"] and operation["receipt_digest"] is None)
+
     def act(self, method, rest, body):
         operation = next((item for item in self.operations if item["operation_id"] == rest[0]), None)
         if operation is None:
             return self.error(404, "operation_not_found")
         if method == "GET" and len(rest) == 1:
-            snapshot = {**operation, "observed": dict(operation["observed"])}
+            snapshot = {**operation, "observed": {**operation["observed"], "release_pending": self.release_pending(operation)}}
+            if self.older_server:  # a server that predates the recovery does not render release_pending
+                del snapshot["observed"]["release_pending"]
             if self.bump_on_read:
                 self.bump_on_read = False
                 operation["operation_generation"] += 1
@@ -1075,11 +1085,14 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
             if (body["expected_operation_generation"], body["expected_lifecycle_generation"]) != (
                     operation["operation_generation"], operation["lifecycle_generation"]):
                 return self.error(409, "operation_generation_stale")
-            # As admin.rs `available`: once ended, only a sealed cancel still holding its reservation takes a new
-            # cancel (it finishes the release); a server older than that recovery refuses it as well.
-            if operation["observed"]["terminal"] and (self.older_server or not (
-                    operation["phase"] == "cancelled" and operation["observed"]["reserved"])):
+            # As admin.rs `available`: once ended, only a sealed cancel still holding its reservation (no receipt)
+            # takes a new cancel (it finishes the release); a server older than that recovery refuses it as well.
+            # Before then, a reservation that already holds a receipt must be retired instead.
+            if operation["observed"]["terminal"] and (self.older_server or not self.release_pending(operation)):
                 return self.error(409, "operation_terminal")
+            if (not operation["observed"]["terminal"] and operation["observed"]["reserved"]
+                    and operation["receipt_digest"] is not None):
+                return self.error(409, "retirement_required")
             stored = self.actions[(rest[0], body["idempotency_key"])] = {"body": dict(body), "result": None}
         if not operation["observed"]["terminal"]:
             # The terminal record is sealed first; releasing the reservation is a separate control-state write.
@@ -1089,7 +1102,7 @@ class TenantDeploymentWriteApi(TenantDeploymentApi):
         if self.release_fails:
             self.release_fails = False
             return self.error(503, "control_state_unavailable")
-        operation["observed"]["reserved"] = False
+        operation["observed"].update(reserved=False, cancellation_requested=False)  # released: no slot remains
         stored["result"] = {"action": "cancel", "operation": {**operation, "observed": dict(operation["observed"])}}
         return 200, stored["result"], {}
 
@@ -1397,7 +1410,47 @@ def exercise_tenant_deployment_requests(browser):
     context.close()
 
 
+def check_release_contract():
+    """Without a browser: the fake renders release_pending and answers a fresh cancel as the shared contract says
+    (tests/fixtures/ha/tenant-deployment-release-cases.json, also checked against admin.rs and the dashboard)."""
+    with open(Path(__file__).parent / "fixtures/ha/tenant-deployment-release-cases.json", encoding="utf-8") as file:
+        cases = json.load(file)["cases"]
+    assert any(case["terminal"] == "cancelled" and case["slot"] is not None and not case["release_pending"]
+               for case in cases), "the contract must include a cancelled, reserved operation that is not pending"
+    for case in cases:
+        fake = TenantDeploymentWriteApi()
+        slot = case["slot"] or {"cancellation_requested": False, "receipt": False}
+        phase = case["terminal"] or ("activated" if slot["receipt"] else
+                                     "cancelling" if slot["cancellation_requested"] else "reserved")
+        operation = deployment(1, phase=phase, receipt_digest="f" * 64 if slot["receipt"] else None)
+        operation["observed"].update(reserved=case["slot"] is not None, terminal=case["terminal"] is not None,
+                                     cancellation_requested=slot["cancellation_requested"])
+        fake.operations.append(operation)
+        path = f"{DEPLOY_OPS}/{operation['operation_id']}"
+        status, read, _ = fake.api("GET", path, {}, None, {})
+        assert status == 200 and read["operation"]["observed"]["release_pending"] is case["release_pending"], case
+        status, answer, _ = fake.api("POST", path + "/cancel", {}, {
+            "idempotency_key": "k" * 32, "expected_operation_generation": operation["operation_generation"],
+            "expected_lifecycle_generation": operation["lifecycle_generation"]}, {})
+        outcome = "ok" if status == 200 else answer["error"]["code"]
+        assert outcome == case["cancel"], (case, status, answer)
+        if outcome == "ok":  # a cancel that was taken leaves the reservation released and nothing pending
+            status, read, _ = fake.api("GET", path, {}, None, {})
+            observed = read["operation"]["observed"]
+            assert (observed["reserved"], observed["cancellation_requested"], observed["release_pending"]) == (
+                False, False, False), (case, observed)
+    # A server older than the recovery renders no release_pending and refuses the new cancel.
+    fake = TenantDeploymentWriteApi()
+    fake.older_server = True
+    operation = deployment(1, phase="cancelled")
+    operation["observed"].update(terminal=True, cancellation_requested=True)
+    fake.operations.append(operation)
+    status, read, _ = fake.api("GET", f"{DEPLOY_OPS}/{operation['operation_id']}", {}, None, {})
+    assert status == 200 and "release_pending" not in read["operation"]["observed"], read
+
+
 if __name__ == "__main__":
+    check_release_contract()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
@@ -1410,6 +1463,8 @@ if __name__ == "__main__":
             exercise_tenant_deployment_requests(browser)
         finally:
             browser.close()
+    print("PASS release-recovery contract: the fake renders release_pending and answers a new cancel as admin.rs does "
+          "for every shared case, including cancelled and reserved but not release-pending.")
     print("PASS browser admin flows: identity badge, confirmations/cancel, tenant CRUD/usage/settings/"
           "suspend/resume/errors, TLS reload/errors, replication download/paging, sign-out clearing, "
           "role/configuration/older-server gates and mobile navigation.")

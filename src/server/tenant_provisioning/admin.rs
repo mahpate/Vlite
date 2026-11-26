@@ -1799,6 +1799,71 @@ mod tests {
         }
     }
 
+    /// ITEM-024: the release-recovery contract the dashboard test and the
+    /// browser fake also read; this pins it to the server's own rule.
+    #[test]
+    fn release_recovery_contract_cases_match_the_server_rule() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/ha/tenant-deployment-release-cases.json"
+        ))
+        .unwrap();
+        let request: ActionRequest = serde_json::from_value(json!({
+            "idempotency_key": "k",
+            "expected_operation_generation": 0,
+            "expected_lifecycle_generation": 0,
+        }))
+        .unwrap();
+        let payload = Payload::Retire {
+            tenant_id: ROUTED.into(),
+            expected_receipt: "a".repeat(64),
+            reason: "test".into(),
+            data_disposition: DataDisposition::Retain,
+        };
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 8);
+        for case in cases {
+            let name = &case["name"];
+            let terminal = match case["terminal"].as_str() {
+                None => None,
+                Some("cancelled") => Some(TerminalOutcome::Cancelled),
+                Some("retired") => Some(TerminalOutcome::Retired),
+                Some(other) => panic!("{name}: unknown terminal {other}"),
+            };
+            let slot = case["slot"].as_object().map(|slot| Slot::Reserved {
+                operation_id: "a".repeat(32),
+                kind: Kind::Retire,
+                request_digest: "b".repeat(64),
+                expected_route: None,
+                cancellation_requested: slot["cancellation_requested"].as_bool().unwrap(),
+                receipt: slot["receipt"].as_bool().unwrap().then(|| {
+                    crate::server::control_state::Receipt {
+                        operation_id: "a".repeat(32),
+                        request_digest: "b".repeat(64),
+                        generation: 2,
+                        route_digest: "c".repeat(64),
+                        lineage: 1,
+                        epoch: 1,
+                        proof_digest: "d".repeat(64),
+                    }
+                }),
+            });
+            assert_eq!(
+                can_finish_cancel(terminal.as_ref(), slot.as_ref()),
+                case["release_pending"].as_bool().unwrap(),
+                "{name}"
+            );
+            let cancel = available(
+                Verb::Cancel,
+                &request,
+                &payload,
+                terminal.as_ref(),
+                slot.as_ref(),
+            )
+            .map_or_else(|error| error.code.to_string(), |()| "ok".to_owned());
+            assert_eq!(cancel, case["cancel"].as_str().unwrap(), "{name}");
+        }
+    }
+
     /// EPIC-005: an unreserved reader change or retirement is cancelled by
     /// withdrawing it (`request_cancel`); a create or a migration still
     /// needs to hold its reservation.

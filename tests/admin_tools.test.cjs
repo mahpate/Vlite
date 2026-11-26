@@ -1693,6 +1693,32 @@ async function tenantDeploymentWriteTests() {
   assert.doesNotMatch(RELEASE_LOST, /refused|report the operation ID/);
   // The refusal is the same when another administrator just finished the release and when the server is older.
   assert.match(RELEASE_REFUSED, /^The server refused a new cancel[\s\S]*may have just finished the release: select Check status[\s\S]*still held[\s\S]*can sign in here again to resend it; otherwise report the operation ID to the server operator\. Cancel stays off for this operation[\s\S]*\.$/);
+  // The refusal is explained through the code-based table, not a custom property on the error: a stray `deployHint`
+  // is ignored, and the cancel path passes a table whose operation_terminal entry is RELEASE_REFUSED.
+  const strayHint = Object.assign(fail(409, "operation_terminal"), { deployHint: "custom hint" });
+  assert.equal(deploymentExplain(strayHint), `HTTP 409: operation_terminal: x\n${DEPLOY_HINTS.operation_terminal}`);
+  assert.equal(deploymentExplain(fail(409, "operation_terminal"), { ...DEPLOY_HINTS, operation_terminal: RELEASE_REFUSED }),
+    `HTTP 409: operation_terminal: x\n${RELEASE_REFUSED}`);
+  assert.match(deploymentExplain(fail(503, "operation_store_unavailable"), { ...DEPLOY_HINTS, operation_terminal: RELEASE_REFUSED }),
+    /^HTTP 503: operation_store_unavailable: x\nThe operation store could not be read/);
+  // Contract (tests/fixtures/ha/tenant-deployment-release-cases.json, also checked against the server rule and the
+  // browser fake): rendered as the server renders each case, the dashboard follows observed.release_pending, and an
+  // ended operation is offered a new cancel exactly when the server would accept one.
+  const releaseCases = JSON.parse(fs.readFileSync(`${__dirname}/fixtures/ha/tenant-deployment-release-cases.json`, "utf8")).cases;
+  assert.ok(releaseCases.length >= 8);
+  for (const c of releaseCases) {
+    const slot = c.slot;
+    const phase = c.terminal ?? (slot?.receipt ? "activated" : slot?.cancellation_requested ? "cancelling" : "reserved");
+    const rendered = op(A, { phase, receipt_digest: slot?.receipt ? RC : null,
+      observed: { reserved: slot !== null, routed: false, cancellation_requested: slot?.cancellation_requested === true,
+        release_pending: c.release_pending, journal_steps: 3, uncertain_steps: 0, terminal: c.terminal !== null } });
+    assert.equal(deploymentReleasePending(rendered), c.release_pending, c.name);
+    assert.equal(utils.deploymentView(rendered).releasePending, c.release_pending, c.name);
+    assert.equal(deploymentTerminal(rendered), c.terminal !== null, c.name);
+    if (c.terminal !== null) assert.equal(deploymentReleasePending(rendered) ? "ok" : "operation_terminal", c.cancel, c.name);
+  }
+  // At least one case is cancelled and reserved yet not release-pending; the dashboard must not offer a cancel for it.
+  assert.ok(releaseCases.some((c) => c.terminal === "cancelled" && c.slot !== null && !c.release_pending));
   // The tab keeps a saved cancel only for the verified account that sent it, until it signs out or its session ends.
   assert.match(RELEASE_LOST, /only for the account that sent it[\s\S]*signs out or its session ends/);
   // Whose a saved cancel is: a verified account (the server's actor names), never a role alone; anything else is no account.

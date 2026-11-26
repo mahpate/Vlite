@@ -1,0 +1,13 @@
+{
+  "description": "ITEM-024 release-recovery contract shared by the server (admin.rs can_finish_cancel/available), the browser test fake (tests/admin_e2e.py TenantDeploymentWriteApi) and the dashboard (tests/admin_tools.test.cjs). terminal: the sealed outcome or null; slot: this operation's lifecycle reservation (null: none held); release_pending: the rendered observed.release_pending; cancel: a fresh cancel quoting current tokens ('ok' or the refusal code).",
+  "cases": [
+    { "name": "reserved, nothing requested", "terminal": null, "slot": { "cancellation_requested": false, "receipt": false }, "release_pending": false, "cancel": "ok" },
+    { "name": "cancelling, not sealed", "terminal": null, "slot": { "cancellation_requested": true, "receipt": false }, "release_pending": false, "cancel": "ok" },
+    { "name": "activated (receipt held)", "terminal": null, "slot": { "cancellation_requested": false, "receipt": true }, "release_pending": false, "cancel": "retirement_required" },
+    { "name": "sealed cancel, release lost", "terminal": "cancelled", "slot": { "cancellation_requested": true, "receipt": false }, "release_pending": true, "cancel": "ok" },
+    { "name": "cancelled and reserved, cancellation not requested", "terminal": "cancelled", "slot": { "cancellation_requested": false, "receipt": false }, "release_pending": false, "cancel": "operation_terminal" },
+    { "name": "cancelled and reserved, receipt held", "terminal": "cancelled", "slot": { "cancellation_requested": true, "receipt": true }, "release_pending": false, "cancel": "operation_terminal" },
+    { "name": "cancelled, released", "terminal": "cancelled", "slot": null, "release_pending": false, "cancel": "operation_terminal" },
+    { "name": "retired, slot still reserved", "terminal": "retired", "slot": { "cancellation_requested": true, "receipt": false }, "release_pending": false, "cancel": "operation_terminal" }
+  ]
+}
