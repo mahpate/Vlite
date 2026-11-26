@@ -365,6 +365,20 @@ fn desired(payload: &Payload) -> Value {
     value
 }
 
+fn can_finish_cancel(outcome: Option<&TerminalOutcome>, slot: Option<&Slot>) -> bool {
+    matches!(
+        (outcome, slot),
+        (
+            Some(TerminalOutcome::Cancelled),
+            Some(Slot::Reserved {
+                cancellation_requested: true,
+                receipt: None,
+                ..
+            })
+        )
+    )
+}
+
 /// The redacted status view: never the idempotency key or its digest,
 /// retained content, tokens or secret version names.
 fn render(
@@ -383,9 +397,11 @@ fn render(
         _ => (false, false, false),
     };
     let withdrawn = snapshot.withdrawn(&intent.tenant_id, &intent.operation_id);
-    let (phase, next_step) = match terminal.map(|t| &t.outcome) {
+    let outcome = terminal.map(|t| &t.outcome);
+    let release_pending = can_finish_cancel(outcome, slot);
+    let (phase, next_step) = match outcome {
         Some(TerminalOutcome::Succeeded { .. }) => ("succeeded", "none: the operation ended"),
-        Some(TerminalOutcome::Cancelled) if reserved => {
+        Some(TerminalOutcome::Cancelled) if release_pending => {
             ("cancelled", "cancel again to release the reservation")
         }
         Some(TerminalOutcome::Cancelled) => ("cancelled", "none: the operation ended"),
@@ -450,6 +466,7 @@ fn render(
             "reserved": reserved,
             "routed": snapshot.record_for(&intent.tenant_id).is_some(),
             "cancellation_requested": cancelling || withdrawn,
+            "release_pending": release_pending,
             "journal_steps": journal.steps.len(),
             "uncertain_steps": uncertain,
             "terminal": terminal.is_some(),
@@ -539,17 +556,8 @@ fn available(
         Verb::Resume => Ok(()),
         // A sealed cancellation whose release was lost still holds the slot:
         // a fresh cancel quoting the current tokens completes that release.
-        Verb::Cancel if ended => match (terminal, slot) {
-            (
-                Some(TerminalOutcome::Cancelled),
-                Some(Slot::Reserved {
-                    cancellation_requested: true,
-                    receipt: None,
-                    ..
-                }),
-            ) => Ok(()),
-            _ => Err(super::ended()),
-        },
+        Verb::Cancel if ended && can_finish_cancel(terminal, slot) => Ok(()),
+        Verb::Cancel if ended => Err(super::ended()),
         Verb::Cancel => match slot {
             Some(Slot::Reserved { receipt: None, .. }) => Ok(()),
             Some(_) => Err(conflict(
@@ -1676,6 +1684,7 @@ mod tests {
         let operation = f.create("onboard-contoso").await;
         let id = operation["operation_id"].as_str().unwrap().to_owned();
         let tenant = operation["tenant_id"].as_str().unwrap().to_owned();
+        assert_eq!(operation["observed"]["release_pending"], false);
         // The first control-state write requests the cancellation; the
         // second, the release after the seal, is refused.
         f.memory.fault(Op::Put, CONTROL, Fault::Refuse, 1, 1);
@@ -1697,6 +1706,7 @@ mod tests {
         assert_eq!(current["phase"], "cancelled");
         assert_eq!(current["observed"]["terminal"], true);
         assert_eq!(current["observed"]["reserved"], true);
+        assert_eq!(current["observed"]["release_pending"], true);
         assert_eq!(
             current["next_step"],
             "cancel again to release the reservation"
@@ -1711,6 +1721,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{recovered}");
         assert_eq!(recovered["operation"]["phase"], "cancelled");
         assert_eq!(recovered["operation"]["observed"]["reserved"], false);
+        assert_eq!(recovered["operation"]["observed"]["release_pending"], false);
         assert_eq!(
             recovered["operation"]["next_step"],
             "none: the operation ended"

@@ -8,7 +8,8 @@
 //! - Every gate refuses before the claim, so before any port call: the
 //!   reservation must be held and uncancelled, the retained profile must
 //!   resolve ([`aca::Profile::resolve`]; every kind but create is
-//!   `profile_unsupported`), [`aca::preflight`] needs qualification, quota
+//!   `profile_unsupported`) and agree with the accepted resource inventory.
+//!   [`aca::preflight`] needs qualification, quota
 //!   and budget proofs that no production code can produce yet
 //!   (`qualification_missing` first). Only then is the production adapter
 //!   ([`production_arm`], ITEM-020's `ArmClient`) built. Claiming first
@@ -207,6 +208,20 @@ fn run(
         )));
     }
     let profile = aca::Profile::resolve(loaded).map_err(blocked)?;
+    if let Payload::Create { resources, .. } = &intent.payload {
+        let accepted: BTreeSet<_> = resources.iter().map(|id| id.to_ascii_lowercase()).collect();
+        let planned: BTreeSet<_> = profile
+            .bodies()
+            .keys()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        if accepted.len() != resources.len() || accepted != planned {
+            return Err(blocked(conflict(
+                "profile_resource_mismatch",
+                "the writer profile does not match the accepted resource inventory",
+            )));
+        }
+    }
     let bodies = profile.bodies().clone();
     let preflighted = aca::preflight(
         profile,
@@ -411,6 +426,10 @@ mod tests {
 
         /// Accepts and reserves a create the way the CLI does.
         fn submit(&self, key: &str, name: &str) -> String {
+            self.submit_with_resources(key, name, &[writer(name)])
+        }
+
+        fn submit_with_resources(&self, key: &str, name: &str, resources: &[String]) -> String {
             let profile = profile(name);
             let request = json!({
                 "idempotency_key": key,
@@ -420,7 +439,7 @@ mod tests {
                     "max_vectors": 1000,
                     "writer_profile": sha256_hex(profile.as_bytes()),
                     "initialization": sha256_hex(INIT.as_bytes()),
-                    "resources": [writer(name)],
+                    "resources": resources,
                     "secret_versions": ["archive-sas@3"],
                 },
                 "contents": [profile, INIT],
@@ -709,6 +728,41 @@ mod tests {
             .unwrap();
         assert_eq!(done.outcome, Outcome::Provisioned);
         assert_eq!((built.get(), arm.calls()), (1, 1));
+    }
+
+    #[test]
+    fn a_writer_profile_cannot_change_the_accepted_resource_inventory() {
+        let w = world();
+        let different = w.submit_with_resources("a", "contoso", &[writer("other")]);
+        let extra =
+            w.submit_with_resources("b", "fabrikam", &[writer("fabrikam"), writer("extra")]);
+        let duplicate = w.submit_with_resources(
+            "c",
+            "adatum",
+            &[writer("adatum"), writer("adatum").to_ascii_uppercase()],
+        );
+        let before = w.memory.raw(CONTROL).unwrap();
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            panic!("a mismatched profile must be refused before the ARM adapter")
+        };
+        for id in [&different, &extra, &duplicate] {
+            let result = work(&w.objects, &w.ops, &full(), &adapter, Some(id), "worker-1")
+                .unwrap()
+                .unwrap();
+            refused(&result, Outcome::Blocked, "profile_resource_mismatch");
+            assert!(w.journal_object(id).is_none());
+            assert_eq!(w.memory.raw(CONTROL).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn writer_inventory_uses_arm_resource_id_case_semantics() {
+        let w = world();
+        let id = w.submit_with_resources("a", "contoso", &[writer("contoso").to_ascii_uppercase()]);
+        let arm = FakeArm::default();
+        let result = w.attempt(&full(), &arm, Some(&id));
+        assert_eq!(result.outcome, Outcome::Provisioned);
+        assert_eq!(arm.calls(), 1);
     }
 
     /// The production adapter is ITEM-020's `ArmClient`. Building it sends

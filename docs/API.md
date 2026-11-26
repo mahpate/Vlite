@@ -1698,6 +1698,10 @@ needs `VLITE_ADMIN_DIR` and an admin token, and refuses `--insecure-local` and
 
 Submission responses are 202 while the operation is not terminal; an
 identical retry of an ended operation returns 200 with its recorded state.
+Status (including list entries) reports `observed.release_pending: true`
+only when the cancellation is sealed but the operation still holds its own
+cancelled, unreceipted reservation. A fresh `cancel` using the current
+generation tokens can finish that release. This flag is not an Azure status.
 
 **Submission body:** `{"idempotency_key", "request": {"kind": ...},
 "contents": [...]}`, where `contents` holds the exact text of every
