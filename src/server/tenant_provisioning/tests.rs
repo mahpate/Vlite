@@ -2431,7 +2431,15 @@ mod epic_004 {
         let delivered = w.ops.delivered(id).unwrap();
         let activate = |route: &Route| {
             activate_create(
-                &w.ops, &w.objects, &guards, &intent, route, &proof, &delivered, NOW,
+                &w.ops,
+                &w.objects,
+                &guards,
+                &intent,
+                route,
+                &proof,
+                &delivered,
+                NOW,
+                || Ok(NOW),
             )
         };
         for bad in [
@@ -2490,6 +2498,7 @@ mod epic_004 {
                 &proof,
                 &delivered,
                 NOW,
+                || Ok(NOW),
             )
             .unwrap_err()
             .code,
@@ -2517,6 +2526,7 @@ mod epic_004 {
                 &proof,
                 &delivered,
                 NOW,
+                || Ok(NOW),
             )
         };
         let sealed = run().unwrap();
@@ -2674,11 +2684,106 @@ mod epic_004 {
                 &proof,
                 &delivered,
                 NOW,
+                || Ok(NOW),
             )
             .unwrap_err();
             assert_eq!(error.code, "activation_route_invalid");
         }
         assert!(w.snapshot().record_for(T).is_none());
+    }
+
+    #[test]
+    fn create_activation_rechecks_a_credential_revoked_during_the_route_cas() {
+        let w = world();
+        let (intent, proof) = proven(&w);
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        let delivered = delivered_for(&w, &intent, "aaaaaaaaaaaa");
+        let admin = Objects::new(w.memory.clone(), CONTROL);
+        w.memory.hook(Op::Put, CONTROL, move || {
+            admin
+                .apply(NOW, &Edit::Revoke("aaaaaaaaaaaa".into()), None, None)
+                .unwrap();
+        });
+        let result = activate_create(
+            &w.ops,
+            &w.objects,
+            &guards,
+            &intent,
+            &route(),
+            &proof,
+            &delivered,
+            NOW,
+            || Ok(NOW),
+        );
+        assert_eq!(result.unwrap_err().code, "credential_view_unpublished");
+        assert!(w.snapshot().record_for(T).is_none());
+        assert!(w.ops.terminal(&intent.operation_id).unwrap().is_none());
+        assert_eq!(
+            guards.current().unwrap().unwrap().state,
+            guard::State::WriteEnabled
+        );
+    }
+
+    #[test]
+    fn create_activation_observes_the_clock_again_after_a_route_write_conflict() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const EXPIRY: u64 = NOW + 1_000;
+        for (retry_time, expected_error) in [
+            (EXPIRY - 1, None),
+            (EXPIRY, Some("credential_view_unpublished")),
+            (NOW - 1, Some("activation_clock_regressed")),
+        ] {
+            let w = world();
+            let (intent, proof) = proven(&w);
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            let grant = CandidateGrant {
+                name: "initial".into(),
+                operations: vec!["read".into()],
+                graphs: None,
+                expires_unix_ms: EXPIRY,
+            };
+            publish_candidate(&w.ops, &w.objects, &intent, &grant, NOW).unwrap();
+            let op = &intent.operation_id;
+            let delivery = w.ops.delivery(op).unwrap().unwrap();
+            w.ops
+                .acknowledge_delivery(op, delivery.generation, &delivery.credential_id)
+                .unwrap();
+            let delivered = w.ops.delivered(op).unwrap();
+            let clock = Arc::new(AtomicU64::new(NOW));
+            let during_write = clock.clone();
+            let admin = Objects::new(w.memory.clone(), CONTROL);
+            w.memory.hook(Op::Put, CONTROL, move || {
+                admin.apply(NOW, &Edit::Directory, None, None).unwrap();
+                during_write.store(retry_time, Ordering::SeqCst);
+            });
+            let result = activate_create(
+                &w.ops,
+                &w.objects,
+                &guards,
+                &intent,
+                &route(),
+                &proof,
+                &delivered,
+                NOW,
+                || Ok(clock.load(Ordering::SeqCst)),
+            );
+            if let Some(error) = expected_error {
+                assert_eq!(result.unwrap_err().code, error);
+                assert!(w.snapshot().record_for(T).is_none());
+                assert!(w.ops.terminal(op).unwrap().is_none());
+                assert_eq!(
+                    guards.current().unwrap().unwrap().state,
+                    guard::State::WriteEnabled
+                );
+            } else {
+                assert!(matches!(
+                    result.unwrap().outcome(),
+                    TerminalOutcome::Succeeded { .. }
+                ));
+                assert_eq!(w.snapshot().record_for(T), Some(&route()));
+            }
+        }
     }
 
     #[test]
@@ -2705,6 +2810,7 @@ mod epic_004 {
             &later,
             &unpublished,
             NOW,
+            || panic!("receipt recovery must not depend on a fresh credential check"),
         )
         .unwrap();
         assert_eq!(
@@ -3393,8 +3499,9 @@ mod epic_004 {
         use crate::server::control_state::ReadRouting;
         use aca::{FleetObservation, PinScope, ReplicaStatus, ReplicaStopped};
 
-        const READER: &str =
-            "/subscriptions/s/resourceGroups/g/providers/Microsoft.App/containerApps/r1";
+        /// A strict ID: the ITEM-012 reader contract admits no other.
+        const READER: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/g/providers/Microsoft.App/containerApps/r1";
+        const READER_STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/g/providers/Microsoft.App/managedEnvironments/e/storages/reader-data";
         const ENDPOINT: &str = "https://reader-t.internal";
         const RPROFILE: &[u8] = br#"{"reader":"profile"}"#;
         const RULE: &[u8] = br#"{"scale":"rule"}"#;
@@ -3740,6 +3847,137 @@ mod epic_004 {
             )
             .unwrap();
             assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        /// The owned reader app's template in a [`parsed_reader`] document.
+        fn reader_template(profile: &mut Value) -> &mut Value {
+            &mut profile["resources"][0]["body"]["properties"]["template"]
+        }
+
+        /// A parsed, fully preflighted reader profile owning READER, after
+        /// `change` (ITEM-012); preflight itself never inspects storage.
+        fn parsed_reader(change: impl FnOnce(&mut Value)) -> Preflighted {
+            let mut profile = json!({"resources": [{"id": READER, "ownership": "owned", "body": {
+                "location": "westus2",
+                "properties": {
+                    "configuration": {"activeRevisionsMode": "Single"},
+                    "template": {
+                        "containers": [{
+                            "name": "vlite",
+                            "image": "example.azurecr.io/vlite@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                            "resources": {"cpu": 0.25, "memory": "0.5Gi"}
+                        }],
+                        "scale": {"minReplicas": 1, "maxReplicas": 2}
+                    }
+                }
+            }}]});
+            change(&mut profile);
+            aca::preflight(
+                Profile::parse(&serde_json::to_vec(&profile).unwrap()).unwrap(),
+                Some(&Qualification::for_test()),
+                Some(&QuotaProof::for_test(PEAK)),
+                Some(&BudgetApproval::for_test()),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn a_reader_profile_with_storage_or_a_mount_is_refused_before_any_arm_call() {
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let before = digest(&w);
+            let calls = arm.calls().len();
+            let intent = readers(&w, "readers-1", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let (scope, observed) = (PinScope::for_test(), fleet(1));
+            let refused: [Preflighted; 3] = [
+                parsed_reader(|p| {
+                    p["resources"].as_array_mut().unwrap().push(json!({
+                        "id": READER_STORAGE,
+                        "ownership": "verified",
+                        "body": {"properties": {"azureFile": {"accountName": "a", "shareName": "s", "accessMode": "ReadOnly"}}}
+                    }));
+                }),
+                parsed_reader(|p| {
+                    reader_template(p)["volumes"] = json!([{"name": "data", "storageType": "AzureFile", "storageName": "reader-data"}]);
+                }),
+                parsed_reader(|p| {
+                    reader_template(p)["containers"][0]["volumeMounts"] =
+                        json!([{"volumeName": "data", "mountPath": "/data"}]);
+                }),
+            ];
+            for profile in &refused {
+                let error = d
+                    .set_readers(
+                        &w.objects,
+                        Some(profile),
+                        Some(&scope),
+                        Some(&observed),
+                        NOW,
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "reader_profile_invalid"
+                    )
+                );
+                assert_eq!(
+                    arm.calls().len(),
+                    calls,
+                    "no ARM call for a refused reader profile"
+                );
+                assert_eq!(digest(&w), before);
+                assert!(!held_receipt(&w));
+            }
+            // The same change with a storage-free profile then completes.
+            let accepted = parsed_reader(|_| {});
+            d.set_readers(
+                &w.objects,
+                Some(&accepted),
+                Some(&scope),
+                Some(&observed),
+                NOW,
+            )
+            .unwrap();
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        #[test]
+        fn reader_profile_scale_must_match_the_accepted_fleet_before_any_arm_call() {
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let intent = readers(&w, "reader-scale-mismatch", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let snapshot = digest(&w);
+            let calls = arm.calls().len();
+            let (scope, observed) = (PinScope::for_test(), fleet(1));
+            for scale in [
+                json!({"minReplicas": 0, "maxReplicas": 2}),
+                json!({"maxReplicas": 2}),
+                json!({"minReplicas": 1, "maxReplicas": 3}),
+                json!({"minReplicas": "1", "maxReplicas": 2}),
+            ] {
+                let profile = parsed_reader(|p| reader_template(p)["scale"] = scale);
+                let error = d
+                    .set_readers(
+                        &w.objects,
+                        Some(&profile),
+                        Some(&scope),
+                        Some(&observed),
+                        NOW,
+                    )
+                    .unwrap_err();
+                assert_eq!(error.code, "reader_profile_invalid");
+                assert_eq!(arm.calls().len(), calls);
+                assert_eq!(digest(&w), snapshot);
+                assert!(!held_receipt(&w));
+            }
         }
 
         #[test]
@@ -5299,7 +5537,98 @@ mod epic_008 {
     }
 
     fn resolve(profile: &Value) -> Result<Profile, ApiError> {
-        Profile::resolve(&loaded(&serde_json::to_vec(profile).unwrap()))
+        Profile::parse(&serde_json::to_vec(profile).unwrap())
+    }
+
+    #[test]
+    fn create_checks_the_writer_profile_before_retaining_any_input() {
+        let w = world();
+        let mut profile = example();
+        container(&mut profile)["args"] = json!(["--token", "fixture-only"]);
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        for denied in [
+            bytes.as_slice(),
+            br#"{"a":{"args":["--token","fixture-only"],"args":[]}}"#,
+            br#"{"broken":"#,
+        ] {
+            let payload = create_with("contoso", &sha(denied));
+            let err = w
+                .ops
+                .accept(ADMIN, KEY, &payload, &[INIT.to_vec(), denied.to_vec()], NOW)
+                .unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "operation_request_invalid"
+                )
+            );
+            assert!(!err.message.contains("fixture-only"));
+            assert!(prefixed(&w.memory).is_empty());
+        }
+        container(&mut profile)["args"] = json!(["--token-file", "/run/secrets/admin-token"]);
+        let bytes = serde_json::to_vec_pretty(&profile).unwrap();
+        let payload = create_with("contoso", &sha(&bytes));
+        let accepted = w
+            .ops
+            .accept(ADMIN, KEY, &payload, &[INIT.to_vec(), bytes.clone()], NOW)
+            .unwrap();
+        assert_eq!(
+            w.ops.load(&accepted.intent.operation_id).unwrap().contents[&sha(&bytes)],
+            bytes
+        );
+    }
+
+    #[test]
+    fn named_credentials_are_refused_before_storage_and_on_recovery() {
+        for setting in [
+            json!({"access_token": "fixture-only"}),
+            json!({"refreshToken": "fixture-only"}),
+            json!({"apiKey": "fixture-only"}),
+            json!({"API-KEY": "fixture-only"}),
+            json!({"args": ["VLITE_ENCRYPTION_KEY=fixture-only"]}),
+            json!({"command": ["env", "VLITE_ENCRYPTION_KEY_HEX=fixture-only"]}),
+        ] {
+            let w = world();
+            let mut profile = example();
+            writer(&mut profile)["properties"]["nested"] = json!([setting]);
+            let bytes = serde_json::to_vec(&profile).unwrap();
+            let digest = sha(&bytes);
+            let payload = create_with("contoso", &digest);
+            let contents = [INIT.to_vec(), bytes.clone()];
+            let err = w
+                .ops
+                .accept(ADMIN, KEY, &payload, &contents, NOW)
+                .unwrap_err();
+            assert_eq!(err.code, "operation_request_invalid");
+            assert!(!err.message.contains("fixture-only"));
+            assert!(prefixed(&w.memory).is_empty());
+
+            // Install an exact pre-screening record. An idempotent retry still
+            // finds it, but it cannot be resolved for use by the worker.
+            let mut intent = w.accept(KEY, &create_payload("contoso")).unwrap().intent;
+            intent.request_digest = sha(&serde_json::to_vec(&payload).unwrap());
+            intent.payload = payload.clone();
+            intent.contents = vec![sha(INIT), digest.clone()];
+            intent.contents.sort();
+            w.memory.set_raw(&w.ops.content_name(&digest), &bytes);
+            let name = w.ops.name(&intent.operation_id, "intent.json");
+            w.memory
+                .set_raw(&name, &serde_json::to_vec(&intent).unwrap());
+            let before = w.ops.get(&name).unwrap();
+            assert!(
+                w.ops
+                    .accept(ADMIN, KEY, &payload, &contents, NOW)
+                    .unwrap()
+                    .duplicate
+            );
+            assert_eq!(w.ops.get(&name).unwrap(), before);
+            let historical = w.ops.load(&intent.operation_id).unwrap();
+            refused_with(
+                Profile::resolve(&historical),
+                "writer profile bodies must not carry secret material",
+            );
+        }
     }
 
     #[track_caller]
@@ -5350,6 +5679,158 @@ mod epic_008 {
 
     fn remove(value: &mut Value, key: &str) {
         value.as_object_mut().unwrap().remove(key).unwrap();
+    }
+
+    // ITEM-012 (offline): the reader profile contract. Isolation is never
+    // inferred from a name, so a reader names no environment storage and no
+    // body declares a volume or volume mount.
+
+    const STORAGE: &str = "a reader profile must not name environment storage";
+    const MOUNTS: &str = "a reader profile must not declare volumes or volume mounts";
+    const ONE_APP: &str = "a reader profile owns exactly one app";
+    const SEED_CONFIG: &str = "a reader profile must not specify seed configuration";
+
+    /// The example without its storage, owning a reader app instead.
+    fn reader_example() -> Value {
+        let mut profile = example();
+        profile["resources"].as_array_mut().unwrap().remove(1);
+        profile["resources"][1]["id"] = json!(id("containerApps/tenant-a-reader"));
+        profile
+    }
+
+    fn reader_template(profile: &mut Value) -> &mut Value {
+        &mut profile["resources"][1]["body"]["properties"]["template"]
+    }
+
+    #[track_caller]
+    fn reader_refused(profile: &Value, message: &str) {
+        let profile = resolve(profile).unwrap();
+        let error = profile.reader().unwrap_err();
+        assert_eq!(
+            (error.status, error.code, error.message.as_str()),
+            (StatusCode::BAD_REQUEST, "reader_profile_invalid", message)
+        );
+    }
+
+    #[test]
+    fn a_storage_free_reader_profile_names_its_one_owned_app() {
+        let profile = resolve(&reader_example()).unwrap();
+        let reader = profile.reader().unwrap();
+        assert_eq!(
+            (reader.resource.as_str(), reader.app, reader.ownership),
+            (
+                id("containerApps/tenant-a-reader").as_str(),
+                true,
+                Ownership::Owned
+            )
+        );
+        // A verified app without volumes (even the singleton) may be named.
+        let mut verified = reader_example();
+        push(
+            &mut verified,
+            json!({
+                "id": id("containerApps/vlite-app"),
+                "ownership": "verified",
+                "body": {"properties": {"configuration": {"activeRevisionsMode": "Single"}}}
+            }),
+        );
+        let profile = resolve(&verified).unwrap();
+        assert_eq!(
+            profile.reader().unwrap().resource,
+            id("containerApps/tenant-a-reader")
+        );
+    }
+
+    #[test]
+    fn a_reader_profile_does_not_specify_writer_seed_configuration() {
+        let mut profile = reader_example();
+        profile["seed_configuration"] =
+            json!({"dimensions": 2, "encryption": {"mode": "none"}});
+        reader_refused(&profile, SEED_CONFIG);
+    }
+
+    #[test]
+    fn a_reader_profile_never_names_environment_storage() {
+        // The writer example is a valid create profile, never a reader one.
+        Profile::resolve(&loaded(EXAMPLE.as_bytes())).unwrap();
+        let mut writer_as_reader = example();
+        writer_as_reader["resources"][2]["id"] = json!(id("containerApps/tenant-a-reader"));
+        reader_refused(&writer_as_reader, STORAGE);
+        // Any storage name or spelling: names never prove isolation.
+        for storage in [
+            "managedEnvironments/vlite-env/storages/tenant-a-reader-cache",
+            "managedEnvironments/vlite-env/storages/vlite-data",
+            "managedEnvironments/other-env/STORAGES/scratch",
+        ] {
+            let mut profile = reader_example();
+            push(
+                &mut profile,
+                json!({
+                    "id": id(storage),
+                    "ownership": "verified",
+                    "body": {"properties": {"azureFile": {"accountName": "acct", "shareName": "s", "accessMode": "ReadOnly"}}}
+                }),
+            );
+            reader_refused(&profile, STORAGE);
+        }
+    }
+
+    #[test]
+    fn a_reader_profile_declares_no_volume_or_volume_mount() {
+        let init = json!([{
+            "name": "init",
+            "image": "example.azurecr.io/vlite@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "resources": {"cpu": 0.25, "memory": "0.5Gi"},
+            "volumeMounts": [{"volumeName": "data", "mountPath": "/data"}]
+        }]);
+        type Change = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<Change> = vec![
+            Box::new(|p| {
+                reader_template(p)["volumes"] = json!([{"name": "data", "storageType": "AzureFile", "storageName": "tenant-a-reader-cache"}]);
+            }),
+            Box::new(|p| {
+                reader_template(p)["volumes"] =
+                    json!([{"name": "scratch", "storageType": "EmptyDir"}]);
+            }),
+            Box::new(|p| reader_template(p)["volumes"] = json!([])),
+            Box::new(|p| reader_template(p)["Volumes"] = json!(null)),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"] =
+                    json!([{"volumeName": "data", "mountPath": "/data"}]);
+            }),
+            Box::new(|p| reader_template(p)["containers"][0]["VOLUMEMOUNTS"] = json!([])),
+            Box::new(move |p| reader_template(p)["initContainers"] = init.clone()),
+            Box::new(|p| {
+                push(
+                    p,
+                    json!({
+                        "id": id("containerApps/vlite-app"),
+                        "ownership": "verified",
+                        "body": {"properties": {
+                            "configuration": {"activeRevisionsMode": "Single"},
+                            "template": {"volumes": [{"name": "data", "storageType": "AzureFile", "storageName": "vlite-data"}]}
+                        }}
+                    }),
+                );
+            }),
+        ];
+        for change in cases {
+            let mut profile = reader_example();
+            change(&mut profile);
+            reader_refused(&profile, MOUNTS);
+        }
+    }
+
+    #[test]
+    fn a_reader_profile_owns_exactly_one_app() {
+        let mut two = reader_example();
+        let mut second = two["resources"][1].clone();
+        second["id"] = json!(id("containerApps/tenant-a-reader-2"));
+        push(&mut two, second);
+        reader_refused(&two, ONE_APP);
+        let mut none = reader_example();
+        none["resources"][1]["ownership"] = json!("verified");
+        reader_refused(&none, ONE_APP);
     }
 
     #[test]
@@ -5465,8 +5946,8 @@ mod epic_008 {
     #[test]
     fn only_the_strict_schema_is_read() {
         refused_with(Profile::resolve(&loaded(PROFILE)), SCHEMA);
-        refused_with(Profile::resolve(&loaded(b"{\"resources\":")), SCHEMA);
-        refused_with(Profile::resolve(&loaded(&[0xff, 0xfe])), SCHEMA);
+        refused_with(Profile::parse(b"{\"resources\":"), SCHEMA);
+        refused_with(Profile::parse(&[0xff, 0xfe]), SCHEMA);
         refused(|p| p["version"] = json!(1), SCHEMA);
         refused(|p| p["resources"][0]["name"] = json!("vlite-env"), SCHEMA);
         for ownership in [
@@ -5708,6 +6189,41 @@ mod epic_008 {
                 container(p)["env"] = json!([{"name": "VLITE_SERVE_MODE", source: ""}]);
             });
         }
+    }
+
+    #[test]
+    fn command_and_args_reject_inline_secrets_but_allow_secret_file_paths() {
+        const SECRET: &str = "writer profile bodies must not carry secret material";
+        for key in ["args", "command"] {
+            for value in [
+                json!(["--password", "plaintext"]),
+                json!(["--access-token=plaintext"]),
+                json!(["--connection-string", "AccountKey=plaintext"]),
+                json!(["Bearer: plaintext"]),
+                json!(["--header", "Authorization: Bearer", "plaintext"]),
+                json!(["vlk_plaintext"]),
+                json!(["--endpoint=https://example.invalid/archive?sv=1&sig=fixture"]),
+                json!(["-----BEGIN PRIVATE KEY-----"]),
+                json!({"value": "not an argument vector"}),
+                json!(["--token-file", null]),
+            ] {
+                refused(|p| container(p)[key] = value.clone(), SECRET);
+            }
+        }
+
+        let profile = resolves(|p| {
+            container(p)["command"] = json!(["/usr/local/bin/vlite-server"]);
+            container(p)["args"] = json!([
+                "/data/vectors.vlite",
+                "--gateway-trust-file",
+                "/run/vlite/trust.json",
+                "--token-file",
+                "/run/secrets/admin-token",
+                "--encryption-key-file=/run/secrets/database-key",
+                "--authority-target-file=/run/vlite/authority.json"
+            ]);
+        });
+        assert_eq!(profile.resources().len(), 3);
     }
 
     #[test]

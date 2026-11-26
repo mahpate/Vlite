@@ -107,7 +107,7 @@ function az {
     throw 'Real Azure CLI is forbidden in these tests.'
 }
 
-function New-TestSecrets([string]$Role, [hashtable]$Candidate = $config) {
+function New-TestSecrets([string]$Role, [hashtable]$Candidate = $config, [switch]$IsolatedPins) {
     $g = "g$($Candidate.SecretGeneration)"
     $secrets = @{ "verify-$g" = '{"test_only":"public-bundle"}'; "control-target-$g" = '{"test_only":"control"}' }
     if ($Role -eq 'Gateway') {
@@ -122,7 +122,8 @@ function New-TestSecrets([string]$Role, [hashtable]$Candidate = $config) {
             $secrets["archive-policy-$g"] = New-VLiteHaWriterArchivePolicy $Candidate | ConvertTo-Json -Depth 30 -Compress
         } elseif ($Role -eq 'Reader') {
             $secrets["archive-target-$g"] = '{"test_only":"archive"}'
-            $secrets["reader-config-$g"] = New-VLiteHaReaderApplyConfig $Candidate | ConvertTo-Json -Depth 30 -Compress
+            $secrets["reader-config-$g"] = New-VLiteHaReaderApplyConfig $Candidate -IsolatedPins:$IsolatedPins |
+                ConvertTo-Json -Depth 30 -Compress
         }
     }
     return $secrets
@@ -184,6 +185,11 @@ Assert ($rustSingletons.Count -gt 0 -and (@($rustSingletons | Sort-Object -CaseS
 Assert-Keys (New-VLiteHaReaderApplyConfig $config) @(
     'target_file', 'follower_dir', 'capacity_bytes', 'staleness_bound_ms', 'poll_interval_ms'
 ) 'Reader apply configuration'
+$readerApplyFields = Get-RustFields (Get-RustSource @('src', 'server', 'reader_apply', 'follower.rs')) 'ReaderApplyConfig'
+Assert ($readerApplyFields -ccontains 'isolated_pins') 'ReaderApplyConfig no longer exposes isolated_pins.'
+Assert (-not (New-VLiteHaReaderApplyConfig $config).ContainsKey('isolated_pins')) 'Legacy reader config must leave isolated pins disabled.'
+$isolatedReaderConfig = New-VLiteHaReaderApplyConfig $config -IsolatedPins
+Assert ($isolatedReaderConfig.isolated_pins -ceq $true) 'Explicit isolated reader pin mode was not emitted.'
 $overCapacity = $config.Clone(); $overCapacity.ReaderCapacityBytes = 1073741825
 Assert-Throws { New-VLiteHaReaderApplyConfig $overCapacity } 'ReaderCapacityBytes'
 $overBound = $config.Clone(); $overBound.ReaderStalenessBoundMs = 3600001
@@ -455,6 +461,15 @@ $badSecrets = New-TestSecrets 'Gateway'; $badSecrets['admin-token'] = 'TEST-ONLY
 Assert-Throws { New-VLiteHaGatewayTemplate $config $environmentId $badSecrets 'g7-test' } 'extra secrets'
 $disabled = $config.Clone(); $disabled.EnableReaders = $false
 Assert-Throws { New-VLiteHaReaderTemplate $disabled $environmentId (New-TestSecrets 'Reader') 'g7-test' } 'EnableReaders'
+$isolatedReaderSecrets = New-TestSecrets 'Reader' $config -IsolatedPins
+$isolatedReader = New-VLiteHaReaderTemplate $config $environmentId $isolatedReaderSecrets 'g7-isolated' -IsolatedReaderPins
+$isolatedProjection = ConvertFrom-Json -InputObject $isolatedReaderSecrets['reader-config-g7'] -AsHashtable
+Assert ($isolatedProjection.isolated_pins -ceq $true -and $isolatedReader.name -ceq 'test-reader') `
+    'Isolated reader pin projection was not validated and rendered.'
+Assert-Throws {
+    New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets (New-TestSecrets 'Writer') `
+        -Revision 'g7-test' -Role Writer -IsolatedReaderPins
+} 'only for the Reader role'
 
 # Control worker ACA Job (design-tenant-provisioning ITEM-022, TEST-014): offline
 # render only. One manual, never-retried replica runs the worker verb once as a
@@ -758,6 +773,17 @@ try {
     Assert-NoMutation
     Assert (-not @($script:calls | Where-Object { $_ -match 'test-reader' }).Count) 'Readers were enabled implicitly.'
 
+    Reset-Mock
+    $isolatedDeploy = $config.Clone(); $isolatedDeploy.IsolatedReaderPins = $true
+    $badPins = $config.Clone(); $badPins.IsolatedReaderPins = 'true'
+    Assert-Throws { Invoke-VLiteHaDeployment $badPins } 'IsolatedReaderPins.*explicit Boolean'
+    $badPins = $writerOnly.Clone(); $badPins.IsolatedReaderPins = $true
+    Assert-Throws { Invoke-VLiteHaDeployment $badPins } 'IsolatedReaderPins.*EnableReaders'
+    Assert ($script:calls.Count -eq 0) 'Invalid reader pin option reached preflight.'
+    Assert-Throws { Invoke-VLiteHaDeployment $isolatedDeploy } 'HA deployment is blocked'
+    Assert-NoMutation
+    Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) 'Isolated reader pins bypassed qualification.'
+
     foreach ($case in @('public', 'insecure', 'ports', 'missing-ingress', 'wrong-environment', 'routes', 'null-routes', 'unknown-backend')) {
         Reset-Mock
         $script:apps['test-writer'] = New-VLiteHaWriterTemplate $config $environmentId (New-TestSecrets 'Writer') 'g7-test'
@@ -860,6 +886,29 @@ try {
     $originalMaterial = [IO.File]::ReadAllText($generationPath)
     $originalState = [IO.File]::ReadAllText($statePath)
     $ownedApps = $script:apps.Clone()
+    $legacyReader = $ownedApps['test-reader'].properties.configuration.secrets |
+        Where-Object { $_.name -ceq 'reader-config-g7' } | Select-Object -ExpandProperty value |
+        ConvertFrom-Json -AsHashtable
+    Assert (-not $legacyReader.Contains('isolated_pins')) 'Legacy deploy must not emit isolated_pins.'
+
+    Reset-Mock; $script:apps = $ownedApps.Clone()
+    Assert-Throws { Invoke-VLiteHaDeployment $isolatedDeploy } 'Generation-suffixed configuration is immutable'
+    Assert-NoMutation
+
+    $legacyRoot = $script:testRoot
+    try {
+        $script:testRoot = Join-Path $legacyRoot 'isolated-reader'
+        Set-VLitePrivateDirectory $script:testRoot
+        Reset-Mock -FreshWriter
+        $isolatedInitial = $initial.Clone(); $isolatedInitial.IsolatedReaderPins = $true
+        Invoke-VLiteHaDeployment $isolatedInitial -WarningAction SilentlyContinue
+        $readerPins = $script:apps['test-reader'].properties.configuration.secrets |
+            Where-Object { $_.name -ceq 'reader-config-g7' } | Select-Object -ExpandProperty value |
+            ConvertFrom-Json -AsHashtable
+        Assert ($readerPins.isolated_pins -is [bool] -and $readerPins.isolated_pins) 'Deploy dropped the reader pin opt-in.'
+        Assert (($script:captured.tags.vliteHaRole -join ',') -ceq 'writer,writer,reader,gateway') 'Isolated pins changed app rollout order.'
+        Assert (-not @($script:calls | Where-Object { $_ -match '^role (assignment|definition) (create|update)' }).Count) 'Deployment attempted to grant permissions.'
+    } finally { $script:testRoot = $legacyRoot }
 
     Reset-Mock; $script:apps = $ownedApps.Clone()
     Invoke-VLiteHaDeployment $config -WarningAction SilentlyContinue

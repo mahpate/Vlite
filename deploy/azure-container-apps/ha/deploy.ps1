@@ -66,6 +66,7 @@ param(
     [int]$TimeoutSeconds,
     [switch]$AllowUnqualifiedWriterStorage,
     [switch]$EnableReaders,
+    [switch]$IsolatedReaderPins,
     [switch]$InitializeTenant,
     [int]$Dimensions,
     [int]$CreateFormat,
@@ -166,10 +167,13 @@ function Assert-VLiteHaDeploymentParameters([hashtable]$Config) {
     if ($Config.EnableHa -isnot [bool] -or -not $Config.EnableHa) {
         throw 'HA is opt-in. Pass -EnableHa explicitly; no Azure call was made.'
     }
-    foreach ($key in @('EnableReaders', 'InitializeTenant', 'Rotate', 'AllowUnqualifiedWriterStorage')) {
+    foreach ($key in @('EnableReaders', 'IsolatedReaderPins', 'InitializeTenant', 'Rotate', 'AllowUnqualifiedWriterStorage')) {
         if ($Config.ContainsKey($key) -and $Config[$key] -isnot [bool]) {
             throw "$key must be an explicit Boolean, not a string or number."
         }
+    }
+    if ($Config.IsolatedReaderPins -and -not $Config.EnableReaders) {
+        throw 'IsolatedReaderPins requires EnableReaders.'
     }
     if ($Config.Rotate) { throw 'Automatic rotation is unsupported. Use the reviewed manual generation rollout procedure.' }
     foreach ($key in @('SubscriptionId', 'ResourceGroup', 'Location', 'DeploymentId', 'Environment',
@@ -581,7 +585,8 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         $writerConfig.ArchiveTarget = $files["writer-archive-target-$g"]
         $files["writer-archive-policy-$g"] = New-VLiteHaWriterArchivePolicy -Config $writerConfig
         if ($Config.EnableReaders) {
-            $files["reader-config-$g"] = New-VLiteHaReaderApplyConfig -Config $Config
+            $files["reader-config-$g"] = New-VLiteHaReaderApplyConfig -Config $Config `
+                -IsolatedPins:($Config.IsolatedReaderPins -eq $true)
         }
         foreach ($key in $files.Keys) {
             $value = ConvertTo-VLiteHaOrderedValue $files[$key] |
@@ -633,7 +638,8 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                     $roleSecrets["backend-trust-$g"] = $secrets["reader-trust-$g"]
                     $roleSecrets["archive-target-$g"] = $secrets["reader-archive-target-$g"]
                     $roleSecrets["reader-config-$g"] = $secrets["reader-config-$g"]
-                    $template = New-VLiteHaReaderTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $revision
+                    $template = New-VLiteHaReaderTemplate -Config $roleConfig -EnvironmentId $environmentId `
+                        -Secrets $roleSecrets -Revision $revision -IsolatedReaderPins:($Config.IsolatedReaderPins -eq $true)
                     $minimum = $Config.ReaderMinReplicas
                 }
                 'gateway' {

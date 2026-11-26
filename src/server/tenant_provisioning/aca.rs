@@ -37,11 +37,15 @@
 //!   unique replicas within the desired bounds) before it republishes the
 //!   route with the reader endpoint, and removes a reader by unpublishing
 //!   the endpoint before stopping the app. The route stays writer-only and
-//!   the writer is never touched. Every proof (pin scope, observation, stop)
-//!   exists only in tests: production refuses (ITEM-008, OD-002, OD-005).
+//!   the writer is never touched. [`Profile::reader`] is the offline reader
+//!   profile contract: no environment storage, volume or mount, so a reader
+//!   never mounts writer (or any) storage. Every proof (pin scope,
+//!   observation, stop) exists only in tests: production refuses (ITEM-008,
+//!   OD-002, OD-005).
 use super::guard::{self, Guards};
 use super::*;
 use crate::server::cloud_backup::{Pin, PinKind, Sets};
+use crate::server::unique_json::UniqueJson;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
@@ -190,7 +194,9 @@ pub(super) struct Demand {
 /// EPIC-008: the approved writer deployment profile, the content a create
 /// operation retains as its `writer_profile`:
 /// `{"resources":[{"id":…,"ownership":"owned"|"verified","body":{…}}]}`
-/// and nothing else at either level. `id` is a strict `Microsoft.App`
+/// with optional `seed_configuration` containing explicit `dimensions` and
+/// `encryption` (`{"mode":"none"}` or
+/// `{"mode":"secret_reference","secretRef":"<version>"}`). `id` is a strict `Microsoft.App`
 /// resource ID ([`resource_id::parse`]). An `owned` resource is a container
 /// app (never the live singleton) the operation creates with `body` as its
 /// ARM PUT body; a `verified` one already exists and is only read back
@@ -201,6 +207,42 @@ pub(super) struct Demand {
 #[serde(deny_unknown_fields)]
 struct Document {
     resources: Vec<Entry>,
+    #[serde(default, deserialize_with = "present_seed_configuration")]
+    seed_configuration: Option<SeedConfiguration>,
+}
+
+fn present_seed_configuration<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SeedConfiguration>, D::Error> {
+    SeedConfiguration::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedConfiguration {
+    dimensions: usize,
+    encryption: SeedEncryption,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum SeedEncryption {
+    None {},
+    SecretReference {
+        #[serde(rename = "secretRef")]
+        secret_ref: String,
+    },
+}
+
+impl SeedConfiguration {
+    fn encryption(&self) -> seed::Encryption {
+        match &self.encryption {
+            SeedEncryption::None {} => seed::Encryption::None,
+            SeedEncryption::SecretReference { secret_ref } => {
+                seed::Encryption::SecretReference(secret_ref.clone())
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -218,6 +260,7 @@ pub(super) struct Profile {
     resources: Vec<Desired>,
     peak: Demand,
     bodies: BTreeMap<String, Value>,
+    seed_configuration: Option<SeedConfiguration>,
 }
 
 impl Profile {
@@ -234,22 +277,31 @@ impl Profile {
             ));
         };
         // `load` verified every retained content, so it is present there.
-        let bytes = loaded.contents.get(writer_profile).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "operation_input_unavailable",
-                "retained operation content is missing or corrupt",
-            )
-        })?;
-        Self::parse(bytes)
+        let bytes = loaded.contents.get(writer_profile).ok_or_else(input_unavailable)?;
+        if sha256_hex(bytes) != *writer_profile {
+            return Err(input_unavailable());
+        }
+        let profile = Self::parse(bytes)?;
+        if profile.seed_configuration.is_some() {
+            profile.seed_config(loaded)?;
+        }
+        Ok(profile)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
-        let Ok(Document { resources: entries }) = serde_json::from_slice::<Document>(bytes) else {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
+        let value = writer_input(bytes)?;
+        let Ok(Document {
+            resources: entries,
+            seed_configuration,
+        }) = serde_json::from_value(value)
+        else {
             return Err(invalid(
                 "writer profile does not match the deployment profile schema",
             ));
         };
+        if let Some(config) = &seed_configuration {
+            seed::SeedConfig::validate_choices(config.dimensions, &config.encryption())?;
+        }
         if entries.is_empty() {
             return Err(invalid("writer profile names no resources"));
         }
@@ -306,6 +358,7 @@ impl Profile {
             resources,
             peak,
             bodies,
+            seed_configuration,
         };
         if !profile.valid() {
             return Err(invalid("deployment profile is invalid"));
@@ -318,12 +371,110 @@ impl Profile {
         &self.bodies
     }
 
+    /// EPIC-005 ITEM-012 (offline contract): the one container app a
+    /// reader profile owns. Otherwise the profile may only verify container
+    /// apps and managed environments: it names no environment storage and
+    /// no body declares `volumes` or `volumeMounts` (anywhere, in any
+    /// letter case), so a reader mounts no storage at all, writer or
+    /// otherwise, until a qualified isolation boundary exists. Isolation is
+    /// never inferred from a name. This only adds refusals: a reader profile
+    /// still needs every [`preflight`] proof, and [`Profile::resolve`] still
+    /// refuses reader operations (`profile_unsupported`).
+    pub(super) fn reader(&self) -> Result<&Desired, ApiError> {
+        if self.seed_configuration.is_some() {
+            return Err(reader_invalid(
+                "a reader profile must not specify seed configuration",
+            ));
+        }
+        for desired in &self.resources {
+            match resource_id::parse(&desired.resource) {
+                Some((
+                    resource_id::Type::ContainerApp | resource_id::Type::ManagedEnvironment,
+                    _,
+                )) => {}
+                Some((resource_id::Type::Storage, _)) => {
+                    return Err(reader_invalid(
+                        "a reader profile must not name environment storage",
+                    ));
+                }
+                None => {
+                    return Err(reader_invalid(
+                        "a reader profile names an unsupported resource ID",
+                    ));
+                }
+            }
+        }
+        if self.bodies.values().any(mounts) {
+            return Err(reader_invalid(
+                "a reader profile must not declare volumes or volume mounts",
+            ));
+        }
+        let mut owned = self
+            .resources
+            .iter()
+            .filter(|d| d.ownership == Ownership::Owned);
+        match (owned.next(), owned.next()) {
+            (Some(reader), None) if reader.app => Ok(reader),
+            _ => Err(reader_invalid("a reader profile owns exactly one app")),
+        }
+    }
+
+    fn reader_for(&self, min: u32, max: u32) -> Result<&Desired, ApiError> {
+        let reader = self.reader()?;
+        // Driver history tests can use synthetic ARM digests without a body.
+        // Real profiles always carry the canonical ARM body for each resource.
+        #[cfg(test)]
+        if self.bodies.is_empty() {
+            return Ok(reader);
+        }
+        let mismatch = || reader_invalid("reader profile replica bounds do not match the intent");
+        let body = self.bodies.get(&reader.resource).ok_or_else(mismatch)?;
+        for (field, expected) in [("minReplicas", min), ("maxReplicas", max)] {
+            let actual = at(body, &["properties", "template", "scale", field])
+                .map_err(|_| mismatch())?
+                .and_then(Value::as_u64);
+            if actual != Some(u64::from(expected)) {
+                return Err(mismatch());
+            }
+        }
+        Ok(reader)
+    }
+
+    fn seed_config(&self, loaded: &Loaded) -> Result<seed::SeedConfig, ApiError> {
+        let Payload::Create {
+            initialization,
+            secret_versions,
+            ..
+        } = &loaded.intent.payload
+        else {
+            return Err(invalid("seed configuration requires a create intent"));
+        };
+        let config = self.seed_configuration.as_ref().ok_or_else(|| {
+            seed::unsupported("writer profile does not specify a seed configuration")
+        })?;
+        let encryption = config.encryption();
+        if let seed::Encryption::SecretReference(reference) = &encryption
+            && secret_versions.iter().filter(|item| *item == reference).count() != 1
+        {
+            return Err(seed::unsupported(
+                "seed encryption secret version must occur once in the create intent",
+            ));
+        }
+        let manifest = loaded
+            .contents
+            .get(initialization)
+            .filter(|bytes| sha256_hex(bytes) == *initialization)
+            .ok_or_else(input_unavailable)?;
+        seed::SeedConfig::new(config.dimensions, encryption, manifest)
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(resources: Vec<Desired>, peak: Demand) -> Self {
         Self {
             resources,
             peak,
             bodies: BTreeMap::new(),
+            seed_configuration: None,
         }
     }
 
@@ -354,16 +505,41 @@ impl Profile {
     }
 }
 
+fn input_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation_input_unavailable",
+        "retained operation content is missing or corrupt",
+    )
+}
+
+pub(super) fn seed_config(loaded: &Loaded) -> Result<seed::SeedConfig, ApiError> {
+    Profile::resolve(loaded)?.seed_config(loaded)
+}
+
+fn reader_invalid(message: &'static str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "reader_profile_invalid", message)
+}
+
+/// Whether a body declares a volume or a volume mount anywhere, in any
+/// letter case (ITEM-012).
+fn mounts(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("volumes")
+                || key.eq_ignore_ascii_case("volumeMounts")
+                || mounts(value)
+        }),
+        Value::Array(items) => items.iter().any(mounts),
+        _ => false,
+    }
+}
+
 /// A profile body is an object without secret material or the owner tag;
 /// an app's runs a single revision.
 fn check_body(body: &Value, app: bool) -> Result<(), ApiError> {
     if !body.is_object() {
         return Err(invalid("every writer profile body must be a JSON object"));
-    }
-    if secret(body) {
-        return Err(invalid(
-            "writer profile bodies must not carry secret material",
-        ));
     }
     match at(body, &["tags"])? {
         None => {}
@@ -383,22 +559,27 @@ fn check_body(body: &Value, app: bool) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Screen the exact document before retaining it, and again on worker recovery
+/// (existing operations may have been accepted before the admission check).
+pub(super) fn writer_input(bytes: &[u8]) -> Result<Value, ApiError> {
+    let UniqueJson(value) = serde_json::from_slice(bytes)
+        .ok()
+        .filter(|UniqueJson(value)| value.is_object())
+        .ok_or_else(|| invalid("writer profile does not match the deployment profile schema"))?;
+    if secret(&value) {
+        Err(invalid(
+            "writer profile bodies must not carry secret material",
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
 /// Whether a body carries secret material: the key-name heuristic exempts
-/// references (`…SecretRef`), and every `env` (case-insensitive) must be an
-/// array of objects with only a non-empty `name` and one string source.
-/// A `secretRef` permits any name; a `value` requires an exact allow-listed
-/// non-secret setting. Plaintext under other neutral keys such as `args`
-/// or `command` is still not detected.
+/// references (`…SecretRef`), every `env` (case-insensitive) must be an array
+/// of objects with only a non-empty `name` and one string source, and command
+/// arguments must not contain recognizable inline credentials.
 fn secret(value: &Value) -> bool {
-    const NAMES: [&str; 7] = [
-        "password",
-        "secret",
-        "connectionstring",
-        "accountkey",
-        "sastoken",
-        "sharedkey",
-        "privatekey",
-    ];
     const NON_SECRET_ENV: [&str; 16] = [
         "VLITE_SERVE_MODE",
         "VLITE_TRUSTED_PROXY",
@@ -420,7 +601,7 @@ fn secret(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
             let key = key.to_ascii_lowercase();
-            (!key.ends_with("secretref") && NAMES.iter().any(|name| key.contains(name)))
+            (!key.ends_with("secretref") && credential_name(&key.replace(['-', '_'], "")))
                 || (key == "env"
                     && !value.as_array().is_some_and(|entries| {
                         entries.iter().all(|entry| {
@@ -441,11 +622,107 @@ fn secret(value: &Value) -> bool {
                                 }
                         })
                     }))
+                || (key == "args" || key == "command") && command_has_secret(value)
                 || secret(value)
         }),
         Value::Array(items) => items.iter().any(secret),
         _ => false,
     }
+}
+
+// Both callers pass lowercase names with option/assignment separators removed.
+fn credential_name(name: &str) -> bool {
+    matches!(
+        name,
+        "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "bearertoken"
+            | "apikey"
+            | "vliteauthtoken"
+            | "vlitereadonlytoken"
+            | "vliteencryptionkey"
+            | "vliteencryptionkeyhex"
+            | "vliteembeddingkey"
+    ) || [
+        "password",
+        "secret",
+        "connectionstring",
+        "accountkey",
+        "sastoken",
+        "sharedkey",
+        "privatekey",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+fn command_has_secret(value: &Value) -> bool {
+    let Some(args) = value.as_array() else {
+        return true;
+    };
+    // ARM command and args are string arrays. Scan across their boundaries
+    // as well as within each argument (e.g. a header and its value).
+    let mut text = String::new();
+    for arg in args {
+        let Some(arg) = arg.as_str() else { return true };
+        text.push_str(arg);
+        text.push(' ');
+    }
+    text.make_ascii_lowercase();
+    if text.contains("-----begin") && text.contains("private key-----") {
+        return true;
+    }
+    let mut words = text.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let token = word.trim_matches(['"', '\'', ',', ';']);
+        if (token.trim_end_matches(':') == "bearer" && words.peek().is_some())
+            || command_token_has_secret(token)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn command_token_has_secret(token: &str) -> bool {
+    if token.starts_with("bearer:")
+        || token.starts_with("bearer%20")
+        || token
+            .split(['=', ':', '"', '\''])
+            .any(|s| s.starts_with("vlk_"))
+        || token.split(['?', '&', ';']).any(|s| s.starts_with("sig="))
+        || [
+            "accountkey=",
+            "client_secret=",
+            "access_token=",
+            "refresh_token=",
+        ]
+        .iter()
+        .any(|marker| token.contains(marker))
+    {
+        return true;
+    }
+
+    let option = token.split('=').next().unwrap_or(token);
+    if option.contains('/')
+        || option.ends_with("_file")
+        || option.ends_with("-file")
+        || option.ends_with("_path")
+        || option.ends_with("-path")
+    {
+        return false;
+    }
+    let compact_option: String = option
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    credential_name(&compact_option)
+        || ["passwd", "token", "credential", "apikey"]
+            .iter()
+            .any(|name| compact_option.contains(name))
 }
 
 /// The value at `path`, None where a step is absent or not an object. ARM
@@ -1789,21 +2066,7 @@ impl Driver<'_> {
                         "no supported, qualified reader profile was preflighted (OD-006)",
                     )
                 })?;
-                let mut owned = profile
-                    .profile
-                    .resources
-                    .iter()
-                    .filter(|d| d.ownership == Ownership::Owned);
-                let reader = match (owned.next(), owned.next()) {
-                    (Some(reader), None) if reader.app => reader,
-                    _ => {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "reader_profile_invalid",
-                            "a reader profile owns exactly one app",
-                        ));
-                    }
-                };
+                let reader = profile.profile.reader_for(*min_replicas, *max_replicas)?;
                 let mismatch = || {
                     conflict(
                         "reader_app_mismatch",

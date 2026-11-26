@@ -116,6 +116,12 @@ The optional Config-only `ReadRouting` must be `writer_only`;
 `ReaderSharedKeyFile` is refused. No authority/epoch/lineage or capability
 attestation parameter is invented where an operational protocol is missing.
 
+`IsolatedReaderPins` is an optional Boolean in `-Config` or an explicit
+`-IsolatedReaderPins` switch. It requires `EnableReaders` and adds
+`isolated_pins: true` to the immutable reader config secret. Omission preserves
+legacy pin behavior. It does not grant Blob permissions, qualify reader pin
+isolation, bypass the deployment refusal, or enable reader routing.
+
 Startup/readiness probes use `/ready`, liveness `/health`, port 8080.
 Probe periods are fixed at 10/5/30 seconds, timeouts at 3 seconds, success
 thresholds at 1; readiness/liveness failure thresholds are 3. Startup failure
@@ -245,8 +251,11 @@ effective grants, platform manifests or live routing.
 ## Managed tenant provisioning (offline contract only)
 
 The managed tenant-provisioning code (`src/server/tenant_provisioning/aca.rs`)
-does not use or replace this scaffold, and it has no production ARM adapter.
-Its fixtures describe the intended contract:
+does not use or replace this scaffold. A production ARM adapter is wired, but
+the worker constructs it only after its fail-closed proof and preflight gates;
+missing qualification, profile, quota, budget, freshness, credential, pin-scope
+or actuator-fence evidence still prevents real execution. Its fixtures describe
+the intended contract:
 
 - **Verified prerequisites** (for example the managed environment) are only
   read. A missing one, one with another configuration or one owned by another
