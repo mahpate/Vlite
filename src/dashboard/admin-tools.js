@@ -1038,7 +1038,10 @@
   const deploymentTerminal = (op) => object(op) && (["succeeded", "cancelled", "retired"].includes(op.phase) || op.observed?.terminal === true);
   // Cancel seals the outcome first and then releases the tenant; if the release failed, an exact resend of
   // that same cancel (same key and body, same signed-in account) or a new cancel quoting the current status finishes it.
-  const deploymentReleasePending = (op) => object(op) && op.phase === "cancelled" && object(op.observed) && op.observed.reserved === true;
+  // The server's observed.release_pending decides when present (it also checks the cancel was requested and no receipt
+  // exists); any non-boolean value fails closed. Only an older server that omits it falls back to `reserved`.
+  const deploymentReleasePending = (op) => object(op) && op.phase === "cancelled" && object(op.observed)
+    && ("release_pending" in op.observed ? op.observed.release_pending === true : op.observed.reserved === true);
   // The cancel body quotes the tokens from the status just read, so a change in between is refused, not overridden.
   function deploymentCancelRequest(op, key) {
     if (!object(op) || typeof op.operation_id !== "string" || !OPERATION_ID.test(op.operation_id)

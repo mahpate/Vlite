@@ -1675,6 +1675,16 @@ async function tenantDeploymentWriteTests() {
   assert.equal(deploymentReleasePending(op(A, { phase: "cancelled", observed: { terminal: true, reserved: true } })), true);
   for (const other of [op(A, { phase: "cancelled", observed: { terminal: true, reserved: false } }), op(A, { observed: { reserved: true } }), null])
     assert.equal(deploymentReleasePending(other), false);
+  // A server that reports observed.release_pending decides alone: its own predicate also needs the cancel requested
+  // and no receipt, which `reserved` cannot show. Anything but a boolean fails closed; only an older server that
+  // omits the flag falls back to the phase and `reserved`.
+  assert.equal(deploymentReleasePending(op(A, { phase: "cancelled", observed: { terminal: true, reserved: true, release_pending: true } })), true);
+  for (const flagged of [
+    op(A, { phase: "cancelled", observed: { terminal: true, reserved: true, release_pending: false } }),
+    op(A, { phase: "cancelled", observed: { terminal: true, reserved: false, release_pending: false } }),
+    op(A, { phase: "reserved", observed: { terminal: false, reserved: true, release_pending: true } }),
+    ...[null, "true", 1, {}].map((release_pending) => op(A, { phase: "cancelled", observed: { terminal: true, reserved: true, release_pending } })),
+  ]) assert.equal(deploymentReleasePending(flagged), false, JSON.stringify(flagged.phase) + JSON.stringify(flagged.observed));
   assert.match(deploymentReleaseConfirm(op(A, { phase: "cancelled" }), true), /^Finish cancelling operation a{32}\?\n[\s\S]*resends your earlier cancel exactly, with the same request key/);
   const freshRelease = deploymentReleaseConfirm(op(A, { phase: "cancelled" }), false);
   assert.match(freshRelease, /^Finish cancelling operation a{32}\?\n[\s\S]*sends a new cancel that quotes the status just read[\s\S]*the server refuses it and nothing changes[\s\S]*nothing in Azure is touched/);
@@ -2049,6 +2059,19 @@ async function tenantDeploymentWriteTests() {
   assert.match(el("operation-message").textContent, /^Cancelled\./);
   assert.equal(session.has(stored), false);
   assert.equal(el("cancel").disabled, true);
+  // A server that says release_pending: false is believed even while `reserved` is true (for example a sealed cancel
+  // whose reservation holds a receipt): Cancel stays disabled and nothing is sent.
+  const unflagged = "2".repeat(32), unflaggedOp = { ...releasing, operation_id: unflagged, observed: { ...releasing.observed, release_pending: false } };
+  el("operation").value = unflagged; el("operation").input();
+  ctx.responses.push({ operation: unflaggedOp });
+  await el("check").click();
+  assert.equal(el("operation-message").textContent, "This operation has ended; it cannot be cancelled.");
+  assert.equal(el("cancel").disabled, true);
+  const unflaggedCalls = ctx.calls.length;
+  ctx.responses.push({ operation: unflaggedOp });
+  await el("cancel").click();
+  assert.deepEqual(ctx.calls.slice(unflaggedCalls).map((call) => call.method), ["GET"]);
+  assert.match(el("operation-message").textContent, /already ended, so there is nothing to cancel\. Nothing was sent\./);
   // Without the earlier cancel, Cancel sends a new one that quotes the status it reads first.
   const lost = "1".repeat(32), lostKey = keyIn(ROOT, `user:${ALICE}`, lost);
   const lostReleasing = { ...releasing, operation_id: lost, operation_generation: 7, lifecycle_generation: 3 };
