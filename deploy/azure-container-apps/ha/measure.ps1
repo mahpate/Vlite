@@ -25,6 +25,7 @@ param(
     [string]$ControlProgram,
     [string]$GatewayProfile,
     [string]$GatewayPollMs,
+    [string]$ClockReferenceUrl,
     [switch]$AllowDirty,
     [switch]$KeepOnFailure,
     [switch]$Plan
@@ -56,7 +57,7 @@ function Test-VLiteMeasParameters([hashtable]$Options) {
         DurationSecs = ''; Rate = ''; ArchiveIntervalSecs = ''; StalenessBoundMs = ''; ReaderPollMs = ''; ObserveMs = ''
         Samples = ''; Repetitions = ''; IntervalMs = ''
         OutDir = ''; Image = ''; SourceRevision = ''; AllowDirty = $false; KeepOnFailure = $false
-        FixtureServer = ''; ControlProgram = ''; GatewayProfile = ''; GatewayPollMs = ''
+        FixtureServer = ''; ControlProgram = ''; GatewayProfile = ''; GatewayPollMs = ''; ClockReferenceUrl = ''
         Plan = $false; DirtyPaths = ''
     }
     foreach ($key in $Options.Keys) {
@@ -77,7 +78,7 @@ function Test-VLiteMeasParameters([hashtable]$Options) {
     $meas006 = $config.Measurements[0] -ceq 'MEAS-006'
     $gateway = $config.Measurements[0] -cin @('MEAS-004', 'MEAS-005')
     if (-not $gateway) {
-        foreach ($name in 'FixtureServer', 'ControlProgram', 'GatewayProfile', 'GatewayPollMs') {
+        foreach ($name in 'FixtureServer', 'ControlProgram', 'GatewayProfile', 'GatewayPollMs', 'ClockReferenceUrl') {
             if ($Options.ContainsKey($name)) { throw "$name is not supported for the selected measurement." }
         }
     }

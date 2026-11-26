@@ -393,6 +393,9 @@ class RuntimeTests(unittest.TestCase):
                              if role == "gateway" else {})})
                 self.put(root / "measurement.json", self.metadata())
                 config = self.config_for("observe", role, bootstrap_dir=str(root), duration_secs=20)
+                reference_url = "https://time.example.internal/clock"
+                if role == "gateway":
+                    config["clock_reference"] = {"url": reference_url}
                 database = self.work / (role + ".vlite")
                 if role != "gateway":
                     self.put(database, b"fixture")
@@ -404,6 +407,10 @@ class RuntimeTests(unittest.TestCase):
                     self.assertEqual(native_config["mode"], "observe")
                     self.assertEqual(native_config["role"], "gateway" if role == "gateway" else "backend")
                     self.assertEqual(native_config["ready_url"], "http://127.0.0.1:8080/ready")
+                    if role == "gateway":
+                        self.assertEqual(native_config["clock_reference"], {"url": reference_url})
+                    else:
+                        self.assertNotIn("clock_reference", native_config)
                     args = native_config["server"]["args"]
                     if role == "gateway":
                         self.assertEqual(args, ["gateway", "--config", str(root / "gateway.json")])
@@ -419,8 +426,38 @@ class RuntimeTests(unittest.TestCase):
                     return 0, self.report("vlite-meas005-observer/1",
                                           role=native_config["role"])
                 with patch.object(runtime, "run_native", side_effect=native):
-                    code, _ = runtime.Runtime(config).execute()
+                    code, data = runtime.Runtime(config).execute()
                 self.assertEqual(code, 0)
+                if role == "gateway":
+                    # The URL is private runtime configuration, not observer evidence.
+                    self.assertNotIn(reference_url.encode(), data)
+
+    def test_observer_rejects_unknown_clock_reference_fields(self):
+        self.fixture()
+        config = self.config_for("observe", "gateway", bootstrap_dir=str(self.root),
+            clock_reference={"url": "https://time.example.internal/clock", "token": "private"})
+        self.fail(config).assert_not_called()
+
+    def test_observer_omits_clock_reference_when_unconfigured(self):
+        self.root.mkdir(mode=0o700)
+        for name in runtime.BASE_FILES["gateway"]:
+            self.put(self.root / name, {})
+        self.put(self.root / "gateway.json", {
+            "control_state": {"target_file": str(self.target), "object": "gateway/control.json"},
+            "public_key_bundle_file": str(self.root / "public.json"),
+            "signing_key_file": str(self.root / "signing.key")})
+        self.put(self.root / "measurement.json", self.metadata())
+        config = self.config_for("observe", "gateway", bootstrap_dir=str(self.root), duration_secs=20)
+        captured = {}
+
+        def native(argv, timeout, work):
+            captured.update(runtime.read_json(argv[2]))
+            return 0, self.report("vlite-meas005-observer/1", role="gateway")
+
+        with patch.object(runtime, "run_native", side_effect=native):
+            code, _ = runtime.Runtime(config).execute()
+        self.assertEqual(code, 0)
+        self.assertNotIn("clock_reference", captured)
 
     def test_serving_refuses_admin_and_missing_actual_identity(self):
         self.root.mkdir(mode=0o700)

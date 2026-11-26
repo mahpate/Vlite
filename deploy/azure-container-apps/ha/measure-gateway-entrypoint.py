@@ -129,7 +129,8 @@ EXTRA = {
     "publish": {"bootstrap_dir"},
     "serve": {"bootstrap_dir", "database_file", "fixture_sha256", "duration_secs"},
     "observe": {"bootstrap_dir", "database_file", "fixture_sha256",
-                "observe_interval_ms", "duration_secs", "ready_timeout_ms"},
+                "observe_interval_ms", "duration_secs", "ready_timeout_ms",
+                "clock_reference"},
     "load": {"native_config"}, "mutate": {"native_config"},
     "analyze": {"native_config"}, "clock": set(),
     "transport": {"evidence_file", "evidence_schema", "native_exit_code"},
@@ -1188,6 +1189,9 @@ class Runtime:
                   "interval_ms": integer(self.c.get("observe_interval_ms", 50), 10, 5000),
                   "duration_secs": duration,
                   "timeout_ms": integer(self.c.get("ready_timeout_ms", 1000), 10, 1000)}
+        if "clock_reference" in self.c and self.c["clock_reference"] is not None:
+            config["clock_reference"] = object_keys(
+                self.c["clock_reference"], {"url", "interval_ms", "timeout_ms"}, {"url"})
         self.attempt("serve-" + self.role)
         code, data = self.native_config(config, "vlite-meas005-observer/1")
         report = json_bytes(data)

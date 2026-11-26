@@ -426,7 +426,7 @@ try {
             $observe = ((($steps | Where-Object { $_.Step -ceq 'CreateApp' -and $_.Role -ceq 'gateway' }).Manifest.properties.configuration.secrets |
                 Where-Object name -ceq 'cfg-run').value | ConvertFrom-Json -AsHashtable)
             Assert ($observe.operation -ceq 'observe' -and $observe.observe_interval_ms -eq 50 -and $observe.duration_secs -eq 1200 -and
-                -not $observe.Contains('database_file')) 'Gateway observer config differs'
+                -not $observe.Contains('database_file') -and -not $observe.Contains('clock_reference')) 'Gateway observer config differs'
         }
     }
     $full = @(Invoke-VLiteMeas -Options @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'plan-full'); Plan = $true
@@ -455,6 +455,10 @@ try {
         @{ Measurements = @('MEAS-007'); FixtureServer = '/a/b' }, @{ Measurements = @('MEAS-002'); GatewayProfile = 'pilot' },
         @{ Measurements = @('MEAS-004', 'MEAS-005') }, @{ Measurements = @('MEAS-004'); Samples = '5' },
         @{ Measurements = @('MEAS-004'); GatewayPollMs = '100' }, @{ Measurements = @('MEAS-006'); GatewayPollMs = '100' },
+        @{ Measurements = @('MEAS-004'); ClockReferenceUrl = 'https://time.example.internal/clock' },
+        @{ Measurements = @('MEAS-005'); ClockReferenceUrl = 'https://time.example.internal/clock?token=private' },
+        @{ Measurements = @('MEAS-005'); ClockReferenceUrl = 'https://user:pass@time.example.internal/clock' },
+        @{ Measurements = @('MEAS-005'); ClockReferenceUrl = 'https://time.example.internal/other' },
         @{ Measurements = @('MEAS-002'); GatewayPollMs = '100' }, @{ Measurements = @('MEAS-007'); GatewayPollMs = '100' },
         @{ Measurements = @('MEAS-005'); GatewayPollMs = '' }, @{ Measurements = @('MEAS-005'); GatewayPollMs = '0' },
         @{ Measurements = @('MEAS-005'); GatewayPollMs = '5001' }, @{ Measurements = @('MEAS-005'); GatewayPollMs = '1.5' },
@@ -531,7 +535,8 @@ try {
 
     # ---- Live MEAS-005 orchestration with observers and offline analysis. ----
     Reset-Mock 'MEAS-005'
-    $result = Invoke-Live 'MEAS-005'
+    $clockReferenceUrl = 'https://time.example.internal/clock'
+    $result = Invoke-Live 'MEAS-005' @{ ClockReferenceUrl = $clockReferenceUrl }
     Assert (-not $result.Error) "MEAS-005 run failed: $($result.Error)"
     Assert ($result.Summary.measurementStatus -ceq 'Incomplete' -and $result.Summary.incompleteReasons -contains 'ClockCalibrationUnavailable') 'MEAS-005 timing stays incomplete without clocks'
     Assert (@($result.Summary.evidence | Where-Object kind -ceq 'observer').Count -eq 4) 'Four observer reports collected'
@@ -555,6 +560,12 @@ try {
     Assert ($observerCalls.Count -eq 4 -and ($observerCalls | Where-Object { $_ -like '*--replica vlite-meas-t26-rd--r1-x1*--container reader*' })) 'Replica-specific observer collection'
     $reader = $script:Manifests['vlite-meas-t26-rd']
     Assert ((($reader.properties.configuration.secrets | Where-Object name -ceq 'cfg-run').value | ConvertFrom-Json -AsHashtable).operation -ceq 'observe') 'Reader runs observer'
+    $observerConfig = (($script:Manifests['vlite-meas-t26-gw'].properties.configuration.secrets |
+        Where-Object name -ceq 'cfg-run').value | ConvertFrom-Json -AsHashtable)
+    $evidenceUrlLeaks = @(Get-ChildItem -LiteralPath $result.Out -Recurse -File |
+        Where-Object { [IO.File]::ReadAllText($_.FullName).Contains($clockReferenceUrl) })
+    Assert ($observerConfig.clock_reference.url -ceq $clockReferenceUrl -and
+        $evidenceUrlLeaks.Count -eq 0) 'Clock reference must reach observer config without entering evidence'
     $mutate = (($script:Manifests['vlite-meas-t26-drv'].properties.configuration.secrets | Where-Object name -ceq 'cfg-native').value | ConvertFrom-Json -AsHashtable)
     Assert ($mutate.target_file -ceq '/measurement/control-target.json' -and $mutate.server -ceq '/usr/local/bin/vlite-server' -and $mutate.mode -ceq 'run') 'Mutate config differs'
     Assert-Cleaned $result 'MEAS-005'

@@ -41,6 +41,18 @@ function Test-VLiteMeasGatewayParameters([hashtable]$Config, [hashtable]$Options
     } else {
         $Config.GatewayPollMs = if ($meas005 -and $Config.GatewayProfile -ceq 'pilot') { 100L } else { 1000L }
     }
+    if ($Options.ContainsKey('ClockReferenceUrl')) {
+        if (-not $meas005) { throw 'ClockReferenceUrl is not supported for the selected measurement.' }
+        $referenceUrl = [string]$Config.ClockReferenceUrl
+        $referenceUri = $null
+        if ([string]::IsNullOrWhiteSpace($referenceUrl) -or $referenceUrl -match '[\x00-\x1f]' -or
+            -not [Uri]::TryCreate($referenceUrl, [UriKind]::Absolute, [ref]$referenceUri) -or
+            $referenceUri.Scheme -cnotin @('http', 'https') -or -not $referenceUri.Host -or
+            $referenceUri.UserInfo -or $referenceUri.AbsolutePath -cne '/clock' -or
+            $referenceUrl.Contains('?') -or $referenceUrl.Contains('#')) {
+            throw 'ClockReferenceUrl must be an HTTP(S) /clock URL without credentials, query, or fragment.'
+        }
+    }
     foreach ($name in 'FixtureServer', 'ControlProgram') {
         $value = [string]$Config[$name]
         if ($value -and ($value -cnotmatch '\A(?:/[A-Za-z0-9._-]+)+\z' -or $value -cmatch '/\.\.?(?:/|\z)')) {
@@ -171,6 +183,9 @@ function Get-VLiteMeasGatewaySecrets([hashtable]$Config, [string]$Role, [string]
             if ($Kind -ceq 'observe') {
                 $extra.observe_interval_ms = 50; $extra.duration_secs = $settings.ObserverSecs
                 $extra.ready_timeout_ms = 1000; $extra.timeout_secs = 3590
+                if ($meas005 -and $Config.ClockReferenceUrl) {
+                    $extra.clock_reference = [ordered]@{ url = $Config.ClockReferenceUrl }
+                }
                 $run = Doc 'observe' $extra
             } else {
                 $extra.duration_secs = 7200

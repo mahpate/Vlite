@@ -622,10 +622,13 @@ and `qualification:"diagnostic_only_motion_between_samples_unobserved"`:
 bound clock motion between samples, so every replica is still rejected with
 `calibration_continuity_unbounded`.
 
-**Still blocked.** The entrypoint does not forward `clock_reference`, and
-`measure-gateway.ps1` still records `ClockCalibrationUnavailable`. The reference
-host and its own clock, private network placement and a defensible run-wide
-continuity envelope are all unqualified.
+**Still blocked.** The optional poll configuration flows from
+`measure.ps1 -ClockReferenceUrl` through `measure-gateway.ps1` and the
+entrypoint to the native observer poll. The orchestrator does not deploy the
+reference endpoint. Even when polling is configured, `measure-gateway.ps1`
+still records `ClockCalibrationUnavailable`. The reference host and its own
+clock, private network placement and a defensible run-wide continuity envelope
+are all unqualified.
 
 The analyzer fails closed. A rejected replica censors every sample as
 `clock_unknown`, is never counted in distributions, and makes the analysis

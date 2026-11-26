@@ -318,6 +318,15 @@ forwards and verifies the poll, replica cap and revocation count before
 export; gateway and both backend polls must match the mutator. MEAS-004
 retains its existing 1,000 ms poll and ten revocations.
 
+The MEAS-005-only `-ClockReferenceUrl` accepts an absolute HTTP(S) URL with
+path `/clock`, without credentials, query or fragment. When set, it forwards
+the optional `clock_reference` poll configuration to every observer replica.
+The orchestrator does not deploy the reference endpoint; the URL must point
+to an independently available host. It is private configuration and is never
+written to evidence. These samples are diagnostic only: they neither
+calibrate clocks nor bound motion between samples, so
+`ClockCalibrationUnavailable` and `calibration_continuity_unbounded` remain.
+
 Clock calibration is still not implemented. MEAS-005 summaries carry
 `ClockCalibrationUnavailable` and stay `Incomplete`. Sampling observers alone
 does not calibrate the actual mutator job, and before/after agreement does
