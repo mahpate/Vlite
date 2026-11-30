@@ -5,6 +5,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deploy.ps1')
 . (Join-Path $PSScriptRoot 'secret-projection-collection.ps1')
+. (Join-Path $PSScriptRoot 'archive-authority.test-helper.ps1')
 
 function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -27,11 +28,12 @@ $appPath = "/subscriptions/$subscription/resourceGroups/$group/providers/Microso
 $revision = "$appName--g7"
 $host_ = 'westus3.azurecontainerapps.dev'
 $image = 'registry.example.invalid/vlite-api@sha256:' + ('a' * 64)
+$archivePrefix = [Guid]::NewGuid().ToString('N') + '/'
 $material = @{
     'verify-g7' = 'test-only-verify-' + [Guid]::NewGuid().ToString('N')
     'writer-control-target-g7' = 'test-only-control-' + [Guid]::NewGuid().ToString('N')
     'writer-trust-g7' = 'test-only-trust-' + [Guid]::NewGuid().ToString('N')
-    'writer-archive-target-g7' = 'test-only-archive-' + [Guid]::NewGuid().ToString('N')
+    'writer-archive-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-data","coordination_container":"test-coordination","prefix":"test-only-archive-' + $archivePrefix + '"}'
     'writer-archive-policy-g7' = 'test-only-policy-' + [Guid]::NewGuid().ToString('N')
     'reader-control-target-g7' = 'test-only-rcontrol-' + [Guid]::NewGuid().ToString('N')
     'reader-trust-g7' = 'test-only-rtrust-' + [Guid]::NewGuid().ToString('N')
@@ -59,7 +61,11 @@ function Assert-NoMaterial([string]$Text) {
 
 try {
     $state = Read-VLiteHaGenerationState -StateDirectory $stateDir -DeploymentId 'test-ha' -Generation 7
-    $plan = New-VLiteHaSecretMaterializationPlan -State $state -Role Writer
+    $archive = New-TestArchiveAuthority $tempRoot
+    $archive.Binding.prefix = "test-only-archive-$archivePrefix"
+    Set-TestArchiveResponse $archive $archive.Binding
+    $writerArgs = @{ ArchiveAuthority = $archive.Authority }
+    $plan = New-VLiteHaSecretMaterializationPlan -State $state -Role Writer @writerArgs
     $readerPlan = New-VLiteHaSecretMaterializationPlan -State $state -Role Reader
     $gatewayPlan = New-VLiteHaSecretMaterializationPlan -State $state -Role Gateway
     $expected = Get-VLiteHaSecretProjectionDigest $plan
@@ -240,16 +246,21 @@ try {
         Assert ($script:Calls.Count -eq 0) "$($case.Name) must be refused before any network call."
     }
     New-World
-    $tampered = New-VLiteHaSecretMaterializationPlan -State $state -Role Writer
+    $tampered = New-VLiteHaSecretMaterializationPlan -State $state -Role Writer @writerArgs
     $tampered.entries[0].sha256 = 'f' * 64
     Assert-Throws { Invoke-Collect $tampered } 'secret_materialization_plan_digest_mismatch'
     Assert ($script:Calls.Count -eq 0) 'A tampered plan must be refused before any network call.'
     New-World
     $driftState = $state.Clone(); $driftState.material = $state.material.Clone()
     $driftState.material['writer-trust-g7'] = 'test-only-other-trust'
-    $driftPlan = New-VLiteHaSecretMaterializationPlan -State $driftState -Role Writer
+    $driftPlan = New-VLiteHaSecretMaterializationPlan -State $driftState -Role Writer @writerArgs
     Assert-Throws { Invoke-Collect $driftPlan } 'secret_materialization_state_drift'
     Assert ($script:Calls.Count -eq 0) 'A plan that differs from private state must be refused before any network call.'
+    New-World
+    $archive.Binding.generation = 2; Set-TestArchiveResponse $archive $archive.Binding
+    Assert-Throws { Invoke-Collect $plan } 'secret_materialization_archive_drift'
+    Assert ($script:Calls.Count -eq 0) 'A drifted store archive binding must be refused before any network call.'
+    $archive.Binding.generation = 1; Set-TestArchiveResponse $archive $archive.Binding
     New-World
     Assert-Throws { Invoke-VLiteHaSecretProjectionCollection -StateDirectory $stateDir -Plan $plan -SubscriptionId $subscription -ResourceGroup $group -ExpectedImage $image -Transport @{ Get = {} } } 'secret_projection_collection_transport_invalid'
 

@@ -9,6 +9,9 @@
 # Assert-VLiteHaQualification gate is unchanged. "NamesPresent" is never verification: there is no
 # runtime projection-digest proof, so content verification stays blocked. The create-only applier
 # for an observed-absent app lives in secret-application.ps1; an existing app is never written.
+# The writer plan additionally requires the store-bound archive authority: its archive-target secret
+# must equal the per-tenant+generation binding re-read from the control-plane operation store through
+# `vlite-server tenant-deployment archive-target` on every consumer; deploy.ps1 still does not call this.
 
 $script:VLiteHaMaterializationSchema = 'vlite.ha-secret-materialization/1'
 $script:VLiteHaSecretNameMax = 20  # ACA secret-name bound (aca::SECRET_NAME_MAX).
@@ -140,10 +143,126 @@ function Get-VLiteHaMaterializationRole([string]$Role) {
     $lower
 }
 
+# The writer archive-target secret is verified against the control plane's store-bound
+# per-tenant+generation archive binding (src/server/tenant_provisioning/archive_target.rs), read by
+# `vlite-server tenant-deployment archive-target` under the admin target-file authentication and the
+# admin-directory lock. The record in the operation store is the authority; this file only compares.
+# The authority locator (server binary, operation and store flags) carries no secret and is bound into
+# the plan, so every later consumer (intent, resolve, apply, collection) re-reads the store binding.
+function ConvertTo-VLiteHaArchiveAuthority($Authority) {
+    $refuse = 'secret_materialization_archive_unverified: the writer plan requires the store-bound archive authority (ServerPath, OperationId, TargetFile, Object, AdminDir[, SharedKeyFile]).'
+    if ($Authority -isnot [Collections.IDictionary]) { throw $refuse }
+    $allowed = @('AdminDir', 'Object', 'OperationId', 'ServerPath', 'SharedKeyFile', 'TargetFile')
+    foreach ($key in @($Authority.Keys)) { if ($allowed -notcontains "$key") { throw $refuse } }
+    foreach ($key in @('AdminDir', 'Object', 'OperationId', 'ServerPath', 'TargetFile')) {
+        if ($Authority[$key] -isnot [string] -or [string]::IsNullOrWhiteSpace($Authority[$key])) { throw $refuse }
+    }
+    $shared = $Authority['SharedKeyFile']
+    if ($null -ne $shared -and ($shared -isnot [string] -or [string]::IsNullOrWhiteSpace($shared))) { throw $refuse }
+    if ($Authority.OperationId -cnotmatch '^[0-9a-f]{32}$') { throw $refuse }
+    [ordered]@{
+        serverPath = $Authority.ServerPath; operationId = $Authority.OperationId
+        targetFile = $Authority.TargetFile; object = $Authority.Object; adminDir = $Authority.AdminDir
+        sharedKeyFile = $shared
+    }
+}
+
+function Get-VLiteHaStoreArchiveBinding($Locator) {
+    $unverified = 'secret_materialization_archive_unverified: the store-bound archive target could not be read for this operation; details are withheld.'
+    if ($null -eq $Locator -or $Locator.serverPath -isnot [string] -or
+        -not [IO.Path]::IsPathRooted($Locator.serverPath) -or
+        -not (Test-Path -LiteralPath $Locator.serverPath -PathType Leaf)) {
+        throw $unverified
+    }
+    $arguments = @('tenant-deployment', 'archive-target', '--operation', $Locator.operationId,
+        '--target-file', $Locator.targetFile, '--object', $Locator.object, '--admin-dir', $Locator.adminDir)
+    if ($null -ne $Locator.sharedKeyFile) { $arguments += @('--shared-key-file', $Locator.sharedKeyFile) }
+    $global:LASTEXITCODE = 0
+    try {
+        $output = @(& $Locator.serverPath @arguments 2>$null)
+    } catch {
+        throw $unverified
+    }
+    if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) { throw $unverified }
+    $text = (@($output | ForEach-Object { "$_" }) -join "`n").Trim()
+    try {
+        $value = $text | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    } catch {
+        throw $unverified
+    }
+    $keys = { param($v) @($v.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive) -join ',' }
+    if ($value -isnot [hashtable] -or (& $keys $value) -cne 'archive_target') { throw $unverified }
+    $binding = $value.archive_target
+    if ($binding -isnot [hashtable] -or (& $keys $binding) -cne
+        'account,container,coordination_container,generation,operation_id,prefix,request_digest,tenant_id,writer_identities') {
+        throw $unverified
+    }
+    $identities = @($binding.writer_identities)
+    if ($binding.tenant_id -isnot [string] -or $binding.tenant_id -cnotmatch '^[0-9a-f]{32}$' -or
+        $binding.operation_id -cne $Locator.operationId -or
+        $binding.request_digest -isnot [string] -or $binding.request_digest -cnotmatch '^[0-9a-f]{64}$' -or
+        ($binding.generation -isnot [int] -and $binding.generation -isnot [long]) -or
+        $binding.generation -lt 1 -or $binding.generation -gt 1000000 -or
+        @('account', 'container', 'prefix' | Where-Object { $binding[$_] -isnot [string] -or $binding[$_] -ceq '' }).Count -or
+        ($null -ne $binding.coordination_container -and
+            ($binding.coordination_container -isnot [string] -or $binding.coordination_container -ceq '')) -or
+        $binding.writer_identities -isnot [Collections.IList] -or $identities.Count -lt 1 -or
+        @($identities | Where-Object {
+            $_ -isnot [hashtable] -or (& $keys $_) -cne 'client_id,resource_id' -or
+            $_.client_id -isnot [string] -or $_.client_id -ceq '' -or $_.resource_id -isnot [string] -or $_.resource_id -ceq ''
+        }).Count) {
+        throw $unverified
+    }
+    @{
+        binding = $binding
+        record = [ordered]@{
+            tenantId = $binding.tenant_id
+            operationId = $binding.operation_id
+            requestDigest = $binding.request_digest
+            generation = [int]$binding.generation
+            bindingSha256 = Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($text))
+        }
+    }
+}
+
+# The writer's archive-target secret must name exactly the bound account, containers and prefix with
+# managed-identity auth, as one of the bound writer identities; no other key (e.g. an endpoint).
+function Assert-VLiteHaWriterArchiveSecret($Binding, $Value) {
+    $mismatch = 'secret_materialization_archive_mismatch: the writer archive-target secret does not name the store-bound archive target; contents are withheld.'
+    try {
+        $secret = $Value | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+    } catch {
+        throw $mismatch
+    }
+    if ($secret -isnot [hashtable]) { throw $mismatch }
+    $expected = @('account', 'auth', 'client_id', 'container', 'prefix')
+    if ($null -ne $Binding.coordination_container) { $expected += 'coordination_container' }
+    $actual = @($secret.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive) -join ','
+    if ($actual -cne (@($expected | Sort-Object -CaseSensitive) -join ',') -or $secret.auth -cne 'managed_identity') {
+        throw $mismatch
+    }
+    foreach ($key in @('account', 'container', 'prefix', 'coordination_container')) {
+        if ($null -ne $Binding[$key] -and $secret[$key] -cne $Binding[$key]) { throw $mismatch }
+    }
+    if ($secret.client_id -isnot [string] -or
+        @($Binding.writer_identities | Where-Object { $_.client_id -ceq $secret.client_id }).Count -ne 1) {
+        throw 'secret_materialization_archive_identity_mismatch: the writer archive-target secret names an identity that is not a bound writer identity.'
+    }
+}
+
+function Get-VLiteHaWriterArchiveRecord($Locator, $Material, [int]$Generation) {
+    $store = Get-VLiteHaStoreArchiveBinding $Locator
+    Assert-VLiteHaWriterArchiveSecret $store.binding $Material["writer-archive-target-g$Generation"]
+    $store.record
+}
+
 function New-VLiteHaSecretMaterializationPlan {
-    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Role)
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Role, $ArchiveAuthority)
     $role = Get-VLiteHaMaterializationRole $Role
     $generation = [int]$State.generation
+    if ($role -cne 'writer' -and $null -ne $ArchiveAuthority) {
+        throw 'secret_materialization_role_refused: only the writer plan binds the store-bound archive authority.'
+    }
     $appName = $State.appNames[$role]
     if ($appName -isnot [string] -or [string]::IsNullOrWhiteSpace($appName)) {
         throw "secret_materialization_source_missing: private deployment state has no $role app binding."
@@ -167,6 +286,10 @@ function New-VLiteHaSecretMaterializationPlan {
         }
         [ordered]@{ secretName = $name; source = $source; path = $projection[2]; sha256 = Get-VLiteHaSha256Hex $bytes }
     }
+    if ($role -ceq 'writer') {
+        $locator = ConvertTo-VLiteHaArchiveAuthority $ArchiveAuthority
+        $archive = Get-VLiteHaWriterArchiveRecord $locator $State.material $generation
+    }
     $plan = [ordered]@{
         schema = $script:VLiteHaMaterializationSchema
         binding = [ordered]@{
@@ -180,6 +303,10 @@ function New-VLiteHaSecretMaterializationPlan {
         }
         entries = @($entries | Sort-Object -Property { $_.secretName } -CaseSensitive)
         planSha256 = $null
+    }
+    if ($role -ceq 'writer') {
+        $plan.binding.archiveAuthority = $locator
+        $plan.binding.archive = $archive
     }
     $plan.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $plan
     $plan
@@ -205,6 +332,11 @@ function Assert-VLiteHaSecretMaterializationPlan($Plan) {
     if ($actual -cne $expected -or @($Plan.entries | Where-Object { $_.sha256 -cnotmatch '^[0-9a-f]{64}$' }).Count) {
         throw 'secret_materialization_plan_invalid: entries differ from the role projection contract.'
     }
+    $hasArchive = $Plan.binding.Contains('archiveAuthority') -or $Plan.binding.Contains('archive')
+    if (($role -ceq 'writer') -ne $hasArchive -or
+        ($hasArchive -and ($null -eq $Plan.binding.archiveAuthority -or $null -eq $Plan.binding.archive))) {
+        throw 'secret_materialization_plan_invalid: only and every writer plan binds the store-bound archive authority.'
+    }
     $role
 }
 
@@ -226,6 +358,21 @@ function Assert-VLiteHaMaterializationStateCurrent([string]$StateDirectory, $Pla
         if ($value -isnot [string] -or
             (Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($value))) -cne $entry.sha256) {
             throw 'secret_materialization_state_drift: a planned secret digest no longer matches private generation state.'
+        }
+    }
+    if ($role -ceq 'writer') {
+        # Re-read the store binding on every consumer (restart/retry) and refuse any drift from the plan.
+        $locator = ConvertTo-VLiteHaArchiveAuthority @{
+            ServerPath = $Plan.binding.archiveAuthority.serverPath; OperationId = $Plan.binding.archiveAuthority.operationId
+            TargetFile = $Plan.binding.archiveAuthority.targetFile; Object = $Plan.binding.archiveAuthority.object
+            AdminDir = $Plan.binding.archiveAuthority.adminDir; SharedKeyFile = $Plan.binding.archiveAuthority.sharedKeyFile
+        }
+        $current = Get-VLiteHaWriterArchiveRecord $locator $state.material ([int]$Plan.binding.generation)
+        $recorded = $Plan.binding.archive
+        foreach ($key in @('tenantId', 'operationId', 'requestDigest', 'generation', 'bindingSha256')) {
+            if ("$($current[$key])" -cne "$($recorded[$key])") {
+                throw 'secret_materialization_archive_drift: the store-bound archive binding no longer matches the plan.'
+            }
         }
     }
 }

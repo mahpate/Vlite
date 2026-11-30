@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deploy.ps1')
 . (Join-Path $PSScriptRoot 'secret-materialization.ps1')
 . (Join-Path $PSScriptRoot 'secret-projection.ps1')
+. (Join-Path $PSScriptRoot 'archive-authority.test-helper.ps1')
 
 function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -102,9 +103,16 @@ foreach ($override in @(
 }
 $writerState = $state.Clone(); $writerState.material = @{
     'verify-g7' = 'x'; 'writer-control-target-g7' = 'x'; 'writer-trust-g7' = 'x'
-    'writer-archive-target-g7' = 'x'; 'writer-archive-policy-g7' = 'x'
+    'writer-archive-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-data","coordination_container":"test-coordination","prefix":"test/tenant/"}'
+    'writer-archive-policy-g7' = 'x'
 }
-$writerPlan = New-VLiteHaSecretMaterializationPlan -State $writerState -Role Writer
+$archiveRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-secret-proj-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $archive = New-TestArchiveAuthority $archiveRoot
+    $writerPlan = New-VLiteHaSecretMaterializationPlan -State $writerState -Role Writer -ArchiveAuthority $archive.Authority
+} finally {
+    Remove-Item -LiteralPath $archiveRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 Assert-Throws { Test-VLiteHaSecretProjectionReport -Plan $writerPlan -Report (New-Report) } 'secret_projection_binding_mismatch'
 
 # --- Malformed reports fail closed.

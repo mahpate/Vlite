@@ -25,7 +25,11 @@
 //! - the reader worker ([`for_tenant`]): the tenant's newest record, checked
 //!   the same way against the create intent it names, becomes the
 //!   [`Archive`] of the reader evidence; a `set_readers` request never
-//!   supplies one.
+//!   supplies one;
+//! - the HA writer-secret materializer ([`writer_secret`], CLI
+//!   `tenant-deployment archive-target`): the same checks as the writer
+//!   worker, rendered for `secret-materialization.ps1` to compare its
+//!   writer archive-target secret against before any plan or intent.
 //!
 //! A binding is a declaration of where the tenant's archive is, never proof
 //! that it exists, that the identities may reach it, or that any secret
@@ -271,6 +275,33 @@ pub(super) fn writer(
         identities(profile, target)?;
     }
     Ok(archive)
+}
+
+/// The writer-secret consumer (`vlite-server tenant-deployment
+/// archive-target --operation <id>`): a create's own binding, re-read from
+/// the authenticated operation store and checked exactly as [`writer`]
+/// checks it against the create's retained writer profile, rendered as the
+/// facts an HA writer archive-target secret must carry. Any other kind, a
+/// create without a target, a lost, tampered or stale record, or a profile
+/// identity outside the binding refuses; it reads and writes nothing else.
+pub(super) fn writer_secret(ops: &Operations, loaded: &Loaded) -> Result<Value, ApiError> {
+    if loaded.intent.kind() != Kind::Create {
+        return Err(unbound());
+    }
+    let (target, _) = expected(&loaded.intent).ok_or_else(unbound)?;
+    let profile = aca::Profile::resolve(loaded)?;
+    let archive = writer(ops, loaded, &profile)?;
+    Ok(json!({
+        "tenant_id": archive.tenant_id,
+        "operation_id": loaded.intent.operation_id,
+        "request_digest": loaded.intent.request_digest,
+        "generation": target.generation,
+        "account": archive.account,
+        "container": archive.container,
+        "coordination_container": archive.coordination_container,
+        "prefix": archive.prefix,
+        "writer_identities": archive.writer_identities,
+    }))
 }
 
 /// The reader consumer: the tenant's newest binding, re-derived from the
@@ -576,6 +607,85 @@ pub(super) mod tests {
         let memory = Arc::new(Memory::default());
         let ops = Operations::new(memory, PREFIX);
         accept(&ops, &profile_bytes(None), Some(target(1))).unwrap();
+    }
+
+    fn secret_code(ops: &Operations, intent: &Intent) -> String {
+        let loaded = ops.load(&intent.operation_id).unwrap();
+        writer_secret(ops, &loaded).unwrap_err().code.to_string()
+    }
+
+    #[test]
+    fn the_writer_secret_view_is_the_bound_record_reread_after_a_restart() {
+        let (memory, _, intent, _) = bound();
+        let restarted = Operations::new(memory.clone(), PREFIX);
+        let loaded = restarted.load(&intent.operation_id).unwrap();
+        let view = writer_secret(&restarted, &loaded).unwrap();
+        assert_eq!(
+            view,
+            json!({
+                "tenant_id": intent.tenant_id,
+                "operation_id": intent.operation_id,
+                "request_digest": intent.request_digest,
+                "generation": 1,
+                "account": "contosoarchive",
+                "container": "sets",
+                "coordination_container": "coordination",
+                "prefix": "tenants/contoso/",
+                "writer_identities": [{
+                    "resource_id": WRITER_MI,
+                    "client_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                }],
+            })
+        );
+        // Reading writes nothing.
+        let before = memory.list("").unwrap();
+        writer_secret(&restarted, &loaded).unwrap();
+        assert_eq!(memory.list("").unwrap(), before);
+    }
+
+    #[test]
+    fn the_writer_secret_view_refuses_a_lost_tampered_or_stale_binding() {
+        let (memory, ops, intent, _) = bound();
+        memory.delete(&record(&ops, &intent, 1)).unwrap();
+        assert_eq!(secret_code(&ops, &intent), "archive_target_unbound");
+        let other = "fedcba9876543210fedcba9876543210";
+        for edit in [
+            Box::new(|v: &mut Value| v["target"]["account"] = json!("otherarchive"))
+                as Box<dyn FnOnce(&mut Value)>,
+            Box::new(|v: &mut Value| v["target"]["prefix"] = json!("tenants/other/")),
+            Box::new(|v: &mut Value| {
+                v["target"]["writer_identities"][0]["client_id"] =
+                    json!("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+            }),
+            Box::new(|v: &mut Value| v["tenant_id"] = json!(other)),
+            Box::new(|v: &mut Value| v["target"]["generation"] = json!(7)),
+            Box::new(|v: &mut Value| v["request_digest"] = json!("0".repeat(64))),
+        ] {
+            tamper(&memory, &ops, &intent, 1, edit);
+            assert_eq!(secret_code(&ops, &intent), "archive_target_mismatch");
+        }
+        tamper(&memory, &ops, &intent, 1, |v| {
+            v["schema"] = json!("other/1")
+        });
+        assert_eq!(secret_code(&ops, &intent), "operation_state_invalid");
+        let name = record(&ops, &intent, 1);
+        memory.delete(&name).unwrap();
+        memory
+            .put(&name, &expected(&intent).unwrap().1, Cond::Create)
+            .unwrap();
+        assert!(writer_secret(&ops, &ops.load(&intent.operation_id).unwrap()).is_ok());
+        tamper(&memory, &ops, &intent, 2, |v| {
+            v["target"]["generation"] = json!(2)
+        });
+        assert_eq!(secret_code(&ops, &intent), "archive_target_stale");
+    }
+
+    #[test]
+    fn the_writer_secret_view_refuses_a_create_without_a_target() {
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory, PREFIX);
+        let intent = accept(&ops, &profile_bytes(None), None).unwrap();
+        assert_eq!(secret_code(&ops, &intent), "archive_target_unbound");
     }
 
     #[test]
