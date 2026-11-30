@@ -84,43 +84,80 @@ pub(super) fn production_arm(
     }
 }
 
-/// A fresh attempt ID per invocation, so no two workers share one.
-///
-/// Inside an ACA Job execution it also carries a label,
-/// `@aca-execution:<execution>`, with the execution name ACA injects. An
-/// operator can then match a held claim (`actuator_fence_unproven` names
-/// its holder) to that execution's status and logs. The label is
-/// unattested: any process can set those variables, and the worker is not
-/// configured with its job's resource ID. So nothing may treat the label as
-/// binding the attempt to an execution, or as evidence that it stopped
-/// (OD-002). Takeover still needs `ActuatorStopped`.
-pub(super) fn attempt_id() -> Result<String, ApiError> {
-    attempt_id_from(|name| std::env::var(name).ok())
+/// The job name of `--aca-job`, an exact ACA Job resource ID
+/// `/subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.App/jobs/{job}`
+/// as `New-VLiteHaWorkerJobTemplate` renders it from the validated
+/// deployment config: the subscription and resource group are the
+/// deployment's path components (1..64 and 1..90 of
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*`, not ending in `.`), the job a lowercase
+/// ACA name of 3..32 without consecutive or trailing hyphens. The literal
+/// segments are case-sensitive. Anything else is `None`.
+pub(super) fn aca_job_name(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("/subscriptions/")?;
+    let (subscription, rest) = rest.split_once("/resourceGroups/")?;
+    let (group, job) = rest.split_once("/providers/Microsoft.App/jobs/")?;
+    let component = |value: &str, max: usize| {
+        (1..=max).contains(&value.len())
+            && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !value.ends_with('.')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    };
+    let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let job_ok = (3..=32).contains(&job.len())
+        && job.starts_with(|c: char| c.is_ascii_lowercase())
+        && job
+            .split('-')
+            .all(|part| !part.is_empty() && part.chars().all(lower_alnum));
+    (component(subscription, 64) && component(group, 90) && job_ok).then_some(job)
 }
 
-fn attempt_id_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String, ApiError> {
+/// A fresh attempt ID per invocation, so no two workers share one.
+///
+/// Run with its configured job (`job`, the name from `--aca-job`), it also
+/// carries a label, `@aca-execution:<execution>`, with the execution name
+/// ACA injects, but only when the injected job name is that configured job.
+/// An operator can then match a held claim (`actuator_fence_unproven` names
+/// its holder) to that execution's status and logs. The label is
+/// unattested: any process can set those variables and pass `--aca-job`,
+/// and the claim records nothing that binds the holder to the execution.
+/// So nothing may treat the label as binding the attempt to an execution,
+/// or as evidence that it stopped (OD-002). Takeover still needs
+/// `ActuatorStopped`.
+pub(super) fn attempt_id(job: Option<&str>) -> Result<String, ApiError> {
+    attempt_id_from(job, |name| std::env::var(name).ok())
+}
+
+fn attempt_id_from(
+    job: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, ApiError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(internal)?;
     let mut id = format!("worker-{}", hex(&bytes));
-    if let Some(execution) = execution_label(&lookup) {
+    if let Some(execution) = job.and_then(|job| execution_label(job, &lookup)) {
         id.push_str("@aca-execution:");
         id.push_str(&execution);
     }
     Ok(id)
 }
 
-/// `CONTAINER_APP_JOB_EXECUTION_NAME` when it is `<job>-<suffix>` for a
-/// well-formed `CONTAINER_APP_JOB_NAME`; anything else is no label. The
-/// shapes match the measurement gateway's `job_identity`: a job name of at
-/// most 32 characters, a lowercase alphanumeric suffix of 1..32.
-fn execution_label(lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
-    let job = lookup("CONTAINER_APP_JOB_NAME")?;
+/// `CONTAINER_APP_JOB_EXECUTION_NAME` when `CONTAINER_APP_JOB_NAME` is the
+/// configured, well-formed `job` and the execution is `<job>-<suffix>`;
+/// anything else is no label. The shapes match the measurement gateway's
+/// `job_identity`: a job name of at most 32 characters, a lowercase
+/// alphanumeric suffix of 1..32.
+fn execution_label(job: &str, lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    if lookup("CONTAINER_APP_JOB_NAME")?.as_str() != job {
+        return None;
+    }
     let execution = lookup("CONTAINER_APP_JOB_EXECUTION_NAME")?;
     let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     let job_ok = (1..=32).contains(&job.len())
         && job.starts_with(|c: char| c.is_ascii_lowercase())
         && job.chars().all(|c| lower_alnum(c) || c == '-');
-    let suffix = execution.strip_prefix(&job)?.strip_prefix('-')?;
+    let suffix = execution.strip_prefix(job)?.strip_prefix('-')?;
     (job_ok && (1..=32).contains(&suffix.len()) && suffix.chars().all(lower_alnum))
         .then_some(execution)
 }
@@ -1824,11 +1861,105 @@ mod tests {
     fn attempt_ids_are_fresh_and_bounded() {
         let none = |_: &str| None;
         let (a, b) = (
-            attempt_id_from(none).unwrap(),
-            attempt_id_from(none).unwrap(),
+            attempt_id_from(None, none).unwrap(),
+            attempt_id_from(None, none).unwrap(),
         );
         assert_ne!(a, b);
         assert!(a.starts_with("worker-") && is_hex(&a["worker-".len()..], 32));
+    }
+
+    /// `--aca-job` is an exact ACA Job resource ID; its name is returned.
+    #[test]
+    fn aca_job_ids_parse_only_the_exact_job_grammar() {
+        let name = "a".repeat(32);
+        let longest = format!(
+            "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.App/jobs/{name}",
+            "s".repeat(64),
+            "r".repeat(90)
+        );
+        for (id, job) in [
+            (
+                "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/test-worker",
+                "test-worker",
+            ),
+            (
+                "/subscriptions/00000000-0000-4000-8000-000000000001/resourceGroups/RG_1.a/providers/Microsoft.App/jobs/w0b",
+                "w0b",
+            ),
+            (longest.as_str(), name.as_str()),
+        ] {
+            assert_eq!(aca_job_name(id), Some(job), "{id}");
+        }
+        let base = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/jobs/";
+        let too_long_sub = format!(
+            "/subscriptions/{}/resourceGroups/rg/providers/Microsoft.App/jobs/test-worker",
+            "s".repeat(65)
+        );
+        let too_long_rg = format!(
+            "/subscriptions/s/resourceGroups/{}/providers/Microsoft.App/jobs/test-worker",
+            "r".repeat(91)
+        );
+        let too_long_job = format!("{base}{}", "a".repeat(33));
+        for id in [
+            "",
+            "test-worker",
+            &format!("{base}test-worker/"),
+            &format!("{base}test-worker/executions/test-worker-abc12"),
+            &format!("{base}Test-Worker"),
+            &format!("{base}test--worker"),
+            &format!("{base}test-worker-"),
+            &format!("{base}9worker"),
+            &format!("{base}ab"),
+            &format!("{base}test-worker\n"),
+            &too_long_job,
+            &too_long_sub,
+            &too_long_rg,
+            "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/test-worker",
+            "/subscriptions/s/resourceGroups/rg/providers/microsoft.app/jobs/test-worker",
+            "/subscriptions/s/resourcegroups/rg/providers/Microsoft.App/jobs/test-worker",
+            "/subscriptions//resourceGroups/rg/providers/Microsoft.App/jobs/test-worker",
+            "/subscriptions/s/resourceGroups/rg./providers/Microsoft.App/jobs/test-worker",
+            "/subscriptions/-s/resourceGroups/rg/providers/Microsoft.App/jobs/test-worker",
+            "/subscriptions/s s/resourceGroups/rg/providers/Microsoft.App/jobs/test-worker",
+            "subscriptions/s/resourceGroups/rg/providers/Microsoft.App/jobs/test-worker",
+        ] {
+            assert_eq!(aca_job_name(id), None, "{id:?}");
+        }
+    }
+
+    /// The label needs the configured job: with none, or with an injected
+    /// job name that is not the configured one, the ID stays unlabelled
+    /// even for a well-formed execution.
+    #[test]
+    fn attempt_ids_label_only_executions_of_the_configured_job() {
+        let env = |name: &str| match name {
+            "CONTAINER_APP_JOB_NAME" => Some("vlite-worker".to_owned()),
+            "CONTAINER_APP_JOB_EXECUTION_NAME" => Some("vlite-worker-abc12".to_owned()),
+            _ => None,
+        };
+        for job in [
+            None,
+            Some("other-worker"),
+            Some("vlite-worke"),
+            Some("vlite-worker-abc12"),
+        ] {
+            let id = attempt_id_from(job, env).unwrap();
+            assert!(!id.contains('@'), "{job:?}: {id}");
+        }
+        assert!(
+            attempt_id_from(Some("vlite-worker"), env)
+                .unwrap()
+                .ends_with("@aca-execution:vlite-worker-abc12")
+        );
+        // The configured job and the execution agree, the injected job name
+        // does not.
+        let other = |name: &str| match name {
+            "CONTAINER_APP_JOB_NAME" => Some("other-worker".to_owned()),
+            "CONTAINER_APP_JOB_EXECUTION_NAME" => Some("vlite-worker-abc12".to_owned()),
+            _ => None,
+        };
+        let id = attempt_id_from(Some("vlite-worker"), other).unwrap();
+        assert!(!id.contains('@'), "{id}");
     }
 
     /// The ACA execution label is appended only for a well-formed
@@ -1843,7 +1974,11 @@ mod tests {
                 _ => None,
             }
         };
-        let labelled = attempt_id_from(env("vlite-worker", "vlite-worker-abc12")).unwrap();
+        let labelled = attempt_id_from(
+            Some("vlite-worker"),
+            env("vlite-worker", "vlite-worker-abc12"),
+        )
+        .unwrap();
         let (random, label) = labelled.split_once('@').unwrap();
         assert!(random.starts_with("worker-") && is_hex(&random["worker-".len()..], 32));
         assert_eq!(label, "aca-execution:vlite-worker-abc12");
@@ -1854,7 +1989,7 @@ mod tests {
             "CONTAINER_APP_JOB_EXECUTION_NAME" => Some(longest.clone()),
             _ => None,
         };
-        let id = attempt_id_from(lookup).unwrap();
+        let id = attempt_id_from(Some(&job), lookup).unwrap();
         assert!(id.ends_with(&longest) && id.len() <= 128, "{}", id.len());
         for (job, execution) in [
             ("vlite-worker", "other-job-abc12"),
@@ -1867,11 +2002,15 @@ mod tests {
             ("9job", "9job-abc12"),
             ("", "-abc12"),
         ] {
-            let id = attempt_id_from(env(job, execution)).unwrap();
+            let id = attempt_id_from(Some(job), env(job, execution)).unwrap();
             assert!(!id.contains('@'), "{job:?} {execution:?}: {id}");
         }
         let half = |name: &str| (name == "CONTAINER_APP_JOB_NAME").then(|| "vlite-worker".into());
-        assert!(!attempt_id_from(half).unwrap().contains('@'));
+        assert!(
+            !attempt_id_from(Some("vlite-worker"), half)
+                .unwrap()
+                .contains('@')
+        );
     }
 
     /// A labelled attempt is still just an attempt: a different labelled
@@ -1885,7 +2024,11 @@ mod tests {
             "CONTAINER_APP_JOB_EXECUTION_NAME" => Some("vlite-worker-abc12".to_owned()),
             _ => None,
         };
-        let (holder, next) = (attempt_id_from(env).unwrap(), attempt_id_from(env).unwrap());
+        let job = Some("vlite-worker");
+        let (holder, next) = (
+            attempt_id_from(job, env).unwrap(),
+            attempt_id_from(job, env).unwrap(),
+        );
         w.ops.claim(&id, &holder, None).unwrap();
         let arm = FakeArm::default();
         let done = w.work(&full(), &arm, Some(&id), &next).unwrap().unwrap();

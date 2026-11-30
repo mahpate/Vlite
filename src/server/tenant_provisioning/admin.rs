@@ -1271,7 +1271,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | work [--operation <id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1527,10 +1527,25 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     match kind {
         Some(Kind::Create) => allowed.push("--request-file"),
         Some(_) => allowed.extend(["--request-file", "--tenant"]),
-        None if verb == "status" || verb == "work" => allowed.push("--operation"),
+        None if verb == "status" => allowed.push("--operation"),
+        None if verb == "work" => allowed.extend(["--operation", "--aca-job"]),
         None => allowed.extend(["--operation", "--request-file"]),
     }
     let mut values = flags(rest, &allowed, USAGE)?;
+    // OD-002: the worker's own ACA Job, rendered from the validated
+    // deployment config; checked before any file, lock or store is touched.
+    let aca_job = values
+        .remove("--aca-job")
+        .map(|value| utf8("--aca-job", value))
+        .transpose()?;
+    let aca_job = match aca_job.as_deref() {
+        None => None,
+        Some(id) => Some(super::worker::aca_job_name(id).ok_or_else(|| {
+            "invalid_arguments: --aca-job must be an ACA Job resource ID \
+             /subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>"
+                .to_owned()
+        })?),
+    };
     let mut required = |name: &str| {
         values
             .remove(name)
@@ -1559,7 +1574,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
                 .remove("--operation")
                 .map(|value| utf8("--operation", value))
                 .transpose()?,
-            attempt: super::worker::attempt_id()
+            attempt: super::worker::attempt_id(aca_job)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?,
             client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
                 .map_err(|error| error.to_string())?,
@@ -4097,6 +4112,35 @@ mod tests {
         assert!(error.starts_with("invalid_arguments"), "{error}");
     }
 
+    const JOB: &str =
+        "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/test-worker";
+
+    /// OD-002: a malformed `--aca-job` is refused before the target file,
+    /// the admin directory or the store is touched.
+    #[test]
+    fn cli_work_refuses_a_malformed_aca_job_before_anything() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        for job in [
+            "test-worker",
+            "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/Test-Worker",
+            "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/test-worker/executions/test-worker-abc12",
+        ] {
+            let error = tenant_deployment_command(&args(&[
+                "work",
+                "--aca-job",
+                job,
+                "--target-file",
+                "missing-target.json",
+                "--object",
+                "control/state.json",
+                "--admin-dir",
+                "missing-admin",
+            ]))
+            .unwrap_err();
+            assert!(error.starts_with("invalid_arguments: --aca-job"), "{error}");
+        }
+    }
+
     /// ITEM-022: `work` takes only an optional `--operation` beside the
     /// store flags, and holds the admin directory like every verb.
     #[test]
@@ -4106,12 +4150,14 @@ mod tests {
             &["work", "--request-file", "x"][..],
             &["work", "--tenant", "t"],
             &["work", "--operation"],
+            &["work", "--aca-job"],
             &["work"],
+            &["status", "--aca-job", JOB],
         ] {
             let error = tenant_deployment_command(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
-        assert!(USAGE.contains("| work [--operation <id>] |"));
+        assert!(USAGE.contains("| work [--operation <id>] [--aca-job <job resource id>] |"));
         let directory = tempfile::tempdir().unwrap();
         let (config, value) = runtime_files(directory.path());
         let admin = directory.path().join("admin");
@@ -4138,6 +4184,10 @@ mod tests {
             "--shared-key-file",
             value["shared_key_file"].as_str().unwrap(),
         ]);
+        let error = tenant_deployment_command(&args(&work)).unwrap_err();
+        assert!(error.starts_with("operation_not_found"), "{error}");
+        // A well-formed `--aca-job` changes nothing else.
+        work.extend(["--aca-job", JOB]);
         let error = tenant_deployment_command(&args(&work)).unwrap_err();
         assert!(error.starts_with("operation_not_found"), "{error}");
     }

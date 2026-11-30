@@ -789,7 +789,7 @@ vlite-server tenant-deployment create --request-file req.json \
 vlite-server tenant-deployment <readers|retire> --tenant <id> --request-file req.json \
   --target-file target.json --object gateway/control-state.json --admin-dir /data/admin
 vlite-server tenant-deployment status --operation <id> --target-file ... --object ... --admin-dir ...
-vlite-server tenant-deployment work [--operation <id>] --target-file ... --object ... --admin-dir ...
+vlite-server tenant-deployment work [--operation <id>] [--aca-job <job resource id>] --target-file ... --object ... --admin-dir ...
 vlite-server tenant-deployment <resume|cancel> --operation <id> --request-file action.json \
   --target-file ... --object ... --admin-dir ...
 ```
@@ -1027,9 +1027,17 @@ or budget proof exists (OD-002, OD-006).
 This section explains what it does and what each result means.
 
 ```sh
-vlite-server tenant-deployment work [--operation <id>] \
+vlite-server tenant-deployment work [--operation <id>] [--aca-job <job resource id>] \
   --target-file target.json --object gateway/control-state.json --admin-dir /data/admin
 ```
+
+The worker Job template passes `--aca-job`, its own exact resource ID
+(`/subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>`;
+a malformed value is `invalid_arguments` before anything is read). Only with
+it, and only when ACA's injected job name is that job, does the attempt ID
+carry an `@aca-execution:<execution>` label that helps an operator find the
+holding execution. The label is not evidence: a claim held by another
+attempt is still refused `actuator_fence_unproven` (OD-002).
 
 It takes the same `--target-file`, `--object`, `--admin-dir` and optional
 `--shared-key-file` flags and the same admin-directory lock as the other verbs

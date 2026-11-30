@@ -774,6 +774,17 @@ function New-VLiteHaWorkerJobTemplate {
     foreach ($key in @('Environment', 'GatewayName', 'WriterName', 'ReaderName')) {
         if ($name -ceq $Config[$key]) { throw 'Config.WorkerJobName must differ from the environment and every serving app name.' }
     }
+    # OD-002: the worker's own Job resource ID, passed as --aca-job so the
+    # worker labels only executions of this job (an operator aid, never
+    # takeover evidence). Checked with the server's exact grammar.
+    foreach ($part in @(@('SubscriptionId', 64), @('ResourceGroup', 90))) {
+        $value = $Config[$part[0]]
+        if ($value -isnot [string] -or $value.Length -gt $part[1] -or
+            $value -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or $value.EndsWith('.')) {
+            throw "Config.$($part[0]) cannot form the worker Job resource ID."
+        }
+    }
+    $jobId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/jobs/$name"
     $identity = $Config.WorkerIdentityId
     if ($identity -isnot [string] -or
         $identity -inotmatch '^/subscriptions/[^/\s]+/resourceGroups/[^/\s]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/\s]+\z') {
@@ -857,7 +868,7 @@ function New-VLiteHaWorkerJobTemplate {
                     image = $Config.Image
                     command = @('/usr/local/bin/vlite-server')
                     args = @('tenant-deployment', 'work', '--target-file', $Config.ControlTargetFile,
-                        '--object', $Config.ControlObject, '--admin-dir', '/data')
+                        '--object', $Config.ControlObject, '--admin-dir', '/data', '--aca-job', $jobId)
                     env = @()
                     resources = @{ cpu = [double]$Config.WorkerCpu; memory = $Config.WorkerMemory }
                     volumeMounts = @(

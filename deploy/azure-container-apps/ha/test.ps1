@@ -723,11 +723,12 @@ $jobContainer = $jobContainers[0]
 Assert ($jobContainers.Count -eq 1 -and $jobContainer.image -ceq $config.Image -and
     ($jobContainer.command -join ' ') -ceq '/usr/local/bin/vlite-server') 'Worker image/command differs.'
 Assert (($jobContainer.args -join ' ') -ceq
-    'tenant-deployment work --target-file /run/vlite/control-target.json --object control.json --admin-dir /data') 'Worker invocation changed.'
+    ('tenant-deployment work --target-file /run/vlite/control-target.json --object control.json --admin-dir /data ' +
+    '--aca-job /subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/test-worker')) 'Worker invocation changed.'
 Assert ($jobContainer.env.Count -eq 0 -and -not $jobContainer.ContainsKey('probes')) 'Worker has environment variables or serving probes.'
 Assert ($jobContainer.resources.cpu -eq 0.25 -and $jobContainer.resources.memory -ceq '0.5Gi') 'Worker resources differ.'
 $adminSource = Get-Content -Raw -LiteralPath (Get-RustSource @('src', 'server', 'tenant_provisioning', 'admin.rs'))
-Assert ($adminSource.Contains('| work [--operation <id>] |') -and
+Assert ($adminSource.Contains('| work [--operation <id>] [--aca-job <job resource id>] |') -and
     $adminSource.Contains('--target-file <file> --object <name> --admin-dir <dir>')) 'Worker Job invokes a CLI the server does not parse.'
 Assert ((@($jobConfig.secrets.name) -join ',') -ceq 'control-target-g7') 'Worker secret allowlist differs.'
 $jobVolumes = @($jobProps.template.volumes)
@@ -795,6 +796,11 @@ foreach ($key in @('WorkerJobName', 'WorkerIdentityId', 'WorkerCpu', 'WorkerMemo
     $bad = $workerConfig.Clone(); $bad.Remove($key)
     Assert-Throws { New-VLiteHaWorkerJobTemplate $bad $environmentId (New-WorkerSecrets) } 'is required'
 }
+# The rendered --aca-job must satisfy the server's exact grammar.
+$longGroup = $workerConfig.Clone(); $longGroup.ResourceGroup = 'r' * 91
+Assert-Throws {
+    New-VLiteHaWorkerJobTemplate $longGroup "/subscriptions/test-sub/resourceGroups/$('r' * 91)/providers/Microsoft.App/managedEnvironments/test-ha-env" (New-WorkerSecrets)
+} 'worker Job resource ID'
 $timed = $workerConfig.Clone(); $timed.WorkerReplicaTimeoutSeconds = 600
 Assert ((New-VLiteHaWorkerJobTemplate $timed $environmentId (New-WorkerSecrets)).properties.configuration.replicaTimeout -eq 600) 'Worker replica timeout ignored.'
 Assert-Throws {
