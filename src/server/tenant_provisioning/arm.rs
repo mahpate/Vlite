@@ -5,37 +5,51 @@
 //! preflight proofs yet (OD-006), so no production path reaches it.
 //!
 //! Safety, in the order the checks run:
-//! - only a mapped, non-singleton container app is ever written, deleted
-//!   or stopped, and a write sends exactly the profile body whose digest
-//!   the driver asked for, plus the owner tag; all of this is checked
-//!   before any request;
-//! - a create never adopts: a resource found by the pre-check refuses it,
-//!   and the PUT also asks `If-None-Match: *` (best effort only: the
-//!   provider does not document it); an update, delete or stop needs our
-//!   owner tag on the live resource;
+//! - every new call is refused before any token or request, so this
+//!   adapter sends only GETs (token, reads and polls of persisted handles).
+//!   The local checks still run first, in order: a mapped, non-singleton
+//!   container app (an app listed stop-only, with no body, may only be
+//!   stopped), and for a create or update exactly the profile body whose
+//!   digest the driver asked for, plus the owner tag;
+//! - a new create is refused (`create_primitive_unproven`) after these
+//!   local checks and before any token or request: a live test found ACA
+//!   updated an existing app despite `If-None-Match: *`, so a pre-read 404
+//!   followed by a PUT is not create-only. Create handles persisted earlier
+//!   still poll;
+//! - a new update is likewise refused (`update_fence_unproven`) after the
+//!   local checks and before any token or request: no conditional update
+//!   (If-Match/ETag) is proven for ACA, so a replacement between the
+//!   owner-check GET and the PUT would be overwritten and tagged ours,
+//!   and readback could not detect it. Update handles persisted earlier
+//!   still poll;
+//! - a new delete or stop is likewise refused (`delete_fence_unproven`,
+//!   `stop_fence_unproven`) before any token or request: no ownership fence
+//!   binding the owner-check GET to the DELETE or the revision
+//!   deactivations is proven for ACA (the REST references document no
+//!   conditional headers for them, which proves nothing either way), so a
+//!   replacement in between could be deleted or stopped. Delete and stop
+//!   handles persisted earlier still poll, read-only;
 //! - the managed identity token for `https://management.azure.com/` goes
 //!   only to URLs under the configured base; redirects are not followed, a
-//!   monitor or next-page URL elsewhere is never called and a mutating
-//!   request is never retried;
+//!   monitor or next-page URL elsewhere is never called;
 //! - a revision inventory holds only the app's own revisions, read along
 //!   its own list: a listed name or ID of another resource, or a next page
-//!   off that list, leaves it incomplete, so it proves no stop and nothing
-//!   listed is deactivated;
+//!   off that list, leaves it incomplete, so it proves no stop;
 //! - [`ArmError::Refused`] means nothing mutating took effect; anything
 //!   uncertain is [`ArmError::Unknown`].
 //!
 //! Operation handles are self-contained (a restart resumes from the string
 //! alone); [`Handle`] documents their grammar.
-use super::aca::{Arm, ArmError, Call, OWNER_TAG, Observed, Poll, Revision, Revisions, Verb};
+use super::aca::{self, Arm, ArmError, Call, OWNER_TAG, Observed, Poll, Revision, Revisions, Verb};
 use super::resource_id::{self, Type};
 use super::{digest, invalid, is_hex, text};
 use crate::server::ApiError;
 use crate::server::cloud_backup::azure::{self, IdentitySource, ManagementCredential};
+use reqwest::Url;
 use reqwest::blocking::Client;
-use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,9 +87,6 @@ const STOP_FAILED: &str = "stop-failed:";
 const AT: char = '@';
 /// The length of a configuration digest (SHA-256 hex).
 const DIGEST_LEN: usize = 64;
-/// The code a throttled (429) request is refused with.
-const THROTTLED: &str = "TooManyRequests";
-
 /// The Resource Manager adapter: the desired profile body of every resource
 /// it may address, a managed identity for the management audience, and the
 /// endpoint its token may go to.
@@ -83,6 +94,9 @@ pub(super) struct ArmClient {
     base: Url,
     /// Desired bodies by ASCII-lowercased resource ID.
     bodies: BTreeMap<String, Value>,
+    /// ASCII-lowercased container app IDs that may only be stopped, with no
+    /// body ([`Self::with_stop_only`]); disjoint from `bodies`.
+    stop_only: BTreeSet<String>,
     credential: ManagementCredential,
     http: Client,
     clock: Clock,
@@ -90,11 +104,30 @@ pub(super) struct ArmClient {
 
 impl ArmClient {
     /// The adapter for the public-cloud endpoint ([`BASE`]).
+    ///
+    /// The reader delivery slice: refused (`reader_secret_source_unproven`)
+    /// for any body declaring an ACA Secret volume, whether the reader
+    /// layout's projections ([`aca::reader_delivery`]) or a malformed or
+    /// other one ([`aca::secret_volume`]), so a parse mismatch can never
+    /// skip this gate. Its PUT carries no
+    /// `configuration.secrets` and no authorized source materializes or
+    /// binds that secret generation, so a live dispatch could only run
+    /// against secrets of unknown origin and content. Building fails before
+    /// any claim, token or request. No writer profile declares a Secret
+    /// volume (writers use their environment storage share).
     pub(super) fn new(
         bodies: BTreeMap<String, Value>,
         identity: IdentitySource,
         client_id: Option<String>,
     ) -> Result<Self, ApiError> {
+        if bodies.values().any(|body| {
+            aca::secret_volume(body) || matches!(aca::reader_delivery(body), Ok(Some(_)))
+        }) {
+            return Err(super::conflict(
+                "reader_secret_source_unproven",
+                "no authorized source materializes a reader's declared secret generation",
+            ));
+        }
         Self::with_base(BASE, bodies, identity, client_id, false)
     }
 
@@ -129,11 +162,43 @@ impl ArmClient {
         Ok(Self {
             base,
             bodies: keyed,
+            stop_only: BTreeSet::new(),
             // Its token client bypasses any proxy on purpose: IMDS is link-local.
             credential: ManagementCredential::new(identity, client_id)?,
             http: azure::client(no_proxy)?,
             clock: Clock::default(),
         })
+    }
+
+    /// ITEM-013 prerequisite (offline): also lets this adapter stop each of
+    /// `ids`, and only stop them, with no profile body. A Stop sends no body,
+    /// so it needs none. A new stop is still refused (`stop_fence_unproven`,
+    /// see [`Self::refusal`]); a stop handle persisted earlier still polls,
+    /// proven only by our owner tag and a complete inactive revision
+    /// inventory. Each ID must be a
+    /// well-formed, non-singleton container app ID that is not also mapped,
+    /// and appear once (IDs compare ASCII case-insensitively). This proves
+    /// nothing about ACA stop semantics, and no production caller passes
+    /// any ID yet.
+    pub(super) fn with_stop_only(
+        mut self,
+        ids: impl IntoIterator<Item = String>,
+    ) -> Result<Self, ApiError> {
+        for id in ids {
+            let app = resource_id::parse(&id).is_some_and(|(kind, name)| {
+                kind == Type::ContainerApp && !resource_id::singleton(name)
+            });
+            if !app {
+                return Err(invalid(
+                    "a stop-only ID must be a non-singleton container app",
+                ));
+            }
+            let key = id.to_ascii_lowercase();
+            if self.bodies.contains_key(&key) || !self.stop_only.insert(key) {
+                return Err(invalid("a stop-only ID is mapped or listed twice"));
+            }
+        }
+        Ok(self)
     }
 
     /// Whether `url` is under the base: same scheme, host and port, no
@@ -177,61 +242,23 @@ impl ArmClient {
         self.credential.authorization().ok()
     }
 
-    /// One request with the token, only ever to a URL under the base; no
+    /// One GET with the token, only ever to a URL under the base; no
     /// redirect is followed and nothing is retried. `None` when no response
-    /// arrived.
-    fn send(
-        &self,
-        method: Method,
-        url: &Url,
-        token: &str,
-        headers: &[(&str, &str)],
-        body: Option<Vec<u8>>,
-    ) -> Option<Reply> {
-        self.send_during(method, url, token, headers, body, None)
-    }
-
-    fn send_during(
-        &self,
-        method: Method,
-        url: &Url,
-        token: &str,
-        headers: &[(&str, &str)],
-        body: Option<Vec<u8>>,
-        observation: Option<&Observation>,
-    ) -> Option<Reply> {
+    /// arrived. The adapter sends nothing else: every new mutation is
+    /// refused ([`Self::refusal`]).
+    fn fetch(&self, url: &Url, token: &str, observation: Option<&Observation>) -> Option<Reply> {
         if !self.under(url) {
             return None;
         }
-        let mut request = self
-            .http
-            .request(method, url.clone())
-            .header("authorization", token);
+        let mut request = self.http.get(url.clone()).header("authorization", token);
         if let Some(observation) = observation {
             // Per-request timeout overrides the client's 120-second limit;
             // shorten that limit for expiry, never lengthen it.
             request = request.timeout(observation.remaining().ok()?.min(Duration::from_secs(120)));
         }
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        if let Some(body) = body {
-            request = request.body(body);
-        }
         let response = request.send().ok()?;
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        let async_operation = header("azure-asyncoperation");
-        let location = header("location");
         let reply = Reply {
             status: response.status().as_u16(),
-            async_operation,
-            location,
             body: azure::read_limited(response, BODY_MAX).ok(),
         };
         if let Some(observation) = observation {
@@ -254,14 +281,7 @@ impl ArmClient {
     ) -> Result<Option<Value>, String> {
         let api = observation.map_or(API_VERSION, |context| context.envelope.api.as_str());
         let reply = self
-            .send_during(
-                Method::GET,
-                &self.url_version(id, "", api),
-                token,
-                &[],
-                None,
-                observation,
-            )
+            .fetch(&self.url_version(id, "", api), token, observation)
             .ok_or("unavailable")?;
         match reply.status {
             404 => Ok(None),
@@ -270,115 +290,52 @@ impl ArmClient {
         }
     }
 
-    /// The local checks of a call, before any request: a valid, mapped,
-    /// non-singleton container app and, for a write, the profile body the
-    /// driver's digest names, with our owner tag.
-    fn plan(&self, call: &Call) -> Result<Plan, ArmError> {
-        let (kind, name) =
-            resource_id::parse(&call.resource).ok_or_else(|| refused("resource_id_invalid"))?;
+    /// Why a new call is refused, before any token or request. The local
+    /// checks come first, with their own codes: a valid, mapped (or, for a
+    /// Stop only, stop-only), non-singleton container app and, for a write,
+    /// the profile body the driver's digest names, with our owner tag. Every
+    /// call that passes them is then refused, as no server-enforced
+    /// primitive is proven for it: no create-only primitive, no conditional
+    /// update (If-Match/ETag), and nothing binding the owner-check GET to a
+    /// DELETE or to the revision deactivations (the ACA REST references
+    /// document no conditional header for either; that proves nothing
+    /// either way). Between such a GET and the mutation a replacement could
+    /// be overwritten, deleted or stopped, and readback could not tell.
+    fn refusal(&self, call: &Call) -> ArmError {
+        let (kind, name) = match resource_id::parse(&call.resource) {
+            Some(parsed) => parsed,
+            None => return refused("resource_id_invalid"),
+        };
         if resource_id::singleton(name) {
-            return Err(refused("singleton_refused"));
+            return refused("singleton_refused");
         }
         if kind != Type::ContainerApp {
-            return Err(refused("resource_type_unsupported"));
+            return refused("resource_type_unsupported");
         }
-        let body = self
-            .body(&call.resource)
-            .ok_or_else(|| refused("resource_unmapped"))?;
+        let Some(body) = self.body(&call.resource) else {
+            return match call.verb {
+                Verb::Stop if self.stop_only.contains(&call.resource.to_ascii_lowercase()) => {
+                    refused("stop_fence_unproven")
+                }
+                _ => refused("resource_unmapped"),
+            };
+        };
         let sendable = |config_digest: &str| {
             if digest::config_digest(body) == config_digest {
-                tagged(body, &call.owner)
+                tagged(body, &call.owner).err()
             } else {
-                Err(refused("config_digest_mismatch"))
+                Some(refused("config_digest_mismatch"))
             }
         };
-        Ok(match &call.verb {
-            Verb::Put { config_digest } => Plan::Create(sendable(config_digest)?),
+        match &call.verb {
+            Verb::Put { config_digest } => {
+                sendable(config_digest).unwrap_or_else(|| refused("create_primitive_unproven"))
+            }
             Verb::Update { config_digest } => {
-                Plan::Update(sendable(config_digest)?, config_digest.clone())
+                sendable(config_digest).unwrap_or_else(|| refused("update_fence_unproven"))
             }
-            Verb::Delete => Plan::Delete,
-            Verb::Stop => Plan::Stop,
-        })
-    }
-
-    /// PUT the tagged profile body, watched by `fallback` (`resource:` for a
-    /// create, `update:` for an update). A create also sends
-    /// `If-None-Match: *`, which the provider does not document: the
-    /// pre-check is what refuses an existing app.
-    ///
-    /// A PUT whose outcome is unknown may have taken effect, so it is
-    /// pollable as `fallback` alone: that readback settles only on a live
-    /// resource, and the driver still requires our owner tag and the exact
-    /// configuration before it reports one created, so nothing is adopted.
-    fn write(
-        &self,
-        id: &str,
-        token: &str,
-        body: Vec<u8>,
-        fallback: Handle,
-        envelope: &Envelope,
-    ) -> Result<String, ArmError> {
-        let create = matches!(fallback, Handle::Resource(..));
-        let headers = [("content-type", "application/json"), ("if-none-match", "*")];
-        let headers = if create { &headers[..] } else { &headers[..1] };
-        let url = self.url(id, "");
-        match accepted(self.send(Method::PUT, &url, token, headers, Some(body))) {
-            Ok(reply) => self.monitor(&reply, fallback, envelope),
-            Err(ArmError::Unknown) => envelope.with_operation(&fallback),
-            Err(refused) => Err(refused),
-        }
-    }
-
-    /// DELETE; an app ARM reports gone at once, or whose DELETE may have
-    /// taken effect, is `absent:`, still verified by polling.
-    fn delete(&self, id: &str, token: &str, envelope: &Envelope) -> Result<String, ArmError> {
-        let absent = Handle::Absent(id);
-        let reply = self.send(Method::DELETE, &self.url(id, ""), token, &[], None);
-        if reply.as_ref().is_some_and(|reply| reply.status == 404) {
-            return envelope.with_operation(&absent);
-        }
-        match accepted(reply) {
-            Ok(reply) if reply.status == 202 => self.monitor(&reply, absent, envelope),
-            Ok(_) | Err(ArmError::Unknown) => envelope.with_operation(&absent),
-            Err(refused) => Err(refused),
-        }
-    }
-
-    /// Deactivates every revision flagged active in a complete inventory of
-    /// the app `found`, attempting each one whatever became of the others
-    /// (a deactivation is idempotent and the app is ours). Refused only when
-    /// a deactivation was refused and none may have taken effect;
-    /// `stop-failed:` (a terminal failure) when one was refused after
-    /// another may have; otherwise `stop:`, polled until none is active.
-    fn stop(
-        &self,
-        id: &str,
-        token: &str,
-        found: &Value,
-        envelope: &Envelope,
-    ) -> Result<String, ArmError> {
-        let revisions = self
-            .inventory(id, token, found)
-            .ok_or_else(|| refused("revision_inventory_incomplete"))?;
-        let mut effect = false;
-        let mut refusal = None;
-        for (revision, flagged) in revisions {
-            if !flagged {
-                continue;
-            }
-            let url = self.url(id, &format!("/revisions/{}/deactivate", revision.name));
-            match accepted(self.send(Method::POST, &url, token, &[], Some(Vec::new()))) {
-                Ok(_) | Err(ArmError::Unknown) => effect = true,
-                Err(ArmError::Refused(code)) => {
-                    refusal.get_or_insert(code);
-                }
-            }
-        }
-        match (effect, refusal) {
-            (false, Some(code)) => Err(ArmError::Refused(code)),
-            (true, Some(code)) => envelope.with_operation(&Handle::StopFailed(id, &code)),
-            (_, None) => envelope.with_operation(&Handle::Stop(id)),
+            Verb::Delete => refused("delete_fence_unproven"),
+            Verb::Stop => refused("stop_fence_unproven"),
         }
     }
 
@@ -387,7 +344,7 @@ impl ArmClient {
     /// well-formed revision of this app (see [`revision`]). Next pages are
     /// followed only along this app's own list ([`Self::continuation`]),
     /// for at most [`MAX_PAGES`] pages.
-    fn inventory(&self, id: &str, token: &str, app: &Value) -> Option<Vec<(Revision, bool)>> {
+    fn inventory(&self, id: &str, token: &str, app: &Value) -> Option<Vec<Listed>> {
         self.inventory_during(id, token, app, None)
     }
 
@@ -397,39 +354,39 @@ impl ArmClient {
         token: &str,
         app: &Value,
         observation: Option<&Observation>,
-    ) -> Option<Vec<(Revision, bool)>> {
+    ) -> Option<Vec<Listed>> {
         let (_, own) = resource_id::parse(id)?;
         // App names never contain `--`, so no other app's revision has this prefix.
         let prefix = format!("{own}--");
         let body = self.body(id);
         let mut shadow = app.clone();
-        let mut revisions: Vec<(Revision, bool)> = Vec::new();
+        let mut revisions: Vec<Listed> = Vec::new();
         let api = observation.map_or(API_VERSION, |context| context.envelope.api.as_str());
         let mut next = Some(self.url_version(id, "/revisions", api));
         for _ in 0..MAX_PAGES {
             let Some(url) = next.take() else {
                 break;
             };
-            let reply = self.send_during(Method::GET, &url, token, &[], None, observation)?;
+            let reply = self.fetch(&url, token, observation)?;
             if reply.status != 200 {
                 return None;
             }
             let page = reply.json()?;
             for item in page.get("value")?.as_array()? {
-                let listed = revision(item, id, &prefix, &mut shadow, body)?;
-                let name = &listed.0.name;
+                let (listed, flagged) = revision(item, id, &prefix, &mut shadow, body)?;
+                let name = &listed.name;
                 if revisions
                     .iter()
-                    .any(|(seen, _)| seen.name.eq_ignore_ascii_case(name))
+                    .any(|(seen, ..)| seen.name.eq_ignore_ascii_case(name))
                 {
                     return None;
                 }
-                revisions.push(listed);
+                revisions.push((listed, flagged, aca::storage_drift(body, item)));
             }
             next = match page.get("nextLink") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(link)) if link.is_empty() => None,
-                Some(Value::String(link)) => Some(self.continuation(id, link)?),
+                Some(Value::String(link)) => Some(self.continuation(id, link, api)?),
                 Some(_) => return None,
             };
         }
@@ -438,20 +395,33 @@ impl ArmClient {
 
     /// A next-page `link` of the revision list of `id`, `None` unless it is
     /// under the base, on exactly that list's path (ARM IDs compare ASCII
-    /// case-insensitively) and asks exactly [`API_VERSION`] once, with no
-    /// `$filter` (we never send one, and it would hide revisions). Any other
-    /// query, such as a skip token, is the provider's own.
-    fn continuation(&self, id: &str, link: &str) -> Option<Url> {
-        let url = Url::parse(link).ok()?;
-        let pairs = || url.query_pairs();
-        let versions: Vec<_> = pairs()
+    /// case-insensitively) and asks the current request's API version once,
+    /// with no `$filter` (we never send one, and it would hide revisions).
+    /// If ARM omits `api-version`, pin the current version before requesting
+    /// the link. Any other query, such as a skip token, is the provider's own.
+    fn continuation(&self, id: &str, link: &str, api: &str) -> Option<Url> {
+        let mut url = Url::parse(link).ok()?;
+        let versions: Vec<_> = url
+            .query_pairs()
             .filter(|(key, _)| key.eq_ignore_ascii_case("api-version"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
+        match versions.as_slice() {
+            [] => {
+                url.query_pairs_mut().append_pair("api-version", api);
+            }
+            [(_, version)] if version == api => {}
+            _ => return None,
+        }
+        let pairs = || url.query_pairs();
         let bound = self.under(&url)
             && url
                 .path()
                 .eq_ignore_ascii_case(self.url(id, "/revisions").path())
-            && matches!(versions.as_slice(), [(_, version)] if version == API_VERSION)
+            && pairs()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("api-version"))
+                .count()
+                == 1
             && !pairs().any(|(key, _)| key.eq_ignore_ascii_case("$filter"));
         bound.then_some(url)
     }
@@ -500,31 +470,6 @@ impl ArmClient {
         }
     }
 
-    /// The handle to watch an accepted request by: its
-    /// `Azure-AsyncOperation`, else its `Location`, when under the base and
-    /// short enough to persist with `fallback`; else `fallback` alone.
-    fn monitor(
-        &self,
-        reply: &Reply,
-        fallback: Handle,
-        envelope: &Envelope,
-    ) -> Result<String, ArmError> {
-        let fallback = Box::new(fallback);
-        let watched = |url: &Option<String>| {
-            Url::parse(url.as_deref()?)
-                .ok()
-                .filter(|url| self.under(url))
-        };
-        [
-            watched(&reply.async_operation).map(|url| Handle::Async(url, fallback.clone())),
-            watched(&reply.location).map(|url| Handle::Location(url, fallback.clone())),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(|handle| envelope.with_operation(&handle).ok())
-        .map_or_else(|| envelope.with_operation(&fallback), Ok)
-    }
-
     /// Polls `handle`. A monitor that no longer answers definitively (a
     /// Location reply other than 2xx or a coded 400/409/422, an
     /// Azure-AsyncOperation reply other than 200) is replaced by its
@@ -536,8 +481,7 @@ impl ArmClient {
         observation: &Observation,
     ) -> Result<Poll, ArmError> {
         observation.remaining()?;
-        let fetch =
-            |url: &Url| self.send_during(Method::GET, url, token, &[], None, Some(observation));
+        let fetch = |url: &Url| self.fetch(url, token, Some(observation));
         let get = |id: &str| self.get_during(id, token, Some(observation));
         let completed = |poll, fallback: &Handle| match poll {
             Poll::Succeeded if matches!(fallback, Handle::Absent(_)) => {
@@ -607,7 +551,7 @@ impl ArmClient {
                     let revisions = self
                         .inventory_during(id, token, &found, Some(observation))
                         .ok_or(ArmError::Unknown)?;
-                    Ok(if revisions.iter().any(|(revision, _)| revision.active) {
+                    Ok(if revisions.iter().any(|(revision, ..)| revision.active) {
                         Poll::Running
                     } else {
                         Poll::Succeeded
@@ -621,71 +565,38 @@ impl ArmClient {
 }
 
 impl Arm for ArmClient {
+    /// Never: no server-enforced create-only primitive is proven for ACA
+    /// (`arm19a`), and [`Self::refusal`] refuses any new create regardless.
+    fn dispatches_new_creates(&self) -> bool {
+        false
+    }
+
+    /// Never: no server-enforced conditional update (If-Match/ETag) is
+    /// proven for ACA, and [`Self::refusal`] refuses any new update regardless.
+    /// Update handles persisted earlier still poll.
+    fn dispatches_new_updates(&self) -> bool {
+        false
+    }
+
+    /// Never: no server-enforced ownership fence binding the owner-check
+    /// GET to the DELETE is proven for ACA, and [`Self::refusal`] refuses any
+    /// new delete regardless. Delete handles persisted earlier still poll.
+    fn dispatches_new_deletes(&self) -> bool {
+        false
+    }
+
+    /// Never: no server-enforced ownership fence binding the owner-check
+    /// GET to the revision deactivations is proven for ACA, and
+    /// [`Self::refusal`] refuses any new stop regardless. Stop handles
+    /// persisted earlier still poll.
+    fn dispatches_new_stops(&self) -> bool {
+        false
+    }
+
+    /// Refuses every new call before any token or request (see
+    /// [`Self::refusal`]); handles persisted earlier still poll.
     fn begin(&self, call: &Call) -> Result<String, ArmError> {
-        let plan = self.plan(call)?;
-        let id = call.resource.as_str();
-        let started = self.clock.now().ok_or(ArmError::Unknown)?;
-        let deadline = started
-            .checked_add(POLL_BUDGET_MS)
-            .ok_or(ArmError::Unknown)?;
-        UNIX_EPOCH
-            .checked_add(Duration::from_millis(deadline))
-            .ok_or(ArmError::Unknown)?;
-        let envelope = Envelope {
-            api: API_VERSION.into(),
-            deadline,
-            op: match &plan {
-                Plan::Create(_) => Handle::Resource(id, Type::ContainerApp),
-                Plan::Update(_, sent) => Handle::Update(id, sent),
-                Plan::Delete => Handle::Absent(id),
-                Plan::Stop => Handle::Stop(id),
-            }
-            .persisted(),
-            owner: call.owner.clone(),
-            started,
-        };
-        if !text(&call.owner) || envelope.persisted().is_none() {
-            return Err(refused("handle_unpersistable"));
-        }
-        // A partial Stop must remain recordable even with the longest error code.
-        if matches!(plan, Plan::Stop)
-            && envelope
-                .with_operation(&Handle::StopFailed(id, &"x".repeat(CODE_MAX)))
-                .is_err()
-        {
-            return Err(refused("handle_unpersistable"));
-        }
-        let token = self.token().ok_or_else(|| refused("token_unavailable"))?;
-        // Nothing mutating has been sent yet, so a failed pre-check refuses.
-        let found = self
-            .get(id, &token)
-            .map_err(|code| ArmError::Refused(format!("precheck_{code}")))?;
-        match (plan, found) {
-            // Never adopt or overwrite what already exists.
-            (Plan::Create(_), Some(_)) => Err(refused("resource_exists")),
-            (Plan::Create(body), None) => self.write(
-                id,
-                &token,
-                body,
-                Handle::Resource(id, Type::ContainerApp),
-                &envelope,
-            ),
-            (Plan::Update(..), None) => Err(refused("resource_missing")),
-            (Plan::Update(body, sent), Some(found)) => {
-                owned(&found, &call.owner)?;
-                self.write(id, &token, body, Handle::Update(id, &sent), &envelope)
-            }
-            (Plan::Delete, None) => envelope.with_operation(&Handle::Absent(id)),
-            (Plan::Delete, Some(found)) => {
-                owned(&found, &call.owner)?;
-                self.delete(id, &token, &envelope)
-            }
-            (Plan::Stop, None) => envelope.with_operation(&Handle::Stop(id)),
-            (Plan::Stop, Some(found)) => {
-                owned(&found, &call.owner)?;
-                self.stop(id, &token, &found, &envelope)
-            }
-        }
+        Err(self.refusal(call))
     }
 
     fn poll(&self, operation: &str) -> Result<Poll, ArmError> {
@@ -738,10 +649,17 @@ impl Arm for ArmClient {
             Some(body) => digest::observed_digest(body, &found),
             None => UNMAPPED.into(),
         };
+        let mut mounts = aca::storage_drift(self.body(resource), &found)
+            || aca::identity_drift(self.body(resource), &found)
+            || aca::secret_drift(self.body(resource), &found);
         let revisions = match kind {
             Type::ContainerApp => match self.inventory(resource, &token, &found) {
                 Some(listed) => {
-                    Revisions::Complete(listed.into_iter().map(|(revision, _)| revision).collect())
+                    // An inactive zero-replica revision serves nothing.
+                    mounts |= listed
+                        .iter()
+                        .any(|(revision, _, mounted)| revision.active && *mounted);
+                    Revisions::Complete(listed.into_iter().map(|(revision, ..)| revision).collect())
                 }
                 None => Revisions::Incomplete,
             },
@@ -753,18 +671,15 @@ impl Arm for ArmClient {
             // A storage definition has no provisioning state.
             succeeded: kind == Type::Storage || state(&found).eq_ignore_ascii_case("Succeeded"),
             revisions,
+            mounts,
         }))
     }
 }
 
-/// What a call does once the live resource has been read.
-enum Plan {
-    Create(Vec<u8>),
-    /// The body and the configuration digest it is sent under.
-    Update(Vec<u8>, String),
-    Delete,
-    Stop,
-}
+/// A listed revision, whether ARM flags it active, and whether its listed
+/// item declares storage other than the desired body's
+/// ([`aca::storage_drift`]).
+type Listed = (Revision, bool, bool);
 
 /// Persisted provenance. Unknown/duplicate fields are not forward-compatible:
 /// they require an adapter that can prove that version's observation semantics.
@@ -792,15 +707,6 @@ impl Envelope {
     fn persisted(&self) -> Option<String> {
         let encoded = format!("arm:1:{}", serde_json::to_string(self).ok()?);
         text(&encoded).then_some(encoded)
-    }
-
-    fn with_operation(&self, handle: &Handle) -> Result<String, ArmError> {
-        Self {
-            op: handle.persisted(),
-            ..self.clone()
-        }
-        .persisted()
-        .ok_or(ArmError::Unknown)
     }
 }
 
@@ -938,12 +844,10 @@ fn app(id: &str) -> Option<&str> {
     (kind == Type::ContainerApp).then_some(id)
 }
 
-/// A Resource Manager response: its status, monitor headers and body
+/// A Resource Manager response: its status and body
 /// (`None` when it could not be read whole within [`BODY_MAX`]).
 struct Reply {
     status: u16,
-    async_operation: Option<String>,
-    location: Option<String>,
     body: Option<Vec<u8>>,
 }
 
@@ -958,25 +862,6 @@ impl Reply {
     /// ARM's `error.code`, sanitized.
     fn code(&self) -> Option<String> {
         sanitize(self.json()?.get("error")?.get("code")?.as_str()?)
-    }
-}
-
-/// How a mutating request ended: a 2xx was accepted and a definitive 4xx
-/// took no effect, including a 429, which ARM throttles before the request
-/// reaches the resource provider; anything else (no or an unreadable
-/// response, 3xx, 408, 5xx) is unknown.
-fn accepted(reply: Option<Reply>) -> Result<Reply, ArmError> {
-    let reply = reply
-        .filter(|reply| reply.body.is_some())
-        .ok_or(ArmError::Unknown)?;
-    match reply.status {
-        200..=299 => Ok(reply),
-        408 => Err(ArmError::Unknown),
-        429 => Err(refused(THROTTLED)),
-        status @ 400..=499 => Err(ArmError::Refused(
-            reply.code().unwrap_or_else(|| format!("http_{status}")),
-        )),
-        _ => Err(ArmError::Unknown),
     }
 }
 
@@ -1015,15 +900,6 @@ fn owner_tag(found: &Value) -> Result<Option<String>, ArmError> {
         (None, _) => Ok(None),
         (Some(Value::String(owner)), None) => Ok(Some(owner.clone())),
         _ => Err(ArmError::Unknown),
-    }
-}
-
-/// Refused unless the live resource carries exactly our owner tag.
-fn owned(found: &Value, owner: &str) -> Result<(), ArmError> {
-    match owner_tag(found) {
-        Ok(Some(tag)) if tag == owner => Ok(()),
-        Ok(_) => Err(refused("resource_ownership_conflict")),
-        Err(_) => Err(refused("precheck_unparseable")),
     }
 }
 
@@ -1434,13 +1310,6 @@ mod tests {
         }
     }
 
-    /// What a write of app-1 sends: the profile body plus our owner tag.
-    fn sent() -> Value {
-        let mut body = desired(IMAGE);
-        body["tags"]["vlite-tenant"] = json!(OWNER);
-        body
-    }
-
     const START: u64 = 1_700_000_000_000;
     const DEADLINE: u64 = START + 1_800_000;
 
@@ -1491,17 +1360,9 @@ mod tests {
         let id = app("app-1");
         let env = format!("{SCOPE}/managedEnvironments/env-1");
         let storage = format!("{env}/storages/share-1");
-        let fake = serve(
-            listener,
-            vec![
-                token(),
-                on(line("GET", &id), status(404)),
-                on(line("PUT", &id), status(201)),
-            ],
-        );
+        let fake = serve(listener, vec![]);
         let arm = adapter(&base, mapped(&id), None);
-        let emitted = arm.begin(&call(&id, create())).unwrap();
-        let metadata = envelope(&emitted);
+        let metadata = envelope(&v1(format!("absent:{id}")));
         assert_eq!(metadata["api"], API_VERSION);
         assert_eq!(metadata["owner"], OWNER);
         assert_eq!(metadata["started"], START);
@@ -1529,7 +1390,7 @@ mod tests {
             assert_eq!(arm.handle(&decoded.op).unwrap().persisted(), op);
             assert_eq!(envelope(&decoded.persisted().unwrap()), envelope(&encoded));
         }
-        fake.finish();
+        assert!(fake.finish().is_empty());
     }
 
     #[test]
@@ -1616,65 +1477,38 @@ mod tests {
         assert!(fake.finish().is_empty());
     }
 
+    /// A persisted handle is at most 2048 bytes; a longer one (however
+    /// it got into a journal) is unknown before any token or request.
     #[test]
-    fn handle_size_is_checked_before_mutation_and_preserved_on_monitor_fallback() {
+    fn a_persisted_handle_is_bounded_before_any_request() {
         let (listener, base) = bind();
-        let id = app("app-1");
-        let long = format!("{base}/operations/{}", "x".repeat(2100));
         let fake = serve(
             listener,
-            vec![
-                token(),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &long), ("location", &long)],
-                        "",
-                    ),
-                ),
-            ],
+            vec![token(), on(line("GET", &app("app-1")), status(404))],
         );
+        let id = app("app-1");
         let arm = adapter(&base, mapped(&id), None);
-        let mut request = call(&id, create());
-        let size = v1(format!("resource:{id}")).len();
-        request.owner.push_str(&"x".repeat(2048 - size));
-        let handle = arm.begin(&request).unwrap();
+        let mut metadata = envelope(&v1(format!("absent:{id}")));
+        let size = v1(format!("absent:{id}")).len();
+        metadata["owner"] = json!(format!("{OWNER}{}", "x".repeat(2048 - size)));
+        let handle = format!("arm:1:{metadata}");
         assert_eq!(handle.len(), 2048);
         assert!(arm.decode(&handle).is_some());
-        let metadata = envelope(&handle);
-        assert_eq!(metadata["owner"], request.owner);
-        assert_eq!(metadata["op"], format!("resource:{id}"));
-        assert_eq!(metadata["started"], START);
-        assert_eq!(metadata["deadline"], DEADLINE);
-        request.owner.push('x');
-        assert!(matches!(arm.begin(&request), Err(ArmError::Refused(_))));
-        request.owner.push_str(&"x".repeat(256));
-        for verb in [update(), Verb::Delete, Verb::Stop] {
-            request.verb = verb;
-            assert!(matches!(arm.begin(&request), Err(ArmError::Refused(_))));
-        }
+        metadata["owner"] = json!(format!("{}x", metadata["owner"].as_str().unwrap()));
+        let over = format!("arm:1:{metadata}");
+        assert!(arm.decode(&over).is_none());
+        assert_eq!(arm.poll(&over), Err(ArmError::Unknown));
         assert_eq!(arm.poll(&format!("{handle} ")), Err(ArmError::Unknown));
-        assert_eq!(fake.finish().len(), 3);
+        assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
+        assert_eq!(fake.finish().len(), 2);
     }
 
     fn profile_drift_is_unknown(bodies: Vec<Value>, monitors: bool) {
         let (listener, base) = bind();
         let id = app("app-1");
-        let fake = serve(
-            listener,
-            vec![
-                token(),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("PUT", &id), status(200)),
-            ],
-        );
-        let original = adapter(&base, mapped(&id), None);
-        let persisted = original.begin(&call(&id, update())).unwrap();
-        let loaded: String =
-            serde_json::from_str(&serde_json::to_string(&persisted).unwrap()).unwrap();
-        let op = envelope(&loaded)["op"].as_str().unwrap().to_owned();
+        let fake = serve(listener, vec![]);
+        // An update persisted under the original profile.
+        let op = format!("update:{id}@{}", digest::config_digest(&desired(IMAGE)));
         for body in bodies {
             let arm = adapter(&base, vec![(id.clone(), body)], None);
             let handles = if monitors {
@@ -1697,7 +1531,7 @@ mod tests {
         ] {
             assert_eq!(arm.poll(&v1(handle)), Err(ArmError::Unknown));
         }
-        assert_eq!(fake.finish().len(), 3);
+        assert!(fake.finish().is_empty());
     }
 
     #[test]
@@ -1764,8 +1598,6 @@ mod tests {
             listener,
             vec![
                 token(),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                dropped(line("DELETE", &id)),
                 on(
                     line("GET", &id),
                     ok(found(IMAGE, Some("vlite-tenant:foreign"))),
@@ -1773,15 +1605,13 @@ mod tests {
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
-        let handle = arm.begin(&call(&id, Verb::Delete)).unwrap();
+        let handle = v1(format!("absent:{id}"));
         assert_eq!(envelope(&handle)["owner"], OWNER);
         assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
-        assert_eq!(
+        assert!(
             fake.finish()
                 .iter()
-                .filter(|s| s.line.starts_with("DELETE "))
-                .count(),
-            1
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
         );
     }
 
@@ -1974,28 +1804,19 @@ mod tests {
     }
 
     #[test]
-    fn a_poll_deadline_survives_adapter_restart_and_monitor_fallback() {
+    fn a_poll_deadline_survives_adapter_restart() {
         let (listener, base) = bind();
         let id = app("app-1");
-        let long = format!("{base}/operations/{}", "x".repeat(2100));
         let mut restarted = adapter(&base, mapped(&id), None);
         let clock = TestClock::install(&mut restarted, DEADLINE - 1000);
         let fake = serve(
             listener,
             vec![
                 token(),
-                on(line("GET", &id), status(404)),
-                on(line("PUT", &id), reply(201, &[("location", &long)], "")),
-                token(),
-                clock.during(
-                    on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                    DEADLINE - 1,
-                ),
+                clock.during(on(line("GET", &id), status(404)), DEADLINE - 1),
             ],
         );
-        let arm = adapter(&base, mapped(&id), None);
-        let handle = arm.begin(&call(&id, create())).unwrap();
-        assert_eq!(handle, v1(format!("resource:{id}")));
+        let handle = v1(format!("absent:{id}"));
         let persisted = serde_json::to_string(&handle).unwrap();
         let loaded: String = serde_json::from_str(&persisted).unwrap();
         assert_eq!(restarted.poll(&loaded), Ok(Poll::Succeeded));
@@ -2103,10 +1924,14 @@ mod tests {
         assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
         *clock.sample.lock().unwrap() = None;
         assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
-        assert_eq!(arm.begin(&call(&id, create())), Err(ArmError::Unknown));
-        let mut overflow = adapter(&base, mapped(&id), None);
-        TestClock::install(&mut overflow, u64::MAX);
-        assert_eq!(overflow.begin(&call(&id, create())), Err(ArmError::Unknown));
+        // A new call is refused before the clock is even read.
+        for (verb, code) in [
+            (update(), "update_fence_unproven"),
+            (Verb::Delete, "delete_fence_unproven"),
+            (Verb::Stop, "stop_fence_unproven"),
+        ] {
+            assert_eq!(arm.begin(&call(&id, verb)), Err(refused(code)));
+        }
         let mut fresh = adapter(&base, mapped(&id), None);
         TestClock::install(&mut fresh, START - 1);
         assert_eq!(fresh.poll(&handle), Err(ArmError::Unknown));
@@ -2164,6 +1989,29 @@ mod tests {
     struct UnavailableResource;
 
     impl Arm for UnavailableResource {
+        /// Never: it dispatches nothing.
+        fn dispatches_new_creates(&self) -> bool {
+            false
+        }
+
+        /// Never: it dispatches nothing.
+        fn dispatches_new_updates(&self) -> bool {
+            false
+        }
+
+        /// Never: it dispatches nothing.
+        fn dispatches_new_deletes(&self) -> bool {
+            false
+        }
+
+        /// Models a stop-capable adapter (so retirement's pre-removal stop
+        /// admission does not read) whose reads all fail: retirement holds
+        /// the guard, removes the route, then stops at the stop's pre-read
+        /// with nothing recorded or dispatched.
+        fn dispatches_new_stops(&self) -> bool {
+            true
+        }
+
         fn begin(&self, _: &Call) -> Result<String, ArmError> {
             panic!("an unavailable resource must never be dispatched");
         }
@@ -2191,20 +2039,28 @@ mod tests {
                 )
                 .unwrap();
             let ops = Operations::new(memory.clone(), "operations");
+            let profile = json!({"resources": [{
+                "id": app("app-1"),
+                "ownership": "owned",
+                "body": desired(&format!("example.azurecr.io/vlite@sha256:{}", "0".repeat(64))),
+            }]})
+            .to_string()
+            .into_bytes();
             let payload = Payload::Create {
                 name: "contoso".into(),
                 max_vectors: Some(1000),
-                writer_profile: sha256_hex(b"profile"),
+                writer_profile: sha256_hex(&profile),
                 initialization: sha256_hex(b"init"),
                 resources: vec![app("app-1")],
                 secret_versions: vec!["archive-sas@3".into()],
+                archive_target: None,
             };
             let mut intent = ops
                 .accept(
                     "admin",
                     "create",
                     &payload,
-                    &[b"profile".to_vec(), b"init".to_vec()],
+                    &[profile, b"init".to_vec()],
                     START,
                 )
                 .unwrap()
@@ -2508,9 +2364,6 @@ mod tests {
             vec![
                 token(),
                 on(line("GET", &id), ok(found(IMAGE, Some(&fixture.owner())))),
-                dropped(line("DELETE", &id)),
-                token(),
-                on(line("GET", &id), ok(found(IMAGE, Some(&fixture.owner())))),
                 on(line("GET", &id), ok(found(IMAGE, Some(&fixture.owner())))),
                 on(
                     line("GET", &format!("{id}/revisions")),
@@ -2520,13 +2373,8 @@ mod tests {
                 on(line("GET", &id), status(404)),
             ],
         );
-        let handle = arm
-            .begin(&Call {
-                resource: id.clone(),
-                owner: fixture.owner(),
-                verb: Verb::Delete,
-            })
-            .unwrap();
+        // A delete handle persisted before new deletes were refused.
+        let handle = fixture.handle(&format!("{ABSENT}{id}"));
         fixture
             .ops
             .observe(&fixture.intent.operation_id, ATTEMPT, sequence, &handle)
@@ -2549,12 +2397,10 @@ mod tests {
             journal.steps.last().unwrap().arm_operation.as_deref(),
             Some(handle.as_str())
         );
-        assert_eq!(
+        assert!(
             fake.finish()
                 .iter()
-                .filter(|s| s.line.starts_with("DELETE "))
-                .count(),
-            1
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
         );
     }
 
@@ -2566,12 +2412,6 @@ mod tests {
         let fixture = Destructive::new(true, &arm);
         let sequence = fixture.seed(None);
         let mut steps = vec![token()];
-        steps.extend(read_owned(&id, &fixture.owner(), true, true, 1));
-        steps.push(dropped(line(
-            "POST",
-            &format!("{id}/revisions/app-1--r1/deactivate"),
-        )));
-        steps.push(token());
         for _ in 0..2 {
             // A later active revision is observed, never deactivated on resume.
             steps.push(on(
@@ -2593,13 +2433,8 @@ mod tests {
             steps.extend(read_owned(&id, &fixture.owner(), true, false, 0));
         }
         let fake = serve(listener, steps);
-        let handle = arm
-            .begin(&Call {
-                resource: id.clone(),
-                owner: fixture.owner(),
-                verb: Verb::Stop,
-            })
-            .unwrap();
+        // A stop handle persisted before new stops were refused.
+        let handle = fixture.handle(&format!("{STOP}{id}"));
         fixture
             .ops
             .observe(&fixture.intent.operation_id, ATTEMPT, sequence, &handle)
@@ -2623,12 +2458,10 @@ mod tests {
                 observed: "stopped".into()
             }
         );
-        assert_eq!(
+        assert!(
             fake.finish()
                 .iter()
-                .filter(|s| s.line.starts_with("POST "))
-                .count(),
-            1
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
         );
     }
 
@@ -2639,43 +2472,11 @@ mod tests {
         let arm = adapter(&base, mapped(&id), None);
         let fixture = Destructive::new(true, &arm);
         let sequence = fixture.seed(None);
-        let mut steps = vec![
-            token(),
-            on(line("GET", &id), ok(found(IMAGE, Some(&fixture.owner())))),
-            on(
-                line("GET", &format!("{id}/revisions")),
-                page(
-                    vec![
-                        entry("app-1--r1", true, 1, IMAGE),
-                        entry("app-1--r2", true, 1, IMAGE),
-                    ],
-                    None,
-                ),
-            ),
-            on(
-                line("POST", &format!("{id}/revisions/app-1--r1/deactivate")),
-                status(200),
-            ),
-            on(
-                line("POST", &format!("{id}/revisions/app-1--r2/deactivate")),
-                arm_error(409, "Conflict"),
-            ),
-        ];
+        let mut steps = vec![token()];
         steps.extend(read_owned(&id, &fixture.owner(), true, false, 0));
         let fake = serve(listener, steps);
-        let handle = arm
-            .begin(&Call {
-                resource: id,
-                owner: fixture.owner(),
-                verb: Verb::Stop,
-            })
-            .unwrap();
-        assert!(
-            envelope(&handle)["op"]
-                .as_str()
-                .unwrap()
-                .starts_with(STOP_FAILED)
-        );
+        // A partial stop persisted before new stops were refused.
+        let handle = fixture.handle(&format!("{STOP_FAILED}{id}@Conflict"));
         fixture
             .ops
             .observe(&fixture.intent.operation_id, ATTEMPT, sequence, &handle)
@@ -2704,19 +2505,69 @@ mod tests {
                 .release(&fixture.objects, &fixture.intent, START)
                 .is_err()
         );
-        assert_eq!(
+        assert!(
             fake.finish()
                 .iter()
-                .filter(|s| s.line.starts_with("POST "))
-                .count(),
-            2
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
         );
     }
 
     // ------------------------------------------------------------ begin
 
+    /// Live `arm19a`: ACA ignores `If-None-Match: *` on an existing app, so
+    /// no pre-read makes a PUT create-only. A new create is refused after
+    /// the local checks and before any token or request, on every adapter.
     #[test]
-    fn a_create_puts_the_tagged_body_once_and_follows_its_async_operation() {
+    fn a_new_create_is_refused_before_any_token_or_request() {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = app("app-1");
+        let arm = adapter(&base, mapped(&id), Some(CLIENT_ID));
+        for _ in 0..2 {
+            assert_eq!(
+                arm.begin(&call(&id, create())),
+                Err(refused("create_primitive_unproven"))
+            );
+        }
+        // Even an unpersistable handle or a failed clock refuses the same.
+        let mut long = call(&id, create());
+        long.owner.push_str(&"x".repeat(4096));
+        assert_eq!(arm.begin(&long), Err(refused("create_primitive_unproven")));
+        let mut stopped = adapter(&base, mapped(&id), None);
+        *TestClock::install(&mut stopped, START)
+            .sample
+            .lock()
+            .unwrap() = None;
+        assert_eq!(
+            stopped.begin(&call(&id, create())),
+            Err(refused("create_primitive_unproven"))
+        );
+        // Local validation still runs first and keeps its own codes.
+        let other = Verb::Put {
+            config_digest: digest::config_digest(&desired("example.azurecr.io/other:2")),
+        };
+        assert_eq!(
+            arm.begin(&call(&id, other)),
+            Err(refused("config_digest_mismatch"))
+        );
+        assert_eq!(
+            arm.begin(&call(&app("app-2"), create())),
+            Err(refused("resource_unmapped"))
+        );
+        // The production adapter refuses the same, with nothing listening.
+        let bodies = mapped(&id).into_iter().collect();
+        let production = ArmClient::new(bodies, IdentitySource::Imds, None).unwrap();
+        assert_eq!(
+            production.begin(&call(&id, create())),
+            Err(refused("create_primitive_unproven"))
+        );
+        assert!(fake.finish().is_empty());
+    }
+
+    /// Refusing new creates never strands one dispatched before: a persisted
+    /// create handle (monitor or `resource:` readback) is still polled.
+    #[test]
+    fn persisted_create_handles_stay_pollable() {
         let (listener, base) = bind();
         let id = app("app-1");
         let path = format!(
@@ -2729,22 +2580,153 @@ mod tests {
             listener,
             vec![
                 token(),
+                on(format!("GET {path}"), ok(json!({"status": "InProgress"}))),
+                on(format!("GET {path}"), ok(json!({"status": "Succeeded"}))),
+                on("GET /operations/x", status(202)),
+                on("GET /operations/x", status(204)),
+                on(line("GET", &id), ok(pending)),
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
                 on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &operation), ("retry-after", "5")],
-                        &pending.to_string(),
-                    ),
-                ),
+            ],
+        );
+        let arm = adapter(&base, mapped(&id), None);
+        assert_eq!(
+            arm.begin(&call(&id, create())),
+            Err(refused("create_primitive_unproven"))
+        );
+        let handle = v1(format!("async:{operation} resource:{id}"));
+        assert_eq!(arm.poll(&handle), Ok(Poll::Running));
+        assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
+        let located = v1(format!("location:{base}/operations/x resource:{id}"));
+        assert_eq!(arm.poll(&located), Ok(Poll::Running));
+        assert_eq!(arm.poll(&located), Ok(Poll::Succeeded));
+        let resource = v1(format!("resource:{id}"));
+        assert_eq!(arm.poll(&resource), Ok(Poll::Running));
+        assert_eq!(arm.poll(&resource), Ok(Poll::Succeeded));
+        // An unknown-outcome create whose app is not there stays unknown.
+        assert_eq!(arm.poll(&resource), Err(ArmError::Unknown));
+        let seen = fake.finish();
+        // The token is for Resource Manager, from the platform endpoint.
+        assert_eq!(
+            seen[0].line.to_ascii_lowercase(),
+            "get /msi/token?api-version=2019-08-01&resource=https%3a%2f%2fmanagement.azure.com%2f"
+        );
+        assert_eq!(seen[0].header("x-identity-header"), Some("hdr-secret"));
+        assert_eq!(seen[0].header("authorization"), None);
+        for request in &seen[1..] {
+            assert_eq!(request.header("authorization"), Some("Bearer arm-token"));
+        }
+    }
+
+    /// EPIC-008 ITEM-020: ACA ignores `If-None-Match` and no ETag/`If-Match`
+    /// is proven, so nothing server-side fences the pre-read owner check to
+    /// a PUT: a replacement in between would be overwritten and tagged ours,
+    /// and readback would then accept it. A new update is refused after the
+    /// local checks and before any token or request.
+    #[test]
+    fn a_new_update_is_refused_before_any_token_or_request() {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = app("app-1");
+        let arm = adapter(&base, mapped(&id), Some(CLIENT_ID));
+        assert!(!arm.dispatches_new_updates());
+        assert_eq!(
+            arm.begin(&call(&id, update())),
+            Err(refused("update_fence_unproven"))
+        );
+        assert!(fake.finish().is_empty());
+    }
+
+    /// EPIC-008 ITEM-011/020: nothing proven server-side binds the
+    /// owner-check GET to a DELETE or to the revision deactivations (the
+    /// ACA REST references document no conditional header for either), so
+    /// a replacement in between would be deleted or stopped. A new delete
+    /// or stop is refused after the local checks (whose codes come first)
+    /// and before any token or request, mapped or stop-only.
+    #[test]
+    fn a_new_delete_or_stop_is_refused_before_any_token_or_request() {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = app("app-1");
+        let only = app("reader-1");
+        let mut arm = adapter(&base, mapped(&id), Some(CLIENT_ID));
+        arm = arm.with_stop_only(vec![only.clone()]).unwrap();
+        assert!(!arm.dispatches_new_deletes());
+        assert!(!arm.dispatches_new_stops());
+        for _ in 0..2 {
+            assert_eq!(
+                arm.begin(&call(&id, Verb::Delete)),
+                Err(refused("delete_fence_unproven"))
+            );
+            assert_eq!(
+                arm.begin(&call(&id, Verb::Stop)),
+                Err(refused("stop_fence_unproven"))
+            );
+            assert_eq!(
+                arm.begin(&call(&only, Verb::Stop)),
+                Err(refused("stop_fence_unproven"))
+            );
+        }
+        // Local validation still runs first and keeps its own codes.
+        assert_eq!(
+            arm.begin(&call(&only, Verb::Delete)),
+            Err(refused("resource_unmapped"))
+        );
+        assert_eq!(
+            arm.begin(&call(&app("app-2"), Verb::Stop)),
+            Err(refused("resource_unmapped"))
+        );
+        // Even an unpersistable owner or a failed clock refuses the same.
+        let mut long = call(&id, Verb::Delete);
+        long.owner.push_str(&"x".repeat(4096));
+        assert_eq!(arm.begin(&long), Err(refused("delete_fence_unproven")));
+        let mut stopped = adapter(&base, mapped(&id), None);
+        *TestClock::install(&mut stopped, START)
+            .sample
+            .lock()
+            .unwrap() = None;
+        assert_eq!(
+            stopped.begin(&call(&id, Verb::Stop)),
+            Err(refused("stop_fence_unproven"))
+        );
+        // The production adapter refuses the same, with nothing listening.
+        let bodies = mapped(&id).into_iter().collect();
+        let production = ArmClient::new(bodies, IdentitySource::Imds, None).unwrap();
+        assert!(!production.dispatches_new_deletes() && !production.dispatches_new_stops());
+        for (verb, code) in [
+            (Verb::Delete, "delete_fence_unproven"),
+            (Verb::Stop, "stop_fence_unproven"),
+        ] {
+            assert_eq!(production.begin(&call(&id, verb)), Err(refused(code)));
+        }
+        assert!(fake.finish().is_empty());
+    }
+
+    /// An update handle persisted before updates were refused still follows
+    /// its async operation (never redispatched).
+    #[test]
+    fn a_persisted_update_handle_still_follows_its_async_operation() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let digest = digest::config_digest(&desired(IMAGE));
+        let path = format!(
+            "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.App/locations/westus2/containerappOperationStatuses/op-1?api-version={API_VERSION}"
+        );
+        let operation = format!("{base}{path}");
+        let fake = serve(
+            listener,
+            vec![
+                token(),
                 on(format!("GET {path}"), ok(json!({"status": "InProgress"}))),
                 on(format!("GET {path}"), ok(json!({"status": "Succeeded"}))),
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
-        let handle = arm.begin(&call(&id, create())).unwrap();
-        assert_eq!(handle, v1(format!("async:{operation} resource:{id}")));
+        assert_eq!(
+            arm.begin(&call(&id, update())),
+            Err(refused("update_fence_unproven"))
+        );
+        let handle = v1(format!("async:{operation} update:{id}@{digest}"));
         assert!(text(&handle));
         assert_eq!(arm.poll(&handle), Ok(Poll::Running));
         assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
@@ -2769,13 +2751,9 @@ mod tests {
                 request.line
             );
         }
-        assert_eq!(seen[1].header("if-none-match"), None);
-        assert_eq!(seen[2].header("if-none-match"), Some("*"));
-        assert_eq!(seen[2].header("content-type"), Some("application/json"));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&seen[2].body).unwrap(),
-            sent()
-        );
+        assert_eq!(seen.len(), 3);
+        // The operation is only read: nothing is sent to the app.
+        assert!(seen[1..].iter().all(|request| !request.line.contains(&id)));
     }
 
     #[test]
@@ -2859,241 +2837,56 @@ mod tests {
     }
 
     #[test]
-    fn failed_prechecks_refuse_and_an_existing_resource_is_never_adopted() {
-        let (listener, base) = bind();
-        let id = app("app-1");
-        let fake = serve(
-            listener,
-            vec![
-                on(TOKEN, status(500)),
-                token(),
-                on(line("GET", &id), status(500)),
-                on(line("GET", &id), reply(200, &[], "not json")),
-                on(line("GET", &id), reply(200, &[], "[]")),
-                dropped(line("GET", &id)),
-                on(
-                    line("GET", &id),
-                    reply(302, &[("location", &format!("{base}/elsewhere"))], ""),
-                ),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("GET", &id), ok(found(IMAGE, None))),
-            ],
-        );
-        let arm = adapter(&base, mapped(&id), None);
-        let begin = || arm.begin(&call(&id, create()));
-        assert_eq!(begin(), Err(refused("token_unavailable")));
-        assert_eq!(begin(), Err(refused("precheck_http_500")));
-        assert_eq!(begin(), Err(refused("precheck_unparseable")));
-        assert_eq!(begin(), Err(refused("precheck_unparseable")));
-        assert_eq!(begin(), Err(refused("precheck_unavailable")));
-        assert_eq!(begin(), Err(refused("precheck_http_302")));
-        // Never adopted or overwritten, ours or not.
-        assert_eq!(begin(), Err(refused("resource_exists")));
-        assert_eq!(begin(), Err(refused("resource_exists")));
-        fake.finish();
-    }
-
-    #[test]
-    fn write_responses_are_refused_only_when_definitive() {
-        let (listener, base) = bind();
-        let id = app("app-1");
-        let truncated =
-            "HTTP/1.1 400 Fake\r\nconnection: close\r\ncontent-length: 64\r\n\r\n{\"error\":"
-                .to_owned();
-        let long = "A".repeat(200);
-        let resource = Ok(v1(format!("resource:{id}")));
-        let cases = [
-            (
-                arm_error(400, "InvalidParameterValue"),
-                Err(refused("InvalidParameterValue")),
-            ),
-            (
-                arm_error(409, "ContainerAppConflict"),
-                Err(refused("ContainerAppConflict")),
-            ),
-            (
-                arm_error(412, "PreconditionFailed"),
-                Err(refused("PreconditionFailed")),
-            ),
-            (arm_error(422, "bad code/\u{7}!"), Err(refused("badcode"))),
-            (arm_error(400, &long), Err(refused(&long[..128]))),
-            (reply(403, &[], ""), Err(refused("http_403"))),
-            (reply(404, &[], "{}"), Err(refused("http_404"))),
-            // Throttled before reaching the provider: no effect.
-            (
-                arm_error(429, "SubscriptionRequestsThrottled"),
-                Err(refused("TooManyRequests")),
-            ),
-            // An unknown outcome may have taken effect: watched by readback.
-            (truncated, resource.clone()),
-            (arm_error(408, "RequestTimeout"), resource.clone()),
-            (arm_error(500, "InternalServerError"), resource.clone()),
-            (arm_error(503, "ServiceUnavailable"), resource.clone()),
-            (
-                reply(307, &[("location", &format!("{base}/elsewhere"))], ""),
-                resource.clone(),
-            ),
-        ];
-        let mut steps = vec![token()];
-        for (answer, _) in &cases {
-            steps.push(on(line("GET", &id), status(404)));
-            steps.push(on(line("PUT", &id), answer.clone()));
-        }
-        steps.push(on(line("GET", &id), status(404)));
-        steps.push(dropped(line("PUT", &id)));
-        let fake = serve(listener, steps);
-        let arm = adapter(&base, mapped(&id), None);
-        for (answer, outcome) in cases {
-            assert_eq!(arm.begin(&call(&id, create())), outcome, "{answer}");
-        }
-        assert_eq!(arm.begin(&call(&id, create())), resource);
-        fake.finish();
-    }
-
-    #[test]
     fn monitor_urls_off_the_base_are_never_called() {
         let (elsewhere, other) = bind();
         let other_fake = serve(elsewhere, vec![]);
         let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
         let id = app("app-1");
         let host = base.trim_start_matches("http://");
         let foreign = format!("{other}/operations/op-1?api-version={API_VERSION}");
         let userinfo = format!("http://user:secret@{host}/operations/op-1");
         let https = format!("https://{host}/operations/op-1");
-        let long = format!("{base}/operations/{}", "a".repeat(2100));
-        let located = format!("{base}/operations/op-2?api-version={API_VERSION}");
-        let fallback = v1(format!("resource:{id}"));
-        // Persistable alone, but not with its fallback.
-        let room = 2048 - "async:".len() - format!("{base}/operations/").len();
-        let tight = format!("{base}/operations/{}", "b".repeat(room));
-        assert!(text(&format!("async:{tight}")));
-        let fake = serve(
-            listener,
-            vec![
-                token(),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &foreign), ("location", &userinfo)],
-                        "",
-                    ),
-                ),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        200,
-                        &[
-                            ("azure-asyncoperation", &https),
-                            ("location", "/operations/op-2"),
-                        ],
-                        "",
-                    ),
-                ),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &long), ("location", &located)],
-                        "",
-                    ),
-                ),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &tight), ("location", &tight)],
-                        "",
-                    ),
-                ),
-            ],
-        );
         let arm = adapter(&base, mapped(&id), None);
-        assert_eq!(arm.begin(&call(&id, create())), Ok(fallback.clone()));
-        assert_eq!(arm.begin(&call(&id, create())), Ok(fallback.clone()));
-        // A handle too long to persist falls back to the next monitor.
-        assert_eq!(
-            arm.begin(&call(&id, create())),
-            Ok(v1(format!("location:{located} resource:{id}")))
-        );
-        assert_eq!(arm.begin(&call(&id, create())), Ok(fallback.clone()));
         // Persisted handles off the base stay unknown and are never called.
         for handle in [
             format!("async:{foreign} resource:{id}"),
             format!("location:{foreign} resource:{id}"),
             format!("async:{userinfo} resource:{id}"),
             format!("location:{https} resource:{id}"),
+            format!("location:{foreign} absent:{id}"),
+            format!("async:{foreign} stop:{id}"),
         ] {
             assert_eq!(arm.poll(&handle), Err(ArmError::Unknown), "{handle}");
             assert_eq!(arm.poll(&v1(&handle)), Err(ArmError::Unknown), "{handle}");
         }
-        fake.finish();
+        assert!(fake.finish().is_empty());
         assert!(other_fake.finish().is_empty());
     }
 
     #[test]
-    fn an_update_rewrites_only_our_live_app() {
+    fn a_new_update_is_refused_whatever_the_live_app() {
+        // The owner-check GET and the PUT were never fenced together, so no
+        // live state makes a new update dispatchable: nothing is requested.
         let (listener, base) = bind();
         let id = app("app-1");
-        let mut recased = found(IMAGE, None);
-        recased["tags"]["VLite-Tenant"] = json!(OWNER);
-        let mut numeric = found(IMAGE, None);
-        numeric["tags"]["vlite-tenant"] = json!(1);
-        let fake = serve(
-            listener,
-            vec![
-                on(
-                    format!("{TOKEN}&client_id={CLIENT_ID}"),
-                    ok(json!({"access_token": "arm-token", "expires_on": "99999999999"})),
-                ),
-                on(line("GET", &id), status(404)),
-                on(line("GET", &id), ok(found(IMAGE, None))),
-                on(line("GET", &id), ok(found(IMAGE, Some("vlite-tenant:t-2")))),
-                on(line("GET", &id), ok(found(IMAGE, Some("VLITE-TENANT:T-1")))),
-                on(line("GET", &id), ok(numeric)),
-                on(line("GET", &id), ok(recased)),
-                on(line("PUT", &id), status(200)),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("PUT", &id), arm_error(429, "TooManyRequests")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("PUT", &id), arm_error(500, "InternalServerError")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                dropped(line("PUT", &id)),
-            ],
-        );
+        let fake = serve(listener, vec![]);
         // Profile IDs match ASCII case-insensitively.
         let bodies = vec![(id.to_ascii_uppercase(), desired(IMAGE))];
         let arm = adapter(&base, bodies, Some(CLIENT_ID));
-        let begin = || arm.begin(&call(&id, update()));
-        let handle = v1(format!(
-            "update:{id}@{}",
-            digest::config_digest(&desired(IMAGE))
-        ));
-        assert_eq!(begin(), Err(refused("resource_missing")));
-        assert_eq!(begin(), Err(refused("resource_ownership_conflict")));
-        assert_eq!(begin(), Err(refused("resource_ownership_conflict")));
-        assert_eq!(begin(), Err(refused("resource_ownership_conflict")));
-        assert_eq!(begin(), Err(refused("precheck_unparseable")));
-        assert_eq!(begin(), Ok(handle.clone()));
-        assert_eq!(begin(), Err(refused("TooManyRequests")));
-        // An unknown outcome is watched by the same readback.
-        assert_eq!(begin(), Ok(handle.clone()));
-        assert_eq!(begin(), Ok(handle));
-        let seen = fake.finish();
-        assert_eq!(seen[7].header("if-none-match"), None);
-        assert_eq!(seen[7].header("authorization"), Some("Bearer arm-token"));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&seen[7].body).unwrap(),
-            sent()
-        );
+        for _ in 0..3 {
+            assert_eq!(
+                arm.begin(&call(&id, update())),
+                Err(refused("update_fence_unproven"))
+            );
+        }
+        assert!(fake.finish().is_empty());
     }
 
+    /// A delete handle persisted before new deletes were refused is still
+    /// followed to an owned absence, by its monitor or by readback.
     #[test]
-    fn a_delete_removes_only_our_app_and_watches_it_go() {
+    fn a_persisted_delete_handle_watches_our_app_go() {
         let (listener, base) = bind();
         let id = app("app-1");
         let path = format!(
@@ -3104,57 +2897,32 @@ mod tests {
             listener,
             vec![
                 token(),
-                on(line("GET", &id), status(404)),
-                on(line("GET", &id), ok(found(IMAGE, Some("vlite-tenant:t-2")))),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(
-                    line("DELETE", &id),
-                    reply(202, &[("location", &located), ("retry-after", "1")], ""),
-                ),
                 on(format!("GET {path}"), status(202)),
                 on(format!("GET {path}"), status(204)),
                 on(line("GET", &id), status(404)),
                 on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("DELETE", &id), status(204)),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
                 on(line("GET", &id), status(404)),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("DELETE", &id), arm_error(404, "ResourceNotFound")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("DELETE", &id), arm_error(500, "InternalServerError")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                dropped(line("DELETE", &id)),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("DELETE", &id), arm_error(409, "Conflict")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("DELETE", &id), arm_error(429, "TooManyRequests")),
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
-        let absent = v1(format!("absent:{id}"));
-        let begin = || arm.begin(&call(&id, Verb::Delete));
-        // Already gone: nothing is sent.
-        assert_eq!(begin(), Ok(absent.clone()));
-        assert_eq!(begin(), Err(refused("resource_ownership_conflict")));
-        let handle = begin().unwrap();
-        assert_eq!(handle, v1(format!("location:{located} absent:{id}")));
+        let handle = v1(format!("location:{located} absent:{id}"));
         assert_eq!(arm.poll(&handle), Ok(Poll::Running));
+        // A completed monitor still needs the app gone.
         assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
-        assert_eq!(begin(), Ok(absent.clone()));
+        let absent = v1(format!("absent:{id}"));
         assert_eq!(arm.poll(&absent), Ok(Poll::Running));
         assert_eq!(arm.poll(&absent), Ok(Poll::Succeeded));
-        assert_eq!(begin(), Ok(absent.clone()));
-        // An unknown outcome is watched until the app is gone.
-        assert_eq!(begin(), Ok(absent.clone()));
-        assert_eq!(begin(), Ok(absent));
-        assert_eq!(begin(), Err(refused("Conflict")));
-        // Throttled, it took no effect: refused, never watched as absent.
-        assert_eq!(begin(), Err(refused("TooManyRequests")));
-        fake.finish();
+        assert!(
+            fake.finish()
+                .iter()
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
+        );
     }
 
+    /// A stop handle persisted before new stops were refused still waits
+    /// until no revision is active (nor draining a replica).
     #[test]
-    fn a_stop_deactivates_the_active_revisions_and_waits_for_none() {
+    fn a_persisted_stop_handle_waits_for_no_active_revision() {
         let (listener, base) = bind();
         let id = app("app-1");
         let list = format!("{id}/revisions");
@@ -3162,22 +2930,6 @@ mod tests {
             listener,
             vec![
                 token(),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(
-                    line("GET", &list),
-                    page(
-                        vec![
-                            entry("app-1--r1", true, 1, IMAGE),
-                            entry("app-1--r2", false, 0, IMAGE),
-                            entry("app-1--r3", false, 1, IMAGE),
-                        ],
-                        None,
-                    ),
-                ),
-                on(
-                    line("POST", &format!("{list}/app-1--r1/deactivate")),
-                    status(200),
-                ),
                 on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
                 on(
                     line("GET", &list),
@@ -3199,100 +2951,90 @@ mod tests {
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
-        let handle = arm.begin(&call(&id, Verb::Stop)).unwrap();
-        assert_eq!(handle, v1(format!("stop:{id}")));
+        let handle = v1(format!("stop:{id}"));
         // r3 is deactivated but still drains a replica.
         assert_eq!(arm.poll(&handle), Ok(Poll::Running));
         assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
         // A deleted app has no active revision either.
         assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
         let seen = fake.finish();
-        assert_eq!(seen[3].header("content-length"), Some("0"));
-        assert_eq!(seen[3].header("authorization"), Some("Bearer arm-token"));
+        assert!(
+            seen.iter()
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
+        );
+        assert_eq!(seen[1].header("authorization"), Some("Bearer arm-token"));
     }
 
+    /// ITEM-013 prerequisite (offline): an app listed stop-only has no
+    /// profile body. It is never created, updated or deleted; a new stop is
+    /// refused like a mapped app's (no ownership fence is proven), and a
+    /// stop handle persisted for it earlier still polls. Nothing is sent
+    /// but the poll's reads.
     #[test]
-    fn a_stop_is_refused_only_before_any_deactivation() {
+    fn a_stop_only_app_is_never_written_and_its_persisted_stop_still_polls() {
         let (listener, base) = bind();
-        let id = app("app-1");
+        let id = app("app-2");
         let list = format!("{id}/revisions");
-        let both = || {
-            page(
-                vec![
-                    entry("app-1--r1", true, 1, IMAGE),
-                    entry("app-1--r2", true, 1, IMAGE),
-                ],
-                None,
-            )
-        };
-        let three = || {
-            page(
-                vec![
-                    entry("app-1--r1", true, 1, IMAGE),
-                    entry("app-1--r2", true, 1, IMAGE),
-                    entry("app-1--r3", true, 1, IMAGE),
-                ],
-                None,
-            )
-        };
-        let first = line("POST", &format!("{list}/app-1--r1/deactivate"));
-        let second = line("POST", &format!("{list}/app-1--r2/deactivate"));
-        let third = line("POST", &format!("{list}/app-1--r3/deactivate"));
-        let ours = || on(line("GET", &id), ok(found(IMAGE, Some(OWNER))));
         let fake = serve(
             listener,
             vec![
                 token(),
-                ours(),
-                on(line("GET", &list), both()),
-                on(first.clone(), arm_error(400, "RevisionCannotBeDeactivated")),
-                on(second.clone(), arm_error(409, "Conflict")),
-                // r3 is still attempted after r2 failed.
-                ours(),
-                on(line("GET", &list), three()),
-                on(first.clone(), status(200)),
-                on(second.clone(), arm_error(409, "Conflict")),
-                on(third.clone(), status(200)),
-                ours(),
-                on(line("GET", &list), both()),
-                dropped(first.clone()),
-                on(second.clone(), arm_error(409, "Conflict")),
-                ours(),
-                on(line("GET", &list), both()),
-                on(first.clone(), status(200)),
-                dropped(second.clone()),
-                ours(),
-                on(line("GET", &list), both()),
-                dropped(first.clone()),
-                dropped(second.clone()),
-                ours(),
-                on(line("GET", &list), both()),
-                on(first, arm_error(429, "TooManyRequests")),
-                on(second, arm_error(429, "TooManyRequests")),
-                ours(),
-                on(line("GET", &list), status(500)),
-                on(line("GET", &id), ok(found(IMAGE, Some("vlite-tenant:t-2")))),
-                on(line("GET", &id), status(404)),
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(
+                    line("GET", &list),
+                    page(vec![entry("app-2--r1", false, 0, IMAGE)], None),
+                ),
             ],
         );
-        let arm = adapter(&base, mapped(&id), None);
-        let begin = || arm.begin(&call(&id, Verb::Stop));
-        // Every deactivation refused: no effect, the first refusal reported.
-        assert_eq!(begin(), Err(refused("RevisionCannotBeDeactivated")));
-        // r1 (and r3) deactivated, r2 refused: the stop definitely failed.
-        let failed = v1(format!("stop-failed:{id}@Conflict"));
-        assert_eq!(begin(), Ok(failed.clone()));
-        assert_eq!(arm.poll(&failed), Ok(Poll::Failed("Conflict".into())));
-        // r1 may have been deactivated: not refused either.
-        assert_eq!(begin(), Ok(failed));
-        // Unknown outcomes alone are watched until none is active.
-        assert_eq!(begin(), Ok(v1(format!("stop:{id}"))));
-        assert_eq!(begin(), Ok(v1(format!("stop:{id}"))));
-        assert_eq!(begin(), Err(refused("TooManyRequests")));
-        assert_eq!(begin(), Err(refused("revision_inventory_incomplete")));
-        assert_eq!(begin(), Err(refused("resource_ownership_conflict")));
-        assert_eq!(begin(), Ok(v1(format!("stop:{id}"))));
-        fake.finish();
+        let arm = adapter(&base, mapped(&app("app-1")), None)
+            .with_stop_only([id.clone()])
+            .unwrap();
+        for verb in [create(), update(), Verb::Delete] {
+            assert_eq!(
+                arm.begin(&call(&id, verb)),
+                Err(refused("resource_unmapped"))
+            );
+        }
+        // Stop-only is per ID: an unlisted app is still unmapped.
+        assert_eq!(
+            arm.begin(&call(&app("app-3"), Verb::Stop)),
+            Err(refused("resource_unmapped"))
+        );
+        assert_eq!(
+            arm.begin(&call(&id, Verb::Stop)),
+            Err(refused("stop_fence_unproven"))
+        );
+        assert_eq!(arm.poll(&v1(format!("stop:{id}"))), Ok(Poll::Succeeded));
+        assert!(
+            fake.finish()
+                .iter()
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
+        );
+    }
+
+    #[test]
+    fn stop_only_ids_are_distinct_unmapped_non_singleton_container_apps() {
+        let id = app("app-1");
+        let client = || {
+            let bodies = BTreeMap::from([(id.clone(), desired(IMAGE))]);
+            ArmClient::for_test("http://127.0.0.1:9", bodies, IdentitySource::Imds, None).unwrap()
+        };
+        let refused_sets = [
+            // Already mapped (exactly or in another case): one role per ID.
+            vec![id.clone()],
+            vec![id.to_ascii_uppercase()],
+            vec![app("app-2"), app("app-2")],
+            vec![app("vlite-app")],
+            vec![format!("{SCOPE}/managedEnvironments/env-1")],
+            vec!["app-2".to_owned()],
+            vec![format!("{SCOPE}/containerApps/App-2")],
+        ];
+        for ids in refused_sets {
+            let error = client().with_stop_only(ids.clone()).err().unwrap();
+            assert_eq!(error.status.as_u16(), 422, "{ids:?}");
+        }
+        assert!(client().with_stop_only([app("app-2")]).is_ok());
+        assert!(client().with_stop_only(Vec::new()).is_ok());
     }
 
     #[test]
@@ -3341,10 +3083,13 @@ mod tests {
             arm.read(&id).unwrap().unwrap().revisions,
             Revisions::Incomplete
         );
-        // Refused before any deactivation is sent, flagged or not.
-        let begin = || arm.begin(&call(&id, Verb::Stop));
-        assert_eq!(begin(), Err(refused("revision_inventory_incomplete")));
-        assert_eq!(begin(), Err(refused("revision_inventory_incomplete")));
+        // Never a complete inventory, flagged or not.
+        for _ in 0..2 {
+            assert_eq!(
+                arm.read(&id).unwrap().unwrap().revisions,
+                Revisions::Incomplete
+            );
+        }
         // Explicit counts, and a deleted app, still decide the same handle.
         assert_eq!(arm.poll(&stop), Ok(Poll::Running));
         assert_eq!(arm.poll(&stop), Ok(Poll::Succeeded));
@@ -3443,6 +3188,516 @@ mod tests {
         fake.finish();
     }
 
+    /// EPIC-005 ITEM-012 readback: a volume or mount the profile body does
+    /// not state is outside the digest's projection, so the read reports
+    /// separately whether the live resource or an active revision declares
+    /// any (any key, any depth, any letter case, even an empty list).
+    #[test]
+    fn a_read_reports_actual_volumes_and_mounts_the_digest_cannot_see() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let env = format!("{SCOPE}/managedEnvironments/env-1");
+        let list = format!("{id}/revisions");
+        let with = |change: fn(&mut Value)| {
+            let mut found = found(IMAGE, Some(OWNER));
+            change(&mut found);
+            ok(found)
+        };
+        let mounted = |name: &str, active: bool, replicas: u64| {
+            let mut item = entry(name, active, replicas, IMAGE);
+            item["properties"]["template"]["containers"][0]["volumeMounts"] =
+                json!([{"volumeName": "data", "mountPath": "/data"}]);
+            item
+        };
+        let active = || page(vec![entry("app-1--r1", true, 1, IMAGE)], None);
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                // Out-of-band volume on the live app.
+                on(
+                    line("GET", &id),
+                    with(|f| {
+                        f["properties"]["template"]["volumes"] = json!([{"name": "data", "storageType": "AzureFile", "storageName": "vlite-data"}]);
+                    }),
+                ),
+                on(line("GET", &list), active()),
+                // An init container's mount, in another letter case.
+                on(
+                    line("GET", &id),
+                    with(|f| {
+                        f["properties"]["template"]["initContainers"] =
+                            json!([{"name": "i", "VOLUMEMOUNTS": [{"volumeName": "x"}]}]);
+                    }),
+                ),
+                on(line("GET", &list), active()),
+                // Even an empty list.
+                on(
+                    line("GET", &id),
+                    with(|f| f["properties"]["template"]["volumes"] = json!([])),
+                ),
+                on(line("GET", &list), active()),
+                // A clean app whose active revision mounts.
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(
+                    line("GET", &list),
+                    page(vec![mounted("app-1--r2", true, 1)], None),
+                ),
+                // Deactivated but still running replicas: still active.
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(
+                    line("GET", &list),
+                    page(vec![mounted("app-1--r1", false, 1)], None),
+                ),
+                // An inactive revision without replicas serves nothing.
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(
+                    line("GET", &list),
+                    page(
+                        vec![
+                            mounted("app-1--r1", false, 0),
+                            entry("app-1--r2", true, 1, IMAGE),
+                        ],
+                        None,
+                    ),
+                ),
+                // A managed environment body is checked the same way.
+                on(
+                    line("GET", &env),
+                    ok(json!({"properties": {"provisioningState": "Succeeded", "volumes": []}})),
+                ),
+                on(
+                    line("GET", &env),
+                    ok(json!({"properties": {"provisioningState": "Succeeded"}})),
+                ),
+            ],
+        );
+        let arm = adapter(&base, mapped(&id), None);
+        let digest = digest::config_digest(&desired(IMAGE));
+        for _ in 0..4 {
+            let observed = arm.read(&id).unwrap().unwrap();
+            // The subset digest alone would accept it.
+            assert_eq!(observed.config_digest, digest);
+            assert!(observed.mounts);
+        }
+        assert!(arm.read(&id).unwrap().unwrap().mounts);
+        let observed = arm.read(&id).unwrap().unwrap();
+        assert!(!observed.mounts);
+        assert!(matches!(observed.revisions, Revisions::Complete(r) if r.len() == 2));
+        assert!(arm.read(&env).unwrap().unwrap().mounts);
+        assert!(!arm.read(&env).unwrap().unwrap().mounts);
+        fake.finish();
+    }
+
+    /// `value` (an app body, its readback or a revision item) declaring the
+    /// reader layout (`templates.ps1`) at secret generation `g`.
+    fn delivered(mut value: Value, g: u32) -> Value {
+        let template = &mut value["properties"]["template"];
+        template["volumes"] = json!([
+            {"name": "vlite-config", "storageType": "Secret", "secrets": [
+                {"secretRef": format!("archive-target-g{g}"), "path": "archive-target.json"},
+                {"secretRef": format!("backend-trust-g{g}"), "path": "trust.json"},
+                {"secretRef": format!("control-target-g{g}"), "path": "control-target.json"},
+                {"secretRef": format!("reader-config-g{g}"), "path": "reader.json"},
+                {"secretRef": format!("verify-g{g}"), "path": "public-keys.json"}
+            ]},
+            {"name": "vlite-data", "storageType": "EmptyDir"}
+        ]);
+        template["containers"][0]["volumeMounts"] = json!([
+            {"volumeName": "vlite-config", "mountPath": "/run/vlite"},
+            {"volumeName": "vlite-data", "mountPath": "/data"}
+        ]);
+        value
+    }
+
+    /// The reader delivery slice: storage the desired body declares exactly
+    /// (live and on every active revision) is not drift; anything else,
+    /// including a missing declaration, is.
+    #[test]
+    fn a_read_reports_storage_that_differs_from_the_desired_declarations() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let list = format!("{id}/revisions");
+        let live = |g: u32, change: fn(&mut Value)| {
+            // Exactly the desired generation's secrets: storage alone varies.
+            let mut found = materialized(delivered(found(IMAGE, Some(OWNER)), g), 3, None);
+            change(&mut found);
+            ok(found)
+        };
+        let revision = |name: &str, active: bool, replicas: u64, g: Option<u32>| {
+            let item = entry(name, active, replicas, IMAGE);
+            g.map_or(item.clone(), |g| delivered(item, g))
+        };
+        let same = |_: &mut Value| {};
+        let current = || page(vec![revision("app-1--r1", true, 1, Some(3))], None);
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                // Exactly as declared, live and on the active revision.
+                on(line("GET", &id), live(3, same)),
+                on(line("GET", &list), current()),
+                // ARM's null members are not declarations.
+                on(
+                    line("GET", &id),
+                    live(3, |f| {
+                        f["properties"]["template"]["volumes"][1]["mountOptions"] = json!(null)
+                    }),
+                ),
+                on(line("GET", &list), current()),
+                // An inactive zero-replica revision serves nothing.
+                on(line("GET", &id), live(3, same)),
+                on(
+                    line("GET", &list),
+                    page(
+                        vec![
+                            revision("app-1--r0", false, 0, None),
+                            revision("app-1--r1", true, 1, Some(3)),
+                        ],
+                        None,
+                    ),
+                ),
+                // Another secret generation live.
+                on(line("GET", &id), live(4, same)),
+                on(line("GET", &list), current()),
+                // An extra out-of-band volume live.
+                on(
+                    line("GET", &id),
+                    live(3, |f| {
+                        f["properties"]["template"]["volumes"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"name": "w", "storageType": "AzureFile", "storageName": "vlite-data"}));
+                    }),
+                ),
+                on(line("GET", &list), current()),
+                // An init container's mount, in another letter case.
+                on(
+                    line("GET", &id),
+                    live(3, |f| {
+                        f["properties"]["template"]["initContainers"] =
+                            json!([{"name": "i", "VOLUMEMOUNTS": [{"volumeName": "vlite-data"}]}]);
+                    }),
+                ),
+                on(line("GET", &list), current()),
+                // The live app lost its declarations.
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(line("GET", &list), current()),
+                // An active revision without them, or of another generation.
+                on(line("GET", &id), live(3, same)),
+                on(
+                    line("GET", &list),
+                    page(vec![revision("app-1--r2", true, 1, None)], None),
+                ),
+                on(line("GET", &id), live(3, same)),
+                on(
+                    line("GET", &list),
+                    page(vec![revision("app-1--r2", true, 1, Some(2))], None),
+                ),
+            ],
+        );
+        let arm = adapter(
+            &base,
+            vec![(id.clone(), delivered(desired(IMAGE), 3))],
+            None,
+        );
+        for _ in 0..3 {
+            let observed = arm.read(&id).unwrap().unwrap();
+            assert!(!observed.mounts);
+            assert!(matches!(observed.revisions, Revisions::Complete(_)));
+        }
+        for _ in 0..6 {
+            assert!(arm.read(&id).unwrap().unwrap().mounts);
+        }
+        fake.finish();
+    }
+
+    /// ha-reader-identity-contract: the subset digest cannot see a managed
+    /// identity added out of band, so a desired body stating its identity
+    /// is compared whole on the live read: exactly its type and its set of
+    /// user-assigned identities (ARM's echoed IDs ignored), else drift.
+    #[test]
+    fn a_read_reports_a_managed_identity_other_than_the_desired_one() {
+        const MI: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/reader";
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let list = format!("{id}/revisions");
+        let identity = |found: &mut Value, value: Value| found["identity"] = value;
+        let live = |change: &dyn Fn(&mut Value)| {
+            let mut found = found(IMAGE, Some(OWNER));
+            identity(
+                &mut found,
+                json!({"type": "UserAssigned", "userAssignedIdentities": {
+                    MI: {"principalId": "p", "clientId": "c"}
+                }}),
+            );
+            change(&mut found);
+            ok(found)
+        };
+        let current = || page(vec![entry("app-1--r1", true, 1, IMAGE)], None);
+        type Change = Box<dyn Fn(&mut Value)>;
+        let steps: Vec<(String, Change)> = vec![
+            // Exactly as declared, with ARM's echoed IDs.
+            ("same".into(), Box::new(|_| {})),
+            // The identity key recased by ARM.
+            (
+                "recased".into(),
+                Box::new(|f| {
+                    f["identity"]["userAssignedIdentities"] = json!({MI.to_ascii_lowercase(): {}})
+                }),
+            ),
+            // A second identity added out of band.
+            (
+                "extra".into(),
+                Box::new(|f| {
+                    f["identity"]["userAssignedIdentities"][MI.replace("/reader", "/writer")] =
+                        json!({})
+                }),
+            ),
+            // Another identity instead.
+            (
+                "other".into(),
+                Box::new(|f| {
+                    f["identity"]["userAssignedIdentities"] =
+                        json!({MI.replace("/reader", "/writer"): {}})
+                }),
+            ),
+            // A system-assigned identity as well.
+            (
+                "system".into(),
+                Box::new(|f| f["identity"]["type"] = json!("SystemAssigned, UserAssigned")),
+            ),
+            // No identity at all.
+            (
+                "missing".into(),
+                Box::new(|f| {
+                    f.as_object_mut().unwrap().remove("identity");
+                }),
+            ),
+            // A second spelling of the key.
+            (
+                "twin".into(),
+                Box::new(|f| f["Identity"] = json!({"type": "SystemAssigned"})),
+            ),
+        ];
+        let mut answers = vec![token()];
+        for (_, change) in &steps {
+            answers.push(on(line("GET", &id), live(change.as_ref())));
+            answers.push(on(line("GET", &list), current()));
+        }
+        // A body stating no identity (a writer's) is not compared.
+        answers.push(token());
+        answers.push(on(line("GET", &id), live(&|_| {})));
+        answers.push(on(line("GET", &list), current()));
+        let fake = serve(listener, answers);
+        let mut body = desired(IMAGE);
+        identity(
+            &mut body,
+            json!({"type": "UserAssigned", "userAssignedIdentities": {MI: {}}}),
+        );
+        let arm = adapter(&base, vec![(id.clone(), body)], None);
+        for (name, _) in &steps {
+            let drift = !matches!(name.as_str(), "same" | "recased");
+            assert_eq!(arm.read(&id).unwrap().unwrap().mounts, drift, "{name}");
+        }
+        let writer = adapter(&base, mapped(&id), None);
+        assert!(!writer.read(&id).unwrap().unwrap().mounts);
+        fake.finish();
+    }
+
+    /// `found` (a live app readback) listing the secrets a reader at
+    /// generation `g` with token secret `token` references, by name only:
+    /// ARM never echoes a secret's value on a read.
+    fn materialized(mut found: Value, g: u32, token: Option<&str>) -> Value {
+        let mut names: Vec<Value> = [
+            "archive-target",
+            "backend-trust",
+            "control-target",
+            "reader-config",
+            "verify",
+        ]
+        .iter()
+        .map(|prefix| json!({"name": format!("{prefix}-g{g}")}))
+        .collect();
+        names.extend(token.map(|token| json!({"name": token})));
+        found["properties"]["configuration"]["secrets"] = Value::Array(names);
+        found
+    }
+
+    /// ha-reader-materialization-contract: the subset digest never sees
+    /// `configuration.secrets` (the desired body carries none), so a reader
+    /// whose desired body declares the layout is compared on the live read:
+    /// its secrets must be exactly the declared generation's projections and
+    /// the token its env references, by name, with nothing but a name.
+    /// Presence by name only, never proof of any secret's contents.
+    #[test]
+    fn a_read_reports_a_secret_set_other_than_the_declared_generation() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let list = format!("{id}/revisions");
+        let current = || page(vec![delivered(entry("app-1--r1", true, 1, IMAGE), 3)], None);
+        fn secrets(f: &Value) -> Vec<Value> {
+            f["properties"]["configuration"]["secrets"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+        type Change = Box<dyn Fn(&mut Value)>;
+        let steps: Vec<(&str, Change)> = vec![
+            ("same", Box::new(|_| {})),
+            // ARM's null members are not declarations.
+            (
+                "null value",
+                Box::new(|f| f["properties"]["configuration"]["secrets"][0]["value"] = json!(null)),
+            ),
+            // Listed in another order.
+            (
+                "reordered",
+                Box::new(|f| {
+                    let mut all = secrets(f);
+                    all.reverse();
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // Another generation's secrets as well (a racing or replayed
+            // rotation): not this generation's exact set.
+            (
+                "extra generation",
+                Box::new(|f| {
+                    let extra = materialized(json!({}), 4, Some("reader-token"));
+                    let mut all = secrets(f);
+                    all.extend(
+                        extra["properties"]["configuration"]["secrets"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .take(5)
+                            .cloned(),
+                    );
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // Only another generation's.
+            (
+                "other generation",
+                Box::new(|f| *f = materialized(f.clone(), 4, Some("reader-token"))),
+            ),
+            // An out-of-band secret.
+            (
+                "extra",
+                Box::new(|f| {
+                    let mut all = secrets(f);
+                    all.push(json!({"name": "other"}));
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // A projection's secret missing (never materialized).
+            (
+                "missing",
+                Box::new(|f| {
+                    let mut all = secrets(f);
+                    all.remove(4);
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // The token's secret missing.
+            (
+                "no token",
+                Box::new(|f| {
+                    let mut all = secrets(f);
+                    all.pop();
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // None listed at all.
+            (
+                "none",
+                Box::new(|f| {
+                    f["properties"]["configuration"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("secrets");
+                }),
+            ),
+            // A name listed twice.
+            (
+                "duplicate",
+                Box::new(|f| {
+                    let mut all = secrets(f);
+                    all.push(all[0].clone());
+                    f["properties"]["configuration"]["secrets"] = Value::Array(all);
+                }),
+            ),
+            // Another letter case.
+            (
+                "recased",
+                Box::new(|f| {
+                    f["properties"]["configuration"]["secrets"][0]["name"] =
+                        json!("ARCHIVE-TARGET-G3")
+                }),
+            ),
+            // A Key Vault reference instead of a platform secret.
+            (
+                "key vault",
+                Box::new(|f| {
+                    f["properties"]["configuration"]["secrets"][1]["keyVaultUrl"] =
+                        json!("https://kv.vault.azure.net/secrets/x");
+                    f["properties"]["configuration"]["secrets"][1]["identity"] = json!("system");
+                }),
+            ),
+            // An echoed value.
+            (
+                "value",
+                Box::new(|f| f["properties"]["configuration"]["secrets"][2]["value"] = json!("v")),
+            ),
+            // Not a list, or an entry without a name.
+            (
+                "not a list",
+                Box::new(|f| f["properties"]["configuration"]["secrets"] = json!({})),
+            ),
+            (
+                "unnamed",
+                Box::new(|f| f["properties"]["configuration"]["secrets"][0] = json!({})),
+            ),
+            // A second spelling of the key.
+            (
+                "twin",
+                Box::new(|f| f["properties"]["configuration"]["Secrets"] = json!([])),
+            ),
+        ];
+        let mut answers = vec![token()];
+        for (_, change) in &steps {
+            let mut found = materialized(
+                delivered(found(IMAGE, Some(OWNER)), 3),
+                3,
+                Some("reader-token"),
+            );
+            found["properties"]["template"]["containers"][0]["env"] =
+                json!([{"name": "VLITE_AUTH_TOKEN", "secretRef": "reader-token"}]);
+            change(&mut found);
+            answers.push(on(line("GET", &id), ok(found)));
+            answers.push(on(line("GET", &list), current()));
+        }
+        // A body declaring no reader layout (a writer's) is not compared.
+        answers.push(token());
+        answers.push(on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))));
+        answers.push(on(
+            line("GET", &list),
+            page(vec![entry("app-1--r1", true, 1, IMAGE)], None),
+        ));
+        let fake = serve(listener, answers);
+        let mut body = delivered(desired(IMAGE), 3);
+        body["properties"]["template"]["containers"][0]["env"] =
+            json!([{"name": "VLITE_AUTH_TOKEN", "secretRef": "reader-token"}]);
+        let arm = adapter(&base, vec![(id.clone(), body)], None);
+        for (name, _) in &steps {
+            let drift = !matches!(*name, "same" | "null value" | "reordered");
+            assert_eq!(arm.read(&id).unwrap().unwrap().mounts, drift, "{name}");
+        }
+        let writer = adapter(&base, mapped(&id), None);
+        assert!(!writer.read(&id).unwrap().unwrap().mounts);
+        fake.finish();
+    }
     #[test]
     fn the_owner_is_the_reserved_tag_in_any_case() {
         let (listener, base) = bind();
@@ -3680,11 +3935,8 @@ mod tests {
         {
             assert_eq!(revisions(), Revisions::Incomplete, "{case}");
         }
-        // Nothing listed is deactivated, not even our own revision.
-        assert_eq!(
-            arm.begin(&call(&id, Verb::Stop)),
-            Err(refused("revision_inventory_incomplete"))
-        );
+        // Another app's revision beside our own leaves ours unproven.
+        assert_eq!(revisions(), Revisions::Incomplete);
         // Another app's stopped revision never proves ours stopped.
         assert_eq!(arm.poll(&v1(format!("stop:{id}"))), Err(ArmError::Unknown));
         let digest = digest::config_digest(&desired(IMAGE));
@@ -3737,7 +3989,6 @@ mod tests {
             format!("{list}/app-1--r1?{pinned}"),
             format!("{SCOPE}/containerApps?{pinned}"),
             format!("{list}?api-version=2024-03-01&$skiptoken=2"),
-            format!("{list}?$skiptoken=2"),
             format!("{list}?{pinned}&{pinned}&$skiptoken=2"),
             format!("{list}?{pinned}&$filter=properties/active%20eq%20false&$skiptoken=2"),
             format!("{list}?{pinned}&%24FILTER=x&$skiptoken=2"),
@@ -3751,17 +4002,15 @@ mod tests {
             // The link itself is never requested.
             fake.finish();
         }
-        // An active revision on such a page is never deactivated.
+        // An active revision on such a page still leaves it incomplete.
         let (listener, base) = bind();
         let fake = serve(
             listener,
             vec![token(), ours(), first(&base, &elsewhere[0], true)],
         );
         let arm = adapter(&base, mapped(&id), None);
-        assert_eq!(
-            arm.begin(&call(&id, Verb::Stop)),
-            Err(refused("revision_inventory_incomplete"))
-        );
+        let revisions = arm.read(&id).unwrap().unwrap().revisions;
+        assert_eq!(revisions, Revisions::Incomplete);
         fake.finish();
         // The provider may recase the path and add its own continuation.
         let (listener, base) = bind();
@@ -3782,6 +4031,65 @@ mod tests {
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
+        let digest = digest::config_digest(&desired(IMAGE));
+        assert_eq!(
+            arm.read(&id).unwrap().unwrap().revisions,
+            Revisions::Complete(vec![
+                Revision {
+                    name: "app-1--r1".into(),
+                    active: false,
+                    config_digest: digest.clone(),
+                },
+                Revision {
+                    name: "app-1--r2".into(),
+                    active: true,
+                    config_digest: digest,
+                },
+            ])
+        );
+        fake.finish();
+    }
+
+    #[test]
+    fn a_next_page_without_api_version_uses_the_current_pinned_version() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let list = format!("{id}/revisions");
+        let next = format!("{list}?$skiptoken=abc");
+        let arm = adapter(&base, mapped(&id), None);
+        let normalized = arm
+            .continuation(&id, &format!("{base}{next}"), API_VERSION)
+            .unwrap();
+        let query: Vec<_> = normalized
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert_eq!(
+            query,
+            vec![
+                ("$skiptoken".to_owned(), "abc".to_owned()),
+                ("api-version".to_owned(), API_VERSION.to_owned()),
+            ]
+        );
+        let second_request = format!("GET {}?{}", normalized.path(), normalized.query().unwrap());
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(
+                    line("GET", &list),
+                    page(
+                        vec![entry("app-1--r1", false, 0, IMAGE)],
+                        Some(&format!("{base}{next}")),
+                    ),
+                ),
+                on(
+                    second_request,
+                    page(vec![entry("app-1--r2", true, 1, IMAGE)], None),
+                ),
+            ],
+        );
         let digest = digest::config_digest(&desired(IMAGE));
         assert_eq!(
             arm.read(&id).unwrap().unwrap().revisions,
@@ -3837,6 +4145,7 @@ mod tests {
                 config_digest: digest::config_digest(body),
                 succeeded,
                 revisions: Revisions::NotApplicable,
+                mounts: false,
             }))
         };
         // A storage has no provisioning state: present is succeeded.
@@ -4137,39 +4446,34 @@ mod tests {
     }
 
     #[test]
-    fn an_over_long_monitor_persists_only_its_fallback() {
+    fn persisted_resource_and_absent_handles_still_read_back() {
         let (listener, base) = bind();
         let id = app("app-1");
-        // Persistable alone, but not with its fallback.
-        let room = 2048 - "async:".len() - format!("{base}/operations/").len();
-        let tight = format!("{base}/operations/{}", "c".repeat(room));
-        let headers = [
-            ("azure-asyncoperation", tight.as_str()),
-            ("location", tight.as_str()),
-        ];
         let fake = serve(
             listener,
             vec![
                 token(),
+                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
                 on(line("GET", &id), status(404)),
-                on(line("PUT", &id), reply(201, &headers, "")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
-                on(line("GET", &id), ok(found("other", Some(OWNER)))),
-                on(line("PUT", &id), reply(200, &headers, "")),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
             ],
         );
         let arm = adapter(&base, mapped(&id), None);
-        let resource = v1(format!("resource:{id}"));
-        assert_eq!(arm.begin(&call(&id, create())), Ok(resource.clone()));
-        assert_eq!(arm.poll(&resource), Ok(Poll::Succeeded));
-        let handle = v1(format!(
-            "update:{id}@{}",
-            digest::config_digest(&desired(IMAGE))
-        ));
-        assert_eq!(arm.begin(&call(&id, update())), Ok(handle.clone()));
-        assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
-        fake.finish();
+        // A new create, update or delete is refused; one persisted earlier
+        // still reads back.
+        for (verb, code) in [
+            (create(), "create_primitive_unproven"),
+            (update(), "update_fence_unproven"),
+            (Verb::Delete, "delete_fence_unproven"),
+        ] {
+            assert_eq!(arm.begin(&call(&id, verb)), Err(refused(code)));
+        }
+        assert_eq!(arm.poll(&v1(format!("resource:{id}"))), Ok(Poll::Succeeded));
+        assert_eq!(arm.poll(&v1(format!("absent:{id}"))), Ok(Poll::Succeeded));
+        assert!(
+            fake.finish()
+                .iter()
+                .all(|s| s.line.starts_with("GET ") && s.body.is_empty())
+        );
     }
 
     // ------------------------------------------------------ construction
@@ -4223,139 +4527,470 @@ mod tests {
         assert_eq!(error.status.as_u16(), 422);
     }
 
+    /// The reader delivery slice: no authorized source materializes the
+    /// generation's ACA secrets (the PUT carries no `configuration.secrets`),
+    /// so the production adapter is never built for a body declaring them.
+    /// Writer bodies and the loopback adapter are unaffected.
+    #[test]
+    fn the_production_adapter_refuses_a_declared_reader_secret_delivery() {
+        let id = app("app-1");
+        let bodies = BTreeMap::from([(id.clone(), delivered(desired(IMAGE), 3))]);
+        let error = ArmClient::new(bodies.clone(), IdentitySource::Imds, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.status.as_u16(), error.code),
+            (409, "reader_secret_source_unproven")
+        );
+        ArmClient::for_test("http://127.0.0.1:9/", bodies, IdentitySource::Imds, None).unwrap();
+        // The layout exactly as `templates.ps1` generates it.
+        let mut generated = desired(IMAGE);
+        generated["properties"]["template"]["volumes"] =
+            serde_json::from_str(aca::GENERATED_READER_VOLUMES).unwrap();
+        generated["properties"]["template"]["containers"][0]["volumeMounts"] =
+            serde_json::from_str(aca::GENERATED_READER_MOUNTS).unwrap();
+        // A malformed secret delivery never slips past the gate as "not a
+        // delivery": mixed generations, a duplicated or extra projection,
+        // an extra secret volume, a recased storage type or secrets list,
+        // or a secret volume nested elsewhere.
+        let secrets = |v: &mut Value| -> Vec<Value> {
+            v["properties"]["template"]["volumes"][0]["secrets"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        type Change = Box<dyn Fn(&mut Value)>;
+        let malformed: Vec<Change> = vec![
+            Box::new(|v| {
+                v["properties"]["template"]["volumes"][0]["secrets"][1]["secretRef"] =
+                    json!("backend-trust-g4")
+            }),
+            Box::new(move |v| {
+                let mut s = secrets(v);
+                s[4] = s[0].clone();
+                v["properties"]["template"]["volumes"][0]["secrets"] = json!(s);
+            }),
+            Box::new(move |v| {
+                let mut s = secrets(v);
+                s.push(json!({"secretRef": "admin-token-g3", "path": "admin.json"}));
+                v["properties"]["template"]["volumes"][0]["secrets"] = json!(s);
+            }),
+            Box::new(|v| {
+                v["properties"]["template"]["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "more", "storageType": "Secret"}))
+            }),
+            Box::new(|v| {
+                v["properties"]["template"]["volumes"][0]["storageType"] = json!("secret")
+            }),
+            Box::new(|v| {
+                let volume = v["properties"]["template"]["volumes"][0]
+                    .as_object_mut()
+                    .unwrap();
+                let list = volume.remove("secrets").unwrap();
+                volume.insert("Secrets".into(), list);
+            }),
+            Box::new(|v| {
+                v["properties"]["template"]["volumes"] = json!([]);
+                v["properties"]["template"]["containers"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volumeMounts");
+                v["properties"]["Volumes"] = json!([{"name": "x", "storageType": "Secret"}]);
+            }),
+        ];
+        for (at, body) in std::iter::once(generated.clone())
+            .chain(malformed.iter().map(|change| {
+                let mut body = delivered(desired(IMAGE), 3);
+                change(&mut body);
+                body
+            }))
+            .enumerate()
+        {
+            let error = ArmClient::new(
+                BTreeMap::from([(id.clone(), body)]),
+                IdentitySource::Imds,
+                None,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("case {at} built"));
+            assert_eq!(error.code, "reader_secret_source_unproven", "case {at}");
+        }
+        let mut writer = desired(IMAGE);
+        writer["properties"]["template"]["volumes"] =
+            json!([{"name": "data", "storageType": "AzureFile", "storageName": "vlite-data"}]);
+        ArmClient::new(
+            BTreeMap::from([(id.clone(), writer)]),
+            IdentitySource::Imds,
+            None,
+        )
+        .unwrap();
+        // Storage without any secret volume is not a secret delivery.
+        let mut scratch = desired(IMAGE);
+        scratch["properties"]["template"]["volumes"] =
+            json!([{"name": "scratch", "storageType": "EmptyDir"}]);
+        ArmClient::new(BTreeMap::from([(id, scratch)]), IdentitySource::Imds, None).unwrap();
+    }
+
     // ------------------------------------------------ worker round trip
 
-    /// ITEM-022 wiring: one worker attempt drives this adapter through the
-    /// driver: the never-adopt pre-read, the create-only PUT, its async
-    /// operation and the exact readback that settles the step. Only the
-    /// test-only proofs let the attempt past the preflight gates.
+    /// A submitted create of one writer app, accepted and reserved, and the
+    /// loopback adapter the worker builds for it.
+    struct Submitted {
+        memory: Arc<Memory>,
+        objects: Objects,
+        ops: Operations,
+        operation: String,
+        owner: String,
+        control: Vec<u8>,
+    }
+
+    const WORKER_CONTROL: &str = "control/state.json";
+
+    impl Submitted {
+        fn new() -> Self {
+            Self::with_apps(&["app-1"])
+        }
+
+        /// A create of the owned writer apps `names`, in profile order.
+        fn with_apps(names: &[&str]) -> Self {
+            use super::super::Kind;
+            const PREFIX: &str = "tenant-operations";
+            const NOW: u64 = 1_700_000_000_000;
+            const INIT: &str = r#"{"dimension":"from-approved-profile"}"#;
+            let ids: Vec<String> = names.iter().map(|name| app(name)).collect();
+            let resources: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"id": id, "ownership": "owned", "body": desired(IMAGE)}))
+                .collect();
+            let profile = json!({ "resources": resources }).to_string();
+            let directory = tempfile::tempdir().unwrap();
+            let store = tenants::Store::load(directory.path()).unwrap();
+            let credentials = credentials::Store::load(directory.path()).unwrap();
+            let memory = Arc::new(Memory::default());
+            let objects = Objects::new(memory.clone(), WORKER_CONTROL);
+            objects
+                .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
+                .unwrap();
+            let ops = Operations::new(memory.clone(), PREFIX);
+            let request = json!({
+                "idempotency_key": "a",
+                "request": {
+                    "kind": "create",
+                    "name": "contoso",
+                    "max_vectors": 1000,
+                    "writer_profile": sha256_hex(profile.as_bytes()),
+                    "initialization": sha256_hex(INIT.as_bytes()),
+                    "resources": ids,
+                    "secret_versions": ["archive-sas@3"],
+                    "archive_target": crate::server::tenant_provisioning::archive_target::tests::target(1),
+                },
+                "contents": [profile, INIT],
+            });
+            let submit = admin::Command::Submit {
+                kind: Kind::Create,
+                tenant: None,
+                request: request.to_string().into_bytes(),
+            };
+            let deployments = admin::Deployments::new(memory.clone(), WORKER_CONTROL, PREFIX);
+            let created = admin::run(&deployments, &store, None, submit, NOW).unwrap();
+            let operation = created["operation"]["operation_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let owner = format!(
+                "vlite-tenant:{}",
+                ops.load(&operation).unwrap().intent.tenant_id
+            );
+            let control = memory.raw(WORKER_CONTROL).unwrap();
+            Self {
+                memory,
+                objects,
+                ops,
+                operation,
+                owner,
+                control,
+            }
+        }
+
+        /// One worker attempt as `worker-1` with the test-only proofs, the
+        /// only way past the preflight gates, through `ArmClient` at `base`.
+        fn work(&self, base: &str, operation: Option<&str>) -> super::super::worker::Attempt {
+            use super::super::aca::{BudgetApproval, Demand, Qualification, QuotaProof};
+            use super::super::worker;
+            let proofs = worker::Proofs {
+                qualification: Some(Qualification::for_test()),
+                quota: Some(QuotaProof::for_test(Demand {
+                    apps: 10,
+                    cores_milli: 10_000,
+                    memory_mib: 100_000,
+                })),
+                budget: Some(BudgetApproval::for_test()),
+            };
+            let adapter = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                let identity = IdentitySource::Platform {
+                    endpoint: format!("{base}/msi/token"),
+                    header: "hdr-secret".into(),
+                };
+                Ok(Box::new(ArmClient::for_test(
+                    base,
+                    bodies.clone(),
+                    identity,
+                    None,
+                )?))
+            };
+            worker::work(
+                &self.objects,
+                &self.ops,
+                &proofs,
+                &adapter,
+                operation,
+                "worker-1",
+            )
+            .unwrap()
+            .unwrap()
+        }
+
+        /// The single journal step, claimed by `worker-1`; no control write.
+        fn step(&self) -> super::super::Step {
+            let journal = self.ops.journal(&self.operation).unwrap();
+            assert_eq!(journal.attempt.as_deref(), Some("worker-1"));
+            assert_eq!(journal.steps.len(), 1);
+            assert_eq!(self.memory.raw(WORKER_CONTROL).unwrap(), self.control);
+            journal.steps.into_iter().next().unwrap()
+        }
+
+        /// Claims for `worker-1` and journals app `name`'s create uncertain,
+        /// as a dispatch before the refusal left it, with its persisted
+        /// handle when `with_handle`. Returns its sequence and handle.
+        fn dispatched(&self, name: &str, with_handle: bool) -> (u64, Option<String>) {
+            let (id, owner, operation) = (app(name), &self.owner, &self.operation);
+            let digest = digest::config_digest(&desired(IMAGE));
+            let action = Action {
+                resource: id.clone(),
+                operation: "create-app".into(),
+                request_digest: sha256_hex(
+                    format!("{owner}\0{id}\0create-app\0{digest}").as_bytes(),
+                ),
+                destructive: false,
+            };
+            self.ops.claim(operation, "worker-1", None).unwrap();
+            let Decision::Dispatch(sequence) =
+                self.ops.record(operation, "worker-1", &action).unwrap()
+            else {
+                panic!("new create was not recorded");
+            };
+            if !with_handle {
+                return (sequence, None);
+            }
+            // Stamped now: the worker's adapter keeps real time.
+            let started = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+                - 1_000;
+            let handle = format!(
+                "arm:1:{}",
+                json!({"api": API_VERSION, "owner": owner, "started": started,
+                    "deadline": started + POLL_BUDGET_MS, "op": format!("resource:{id}")})
+            );
+            self.ops
+                .observe(operation, "worker-1", sequence, &handle)
+                .unwrap();
+            (sequence, Some(handle))
+        }
+    }
+
+    /// Neither constructor's adapter can dispatch a new create or a new
+    /// update: neither a create-only primitive nor a conditional update is
+    /// proven for ACA.
     #[test]
-    fn one_worker_attempt_provisions_a_writer_through_the_adapter() {
-        use super::super::aca::{BudgetApproval, Demand, Qualification, QuotaProof};
-        use super::super::{
-            Kind, Objects, Operations, Snapshot, StepOutcome, admin, sha256_hex, worker,
-        };
-        use crate::server::cloud_backup::fake::Memory;
-        use crate::server::{credentials, tenants};
-        use std::sync::Arc;
+    fn the_adapter_declares_new_creates_unproven() {
+        let bodies = BTreeMap::from([(app("app-1"), desired(IMAGE))]);
+        let production = ArmClient::new(bodies.clone(), IdentitySource::Imds, None).unwrap();
+        assert!(!production.dispatches_new_creates());
+        assert!(!production.dispatches_new_updates());
+        let (_listener, base) = bind();
+        let loopback = ArmClient::for_test(&base, bodies, IdentitySource::Imds, None).unwrap();
+        assert!(!loopback.dispatches_new_creates());
+        assert!(!loopback.dispatches_new_updates());
+    }
 
-        const CONTROL: &str = "control/state.json";
-        const PREFIX: &str = "tenant-operations";
-        const NOW: u64 = 1_700_000_000_000;
-        const INIT: &str = r#"{"dimension":"from-approved-profile"}"#;
-        let id = app("app-1");
-        let profile =
-            json!({"resources": [{"id": id, "ownership": "owned", "body": desired(IMAGE)}]})
-                .to_string();
-        let directory = tempfile::tempdir().unwrap();
-        let store = tenants::Store::load(directory.path()).unwrap();
-        let credentials = credentials::Store::load(directory.path()).unwrap();
-        let memory = Arc::new(Memory::default());
-        let objects = Objects::new(memory.clone(), CONTROL);
-        objects
-            .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
-            .unwrap();
-        let ops = Operations::new(memory.clone(), PREFIX);
-        let request = json!({
-            "idempotency_key": "a",
-            "request": {
-                "kind": "create",
-                "name": "contoso",
-                "max_vectors": 1000,
-                "writer_profile": sha256_hex(profile.as_bytes()),
-                "initialization": sha256_hex(INIT.as_bytes()),
-                "resources": [id],
-                "secret_versions": ["archive-sas@3"],
-            },
-            "contents": [profile, INIT],
-        });
-        let submit = admin::Command::Submit {
-            kind: Kind::Create,
-            tenant: None,
-            request: request.to_string().into_bytes(),
-        };
-        let deployments = admin::Deployments::new(memory.clone(), CONTROL, PREFIX);
-        let created = admin::run(&deployments, &store, None, submit, NOW).unwrap();
-        let operation = created["operation"]["operation_id"].as_str().unwrap();
-        let owner = format!(
-            "vlite-tenant:{}",
-            ops.load(operation).unwrap().intent.tenant_id
-        );
-        let control = memory.raw(CONTROL).unwrap();
-
+    /// ITEM-022 wiring: a worker attempt whose operation is unclaimed would
+    /// have to dispatch a new create, which this adapter cannot do, so it is
+    /// blocked before the claim: no token, no request (not even the
+    /// never-adopt pre-read), no journal and an untouched reservation, so a
+    /// later attempt can still take it once a create primitive is proven.
+    #[test]
+    fn one_worker_attempt_refuses_a_new_writer_create_before_the_claim() {
+        use super::super::worker;
+        let submitted = Submitted::new();
         let (listener, base) = bind();
-        let path = format!(
-            "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.App/locations/westus2/containerappOperationStatuses/op-1?api-version={API_VERSION}"
+        let fake = serve(listener, vec![]);
+        let journal = submitted.ops.journal(&submitted.operation).unwrap();
+        let done = submitted.work(&base, None);
+        assert_eq!(
+            (done.outcome, done.error.as_ref().map(|e| e.code)),
+            (worker::Outcome::Blocked, Some("create_primitive_unproven"))
         );
-        let mut pending = found(IMAGE, Some(&owner));
-        pending["properties"]["provisioningState"] = json!("InProgress");
+        assert_eq!(done.intent.operation_id, submitted.operation);
+        assert!(fake.finish().is_empty());
+        assert_eq!(
+            submitted.ops.journal(&submitted.operation).unwrap(),
+            journal
+        );
+        assert!(journal.attempt.is_none() && journal.steps.is_empty());
+        assert_eq!(
+            submitted.memory.raw(WORKER_CONTROL).unwrap(),
+            submitted.control
+        );
+        // Still selectable, and refused the same way again.
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let again = submitted.work(&base, None);
+        assert_eq!(
+            (again.outcome, again.error.as_ref().map(|e| e.code)),
+            (worker::Outcome::Blocked, Some("create_primitive_unproven"))
+        );
+        assert!(fake.finish().is_empty());
+        assert_eq!(
+            submitted.ops.journal(&submitted.operation).unwrap(),
+            journal
+        );
+    }
+
+    /// A create dispatched before the refusal and journaled uncertain with
+    /// its handle is still resumed: the worker polls the persisted handle
+    /// (never re-dispatching), then the exact readback settles `created`.
+    #[test]
+    fn a_worker_resumes_a_persisted_create_handle_through_the_adapter() {
+        use super::super::worker;
+        let submitted = Submitted::new();
+        let id = app("app-1");
+        let (owner, operation) = (&submitted.owner, &submitted.operation);
+        let (_, handle) = submitted.dispatched("app-1", true);
+        let (listener, base) = bind();
+        let ours = || on(line("GET", &id), ok(found(IMAGE, Some(owner))));
         let fake = serve(
             listener,
             vec![
                 token(),
-                // The driver's never-adopt pre-read, then the adapter's own.
-                on(line("GET", &id), status(404)),
-                on(line("GET", &id), status(404)),
-                on(
-                    line("PUT", &id),
-                    reply(
-                        201,
-                        &[("azure-asyncoperation", &format!("{base}{path}"))],
-                        &pending.to_string(),
-                    ),
-                ),
-                on(format!("GET {path}"), ok(json!({"status": "Succeeded"}))),
-                on(line("GET", &id), ok(found(IMAGE, Some(&owner)))),
+                // The persisted handle's readback, then the driver's own.
+                ours(),
+                ours(),
                 on(
                     line("GET", &format!("{id}/revisions")),
                     page(vec![entry("app-1--r2", true, 1, IMAGE)], None),
                 ),
             ],
         );
-        let proofs = worker::Proofs {
-            qualification: Some(Qualification::for_test()),
-            quota: Some(QuotaProof::for_test(Demand {
-                apps: 10,
-                cores_milli: 10_000,
-                memory_mib: 100_000,
-            })),
-            budget: Some(BudgetApproval::for_test()),
-        };
-        let adapter = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            let identity = IdentitySource::Platform {
-                endpoint: format!("{base}/msi/token"),
-                header: "hdr-secret".into(),
-            };
-            Ok(Box::new(ArmClient::for_test(
-                &base,
-                bodies.clone(),
-                identity,
-                None,
-            )?))
-        };
-        let done = worker::work(&objects, &ops, &proofs, &adapter, None, "worker-1")
-            .unwrap()
-            .unwrap();
+        let done = submitted.work(&base, Some(operation));
         assert_eq!(
             (done.outcome, done.error.as_ref().map(|e| e.code)),
             (worker::Outcome::Provisioned, None)
         );
-        let seen = fake.finish();
-        assert_eq!(serde_json::from_slice::<Value>(&seen[3].body).unwrap(), {
-            let mut body = desired(IMAGE);
-            body["tags"]["vlite-tenant"] = json!(owner);
-            body
-        });
-        let journal = ops.journal(operation).unwrap();
-        assert_eq!(journal.attempt.as_deref(), Some("worker-1"));
-        assert_eq!(journal.steps.len(), 1);
+        assert!(
+            fake.finish()
+                .iter()
+                .all(|seen| !seen.line.starts_with("PUT"))
+        );
+        let step = submitted.step();
+        assert_eq!(step.arm_operation, handle);
         assert_eq!(
-            journal.steps[0].outcome,
+            step.outcome,
             StepOutcome::Settled {
                 observed: "created".into()
             }
         );
-        // No route: the control state is untouched.
-        assert_eq!(memory.raw(CONTROL).unwrap(), control);
+    }
+
+    /// A same-attempt resume whose earlier create has a persisted handle and
+    /// whose next owned app was never journaled: the handle is still polled
+    /// and settled `created`, then the new create this adapter cannot make
+    /// is blocked before its never-adopt pre-read, record or dispatch. The
+    /// claim and the settled step stand; nothing is journaled for app-2.
+    #[test]
+    fn a_resume_polls_its_handle_then_blocks_the_next_new_create() {
+        use super::super::worker;
+        let submitted = Submitted::with_apps(&["app-1", "app-2"]);
+        let id = app("app-1");
+        let (owner, operation) = (&submitted.owner, &submitted.operation);
+        let (_, handle) = submitted.dispatched("app-1", true);
+        let (listener, base) = bind();
+        let ours = || on(line("GET", &id), ok(found(IMAGE, Some(owner))));
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                ours(),
+                ours(),
+                on(
+                    line("GET", &format!("{id}/revisions")),
+                    page(vec![entry("app-1--r2", true, 1, IMAGE)], None),
+                ),
+                // Nothing for app-2: no pre-read, no PUT.
+            ],
+        );
+        let done = submitted.work(&base, Some(operation));
+        assert_eq!(
+            (done.outcome, done.error.as_ref().map(|e| e.code)),
+            (worker::Outcome::Blocked, Some("create_primitive_unproven"))
+        );
+        assert!(
+            done.error
+                .unwrap()
+                .message
+                .ends_with("stays claimed by attempt worker-1 until it is proven stopped")
+        );
+        fake.finish();
+        let step = submitted.step();
+        assert_eq!(step.action.resource, id);
+        assert_eq!(step.arm_operation, handle);
+        assert_eq!(
+            step.outcome,
+            StepOutcome::Settled {
+                observed: "created".into()
+            }
+        );
+        // Again: the settled step is reused and app-2 is blocked the same
+        // way, with no request at all.
+        let journal = submitted.ops.journal(operation).unwrap();
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let again = submitted.work(&base, Some(operation));
+        assert_eq!(
+            (again.outcome, again.error.as_ref().map(|e| e.code)),
+            (worker::Outcome::Blocked, Some("create_primitive_unproven"))
+        );
+        assert!(fake.finish().is_empty());
+        assert_eq!(submitted.ops.journal(operation).unwrap(), journal);
+    }
+
+    /// An earlier create still uncertain stays `unknown` (never blocked or
+    /// failed): its outcome is reconciled first, so the next owned app is
+    /// never reached and nothing new is journaled.
+    #[test]
+    fn a_resume_with_an_uncertain_create_stays_unknown() {
+        use super::super::worker;
+        let submitted = Submitted::with_apps(&["app-1", "app-2"]);
+        let id = app("app-1");
+        let operation = &submitted.operation;
+        submitted.dispatched("app-1", false);
+        let journal = submitted.ops.journal(operation).unwrap();
+        let (listener, base) = bind();
+        // No handle to poll; the driver's readback finds nothing.
+        let fake = serve(listener, vec![token(), on(line("GET", &id), status(404))]);
+        let done = submitted.work(&base, Some(operation));
+        assert_eq!(
+            (done.outcome, done.error.as_ref().map(|e| e.code)),
+            (worker::Outcome::Unknown, Some("cloud_outcome_unknown"))
+        );
+        fake.finish();
+        assert_eq!(submitted.ops.journal(operation).unwrap(), journal);
+        assert_eq!(submitted.step().outcome, StepOutcome::Uncertain {});
     }
 }

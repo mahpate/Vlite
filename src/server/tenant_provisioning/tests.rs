@@ -14,9 +14,9 @@ const KEY: &str = "onboard-contoso-2026-11-22";
 const T: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const NOW: u64 = 1_700_000_000_000;
-const PROFILE: &[u8] = br#"{"image":"vlite@sha256:0","cpu":"approved-by-profile"}"#;
+const PROFILE: &[u8] = br#"{"resources":[{"id":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/writer","ownership":"owned","body":{"location":"westus2","properties":{"environmentId":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env","configuration":{"activeRevisionsMode":"Single"},"template":{"containers":[{"name":"vlite","image":"example.azurecr.io/vlite@sha256:0000000000000000000000000000000000000000000000000000000000000000","resources":{"cpu":0.5,"memory":"1Gi"}}],"scale":{"minReplicas":1,"maxReplicas":1}}}}}]}"#;
 const INIT: &[u8] = br#"{"dimension":"from-approved-profile"}"#;
-const APP: &str = "/subscriptions/s/resourceGroups/g/providers/x/apps/w";
+const APP: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/writer";
 
 fn sha(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
@@ -30,6 +30,7 @@ fn create_payload(name: &str) -> Payload {
         initialization: sha(INIT),
         resources: vec![APP.into()],
         secret_versions: vec!["archive-sas@3".into()],
+        archive_target: None,
     }
 }
 
@@ -396,11 +397,19 @@ fn operation_ids_are_listed_from_intent_names_in_order() {
     ] {
         w.memory.set_raw(&stray, b"{}");
     }
-    assert_eq!(w.ops.ids(None, 10).unwrap(), ids);
-    assert_eq!(w.ops.ids(None, 2).unwrap(), ids[..2]);
-    assert_eq!(w.ops.ids(Some(ids[0].as_str()), 10).unwrap(), ids[1..]);
-    assert_eq!(w.ops.ids(Some(ids[0].as_str()), 1).unwrap(), ids[1..2]);
-    assert!(w.ops.ids(Some(ids[2].as_str()), 10).unwrap().is_empty());
+    let all = w.ops.ids(None, 10).unwrap();
+    assert_eq!(all.ids, ids);
+    assert_eq!(all.next_after, None);
+    let first = w.ops.ids(None, 2).unwrap();
+    assert_eq!(first.ids, ids[..2]);
+    let cursor = OperationCursor::parse(first.next_after.as_deref().unwrap()).unwrap();
+    let second = w.ops.ids(Some(&cursor), 10).unwrap();
+    assert_eq!(second.ids, ids[2..]);
+    assert_eq!(second.next_after, None);
+    let legacy = OperationCursor::parse(&ids[0]).unwrap();
+    assert_eq!(w.ops.ids(Some(&legacy), 1).unwrap().ids, ids[1..2]);
+    let legacy_end = OperationCursor::parse(&ids[2]).unwrap();
+    assert!(w.ops.ids(Some(&legacy_end), 10).unwrap().ids.is_empty());
     w.memory.fault(Op::List, PREFIX, Fault::Refuse, 0, 1);
     let error = w.ops.ids(None, 10).unwrap_err();
     assert_eq!(error.code, "operation_store_unavailable");
@@ -1321,6 +1330,94 @@ mod epic_004 {
         format!("{}:{tenant}", aca::OWNER_TAG)
     }
 
+    #[cfg(test)]
+    mod operation_listing_pagination {
+        use super::*;
+        use crate::server::cloud_backup::{Blob, Cond, ObjectPage, ObjectStore, StoreError};
+        use std::io::Write;
+        use std::path::Path;
+
+        struct TwoObjectPages(Arc<Memory>);
+
+        impl ObjectStore for TwoObjectPages {
+            fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
+                self.0.get(name, max)
+            }
+
+            fn download(
+                &self,
+                name: &str,
+                out: &mut dyn Write,
+                max: u64,
+            ) -> Result<u64, StoreError> {
+                self.0.download(name, out, max)
+            }
+
+            fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+                self.0.put(name, bytes, cond)
+            }
+
+            fn put_file(
+                &self,
+                name: &str,
+                path: &Path,
+                cond: Cond<'_>,
+            ) -> Result<String, StoreError> {
+                self.0.put_file(name, path, cond)
+            }
+
+            fn delete(&self, name: &str) -> Result<(), StoreError> {
+                self.0.delete(name)
+            }
+
+            fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+                self.0.list(prefix)
+            }
+
+            fn list_page(
+                &self,
+                prefix: &str,
+                marker: Option<&str>,
+                _count: usize,
+            ) -> Result<ObjectPage, StoreError> {
+                let mut names = self.0.list(prefix)?;
+                names.sort_unstable();
+                let start = marker.map_or(0, |marker| {
+                    names.partition_point(|name| name.as_str() <= marker)
+                });
+                let end = start.saturating_add(2).min(names.len());
+                let next_marker = (end < names.len()).then(|| names[end - 1].clone());
+                Ok(ObjectPage {
+                    names: names[start..end].to_vec(),
+                    next_marker,
+                })
+            }
+        }
+
+        #[test]
+        fn operation_cursor_revisits_the_page_start_without_skipping_ids() {
+            let memory = Arc::new(Memory::default());
+            let ids = [1, 2, 3].map(|n| format!("{n:032x}"));
+            for id in &ids {
+                memory.set_raw(&format!("provisioning/operations/{id}/intent.json"), b"{}");
+            }
+            let operations = Operations::new(Arc::new(TwoObjectPages(memory)), "provisioning");
+
+            let first = operations.ids(None, 2).unwrap();
+            assert_eq!(first.ids, ids[..2]);
+            let cursor = OperationCursor::parse(first.next_after.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                cursor.marker.as_deref(),
+                Some(format!("provisioning/operations/{}/intent.json", ids[1]).as_str())
+            );
+            assert_eq!(cursor.after, ids[1]);
+
+            let second = operations.ids(Some(&cursor), 2).unwrap();
+            assert_eq!(second.ids, ids[2..]);
+            assert_eq!(second.next_after, None);
+        }
+    }
+
     fn app(owner: &str, config: &str, active: &[bool]) -> Observed {
         Observed {
             owner: Some(owner.into()),
@@ -1337,6 +1434,7 @@ mod epic_004 {
                     })
                     .collect(),
             ),
+            mounts: false,
         }
     }
 
@@ -1346,6 +1444,7 @@ mod epic_004 {
             config_digest: config.into(),
             succeeded: true,
             revisions: Revisions::NotApplicable,
+            mounts: false,
         }
     }
 
@@ -1376,19 +1475,47 @@ mod epic_004 {
         polled: Mutex<Vec<String>>,
         read_fails: Mutex<bool>,
         on_read: Mutex<Option<ReadHook>>,
+        on_begin: Mutex<Option<ReadHook>>,
+        /// Models an adapter that cannot dispatch a new update (as
+        /// `ArmClient`, with no proven conditional update).
+        updates_unproven: Mutex<bool>,
+        /// Models an adapter that cannot dispatch a new delete (as
+        /// `ArmClient`, with no proven ownership fence).
+        deletes_unproven: Mutex<bool>,
+        /// Models an adapter that cannot dispatch a new stop (as
+        /// `ArmClient`, with no proven ownership fence).
+        stops_unproven: Mutex<bool>,
     }
 
     /// Runs once, just before the next resource readback (a deterministic
     /// interleaving point for another executor).
     type ReadHook = Box<dyn FnOnce() + Send>;
 
+    /// The mock's key for `resource`: as ARM (and `ArmClient`) resolve IDs
+    /// ASCII case-insensitively, an ID differing only in case addresses the
+    /// resource already stored (under the case it was first stored in).
+    /// Mock semantics only; this is no cloud qualification.
+    fn stored_key(resources: &BTreeMap<String, Observed>, resource: &str) -> String {
+        resources
+            .keys()
+            .find(|stored| stored.eq_ignore_ascii_case(resource))
+            .cloned()
+            .unwrap_or_else(|| resource.to_owned())
+    }
+
     impl MockArm {
         fn on_read(&self, f: impl FnOnce() + Send + 'static) {
             *self.on_read.lock().unwrap() = Some(Box::new(f));
         }
 
+        /// Runs once, when the next call is dispatched (before its effect).
+        fn on_begin(&self, f: impl FnOnce() + Send + 'static) {
+            *self.on_begin.lock().unwrap() = Some(Box::new(f));
+        }
+
         fn effect(&self, call: &Call) {
             let mut resources = self.resources.lock().unwrap();
+            let key = stored_key(&resources, &call.resource);
             match &call.verb {
                 Verb::Put { config_digest } => {
                     let found = if call.resource.contains("/containerApps/") {
@@ -1396,11 +1523,11 @@ mod epic_004 {
                     } else {
                         plain(Some(&call.owner), config_digest)
                     };
-                    resources.insert(call.resource.clone(), found);
+                    resources.insert(key, found);
                 }
                 // EPIC-005: an in-place update rolls a new active revision.
                 Verb::Update { config_digest } => {
-                    if let Some(found) = resources.get_mut(&call.resource)
+                    if let Some(found) = resources.get_mut(&key)
                         && let Revisions::Complete(revisions) = &mut found.revisions
                     {
                         revisions.iter_mut().for_each(|r| r.active = false);
@@ -1413,13 +1540,13 @@ mod epic_004 {
                     }
                 }
                 Verb::Delete => {
-                    resources.remove(&call.resource);
+                    resources.remove(&key);
                 }
                 Verb::Stop => {
                     if let Some(Observed {
                         revisions: Revisions::Complete(revisions),
                         ..
-                    }) = resources.get_mut(&call.resource)
+                    }) = resources.get_mut(&key)
                     {
                         revisions.iter_mut().for_each(|r| r.active = false);
                     }
@@ -1428,14 +1555,14 @@ mod epic_004 {
         }
 
         fn put(&self, resource: &str, found: Observed) {
-            self.resources
-                .lock()
-                .unwrap()
-                .insert(resource.into(), found);
+            let mut resources = self.resources.lock().unwrap();
+            let key = stored_key(&resources, resource);
+            resources.insert(key, found);
         }
 
         fn get(&self, resource: &str) -> Option<Observed> {
-            self.resources.lock().unwrap().get(resource).cloned()
+            let resources = self.resources.lock().unwrap();
+            resources.get(&stored_key(&resources, resource)).cloned()
         }
 
         fn script(&self, begin: Begin) {
@@ -1456,7 +1583,32 @@ mod epic_004 {
     }
 
     impl Arm for MockArm {
+        /// The offline fake models an adapter with a create primitive, so
+        /// the driver's create paths stay exercised here.
+        fn dispatches_new_creates(&self) -> bool {
+            true
+        }
+
+        /// A new update unless a test models an adapter without one.
+        fn dispatches_new_updates(&self) -> bool {
+            !*self.updates_unproven.lock().unwrap()
+        }
+
+        /// A new delete unless a test models an adapter without one.
+        fn dispatches_new_deletes(&self) -> bool {
+            !*self.deletes_unproven.lock().unwrap()
+        }
+
+        /// A new stop unless a test models an adapter without one.
+        fn dispatches_new_stops(&self) -> bool {
+            !*self.stops_unproven.lock().unwrap()
+        }
+
         fn begin(&self, call: &Call) -> Result<String, ArmError> {
+            let hook = self.on_begin.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
             let mut calls = self.calls.lock().unwrap();
             calls.push(call.clone());
             let id = format!("arm-op-{}", calls.len());
@@ -1839,28 +1991,18 @@ mod epic_004 {
     // --------------------------------------------------------- ITEM-011
 
     #[test]
-    fn preflight_refuses_every_missing_proof_and_resolve_refuses_the_legacy_profile() {
+    fn preflight_refuses_every_missing_proof_for_a_resolved_profile() {
         let w = world();
         let intent = w.intent_for_t(KEY);
         let loaded = w.ops.load(&intent.operation_id).unwrap();
-        // `PROFILE` predates the EPIC-008 writer profile schema.
-        let error = Profile::resolve(&loaded).unwrap_err();
-        assert_eq!(
-            (error.status, error.code, error.message.as_str()),
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "operation_request_invalid",
-                "writer profile does not match the deployment profile schema"
-            )
-        );
-        let profile = || Profile::for_test(vec![desired(APP1, true, Ownership::Owned)], PEAK);
+        let resolved = Profile::resolve(&loaded).unwrap();
+        let profile = || resolved.clone();
         let (q, b) = (Qualification::for_test(), BudgetApproval::for_test());
         let small = QuotaProof::for_test(Demand {
-            cores_milli: 1000,
+            cores_milli: resolved.peak().cores_milli - 1,
             ..PEAK
         });
         let room = QuotaProof::for_test(PEAK);
-        let code = |r: Result<Preflighted, ApiError>| r.err().unwrap().code;
         let cases = [
             (None, Some(&room), Some(&b), "qualification_missing"),
             (Some(&q), None, Some(&b), "quota_unproven"),
@@ -1868,7 +2010,11 @@ mod epic_004 {
             (Some(&q), Some(&room), None, "budget_unapproved"),
         ];
         for (q, quota, b, expected) in cases {
-            assert_eq!(code(aca::preflight(profile(), q, quota, b)), expected);
+            let error = match aca::preflight(profile(), q, quota, b) {
+                Err(error) => error,
+                Ok(_) => panic!("preflight did not refuse missing proof: {expected}"),
+            };
+            assert_eq!(error.code, expected);
         }
         let owned = |resource| desired(resource, true, Ownership::Owned);
         for invalid in [
@@ -2088,6 +2234,7 @@ mod epic_004 {
             "cloud_outcome_unknown"
         );
         assert!(w.snapshot().record_for(T).is_none());
+        assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
         assert_eq!(
             request_cancel(&w.ops, &w.objects, &intent, NOW)
                 .unwrap_err()
@@ -2106,7 +2253,250 @@ mod epic_004 {
         arm.effect(&stop);
         let sealed = d.retire(&w.objects, &guards, NOW).unwrap();
         assert_eq!(sealed.outcome(), &TerminalOutcome::Retired);
+        assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
         assert_eq!(arm.count(&Verb::Stop), 1);
+    }
+
+    // ----------------- ITEM-011/020: no new delete or stop without a fence
+
+    fn steps_for(w: &World, intent: &Intent, operation: &str) -> Vec<StepOutcome> {
+        steps(w, intent)
+            .into_iter()
+            .filter(|s| s.1 == operation)
+            .map(|s| s.2)
+            .collect()
+    }
+
+    /// A cancel cleanup whose created app needs a new delete, on an adapter
+    /// without a proven ownership fence, refuses before recording it: no
+    /// step, no begin, the app stays and the seal keeps waiting. Once the
+    /// app is gone, the same cleanup settles it `absent` read-only.
+    #[test]
+    fn cleanup_without_a_delete_fence_refuses_before_recording_and_settles_absence() {
+        let w = world();
+        let arm = arm_with_env();
+        let intent = reserved(&w);
+        let d = driver(&w, &arm, &intent);
+        d.provision(&w.objects, &standard()).unwrap();
+        request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+        *arm.deletes_unproven.lock().unwrap() = true;
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        for _ in 0..2 {
+            assert_eq!(
+                d.cleanup(&w.objects, &guards).unwrap_err().code,
+                "delete_fence_unproven"
+            );
+        }
+        // The refusal reports only what it did not do, not the app's state.
+        let refused = d.cleanup(&w.objects, &guards).unwrap_err();
+        assert_eq!(refused.code, "delete_fence_unproven");
+        assert!(
+            refused
+                .message
+                .contains("no delete was recorded or dispatched")
+                && refused
+                    .message
+                    .contains("operator reconciliation is required")
+                && !refused.message.contains("left in place"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(arm.count(&Verb::Delete), 0);
+        assert!(steps_for(&w, &intent, "delete-app").is_empty());
+        assert!(arm.get(APP1).is_some());
+        assert_eq!(
+            w.ops.release(&w.objects, &intent, NOW).unwrap_err().code,
+            "cleanup_pending"
+        );
+        // Removed out of band: a read-only absence needs no delete.
+        arm.resources.lock().unwrap().remove(APP1);
+        d.cleanup(&w.objects, &guards).unwrap();
+        assert_eq!(arm.count(&Verb::Delete), 0);
+        assert_eq!(steps_for(&w, &intent, "delete-app"), [settled("absent")]);
+        let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
+        assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+    }
+
+    /// A delete journaled before the adapter lost the capability keeps
+    /// resuming by its persisted handle; one with no handle stays unknown
+    /// (never redispatched, never settled from the readback alone).
+    #[test]
+    fn journaled_deletes_resume_without_a_delete_fence_and_handleless_ones_stay_unknown() {
+        for handle in [true, false] {
+            let w = world();
+            let arm = arm_with_env();
+            let intent = reserved(&w);
+            let d = driver(&w, &arm, &intent);
+            d.provision(&w.objects, &standard()).unwrap();
+            request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            arm.script(if handle {
+                Begin::Pending("arm-op-delete")
+            } else {
+                Begin::Unknown
+            });
+            arm.polls(running(3));
+            assert_eq!(
+                d.cleanup(&w.objects, &guards).unwrap_err().code,
+                "cloud_outcome_unknown"
+            );
+            *arm.deletes_unproven.lock().unwrap() = true;
+            let delete = arm
+                .calls()
+                .into_iter()
+                .find(|c| c.verb == Verb::Delete)
+                .unwrap();
+            arm.effect(&delete);
+            let before = arm.polled.lock().unwrap().len();
+            let resumed = d.cleanup(&w.objects, &guards);
+            assert_eq!(arm.count(&Verb::Delete), 1, "never redispatched");
+            if handle {
+                resumed.unwrap();
+                let polled = arm.polled.lock().unwrap().split_off(before);
+                assert!(!polled.is_empty());
+                assert!(polled.iter().all(|p| p == "arm-op-delete"));
+                assert_eq!(steps_for(&w, &intent, "delete-app"), [settled("deleted")]);
+            } else {
+                assert_eq!(resumed.unwrap_err().code, "cloud_outcome_unknown");
+                assert_eq!(
+                    steps_for(&w, &intent, "delete-app"),
+                    [StepOutcome::Uncertain {}]
+                );
+            }
+        }
+    }
+
+    /// A retirement whose app needs a new stop, on an adapter without a
+    /// proven ownership fence, refuses before the guard or the route
+    /// changes: nothing is journaled past the plan, nothing dispatched.
+    /// Stopped out of band, the same retirement seals with no stop.
+    #[test]
+    fn retirement_without_a_stop_fence_refuses_before_the_guard_and_route() {
+        let w = world();
+        let arm = MockArm::default();
+        let (_, receipt) = activated(&w, &arm);
+        let intent = retirement(&w, &receipt);
+        let d = driver(&w, &arm, &intent);
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        d.reserve_retirement(&w.objects, NOW).unwrap();
+        *arm.stops_unproven.lock().unwrap() = true;
+        let before = steps(&w, &intent);
+        let route = w.snapshot().record_for(T).cloned();
+        for _ in 0..2 {
+            assert_eq!(
+                d.retire(&w.objects, &guards, NOW).unwrap_err().code,
+                "stop_fence_unproven"
+            );
+        }
+        assert_eq!(steps(&w, &intent), before);
+        assert_eq!(w.snapshot().record_for(T).cloned(), route);
+        assert!(route.is_some());
+        assert!(guards.current().unwrap().is_none());
+        assert_eq!(arm.count(&Verb::Stop), 0);
+        // An incomplete inventory, even of inactive revisions, proves no
+        // stop: still refused, and the message asserts no app state.
+        let mut partial = app(&ours(T), &sha(APP1.as_bytes()), &[false]);
+        partial.revisions = Revisions::Incomplete;
+        arm.put(APP1, partial);
+        let refused = d.retire(&w.objects, &guards, NOW).unwrap_err();
+        assert_eq!(refused.code, "stop_fence_unproven");
+        assert!(
+            refused
+                .message
+                .contains("no stop was recorded or dispatched")
+                && refused
+                    .message
+                    .contains("operator reconciliation is required")
+                && !refused.message.contains("running"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(steps(&w, &intent), before);
+        assert_eq!(w.snapshot().record_for(T).cloned(), route);
+        assert!(guards.current().unwrap().is_none());
+        assert_eq!(arm.count(&Verb::Stop), 0);
+        // Stopped out of band: the readback settles it with no dispatch.
+        arm.put(APP1, app(&ours(T), &sha(APP1.as_bytes()), &[false]));
+        let sealed = d.retire(&w.objects, &guards, NOW).unwrap();
+        assert_eq!(sealed.outcome(), &TerminalOutcome::Retired);
+        assert!(w.snapshot().record_for(T).is_none());
+        assert_eq!(arm.count(&Verb::Stop), 0);
+        assert_eq!(steps_for(&w, &intent, "stop-app"), [settled("stopped")]);
+    }
+
+    /// The route was already removed (an earlier run failed its readback
+    /// before recording the stop): a needed new stop is still refused,
+    /// with no step and no dispatch, and the route stays removed.
+    #[test]
+    fn retirement_without_a_stop_fence_after_route_removal_leaves_it_removed() {
+        let w = world();
+        let arm = MockArm::default();
+        let (_, receipt) = activated(&w, &arm);
+        let intent = retirement(&w, &receipt);
+        let d = driver(&w, &arm, &intent);
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        d.reserve_retirement(&w.objects, NOW).unwrap();
+        *arm.read_fails.lock().unwrap() = true;
+        assert_eq!(
+            d.retire(&w.objects, &guards, NOW).unwrap_err().code,
+            "cloud_outcome_unknown"
+        );
+        assert!(w.snapshot().record_for(T).is_none());
+        assert!(steps_for(&w, &intent, "stop-app").is_empty());
+        *arm.read_fails.lock().unwrap() = false;
+        *arm.stops_unproven.lock().unwrap() = true;
+        assert_eq!(
+            d.retire(&w.objects, &guards, NOW).unwrap_err().code,
+            "stop_fence_unproven"
+        );
+        assert!(w.snapshot().record_for(T).is_none());
+        assert!(steps_for(&w, &intent, "stop-app").is_empty());
+        assert_eq!(arm.count(&Verb::Stop), 0);
+        assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
+    }
+
+    /// A stop journaled before the adapter lost the capability resumes by
+    /// its handle; one with no handle stays unknown even once the app reads
+    /// stopped (it may still act), and is never redispatched.
+    #[test]
+    fn journaled_stops_resume_without_a_stop_fence_and_handleless_ones_stay_unknown() {
+        for handle in [true, false] {
+            let w = world();
+            let arm = MockArm::default();
+            let (_, receipt) = activated(&w, &arm);
+            let intent = retirement(&w, &receipt);
+            let d = driver(&w, &arm, &intent);
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            d.reserve_retirement(&w.objects, NOW).unwrap();
+            arm.script(if handle {
+                Begin::Pending("arm-op-stop")
+            } else {
+                Begin::Unknown
+            });
+            arm.polls(running(3));
+            assert_eq!(
+                d.retire(&w.objects, &guards, NOW).unwrap_err().code,
+                "cloud_outcome_unknown"
+            );
+            *arm.stops_unproven.lock().unwrap() = true;
+            let stop = arm
+                .calls()
+                .into_iter()
+                .find(|c| c.verb == Verb::Stop)
+                .unwrap();
+            arm.effect(&stop);
+            let resumed = d.retire(&w.objects, &guards, NOW);
+            assert_eq!(arm.count(&Verb::Stop), 1, "never redispatched");
+            if handle {
+                assert_eq!(resumed.unwrap().outcome(), &TerminalOutcome::Retired);
+            } else {
+                assert_eq!(resumed.unwrap_err().code, "cloud_outcome_unknown");
+                assert_eq!(
+                    steps_for(&w, &intent, "stop-app"),
+                    [StepOutcome::Uncertain {}]
+                );
+            }
+        }
     }
 
     #[test]
@@ -2121,6 +2511,124 @@ mod epic_004 {
         w.memory.fault(Op::Put, CONTROL, Fault::After, 0, 1);
         let sealed = d.retire(&w.objects, &guards, NOW).unwrap();
         assert_eq!(sealed.outcome(), &TerminalOutcome::Retired);
+    }
+
+    /// ITEM-011 crash boundaries after the stops: the `retired` seal or the
+    /// slot release is lost (not applied, or applied with its ack lost).
+    /// Until a rerun the tenant stays unrouted and nothing can cancel it
+    /// back; the rerun converges on one seal and a released slot with no
+    /// second stop, no delete, no route and the guard still held.
+    #[test]
+    fn a_lost_retired_seal_or_release_is_recovered_by_rerunning_retirement() {
+        // (needle, fault, skip): the release is the second control write.
+        let cases = [
+            ("terminal.json", Fault::Before, 0),
+            ("terminal.json", Fault::After, 0),
+            (CONTROL, Fault::Before, 1),
+            (CONTROL, Fault::After, 1),
+        ];
+        for (needle, fault, skip) in cases {
+            let case = format!("{needle} {fault:?}");
+            let w = world();
+            let arm = MockArm::default();
+            let (_, receipt) = activated(&w, &arm);
+            let intent = retirement(&w, &receipt);
+            let d = driver(&w, &arm, &intent);
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            d.reserve_retirement(&w.objects, NOW).unwrap();
+            // Records, when the faulted write is attempted, whether the
+            // seal already exists: proof the fault hit the intended write.
+            let fired = Arc::new(Mutex::new(None::<bool>));
+            let seal = {
+                let (memory, fired) = (w.memory.clone(), fired.clone());
+                let id = intent.operation_id.clone();
+                move || {
+                    let sealed = memory
+                        .names()
+                        .iter()
+                        .any(|n| n.contains(&id) && n.ends_with("terminal.json"));
+                    *fired.lock().unwrap() = Some(sealed);
+                }
+            };
+            if skip == 0 {
+                w.memory.hook(Op::Put, needle, seal);
+            } else {
+                let memory = w.memory.clone();
+                w.memory
+                    .hook(Op::Put, needle, move || memory.hook(Op::Put, needle, seal));
+            }
+            w.memory.fault(Op::Put, needle, fault, skip, 1);
+            let first = d.retire(&w.objects, &guards, NOW);
+            assert_eq!(
+                *fired.lock().unwrap(),
+                Some(needle == CONTROL),
+                "{case}: the fault hit the seal, or the release after it"
+            );
+            if matches!(fault, Fault::Before) {
+                assert!(first.is_err(), "{case}: the fault must interrupt");
+            }
+            // An applied-but-unacknowledged write is resolved by readback.
+            if let Err(error) = &first {
+                assert!(w.snapshot().record_for(T).is_none(), "{case}");
+                assert!(
+                    matches!(
+                        w.snapshot().lifecycle(T).unwrap().slot,
+                        Slot::Reserved {
+                            cancellation_requested: false,
+                            ..
+                        }
+                    ),
+                    "{case}: {error:?}"
+                );
+                assert_eq!(
+                    request_cancel(&w.ops, &w.objects, &intent, NOW)
+                        .unwrap_err()
+                        .code,
+                    "retirement_in_progress",
+                    "{case}"
+                );
+                assert!(
+                    matches!(
+                        w.snapshot().lifecycle(T).unwrap().slot,
+                        Slot::Reserved {
+                            cancellation_requested: false,
+                            ..
+                        }
+                    ),
+                    "{case}: a refused cancel changes nothing"
+                );
+            }
+            let calls = arm.calls().len();
+            let sealed = match first {
+                Ok(sealed) => sealed,
+                Err(_) => d.retire(&w.objects, &guards, NOW).unwrap(),
+            };
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Retired, "{case}");
+            assert!(
+                matches!(&w.snapshot().lifecycle(T).unwrap().slot,
+                    Slot::Released { terminal_digest, .. } if terminal_digest == sealed.digest()),
+                "{case}"
+            );
+            assert_eq!(
+                d.retire(&w.objects, &guards, NOW).unwrap().digest(),
+                sealed.digest(),
+                "{case}"
+            );
+            assert_eq!(arm.calls().len(), calls, "{case}: no cloud call on rerun");
+            assert_eq!(arm.count(&Verb::Stop), 1, "{case}");
+            assert_eq!(arm.count(&Verb::Delete), 0, "{case}");
+            assert_eq!(
+                arm.get(APP1).unwrap(),
+                app(&ours(T), &sha(APP1.as_bytes()), &[false]),
+                "{case}: the app and its data remain"
+            );
+            assert!(w.snapshot().record_for(T).is_none(), "{case}");
+            assert_eq!(
+                guards.current().unwrap().unwrap().state,
+                guard::State::Held,
+                "{case}"
+            );
+        }
     }
 
     #[test]
@@ -2262,8 +2770,52 @@ mod epic_004 {
             establish(&w, &store, &intent).unwrap_err().code,
             "authority_identity_mismatch"
         );
-        assert_eq!(store.read().unwrap(), before);
+        // Never reset: the hold only retires the version it found (its
+        // authority barrier), keeping the record byte for byte.
+        assert_eq!(store.read().unwrap().record, before.record);
+        assert_eq!(
+            w.memory.raw(&format!("{TARGET}authority.json")).unwrap(),
+            serde_json::to_vec(&before.record).unwrap()
+        );
         assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
+    }
+
+    /// ITEM-010 install boundary, both installer designs: establishing
+    /// authority does not install the seed, and nothing else has to stop
+    /// a writer that opened anything but the seeded database. Its real
+    /// startup claim refuses, without writing, every other lineage: none
+    /// (no database), a fresh `--create-if-missing` database or another
+    /// seed. Only the recorded seed lineage claims. Before authority exists
+    /// it refuses as missing. A missing install fails closed at the
+    /// writer, never success-shaped. This pins existing composition; it
+    /// installs nothing and proves no storage isolation (OD-002).
+    #[test]
+    fn only_the_seeded_lineage_claims_the_established_authority() {
+        use crate::server::writer_authority::claim;
+        let refused = |store: AuthorityStore, lineage: Option<u64>| {
+            claim(store, lineage).err().expect("startup must refuse")
+        };
+        let w = world();
+        let intent = seeded(&w);
+        let store = authority(&w);
+        assert!(
+            refused(authority(&w), Some(LINEAGE)).starts_with("writer_authority_missing: "),
+            "no authority before establishment"
+        );
+        let established = establish(&w, &store, &intent).unwrap().record;
+        for lineage in [None, Some(LINEAGE + 1), Some(0x78)] {
+            let error = refused(authority(&w), lineage);
+            assert!(
+                error.starts_with("writer_authority_lineage_mismatch: "),
+                "{lineage:?}: {error}"
+            );
+            assert_eq!(store.read().unwrap().record, established, "{lineage:?}");
+        }
+        let fence = claim(authority(&w), Some(LINEAGE)).unwrap();
+        assert_eq!(fence.epoch(), Some(1));
+        let claimed = store.read().unwrap().record;
+        assert_eq!(claimed.lineage, format!("{LINEAGE:016x}"));
+        assert!(claimed.writer_id.is_some());
     }
 
     const MANIFEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -2508,14 +3060,63 @@ mod epic_004 {
     }
 
     #[test]
+    fn activation_refuses_a_live_bound_credential_the_operation_never_published() {
+        // `aaaaaaaaaaaa` is live, bound to T and the seeded lineage, but an
+        // admin import put it there, not this operation's candidate
+        // publication: acknowledging its ID must not activate the create.
+        let w = world();
+        let (intent, proof) = proven(&w);
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        let delivered = delivered_for(&w, &intent, "aaaaaaaaaaaa");
+        assert_eq!(
+            w.snapshot().live_credential("aaaaaaaaaaaa", NOW),
+            Some((Some(T.to_owned()), LINEAGE))
+        );
+        let error = activate_create(
+            &w.ops,
+            &w.objects,
+            &guards,
+            &intent,
+            &route(),
+            &proof,
+            &delivered,
+            NOW,
+            || Ok(NOW),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "credential_view_unpublished");
+        assert!(w.snapshot().record_for(T).is_none());
+        assert!(w.ops.terminal(&intent.operation_id).unwrap().is_none());
+        assert_eq!(
+            guards.current().unwrap().unwrap().state,
+            guard::State::WriteEnabled
+        );
+    }
+
+    /// The operation publishes its own candidate and the delivery of it is
+    /// acknowledged: what activation requires.
+    fn published_delivery(w: &World, intent: &Intent) -> (String, Delivered) {
+        let grant = CandidateGrant {
+            name: "initial".into(),
+            operations: vec!["read".into()],
+            graphs: None,
+            expires_unix_ms: NOW + 1_000_000,
+        };
+        publish_candidate(&w.ops, &w.objects, intent, &grant, NOW).unwrap();
+        let op = &intent.operation_id;
+        let delivery = w.ops.delivery(op).unwrap().unwrap();
+        w.ops
+            .acknowledge_delivery(op, delivery.generation, &delivery.credential_id)
+            .unwrap();
+        (delivery.credential_id, w.ops.delivered(op).unwrap())
+    }
+
+    #[test]
     fn activation_publishes_the_writer_route_and_seals_succeeded() {
         let w = world();
         let (intent, proof) = proven(&w);
         let guards = Guards::new(w.memory.clone(), TARGET);
-        let id = &intent.operation_id;
-        w.ops.issue_candidate(id, "aaaaaaaaaaaa").unwrap();
-        w.ops.acknowledge_delivery(id, 1, "aaaaaaaaaaaa").unwrap();
-        let delivered = w.ops.delivered(id).unwrap();
+        let (_, delivered) = published_delivery(&w, &intent);
         let run = || {
             activate_create(
                 &w.ops,
@@ -2697,11 +3298,11 @@ mod epic_004 {
         let w = world();
         let (intent, proof) = proven(&w);
         let guards = Guards::new(w.memory.clone(), TARGET);
-        let delivered = delivered_for(&w, &intent, "aaaaaaaaaaaa");
+        let (credential, delivered) = published_delivery(&w, &intent);
         let admin = Objects::new(w.memory.clone(), CONTROL);
         w.memory.hook(Op::Put, CONTROL, move || {
             admin
-                .apply(NOW, &Edit::Revoke("aaaaaaaaaaaa".into()), None, None)
+                .apply(NOW, &Edit::Revoke(credential.clone()), None, None)
                 .unwrap();
         });
         let result = activate_create(
@@ -2930,6 +3531,68 @@ mod epic_004 {
         let sealed = d.retire(&w.objects, &guards, NOW).unwrap();
         assert_eq!(sealed.outcome(), &TerminalOutcome::Retired);
         assert!(w.snapshot().record_for(T).is_none());
+    }
+
+    /// ITEM-011 crash boundary: retirement A journals its receipt check but
+    /// crashes before settling it, and is then cancelled while it holds no
+    /// slot (withdrawn). Once another retirement has moved the tenant's
+    /// anchor, A's check can never be redone, so its seal waited on that
+    /// read-only step forever (`cleanup_pending`). Cleanup abandons it with
+    /// no cloud effect, guard write or slot change, and A seals cancelled.
+    #[test]
+    fn a_withdrawn_retirement_with_an_unsettled_check_is_cleaned_up_and_sealed() {
+        let w = world();
+        let arm = MockArm::default();
+        let (_, receipt) = activated(&w, &arm);
+        let a = retirement_keyed(&w, "retire-a", &receipt);
+        let da = driver(&w, &arm, &a);
+        // The plan step is recorded; settling it is lost.
+        w.memory.fault(Op::Put, "journal.json", Fault::Before, 1, 1);
+        da.reserve_retirement(&w.objects, NOW).unwrap_err();
+        assert_eq!(
+            steps(&w, &a),
+            [(
+                "control/receipt".to_owned(),
+                "verify".to_owned(),
+                StepOutcome::Uncertain {}
+            )]
+        );
+        // Cancelled while it holds no slot: withdrawn, not yet sealable.
+        request_cancel(&w.ops, &w.objects, &a, NOW).unwrap();
+        assert!(w.snapshot().withdrawn(T, &a.operation_id));
+        assert_eq!(
+            w.ops.release(&w.objects, &a, NOW).unwrap_err().code,
+            "cleanup_pending"
+        );
+        // Another retirement completes, so A's check can never be redone.
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        let b = retirement_keyed(&w, "retire-b", &receipt);
+        let db = driver(&w, &arm, &b);
+        db.reserve_retirement(&w.objects, NOW).unwrap();
+        db.retire(&w.objects, &guards, NOW).unwrap();
+        assert!(da.reserve_retirement(&w.objects, NOW).is_err());
+        assert_eq!(steps(&w, &a)[0].2, StepOutcome::Uncertain {});
+        let (slot, guard, calls) = (
+            w.snapshot().lifecycle(T).cloned(),
+            guards.current().unwrap(),
+            arm.calls().len(),
+        );
+        da.cleanup(&w.objects, &guards).unwrap();
+        assert_eq!(steps(&w, &a)[0].2, settled("abandoned"));
+        assert_eq!(
+            w.ops.release(&w.objects, &a, NOW).unwrap().outcome(),
+            &TerminalOutcome::Cancelled
+        );
+        // Nothing else moved: B's release, its held guard, no cloud call.
+        assert_eq!(w.snapshot().lifecycle(T).cloned(), slot);
+        assert_eq!(guards.current().unwrap(), guard);
+        assert_eq!(arm.calls().len(), calls);
+        assert!(w.snapshot().record_for(T).is_none());
+        // Sealed: A can never reserve or act afterwards.
+        assert_eq!(
+            da.reserve_retirement(&w.objects, NOW).unwrap_err().code,
+            "operation_terminal"
+        );
     }
 
     // ------------------------------- review corrections, round 2 (f047bb9a)
@@ -3807,6 +4470,55 @@ mod epic_004 {
             assert!(w.snapshot().lifecycle(OTHER).is_none());
         }
 
+        /// ITEM-011 withdrawn cleanup, reader variant: a reader change whose
+        /// plan check was never settled, withdrawn by a cancel, cannot redo
+        /// the check once the tenant is retired (unanchored). Cleanup
+        /// abandons it with no effect, and the change seals cancelled.
+        #[test]
+        fn a_withdrawn_reader_change_with_an_unsettled_check_is_cleaned_up_and_sealed() {
+            let w = world();
+            let arm = MockArm::default();
+            let (_, receipt) = activated(&w, &arm);
+            let a = readers(&w, "readers-a", present(1, 2));
+            let da = driver(&w, &arm, &a);
+            w.memory.fault(Op::Put, "journal.json", Fault::Before, 1, 1);
+            da.reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap_err();
+            assert_eq!(steps(&w, &a)[0].2, StepOutcome::Uncertain {});
+            request_cancel(&w.ops, &w.objects, &a, NOW).unwrap();
+            assert!(w.snapshot().withdrawn(T, &a.operation_id));
+            assert_eq!(
+                w.ops.release(&w.objects, &a, NOW).unwrap_err().code,
+                "cleanup_pending"
+            );
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            let b = retirement_keyed(&w, "retire-b", &receipt);
+            let db = driver(&w, &arm, &b);
+            db.reserve_retirement(&w.objects, NOW).unwrap();
+            db.retire(&w.objects, &guards, NOW).unwrap();
+            assert_eq!(
+                da.reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                    .unwrap_err()
+                    .code,
+                "readers_unanchored"
+            );
+            let (slot, guard, calls) = (
+                w.snapshot().lifecycle(T).cloned(),
+                guards.current().unwrap(),
+                arm.calls().len(),
+            );
+            da.cleanup(&w.objects, &guards).unwrap();
+            assert_eq!(steps(&w, &a)[0].2, settled("abandoned"));
+            assert_eq!(
+                w.ops.release(&w.objects, &a, NOW).unwrap().outcome(),
+                &TerminalOutcome::Cancelled
+            );
+            assert_eq!(w.snapshot().lifecycle(T).cloned(), slot);
+            assert_eq!(guards.current().unwrap(), guard);
+            assert_eq!(arm.calls().len(), calls);
+            assert!(w.snapshot().record_for(T).is_none());
+        }
+
         #[test]
         fn missing_pin_scope_profile_or_observation_is_refused_and_never_published() {
             let w = world();
@@ -3946,6 +4658,216 @@ mod epic_004 {
             assert_writer_unchanged(&w, Some(ENDPOINT));
         }
 
+        /// `resource` as the port now reports it, with or without actual
+        /// volumes or mounts (ITEM-012 readback; the digest cannot see them).
+        fn mount(arm: &MockArm, resource: &str, mounts: bool) {
+            let mut found = arm.get(resource).unwrap();
+            found.mounts = mounts;
+            arm.put(resource, found);
+        }
+
+        /// No reader endpoint or receipt was published.
+        fn unpublished(w: &World, before: &str) {
+            assert_eq!(digest(w), before);
+            assert!(!held_receipt(w));
+        }
+
+        #[test]
+        fn a_live_reader_app_with_out_of_band_mounts_is_never_updated() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            mount(&arm, READER, true);
+            let before = digest(&w);
+            let calls = arm.calls().len();
+            let intent = readers(&w, "readers-2", present(2, 4));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let (profile, scope, observed) =
+                (reader_app("v2"), PinScope::for_test(), fleet_at(3, "r1"));
+            let set = || {
+                d.set_readers(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&observed),
+                    NOW,
+                )
+            };
+            for _ in 0..2 {
+                assert_eq!(set().unwrap_err().code, "reader_storage_unproven");
+                assert_eq!(arm.calls().len(), calls, "no update of a mounted reader");
+                unpublished(&w, &before);
+            }
+            // Once the live app is storage-free the same change completes.
+            mount(&arm, READER, false);
+            receipt_of(&set().unwrap());
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        #[test]
+        fn mounts_appearing_by_the_update_readback_leave_it_unsettled_and_unpublished() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let before = digest(&w);
+            let intent = readers(&w, "readers-2", present(2, 4));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            // The update lands, but the app it leaves behind mounts storage.
+            let mut found = app(&ours(T), &sha(b"v2"), &[false, true]);
+            found.mounts = true;
+            arm.script(Begin::Collide(found));
+            let (profile, scope, observed) =
+                (reader_app("v2"), PinScope::for_test(), fleet_at(3, "r1"));
+            let set = || {
+                d.set_readers(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&observed),
+                    NOW,
+                )
+            };
+            assert_eq!(set().unwrap_err().code, "reader_storage_unproven");
+            assert!(
+                !steps(&w, &intent)
+                    .iter()
+                    .any(|(_, op, outcome)| op == "update-app" && *outcome == settled("updated"))
+            );
+            // ITEM-013: the endpoint was withdrawn before the update.
+            assert_writer_unchanged(&w, None);
+            assert!(!held_receipt(&w));
+            // A retry reconciles the same dispatch (no second update) and
+            // still refuses while the mounts remain.
+            assert_eq!(set().unwrap_err().code, "reader_storage_unproven");
+            assert_writer_unchanged(&w, None);
+            assert!(!held_receipt(&w));
+            mount(&arm, READER, false);
+            receipt_of(&set().unwrap());
+            assert_eq!(digest(&w), before);
+            let update = Verb::Update {
+                config_digest: sha(b"v2"),
+            };
+            assert_eq!(arm.count(&update), 1);
+        }
+
+        #[test]
+        fn mounts_on_a_created_reader_block_eligibility_and_publication() {
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let before = digest(&w);
+            let intent = readers(&w, "readers-1", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let (profile, scope) = (reader_app("v1"), PinScope::for_test());
+            let set = |observed: Option<&FleetObservation>| {
+                d.set_readers(&w.objects, Some(&profile), Some(&scope), observed, NOW)
+            };
+            // The create settles; no observation yet.
+            assert_eq!(set(None).unwrap_err().code, "fleet_observation_unavailable");
+            let calls = arm.calls().len();
+            mount(&arm, READER, true);
+            let observed = fleet(1);
+            assert_eq!(
+                set(Some(&observed)).unwrap_err().code,
+                "reader_storage_unproven"
+            );
+            assert_eq!(arm.calls().len(), calls);
+            unpublished(&w, &before);
+            mount(&arm, READER, false);
+            receipt_of(&set(Some(&observed)).unwrap());
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        #[test]
+        fn a_verified_app_must_actually_be_storage_free_for_a_reader() {
+            const SIDE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/g/providers/Microsoft.App/containerApps/side";
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let before = digest(&w);
+            let calls = arm.calls().len();
+            let mut side = app("someone-else", &sha(SIDE.as_bytes()), &[true]);
+            side.owner = None;
+            side.mounts = true;
+            arm.put(SIDE, side.clone());
+            let intent = readers(&w, "readers-1", present(1, 2));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let profile = ready(vec![
+                Desired {
+                    resource: READER.into(),
+                    config_digest: sha(b"v1"),
+                    app: true,
+                    ownership: Ownership::Owned,
+                },
+                desired(SIDE, true, Ownership::Verified),
+            ]);
+            let (scope, observed) = (PinScope::for_test(), fleet(1));
+            let set = || {
+                d.set_readers(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&observed),
+                    NOW,
+                )
+            };
+            // Its declared subset matches, so it verifies; the readback refuses.
+            assert_eq!(set().unwrap_err().code, "reader_storage_unproven");
+            // An unreadable revision inventory is unproven too.
+            side.mounts = false;
+            side.revisions = Revisions::Incomplete;
+            arm.put(SIDE, side.clone());
+            assert_eq!(set().unwrap_err().code, "reader_storage_unproven");
+            // Gone since it verified, or unreadable: refused, never assumed.
+            arm.resources.lock().unwrap().remove(SIDE);
+            assert_eq!(set().unwrap_err().code, "prerequisite_missing");
+            arm.put(SIDE, side.clone());
+            *arm.read_fails.lock().unwrap() = true;
+            assert_eq!(set().unwrap_err().code, "cloud_outcome_unknown");
+            *arm.read_fails.lock().unwrap() = false;
+            assert_eq!(
+                arm.calls().len(),
+                calls,
+                "no ARM effect for an unproven reader"
+            );
+            unpublished(&w, &before);
+            side.revisions = Revisions::Complete(vec![]);
+            arm.put(SIDE, side);
+            receipt_of(&set().unwrap());
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        #[test]
+        fn mounts_never_block_reader_removal_or_writer_resources() {
+            // A verified writer prerequisite may mount: no blanket check.
+            let w = world();
+            let arm = arm_with_env();
+            mount(&arm, ENV, true);
+            let intent = reserved(&w);
+            driver(&w, &arm, &intent)
+                .provision(&w.objects, &standard())
+                .unwrap();
+            // Nor is the writer app checked by a reader change.
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            mount(&arm, APP1, true);
+            let first = readers(&w, "readers-1", present(1, 2));
+            add(&w, &arm, &first, "v1", &fleet(1)).unwrap();
+            // A mounted reader is still removed: endpoint first, then stop.
+            mount(&arm, READER, true);
+            let off = readers(&w, "readers-off", Fleet::Absent {});
+            let d = driver(&w, &arm, &off);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            receipt_of(&d.set_readers(&w.objects, None, None, None, NOW).unwrap());
+            assert_writer_unchanged(&w, None);
+            assert_eq!(arm.count(&Verb::Stop), 1);
+        }
+
         #[test]
         fn reader_profile_scale_must_match_the_accepted_fleet_before_any_arm_call() {
             let w = world();
@@ -4072,27 +4994,683 @@ mod epic_004 {
             add(&w, &arm, &intent, "v2", &fleet_at(1, "r1")).unwrap();
         }
 
-        /// A Present reduction updates the reader app in place while its
-        /// endpoint stays published (nothing is withdrawn first); it seals
-        /// only once the reduced fleet is observed. Reads stay on the writer
-        /// only because reader routing is disabled (`WriterOnly`), not
-        /// because the reduction is withdrawn: withdraw-before-reduction is
-        /// an ITEM-021 prerequisite.
+        // ------------- ITEM-013: withdraw the endpoint before an in-place
+        // update (a scale-in among them) until the reduced fleet is proven
+
+        /// The first reader fleet (1..=2), then a reserved scale-in to 1..=1
+        /// at the same endpoint: the intent and the published route digest.
+        fn reserved_scale_in(w: &World, arm: &MockArm, key: &str) -> (Intent, String) {
+            with_reader(w, arm);
+            let published = digest(w);
+            let intent = readers(w, key, present(1, 1));
+            driver(w, arm, &intent)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap();
+            (intent, published)
+        }
+
+        fn apply_scale(
+            w: &World,
+            arm: &MockArm,
+            intent: &Intent,
+            observed: Option<&FleetObservation>,
+        ) -> Result<Sealed, ApiError> {
+            driver(w, arm, intent).set_readers(
+                &w.objects,
+                Some(&reader_app("v1")),
+                Some(&PinScope::for_test()),
+                observed,
+                NOW,
+            )
+        }
+
+        fn updates(arm: &MockArm) -> usize {
+            arm.calls()
+                .iter()
+                .filter(|c| matches!(c.verb, Verb::Update { .. }))
+                .count()
+        }
+
+        fn slot_unsealed(w: &World) -> bool {
+            matches!(
+                w.snapshot().lifecycle(T).map(|e| &e.slot),
+                Some(Slot::Reserved {
+                    receipt: None,
+                    cancellation_requested: false,
+                    ..
+                })
+            )
+        }
+
+        /// A Present reduction withdraws the reader endpoint (writer-only
+        /// route) before its in-place update is dispatched, keeps it
+        /// withdrawn while the reduced fleet is unverified or unobserved,
+        /// and republishes it only with the receipt once the reduced fleet
+        /// is proven. Reader routing stays disabled (`WriterOnly`)
+        /// throughout: this is not reader-routing qualification.
         #[test]
-        fn a_present_scale_in_updates_in_place_and_seals_only_once_reduced_while_routing_is_disabled()
-         {
+        fn a_present_scale_in_withdraws_the_endpoint_before_dispatching_its_update() {
+            let w = Arc::new(world());
+            let arm = Arc::new(MockArm::default());
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let writer_before = writer_calls(&arm);
+            let at_dispatch = Arc::new(Mutex::new(None));
+            let (bw, seen) = (w.clone(), at_dispatch.clone());
+            arm.on_begin(move || {
+                *seen.lock().unwrap() = Some(bw.snapshot().record_for(T).unwrap().reader.clone());
+            });
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(2, "r1"))).unwrap_err();
+            assert_eq!(refused.code, "reader_fleet_not_reduced");
+            assert_eq!(
+                *at_dispatch.lock().unwrap(),
+                Some(None),
+                "the endpoint left the route before the update was dispatched"
+            );
+            assert_eq!(updates(&arm), 1);
+            assert_writer_unchanged(&w, None);
+            assert_ne!(digest(&w), published);
+            assert!(slot_unsealed(&w));
+            // Unobserved: still withdrawn, nothing resent.
+            let refused = apply_scale(&w, &arm, &intent, None).unwrap_err();
+            assert_eq!(refused.code, "fleet_observation_unavailable");
+            assert_writer_unchanged(&w, None);
+            // Proven reduced: the endpoint returns with the receipt.
+            let sealed = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap();
+            receipt_of(&sealed);
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1, "the update is dispatched once");
+            assert_eq!(
+                writer_calls(&arm),
+                writer_before,
+                "the writer is never touched"
+            );
+        }
+
+        /// Cancels, cleans up and seals `intent`: the cancelled seal.
+        fn cancel_and_seal(w: &World, arm: &MockArm, intent: &Intent) -> Sealed {
+            request_cancel(&w.ops, &w.objects, intent, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            driver(w, arm, intent).cleanup(&w.objects, &guards).unwrap();
+            let sealed = w.ops.release(&w.objects, intent, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+            sealed
+        }
+
+        /// The route is the published one with its endpoint withdrawn.
+        fn assert_withdrawn(w: &World, published: &str) {
+            assert_writer_unchanged(w, None);
+            let restored = Route {
+                reader: Some(ENDPOINT.into()),
+                ..route(w)
+            };
+            assert_eq!(
+                crate::server::control_state::route_digest(&restored),
+                published
+            );
+        }
+
+        /// ITEM-013 recovery: the next same-endpoint change after a cancelled
+        /// withdrawn update anchors on the withdrawn route, keeps it withdrawn
+        /// while the fleet is unproven, and republishes the published route
+        /// only with its receipt. Another endpoint is refused.
+        fn recovers_through_the_next_change(
+            w: &World,
+            arm: &MockArm,
+            published: &str,
+            revision: &str,
+        ) {
+            let moved = readers(w, "other-endpoint", present(1, 1));
+            assert_eq!(
+                driver(w, arm, &moved)
+                    .reserve_readers(&w.objects, Some("https://other-t.internal"), NOW)
+                    .unwrap_err()
+                    .code,
+                "reader_endpoint_changed"
+            );
+            let next = readers(w, "scale-in-again", present(1, 1));
+            driver(w, arm, &next)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap();
+            let refused = apply_scale(w, arm, &next, Some(&fleet_at(2, revision))).unwrap_err();
+            assert_eq!(refused.code, "reader_fleet_not_reduced");
+            assert_withdrawn(w, published);
+            let sealed = apply_scale(w, arm, &next, Some(&fleet_at(1, revision))).unwrap();
+            receipt_of(&sealed);
+            assert_writer_unchanged(w, Some(ENDPOINT));
+            assert_eq!(digest(w), published);
+        }
+
+        /// ITEM-013 recovery: a withdrawn reduction whose update was refused
+        /// (no effect) or failed (terminal) is cancelled without restoring
+        /// the endpoint and without resending; the cancelled seal leaves the
+        /// route withdrawn, and the next change recovers it with a proof.
+        #[test]
+        fn a_failed_scale_in_update_is_cancelled_with_the_endpoint_still_withdrawn() {
+            for (key, begin, polls) in [
+                ("refused", Begin::Refused("Conflict"), vec![]),
+                (
+                    "failed",
+                    Begin::Pending("arm-op-update"),
+                    vec![Ok(Poll::Failed("ProvisioningFailed".into()))],
+                ),
+            ] {
+                let w = world();
+                let arm = MockArm::default();
+                let (intent, published) = reserved_scale_in(&w, &arm, key);
+                let writer_before = writer_calls(&arm);
+                arm.script(begin);
+                arm.polls(polls);
+                for _ in 0..2 {
+                    let refused =
+                        apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+                    assert_eq!(refused.code, "cloud_action_failed", "{key}");
+                    assert_withdrawn(&w, &published);
+                    assert!(slot_unsealed(&w), "{key}");
+                }
+                cancel_and_seal(&w, &arm, &intent);
+                assert_withdrawn(&w, &published);
+                // A cancelled change never resumes or restores the endpoint:
+                // a replay returns the cancelled seal.
+                let replay = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap();
+                assert_eq!(replay.outcome(), &TerminalOutcome::Cancelled, "{key}");
+                assert_withdrawn(&w, &published);
+                assert_eq!(updates(&arm), 1, "{key}: never resent");
+                assert_eq!(arm.count(&Verb::Delete), 0, "{key}: nothing rolled back");
+                assert_eq!(writer_calls(&arm), writer_before, "{key}");
+                recovers_through_the_next_change(&w, &arm, &published, "r1");
+                assert_eq!(updates(&arm), 2, "{key}");
+            }
+        }
+
+        /// The cancel is judged at the control-state CAS: a cancel racing a
+        /// stale or concurrent route write retries on the fresh state, and
+        /// one refused there leaves the operation held (unit-tested in
+        /// control_state). Here: a cancel after the withdrawal wins over
+        /// the publication, which is then refused with nothing republished.
+        #[test]
+        fn a_cancel_after_the_withdrawal_wins_over_the_publication() {
+            let w = Arc::new(world());
+            let arm = Arc::new(MockArm::default());
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let (bw, bintent) = (w.clone(), intent.clone());
+            arm.on_begin(move || {
+                request_cancel(&bw.ops, &bw.objects, &bintent, NOW).unwrap();
+            });
+            // The update was already sent; only its proof is refused.
+            apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap_err();
+            assert_eq!(updates(&arm), 1);
+            assert_withdrawn(&w, &published);
+            assert!(!held_receipt(&w));
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            driver(&w, &arm, &intent)
+                .cleanup(&w.objects, &guards)
+                .unwrap();
+            let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+            assert_withdrawn(&w, &published);
+        }
+
+        /// A retirement after a cancelled withdrawn update names the latest
+        /// sealed receipt, removes exactly the withdrawn route and stops
+        /// every app the tenant owns.
+        #[test]
+        fn a_tenant_retires_after_a_cancelled_withdrawn_update() {
             let w = world();
             let arm = MockArm::default();
-            with_reader(&w, &arm);
-            let intent = readers(&w, "readers-2", present(1, 1));
-            let refused = add(&w, &arm, &intent, "v1", &fleet_at(2, "r1")).unwrap_err();
+            let (_, latest) = with_reader(&w, &arm);
+            let published = digest(&w);
+            let intent = readers(&w, "scale-in", present(1, 1));
+            driver(&w, &arm, &intent)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap();
+            arm.script(Begin::Refused("Conflict"));
+            apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+            cancel_and_seal(&w, &arm, &intent);
+            assert_withdrawn(&w, &published);
+            let retire = retire_with(&w, "retire-t", &latest);
+            let d = driver(&w, &arm, &retire);
+            d.reserve_retirement(&w.objects, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            let sealed = d.retire(&w.objects, &guards, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Retired);
+            assert!(w.snapshot().record_for(T).is_none());
+            assert_eq!(arm.count(&Verb::Stop), 2);
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// A cancelled retirement of the withdrawn route keeps it withdrawn
+        /// and anchors the next change through both cancels.
+        #[test]
+        fn a_cancelled_retirement_of_a_withdrawn_route_keeps_it_withdrawn() {
+            let w = world();
+            let arm = MockArm::default();
+            let (_, latest) = with_reader(&w, &arm);
+            let published = digest(&w);
+            let intent = readers(&w, "scale-in", present(1, 1));
+            driver(&w, &arm, &intent)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap();
+            arm.script(Begin::Refused("Conflict"));
+            apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+            cancel_and_seal(&w, &arm, &intent);
+            let retire = retire_with(&w, "retire-t", &latest);
+            driver(&w, &arm, &retire)
+                .reserve_retirement(&w.objects, NOW)
+                .unwrap();
+            cancel_and_seal(&w, &arm, &retire);
+            assert_withdrawn(&w, &published);
+            assert_eq!(arm.count(&Verb::Stop), 0);
+            recovers_through_the_next_change(&w, &arm, &published, "r1");
+        }
+
+        /// An update accepted with a cloud operation ID whose outcome is not
+        /// yet known is cancelled, but its cleanup and cancelled seal wait
+        /// for that operation to be terminal (it may still act); the
+        /// endpoint stays withdrawn throughout and nothing is resent.
+        #[test]
+        fn an_unknown_scale_in_update_with_an_operation_seals_only_once_terminal() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            arm.script(Begin::Pending("arm-op-update"));
+            arm.polls(running(3));
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+            assert_eq!(refused.code, "cloud_outcome_unknown");
+            request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            let d = driver(&w, &arm, &intent);
+            arm.polls(running(3));
+            assert_eq!(
+                d.cleanup(&w.objects, &guards).unwrap_err().code,
+                "cloud_outcome_unknown"
+            );
+            assert_eq!(
+                w.ops.release(&w.objects, &intent, NOW).unwrap_err().code,
+                "cleanup_pending"
+            );
+            assert_withdrawn(&w, &published);
+            // Terminal now (the mock's default poll): resolved, then sealed.
+            d.cleanup(&w.objects, &guards).unwrap();
+            let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+            assert_withdrawn(&w, &published);
+            assert_eq!(updates(&arm), 1, "never resent");
+            recovers_through_the_next_change(&w, &arm, &published, "r1");
+        }
+
+        /// Blocked (documented): an update whose acknowledgement was lost
+        /// before any cloud operation ID has no terminal proof, so although
+        /// it can be cancelled (its endpoint is withdrawn), its cleanup stays
+        /// unknown and the cancelled seal is refused: the slot stays held,
+        /// the endpoint withdrawn, and nothing is resent or inferred stopped.
+        #[test]
+        fn an_unknown_scale_in_update_without_an_operation_never_seals() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            arm.script(Begin::Unknown);
+            for _ in 0..3 {
+                let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+                assert_eq!(refused.code, "cloud_outcome_unknown");
+                assert_withdrawn(&w, &published);
+                assert!(slot_unsealed(&w));
+            }
+            request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            for _ in 0..2 {
+                assert_eq!(
+                    driver(&w, &arm, &intent)
+                        .cleanup(&w.objects, &guards)
+                        .unwrap_err()
+                        .code,
+                    "cloud_outcome_unknown"
+                );
+                assert_eq!(
+                    w.ops.release(&w.objects, &intent, NOW).unwrap_err().code,
+                    "cleanup_pending"
+                );
+            }
+            assert_withdrawn(&w, &published);
+            assert_eq!(updates(&arm), 1, "never resent");
+            let next = readers(&w, "scale-in-again", present(1, 1));
+            assert!(
+                driver(&w, &arm, &next)
+                    .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                    .is_err()
+            );
+        }
+
+        /// Interrupted after its withdrawal and before any update was
+        /// recorded: cancelled with nothing dispatched, sealed with the
+        /// route withdrawn, and recovered by the next change.
+        #[test]
+        fn a_scale_in_interrupted_after_its_withdrawal_is_cancelled_and_recovered() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            withdraw_readers(&w.ops, &w.objects, &intent, &published, ENDPOINT, NOW).unwrap();
+            cancel_and_seal(&w, &arm, &intent);
+            assert_withdrawn(&w, &published);
+            assert_eq!(updates(&arm), 0);
+            recovers_through_the_next_change(&w, &arm, &published, "r1");
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// EPIC-008 ITEM-020: a same-attempt resume whose route earlier work
+        /// already withdrew, with no update recorded, still has only a new
+        /// update to make. With no proven update fence it is refused before
+        /// any read, record or dispatch; the refusal itself withdraws
+        /// nothing and claims nothing about the route, which stays as that
+        /// earlier work left it (withdrawn). Once an adapter can update, the
+        /// same change runs its one update and republishes with a proof.
+        #[test]
+        fn a_new_update_after_an_earlier_withdrawal_is_refused_leaving_it_withdrawn() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            withdraw_readers(&w.ops, &w.objects, &intent, &published, ENDPOINT, NOW).unwrap();
+            assert_withdrawn(&w, &published);
+            let (calls, journal, control) = (
+                arm.calls(),
+                w.ops.journal(&intent.operation_id).unwrap(),
+                w.memory.raw(CONTROL),
+            );
+            *arm.updates_unproven.lock().unwrap() = true;
+            // Any ARM read would fail: the refusal precedes it.
+            *arm.read_fails.lock().unwrap() = true;
+            for _ in 0..2 {
+                let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap_err();
+                assert_eq!(refused.code, "update_fence_unproven");
+                assert!(
+                    refused.message.contains("this refusal withdrew nothing")
+                        && !refused.message.contains("published"),
+                    "{}",
+                    refused.message
+                );
+                assert_eq!(arm.calls(), calls);
+                assert_eq!(w.ops.journal(&intent.operation_id).unwrap(), journal);
+                assert_eq!(w.memory.raw(CONTROL), control);
+                assert_withdrawn(&w, &published);
+                assert!(!held_receipt(&w));
+            }
+            *arm.read_fails.lock().unwrap() = false;
+            *arm.updates_unproven.lock().unwrap() = false;
+            receipt_of(&apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap());
+            assert_eq!(updates(&arm), 1);
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        /// An update that succeeded but whose reduced fleet was never proven
+        /// is cancelled (not rolled back), and the endpoint stays withdrawn
+        /// until the next change proves the fleet.
+        #[test]
+        fn a_succeeded_but_unproven_scale_in_is_cancelled_withdrawn() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_scale(&w, &arm, &intent, None).unwrap_err();
+            assert_eq!(refused.code, "fleet_observation_unavailable");
+            cancel_and_seal(&w, &arm, &intent);
+            assert_withdrawn(&w, &published);
+            assert_eq!(arm.count(&Verb::Delete), 0);
+            recovers_through_the_next_change(&w, &arm, &published, "r2");
+            assert_eq!(updates(&arm), 2);
+        }
+
+        /// Legacy state: an update journaled while the endpoint was still
+        /// published (before the withdrawal existed) is not cancelled, so no
+        /// cancelled seal leaves the endpoint over a fleet it may have
+        /// changed. A resume withdraws first; then it can be cancelled, and
+        /// the seal still waits for that update to be terminal (here it has
+        /// no cloud operation, so it stays blocked).
+        #[test]
+        fn a_legacy_update_with_the_endpoint_published_is_not_cancelled() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            w.ops
+                .record(
+                    &intent.operation_id,
+                    "worker-a",
+                    &Action {
+                        resource: READER.into(),
+                        operation: "update-app".into(),
+                        request_digest: sha(b"legacy update"),
+                        destructive: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                request_cancel(&w.ops, &w.objects, &intent, NOW)
+                    .unwrap_err()
+                    .code,
+                "readers_in_progress"
+            );
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+            withdraw_readers(&w.ops, &w.objects, &intent, &published, ENDPOINT, NOW).unwrap();
+            request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            assert_eq!(
+                driver(&w, &arm, &intent)
+                    .cleanup(&w.objects, &guards)
+                    .unwrap_err()
+                    .code,
+                "cloud_outcome_unknown"
+            );
+            assert_eq!(
+                w.ops.release(&w.objects, &intent, NOW).unwrap_err().code,
+                "cleanup_pending"
+            );
+            assert_withdrawn(&w, &published);
+            assert_eq!(updates(&arm), 0);
+        }
+
+        /// Legacy state: an update step journaled and settled by code that
+        /// predates the withdrawal, so the endpoint is still published.
+        /// Records the exact update action the driver looks up.
+        fn legacy_settled_update(w: &World, intent: &Intent, observed: &str) {
+            let owner = format!("{}:{T}", crate::server::tenant_provisioning::aca::OWNER_TAG);
+            let detail = sha(b"v1");
+            let Decision::Dispatch(sequence) = w
+                .ops
+                .record(
+                    &intent.operation_id,
+                    "worker-a",
+                    &Action {
+                        resource: READER.into(),
+                        operation: "update-app".into(),
+                        request_digest: sha(
+                            format!("{owner}\0{READER}\0update-app\0{detail}").as_bytes()
+                        ),
+                        destructive: false,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("a new step");
+            };
+            w.ops
+                .settle(&intent.operation_id, "worker-a", sequence, observed)
+                .unwrap();
+            assert_writer_unchanged(w, Some(ENDPOINT));
+        }
+
+        /// A resumed legacy update that already settled withdraws the
+        /// endpoint before the fleet is verified: an unverified fleet never
+        /// serves the published reader route, nothing is resent, the proof
+        /// republishes it with the receipt, and a replay of the sealed
+        /// change is idempotent.
+        #[test]
+        fn a_resumed_settled_legacy_update_withdraws_before_verifying_the_fleet() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let writer_before = writer_calls(&arm);
+            legacy_settled_update(&w, &intent, "updated");
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(2, "r0"))).unwrap_err();
             assert_eq!(refused.code, "reader_fleet_not_reduced");
-            // The endpoint is still published while the app was updated.
+            assert_withdrawn(&w, &published);
+            let refused = apply_scale(&w, &arm, &intent, None).unwrap_err();
+            assert_eq!(refused.code, "fleet_observation_unavailable");
+            assert_withdrawn(&w, &published);
+            let sealed = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap();
+            let receipt = receipt_of(&sealed);
+            assert_eq!(digest(&w), published);
             assert_writer_unchanged(&w, Some(ENDPOINT));
-            assert_eq!(route(&w).read_routing, ReadRouting::WriterOnly);
-            assert!(!held_receipt(&w));
-            add(&w, &arm, &intent, "v1", &fleet_at(1, "r1")).unwrap();
+            // Completed: a replay returns the receipt and moves nothing.
+            let replay = apply_scale(&w, &arm, &intent, Some(&fleet_at(2, "r0"))).unwrap();
+            assert_eq!(receipt_of(&replay), receipt);
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 0, "the settled update is never resent");
+            assert_eq!(writer_calls(&arm), writer_before);
+        }
+
+        /// A resumed legacy update that settled failed also withdraws first
+        /// (fail-closed), so the change can then be cancelled and recovered;
+        /// a resumed legacy update after a cancel won is refused by the
+        /// reservation check before anything moves.
+        #[test]
+        fn a_resumed_failed_legacy_update_withdraws_and_can_then_be_cancelled() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            legacy_settled_update(&w, &intent, "failed:Conflict");
+            assert_eq!(
+                request_cancel(&w.ops, &w.objects, &intent, NOW)
+                    .unwrap_err()
+                    .code,
+                "readers_in_progress"
+            );
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap_err();
+            assert_eq!(refused.code, "cloud_action_failed");
+            assert_withdrawn(&w, &published);
+            cancel_and_seal(&w, &arm, &intent);
+            assert_withdrawn(&w, &published);
+            let replay = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r0"))).unwrap();
+            assert_eq!(replay.outcome(), &TerminalOutcome::Cancelled);
+            assert_withdrawn(&w, &published);
+            assert_eq!(updates(&arm), 0);
+            recovers_through_the_next_change(&w, &arm, &published, "r1");
+        }
+
+        /// Cancelled before its withdrawal, a reduction dispatches nothing,
+        /// keeps the verified published route, seals `cancelled`, and the
+        /// next change anchors through it.
+        #[test]
+        fn a_scale_in_cancelled_before_withdrawal_dispatches_nothing_and_keeps_the_route() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap_err();
+            assert_eq!(refused.code, "operation_not_provisionable");
+            assert_eq!(updates(&arm), 0);
+            assert_eq!(digest(&w), published);
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            driver(&w, &arm, &intent)
+                .cleanup(&w.objects, &guards)
+                .unwrap();
+            let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+            assert_eq!(digest(&w), published);
             assert_writer_unchanged(&w, Some(ENDPOINT));
+            let next = readers(&w, "scale-in-again", present(1, 1));
+            add(&w, &arm, &next, "v1", &fleet_at(1, "r1")).unwrap();
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// A cancel landing after the pre-dispatch checks but before the
+        /// withdrawal wins the control-state CAS: nothing is withdrawn or
+        /// dispatched, and the published route stays.
+        #[test]
+        fn a_cancellation_racing_the_withdrawal_leaves_the_route_and_dispatches_nothing() {
+            let w = Arc::new(world());
+            let arm = Arc::new(MockArm::default());
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let (bw, bintent) = (w.clone(), intent.clone());
+            arm.on_read(move || {
+                request_cancel(&bw.ops, &bw.objects, &bintent, NOW).unwrap();
+            });
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(1, "r1"))).unwrap_err();
+            assert_eq!(refused.code, "operation_cancelled");
+            assert_eq!(updates(&arm), 0);
+            assert_eq!(digest(&w), published);
+            let guards = Guards::new(w.memory.clone(), TARGET);
+            driver(&w, &arm, &intent)
+                .cleanup(&w.objects, &guards)
+                .unwrap();
+            let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
+            assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+        }
+
+        /// A control edit cannot move a reserved route, before or after the
+        /// withdrawal (`lifecycle_reserved`), so the withdrawn route can
+        /// only be republished by this operation's proof. Stale-route CAS
+        /// refusals are unit-tested in control_state.
+        #[test]
+        fn a_control_edit_cannot_move_a_reserved_or_withdrawn_reader_route() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let drift = |route: Route| {
+                w.objects
+                    .apply(
+                        NOW,
+                        &Edit::Directory,
+                        Some(&[Route::shared_for_test(OTHER), route]),
+                        None,
+                    )
+                    .err()
+                    .unwrap()
+                    .code
+            };
+            let drifted = |w: &World| Route {
+                audience: "drifted-audience".into(),
+                ..route(w)
+            };
+            assert_eq!(drift(drifted(&w)), "lifecycle_reserved");
+            assert_eq!(digest(&w), published);
+            let refused = apply_scale(&w, &arm, &intent, Some(&fleet_at(2, "r1"))).unwrap_err();
+            assert_eq!(refused.code, "reader_fleet_not_reduced");
+            let withdrawn = route(&w);
+            assert_eq!(drift(drifted(&w)), "lifecycle_reserved");
+            assert_eq!(
+                drift(Route {
+                    reader: Some(ENDPOINT.into()),
+                    ..withdrawn.clone()
+                }),
+                "lifecycle_reserved"
+            );
+            assert_eq!(route(&w), withdrawn);
+            assert_writer_unchanged(&w, None);
+            assert!(slot_unsealed(&w));
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// Only an operation holding the reservation withdraws, and only
+        /// from its own reserved route.
+        #[test]
+        fn a_withdrawal_needs_the_reservation_and_its_reserved_route() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let other = readers(&w, "unreserved", present(1, 1));
+            let refused = withdraw_readers(&w.ops, &w.objects, &other, &published, ENDPOINT, NOW)
+                .unwrap_err();
+            assert_eq!(refused.code, "lifecycle_not_reserved");
+            let wrong = sha(b"not the reserved route");
+            let refused =
+                withdraw_readers(&w.ops, &w.objects, &intent, &wrong, ENDPOINT, NOW).unwrap_err();
+            assert_eq!(refused.code, "lifecycle_transition_unavailable");
+            assert_eq!(digest(&w), published);
+            withdraw_readers(&w.ops, &w.objects, &intent, &published, ENDPOINT, NOW).unwrap();
+            assert_writer_unchanged(&w, None);
+            // Idempotent once withdrawn.
+            withdraw_readers(&w.ops, &w.objects, &intent, &published, ENDPOINT, NOW).unwrap();
+            assert_writer_unchanged(&w, None);
         }
 
         #[test]
@@ -4131,6 +5709,75 @@ mod epic_004 {
                 arm.get(READER).unwrap().revisions,
                 Revisions::Complete(r) if r.iter().all(|r| !r.active)
             ));
+        }
+
+        /// ITEM-020: a reader removal whose reader needs a new stop, on an
+        /// adapter without a proven ownership fence, refuses before the
+        /// unpublish: the endpoint stays, nothing is journaled or stopped.
+        /// Stopped out of band, the same removal seals with no stop.
+        #[test]
+        fn reader_removal_without_a_stop_fence_refuses_before_the_unpublish() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let intent = readers(&w, "readers-off", Fleet::Absent {});
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            *arm.stops_unproven.lock().unwrap() = true;
+            let before = steps(&w, &intent);
+            for _ in 0..2 {
+                assert_eq!(
+                    d.set_readers(&w.objects, None, None, None, NOW)
+                        .unwrap_err()
+                        .code,
+                    "stop_fence_unproven"
+                );
+            }
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+            assert_eq!(steps(&w, &intent), before);
+            assert_eq!(arm.count(&Verb::Stop), 0);
+            let mut reader = arm.get(READER).unwrap();
+            if let Revisions::Complete(revisions) = &mut reader.revisions {
+                revisions.iter_mut().for_each(|r| r.active = false);
+            }
+            arm.put(READER, reader);
+            let sealed = d.set_readers(&w.objects, None, None, None, NOW).unwrap();
+            receipt_of(&sealed);
+            assert_writer_unchanged(&w, None);
+            assert_eq!(arm.count(&Verb::Stop), 0);
+        }
+
+        /// An earlier run unpublished the endpoint and then failed its
+        /// readback before recording the stop: a needed new stop is still
+        /// refused with no step or dispatch, and the endpoint stays off.
+        #[test]
+        fn reader_removal_without_a_stop_fence_after_the_unpublish_leaves_it_off() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let intent = readers(&w, "readers-off", Fleet::Absent {});
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            *arm.read_fails.lock().unwrap() = true;
+            assert_eq!(
+                d.set_readers(&w.objects, None, None, None, NOW)
+                    .unwrap_err()
+                    .code,
+                "cloud_outcome_unknown"
+            );
+            assert_writer_unchanged(&w, None);
+            let before = steps(&w, &intent);
+            *arm.read_fails.lock().unwrap() = false;
+            *arm.stops_unproven.lock().unwrap() = true;
+            assert_eq!(
+                d.set_readers(&w.objects, None, None, None, NOW)
+                    .unwrap_err()
+                    .code,
+                "stop_fence_unproven"
+            );
+            assert_writer_unchanged(&w, None);
+            assert_eq!(steps(&w, &intent), before);
+            assert_eq!(arm.count(&Verb::Stop), 0);
         }
 
         #[test]
@@ -4360,6 +6007,112 @@ mod epic_004 {
         }
 
         #[test]
+        fn a_pin_left_by_a_denied_reader_release_is_recovered_with_both_proofs() {
+            // design-tenant-provisioning ITEM-013, offline composition: the
+            // pin is the one a real `ReaderApply` retains when its data read
+            // and every pin delete are refused after enrollment and the
+            // replica never re-enrolls (fake-store refusals; no Azure RBAC,
+            // no production stop proof). Only the control-owned recovery
+            // with the pin-scope proof and this replica's stop proof frees
+            // it; a recovery whose delete is still refused is journaled
+            // uncertain and replayed; another replica's pin is untouched.
+            use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+            let (env, authority, claim) = setup_ha();
+            checkpoint_ha(&env, &authority, &claim, 5..=6);
+            let other = env
+                .sets
+                .pin_reader(&env.set_id, "reader-apply:replica-1", 1)
+                .unwrap();
+            let left = crate::server::reader_apply::tests::leave_denied_reader_pin(
+                &env, &authority, &claim,
+            );
+            let held = || -> Vec<String> {
+                let mut ids: Vec<String> = env
+                    .sets
+                    .reader_pins()
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, pin)| pin.id)
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let both = {
+                let mut ids = vec![left.clone(), other.id.clone()];
+                ids.sort();
+                ids
+            };
+            assert_eq!(held(), both);
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let intent = readers(&w, "readers-off", Fleet::Absent {});
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            let scope = PinScope::for_test();
+            let stopped = stopped("replica");
+            // Missing or foreign proofs refuse and free nothing.
+            let refusals = [
+                (None, Some(&stopped), "pin_scope_unproven"),
+                (Some(&scope), None, "replica_stop_unproven"),
+            ];
+            for (scope, proof, code) in refusals {
+                let error = d
+                    .recover_pins(&w.objects, &env.sets, scope, proof, NOW)
+                    .unwrap_err();
+                assert_eq!(error.code, code);
+            }
+            for foreign in [
+                ReplicaStopped::for_test(OTHER, READER, "replica", NOW),
+                ReplicaStopped::for_test(T, APP1, "replica", NOW),
+            ] {
+                let error = d
+                    .recover_pins(&w.objects, &env.sets, Some(&scope), Some(&foreign), NOW)
+                    .unwrap_err();
+                assert_eq!(error.code, "replica_stop_unproven");
+            }
+            // A stop proven before the pin was created does not cover it
+            // (the reader pinned at simulated time 1 000).
+            let early = ReplicaStopped::for_test(T, READER, "replica", 999);
+            assert_eq!(
+                d.recover_pins(&w.objects, &env.sets, Some(&scope), Some(&early), NOW)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(held(), both);
+            // The delete is still refused during recovery: the release is
+            // refused, the pin is kept and the step stays uncertain.
+            env.meta
+                .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 1);
+            let error = d
+                .recover_pins(&w.objects, &env.sets, Some(&scope), Some(&stopped), NOW)
+                .unwrap_err();
+            assert_eq!(error.code, "cloud_store_failed");
+            assert_eq!(held(), both);
+            let resource = format!("reader-pin/{}/{left}", env.set_id);
+            assert!(steps(&w, &intent).contains(&(
+                resource.clone(),
+                "release-pin".into(),
+                StepOutcome::Uncertain {}
+            )));
+            // Once the delete is allowed the retry replays that step; then
+            // nothing is left, and a further retry is a no-op.
+            for _ in 0..2 {
+                assert_eq!(
+                    d.recover_pins(&w.objects, &env.sets, Some(&scope), Some(&stopped), NOW)
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(held(), std::slice::from_ref(&other.id));
+            }
+            assert!(steps(&w, &intent).contains(&(
+                resource,
+                "release-pin".into(),
+                settled("released")
+            )));
+        }
+
+        #[test]
         fn full_reader_pins_are_freed_by_control_owned_recovery() {
             let env = crate::server::cloud_recovery::tests::setup();
             let w = world();
@@ -4547,6 +6300,1067 @@ mod epic_004 {
             assert_stale_refused(&w, &arm, &a, Some(ENDPOINT), "readers_unanchored");
         }
 
+        // ------------------- ITEM-013 prerequisite: pre-claim reader check
+
+        /// The precheck refuses `code` and changes nothing: no ARM call, no
+        /// slot, route or journal change, and no claim (another attempt can
+        /// still claim the operation when no attempt held it before).
+        fn assert_precheck_refused(
+            w: &World,
+            arm: &MockArm,
+            intent: &Intent,
+            endpoint: Option<&str>,
+            code: &str,
+        ) {
+            let tenant = intent.tenant_id.as_str();
+            let before = (
+                arm.calls().len(),
+                w.snapshot().lifecycle(tenant).cloned(),
+                w.snapshot().record_for(tenant).cloned(),
+                steps(w, intent),
+                w.ops.journal(&intent.operation_id).unwrap().attempt,
+            );
+            let refused = aca::readers_precheck(&w.ops, &w.objects, intent, endpoint).unwrap_err();
+            assert_eq!(refused.code, code);
+            let after = (
+                arm.calls().len(),
+                w.snapshot().lifecycle(tenant).cloned(),
+                w.snapshot().record_for(tenant).cloned(),
+                steps(w, intent),
+                w.ops.journal(&intent.operation_id).unwrap().attempt,
+            );
+            assert_eq!(after, before, "the precheck is read-only");
+        }
+
+        #[test]
+        fn an_unanchored_reader_removal_is_refused_before_any_claim() {
+            let w = world();
+            let arm = MockArm::default();
+            let intent = readers_for(&w, OTHER, "other-off", Fleet::Absent {});
+            assert_precheck_refused(&w, &arm, &intent, None, "readers_unanchored");
+            assert_eq!(w.ops.journal(&intent.operation_id).unwrap().attempt, None);
+            // Nothing claimed it: a first attempt still can, and the driver
+            // refuses the same way after its claim.
+            let refused = driver(&w, &arm, &intent)
+                .reserve_readers(&w.objects, None, NOW)
+                .unwrap_err();
+            assert_eq!(refused.code, "readers_unanchored");
+        }
+
+        #[test]
+        fn a_stale_planned_reader_removal_is_prechecked_like_its_reservation() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let stale = readers(&w, "readers-off-a", Fleet::Absent {});
+            plan_only(&w, &arm, &stale, None);
+            let b = readers(&w, "readers-b", present(1, 3));
+            add(&w, &arm, &b, "v2", &fleet_at(2, "r1")).unwrap();
+            assert_precheck_refused(&w, &arm, &stale, None, "readers_unanchored");
+            assert_stale_refused(&w, &arm, &stale, None, "readers_unanchored");
+            // A fresh removal anchored at B's receipt passes, claims nothing,
+            // and then reserves and seals through the driver.
+            let fresh = readers(&w, "readers-off-c", Fleet::Absent {});
+            aca::readers_precheck(&w.ops, &w.objects, &fresh, None).unwrap();
+            assert!(steps(&w, &fresh).is_empty());
+            assert_eq!(w.ops.journal(&fresh.operation_id).unwrap().attempt, None);
+            assert_eq!(released_by(&w).as_deref(), Some(b.operation_id.as_str()));
+            let d = driver(&w, &arm, &fresh);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            // Reserved against its plan: the precheck still passes.
+            aca::readers_precheck(&w.ops, &w.objects, &fresh, None).unwrap();
+            receipt_of(&d.set_readers(&w.objects, None, None, None, NOW).unwrap());
+            assert_writer_unchanged(&w, None);
+            assert_precheck_refused(&w, &arm, &fresh, None, "operation_terminal");
+        }
+
+        #[test]
+        fn a_planned_removal_whose_route_is_unchanged_still_prechecks() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let off = readers(&w, "readers-off", Fleet::Absent {});
+            plan_only(&w, &arm, &off, None);
+            // Settled plan, no slot, anchor unchanged: the retry may reserve.
+            aca::readers_precheck(&w.ops, &w.objects, &off, None).unwrap();
+            driver(&w, &arm, &off)
+                .reserve_readers(&w.objects, None, NOW)
+                .unwrap();
+        }
+
+        #[test]
+        fn the_reader_precheck_refuses_invalid_requests_like_the_reservation() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let absent = readers(&w, "absent", Fleet::Absent {});
+            assert_precheck_refused(
+                &w,
+                &arm,
+                &absent,
+                Some(ENDPOINT),
+                "operation_request_invalid",
+            );
+            let routed = readers(
+                &w,
+                "routed",
+                Fleet::Present {
+                    min_replicas: 1,
+                    max_replicas: 2,
+                    reader_profile: sha(RPROFILE),
+                    scaling_rule: sha(RULE),
+                    read_routing: ReadRouting::Readers,
+                },
+            );
+            assert_precheck_refused(
+                &w,
+                &arm,
+                &routed,
+                Some(ENDPOINT),
+                "reader_routing_unqualified",
+            );
+            let moved = readers(&w, "moved", present(1, 2));
+            assert_precheck_refused(
+                &w,
+                &arm,
+                &moved,
+                Some("https://elsewhere.internal"),
+                "reader_endpoint_changed",
+            );
+            let create = w.intent_for_t("not-a-reader");
+            assert_precheck_refused(&w, &arm, &create, None, "operation_request_invalid");
+        }
+
+        // ----- ITEM-013 prerequisite: stop-only IDs from a persisted removal plan
+
+        /// `aca::removal_stop_ids`, asserting it is read-only: no ARM call,
+        /// no slot, route or journal change, and no claim.
+        fn stop_ids(w: &World, arm: &MockArm, intent: &Intent) -> Result<Vec<String>, ApiError> {
+            let tenant = intent.tenant_id.as_str();
+            let state = || {
+                (
+                    arm.calls().len(),
+                    w.snapshot().lifecycle(tenant).cloned(),
+                    w.snapshot().record_for(tenant).cloned(),
+                    steps(w, intent),
+                    w.ops.journal(&intent.operation_id).unwrap().attempt,
+                )
+            };
+            let before = state();
+            let ids = aca::removal_stop_ids(&w.ops, intent);
+            assert_eq!(state(), before, "the derivation is read-only");
+            ids
+        }
+
+        #[test]
+        fn a_removal_plan_yields_exactly_its_reader_apps_as_stop_only_ids() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let off = readers(&w, "readers-off", Fleet::Absent {});
+            // Nothing is derived before the plan is persisted.
+            let refused = stop_ids(&w, &arm, &off).unwrap_err();
+            assert_eq!(refused.code, "readers_unverified");
+            plan_only(&w, &arm, &off, None);
+            assert_eq!(stop_ids(&w, &arm, &off).unwrap(), vec![READER.to_owned()]);
+            let d = driver(&w, &arm, &off);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            assert_eq!(stop_ids(&w, &arm, &off).unwrap(), vec![READER.to_owned()]);
+            receipt_of(&d.set_readers(&w.objects, None, None, None, NOW).unwrap());
+            // Exactly the apps the removal stopped; never the writer's app.
+            let stopped: Vec<String> = arm
+                .calls()
+                .into_iter()
+                .filter(|call| call.verb == Verb::Stop)
+                .map(|call| call.resource)
+                .collect();
+            assert_eq!(stopped, vec![READER.to_owned()]);
+            let refused = stop_ids(&w, &arm, &off).unwrap_err();
+            assert_eq!(refused.code, "operation_terminal");
+        }
+
+        #[test]
+        fn stop_only_ids_are_derived_only_from_a_reader_removal() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let grow = readers(&w, "grow", present(1, 3));
+            plan_only(&w, &arm, &grow, Some(ENDPOINT));
+            let refused = stop_ids(&w, &arm, &grow).unwrap_err();
+            assert_eq!(refused.code, "operation_request_invalid");
+            let create = w.intent_for_t("not-a-reader");
+            let refused = stop_ids(&w, &arm, &create).unwrap_err();
+            assert_eq!(refused.code, "operation_request_invalid");
+        }
+
+        // ---- ITEM-013 prerequisite: case-insensitive writer/reader exclusion
+
+        /// A strict writer app ID (hex letters in its subscription, a
+        /// mixed-case resource group), unlike the fixture `APP1`.
+        const WRITER: &str = "/subscriptions/abcdef00-0000-0000-0000-000000000000/resourceGroups/rg-Writer/providers/Microsoft.App/containerApps/w1";
+
+        /// `WRITER` exactly, then valid IDs naming the same ARM resource
+        /// (ARM IDs compare ASCII case-insensitively) that differ only in the
+        /// case of the resource group, the fixed path segments or the
+        /// subscription. App names are lowercase-only, so the name stays.
+        fn writer_aliases() -> Vec<String> {
+            let ids = vec![
+                WRITER.to_owned(),
+                WRITER.replace("rg-Writer", "RG-WRITER"),
+                WRITER
+                    .replace("/resourceGroups/", "/RESOURCEGROUPS/")
+                    .replace(
+                        "/providers/Microsoft.App/containerApps/",
+                        "/PROVIDERS/microsoft.app/CONTAINERAPPS/",
+                    ),
+                WRITER.replace("/subscriptions/abcdef00", "/SUBSCRIPTIONS/ABCDEF00"),
+            ];
+            for id in &ids {
+                assert!(
+                    crate::server::tenant_provisioning::resource_id::parse(id).is_some(),
+                    "{id}"
+                );
+                assert!(id.eq_ignore_ascii_case(WRITER));
+            }
+            ids
+        }
+
+        /// `T`'s writer created as `WRITER`, activated and sealed.
+        fn activated_writer(w: &World, arm: &MockArm) {
+            let intent = reserved(w);
+            driver(w, arm, &intent)
+                .provision(
+                    &w.objects,
+                    &ready(vec![desired(WRITER, true, Ownership::Owned)]),
+                )
+                .unwrap();
+            activate(
+                &w.ops,
+                &w.objects,
+                &intent,
+                &writer_route(T),
+                &sha(b"p"),
+                NOW,
+            )
+            .unwrap();
+            w.ops.release(&w.objects, &intent, NOW).unwrap();
+        }
+
+        /// Settles `observed` as a step of `intent` under the driver's
+        /// attempt: journal state an earlier build could have left.
+        fn journal_settled(
+            w: &World,
+            intent: &Intent,
+            resource: &str,
+            operation: &str,
+            observed: &str,
+        ) {
+            w.ops.claim(&intent.operation_id, "worker-a", None).unwrap();
+            let action = Action {
+                resource: resource.into(),
+                operation: operation.into(),
+                request_digest: if resource == "control/receipt" {
+                    intent.request_digest.clone()
+                } else {
+                    sha(format!("{resource}\0{operation}").as_bytes())
+                },
+                destructive: false,
+            };
+            let Decision::Dispatch(sequence) = w
+                .ops
+                .record(&intent.operation_id, "worker-a", &action)
+                .unwrap()
+            else {
+                panic!("a new step");
+            };
+            w.ops
+                .settle(&intent.operation_id, "worker-a", sequence, observed)
+                .unwrap();
+        }
+
+        #[test]
+        fn a_reader_profile_naming_the_writer_in_any_case_is_refused_before_any_arm_call() {
+            for alias in writer_aliases() {
+                let w = world();
+                let arm = MockArm::default();
+                activated_writer(&w, &arm);
+                let intent = readers(&w, "alias", present(1, 2));
+                let d = driver(&w, &arm, &intent);
+                d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+                let before = (arm.calls().len(), steps(&w, &intent), route(&w));
+                let profile = ready(vec![Desired {
+                    resource: alias.clone(),
+                    config_digest: sha(b"v1"),
+                    app: true,
+                    ownership: Ownership::Owned,
+                }]);
+                let refused = d
+                    .set_readers(
+                        &w.objects,
+                        Some(&profile),
+                        Some(&PinScope::for_test()),
+                        Some(&fleet(1)),
+                        NOW,
+                    )
+                    .unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                assert_eq!(
+                    (arm.calls().len(), steps(&w, &intent), route(&w)),
+                    before,
+                    "{alias}: no ARM call, step or route change"
+                );
+                assert!(!held_receipt(&w));
+            }
+        }
+
+        #[test]
+        fn a_distinct_reader_beside_a_strict_writer_is_created_and_removed() {
+            let w = world();
+            let arm = MockArm::default();
+            activated_writer(&w, &arm);
+            let naming_writer = |arm: &MockArm| {
+                arm.calls()
+                    .into_iter()
+                    .filter(|call| call.resource.eq_ignore_ascii_case(WRITER))
+                    .count()
+            };
+            let writer_before = naming_writer(&arm);
+            let intent = readers(&w, "readers-1", present(1, 2));
+            receipt_of(&add(&w, &arm, &intent, "v1", &fleet(1)).unwrap());
+            assert_writer_unchanged(&w, Some(ENDPOINT));
+            let off = readers(&w, "readers-off", Fleet::Absent {});
+            plan_only(&w, &arm, &off, None);
+            assert_eq!(stop_ids(&w, &arm, &off).unwrap(), vec![READER.to_owned()]);
+            let d = driver(&w, &arm, &off);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            receipt_of(&d.set_readers(&w.objects, None, None, None, NOW).unwrap());
+            // The reader change never addressed the writer app in any case.
+            assert_eq!(naming_writer(&arm), writer_before);
+            assert_eq!(
+                arm.calls()
+                    .into_iter()
+                    .filter(|call| call.verb == Verb::Stop)
+                    .map(|call| call.resource)
+                    .collect::<Vec<_>>(),
+                vec![READER.to_owned()]
+            );
+        }
+
+        /// A removal plan persisted with a `reader=` app aliasing its own
+        /// writer app: no stop-only ID is derived, it is not reserved, and
+        /// applying it is refused before the endpoint is withdrawn or
+        /// anything is stopped.
+        #[test]
+        fn a_persisted_removal_plan_aliasing_its_writer_withdraws_and_stops_nothing() {
+            for alias in writer_aliases() {
+                let w = world();
+                let arm = MockArm::default();
+                activated_writer(&w, &arm);
+                let first = readers(&w, "readers-1", present(1, 2));
+                add(&w, &arm, &first, "v1", &fleet(1)).unwrap();
+                let off = readers(&w, "readers-off", Fleet::Absent {});
+                let mut target = route(&w);
+                target.reader = None;
+                let plan = [
+                    first.operation_id.clone(),
+                    digest(&w),
+                    format!(
+                        "target={}",
+                        crate::server::control_state::route_digest(&target)
+                    ),
+                    "endpoint=-".into(),
+                    WRITER.into(),
+                    format!("reader={READER}"),
+                    format!("reader={alias}"),
+                ]
+                .join(" ");
+                journal_settled(&w, &off, "control/receipt", "verify", &plan);
+                let refused = stop_ids(&w, &arm, &off).unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                let d = driver(&w, &arm, &off);
+                let refused = d.reserve_readers(&w.objects, None, NOW).unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                // Unreserved, applying it is still refused before any call.
+                let before = (arm.calls().len(), steps(&w, &off));
+                let refused = d
+                    .set_readers(&w.objects, None, None, None, NOW)
+                    .unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                assert_eq!((arm.calls().len(), steps(&w, &off)), before, "{alias}");
+                // The endpoint was not withdrawn and nothing was sealed.
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+                assert!(!held_receipt(&w));
+                assert!(w.ops.terminal(&off.operation_id).unwrap().is_none());
+            }
+        }
+
+        /// A removal of `T`'s reader (beside the `WRITER` app) whose plan is
+        /// persisted as an earlier build could have left it, with `extra`
+        /// `reader=` apps after the real reader app.
+        fn persisted_removal(w: &World, arm: &MockArm, extra: &[&str]) -> Intent {
+            activated_writer(w, arm);
+            let first = readers(w, "readers-1", present(1, 2));
+            add(w, arm, &first, "v1", &fleet(1)).unwrap();
+            let off = readers(w, "readers-off", Fleet::Absent {});
+            let mut target = route(w);
+            target.reader = None;
+            let plan = [
+                first.operation_id.clone(),
+                digest(w),
+                format!(
+                    "target={}",
+                    crate::server::control_state::route_digest(&target)
+                ),
+                "endpoint=-".into(),
+                WRITER.into(),
+                format!("reader={READER}"),
+            ]
+            .into_iter()
+            .chain(extra.iter().map(|id| format!("reader={id}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+            journal_settled(w, &off, "control/receipt", "verify", &plan);
+            off
+        }
+
+        /// A persisted removal plan aliasing its own writer app (exactly or
+        /// in ASCII case) is refused by the pre-claim check and by the
+        /// reservation, before any slot, route, journal or ARM change; a
+        /// plan of distinct apps still prechecks and reserves.
+        #[test]
+        fn a_persisted_removal_plan_aliasing_its_writer_is_refused_before_reservation() {
+            for alias in writer_aliases() {
+                let w = world();
+                let arm = MockArm::default();
+                let off = persisted_removal(&w, &arm, &[&alias]);
+                assert_precheck_refused(&w, &arm, &off, None, "reader_app_mismatch");
+                let d = driver(&w, &arm, &off);
+                let state = || {
+                    (
+                        arm.calls().len(),
+                        w.snapshot().lifecycle(T).cloned(),
+                        route(&w),
+                        steps(&w, &off),
+                        w.ops.journal(&off.operation_id).unwrap().attempt,
+                    )
+                };
+                let before = state();
+                let refused = d.reserve_readers(&w.objects, None, NOW).unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                assert_eq!(state(), before, "{alias}: nothing reserved or recorded");
+                assert!(matches!(
+                    w.snapshot().lifecycle(T).map(|e| &e.slot),
+                    Some(Slot::Released { .. })
+                ));
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+            }
+            let w = world();
+            let arm = MockArm::default();
+            let off = persisted_removal(&w, &arm, &[]);
+            aca::readers_precheck(&w.ops, &w.objects, &off, None).unwrap();
+            let d = driver(&w, &arm, &off);
+            d.reserve_readers(&w.objects, None, NOW).unwrap();
+            aca::readers_precheck(&w.ops, &w.objects, &off, None).unwrap();
+            receipt_of(&d.set_readers(&w.objects, None, None, None, NOW).unwrap());
+        }
+
+        /// An anchor whose journal records a created reader app aliasing its
+        /// writer app (state an earlier build could have left) anchors no
+        /// further reader change: the precheck and the reservation refuse
+        /// it before any plan, claim or ARM call.
+        #[test]
+        fn an_anchor_whose_reader_aliases_its_writer_plans_no_reader_change() {
+            for alias in writer_aliases() {
+                let w = world();
+                let arm = MockArm::default();
+                activated_writer(&w, &arm);
+                let first = readers(&w, "readers-1", present(1, 2));
+                let d = driver(&w, &arm, &first);
+                d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+                journal_settled(&w, &first, &alias, "create-app", "created");
+                d.set_readers(
+                    &w.objects,
+                    Some(&reader_app("v1")),
+                    Some(&PinScope::for_test()),
+                    Some(&fleet(1)),
+                    NOW,
+                )
+                .unwrap();
+                let off = readers(&w, "readers-off", Fleet::Absent {});
+                assert_precheck_refused(&w, &arm, &off, None, "reader_app_mismatch");
+                let calls = arm.calls().len();
+                let refused = driver(&w, &arm, &off)
+                    .reserve_readers(&w.objects, None, NOW)
+                    .unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{alias}");
+                assert!(steps(&w, &off).is_empty());
+                assert_eq!(arm.calls().len(), calls);
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+            }
+        }
+
+        // ---- ITEM-013 prerequisite: an existing reader named in another case
+
+        /// `READER` exactly, then valid IDs naming the same ARM resource
+        /// (ARM IDs compare ASCII case-insensitively) that differ only in the
+        /// case of the resource group, the fixed path segments or the
+        /// subscription segment. `READER`'s subscription GUID has no letters
+        /// and app names are lowercase-only, so those stay.
+        fn reader_aliases() -> Vec<String> {
+            let ids = vec![
+                READER.to_owned(),
+                READER.replace("/resourceGroups/g/", "/resourceGroups/G/"),
+                READER
+                    .replace("/resourceGroups/", "/RESOURCEGROUPS/")
+                    .replace(
+                        "/providers/Microsoft.App/containerApps/",
+                        "/PROVIDERS/microsoft.app/CONTAINERAPPS/",
+                    ),
+                READER.replace("/subscriptions/", "/SUBSCRIPTIONS/"),
+            ];
+            for id in &ids {
+                assert!(
+                    crate::server::tenant_provisioning::resource_id::parse(id).is_some(),
+                    "{id}"
+                );
+                assert!(id.eq_ignore_ascii_case(READER));
+            }
+            ids
+        }
+
+        fn reader_named(resource: &str, config: &str) -> Preflighted {
+            ready(vec![Desired {
+                resource: resource.into(),
+                config_digest: sha(config.as_bytes()),
+                app: true,
+                ownership: Ownership::Owned,
+            }])
+        }
+
+        /// A profile naming the tenant's existing reader app in another
+        /// ASCII case is the same ARM resource: it is updated in place
+        /// exactly once (never created again, the writer never touched),
+        /// the endpoint is withdrawn before the update is dispatched, stays
+        /// withdrawn while the fleet is unverified, and returns with the
+        /// receipt only once the fleet (whose replicas report the app ID as
+        /// created) is proven. Routing stays `WriterOnly`. Mock ARM only.
+        #[test]
+        fn an_existing_reader_named_in_another_case_is_updated_in_place_once() {
+            for alias in reader_aliases() {
+                let w = Arc::new(world());
+                let arm = Arc::new(MockArm::default());
+                let (_, first) = with_reader(&w, &arm);
+                let published = digest(&w);
+                let writer_before = writer_calls(&arm);
+                let puts = |arm: &MockArm| {
+                    arm.calls()
+                        .iter()
+                        .filter(|c| matches!(c.verb, Verb::Put { .. }))
+                        .count()
+                };
+                let puts_before = puts(&arm);
+                let intent = readers(&w, "readers-2", present(2, 4));
+                let d = driver(&w, &arm, &intent);
+                d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+                let at_dispatch = Arc::new(Mutex::new(None));
+                let (bw, seen) = (w.clone(), at_dispatch.clone());
+                arm.on_begin(move || {
+                    *seen.lock().unwrap() =
+                        Some(bw.snapshot().record_for(T).unwrap().reader.clone());
+                });
+                let (profile, scope) = (reader_named(&alias, "v2"), PinScope::for_test());
+                let set = |observed: &FleetObservation| {
+                    d.set_readers(
+                        &w.objects,
+                        Some(&profile),
+                        Some(&scope),
+                        Some(observed),
+                        NOW,
+                    )
+                };
+                // Updated, but the replicas still run the old revision.
+                let refused = set(&fleet_at(3, "r0")).unwrap_err();
+                assert_eq!(refused.code, "replica_ineligible", "{alias}");
+                assert_eq!(
+                    *at_dispatch.lock().unwrap(),
+                    Some(None),
+                    "{alias}: the endpoint left the route before the update was dispatched"
+                );
+                assert_writer_unchanged(&w, None);
+                assert!(!held_receipt(&w), "{alias}");
+                // Proven on the updated revision: the endpoint returns.
+                let sealed = set(&fleet_at(3, "r1")).unwrap();
+                assert_ne!(receipt_of(&sealed), first, "{alias}");
+                assert_eq!(digest(&w), published, "{alias}");
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+                let updates: Vec<Call> = arm
+                    .calls()
+                    .into_iter()
+                    .filter(|c| matches!(c.verb, Verb::Update { .. }))
+                    .collect();
+                assert_eq!(updates.len(), 1, "{alias}: updated exactly once");
+                assert!(updates[0].resource.eq_ignore_ascii_case(READER));
+                assert_eq!(puts(&arm), puts_before, "{alias}: nothing created");
+                assert_eq!(
+                    arm.resources
+                        .lock()
+                        .unwrap()
+                        .keys()
+                        .filter(|id| id.eq_ignore_ascii_case(READER))
+                        .count(),
+                    1,
+                    "{alias}: one reader app"
+                );
+                assert_eq!(arm.get(READER).unwrap().config_digest, sha(b"v2"));
+                assert_eq!(writer_calls(&arm), writer_before, "{alias}");
+                // The next change still anchors on exactly one reader app.
+                let off = readers(&w, "readers-off", Fleet::Absent {});
+                plan_only(&w, &arm, &off, None);
+                assert_eq!(stop_ids(&w, &arm, &off).unwrap(), vec![READER.to_owned()]);
+            }
+        }
+
+        /// A profile naming a different reader app (not a case variant of
+        /// the tenant's) is still refused before any ARM call, step or
+        /// route change.
+        #[test]
+        fn a_distinct_reader_app_is_still_refused_without_effects() {
+            for other in [
+                READER.replace("/containerApps/r1", "/containerApps/r2"),
+                READER.replace("/resourceGroups/g/", "/resourceGroups/g2/"),
+            ] {
+                let w = world();
+                let arm = MockArm::default();
+                with_reader(&w, &arm);
+                let intent = readers(&w, "readers-2", present(2, 4));
+                let d = driver(&w, &arm, &intent);
+                d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+                let before = (arm.calls().len(), steps(&w, &intent), route(&w));
+                let refused = d
+                    .set_readers(
+                        &w.objects,
+                        Some(&reader_named(&other, "v2")),
+                        Some(&PinScope::for_test()),
+                        Some(&fleet_at(3, "r1")),
+                        NOW,
+                    )
+                    .unwrap_err();
+                assert_eq!(refused.code, "reader_app_mismatch", "{other}");
+                assert_eq!(
+                    (arm.calls().len(), steps(&w, &intent), route(&w)),
+                    before,
+                    "{other}: no ARM call, step or route change"
+                );
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+                assert!(!held_receipt(&w));
+            }
+        }
+
+        // ---- ITEM-013: a retry recasing the reader ID keeps one update
+
+        /// The reserved scale-in applied with a profile naming the reader
+        /// app as `id` (config `v1`, as `apply_scale`).
+        fn apply_named(
+            w: &World,
+            arm: &MockArm,
+            intent: &Intent,
+            id: &str,
+            observed: Option<&FleetObservation>,
+        ) -> Result<Sealed, ApiError> {
+            apply_config(w, arm, intent, id, "v1", observed)
+        }
+
+        fn apply_config(
+            w: &World,
+            arm: &MockArm,
+            intent: &Intent,
+            id: &str,
+            config: &str,
+            observed: Option<&FleetObservation>,
+        ) -> Result<Sealed, ApiError> {
+            driver(w, arm, intent).set_readers(
+                &w.objects,
+                Some(&reader_named(id, config)),
+                Some(&PinScope::for_test()),
+                observed,
+                NOW,
+            )
+        }
+
+        /// Journals `intent`'s fleet eligibility for `READER` as settled:
+        /// the fleet was proven, then the publication was interrupted.
+        fn settle_eligible(w: &World, intent: &Intent) {
+            settle_eligible_as(w, intent, READER);
+        }
+
+        /// As `settle_eligible`, keyed by reader casing `app`.
+        fn settle_eligible_as(w: &World, intent: &Intent, app: &str) {
+            let sequence = eligible_step(w, intent, app);
+            w.ops
+                .settle(&intent.operation_id, "worker-a", sequence, "eligible")
+                .unwrap();
+        }
+
+        /// A settled fleet proof in one casing never lets a retry in that
+        /// casing publish past an uncertain proof in another: the route
+        /// stays withdrawn with no receipt or seal while the proof is
+        /// uncertain (a stale fleet leaves it so). Only a fresh proof on a
+        /// current fleet reconciles that same step, then publishes and
+        /// seals; the update is never resent.
+        #[test]
+        fn a_settled_proof_in_one_casing_never_publishes_past_an_uncertain_one() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_named(&w, &arm, &intent, &ids[0], Some(&fleet_at(2, "r1")));
+            assert_eq!(refused.unwrap_err().code, "reader_fleet_not_reduced");
+            settle_eligible_as(&w, &intent, &ids[0]);
+            let pending = eligible_step(&w, &intent, &ids[1]);
+            let uncertain = |w: &World| {
+                w.ops
+                    .journal(&intent.operation_id)
+                    .unwrap()
+                    .steps
+                    .iter()
+                    .any(|s| s.sequence == pending && s.outcome == StepOutcome::Uncertain {})
+            };
+            for fleet in [None, Some(fleet_at(1, "r0")), Some(fleet_at(2, "r1"))] {
+                let refused = apply_named(&w, &arm, &intent, &ids[0], fleet.as_ref());
+                assert!(refused.is_err());
+                assert_withdrawn(&w, &published);
+                assert!(!held_receipt(&w));
+                assert!(slot_unsealed(&w));
+                assert!(uncertain(&w), "the proof stays uncertain");
+                assert_eq!(updates(&arm), 1, "never resent");
+            }
+            let sealed = apply_named(&w, &arm, &intent, &ids[0], Some(&fleet_at(1, "r1")));
+            receipt_of(&sealed.unwrap());
+            assert!(!uncertain(&w), "reconciled by the fresh proof");
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1);
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![(READER.to_owned(), settled("updated"))]
+            );
+        }
+
+        /// Journals `intent`'s fleet eligibility for reader `app` as a new,
+        /// uncertain step (a proof interrupted before it was settled).
+        fn eligible_step(w: &World, intent: &Intent, app: &str) -> u64 {
+            let journal = w.ops.journal(&intent.operation_id).unwrap();
+            let target = journal
+                .steps
+                .iter()
+                .find_map(|s| match &s.outcome {
+                    StepOutcome::Settled { observed } if s.action.resource == "control/receipt" => {
+                        observed
+                            .split(' ')
+                            .find_map(|word| word.strip_prefix("target="))
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let owner = format!("{}:{T}", crate::server::tenant_provisioning::aca::OWNER_TAG);
+            let resource = format!("fleet/{app}");
+            let Decision::Dispatch(sequence) = w
+                .ops
+                .record(
+                    &intent.operation_id,
+                    "worker-a",
+                    &Action {
+                        resource: resource.clone(),
+                        operation: "eligible".into(),
+                        request_digest: sha(
+                            format!("{owner}\0{resource}\0eligible\0{target}").as_bytes()
+                        ),
+                        destructive: false,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("a new step");
+            };
+            sequence
+        }
+
+        /// An uncertain fleet proof (no cloud effect) does not block
+        /// replaying its own settled update, but never lets another action
+        /// past it: a retry at another configuration is refused
+        /// `prior_action_unknown` by the journal with nothing dispatched; a
+        /// retry of the settled update in another casing is not resent and,
+        /// on a stale fleet, is refused without publishing; the proof's own
+        /// casing reconciles it on a current fleet and seals.
+        #[test]
+        fn an_uncertain_fleet_proof_lets_no_other_action_past_it() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_named(&w, &arm, &intent, &ids[0], Some(&fleet_at(2, "r1")));
+            assert_eq!(refused.unwrap_err().code, "reader_fleet_not_reduced");
+            eligible_step(&w, &intent, &ids[0]);
+            let refused = apply_config(&w, &arm, &intent, &ids[1], "v2", Some(&fleet_at(1, "r1")));
+            assert_eq!(refused.unwrap_err().code, "prior_action_unknown");
+            assert_withdrawn(&w, &published);
+            assert!(!held_receipt(&w));
+            assert!(slot_unsealed(&w));
+            assert_eq!(updates(&arm), 1, "nothing dispatched");
+            let refused = apply_named(&w, &arm, &intent, &ids[1], Some(&fleet_at(1, "r0")));
+            assert_eq!(refused.unwrap_err().code, "replica_ineligible");
+            assert_withdrawn(&w, &published);
+            assert!(!held_receipt(&w));
+            assert!(slot_unsealed(&w));
+            assert_eq!(updates(&arm), 1, "never resent");
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![(READER.to_owned(), settled("updated"))]
+            );
+            let sealed = apply_named(&w, &arm, &intent, &ids[0], Some(&fleet_at(1, "r1")));
+            receipt_of(&sealed.unwrap());
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// v1 updated (settled) and its fleet proven (the publication
+        /// interrupted), then a v2 update whose cloud operation is still
+        /// running: a retry back to v1, in any casing, never replays the
+        /// settled v1 step (or the settled proof) past the uncertain v2
+        /// one. It is refused `prior_action_unknown` with nothing resent or
+        /// published while v2 may still act. Once v2 is terminal (failed),
+        /// the v1 retry proves the fleet and seals.
+        #[test]
+        fn an_uncertain_newer_update_blocks_replaying_an_older_settled_config() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_config(&w, &arm, &intent, READER, "v1", Some(&fleet_at(2, "r1")));
+            assert_eq!(refused.unwrap_err().code, "reader_fleet_not_reduced");
+            settle_eligible(&w, &intent);
+            arm.script(Begin::Pending("arm-op-v2"));
+            arm.polls(running(3));
+            let refused = apply_config(&w, &arm, &intent, READER, "v2", Some(&fleet_at(1, "r1")));
+            assert_eq!(refused.unwrap_err().code, "cloud_outcome_unknown");
+            for id in [&ids[0], &ids[1]] {
+                let refused = apply_config(&w, &arm, &intent, id, "v1", Some(&fleet_at(1, "r1")));
+                assert_eq!(refused.unwrap_err().code, "prior_action_unknown", "{id}");
+                assert_withdrawn(&w, &published);
+                assert!(!held_receipt(&w), "{id}");
+                assert!(slot_unsealed(&w), "{id}");
+                assert_eq!(updates(&arm), 2, "{id}: never resent");
+            }
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![
+                    (READER.to_owned(), settled("updated")),
+                    (READER.to_owned(), StepOutcome::Uncertain {}),
+                ]
+            );
+            // v2 terminal (failed): nothing may act; v1 is proven and sealed.
+            arm.polls([Ok(Poll::Failed("ProvisioningFailed".into()))]);
+            let refused = apply_config(&w, &arm, &intent, &ids[2], "v2", Some(&fleet_at(1, "r1")));
+            assert_eq!(refused.unwrap_err().code, "cloud_action_failed");
+            assert_withdrawn(&w, &published);
+            let sealed = apply_config(&w, &arm, &intent, &ids[1], "v1", Some(&fleet_at(1, "r1")));
+            receipt_of(&sealed.unwrap());
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 2);
+        }
+
+        /// A settled update and fleet proof are not replayed past an
+        /// unrelated uncertain step (the journal-wide guard): refused
+        /// `prior_action_unknown`, the endpoint withdrawn, nothing resent or
+        /// published.
+        #[test]
+        fn an_unrelated_uncertain_step_blocks_replaying_a_settled_update() {
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_named(&w, &arm, &intent, READER, Some(&fleet_at(2, "r1")));
+            assert_eq!(refused.unwrap_err().code, "reader_fleet_not_reduced");
+            settle_eligible(&w, &intent);
+            w.ops
+                .record(
+                    &intent.operation_id,
+                    "worker-a",
+                    &Action {
+                        resource: "pin/set/pin".into(),
+                        operation: "release-pin".into(),
+                        request_digest: sha(b"unrelated"),
+                        destructive: true,
+                    },
+                )
+                .unwrap();
+            for id in reader_aliases() {
+                let refused = apply_named(&w, &arm, &intent, &id, Some(&fleet_at(1, "r1")));
+                assert_eq!(refused.unwrap_err().code, "prior_action_unknown", "{id}");
+                assert_withdrawn(&w, &published);
+                assert!(!held_receipt(&w), "{id}");
+                assert!(slot_unsealed(&w), "{id}");
+            }
+            assert_eq!(updates(&arm), 1);
+        }
+
+        /// The journal's `update-app` steps: (resource, outcome).
+        fn update_steps(w: &World, intent: &Intent) -> Vec<(String, StepOutcome)> {
+            steps(w, intent)
+                .into_iter()
+                .filter(|(_, op, _)| op == "update-app")
+                .map(|(resource, _, outcome)| (resource, outcome))
+                .collect()
+        }
+
+        /// An update accepted with a cloud operation whose outcome is still
+        /// unknown is reconciled (polled, never resent) by retries whose
+        /// profiles recase the reader ID, including the exact original ID:
+        /// one journal action, keyed by the plan's reader name, resolves
+        /// once the operation is terminal, and the endpoint stays withdrawn
+        /// until the reduced fleet is proven.
+        #[test]
+        fn a_recased_retry_reconciles_the_same_uncertain_update() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            arm.script(Begin::ApplyRunning("arm-op-update"));
+            arm.polls(running(3));
+            let refused = apply_named(&w, &arm, &intent, &ids[1], Some(&fleet_at(1, "r1")));
+            assert_eq!(refused.unwrap_err().code, "cloud_outcome_unknown");
+            for id in [&ids[0], &ids[2]] {
+                arm.polls(running(3));
+                let refused = apply_named(&w, &arm, &intent, id, Some(&fleet_at(1, "r1")));
+                assert_eq!(refused.unwrap_err().code, "cloud_outcome_unknown", "{id}");
+                assert_withdrawn(&w, &published);
+                assert!(slot_unsealed(&w), "{id}");
+            }
+            // Terminal now (the mock's default poll): settled, proven, sealed.
+            let sealed = apply_named(&w, &arm, &intent, &ids[3], Some(&fleet_at(1, "r1")));
+            receipt_of(&sealed.unwrap());
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1, "never resent");
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![(READER.to_owned(), settled("updated"))]
+            );
+        }
+
+        /// A settled update whose fleet is not yet proven is never resent by
+        /// a retry recasing the reader ID: the endpoint stays withdrawn while
+        /// the fleet is unverified or unobserved and returns with the
+        /// receipt once the reduced fleet is proven.
+        #[test]
+        fn a_recased_retry_never_resends_a_settled_unverified_update() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            let refused = apply_named(&w, &arm, &intent, &ids[1], Some(&fleet_at(2, "r1")));
+            assert_eq!(refused.unwrap_err().code, "reader_fleet_not_reduced");
+            for (id, observed, code) in [
+                (&ids[2], None, "fleet_observation_unavailable"),
+                (&ids[0], Some(fleet_at(2, "r1")), "reader_fleet_not_reduced"),
+                (&ids[3], Some(fleet_at(1, "r0")), "replica_ineligible"),
+            ] {
+                let refused = apply_named(&w, &arm, &intent, id, observed.as_ref());
+                assert_eq!(refused.unwrap_err().code, code, "{id}");
+                assert_withdrawn(&w, &published);
+                assert!(!held_receipt(&w), "{id}");
+                assert_eq!(updates(&arm), 1, "{id}: never resent");
+            }
+            let sealed = apply_named(&w, &arm, &intent, &ids[2], Some(&fleet_at(1, "r1")));
+            receipt_of(&sealed.unwrap());
+            assert_eq!(digest(&w), published);
+            assert_eq!(updates(&arm), 1);
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![(READER.to_owned(), settled("updated"))]
+            );
+        }
+
+        /// An update whose acknowledgement was lost before any cloud
+        /// operation ID stays unknown under recased retries: never resent,
+        /// never `prior_action_unknown`, the endpoint withdrawn.
+        #[test]
+        fn a_recased_retry_of_an_update_without_an_operation_stays_unknown() {
+            let ids = reader_aliases();
+            let w = world();
+            let arm = MockArm::default();
+            let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+            arm.script(Begin::Unknown);
+            for id in [&ids[1], &ids[0], &ids[2], &ids[1]] {
+                let refused = apply_named(&w, &arm, &intent, id, Some(&fleet_at(1, "r0")));
+                assert_eq!(refused.unwrap_err().code, "cloud_outcome_unknown", "{id}");
+                assert_withdrawn(&w, &published);
+                assert!(slot_unsealed(&w), "{id}");
+            }
+            assert_eq!(updates(&arm), 1, "never resent");
+            assert_eq!(
+                update_steps(&w, &intent),
+                vec![(READER.to_owned(), StepOutcome::Uncertain {})]
+            );
+        }
+
+        /// Legacy state: an update journaled (by the earlier case-insensitive
+        /// admission) under a recased reader ID, settled or uncertain with a
+        /// cloud operation, is replayed by a retry naming the reader in any
+        /// case: no second update action or dispatch, the endpoint withdrawn
+        /// until the fleet is proven.
+        #[test]
+        fn a_legacy_recased_update_is_replayed_by_any_casing() {
+            let ids = reader_aliases();
+            for settle in [true, false] {
+                let w = world();
+                let arm = MockArm::default();
+                let (intent, published) = reserved_scale_in(&w, &arm, "scale-in");
+                let owner = format!("{}:{T}", crate::server::tenant_provisioning::aca::OWNER_TAG);
+                let (legacy, detail) = (&ids[1], sha(b"v1"));
+                let Decision::Dispatch(sequence) = w
+                    .ops
+                    .record(
+                        &intent.operation_id,
+                        "worker-a",
+                        &Action {
+                            resource: legacy.clone(),
+                            operation: "update-app".into(),
+                            request_digest: sha(
+                                format!("{owner}\0{legacy}\0update-app\0{detail}").as_bytes()
+                            ),
+                            destructive: false,
+                        },
+                    )
+                    .unwrap()
+                else {
+                    panic!("a new step");
+                };
+                let ops = (&intent.operation_id, "worker-a", sequence);
+                if settle {
+                    w.ops.settle(ops.0, ops.1, ops.2, "updated").unwrap();
+                } else {
+                    w.ops.observe(ops.0, ops.1, ops.2, "arm-op-legacy").unwrap();
+                }
+                for id in [&ids[0], &ids[2]] {
+                    let refused = apply_named(&w, &arm, &intent, id, Some(&fleet_at(2, "r0")));
+                    assert_eq!(
+                        refused.unwrap_err().code,
+                        "reader_fleet_not_reduced",
+                        "{settle} {id}"
+                    );
+                    assert_withdrawn(&w, &published);
+                }
+                let sealed = apply_named(&w, &arm, &intent, &ids[0], Some(&fleet_at(1, "r0")));
+                receipt_of(&sealed.unwrap());
+                assert_eq!(digest(&w), published);
+                assert_eq!(updates(&arm), 0, "{settle}: never resent");
+                assert_eq!(
+                    update_steps(&w, &intent),
+                    vec![(legacy.clone(), settled("updated"))],
+                    "{settle}"
+                );
+            }
+        }
+
         #[test]
         fn a_stale_retirement_plan_never_reserves_after_a_reader_change() {
             for same_route in [false, true] {
@@ -4695,7 +7509,7 @@ mod epic_004 {
         // ------------------------ 2e53839d review: path regressions (M5)
 
         #[test]
-        fn a_cancelled_in_place_update_keeps_the_route_and_is_not_rolled_back() {
+        fn a_dispatched_in_place_update_withdraws_the_endpoint_and_is_cancelled_without_rollback() {
             let w = world();
             let arm = MockArm::default();
             with_reader(&w, &arm);
@@ -4708,22 +7522,31 @@ mod epic_004 {
                 .set_readers(&w.objects, Some(&profile), Some(&scope), None, NOW)
                 .unwrap_err();
             assert_eq!(refused.code, "fleet_observation_unavailable");
+            assert_writer_unchanged(&w, None);
+            // ITEM-013: withdrawn, the update can be cancelled; nothing is
+            // rolled back and the cancelled seal leaves the endpoint
+            // withdrawn (the fleet is unverified).
             request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+            d.set_readers(
+                &w.objects,
+                Some(&profile),
+                Some(&scope),
+                Some(&fleet_at(2, "r1")),
+                NOW,
+            )
+            .unwrap_err();
             let guards = Guards::new(w.memory.clone(), TARGET);
             d.cleanup(&w.objects, &guards).unwrap();
             let sealed = w.ops.release(&w.objects, &intent, NOW).unwrap();
             assert_eq!(sealed.outcome(), &TerminalOutcome::Cancelled);
-            assert_eq!(digest(&w), route);
-            assert_writer_unchanged(&w, Some(ENDPOINT));
-            // The tenant's reader app is kept, not deleted, and the update
-            // is NOT rolled back (an ITEM-021 routing prerequisite).
             assert_eq!(arm.count(&Verb::Delete), 0);
             assert_eq!(arm.get(READER).unwrap().config_digest, sha(b"v2"));
-            // The next change anchors through the cancellation and restores.
-            let next = readers(&w, "readers-3", present(1, 2));
-            add(&w, &arm, &next, "v1", &fleet_at(1, "r2")).unwrap();
-            assert_eq!(arm.get(READER).unwrap().config_digest, sha(b"v1"));
+            assert_writer_unchanged(&w, None);
+            // The endpoint returns only with a proven fleet, by a new change.
+            let next = readers(&w, "readers-3", present(2, 4));
+            add(&w, &arm, &next, "v2", &fleet_at(2, "r2")).unwrap();
             assert_eq!(digest(&w), route);
+            assert_writer_unchanged(&w, Some(ENDPOINT));
         }
 
         #[test]
@@ -4731,7 +7554,6 @@ mod epic_004 {
             let w = world();
             let arm = MockArm::default();
             with_reader(&w, &arm);
-            let route = digest(&w);
             let intent = readers(&w, "readers-2", present(2, 4));
             let d = driver(&w, &arm, &intent);
             d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
@@ -4752,7 +7574,8 @@ mod epic_004 {
                     .unwrap_err();
                 assert_eq!(refused.code, "cloud_outcome_unknown");
                 assert_eq!(arm.count(&update), 1, "never resent");
-                assert_eq!(digest(&w), route);
+                // ITEM-013: withdrawn, and never restored on an unknown.
+                assert_writer_unchanged(&w, None);
                 assert!(!held_receipt(&w));
             }
         }
@@ -4794,6 +7617,120 @@ mod epic_004 {
                 .unwrap();
             receipt_of(&sealed);
             assert_eq!(arm.count(&update), 1);
+        }
+
+        /// EPIC-008 ITEM-020: no server-enforced match fences an ACA update
+        /// (no `If-Match`/ETag is proven), so with an adapter that cannot
+        /// dispatch a new update the driver refuses it before any read,
+        /// withdrawal, record or dispatch: the endpoint stays published,
+        /// nothing is journaled, and the same change still runs once an
+        /// adapter can.
+        #[test]
+        fn a_new_reader_update_the_adapter_cannot_make_is_refused_unrecorded() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let intent = readers(&w, "readers-2", present(2, 4));
+            let d = driver(&w, &arm, &intent);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            let (profile, scope) = (reader_app("v2"), PinScope::for_test());
+            let update = Verb::Update {
+                config_digest: sha(b"v2"),
+            };
+            let (calls, journal) = (arm.calls(), w.ops.journal(&intent.operation_id).unwrap());
+            *arm.updates_unproven.lock().unwrap() = true;
+            // Any ARM read would fail: the refusal precedes it.
+            *arm.read_fails.lock().unwrap() = true;
+            for _ in 0..2 {
+                let refused = d
+                    .set_readers(
+                        &w.objects,
+                        Some(&profile),
+                        Some(&scope),
+                        Some(&fleet_at(2, "r1")),
+                        NOW,
+                    )
+                    .unwrap_err();
+                assert_eq!(refused.code, "update_fence_unproven");
+                assert_eq!(arm.calls(), calls);
+                assert_eq!(w.ops.journal(&intent.operation_id).unwrap(), journal);
+                assert_writer_unchanged(&w, Some(ENDPOINT));
+                assert!(!held_receipt(&w));
+            }
+            *arm.read_fails.lock().unwrap() = false;
+            *arm.updates_unproven.lock().unwrap() = false;
+            let sealed = d
+                .set_readers(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&fleet_at(2, "r1")),
+                    NOW,
+                )
+                .unwrap();
+            receipt_of(&sealed);
+            assert_eq!(arm.count(&update), 1);
+        }
+
+        /// EPIC-008 ITEM-020: only a new update is refused. An update
+        /// journaled earlier is resumed by its persisted handle and settled
+        /// from exact readback, never resent; one with no handle whose
+        /// outcome is unknown stays unknown, never reclassified as refused.
+        #[test]
+        fn a_journaled_reader_update_resumes_when_new_updates_are_unproven() {
+            let w = world();
+            let arm = MockArm::default();
+            with_reader(&w, &arm);
+            let (profile, scope) = (reader_app("v2"), PinScope::for_test());
+            let update = Verb::Update {
+                config_digest: sha(b"v2"),
+            };
+            let set = |d: &Driver<'_>| {
+                d.set_readers(
+                    &w.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&fleet_at(2, "r1")),
+                    NOW,
+                )
+            };
+            // An unknown outcome with no handle.
+            let lost = readers(&w, "readers-2", present(2, 4));
+            let d = driver(&w, &arm, &lost);
+            d.reserve_readers(&w.objects, Some(ENDPOINT), NOW).unwrap();
+            arm.script(Begin::Unknown);
+            assert_eq!(set(&d).unwrap_err().code, "cloud_outcome_unknown");
+            *arm.updates_unproven.lock().unwrap() = true;
+            assert_eq!(set(&d).unwrap_err().code, "cloud_outcome_unknown");
+            assert_eq!(arm.count(&update), 1, "never resent");
+            assert_writer_unchanged(&w, None);
+            // A running update with its handle, in a fresh world.
+            let w2 = world();
+            let arm = MockArm::default();
+            with_reader(&w2, &arm);
+            let intent = readers(&w2, "readers-2", present(2, 4));
+            let d = driver(&w2, &arm, &intent);
+            d.reserve_readers(&w2.objects, Some(ENDPOINT), NOW).unwrap();
+            let before = arm.polled.lock().unwrap().len();
+            arm.script(Begin::ApplyRunning("arm-op-update"));
+            arm.polls(running(3));
+            let set = |d: &Driver<'_>| {
+                d.set_readers(
+                    &w2.objects,
+                    Some(&profile),
+                    Some(&scope),
+                    Some(&fleet_at(2, "r1")),
+                    NOW,
+                )
+            };
+            assert_eq!(set(&d).unwrap_err().code, "cloud_outcome_unknown");
+            *arm.updates_unproven.lock().unwrap() = true;
+            receipt_of(&set(&d).unwrap());
+            assert_eq!(arm.count(&update), 1);
+            let polled = arm.polled.lock().unwrap().split_off(before);
+            // Only the persisted handle is followed, past its running polls.
+            assert!(!polled.is_empty());
+            assert!(polled.iter().all(|polled| polled == "arm-op-update"));
         }
 
         #[test]
@@ -4900,7 +7837,8 @@ mod epic_004 {
                 let refused = add(&w, &arm, &intent, "v1", &fleet).unwrap_err();
                 assert_eq!(refused.code, "replica_ineligible");
                 assert!(!held_receipt(&w));
-                assert_eq!(digest(&w), before);
+                // ITEM-013: withdrawn while the fleet is unverified.
+                assert_writer_unchanged(&w, None);
             }
             add(&w, &arm, &intent, "v1", &observed(&[("replica-9", false)])).unwrap();
             assert_eq!(digest(&w), before);
@@ -5528,12 +8466,35 @@ mod epic_008 {
     fn loaded(bytes: &[u8]) -> Loaded {
         let ops = Operations::new(Arc::new(Memory::default()), PREFIX);
         let contents = [bytes.to_vec(), INIT.to_vec()];
-        let payload = create_with("contoso", &sha(bytes));
+        let payload = submission(bytes);
         let intent = ops
             .accept(ADMIN, KEY, &payload, &contents, NOW)
             .unwrap()
             .intent;
         ops.load(&intent.operation_id).unwrap()
+    }
+
+    fn submission(bytes: &[u8]) -> Payload {
+        let mut payload = create_with("contoso", &sha(bytes));
+        let Ok(document) = serde_json::from_slice::<Value>(bytes) else {
+            return payload;
+        };
+        let Some(entries) = document["resources"].as_array() else {
+            return payload;
+        };
+        let resources = entries
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect();
+        let Payload::Create {
+            resources: accepted,
+            ..
+        } = &mut payload
+        else {
+            unreachable!()
+        };
+        *accepted = resources;
+        payload
     }
 
     fn resolve(profile: &Value) -> Result<Profile, ApiError> {
@@ -5551,7 +8512,7 @@ mod epic_008 {
             br#"{"a":{"args":["--token","fixture-only"],"args":[]}}"#,
             br#"{"broken":"#,
         ] {
-            let payload = create_with("contoso", &sha(denied));
+            let payload = submission(denied);
             let err = w
                 .ops
                 .accept(ADMIN, KEY, &payload, &[INIT.to_vec(), denied.to_vec()], NOW)
@@ -5568,7 +8529,7 @@ mod epic_008 {
         }
         container(&mut profile)["args"] = json!(["--token-file", "/run/secrets/admin-token"]);
         let bytes = serde_json::to_vec_pretty(&profile).unwrap();
-        let payload = create_with("contoso", &sha(&bytes));
+        let payload = submission(&bytes);
         let accepted = w
             .ops
             .accept(ADMIN, KEY, &payload, &[INIT.to_vec(), bytes.clone()], NOW)
@@ -5576,6 +8537,114 @@ mod epic_008 {
         assert_eq!(
             w.ops.load(&accepted.intent.operation_id).unwrap().contents[&sha(&bytes)],
             bytes
+        );
+    }
+
+    #[test]
+    fn create_checks_configured_seed_inputs_before_retaining_any_input() {
+        let mut profile = example();
+        profile["seed_configuration"] = json!({"dimensions": 2, "encryption": {"mode": "secret_reference", "secretRef": "seed-key@3"}});
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        let cases = [
+            (
+                INIT,
+                vec!["seed-key@3".to_owned()],
+                "only the initialization manifest {\"mode\":\"empty\"} is supported",
+            ),
+            (
+                br#"{"mode":"empty"}"#.as_slice(),
+                vec!["other-key@3".to_owned()],
+                "seed encryption secret version must occur once in the create intent",
+            ),
+            (
+                br#"{"mode":"empty"}"#.as_slice(),
+                vec!["seed-key@3".to_owned(), "seed-key@3".to_owned()],
+                "seed encryption secret version must occur once in the create intent",
+            ),
+        ];
+        for (initialization, secret_versions, message) in cases {
+            let w = world();
+            let mut payload = submission(&bytes);
+            let Payload::Create {
+                initialization: accepted_initialization,
+                secret_versions: accepted_secret_versions,
+                ..
+            } = &mut payload
+            else {
+                unreachable!()
+            };
+            *accepted_initialization = sha(initialization);
+            *accepted_secret_versions = secret_versions;
+
+            let error = w
+                .ops
+                .accept(
+                    ADMIN,
+                    KEY,
+                    &payload,
+                    &[initialization.to_vec(), bytes.clone()],
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "seed_configuration_unsupported");
+            assert_eq!(error.message, message);
+            assert!(prefixed(&w.memory).is_empty());
+        }
+    }
+
+    #[test]
+    fn create_rejects_inventory_mismatches_before_retaining_inputs() {
+        let bytes = EXAMPLE.as_bytes();
+        let mut payload = submission(bytes);
+        let Payload::Create { resources, .. } = &mut payload else {
+            unreachable!()
+        };
+        let expected = resources.clone();
+        let inventories = [
+            expected[..expected.len() - 1].to_vec(),
+            [
+                expected.clone(),
+                vec![
+                    "/subscriptions/s/resourceGroups/g/providers/Microsoft.App/containerApps/extra"
+                        .into(),
+                ],
+            ]
+            .concat(),
+            [expected.clone(), vec![expected[0].clone()]].concat(),
+        ];
+        for inventory in inventories {
+            let w = world();
+            let mut request = payload.clone();
+            let Payload::Create { resources, .. } = &mut request else {
+                unreachable!()
+            };
+            *resources = inventory;
+            let error = w
+                .ops
+                .accept(ADMIN, KEY, &request, &[INIT.to_vec(), bytes.to_vec()], NOW)
+                .unwrap_err();
+            assert_eq!(error.code, "profile_resource_mismatch");
+            assert!(prefixed(&w.memory).is_empty());
+        }
+
+        let w = world();
+        let mut case_variant = payload;
+        let Payload::Create { resources, .. } = &mut case_variant else {
+            unreachable!()
+        };
+        for id in resources {
+            *id = id.to_ascii_uppercase();
+        }
+        assert!(
+            w.ops
+                .accept(
+                    ADMIN,
+                    KEY,
+                    &case_variant,
+                    &[INIT.to_vec(), bytes.to_vec()],
+                    NOW,
+                )
+                .is_ok()
         );
     }
 
@@ -5594,7 +8663,7 @@ mod epic_008 {
             writer(&mut profile)["properties"]["nested"] = json!([setting]);
             let bytes = serde_json::to_vec(&profile).unwrap();
             let digest = sha(&bytes);
-            let payload = create_with("contoso", &digest);
+            let payload = submission(&bytes);
             let contents = [INIT.to_vec(), bytes.clone()];
             let err = w
                 .ops
@@ -5682,11 +8751,12 @@ mod epic_008 {
     }
 
     // ITEM-012 (offline): the reader profile contract. Isolation is never
-    // inferred from a name, so a reader names no environment storage and no
-    // body declares a volume or volume mount.
+    // inferred from a name, so a reader names no environment storage, and
+    // (the delivery slice) only its owned app may declare volumes or mounts:
+    // exactly the reader layout's EmptyDir and one secret generation.
 
     const STORAGE: &str = "a reader profile must not name environment storage";
-    const MOUNTS: &str = "a reader profile must not declare volumes or volume mounts";
+    const MOUNTS: &str = "a reader profile may declare only its owned app's replica-local EmptyDir and one generation of the reader layout's ACA secret file projections";
     const ONE_APP: &str = "a reader profile owns exactly one app";
     const SEED_CONFIG: &str = "a reader profile must not specify seed configuration";
 
@@ -5744,8 +8814,7 @@ mod epic_008 {
     #[test]
     fn a_reader_profile_does_not_specify_writer_seed_configuration() {
         let mut profile = reader_example();
-        profile["seed_configuration"] =
-            json!({"dimensions": 2, "encryption": {"mode": "none"}});
+        profile["seed_configuration"] = json!({"dimensions": 2, "encryption": {"mode": "none"}});
         reader_refused(&profile, SEED_CONFIG);
     }
 
@@ -5819,6 +8888,302 @@ mod epic_008 {
             change(&mut profile);
             reader_refused(&profile, MOUNTS);
         }
+    }
+
+    // The reader delivery slice (offline, supersedes the all-volumes
+    // prohibition above for the owned reader app only): exactly the
+    // `templates.ps1` reader layout of one replica-local EmptyDir and one
+    // generation of existing ACA secret file projections.
+
+    /// The reader example declaring the layout at secret generation `g`.
+    fn delivered_reader(g: u64) -> Value {
+        let mut profile = reader_example();
+        let (volumes, mounts) = aca::delivery_for_test(g);
+        reader_template(&mut profile)["volumes"] = volumes;
+        reader_template(&mut profile)["containers"][0]["volumeMounts"] = mounts;
+        profile
+    }
+
+    fn parse_reader(profile: &Value) -> Result<Profile, ApiError> {
+        Profile::parse_reader(&serde_json::to_vec(profile).unwrap())
+    }
+
+    #[track_caller]
+    fn undelivered(profile: &Value) {
+        let error = parse_reader(profile)
+            .and_then(|p| p.reader().map(|_| ()))
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code, error.message.as_str()),
+            (StatusCode::BAD_REQUEST, "reader_profile_invalid", MOUNTS)
+        );
+    }
+
+    #[test]
+    fn a_reader_profile_declares_exactly_its_layout_of_one_secret_generation() {
+        let profile = delivered_reader(3);
+        // The writer screen still refuses the `secrets` projection list.
+        refused_with(
+            resolve(&profile),
+            "writer profile bodies must not carry secret material",
+        );
+        let parsed = parse_reader(&profile).unwrap();
+        let reader = parsed.reader().unwrap();
+        let body = &parsed.bodies()[&reader.resource];
+        let delivery = aca::reader_delivery(body).unwrap().unwrap();
+        assert_eq!(delivery.generation, 3);
+        let expected: Vec<(String, String)> = [
+            ("archive-target-g3", "/run/vlite/archive-target.json"),
+            ("backend-trust-g3", "/run/vlite/trust.json"),
+            ("control-target-g3", "/run/vlite/control-target.json"),
+            ("reader-config-g3", "/run/vlite/reader.json"),
+            ("verify-g3", "/run/vlite/public-keys.json"),
+        ]
+        .map(|(r, p)| (r.to_owned(), p.to_owned()))
+        .to_vec();
+        assert_eq!(delivery.projections, expected);
+        // The retained body (and so its digest) is kept exactly as given.
+        assert_eq!(body, &profile["resources"][1]["body"]);
+        // Without declarations there is no delivery, and the strict reader
+        // parser still accepts the storage-free example.
+        let bare = parse_reader(&reader_example()).unwrap();
+        let resource = bare.reader().unwrap().resource.clone();
+        assert_eq!(
+            aca::reader_delivery(&bare.bodies()[&resource]).unwrap(),
+            None
+        );
+        // The highest generation whose secret names fit the supported
+        // 20 characters is one generation; the next is refused, not renamed.
+        parse_reader(&delivered_reader(9999))
+            .unwrap()
+            .reader()
+            .unwrap();
+        assert_eq!(
+            parse_reader(&delivered_reader(10000)).unwrap_err().code,
+            "reader_profile_invalid"
+        );
+    }
+
+    /// The layout `New-VLiteHaReaderTemplate` actually generates (projections
+    /// in its `Sort-Object` order) is the accepted one, byte for byte.
+    #[test]
+    fn the_generated_reader_template_layout_is_the_accepted_layout() {
+        let volumes: Value = serde_json::from_str(aca::GENERATED_READER_VOLUMES).unwrap();
+        let mounts: Value = serde_json::from_str(aca::GENERATED_READER_MOUNTS).unwrap();
+        assert_eq!(aca::delivery_for_test(7), (volumes.clone(), mounts.clone()));
+        let mut profile = reader_example();
+        reader_template(&mut profile)["volumes"] = volumes;
+        reader_template(&mut profile)["containers"][0]["volumeMounts"] = mounts;
+        let parsed = parse_reader(&profile).unwrap();
+        let reader = parsed.reader().unwrap();
+        let body = &parsed.bodies()[&reader.resource];
+        assert_eq!(body, &profile["resources"][1]["body"]);
+        let delivery = aca::reader_delivery(body).unwrap().unwrap();
+        assert_eq!(delivery.generation, 7);
+        let expected: Vec<(String, String)> = [
+            ("archive-target-g7", "/run/vlite/archive-target.json"),
+            ("backend-trust-g7", "/run/vlite/trust.json"),
+            ("control-target-g7", "/run/vlite/control-target.json"),
+            ("reader-config-g7", "/run/vlite/reader.json"),
+            ("verify-g7", "/run/vlite/public-keys.json"),
+        ]
+        .map(|(r, p)| (r.to_owned(), p.to_owned()))
+        .to_vec();
+        assert_eq!(delivery.projections, expected);
+    }
+
+    #[test]
+    fn any_other_reader_volume_mount_or_source_is_refused() {
+        fn secrets(p: &mut Value) -> &mut Vec<Value> {
+            reader_template(p)["volumes"][0]["secrets"]
+                .as_array_mut()
+                .unwrap()
+        }
+        type Change = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<Change> = vec![
+            // Mixed, zero, leading-zero, missing or non-numeric generations.
+            Box::new(move |p| secrets(p)[1]["secretRef"] = json!("backend-trust-g4")),
+            Box::new(move |p| {
+                for s in secrets(p).iter_mut() {
+                    let name = s["secretRef"].as_str().unwrap().replace("-g3", "-g0");
+                    s["secretRef"] = json!(name);
+                }
+            }),
+            Box::new(move |p| {
+                for s in secrets(p).iter_mut() {
+                    let name = s["secretRef"].as_str().unwrap().replace("-g3", "-g03");
+                    s["secretRef"] = json!(name);
+                }
+            }),
+            Box::new(move |p| secrets(p)[0]["secretRef"] = json!("archive-target")),
+            Box::new(move |p| secrets(p)[0]["secretRef"] = json!("archive-target-g")),
+            Box::new(move |p| secrets(p)[0]["secretRef"] = json!("archive-target-g3x")),
+            Box::new(move |p| secrets(p)[0]["secretRef"] = json!("archive-target-g+3")),
+            Box::new(move |p| {
+                secrets(p)[0]["secretRef"] = json!("archive-target-g99999999999999999999")
+            }),
+            // Unknown, recased or writer-owned sources.
+            Box::new(move |p| secrets(p)[4]["secretRef"] = json!("admin-token-g3")),
+            Box::new(move |p| secrets(p)[4]["secretRef"] = json!("Verify-g3")),
+            Box::new(move |p| secrets(p)[0]["secretRef"] = json!("archive-key-g3")),
+            // A path that is not the layout's, or swapped projections.
+            Box::new(move |p| secrets(p)[3]["path"] = json!("reader-apply.json")),
+            Box::new(move |p| secrets(p)[3]["path"] = json!("../reader.json")),
+            Box::new(move |p| secrets(p).swap(1, 3)),
+            // Missing, duplicated or extra projections or keys.
+            Box::new(move |p| {
+                secrets(p).pop();
+            }),
+            Box::new(move |p| {
+                let first = secrets(p)[0].clone();
+                secrets(p)[4] = first;
+            }),
+            Box::new(move |p| {
+                let first = secrets(p)[0].clone();
+                secrets(p).push(first);
+            }),
+            Box::new(move |p| secrets(p)[0]["mode"] = json!("0444")),
+            Box::new(move |p| {
+                secrets(p)[0].as_object_mut().unwrap().remove("path");
+            }),
+            Box::new(move |p| secrets(p)[0]["SecretRef"] = json!("archive-target-g3")),
+            // Writer share or environment storage in place of either volume.
+            Box::new(|p| {
+                reader_template(p)["volumes"][1] = json!({"name": "vlite-data", "storageType": "AzureFile", "storageName": "vlite-data"});
+            }),
+            Box::new(|p| reader_template(p)["volumes"][1]["storageName"] = json!("vlite-data")),
+            Box::new(|p| reader_template(p)["volumes"][0]["storageType"] = json!("EmptyDir")),
+            Box::new(|p| reader_template(p)["volumes"][0]["storageName"] = json!("vlite-data")),
+            Box::new(|p| reader_template(p)["volumes"][1]["name"] = json!("vlite-cache")),
+            // Extra, missing or reordered volumes.
+            Box::new(|p| {
+                reader_template(p)["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "scratch", "storageType": "EmptyDir"}));
+            }),
+            Box::new(|p| {
+                reader_template(p)["volumes"].as_array_mut().unwrap().pop();
+            }),
+            Box::new(|p| {
+                reader_template(p)["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0);
+            }),
+            Box::new(|p| {
+                reader_template(p)["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1);
+            }),
+            // Wrong, overlapping, extra, missing or sub-path mounts.
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"][1]["mountPath"] =
+                    json!("/run/vlite/data");
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"][1]["mountPath"] =
+                    json!("/run/vlite");
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"][0]["mountPath"] =
+                    json!("/etc/vlite");
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"][0]["volumeName"] =
+                    json!("vlite-data");
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"][1]["subPath"] =
+                    json!("reader-a");
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"volumeName": "vlite-data", "mountPath": "/scratch"}));
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]["volumeMounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }),
+            Box::new(|p| {
+                reader_template(p)["containers"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volumeMounts");
+            }),
+            Box::new(|p| {
+                reader_template(p)
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volumes");
+            }),
+            // Declarations in another letter case or another place.
+            Box::new(|p| {
+                let volumes = reader_template(p)
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volumes");
+                reader_template(p)["Volumes"] = volumes.unwrap();
+            }),
+            Box::new(|p| reader_template(p)["VOLUMES"] = json!(null)),
+            Box::new(|p| {
+                let init = reader_template(p)["containers"][0].clone();
+                reader_template(p)["initContainers"] = json!([init]);
+            }),
+            Box::new(|p| {
+                let sidecar = reader_template(p)["containers"][0].clone();
+                reader_template(p)["containers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(sidecar);
+            }),
+            Box::new(|p| {
+                p["resources"][1]["body"]["properties"]["volumes"] = json!([]);
+            }),
+            // A verified app carrying the very same layout.
+            Box::new(|p| {
+                let mut verified = p["resources"][1].clone();
+                verified["id"] = json!(id("containerApps/vlite-app"));
+                verified["ownership"] = json!("verified");
+                push(p, verified);
+            }),
+        ];
+        for (at, change) in cases.into_iter().enumerate() {
+            let mut profile = delivered_reader(3);
+            change(&mut profile);
+            let result = parse_reader(&profile).and_then(|p| p.reader().map(|_| ()));
+            let error = result.expect_err(&format!("case {at} was accepted"));
+            // Anything left unexplained by the layout is either refused as
+            // a delivery or, once outside it, as secret material.
+            assert!(
+                error.message == MOUNTS
+                    || error.message == "writer profile bodies must not carry secret material",
+                "case {at}: {}",
+                error.message
+            );
+        }
+        // Configured secret values are never accepted, even with the layout.
+        let mut values = delivered_reader(3);
+        values["resources"][1]["body"]["properties"]["configuration"]["secrets"] =
+            json!([{"name": "verify-g3", "value": "fixture-only"}]);
+        let error = parse_reader(&values).err().unwrap();
+        assert!(!error.message.contains("fixture-only"));
+        assert_eq!(
+            error.message,
+            "writer profile bodies must not carry secret material"
+        );
+        // The plain storage refusals still hold.
+        undelivered(&{
+            let mut p = reader_example();
+            reader_template(&mut p)["volumes"] =
+                json!([{"name": "scratch", "storageType": "EmptyDir"}]);
+            p
+        });
     }
 
     #[test]
@@ -5945,7 +9310,7 @@ mod epic_008 {
 
     #[test]
     fn only_the_strict_schema_is_read() {
-        refused_with(Profile::resolve(&loaded(PROFILE)), SCHEMA);
+        refused_with(Profile::parse(br#"{}"#), SCHEMA);
         refused_with(Profile::parse(b"{\"resources\":"), SCHEMA);
         refused_with(Profile::parse(&[0xff, 0xfe]), SCHEMA);
         refused(|p| p["version"] = json!(1), SCHEMA);
@@ -5973,7 +9338,6 @@ mod epic_008 {
     #[test]
     fn ids_are_strict_and_unique_and_only_non_singleton_apps_are_owned() {
         for bad in [
-            APP.to_owned(),
             String::new(),
             id("containerApps/Tenant-A-Writer"),
             id("jobs/tenant-a-writer"),
@@ -5985,6 +9349,10 @@ mod epic_008 {
                 "writer profile names an unsupported resource ID",
             );
         }
+        refused(
+            |p| p["resources"][2]["id"] = json!(id("containerApps/vlite-app")),
+            "the operation never owns a live singleton resource",
+        );
         const TWICE: &str = "writer profile names a resource twice";
         refused(
             |p| {

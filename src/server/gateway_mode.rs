@@ -212,6 +212,10 @@ pub async fn run_gateway(
         [flag, path] if flag == "--config" => PathBuf::from(path),
         _ => return Err(format!("invalid_arguments: usage: {GATEWAY_USAGE}")),
     };
+    let secret_projection = super::secret_projection::SecretProjection::from_env()?;
+    if let Some(projection) = &secret_projection {
+        projection.require_role("gateway")?;
+    }
     let Settings {
         file,
         signer,
@@ -273,6 +277,7 @@ pub async fn run_gateway(
         envelope_lifetime_ms: file.envelope_lifetime_ms,
         max_replicas: file.max_replicas,
         dashboard,
+        secret_projection,
     });
     let router = router(gateway.clone());
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -424,6 +429,9 @@ struct Gateway {
     max_replicas: u32,
     /// OD-004 dashboard sign-in; `None` without a `dashboard` block.
     dashboard: Option<GatewaySessions>,
+    /// Value-free witness of the mounted HA secret files, reported by
+    /// `/ready`; `None` without the `VLITE_HA_PROJECTION_*` binding.
+    secret_projection: Option<super::secret_projection::SecretProjection>,
 }
 
 async fn handle(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
@@ -505,7 +513,13 @@ impl Gateway {
             return Err(gateway_trust::draining());
         }
         let snapshot = self.feed.current()?;
-        Ok(json!({"status":"ready","generation":snapshot.generation()}))
+        let mut body = json!({"status":"ready","generation":snapshot.generation()});
+        if let Some(projection) = &self.secret_projection
+            && let Some(report) = projection.ready_report()?
+        {
+            body["secret_projection"] = report;
+        }
+        Ok(body)
     }
 
     /// `POST /v1/auth/login` under one of `LOGIN_SLOTS`: the checks that
@@ -1640,7 +1654,50 @@ mod tests {
             envelope_lifetime_ms: 5_000,
             max_replicas: 1,
             dashboard,
+            secret_projection: None,
         })
+    }
+
+    #[tokio::test]
+    async fn public_gateway_ready_never_reports_a_secret_projection_witness() {
+        let ready = |gateway: Arc<Gateway>| async move {
+            let response = gateway
+                .forward(
+                    Request::builder()
+                        .uri("/ready")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap_or_else(IntoResponse::into_response);
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let (unbound, _, _) =
+            gateway_with_route(control_state::Route::dedicated_for_test(TENANT, 5));
+        let (status, body) = ready(unbound.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("secret_projection").is_none(), "{body}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let projection = super::super::secret_projection::SecretProjection::for_test(
+            "test-ha",
+            "test-gateway",
+            "gateway",
+            "7",
+            dir.path(),
+        )
+        .unwrap();
+        let bound = gateway_on(unbound.feed.clone(), None);
+        let mut bound = Arc::into_inner(bound).unwrap();
+        bound.secret_projection = Some(projection);
+        let bound = Arc::new(bound);
+        let (status, body) = ready(bound.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("secret_projection").is_none(), "{body}");
     }
 
     async fn routed_request(gateway: Arc<Gateway>, token: &str, write: bool) -> Response {

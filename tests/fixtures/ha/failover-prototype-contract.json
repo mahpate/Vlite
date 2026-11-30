@@ -1,0 +1,51 @@
+{
+  "_comment": "HA:ITEM-044 slice 5 prototype contract. Offline and non-actuating: shared by the test-only Rust router (src/server/failover_harness/prototype.rs) and the test-only dashboard flow (tests/prototypes/failover_flow.cjs). It is not an API, not mounted by the server and grants no authority.",
+  "envelope": {
+    "prototype": "HA:ITEM-044 slice 5",
+    "actuating": false,
+    "authority": "fake_in_memory",
+    "qualified": false
+  },
+  "header": ["x-vlite-prototype", "non-actuating"],
+  "routes": [
+    ["GET", "/prototype/failover"],
+    ["POST", "/prototype/failover/report"],
+    ["POST", "/prototype/failover/acknowledge"],
+    ["POST", "/prototype/failover/transfer"],
+    ["POST", "/prototype/failover/reconcile"],
+    ["POST", "/prototype/failover/cancel"],
+    ["POST", "/prototype/failover/release"]
+  ],
+  "refusals": {
+    "admin_auth_required": 401,
+    "unauthorized": 401,
+    "read_only": 403,
+    "invalid_json": 422,
+    "invalid_arguments": 422,
+    "failover_ack_mismatch": 409,
+    "failover_report_stale": 409,
+    "failover_fence_unconfirmed": 409,
+    "failover_already_dispatched": 409,
+    "failover_not_dispatched": 409,
+    "failover_cancelled": 409,
+    "failover_already_transferred": 409,
+    "failover_conflict": 409,
+    "failover_operation_terminal": 409,
+    "failover_authority_invalid": 409,
+    "failover_target_unserialized": 409,
+    "lifecycle_reserved": 409,
+    "failover_indeterminate": 503,
+    "failover_journal_unavailable": 503
+  },
+  "states": [
+    "awaiting_report",
+    "report_ready",
+    "acknowledged",
+    "transfer_pending",
+    "reconciling",
+    "indeterminate",
+    "transfer_prepared",
+    "conflict",
+    "cancelled"
+  ]
+}

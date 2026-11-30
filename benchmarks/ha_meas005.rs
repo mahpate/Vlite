@@ -2010,6 +2010,95 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn observer_test_child() {
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn observe_polls_reference_and_reports_failures_without_url_or_envelope() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_reference(listener, Instant::now() + Duration::from_secs(5))
+        });
+        // Keep this port reserved but do not accept requests, so failures do
+        // not depend on another process taking an unused port.
+        let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unavailable_url = format!("http://{}/clock", unavailable.local_addr().unwrap());
+        let reference_url = format!("http://{address}/clock");
+        let run = |url: &str| {
+            observe(Observe {
+                server: Program {
+                    program: std::env::current_exe().unwrap(),
+                    args: vec![
+                        "--ignored".into(),
+                        "--exact".into(),
+                        "tests::observer_test_child".into(),
+                    ],
+                },
+                ready_url: format!("http://{address}/ready"),
+                role: "gateway".into(),
+                local_replica: std::env::var("CONTAINER_APP_REPLICA_NAME")
+                    .is_err()
+                    .then(|| "local-test".into()),
+                interval_ms: 50,
+                duration_secs: 1,
+                timeout_ms: 100,
+                clock_reference: Some(ReferencePoll {
+                    url: url.into(),
+                    interval_ms: 100,
+                    timeout_ms: 100,
+                }),
+            })
+            .unwrap()
+        };
+        let success = run(&reference_url);
+        let failure = run(&unavailable_url);
+        let served = server.join().unwrap().unwrap();
+
+        for (report, url) in [(&success, &reference_url), (&failure, &unavailable_url)] {
+            assert_eq!(report["terminated_early"], false);
+            assert!(report["polls"].as_u64().unwrap() > 0);
+            assert!(!serde_json::to_string(report).unwrap().contains(url));
+            assert_eq!(
+                report["clock_reference"]["qualification"],
+                REFERENCE_QUALIFICATION
+            );
+            assert_eq!(
+                report["uncertainty"]["clock_offset"],
+                "external_calibration_required"
+            );
+            let diagnostics = reference_diagnostics(&report["clock_reference"]);
+            assert_eq!(diagnostics["continuity_envelope_ms"], Value::Null);
+        }
+        let collected = &success["clock_reference"];
+        let exchanges = collected["exchanges"].as_array().unwrap();
+        assert!(!exchanges.is_empty());
+        assert!(served >= exchanges.len() as u64);
+        assert_eq!(
+            collected["attempts"].as_u64().unwrap(),
+            collected["failures"].as_u64().unwrap() + exchanges.len() as u64
+        );
+        for exchange in exchanges {
+            let sample = [
+                exchange["subject_send_unix_ms"].as_u64().unwrap(),
+                exchange["reference_receive_unix_ms"].as_u64().unwrap(),
+                exchange["reference_reply_unix_ms"].as_u64().unwrap(),
+                exchange["subject_receive_unix_ms"].as_u64().unwrap(),
+            ];
+            let (lower, upper) = reference_bounds(&sample).unwrap();
+            assert!(lower <= 0. && 0. <= upper);
+        }
+        assert_eq!(reference_diagnostics(collected)["status"], "collected");
+        let failed = &failure["clock_reference"];
+        assert!(failed["attempts"].as_u64().unwrap() > 0);
+        assert_eq!(failed["attempts"], failed["failures"]);
+        assert!(failed["exchanges"].as_array().unwrap().is_empty());
+        assert_eq!(reference_diagnostics(failed)["status"], "no_samples");
+    }
+
+    #[test]
     fn reference_endpoint_cuts_off_a_dripping_client() {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

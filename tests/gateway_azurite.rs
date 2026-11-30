@@ -60,11 +60,17 @@ struct Proc {
 
 impl Proc {
     fn spawn(mut command: Command) -> Self {
+        // Only an archiving writer is given the backup key, explicitly.
+        if !command
+            .get_envs()
+            .any(|(name, value)| name == "VLITE_CLOUD_BACKUP_SHARED_KEY_FILE" && value.is_some())
+        {
+            command.env_remove("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE");
+        }
         command
             .env_remove("VLITE_AUTH_TOKEN_FILE")
             .env_remove("VLITE_ADMIN_USERNAME")
             .env_remove("VLITE_ADMIN_PASSWORD_FILE")
-            .env_remove("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE")
             .env_remove("VLITE_PROVIDERS_FILE")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -226,7 +232,19 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
 }
 
 fn call(address: &str, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
-    let mut stream = TcpStream::connect(address).unwrap();
+    try_call(address, method, path, body, headers).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Like `call`, but a connection that fails or closes without a response
+/// head is an error instead of a panic (a killed replica).
+fn try_call(
+    address: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> Result<Reply, String> {
+    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
@@ -239,13 +257,17 @@ fn call(address: &str, method: &str, path: &str, body: &str, headers: &[(&str, &
     }
     request.push_str("\r\n");
     request.push_str(body);
-    stream.write_all(request.as_bytes()).unwrap();
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|error| error.to_string())?;
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("no response head: {response:?}"));
+        .ok_or_else(|| format!("no response head: {response:?}"))?;
     let head = String::from_utf8(response[..split].to_vec()).unwrap();
     let mut payload = response[split + 4..].to_vec();
     if head
@@ -254,11 +276,11 @@ fn call(address: &str, method: &str, path: &str, body: &str, headers: &[(&str, &
     {
         payload = dechunk(&payload);
     }
-    Reply {
+    Ok(Reply {
         status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
         body: serde_json::from_slice(&payload).unwrap_or(Value::Null),
         head,
-    }
+    })
 }
 
 fn bearer(token: &str) -> String {
@@ -384,8 +406,15 @@ fn backend(database: &Path, trust: &Path) -> Proc {
 
 /// A gateway-trusted dedicated writer that claims the writer authority, so
 /// its responses carry the epoch stamp the gateway requires for a
-/// dedicated route with an epoch.
-fn authority_backend(database: &Path, trust: &Path, authority: &Path, key: &Path) -> Proc {
+/// dedicated route with an epoch. Its startup archive policy publishes the
+/// base a reader enrolls from.
+fn authority_backend(
+    database: &Path,
+    trust: &Path,
+    authority: &Path,
+    key: &Path,
+    policy: &Path,
+) -> Proc {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
     command
         .arg(database)
@@ -396,6 +425,9 @@ fn authority_backend(database: &Path, trust: &Path, authority: &Path, key: &Path
         .arg(authority)
         .arg("--authority-shared-key-file")
         .arg(key)
+        .arg("--archive-policy-file")
+        .arg(policy)
+        .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", key)
         .env("VLITE_AUTH_TOKEN", TOKEN)
         .env_remove("VLITE_ADMIN_DIR")
         .env_remove("VLITE_SERVE_MODE");
@@ -442,7 +474,8 @@ fn issue(server: &Proc, tenant: &str, rps: Option<u32>) -> (String, String, u64)
 
 /// The gateway's view of a "TCP reset after the request was sent": reads one
 /// whole request, forwards it to the backend, reads the response head and
-/// then drops the connection without answering.
+/// then drops the connection without answering. `slow` instead holds each
+/// whole request for a delay and then relays the backend's whole answer.
 struct Relay {
     address: String,
     requests: Arc<AtomicUsize>,
@@ -452,6 +485,14 @@ struct Relay {
 
 impl Relay {
     fn start(backend: String) -> Self {
+        Self::serve(backend, None)
+    }
+
+    fn slow(backend: String, delay: Duration) -> Self {
+        Self::serve(backend, Some(delay))
+    }
+
+    fn serve(backend: String, answer_after: Option<Duration>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -462,50 +503,13 @@ impl Relay {
                 if done.load(Ordering::SeqCst) {
                     return;
                 }
-                let Ok(mut client) = stream else { continue };
-                client
-                    .set_read_timeout(Some(Duration::from_secs(30)))
-                    .unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 8192];
-                let head_end = loop {
-                    let n = client.read(&mut buffer).unwrap_or(0);
-                    if n == 0 {
-                        break None;
-                    }
-                    request.extend_from_slice(&buffer[..n]);
-                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break Some(at + 4);
-                    }
-                };
-                let Some(head_end) = head_end else { continue };
-                let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
-                let length = head
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:"))
-                    .map_or(0, |value| value.trim().parse::<usize>().unwrap());
-                while request.len() < head_end + length {
-                    let n = client.read(&mut buffer).unwrap();
-                    assert!(n > 0, "truncated request");
-                    request.extend_from_slice(&buffer[..n]);
+                let Ok(client) = stream else { continue };
+                let (backend, count) = (backend.clone(), count.clone());
+                if answer_after.is_some() {
+                    std::thread::spawn(move || relay_one(client, &backend, &count, answer_after));
+                } else {
+                    relay_one(client, &backend, &count, None);
                 }
-                count.fetch_add(1, Ordering::SeqCst);
-                let mut upstream = TcpStream::connect(&backend).unwrap();
-                upstream.write_all(&request).unwrap();
-                upstream
-                    .set_read_timeout(Some(Duration::from_secs(30)))
-                    .unwrap();
-                let mut response = Vec::new();
-                while !response.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = upstream.read(&mut buffer).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    response.extend_from_slice(&buffer[..n]);
-                }
-                // The backend applied the write; the caller never hears.
-                drop(upstream);
-                let _ = client.shutdown(std::net::Shutdown::Both);
             }
         });
         Self {
@@ -517,8 +521,166 @@ impl Relay {
     }
 }
 
+/// One relayed connection; see Relay. Slow mode runs each on its own
+/// thread, so several requests can be held in flight at once.
+fn relay_one(
+    mut client: TcpStream,
+    backend: &str,
+    count: &AtomicUsize,
+    answer_after: Option<Duration>,
+) {
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let head_end = loop {
+        let n = client.read(&mut buffer).unwrap_or(0);
+        if n == 0 {
+            break None;
+        }
+        request.extend_from_slice(&buffer[..n]);
+        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(at + 4);
+        }
+    };
+    let Some(head_end) = head_end else { return };
+    let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+    while request.len() < head_end + length {
+        let n = client.read(&mut buffer).unwrap();
+        assert!(n > 0, "truncated request");
+        request.extend_from_slice(&buffer[..n]);
+    }
+    count.fetch_add(1, Ordering::SeqCst);
+    if let Some(delay) = answer_after {
+        std::thread::sleep(delay);
+    }
+    let mut upstream = TcpStream::connect(backend).unwrap();
+    upstream.write_all(&request).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = upstream.read(&mut buffer).unwrap();
+        if n == 0 {
+            break;
+        }
+        response.extend_from_slice(&buffer[..n]);
+    }
+    if answer_after.is_some() {
+        let head_end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("backend response head")
+            + 4;
+        let head = String::from_utf8_lossy(&response[..head_end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+        while response.len() < head_end + length {
+            let n = upstream.read(&mut buffer).unwrap();
+            assert!(n > 0, "truncated response");
+            response.extend_from_slice(&buffer[..n]);
+        }
+        let _ = client.write_all(&response);
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    // The backend applied the write; the caller never hears.
+    drop(upstream);
+    let _ = client.shutdown(std::net::Shutdown::Both);
+}
+
 impl Drop for Relay {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(&self.address);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A plain TCP proxy to the emulator for one replica's control-state
+/// reads. `cut` severs every open connection and drops new ones, so that
+/// replica alone loses the store; `heal` lets connections through again.
+struct Partition {
+    address: String,
+    cut: Arc<AtomicBool>,
+    open: Arc<std::sync::Mutex<Vec<TcpStream>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Partition {
+    fn start(upstream: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let cut = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (blocked, streams, done) = (cut.clone(), open.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(client) = stream else { continue };
+                if blocked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(&upstream) else {
+                    continue;
+                };
+                // Checked again under the lock `cut` drains, so no
+                // connection opened around a cut survives it.
+                let mut open = streams.lock().unwrap();
+                if blocked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                open.push(client.try_clone().unwrap());
+                open.push(server.try_clone().unwrap());
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Self {
+            address,
+            cut,
+            open,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        for stream in self.open.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn heal(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Partition {
+    fn drop(&mut self) {
+        self.cut();
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(&self.address);
         if let Some(thread) = self.thread.take() {
@@ -637,7 +799,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     let (t1, t2, t3) = (tenant("one"), tenant("two"), tenant("three"));
     let (c1, _, pool_lineage) = issue(&pool, &t1, None);
     let (c2, c2_id, _) = issue(&pool, &t2, None);
-    let (c1_rate, _, _) = issue(&pool, &t1, Some(2));
+    let (c1_rate, c1_rate_id, _) = issue(&pool, &t1, Some(2));
     let (c1_half, _, _) = issue(&pool, &t1, Some(1));
     let t1_auth = bearer(&c1);
     let as_t1: &[(&str, &str)] = &[("Authorization", &t1_auth)];
@@ -709,7 +871,8 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         "init",
         &[
             "--installation-id",
-            "gateway-e2e",
+            // Hexadecimal, as the archive policy requires.
+            "0a7e3a7e2e000001",
             "--scope-id",
             "tenant-three",
             "--lineage",
@@ -764,11 +927,23 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         path
     };
     let backend_a = backend(&pool_db, &trust("shared-pool", "trust-a.json"));
+    // Scheduled snapshots and archive runs stay far away: the reader below
+    // needs only the startup base.
+    let archive_policy = root.join("archive-policy.json");
+    std::fs::write(
+        &archive_policy,
+        json!({"target":serde_json::from_slice::<Value>(&std::fs::read(&authority_target).unwrap()).unwrap(),
+            "enabled":true,"interval_secs":604800,"drill_every":0,
+            "archive":{"enabled":true,"interval_secs":3600}})
+        .to_string(),
+    )
+    .unwrap();
     let backend_b = authority_backend(
         &dedicated_db,
         &trust("tenant-three", "trust-b.json"),
         &authority_target,
         &paths.key,
+        &archive_policy,
     );
     let claimed = authority_cli("show", &[]);
     assert_eq!(
@@ -777,14 +952,18 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         "{claimed}"
     );
     let a_url = format!("http://{}", backend_a.address);
+    // The dedicated route's writer and epoch, changed only by the failover
+    // step below.
+    let dedicated_writer = std::cell::RefCell::new((format!("http://{}", backend_b.address), 1u64));
     let routes = |pool_writer: &str| {
+        let (dedicated, epoch) = dedicated_writer.borrow().clone();
         vec![
             json!({"tenant":t1,"kind":"shared-pool","writer":pool_writer,
                 "audience":"shared-pool","lineage":pool_lineage}),
             json!({"tenant":t2,"kind":"shared-pool","writer":a_url,
                 "audience":"shared-pool","lineage":pool_lineage}),
-            json!({"tenant":t3,"kind":"dedicated","writer":format!("http://{}", backend_b.address),
-                "audience":"tenant-three","lineage":dedicated_lineage,"epoch":1}),
+            json!({"tenant":t3,"kind":"dedicated","writer":dedicated,
+                "audience":"tenant-three","lineage":dedicated_lineage,"epoch":epoch}),
         ]
     };
     write_directory(&routes_file, &routes(&a_url));
@@ -803,7 +982,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         );
     }
 
-    let config = |name: &str| {
+    let config_for = |name: &str, control: &Value| {
         let path = root.join(name);
         std::fs::write(
             &path,
@@ -819,6 +998,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         .unwrap();
         path
     };
+    let config = |name: &str| config_for(name, &control);
     let g1_config = config("gateway-1.json");
     let mut g1 = gateway(&g1_config);
     let mut g2 = gateway(&config("gateway-2.json"));
@@ -1056,8 +1236,656 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     let written = g1.call("GET", "/v1/collections/docs/vectors/3", "", as_t1);
     assert_eq!(written.status, 200, "{written:?}");
 
+    // Step 5.4: a writer that refuses the connection proves nothing was
+    // sent, so the write is 502 backend_unavailable and never applied. The
+    // port is reserved and released, so nothing listens on it. A closed port
+    // cannot count connection attempts, but the gateway logs every failed
+    // attempt, so exactly one failure event means zero retries.
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    write_directory(&routes_file, &routes(&format!("http://{closed}")));
+    let refused_route = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("closed-port route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(refused_route)
+    });
+    let refused = g1.call(
+        "PUT",
+        "/v1/collections/docs/vectors/4",
+        r#"{"vector":[0.25,0.75]}"#,
+        as_t1,
+    );
+    assert_eq!(
+        (refused.status, refused.code()),
+        (502, Some("backend_unavailable")),
+        "{refused:?}"
+    );
+    g1.wait_event("gateway_upstream_failed", Some("backend_unavailable"));
+    std::thread::sleep(Duration::from_millis(200));
+    g1.drain_events();
+    let refusals = g1
+        .seen
+        .iter()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                event["event"] == "gateway_upstream_failed"
+                    && event["code"] == "backend_unavailable"
+                    && event["operation"] == "write"
+            })
+        })
+        .count();
+    assert_eq!(refusals, 1, "{:?}", g1.seen);
+    write_directory(&routes_file, &routes(&a_url));
+    let restored = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("restored route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(restored)
+    });
+    let unapplied = g1.call("GET", "/v1/collections/docs/vectors/4", "", as_t1);
+    assert_eq!(unapplied.status, 404, "{unapplied:?}");
+
+    // Steps 3.3 and 3.4: kill one gateway replica hard (SIGKILL on Unix,
+    // TerminateProcess on Windows) under load from both replicas, with one
+    // request held in flight on it by a slow relay. The surviving replica
+    // answers every request correctly throughout; the killed one only ever
+    // gives correct answers or connection errors; the held request gets a
+    // connection error. The restarted replica serves from the shared state.
+    let held = Relay::slow(backend_a.address.clone(), Duration::from_millis(3_500));
+    write_directory(&routes_file, &routes(&format!("http://{}", held.address)));
+    let held_route = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("held route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(held_route) && ready_generation(&g2) == Some(held_route)
+    });
+    // Both replicas are at the latest generation (T3 resumed).
+    let t3_listing = g2.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(t3_listing.status, 200, "{t3_listing:?}");
+    let stop_load = Arc::new(AtomicBool::new(false));
+    let load = [g1.address.clone(), g2.address.clone()].map(|address| {
+        let (stop, auth) = (stop_load.clone(), t3_auth.clone());
+        std::thread::spawn(move || {
+            let mut results = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                let reply = try_call(
+                    &address,
+                    "GET",
+                    "/v1/collections",
+                    "",
+                    &[("Authorization", &auth)],
+                );
+                results.push((
+                    Instant::now(),
+                    reply.map(|reply| (reply.status, reply.body)),
+                ));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            results
+        })
+    });
+    let g1_address = g1.address.clone();
+    let held_auth = t1_auth.clone();
+    let held_read = std::thread::spawn(move || {
+        try_call(
+            &g1_address,
+            "GET",
+            "/v1/collections/docs/vectors/1",
+            "",
+            &[("Authorization", &held_auth)],
+        )
+    });
+    eventually("read held in flight", Duration::from_secs(10), || {
+        held.requests.load(Ordering::SeqCst) == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    g1.child.kill().unwrap();
+    let killed_at = Instant::now();
+    let _ = g1.wait_exit();
+    std::thread::sleep(Duration::from_millis(1_000));
+    stop_load.store(true, Ordering::SeqCst);
+    let [killed, survivor] = load.map(|thread| thread.join().unwrap());
+    let held_reply = held_read.join().unwrap();
+    assert!(held_reply.is_err(), "{held_reply:?}");
+    let expected = Ok((t3_listing.status, t3_listing.body.clone()));
+    assert!(
+        survivor.iter().all(|(_, reply)| *reply == expected),
+        "{survivor:?}"
+    );
+    assert!(survivor.iter().any(|(at, _)| *at > killed_at));
+    assert!(
+        killed
+            .iter()
+            .all(|(_, reply)| reply.is_err() || *reply == expected),
+        "{killed:?}"
+    );
+    assert!(
+        killed
+            .iter()
+            .any(|(at, reply)| *at < killed_at && *reply == expected)
+    );
+    assert!(
+        killed
+            .iter()
+            .any(|(at, reply)| *at > killed_at && reply.is_err())
+    );
+    assert_eq!(held.requests.load(Ordering::SeqCst), 1, "no replay");
+    let mut g1 = gateway(&g1_config);
+    assert_eq!(ready_generation(&g1), Some(held_route));
+    let relisted = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (relisted.status, &relisted.body),
+        (t3_listing.status, &t3_listing.body)
+    );
+    drop(held);
+    write_directory(&routes_file, &routes(&a_url));
+    let direct = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("direct route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(direct) && ready_generation(&g2) == Some(direct)
+    });
+
+    // Step 4.4, as a store partition of one live replica (not a process
+    // pause): a third gateway reads the control state through a proxy that
+    // is then cut, and a revocation is published meanwhile. Past S_ctl that
+    // replica alone fails readiness and denies with 503 control_state_stale,
+    // never authorizing from its expired snapshot, while the other replicas
+    // stay ready, serve and refuse the revoked credential. Healed, it
+    // catches up and refuses the credential too.
+    let (emulator_host, account_path) = endpoint
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .expect("an http://host:port/account emulator endpoint");
+    let partition = Partition::start(emulator_host.to_owned());
+    let partitioned_target = root.join("partitioned-target.json");
+    std::fs::write(
+        &partitioned_target,
+        json!({"account":ACCOUNT,"container":data,"coordination_container":coordination,
+            "prefix":"gw/","endpoint":format!("http://{}/{account_path}", partition.address),
+            "auth":"emulator_shared_key"})
+        .to_string(),
+    )
+    .unwrap();
+    let partitioned_control = json!({"target_file":partitioned_target,
+        "object":"gateway/control-state.json","shared_key_file":paths.key});
+    let mut g3 = gateway(&config_for("gateway-3.json", &partitioned_control));
+    assert_eq!(ready_generation(&g3), Some(direct));
+    let vector_path = "/v1/collections/docs/vectors/1";
+    assert_eq!(g3.call("GET", vector_path, "", as_t1).status, 200);
+    partition.cut();
+    let cut_at = Instant::now();
+    let revoked_rate = control_state(
+        &paths,
+        "update",
+        &["--revoke-credential".as_ref(), c1_rate_id.as_ref()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    for gateway in [&g1, &g2] {
+        eventually(
+            "revocation elsewhere",
+            Duration::from_millis(S_CTL_MS * 3),
+            || gateway.call("GET", "/v1/collections", "", as_rate).status == 401,
+        );
+    }
+    eventually(
+        "partitioned replica stale",
+        Duration::from_millis(S_CTL_MS * 4),
+        || {
+            let reply = g3.call("GET", "/ready", "", &[]);
+            (reply.status, reply.code()) == (503, Some("control_state_stale"))
+        },
+    );
+    // Its last confirmation came at most one poll interval before the cut.
+    assert!(cut_at.elapsed() >= Duration::from_millis(S_CTL_MS - 200));
+    g3.wait_event("control_state_poll_failed", None);
+    let stale_until = Instant::now() + Duration::from_millis(1_000);
+    while Instant::now() < stale_until {
+        for auth in [as_rate, as_t1] {
+            let denied = g3.call("GET", vector_path, "", auth);
+            assert_eq!(
+                (denied.status, denied.code()),
+                (503, Some("control_state_stale")),
+                "{denied:?}"
+            );
+        }
+        for gateway in [&g1, &g2] {
+            assert_eq!(ready_generation(gateway), Some(revoked_rate));
+            assert_eq!(gateway.call("GET", vector_path, "", as_t1).status, 200);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    partition.heal();
+    eventually("partition healed", Duration::from_secs(10), || {
+        ready_generation(&g3) == Some(revoked_rate)
+    });
+    assert_eq!(g3.call("GET", "/v1/collections", "", as_rate).status, 401);
+    assert_eq!(g3.call("GET", vector_path, "", as_t1).status, 200);
+    drop((g3, partition));
+
+    // Reader routing (steps 4.1 partly, and the reader faults of 3.x/4.x):
+    // a dedicated route opted into `readers`, with a real archive-following
+    // reader behind the same gateway trust. Reads go to the reader while it
+    // is eligible; otherwise each is tried there, refused, logged as
+    // `gateway_reader_fallback` and answered by the writer, never by the
+    // reader's refusal. The reader reaches the store through a proxy, so it
+    // can be cut off until it goes stale. The binding generation and the
+    // epoch are changed by control-state edits only: no admin path changes
+    // a memory binding through the control state, so binding propagation
+    // itself is not tested, and no failover happens.
+    let reader_partition = Partition::start(emulator_host.to_owned());
+    let absolute = root.canonicalize().unwrap();
+    let reader_target = absolute.join("reader-target.json");
+    std::fs::write(
+        &reader_target,
+        json!({"account":ACCOUNT,"container":data,"coordination_container":authority,
+            "prefix":"gw-authority/",
+            "endpoint":format!("http://{}/{account_path}", reader_partition.address),
+            "auth":"emulator_shared_key"})
+        .to_string(),
+    )
+    .unwrap();
+    const READER_STALENESS_MS: u64 = 3_000;
+    let follower_dir = absolute.join("follower");
+    let reader_apply = root.join("reader-apply.json");
+    std::fs::write(
+        &reader_apply,
+        json!({"target_file":reader_target,
+            "shared_key_file":paths.key.canonicalize().unwrap(),
+            "follower_dir":follower_dir,"capacity_bytes":1073741824u64,
+            "staleness_bound_ms":READER_STALENESS_MS,"poll_interval_ms":250})
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+    command
+        .arg(follower_dir.join("reader-a").join("database.vlite"))
+        .args(["--serve-mode", "reader", "--reader-apply-file"])
+        .arg(&reader_apply)
+        .args(["--bind", "127.0.0.1:0", "--gateway-trust-file"])
+        .arg(trust("tenant-three", "trust-reader.json"))
+        .env("VLITE_AUTH_TOKEN", TOKEN)
+        .env_remove("VLITE_ADMIN_DIR")
+        .env_remove("VLITE_SERVE_MODE")
+        .env_remove("VLITE_ENCRYPTION_KEY")
+        .env_remove("VLITE_ENCRYPTION_KEY_HEX");
+    let reader = Proc::spawn(command);
+    let reader_ready = |reader: &Proc| reader.call("GET", "/ready", "", &[]).status == 200;
+    eventually("reader readiness", Duration::from_secs(30), || {
+        reader_ready(&reader)
+    });
+    let reader_url = format!("http://{}", reader.address);
+    let reader_route = |gateway: &Proc, binding_generation: u64, epoch: u64| {
+        let mut directory = routes(&a_url);
+        directory[2]["reader"] = json!(reader_url);
+        directory[2]["read_routing"] = json!("readers");
+        directory[2]["binding_generation"] = json!(binding_generation);
+        directory[2]["epoch"] = json!(epoch);
+        write_directory(&routes_file, &directory);
+        let generation = control_state(
+            &paths,
+            "update",
+            &["--directory-file".as_ref(), routes_file.as_os_str()],
+        )["generation"]
+            .as_u64()
+            .unwrap();
+        eventually("reader route", Duration::from_secs(10), || {
+            ready_generation(gateway) == Some(generation)
+        });
+    };
+    let count = |gateway: &mut Proc, name: &str, code: &str| {
+        gateway.drain_events();
+        gateway
+            .seen
+            .iter()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|event| event["event"] == name && event["code"] == code)
+            })
+            .count()
+    };
+    let fallback = "gateway_reader_fallback";
+    let upstream_failed = "gateway_upstream_failed";
+    let served_by_reader = |reply: &Reply| reply.head.contains("x-vlite-applied-sequence:");
+    // Three reads, each answered by the writer after exactly one fallback
+    // with `code`: the writer's own listing, not the reader's base.
+    let falls_back = |gateway: &mut Proc, code: &str| {
+        let before = count(gateway, fallback, code);
+        for _ in 0..3 {
+            let reply = gateway.call("GET", "/v1/collections", "", as_t3);
+            assert_eq!(
+                (reply.status, &reply.body),
+                (t3_listing.status, &t3_listing.body)
+            );
+            assert!(!served_by_reader(&reply), "{reply:?}");
+        }
+        gateway.wait_event(fallback, Some(code));
+        assert_eq!(
+            count(gateway, fallback, code) - before,
+            3,
+            "{:?}",
+            gateway.seen
+        );
+    };
+    // Three reads served by the reader; returns their (identical) body.
+    let reader_serves = |gateway: &mut Proc| {
+        let before = count(gateway, fallback, "reader_ineligible")
+            + count(gateway, fallback, "backend_unavailable");
+        let mut base: Option<Value> = None;
+        for _ in 0..3 {
+            // The reader holds the startup base, from before `own` existed.
+            let reply = gateway.call("GET", "/v1/collections", "", as_t3);
+            assert_eq!(reply.status, 200, "{reply:?}");
+            assert!(served_by_reader(&reply), "{reply:?}");
+            assert!(
+                reply.head.contains("x-vlite-binding-generation: 0"),
+                "{reply:?}"
+            );
+            assert_eq!(base.get_or_insert(reply.body.clone()), &reply.body);
+        }
+        assert_eq!(
+            count(gateway, fallback, "reader_ineligible")
+                + count(gateway, fallback, "backend_unavailable"),
+            before,
+            "{:?}",
+            gateway.seen
+        );
+        base.unwrap()
+    };
+    // The reader reports binding generation 0 (it has no memory bindings)
+    // and the authority's epoch 1.
+    reader_route(&g1, 0, 1);
+    let archived_base = reader_serves(&mut g1);
+
+    // A stale reader: cut off from the store past its staleness bound, it
+    // fails readiness and refuses reads with 503, so it is ineligible.
+    reader_partition.cut();
+    eventually(
+        "reader stale",
+        Duration::from_millis(READER_STALENESS_MS * 4),
+        || {
+            let reply = reader.call("GET", "/ready", "", &[]);
+            reply.status == 503
+                && matches!(reply.code(), Some("reader_stale" | "reader_apply_failed"))
+        },
+    );
+    falls_back(&mut g1, "reader_ineligible");
+    reader_partition.heal();
+    eventually("reader caught up", Duration::from_secs(30), || {
+        reader_ready(&reader)
+    });
+    reader_serves(&mut g1);
+
+    // A binding generation the reader does not report.
+    reader_route(&g1, 1, 1);
+    falls_back(&mut g1, "reader_ineligible");
+
+    // An epoch above both backends' (a directory edit, not a failover):
+    // the reader is ineligible and the writer's answer is refused as
+    // deposed, so the read fails closed instead of serving either.
+    reader_route(&g1, 0, 2);
+    let before = (
+        count(&mut g1, fallback, "reader_ineligible"),
+        count(&mut g1, upstream_failed, "backend_epoch_stale"),
+    );
+    let refused = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (503, Some("backend_epoch_stale")),
+        "{refused:?}"
+    );
+    g1.wait_event(upstream_failed, Some("backend_epoch_stale"));
+    assert_eq!(
+        (
+            count(&mut g1, fallback, "reader_ineligible"),
+            count(&mut g1, upstream_failed, "backend_epoch_stale"),
+        ),
+        (before.0 + 1, before.1 + 1),
+        "{:?}",
+        g1.seen
+    );
+    reader_route(&g1, 0, 1);
+    reader_serves(&mut g1);
+
+    // A killed reader: nothing reaches it, so each read is sent once more,
+    // to the writer.
+    drop(reader);
+    let before = count(&mut g1, upstream_failed, "backend_unavailable");
+    falls_back(&mut g1, "backend_unavailable");
+    assert_eq!(
+        count(&mut g1, upstream_failed, "backend_unavailable") - before,
+        3,
+        "{:?}",
+        g1.seen
+    );
+    write_directory(&routes_file, &routes(&a_url));
+    let writer_only = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("writer-only route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(writer_only) && ready_generation(&g2) == Some(writer_only)
+    });
+    drop(reader_partition);
+
+    // Writer failover behind the gateway (recovery, offline): the route is
+    // fenced at epoch 2 first, so the still-running epoch-1 writer's
+    // answers are refused, not served. The old writer is then stopped, which
+    // is what `--old-replicas 0` attests here (test-only; a real operator
+    // must prove every old replica stopped), and the dedicated route fails
+    // closed with 502. `failover execute` moves the authority to epoch 2
+    // over the archived base; a replacement writer starting from no
+    // database file restores exactly that base and claims; routed to it, the
+    // gateway serves the restored base with epoch-2 stamps and accepts new
+    // writes. Writes acknowledged after the archived base (`own`) are lost,
+    // as the report's `archived` head bounds. This exercises the existing
+    // authority, restore and gateway epoch check together; it is not ACA
+    // revision fencing, a failover automation or a measurement.
+    let failover_cli = |verb: &str, extra: &[&str]| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "failover".as_ref(),
+            verb.as_ref(),
+            "--target-file".as_ref(),
+            authority_target.as_os_str(),
+            "--shared-key-file".as_ref(),
+            paths.key.as_os_str(),
+        ];
+        args.extend(extra.iter().map(|arg| std::ffi::OsStr::new(*arg)));
+        let (ok, value, stderr) = cli(&args);
+        assert!(ok, "failover {verb}: {value} {stderr}");
+        value
+    };
+    let publish_dedicated = |writer: String, epoch: u64, processes: &[&Proc]| {
+        dedicated_writer.replace((writer, epoch));
+        write_directory(&routes_file, &routes(&a_url));
+        let generation = control_state(
+            &paths,
+            "update",
+            &["--directory-file".as_ref(), routes_file.as_os_str()],
+        )["generation"]
+            .as_u64()
+            .unwrap();
+        eventually("dedicated route", Duration::from_secs(10), || {
+            processes
+                .iter()
+                .all(|process| ready_generation(process) == Some(generation))
+        });
+    };
+    let epoch_one = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (epoch_one.status, &epoch_one.body),
+        (t3_listing.status, &t3_listing.body)
+    );
+    assert!(epoch_one.head.contains("x-vlite-epoch: 1"), "{epoch_one:?}");
+    publish_dedicated(format!("http://{}", backend_b.address), 2, &[&g1]);
+    let before = count(&mut g1, upstream_failed, "backend_epoch_stale");
+    let fenced = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (fenced.status, fenced.code()),
+        (503, Some("backend_epoch_stale")),
+        "{fenced:?}"
+    );
+    g1.wait_event(upstream_failed, Some("backend_epoch_stale"));
+    assert_eq!(
+        count(&mut g1, upstream_failed, "backend_epoch_stale") - before,
+        1,
+        "{:?}",
+        g1.seen
+    );
+    drop(backend_b);
+    let down = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (down.status, down.code()),
+        (502, Some("backend_unavailable")),
+        "{down:?}"
+    );
+    let shown = authority_cli("show", &[]);
+    assert_eq!(
+        (&shown["epoch"], &shown["writer_present"]),
+        (&json!(1), &json!(true)),
+        "{shown}"
+    );
+    let report = failover_cli("report", &[]);
+    let report = &report["report"];
+    assert_eq!(report["archived"], shown["head"], "{report}");
+    let executed = failover_cli(
+        "execute",
+        &[
+            "--ack-report-id",
+            report["report_id"].as_str().unwrap(),
+            "--expected-epoch",
+            &report["epoch"].to_string(),
+            "--expected-revision",
+            report["revision"].as_str().unwrap(),
+            "--old-replicas",
+            "0",
+        ],
+    );
+    assert_eq!(
+        (
+            &executed["result"]["record"]["epoch"],
+            &executed["result"]["record"]["base"]
+        ),
+        (&json!(2), &shown["head"]),
+        "{executed}"
+    );
+    let replacement_db = root.join("dedicated-replacement.vlite");
+    assert!(!replacement_db.exists());
+    let replacement = authority_backend(
+        &replacement_db,
+        &trust("tenant-three", "trust-b.json"),
+        &authority_target,
+        &paths.key,
+        &archive_policy,
+    );
+    let claimed = authority_cli("show", &[]);
+    assert_eq!(
+        (&claimed["epoch"], &claimed["writer_present"]),
+        (&json!(2), &json!(true)),
+        "{claimed}"
+    );
+    publish_dedicated(
+        format!("http://{}", replacement.address),
+        2,
+        &[&g1, &replacement],
+    );
+    let restored = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (restored.status, &restored.body),
+        (200, &archived_base),
+        "{restored:?}"
+    );
+    assert!(restored.head.contains("x-vlite-epoch: 2"), "{restored:?}");
+    assert_ne!(restored.body, t3_listing.body, "`own` postdates the base");
+    let recreated = g1.call(
+        "POST",
+        "/v1/collections",
+        r#"{"name":"own","dimensions":2}"#,
+        as_t3,
+    );
+    assert_eq!(recreated.status, 201, "{recreated:?}");
+    assert!(recreated.head.contains("x-vlite-epoch: 2"), "{recreated:?}");
+    let listing = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (listing.status, &listing.body),
+        (t3_listing.status, &t3_listing.body)
+    );
+    let backend_b = replacement;
+
     // Drain: readiness reports draining before the listener closes, then
-    // the replica exits cleanly within the bounded drain.
+    // the replica exits cleanly within the bounded drain. Step 5.2: reads
+    // and writes already in flight when the stop signal arrives complete
+    // with their normal results, and each write is applied once. The slow
+    // relay holds them, concurrently, past readiness_propagation_ms, so they
+    // are still running when the listener closes, and well inside
+    // drain_timeout_ms after that.
+    let vector_one = g2.call("GET", "/v1/collections/docs/vectors/1", "", as_t1);
+    assert_eq!(vector_one.status, 200, "{vector_one:?}");
+    let slow = Relay::slow(backend_a.address.clone(), Duration::from_millis(3_500));
+    write_directory(&routes_file, &routes(&format!("http://{}", slow.address)));
+    let slowed = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("slow route", Duration::from_secs(10), || {
+        ready_generation(&g2) == Some(slowed)
+    });
+    let drained_writes = ["5", "6", "7"];
+    let mut in_flight = Vec::new();
+    for id in drained_writes {
+        let (address, auth) = (g2.address.clone(), t1_auth.clone());
+        in_flight.push(std::thread::spawn(move || {
+            let reply = call(
+                &address,
+                "PUT",
+                &format!("/v1/collections/docs/vectors/{id}"),
+                r#"{"vector":[0.75,0.25]}"#,
+                &[("Authorization", &auth)],
+            );
+            (204, Value::Null, reply)
+        }));
+        let (address, auth) = (g2.address.clone(), t1_auth.clone());
+        let expected_read = vector_one.body.clone();
+        in_flight.push(std::thread::spawn(move || {
+            let reply = call(
+                &address,
+                "GET",
+                "/v1/collections/docs/vectors/1",
+                "",
+                &[("Authorization", &auth)],
+            );
+            (200, expected_read, reply)
+        }));
+    }
+    eventually("requests held in flight", Duration::from_secs(10), || {
+        slow.requests.load(Ordering::SeqCst) == in_flight.len()
+    });
     g2.signal();
     // The draining event is logged as readiness flips, before the listener
     // closes; waiting for it only removes the signal-delivery race.
@@ -1068,8 +1896,44 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         (503, Some("draining")),
         "{drained:?}"
     );
+    let held_count = in_flight.len();
+    for request in in_flight {
+        let (status, body, reply) = request.join().unwrap();
+        assert_eq!((reply.status, &reply.body), (status, &body), "{reply:?}");
+    }
     assert!(g2.wait_exit().success());
     g2.wait_event("server_shutdown", None);
+    assert!(
+        !g2.seen.iter().any(|line| line.contains("drain_cancelled")),
+        "{:?}",
+        g2.seen
+    );
+    assert_eq!(
+        slow.requests.load(Ordering::SeqCst),
+        held_count,
+        "no replay"
+    );
+    drop(slow);
+    write_directory(&routes_file, &routes(&a_url));
+    let restored = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    )["generation"]
+        .as_u64()
+        .unwrap();
+    eventually("restored route", Duration::from_secs(10), || {
+        ready_generation(&g1) == Some(restored)
+    });
+    for id in drained_writes {
+        let applied = g1.call(
+            "GET",
+            &format!("/v1/collections/docs/vectors/{id}"),
+            "",
+            as_t1,
+        );
+        assert_eq!(applied.status, 200, "{applied:?}");
+    }
 
     // Store outage: every process becomes not-ready after S_ctl and denies
     // data requests; poll failures are logged, not swallowed.

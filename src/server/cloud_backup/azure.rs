@@ -742,6 +742,55 @@ impl ObjectStore for Container {
         })
     }
 
+    fn list_page(
+        &self,
+        prefix: &str,
+        marker: Option<&str>,
+        count: usize,
+    ) -> Result<ObjectPage, StoreError> {
+        if !(1..=OBJECT_PAGE_MAX).contains(&count) {
+            return Err(StoreError::Failed("invalid listing page size".into()));
+        }
+        let count_text = count.to_string();
+        let body = retry(|| {
+            let mut query = vec![
+                ("restype", "container"),
+                ("comp", "list"),
+                ("prefix", prefix),
+                ("maxresults", count_text.as_str()),
+            ];
+            if let Some(marker) = marker {
+                query.push(("marker", marker));
+            }
+            let response = self.send(Verb::GET, self.url("", &query)?, Vec::new(), None)?;
+            if !response.status().is_success() {
+                return Err(failure(&response));
+            }
+            read_limited(response, LIST_BODY_MAX)
+        })?;
+        let text = String::from_utf8(body)
+            .map_err(|_| StoreError::Failed("invalid listing response".into()))?;
+        let (names, next_marker) = parse_listing(&text)?;
+        if names.len() > count {
+            return Err(StoreError::Failed(
+                "listing page exceeded its requested size".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if names.iter().any(|name| !seen.insert(name)) {
+            return Err(StoreError::Failed("the listing repeated an object".into()));
+        }
+        if next_marker
+            .as_deref()
+            .is_some_and(|next| Some(next) == marker)
+        {
+            return Err(StoreError::Failed(
+                "the listing repeated a continuation marker".into(),
+            ));
+        }
+        Ok(ObjectPage { names, next_marker })
+    }
+
     fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
         let mut names = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -981,6 +1030,40 @@ mod tests {
             heads
         });
         (address, handle)
+    }
+
+    #[test]
+    fn list_page_passes_opaque_marker_and_requested_size() {
+        let body = "<EnumerationResults><Blobs><Blob><Name>p/a</Name></Blob></Blobs>\
+            <NextMarker>next!marker&amp;</NextMarker></EnumerationResults>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (address, handle) = serve(vec![response]);
+        let c = container(&format!("{address}/devstoreaccount1/data"));
+        let page = c.list_page("p/", Some("opaque!marker&"), 1).unwrap();
+        assert_eq!(page.names, ["p/a"]);
+        assert_eq!(page.next_marker.as_deref(), Some("next!marker&"));
+
+        let head = handle.join().unwrap().remove(0);
+        let path = head
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("GET ")
+            .unwrap()
+            .split_once(' ')
+            .unwrap()
+            .0;
+        let url = Url::parse(&format!("http://example{path}")).unwrap();
+        let query: std::collections::HashMap<String, String> =
+            url.query_pairs().into_owned().collect();
+        assert_eq!(
+            query.get("marker").map(String::as_str),
+            Some("opaque!marker&")
+        );
+        assert_eq!(query.get("maxresults").map(String::as_str), Some("1"));
     }
 
     fn created(etag: Option<&str>) -> String {

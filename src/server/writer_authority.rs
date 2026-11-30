@@ -196,7 +196,19 @@ impl WriterAuthority {
         });
         let record = &observed.record;
         let Some(base) = record.base.as_ref().filter(|_| record.writer_id.is_none()) else {
-            return Ok(None);
+            // Nothing is restored, so the claim needs the authority's own
+            // lineage at `database`. A missing file can only be opened by
+            // `--create-if-missing`, which mints a fresh lineage the claim
+            // refuses, so refuse first and never create it: a later seed
+            // install (or operator restore) finds the target still absent.
+            return match std::fs::symlink_metadata(database) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(
+                    "writer_authority_lineage_mismatch: no database exists at the configured path; \
+                     startup never creates a database for an existing authority"
+                        .into(),
+                ),
+                _ => Ok(None),
+            };
         };
         if record.phase != Phase::Recovering || base.epoch >= record.epoch {
             return Err(mismatch("the base must precede the recovering epoch"));
@@ -810,6 +822,108 @@ mod tests {
         assert!(!ann.exists());
     }
 
+    /// Linux: an SMB/CIFS database directory cannot enforce the no-replace
+    /// install, so the restore is refused before the database is moved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smb_database_directory_refuses_restore_before_moving_the_database() {
+        use crate::server::cloud_recovery::{
+            CIFS_SUPER_MAGIC, clear_simulated_file_system, simulate_file_system,
+        };
+        for existing in [false, true] {
+            let (env, store, _) = setup_ha();
+            let mut authority = prepared(&env, &store);
+            let database = env.dir.path().join("writer.vlite");
+            if existing {
+                std::fs::write(&database, b"old bytes").unwrap();
+            }
+            let entries = || {
+                let mut names: Vec<_> = std::fs::read_dir(env.dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = entries();
+            simulate_file_system(|_| Some(Ok(CIFS_SUPER_MAGIC)));
+            let error = authority.prepare_database(&database).unwrap_err();
+            clear_simulated_file_system();
+            // No staging, superseded or other entry is left behind.
+            assert_eq!(entries(), before, "{error}");
+            assert!(
+                error.starts_with("writer_authority_unavailable:"),
+                "{error}"
+            );
+            assert!(error.contains("SMB"), "{error}");
+            if existing {
+                assert_eq!(std::fs::read(&database).unwrap(), b"old bytes");
+            } else {
+                assert!(!database.exists());
+            }
+            assert_eq!(env.pins(), 0);
+        }
+    }
+
+    /// ITEM-010: an authority bound to a lineage (for example a journaled
+    /// seed's, before its install) is never answered by creating a database:
+    /// startup refuses before `--create-if-missing` could occupy the path.
+    #[test]
+    fn startup_never_creates_a_database_for_an_existing_authority() {
+        let entries = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        for claimed in [false, true] {
+            let env = crate::server::cloud_recovery::tests::setup();
+            let (objects, prefix) = env.sets.coordination();
+            let store = AuthorityStore::new(objects.clone(), prefix.clone());
+            let lineage = crate::maintenance::inspect_detail(env.dir.path().join("source.vlite"))
+                .unwrap()
+                .lineage
+                .map(|lineage| format!("{lineage:016x}"))
+                .unwrap();
+            let created = store.create("installation", "scope", &lineage).unwrap();
+            if claimed {
+                store.claim(&created, 1).unwrap();
+            }
+            let authority = || WriterAuthority {
+                store: AuthorityStore::new(objects.clone(), prefix.clone()),
+                sets: env.sets.clone(),
+                target: serde_json::from_slice(
+                    &std::fs::read(env.dir.path().join("target.json")).unwrap(),
+                )
+                .unwrap(),
+                prepared: None,
+            };
+            let before = store.read().unwrap().record;
+            let files = entries(env.dir.path());
+            let database = env.dir.path().join("writer.vlite");
+            let error = authority().prepare_database(&database).unwrap_err();
+            assert!(
+                error.starts_with("writer_authority_lineage_mismatch:"),
+                "{error}"
+            );
+            assert!(!database.exists());
+            assert_eq!(entries(env.dir.path()), files);
+            assert_eq!(store.read().unwrap().record, before);
+            if !claimed {
+                // The authority's own database is still prepared and claimed.
+                std::fs::copy(env.dir.path().join("source.vlite"), &database).unwrap();
+                let mut startup = authority();
+                assert!(startup.prepare_database(&database).unwrap().is_none());
+                assert_eq!(
+                    enroll(&database, startup).unwrap().writer_fence.epoch(),
+                    Some(1)
+                );
+            }
+        }
+    }
+
     #[test]
     fn base_without_restore_is_not_claimed() {
         let (env, store, _) = setup_ha();
@@ -858,6 +972,31 @@ mod tests {
             rival.claim(&rival.read().unwrap(), 1).unwrap();
         });
         refusal(store, Some(LINEAGE), "writer_authority_conflict");
+    }
+
+    /// ITEM-007: a claim that passed `check_write_enable` before a hold and
+    /// is still in flight must not land after it.
+    #[test]
+    fn a_hold_defeats_an_in_flight_startup_claim() {
+        use crate::server::tenant_provisioning::guard::{
+            Guards,
+            tests::{OPERATION, TENANT},
+        };
+        let (memory, store) = setup();
+        let holder = Guards::new(memory.clone(), "test/");
+        memory.hook(Op::Put, KEY, move || {
+            holder.hold(TENANT, OPERATION).unwrap();
+        });
+        refusal(store, Some(LINEAGE), "writer_authority_conflict");
+        let record: Record = serde_json::from_slice(&memory.raw(KEY).unwrap()).unwrap();
+        assert!(record.writer_id.is_none(), "nothing claimed");
+        // Once the holder enables writes, a fresh startup claims.
+        let guards = Guards::new(memory.clone(), "test/");
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        refusal(store, Some(LINEAGE), "lifecycle_write_disabled");
+        guards.enable_writes(TENANT, OPERATION).unwrap();
+        let store = AuthorityStore::new(memory, "test/".into());
+        assert_eq!(claim(store, Some(LINEAGE)).unwrap().epoch(), Some(1));
     }
 
     #[test]

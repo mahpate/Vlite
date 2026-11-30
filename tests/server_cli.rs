@@ -2243,3 +2243,166 @@ fn tenant_deployment_routes_are_opt_in_and_refused_before_creating_a_database() 
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("admin_dir_busy"));
 }
+
+/// Server launch flags as listed by `vlite-server --help`.
+fn help_server_flags(stdout: &str) -> Vec<String> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("server flags: "))
+        .collect();
+    assert_eq!(lines.len(), 1, "{stdout}");
+    lines[0]["server flags: ".len()..]
+        .split(' ')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn help_alone_prints_usage_and_server_flags_without_opening_or_creating_anything() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+        .arg("--help")
+        .current_dir(directory.path())
+        // Settings that would otherwise be read or refused must be ignored.
+        .env("VLITE_SERVE_MODE", "invalid")
+        .env("VLITE_AUTH_TOKEN", "short")
+        .env("VLITE_ADMIN_DIR", directory.path().join("admin"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with("usage: vlite-server <database-path> "),
+        "{stdout}"
+    );
+    let flags = help_server_flags(&stdout);
+    assert!(!flags.is_empty());
+    let mut sorted = flags.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), flags.len(), "duplicate flag in {flags:?}");
+    for flag in &flags {
+        assert!(
+            flag.len() > 2 && flag.starts_with("--") && !flag[2..].contains(char::is_whitespace),
+            "{flag}"
+        );
+    }
+    for required in [
+        "--serve-mode",
+        "--gateway-trust-file",
+        "--authority-target-file",
+        "--archive-policy-file",
+        "--reader-apply-file",
+    ] {
+        assert!(flags.iter().any(|flag| flag == required), "{required}");
+    }
+    assert_eq!(
+        std::fs::read_dir(directory.path()).unwrap().count(),
+        0,
+        "--help created something"
+    );
+}
+
+#[test]
+fn help_is_recognized_only_as_the_sole_argument() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db.vlite");
+    // After a database path, --help stays an unknown option.
+    let stderr = fails(&path, &["--create-if-missing", "2", "--help"]);
+    assert!(stderr.contains("usage: vlite-server"), "{stderr}");
+    assert!(!path.exists());
+    // With more arguments, --help stays the database path, as before.
+    for extra in [&["--bogus"][..], &["--help"], &["--durability", "bogus"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+            .arg("--help")
+            .args(extra)
+            .current_dir(directory.path())
+            .env_remove("VLITE_AUTH_TOKEN")
+            .env_remove("VLITE_AUTH_TOKEN_FILE")
+            .env_remove("VLITE_PROVIDERS_FILE")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{extra:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{extra:?}: {output:?}");
+    }
+    // `-h` and `help` are not aliases.
+    for alias in ["-h", "help", "--HELP"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+            .arg(alias)
+            .current_dir(directory.path())
+            .env_remove("VLITE_AUTH_TOKEN")
+            .env_remove("VLITE_AUTH_TOKEN_FILE")
+            .env_remove("VLITE_PROVIDERS_FILE")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{alias}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("server flags: "));
+    }
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn help_server_flags_match_the_launch_parser_exactly() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut listed = help_server_flags(&stdout);
+    listed.sort();
+
+    // Every quoted `--flag` literal in the launch parser `config()`.
+    let source = include_str!("../src/bin/vlite-server.rs");
+    let start = source.find("\nfn config() -> Result<Config").unwrap();
+    let end = start
+        + source[start..]
+            .find("_ => return Err(USAGE.into()),")
+            .unwrap();
+    let mut parsed: Vec<String> = source[start..end]
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|literal| {
+            literal.len() > 2
+                && literal.starts_with("--")
+                && literal[2..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        .map(str::to_owned)
+        .collect();
+    parsed.sort();
+    parsed.dedup();
+    assert_eq!(listed, parsed);
+
+    // Each listed flag is documented in the usage text and accepted by the
+    // parser: an unknown option fails with the bare usage text, while a listed
+    // flag, alone or with a value, gets past the parser's unknown-option arm.
+    let usage = stdout.split("\nserver flags: ").next().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("missing.vlite");
+    let bare_usage = |stderr: &str| stderr.contains("usage: vlite-server <database-path>");
+    assert!(bare_usage(&fails(&path, &["--not-a-server-flag"])));
+    for flag in &listed {
+        // A whole token: not a prefix of a longer flag such as
+        // --group-commit-requests, nor the tail of another word.
+        let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_';
+        let documented = usage.match_indices(flag.as_str()).any(|(at, _)| {
+            let before = usage.as_bytes().get(at.wrapping_sub(1)).copied();
+            let after = usage.as_bytes().get(at + flag.len()).copied();
+            !before.is_some_and(word) && !after.is_some_and(word)
+        });
+        assert!(documented, "{flag} is not documented");
+        // `fails` already passes --insecure-local, so repeating it is refused.
+        if flag != "--insecure-local" {
+            assert!(
+                !bare_usage(&fails(&path, &[flag.as_str()]))
+                    || !bare_usage(&fails(&path, &[flag.as_str(), "x"])),
+                "{flag} is not parsed"
+            );
+        }
+    }
+    assert!(!path.exists());
+}

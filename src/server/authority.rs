@@ -375,6 +375,32 @@ impl AuthorityStore {
         Err(AuthorityError::HeadMoved(observed))
     }
 
+    /// Retires every version of the record that exists now, without
+    /// changing it: rewrites the same bytes conditioned on the version read,
+    /// so the store issues a new ETag. Any transfer, claim or head advance
+    /// conditioned on an earlier version then loses its compare-and-swap.
+    /// Proven once the version read is no longer current, whichever write
+    /// retired it; `Unresolved` when that cannot be shown. `None`: no record.
+    pub fn barrier(&self) -> Result<Option<Observed>, AuthorityError> {
+        let (read, bytes) = match self.read_bytes() {
+            Ok(read) => read,
+            Err(AuthorityError::Missing) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match self.store.put(&self.key, &bytes, Cond::Match(&read.etag)) {
+            Ok(etag) if etag != read.etag => Ok(Some(Observed {
+                record: read.record,
+                etag,
+            })),
+            Ok(_) => Err(AuthorityError::Unresolved),
+            Err(StoreError::Conflict | StoreError::Unknown(_)) => match self.read() {
+                Ok(current) if current.etag != read.etag => Ok(Some(current)),
+                _ => Err(AuthorityError::Unresolved),
+            },
+            Err(_) => Err(AuthorityError::Unavailable),
+        }
+    }
+
     pub fn prepare_transfer(
         &self,
         current: &Observed,

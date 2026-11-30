@@ -12,12 +12,24 @@
 //! compare-and-swap, and every check fails closed: an unreadable or invalid
 //! guard refuses like a held one.
 //!
+//! A transfer or claim reads the authority, then checks the guard, then
+//! writes the authority conditioned on the version it read, so one that
+//! passed its check just before a hold can still be in flight. A hold
+//! therefore only succeeds once it has rewritten the authority unchanged
+//! ([`AuthorityStore::barrier`]): every version read before the hold is
+//! retired and such a write loses its compare-and-swap, while anything
+//! that reads later sees the hold. Until the barrier is proven the hold
+//! fails, leaving the guard held (fail closed); retrying it repeats the
+//! barrier. The rewrite keeps the record, so failover reports stay valid;
+//! a serving writer's in-flight head advance loses once and must rebase.
+//! This orders writes to the coordination store only; it fences nothing
+//! outside it (no ARM or replica effect).
+//!
 //! Not covered (see the PRD, section 15): a writer that already serves is
 //! not stopped by a later hold, so the holder must hold before it starts
-//! the writer and, after holding, re-read the authority to confirm no
-//! transfer passed its check first. The holder side (`hold`,
-//! `enable_writes`, `release`) has no production caller yet: the operation
-//! worker that composes it is ITEM-010/016.
+//! the writer. The holder side (`hold`, `enable_writes`, `release`) has no
+//! production caller yet: the operation worker that composes it is
+//! ITEM-010/016.
 
 use super::*;
 use crate::server::authority::AuthorityStore;
@@ -148,7 +160,37 @@ impl Guards {
         tenant: &str,
         operation_id: &str,
     ) -> Result<Guard, ApiError> {
-        self.move_to(tenant, operation_id, State::Held)
+        let held = self.move_to(tenant, operation_id, State::Held)?;
+        self.retire_authority(held)
+    }
+
+    /// The hold's barrier (see the module notes), then proof that the hold
+    /// survived it. The operation's guard only moves forward and is never
+    /// deleted, so finding it still exactly held after the barrier means
+    /// it was held throughout; anything else (its own release or fence,
+    /// possibly followed by another operation's hold, or a concurrent
+    /// advance) fails the hold closed.
+    fn retire_authority(&self, held: Guard) -> Result<Guard, ApiError> {
+        let prefix = self.name.strip_suffix(OBJECT).unwrap_or("");
+        AuthorityStore::new(self.store.clone(), prefix.to_owned()).barrier()?;
+        match self.read().map_err(Refusal::error)? {
+            Some((current, _)) if current == held => Ok(held),
+            Some((current, _))
+                if current.tenant == held.tenant
+                    && current.operation_id == held.operation_id
+                    && current.state == State::Released =>
+            {
+                Err(ended())
+            }
+            Some((current, _)) if current.operation_id != held.operation_id => Err(conflict(
+                "lifecycle_guard_held",
+                "another operation holds this target's lifecycle guard",
+            )),
+            _ => Err(conflict(
+                "lifecycle_guard_conflict",
+                "the lifecycle guard changed concurrently; read it and retry",
+            )),
+        }
     }
 
     /// Allows the writer claim once the operation validated the target.
@@ -227,14 +269,16 @@ impl Guards {
         {
             return match current.state {
                 State::Released => Err(ended()),
-                _ => Ok(current),
+                State::Held => self.retire_authority(current),
+                State::WriteEnabled => Ok(current),
             };
         }
         let cond = match bound {
             None => Cond::Create,
             Some(etag) => Cond::Match(etag),
         };
-        self.write(&next, cond)
+        let held = self.write(&next, cond)?;
+        self.retire_authority(held)
     }
 
     fn write(&self, next: &Guard, cond: Cond<'_>) -> Result<Guard, ApiError> {
@@ -318,6 +362,7 @@ fn not_held() -> ApiError {
 #[cfg(test)]
 pub(in crate::server) mod tests {
     use super::*;
+    use crate::server::authority::{AuthorityError, Observed};
     use crate::server::cloud_backup::fake::{Fault, Memory, Op};
 
     pub(in crate::server) const OPERATION: &str = "0123456789abcdef0123456789abcdef";
@@ -553,5 +598,213 @@ pub(in crate::server) mod tests {
         assert_eq!(guards.check_transfer(), Err(Refusal::Unavailable));
         assert_eq!(guards.check_write_enable(), Err(Refusal::Unavailable));
         assert_eq!(guards.check_transfer(), Ok(()));
+    }
+
+    const AUTHORITY: &str = "test/authority.json";
+
+    fn with_authority() -> (Arc<Memory>, AuthorityStore, Observed) {
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        let observed = store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        (memory, store, observed)
+    }
+
+    /// The barrier: holding rewrites the authority unchanged, so every
+    /// version read before the hold is retired and any transfer or claim
+    /// prepared against it loses its CAS.
+    #[test]
+    fn a_hold_retires_every_authority_version_read_before_it() {
+        let (memory, store, observed) = with_authority();
+        let bytes = memory.raw(AUTHORITY).unwrap();
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        assert_eq!(memory.raw(AUTHORITY).unwrap(), bytes, "record unchanged");
+        assert_ne!(store.read().unwrap().etag, observed.etag);
+        assert!(matches!(
+            store.claim(&observed, 1),
+            Err(AuthorityError::Lost)
+        ));
+        assert!(matches!(
+            store.prepare_transfer(&observed, 1, &observed.record.revision),
+            Err(AuthorityError::Lost)
+        ));
+        // Re-holding (a resumed holder) retires the version again.
+        let again = store.read().unwrap();
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        assert_ne!(store.read().unwrap().etag, again.etag);
+    }
+
+    /// A hold whose barrier is not proven fails closed: the guard stays
+    /// held (no transfer, no claim) and the same hold is retried.
+    #[test]
+    fn an_unproven_barrier_fails_the_hold_closed_until_retried() {
+        type Case = (&'static str, fn(&Memory));
+        let cases: [Case; 4] = [
+            ("writer_authority_unavailable", |m| {
+                m.fault(Op::Get, AUTHORITY, Fault::Refuse, 0, 1)
+            }),
+            ("writer_authority_unavailable", |m| {
+                m.fault(Op::Put, AUTHORITY, Fault::Refuse, 0, 1)
+            }),
+            // Not applied, and the version is still current.
+            ("writer_authority_unresolved", |m| {
+                m.fault(Op::Put, AUTHORITY, Fault::Before, 0, 1)
+            }),
+            // Unknown, and the version cannot be read back.
+            ("writer_authority_unresolved", |m| {
+                m.fault(Op::Put, AUTHORITY, Fault::Before, 0, 1);
+                m.fault(Op::Get, AUTHORITY, Fault::Refuse, 1, 1);
+            }),
+        ];
+        for (code, fault) in cases {
+            let (memory, store, observed) = with_authority();
+            let guards = guards(&memory);
+            fault(&memory);
+            assert_eq!(guards.hold(TENANT, OPERATION).unwrap_err().code, code);
+            assert_eq!(guards.check_transfer(), Err(Refusal::Reserved));
+            assert_eq!(guards.check_write_enable(), Err(Refusal::WriteDisabled));
+            assert_eq!(store.read().unwrap().etag, observed.etag);
+            guards.hold(TENANT, OPERATION).unwrap();
+            assert_ne!(store.read().unwrap().etag, observed.etag);
+        }
+    }
+
+    /// A barrier write that applied with an unknown outcome, or that lost
+    /// to another write, still retired the version: the hold is proven.
+    #[test]
+    fn a_retired_version_proves_the_barrier_whatever_retired_it() {
+        let (memory, store, observed) = with_authority();
+        memory.fault(Op::Put, AUTHORITY, Fault::After, 0, 1);
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        assert_ne!(store.read().unwrap().etag, observed.etag);
+
+        let (memory, store, observed) = with_authority();
+        let rival = store.read().unwrap();
+        let racer = AuthorityStore::new(memory.clone(), "test/".into());
+        memory.hook(Op::Put, AUTHORITY, move || {
+            racer.claim(&rival, 1).unwrap();
+        });
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        let current = store.read().unwrap();
+        assert_ne!(current.etag, observed.etag);
+        assert!(
+            current.record.writer_id.is_some(),
+            "the holder sees the claim"
+        );
+    }
+
+    /// The bound hold (the ACA holder's path) has the same barrier, on a
+    /// fresh hold and again on its idempotent retry.
+    #[test]
+    fn a_bound_hold_retires_the_authority_and_again_when_retried() {
+        let (memory, store, observed) = with_authority();
+        let guards = guards(&memory);
+        guards.hold_bound(TENANT, OPERATION, None).unwrap();
+        let first = store.read().unwrap();
+        assert_ne!(first.etag, observed.etag);
+        assert_eq!(first.record, observed.record);
+        memory.fault(Op::Put, AUTHORITY, Fault::Refuse, 0, 1);
+        assert_eq!(
+            guards.hold_bound(TENANT, OPERATION, None).unwrap_err().code,
+            "writer_authority_unavailable"
+        );
+        assert_eq!(guards.check_transfer(), Err(Refusal::Reserved));
+        guards.hold_bound(TENANT, OPERATION, None).unwrap();
+        assert_ne!(store.read().unwrap().etag, first.etag);
+        // Writes enabled: a retried hold leaves an allowed claim alone.
+        guards.enable_writes(TENANT, OPERATION).unwrap();
+        let enabled = store.read().unwrap();
+        guards.hold_bound(TENANT, OPERATION, None).unwrap();
+        assert_eq!(store.read().unwrap().etag, enabled.etag);
+    }
+    /// A hold is established only by a barrier that completed while the
+    /// operation still held the guard. Its own cancellation (`release`, or
+    /// `fence` for a bound hold) landing during the barrier, possibly
+    /// followed by another operation's hold, must not leave the hold
+    /// reporting success; a retry reports the same refusal.
+    #[test]
+    fn a_hold_ended_during_its_barrier_does_not_report_success() {
+        for (bound, successor) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (memory, _, _) = with_authority();
+            let racer = guards(&memory);
+            memory.hook(Op::Get, AUTHORITY, move || {
+                if bound {
+                    racer.fence(TENANT, OPERATION, None).unwrap();
+                } else {
+                    racer.release(TENANT, OPERATION).unwrap();
+                }
+                if successor {
+                    racer.hold(TENANT, OTHER).unwrap();
+                }
+            });
+            let guards = guards(&memory);
+            let hold = || {
+                if bound {
+                    guards.hold_bound(TENANT, OPERATION, None)
+                } else {
+                    guards.hold(TENANT, OPERATION)
+                }
+            };
+            let refused = hold().unwrap_err().code;
+            let current = guards.current().unwrap().unwrap();
+            if successor {
+                assert_eq!(refused, "lifecycle_guard_held", "{bound}");
+                assert_eq!(
+                    (current.operation_id.as_str(), current.state),
+                    (OTHER, State::Held)
+                );
+            } else {
+                assert_eq!(refused, "operation_terminal", "{bound}");
+                assert_eq!(
+                    (current.operation_id.as_str(), current.state),
+                    (OPERATION, State::Released)
+                );
+            }
+            assert!(hold().is_err(), "a retry never acquires it either");
+        }
+    }
+
+    /// A transfer or claim that passed its guard check before the hold and
+    /// lands after the guard write but before the barrier read is not
+    /// undone. The barrier rewrites the record it finds, so the hold's
+    /// established point is after that write: the holder's next authority
+    /// read observes it, the writer that landed it must rebase, and every
+    /// write prepared on an earlier version still loses.
+    #[test]
+    fn a_write_landing_between_the_guard_and_its_barrier_is_seen_by_the_holder() {
+        let (memory, store, observed) = with_authority();
+        let racer = AuthorityStore::new(memory.clone(), "test/".into());
+        let stale = observed.clone();
+        let landed = Arc::new(std::sync::Mutex::new(None));
+        let slot = landed.clone();
+        memory.hook(Op::Get, AUTHORITY, move || {
+            *slot.lock().unwrap() = Some(racer.claim(&stale, 1).unwrap());
+        });
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        let (claim, claimed) = landed.lock().unwrap().take().expect("landed in the window");
+        let after = store.read().unwrap();
+        assert_eq!(after.record, claimed.record, "the holder sees the claim");
+        assert_ne!(
+            after.etag, claimed.etag,
+            "the claimant's version is retired"
+        );
+        assert_eq!(store.verify_writer(&claim).unwrap().record, claimed.record);
+        assert!(matches!(
+            store.prepare_transfer(&observed, 1, &observed.record.revision),
+            Err(AuthorityError::Lost)
+        ));
+        assert!(matches!(
+            store.prepare_transfer(&claimed, 1, &claimed.record.revision),
+            Err(AuthorityError::Lost)
+        ));
+        assert_eq!(guards(&memory).check_transfer(), Err(Refusal::Reserved));
+    }
+    /// No authority yet: nothing can have been read, so nothing to retire.
+    #[test]
+    fn a_hold_without_an_authority_writes_none() {
+        let memory = Arc::new(Memory::default());
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        assert_eq!(memory.raw(AUTHORITY), None);
     }
 }

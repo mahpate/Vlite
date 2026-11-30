@@ -9,12 +9,21 @@
 //!   reservation must be held and uncancelled, the retained profile must
 //!   resolve ([`aca::Profile::resolve`]; every kind but create is
 //!   `profile_unsupported`) and agree with the accepted resource inventory.
+//!   The create's archive target binding must be reloaded exactly
+//!   ([`archive_target::writer`]: `archive_target_unbound`,
+//!   `archive_target_mismatch`, `archive_target_stale`,
+//!   `archive_target_identity_mismatch`).
 //!   [`aca::preflight`] needs qualification, quota
 //!   and budget proofs that no production code can produce yet
 //!   (`qualification_missing` first). Only then is the production adapter
-//!   ([`production_arm`], ITEM-020's `ArmClient`) built. Claiming first
+//!   ([`production_arm`], ITEM-020's `ArmClient`) built, and an operation
+//!   with no journaled step that would need a new create the adapter
+//!   cannot make ([`aca::Arm::dispatches_new_creates`]; `ArmClient` never
+//!   can) refuses `create_primitive_unproven`. Claiming first
 //!   would strand the operation: no later attempt can take it over without
-//!   an `ActuatorStopped` proof (OD-002).
+//!   an `ActuatorStopped` proof (OD-002). A resumed attempt polls and
+//!   settles its journaled creates, then [`aca::Driver`] refuses the first
+//!   new one the same way, unrecorded: `blocked`, with its claim standing.
 //! - Exactly one claim: an operation another attempt claimed first, or won
 //!   in a race, refuses `actuator_fence_unproven` (naming the holder before
 //!   any other gate); the worker does not try another operation.
@@ -24,10 +33,21 @@
 //!   it is sent and settles it only from an exact readback, so an unknown
 //!   cloud outcome stays an uncertain step and is reported `unknown`, never
 //!   success.
-//! - No routes: the worker never writes the control state. Only the
-//!   activation compare-and-swap ([`activate_create`]) publishes a route,
-//!   and it needs readiness and delivery proofs nothing here produces.
+//! - No routes: the worker never publishes a route. Its only control-state
+//!   write is the release sweep ([`release_cancelled`], ITEM-024), which
+//!   finishes a sealed cancellation whose release failed and runs before
+//!   selection. Only the activation compare-and-swap ([`activate_create`])
+//!   publishes a route, and it needs readiness and delivery proofs nothing
+//!   here produces.
+//! - Reader changes ([`readers`], EPIC-005): never auto-selected, so a
+//!   reader change can never starve a create. Named here, a present
+//!   `set_readers` change refuses `reader_evidence_unavailable` once the
+//!   held and claim gates pass, before the claim: this entry point has no
+//!   trusted reader evidence. [`readers::work_readers`] composes the same
+//!   gates with explicitly supplied evidence; no production caller has any.
 use super::*;
+
+mod readers;
 
 /// Poll budget for one cloud operation. `Driver` does not sleep between
 /// polls, so the production adapter's `poll` must pace itself.
@@ -65,10 +85,44 @@ pub(super) fn production_arm(
 }
 
 /// A fresh attempt ID per invocation, so no two workers share one.
+///
+/// Inside an ACA Job execution it also carries a label,
+/// `@aca-execution:<execution>`, with the execution name ACA injects. An
+/// operator can then match a held claim (`actuator_fence_unproven` names
+/// its holder) to that execution's status and logs. The label is
+/// unattested: any process can set those variables, and the worker is not
+/// configured with its job's resource ID. So nothing may treat the label as
+/// binding the attempt to an execution, or as evidence that it stopped
+/// (OD-002). Takeover still needs `ActuatorStopped`.
 pub(super) fn attempt_id() -> Result<String, ApiError> {
+    attempt_id_from(|name| std::env::var(name).ok())
+}
+
+fn attempt_id_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String, ApiError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(internal)?;
-    Ok(format!("worker-{}", hex(&bytes)))
+    let mut id = format!("worker-{}", hex(&bytes));
+    if let Some(execution) = execution_label(&lookup) {
+        id.push_str("@aca-execution:");
+        id.push_str(&execution);
+    }
+    Ok(id)
+}
+
+/// `CONTAINER_APP_JOB_EXECUTION_NAME` when it is `<job>-<suffix>` for a
+/// well-formed `CONTAINER_APP_JOB_NAME`; anything else is no label. The
+/// shapes match the measurement gateway's `job_identity`: a job name of at
+/// most 32 characters, a lowercase alphanumeric suffix of 1..32.
+fn execution_label(lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let job = lookup("CONTAINER_APP_JOB_NAME")?;
+    let execution = lookup("CONTAINER_APP_JOB_EXECUTION_NAME")?;
+    let lower_alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let job_ok = (1..=32).contains(&job.len())
+        && job.starts_with(|c: char| c.is_ascii_lowercase())
+        && job.chars().all(|c| lower_alnum(c) || c == '-');
+    let suffix = execution.strip_prefix(&job)?.strip_prefix('-')?;
+    (job_ok && (1..=32).contains(&suffix.len()) && suffix.chars().all(lower_alnum))
+        .then_some(execution)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +130,15 @@ pub(super) enum Outcome {
     /// Every profile resource is created or verified and settled in the
     /// journal. The operation still needs its activation.
     Provisioned,
+    /// A reader change sealed `succeeded` by the reader driver: the fleet
+    /// was observed eligible and the endpoint published (writer-only) with
+    /// its receipt, then the slot was released.
+    Applied,
     /// Refused before anything was dispatched: by a gate or by the claim.
+    /// Also a resumed attempt that settled its journaled steps and then
+    /// reached a new create (or, for a reader change, a new update) the
+    /// adapter cannot make: it was neither recorded nor dispatched, and
+    /// the claim and settled steps stand.
     Blocked,
     /// The attempt ended unprovisioned with every journaled step settled.
     /// The operation stays claimed by this attempt.
@@ -90,6 +152,7 @@ impl Outcome {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Provisioned => "provisioned",
+            Self::Applied => "applied",
             Self::Blocked => "blocked",
             Self::Failed => "failed",
             Self::Unknown => "unknown",
@@ -121,7 +184,12 @@ pub(super) fn work(
     let Some(loaded) = select(objects, ops, operation)? else {
         return Ok(None);
     };
-    let (outcome, error) = match run(objects, ops, proofs, adapter, &loaded, attempt) {
+    let result = match loaded.intent.kind() {
+        // No trusted reader evidence reaches this entry point.
+        Kind::SetReaders => readers::refuse(objects, ops, &loaded, attempt),
+        _ => run(objects, ops, proofs, adapter, &loaded, attempt),
+    };
+    let (outcome, error) = match result {
         Ok(()) => (Outcome::Provisioned, None),
         Err((outcome, error)) => (outcome, Some(error)),
     };
@@ -130,6 +198,86 @@ pub(super) fn work(
         outcome,
         error,
     }))
+}
+
+/// ITEM-024: the release sweep. A cancellation is sealed before its slot
+/// is released, so a release that failed after the seal leaves the slot
+/// reserved with the cancellation requested, and [`select`] never revisits
+/// the closed journal. For each such slot whose holder sealed a `Cancelled`
+/// terminal record, this runs the same idempotent [`Operations::release`]
+/// an admin cancel would: it reuses the stored seal and releases only a
+/// slot still `Reserved` by that operation with the cancellation requested
+/// and no receipt (`release_lifecycle`). It never seals, never touches an
+/// activated, unsealed or other operation's slot, and does not change the
+/// lifecycle generation. `released` is told of each release it confirms.
+/// An error stops the sweep: an unreadable record, or a release whose
+/// outcome stays unconfirmed while the operation still holds the slot.
+pub(super) fn release_cancelled(
+    objects: &Objects,
+    ops: &Operations,
+    now: u64,
+    mut released: impl FnMut(&Intent),
+) -> Result<(), ApiError> {
+    let (snapshot, _) = objects.read()?;
+    for entry in snapshot.lifecycles() {
+        let Slot::Reserved {
+            operation_id,
+            cancellation_requested: true,
+            receipt: None,
+            ..
+        } = &entry.slot
+        else {
+            continue;
+        };
+        // Unsealed: the cancellation is still running; not ours to end.
+        if !matches!(
+            ops.terminal(operation_id).map_err(|mut error| {
+                error.message = format!(
+                    "{}; cannot read terminal record for operation {operation_id}",
+                    error.message
+                );
+                error
+            })?,
+            Some(Terminal {
+                outcome: TerminalOutcome::Cancelled,
+                ..
+            })
+        ) {
+            continue;
+        }
+        let intent = ops
+            .load(operation_id)
+            .map_err(|mut error| {
+                error.message = format!("{}; cannot load operation {operation_id}", error.message);
+                error
+            })?
+            .intent;
+        if !admin::can_finish_cancel(Some(&TerminalOutcome::Cancelled), holds(&snapshot, &intent)) {
+            // The slot names this operation, so its record must agree.
+            let mut error = state_invalid();
+            error.message = format!("{}; operation {operation_id}", error.message);
+            return Err(error);
+        }
+        match ops.release(objects, &intent, now) {
+            Ok(_) => released(&intent),
+            Err(mut error) => {
+                // A slot the operation no longer holds was ended by someone
+                // else (it leaves `Reserved` only through a release): there
+                // is nothing left to release, and nothing to claim.
+                if let Ok((current, _)) = objects.read()
+                    && holds(&current, &intent).is_none()
+                {
+                    continue;
+                }
+                error.message = format!(
+                    "{}; the release of sealed cancellation {operation_id} is unconfirmed",
+                    error.message
+                );
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn provisionable(snapshot: &Snapshot, intent: &Intent) -> bool {
@@ -159,9 +307,11 @@ fn select(
         return ops.load(id).map(Some);
     }
     let (snapshot, _) = objects.read()?;
-    // One listing per invocation: `ids` lists the whole prefix on every
-    // call, so paging through it here would list it once per page.
-    for id in ops.ids(None, usize::MAX)? {
+    let page = ops.ids(None, OPERATION_LIST_MAX_OBJECTS)?;
+    if page.next_after.is_some() {
+        return Err(unavailable());
+    }
+    for id in page.ids {
         let journal = ops.journal(&id)?;
         if journal.attempt.is_some() || journal.closed {
             continue;
@@ -222,6 +372,10 @@ fn run(
             )));
         }
     }
+    // The create's archive target, reloaded from its create-only binding
+    // (never from a request) and checked against the writer profile,
+    // before any proof, adapter or claim.
+    archive_target::writer(ops, loaded, &profile).map_err(blocked)?;
     let bodies = profile.bodies().clone();
     let preflighted = aca::preflight(
         profile,
@@ -231,25 +385,74 @@ fn run(
     )
     .map_err(blocked)?;
     let arm = adapter(&bodies).map_err(blocked)?;
-    let driver = aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS).map_err(|error| {
-        // The claim's own write may have landed.
-        let outcome = if outcome_unknown(&error) {
-            Outcome::Unknown
-        } else {
-            Outcome::Blocked
-        };
-        (outcome, error)
-    })?;
+    // A journal with no step has no persisted handle to resume, so the
+    // attempt could only dispatch new creates: refuse those the adapter
+    // cannot make before the claim and any port call, leaving it retryable.
+    // Any journaled step (this attempt's own) resumes as before.
+    if journal.steps.is_empty() && preflighted.creates() && !arm.dispatches_new_creates() {
+        return Err(blocked(ApiError::new(
+            StatusCode::CONFLICT,
+            "create_primitive_unproven",
+            format!(
+                "the ARM adapter has no proven create-only primitive; {}",
+                unclaimed(journal.attempt.as_deref() == Some(attempt))
+            ),
+        )));
+    }
+    let driver =
+        aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS).map_err(claim_refused)?;
     driver
         .provision(objects, &preflighted)
-        .map_err(|mut error| {
-            let outcome = ended(ops, &intent.operation_id, &error);
-            error.message = format!(
-                "{}; the operation stays claimed by attempt {attempt} until it is proven stopped",
-                error.message
-            );
-            (outcome, error)
-        })
+        .map_err(|error| claimed(ops, intent, attempt, error))
+}
+
+/// How a refusal before the claim ends. `held`: this attempt already holds
+/// the claim (a same-attempt run with no journaled step), which stands;
+/// the refusal only avoided a new one.
+fn unclaimed(held: bool) -> &'static str {
+    if held {
+        "no new claim was made; this attempt's existing claim stands"
+    } else {
+        "nothing was claimed"
+    }
+}
+
+/// A refused claim: blocked, unless the claim's own write may have landed.
+fn claim_refused(error: ApiError) -> (Outcome, ApiError) {
+    let outcome = if outcome_unknown(&error) {
+        Outcome::Unknown
+    } else {
+        Outcome::Blocked
+    };
+    (outcome, error)
+}
+
+/// An error after the claim: the claim stands whatever the outcome.
+fn claimed(
+    ops: &Operations,
+    intent: &Intent,
+    attempt: &str,
+    mut error: ApiError,
+) -> (Outcome, ApiError) {
+    let outcome = match ended(ops, &intent.operation_id, &error) {
+        // The driver refused a new create or update before recording it,
+        // with every journaled step settled: nothing of this run is
+        // uncertain.
+        Outcome::Failed
+            if matches!(
+                error.code,
+                "create_primitive_unproven" | "update_fence_unproven"
+            ) =>
+        {
+            Outcome::Blocked
+        }
+        outcome => outcome,
+    };
+    error.message = format!(
+        "{}; the operation stays claimed by attempt {attempt} until it is proven stopped",
+        error.message
+    );
+    (outcome, error)
 }
 
 /// An attempt that ended in `error` failed only if the journal proves every
@@ -284,13 +487,13 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    const CONTROL: &str = "control/state.json";
-    const PREFIX: &str = "tenant-operations";
-    const NOW: u64 = 1_700_000_000_000;
+    pub(super) const CONTROL: &str = "control/state.json";
+    pub(super) const PREFIX: &str = "tenant-operations";
+    pub(super) const NOW: u64 = 1_700_000_000_000;
     const INIT: &str = r#"{"dimension":"from-approved-profile"}"#;
 
     /// The tenant's owned writer app.
-    fn writer(name: &str) -> String {
+    pub(super) fn writer(name: &str) -> String {
         format!(
             "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{name}-writer"
         )
@@ -320,9 +523,12 @@ mod tests {
         .to_string()
     }
 
-    enum Begin {
+    pub(super) enum Begin {
         Refused,
         Unknown,
+        /// Accepted with a pollable handle, its effect not yet visible
+        /// (see [`FakeArm::complete_last`]).
+        Pending,
     }
 
     #[derive(Default)]
@@ -330,44 +536,131 @@ mod tests {
         begins: VecDeque<Begin>,
         calls: Vec<Call>,
         resources: BTreeMap<String, Observed>,
+        /// Latency (on the test clock) the next read takes.
+        delay: Option<std::time::Duration>,
+        /// Models an adapter with no conditional update (as `ArmClient`).
+        updates_unproven: bool,
+        /// Models an adapter with no create-only primitive (as `ArmClient`).
+        creates_unproven: bool,
+    }
+
+    /// The effect of a create or in-place update `call`, numbered `n`: a
+    /// new revision named by the call, so a proof of this revision can
+    /// only be built from a read after it.
+    fn effect(call: &Call, n: usize) -> Option<Observed> {
+        let (Verb::Put { config_digest } | Verb::Update { config_digest }) = &call.verb else {
+            return None;
+        };
+        Some(Observed {
+            owner: Some(call.owner.clone()),
+            config_digest: config_digest.clone(),
+            succeeded: true,
+            revisions: Revisions::Complete(vec![Revision {
+                name: format!("rev-{n}"),
+                active: true,
+                config_digest: config_digest.clone(),
+            }]),
+            mounts: false,
+        })
     }
 
     /// A scripted ARM port: a create takes effect at once unless scripted.
     #[derive(Clone, Default)]
-    struct FakeArm(Arc<Mutex<State>>);
+    pub(super) struct FakeArm(Arc<Mutex<State>>);
 
     impl FakeArm {
-        fn script(&self, begin: Begin) {
+        pub(super) fn script(&self, begin: Begin) {
             self.0.lock().unwrap().begins.push_back(begin);
         }
 
-        fn calls(&self) -> usize {
+        pub(super) fn calls(&self) -> usize {
             self.0.lock().unwrap().calls.len()
+        }
+
+        /// Every call sent, in order.
+        pub(super) fn sent(&self) -> Vec<Call> {
+            self.0.lock().unwrap().calls.clone()
+        }
+
+        /// Models (or, with `false`, stops modelling) an adapter without a
+        /// conditional update, as the production one is.
+        pub(super) fn refuse_new_updates(&self, refuse: bool) {
+            self.0.lock().unwrap().updates_unproven = refuse;
+        }
+
+        /// Models (or, with `false`, stops modelling) an adapter without a
+        /// create-only primitive, as the production one is.
+        pub(super) fn refuse_new_creates(&self, refuse: bool) {
+            self.0.lock().unwrap().creates_unproven = refuse;
+        }
+
+        /// The last call's pending effect ([`Begin::Pending`]) takes place.
+        pub(super) fn complete_last(&self) {
+            let mut state = self.0.lock().unwrap();
+            let n = state.calls.len();
+            let call = state.calls.last().unwrap().clone();
+            let observed = effect(&call, n).unwrap();
+            state.resources.insert(call.resource, observed);
+        }
+
+        /// The next read blocks for `ms` on the test's monotonic clock.
+        pub(super) fn delay_next_read(&self, ms: u64) {
+            self.delay_next_read_by(std::time::Duration::from_millis(ms));
+        }
+
+        /// The next read blocks for `by` on the test's monotonic clock.
+        pub(super) fn delay_next_read_by(&self, by: std::time::Duration) {
+            self.0.lock().unwrap().delay = Some(by);
+        }
+
+        /// A resource that already exists, as ARM reads it.
+        pub(super) fn exists(&self, resource: &str, observed: Observed) {
+            self.0
+                .lock()
+                .unwrap()
+                .resources
+                .insert(resource.to_owned(), observed);
         }
     }
 
     impl Arm for FakeArm {
+        /// The offline fake models an adapter with a create primitive
+        /// unless [`FakeArm::refuse_new_creates`] was called.
+        fn dispatches_new_creates(&self) -> bool {
+            !self.0.lock().unwrap().creates_unproven
+        }
+
+        /// The offline fake models an adapter with a conditional update
+        /// unless [`FakeArm::refuse_new_updates`] was called.
+        fn dispatches_new_updates(&self) -> bool {
+            !self.0.lock().unwrap().updates_unproven
+        }
+
+        /// The workers never delete (only cancellation cleanup does, which
+        /// no worker runs); the fake declares the capability explicitly.
+        fn dispatches_new_deletes(&self) -> bool {
+            true
+        }
+
+        /// The workers never stop (only retirement and reader removal do,
+        /// which no worker runs); the fake declares it explicitly.
+        fn dispatches_new_stops(&self) -> bool {
+            true
+        }
+
         fn begin(&self, call: &Call) -> Result<String, ArmError> {
             let mut state = self.0.lock().unwrap();
             state.calls.push(call.clone());
             match state.begins.pop_front() {
                 Some(Begin::Refused) => Err(ArmError::Refused("QuotaExceeded".into())),
                 Some(Begin::Unknown) => Err(ArmError::Unknown),
+                Some(Begin::Pending) => Ok(format!("arm-op-{}", state.calls.len())),
                 None => {
-                    if let Verb::Put { config_digest } = &call.verb {
-                        let observed = Observed {
-                            owner: Some(call.owner.clone()),
-                            config_digest: config_digest.clone(),
-                            succeeded: true,
-                            revisions: Revisions::Complete(vec![Revision {
-                                name: "r0".into(),
-                                active: true,
-                                config_digest: config_digest.clone(),
-                            }]),
-                        };
+                    let n = state.calls.len();
+                    if let Some(observed) = effect(call, n) {
                         state.resources.insert(call.resource.clone(), observed);
                     }
-                    Ok(format!("arm-op-{}", state.calls.len()))
+                    Ok(format!("arm-op-{n}"))
                 }
             }
         }
@@ -377,11 +670,15 @@ mod tests {
         }
 
         fn read(&self, resource: &str) -> Result<Option<Observed>, ArmError> {
-            Ok(self.0.lock().unwrap().resources.get(resource).cloned())
+            let mut state = self.0.lock().unwrap();
+            if let Some(by) = state.delay.take() {
+                aca::advance_clock_by_for_test(by);
+            }
+            Ok(state.resources.get(resource).cloned())
         }
     }
 
-    fn full() -> Proofs {
+    pub(super) fn full() -> Proofs {
         Proofs {
             qualification: Some(Qualification::for_test()),
             quota: Some(QuotaProof::for_test(Demand {
@@ -393,16 +690,16 @@ mod tests {
         }
     }
 
-    struct World {
+    pub(super) struct World {
         directory: tempfile::TempDir,
-        memory: Arc<Memory>,
+        pub(super) memory: Arc<Memory>,
         store: tenants::Store,
-        objects: Objects,
-        ops: Operations,
+        pub(super) objects: Objects,
+        pub(super) ops: Operations,
     }
 
     /// A control state with no tenant, beside an empty operation store.
-    fn world() -> World {
+    pub(super) fn world() -> World {
         let directory = tempfile::tempdir().unwrap();
         let store = tenants::Store::load(directory.path()).unwrap();
         let credentials = credentials::Store::load(directory.path()).unwrap();
@@ -425,7 +722,7 @@ mod tests {
         }
 
         /// Accepts and reserves a create the way the CLI does.
-        fn submit(&self, key: &str, name: &str) -> String {
+        pub(super) fn submit(&self, key: &str, name: &str) -> String {
             self.submit_with_resources(key, name, &[writer(name)])
         }
 
@@ -441,6 +738,7 @@ mod tests {
                     "initialization": sha256_hex(INIT.as_bytes()),
                     "resources": resources,
                     "secret_versions": ["archive-sas@3"],
+                    "archive_target": archive_target::tests::target(1),
                 },
                 "contents": [profile, INIT],
             });
@@ -457,7 +755,7 @@ mod tests {
                 .to_owned()
         }
 
-        fn work(
+        pub(super) fn work(
             &self,
             proofs: &Proofs,
             arm: &FakeArm,
@@ -479,20 +777,25 @@ mod tests {
 
         /// One attempt that was selected.
         #[track_caller]
-        fn attempt(&self, proofs: &Proofs, arm: &FakeArm, operation: Option<&str>) -> Attempt {
+        pub(super) fn attempt(
+            &self,
+            proofs: &Proofs,
+            arm: &FakeArm,
+            operation: Option<&str>,
+        ) -> Attempt {
             self.work(proofs, arm, operation, "worker-1")
                 .unwrap()
                 .expect("an operation is selected")
         }
 
-        fn journal_object(&self, id: &str) -> Option<Vec<u8>> {
+        pub(super) fn journal_object(&self, id: &str) -> Option<Vec<u8>> {
             self.memory
                 .raw(&format!("{PREFIX}/operations/{id}/journal.json"))
         }
     }
 
     #[track_caller]
-    fn refused(attempt: &Attempt, outcome: Outcome, code: &str) {
+    pub(super) fn refused(attempt: &Attempt, outcome: Outcome, code: &str) {
         assert_eq!(attempt.outcome, outcome);
         assert_eq!(attempt.error.as_ref().map(|e| e.code), Some(code));
     }
@@ -731,28 +1034,118 @@ mod tests {
     }
 
     #[test]
+    fn the_create_time_archive_binding_gates_the_writer_before_any_proof() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = w.ops.load(&id).unwrap().intent.tenant_id;
+        let name = format!("{PREFIX}/archive-targets/{tenant}/g1.json");
+        let bound = w.memory.raw(&name).unwrap();
+        let arm = FakeArm::default();
+        let built = Cell::new(0);
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            built.set(built.get() + 1);
+            Ok(Box::new(arm.clone()))
+        };
+        let mut tampered: Value = serde_json::from_slice(&bound).unwrap();
+        tampered["target"]["account"] = json!("otherarchive");
+        let mut newer: Value = serde_json::from_slice(&bound).unwrap();
+        newer["target"]["generation"] = json!(2);
+        let stale = format!("{PREFIX}/archive-targets/{tenant}/g2.json");
+        let cases: [(Option<Value>, Option<Value>, &str); 3] = [
+            (None, None, "archive_target_unbound"),
+            (Some(tampered), None, "archive_target_mismatch"),
+            (None, Some(newer), "archive_target_stale"),
+        ];
+        for (replaced, planted, code) in cases {
+            w.memory.delete(&name).unwrap();
+            if let Some(value) = replaced {
+                let bytes = serde_json::to_vec(&value).unwrap();
+                w.memory.put(&name, &bytes, Cond::Create).unwrap();
+            }
+            if let Some(value) = planted {
+                w.memory.put(&name, &bound, Cond::Create).unwrap();
+                let bytes = serde_json::to_vec(&value).unwrap();
+                w.memory.put(&stale, &bytes, Cond::Create).unwrap();
+            }
+            // Even with every proof and an adapter: no adapter, claim or
+            // journal before the binding verifies.
+            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+                .unwrap()
+                .unwrap();
+            refused(&done, Outcome::Blocked, code);
+            let _ = w.memory.delete(&stale);
+        }
+        assert_eq!((built.get(), arm.calls()), (0, 0));
+        assert!(w.journal_object(&id).is_none());
+        // The exact record restored, the same create proceeds.
+        let _ = w.memory.delete(&name);
+        w.memory.put(&name, &bound, Cond::Create).unwrap();
+        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.outcome, Outcome::Provisioned);
+    }
+
+    #[test]
     fn a_writer_profile_cannot_change_the_accepted_resource_inventory() {
         let w = world();
-        let different = w.submit_with_resources("a", "contoso", &[writer("other")]);
-        let extra =
-            w.submit_with_resources("b", "fabrikam", &[writer("fabrikam"), writer("extra")]);
-        let duplicate = w.submit_with_resources(
-            "c",
-            "adatum",
-            &[writer("adatum"), writer("adatum").to_ascii_uppercase()],
-        );
+        let before = w.memory.raw(CONTROL).unwrap();
+        for (name, resources) in [
+            ("contoso", vec![writer("other")]),
+            ("fabrikam", vec![writer("fabrikam"), writer("extra")]),
+            (
+                "adatum",
+                vec![writer("adatum"), writer("adatum").to_ascii_uppercase()],
+            ),
+        ] {
+            let profile = profile(name);
+            let payload = Payload::Create {
+                name: name.into(),
+                max_vectors: Some(1000),
+                writer_profile: sha256_hex(profile.as_bytes()),
+                initialization: sha256_hex(INIT.as_bytes()),
+                resources,
+                secret_versions: vec!["archive-sas@3".into()],
+                archive_target: None,
+            };
+            let error = w
+                .ops
+                .accept(
+                    "admin",
+                    name,
+                    &payload,
+                    &[profile.into_bytes(), INIT.as_bytes().to_vec()],
+                    NOW,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "profile_resource_mismatch");
+            assert_eq!(w.memory.raw(CONTROL).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn a_legacy_mismatched_inventory_is_still_blocked_before_dispatch() {
+        let w = world();
+        let id = w.submit("legacy", "contoso");
+        let mut intent = w.ops.load(&id).unwrap().intent;
+        if let Payload::Create { resources, .. } = &mut intent.payload {
+            *resources = vec![writer("other")];
+        } else {
+            panic!("expected create");
+        }
+        let path = format!("{PREFIX}/operations/{id}/intent.json");
+        w.memory
+            .set_raw(&path, &serde_json::to_vec(&intent).unwrap());
         let before = w.memory.raw(CONTROL).unwrap();
         let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
             panic!("a mismatched profile must be refused before the ARM adapter")
         };
-        for id in [&different, &extra, &duplicate] {
-            let result = work(&w.objects, &w.ops, &full(), &adapter, Some(id), "worker-1")
-                .unwrap()
-                .unwrap();
-            refused(&result, Outcome::Blocked, "profile_resource_mismatch");
-            assert!(w.journal_object(id).is_none());
-            assert_eq!(w.memory.raw(CONTROL).unwrap(), before);
-        }
+        let result = work(&w.objects, &w.ops, &full(), &adapter, Some(&id), "worker-1")
+            .unwrap()
+            .unwrap();
+        refused(&result, Outcome::Blocked, "profile_resource_mismatch");
+        assert!(w.journal_object(&id).is_none());
+        assert_eq!(w.memory.raw(CONTROL).unwrap(), before);
     }
 
     #[test]
@@ -796,6 +1189,100 @@ mod tests {
         assert!(w.journal_object(&id).is_none());
     }
 
+    /// Forwards the wrapped adapter's capability; any port call panics.
+    struct NoPort(Box<dyn Arm>);
+
+    impl Arm for NoPort {
+        fn dispatches_new_creates(&self) -> bool {
+            self.0.dispatches_new_creates()
+        }
+        fn dispatches_new_updates(&self) -> bool {
+            self.0.dispatches_new_updates()
+        }
+        fn dispatches_new_deletes(&self) -> bool {
+            self.0.dispatches_new_deletes()
+        }
+        fn dispatches_new_stops(&self) -> bool {
+            self.0.dispatches_new_stops()
+        }
+        fn begin(&self, _: &Call) -> Result<String, ArmError> {
+            panic!("no create may be dispatched")
+        }
+        fn poll(&self, _: &str) -> Result<Poll, ArmError> {
+            panic!("nothing may be polled")
+        }
+        fn read(&self, _: &str) -> Result<Option<Observed>, ArmError> {
+            panic!("nothing may be read")
+        }
+    }
+
+    /// Past every gate, the production adapter's own capability blocks an
+    /// unclaimed create before the claim and any port call: the journal and
+    /// the reservation stay untouched and the operation stays selectable.
+    #[test]
+    fn the_production_adapter_blocks_a_new_create_before_the_claim() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let control = w.memory.raw(CONTROL).unwrap();
+        let built = Cell::new(0);
+        let production = production_arm(None);
+        let wrapped = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            built.set(built.get() + 1);
+            Ok(Box::new(NoPort(production(bodies)?)))
+        };
+        for _ in 0..2 {
+            let done = work(&w.objects, &w.ops, &full(), &wrapped, None, "worker-1")
+                .unwrap()
+                .unwrap();
+            refused(&done, Outcome::Blocked, "create_primitive_unproven");
+            let message = &done.error.as_ref().unwrap().message;
+            assert!(message.ends_with("; nothing was claimed"), "{message}");
+            assert_eq!(done.intent.operation_id, id);
+            assert!(w.journal_object(&id).is_none());
+            assert_eq!(w.memory.raw(CONTROL).unwrap(), control);
+        }
+        assert_eq!(built.get(), 2);
+        // Earlier gates keep their order and codes ahead of it.
+        let done = work(
+            &w.objects,
+            &w.ops,
+            &Proofs::default(),
+            &wrapped,
+            None,
+            "worker-1",
+        )
+        .unwrap()
+        .unwrap();
+        refused(&done, Outcome::Blocked, "qualification_missing");
+        // A claim without a journaled step has nothing to resume: still
+        // blocked, unchanged, and reported as no new claim (this attempt's
+        // own claim stands); another attempt is still fenced first.
+        w.ops.claim(&id, "worker-1", None).unwrap();
+        let journal = w.journal_object(&id);
+        let done = work(&w.objects, &w.ops, &full(), &wrapped, Some(&id), "worker-1")
+            .unwrap()
+            .unwrap();
+        refused(&done, Outcome::Blocked, "create_primitive_unproven");
+        let message = &done.error.as_ref().unwrap().message;
+        assert!(
+            message.ends_with("; no new claim was made; this attempt's existing claim stands")
+                && !message.contains("nothing was claimed"),
+            "{message}"
+        );
+        assert_eq!(w.journal_object(&id), journal);
+        assert_eq!(
+            w.ops.journal(&id).unwrap().attempt.as_deref(),
+            Some("worker-1")
+        );
+        assert_eq!(built.get(), 3);
+        let done = work(&w.objects, &w.ops, &full(), &wrapped, Some(&id), "worker-2")
+            .unwrap()
+            .unwrap();
+        refused(&done, Outcome::Blocked, "actuator_fence_unproven");
+        assert_eq!(built.get(), 3);
+        assert_eq!(w.memory.raw(CONTROL).unwrap(), control);
+    }
+
     #[test]
     fn production_refuses_through_the_cli_core_before_the_claim() {
         let w = world();
@@ -835,7 +1322,7 @@ mod tests {
         let idle = world();
         let result =
             admin::run(&idle.deployments(), &idle.store, None, command(None), NOW).unwrap();
-        assert_eq!(result, json!({"outcome": "idle"}));
+        assert_eq!(result, json!({"outcome": "idle", "releases_recovered": []}));
     }
 
     #[test]
@@ -854,6 +1341,7 @@ mod tests {
             &adapter,
             None,
             "worker-1",
+            NOW,
         )
         .unwrap();
         assert_eq!(result["outcome"], "provisioned");
@@ -872,8 +1360,16 @@ mod tests {
         let w = world();
         w.submit("a", "fabrikam");
         arm.script(Begin::Unknown);
-        let error =
-            admin::work(&w.deployments(), None, &full(), &adapter, None, "worker-1").unwrap_err();
+        let error = admin::work(
+            &w.deployments(),
+            None,
+            &full(),
+            &adapter,
+            None,
+            "worker-1",
+            NOW,
+        )
+        .unwrap_err();
         assert_eq!(error.code, "cloud_outcome_unknown");
         assert!(
             error
@@ -941,10 +1437,463 @@ mod tests {
         assert_eq!(arm.calls(), 0);
     }
 
+    // ------------------------------------------ ITEM-024: release sweep
+
+    fn cli_work() -> admin::Command {
+        admin::Command::Work {
+            operation: None,
+            attempt: "worker-1".into(),
+            client_id: None,
+        }
+    }
+
+    /// Cancels `id` through the CLI with its current tokens.
+    fn cancel(w: &World, id: &str, key: &str) -> Result<Value, ApiError> {
+        let status = admin::Command::Status {
+            operation: id.to_owned(),
+        };
+        let status = admin::run(&w.deployments(), &w.store, None, status, NOW).unwrap();
+        let operation = &status["operation"];
+        let cancel = admin::Command::Act {
+            operation: id.to_owned(),
+            verb: "cancel".into(),
+            request: json!({
+                "idempotency_key": key,
+                "expected_operation_generation": operation["operation_generation"],
+                "expected_lifecycle_generation": operation["lifecycle_generation"],
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        admin::run(&w.deployments(), &w.store, None, cancel, NOW)
+    }
+
+    /// Cancels `id`, sealing it, but the release after the seal is refused:
+    /// the reservation stays held with the cancellation requested.
+    fn lose_release(w: &World, id: &str) -> String {
+        w.memory.fault(Op::Put, CONTROL, Fault::Refuse, 1, 1);
+        assert!(cancel(w, id, "lost").is_err());
+        let intent = w.ops.load(id).unwrap().intent;
+        assert!(matches!(
+            w.ops.terminal(id).unwrap(),
+            Some(Terminal {
+                outcome: TerminalOutcome::Cancelled,
+                ..
+            })
+        ));
+        assert!(matches!(
+            slot(w, &intent.tenant_id).slot,
+            Slot::Reserved { cancellation_requested: true, receipt: None, ref operation_id, .. }
+                if *operation_id == id
+        ));
+        intent.tenant_id
+    }
+
+    fn slot(w: &World, tenant: &str) -> crate::server::control_state::Lifecycle {
+        w.objects
+            .read()
+            .unwrap()
+            .0
+            .lifecycle(tenant)
+            .unwrap()
+            .clone()
+    }
+
+    fn terminal_object(w: &World, id: &str) -> Vec<u8> {
+        w.memory
+            .raw(&format!("{PREFIX}/operations/{id}/terminal.json"))
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn released_by(w: &World, tenant: &str, id: &str) {
+        let terminal = sha256_hex(&terminal_object(w, id));
+        assert!(
+            matches!(
+                &slot(w, tenant).slot,
+                Slot::Released { operation_id, terminal_digest }
+                    if operation_id == id && *terminal_digest == terminal
+            ),
+            "{:?}",
+            slot(w, tenant)
+        );
+    }
+
+    #[test]
+    fn the_worker_releases_a_sealed_cancellation_whose_release_failed() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        let generation = slot(&w, &tenant).generation;
+        let terminal = terminal_object(&w, &id);
+        let log = audit::Log::open(w.directory.path()).unwrap();
+        // Each `run` opens fresh stores, as a restarted worker does.
+        let result = admin::run(&w.deployments(), &w.store, Some(&log), cli_work(), NOW).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "outcome": "idle",
+                "releases_recovered": [{"operation_id": id, "audit_recorded": true}],
+            })
+        );
+        released_by(&w, &tenant, &id);
+        // The seal, its operation and the lifecycle generation are kept.
+        assert_eq!(terminal_object(&w, &id), terminal);
+        assert_eq!(slot(&w, &tenant).generation, generation);
+        let events = log.tail(10).unwrap();
+        let event = events
+            .iter()
+            .find(|e| e["event"] == "tenant_deployment_release_recovered")
+            .unwrap();
+        assert_eq!(event["operation_id"], id.as_str());
+        assert_eq!(event["tenant_id"], tenant.as_str());
+        assert_eq!(event["attempt"], "worker-1");
+        // Repeated: nothing is left to release, and nothing is written.
+        let control = w.memory.raw(CONTROL).unwrap();
+        let again = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap();
+        assert_eq!(again, json!({"outcome": "idle", "releases_recovered": []}));
+        assert_eq!(w.memory.raw(CONTROL).unwrap(), control);
+        // Released: a fresh cancel is ended, and the status says so.
+        assert_eq!(
+            cancel(&w, &id, "late").unwrap_err().code,
+            "operation_terminal"
+        );
+        let status = admin::Command::Status {
+            operation: id.clone(),
+        };
+        let status = admin::run(&w.deployments(), &w.store, None, status, NOW).unwrap();
+        assert_eq!(status["operation"]["phase"], "cancelled");
+        assert_eq!(status["operation"]["observed"]["reserved"], false);
+        assert_eq!(status["operation"]["observed"]["release_pending"], false);
+    }
+
+    #[test]
+    fn an_unknown_release_write_is_resolved_by_readback_never_masked() {
+        // Applied, then an unknown result: the readback confirms it.
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        w.memory.fault(Op::Put, CONTROL, Fault::After, 0, 1);
+        let result = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap();
+        assert_eq!(result["releases_recovered"][0]["operation_id"], id.as_str());
+        released_by(&w, &tenant, &id);
+
+        // Not applied, unknown result: an error naming the operation; the
+        // slot stays held, nothing is attempted, and a later run finishes.
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        let other = w.submit("b", "fabrikam");
+        w.memory.fault(Op::Put, CONTROL, Fault::Before, 0, 1);
+        let error = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap_err();
+        assert_eq!(error.code, "operation_indeterminate");
+        assert!(
+            error.message.ends_with(&format!(
+                "; the release of sealed cancellation {id} is unconfirmed; no operation was attempted"
+            )),
+            "{}",
+            error.message
+        );
+        assert!(matches!(
+            slot(&w, &tenant).slot,
+            Slot::Reserved {
+                cancellation_requested: true,
+                ..
+            }
+        ));
+        assert!(w.journal_object(&other).is_none());
+        let result = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap_err();
+        // Released this time; then the production gates refuse `other`.
+        assert_eq!(result.code, "qualification_missing");
+        assert!(
+            result.message.contains(&format!(
+                "operation {other}, attempt worker-1, outcome blocked"
+            )),
+            "{}",
+            result.message
+        );
+        assert!(
+            result
+                .message
+                .contains(&format!("\"operation_id\":\"{id}\"")),
+            "{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("\"audit_recorded\":false"),
+            "{}",
+            result.message
+        );
+        released_by(&w, &tenant, &id);
+    }
+
+    #[test]
+    fn a_partial_sweep_failure_reports_the_previously_recovered_operation() {
+        let w = world();
+        let first = w.submit("a", "contoso");
+        let first_tenant = lose_release(&w, &first);
+        let second = w.submit("b", "fabrikam");
+        let second_tenant = lose_release(&w, &second);
+        let (snapshot, _) = w.objects.read().unwrap();
+        let ids: Vec<_> = snapshot
+            .lifecycles()
+            .iter()
+            .filter_map(|entry| match &entry.slot {
+                Slot::Reserved { operation_id, .. } => Some(operation_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        w.memory.fault(Op::Put, CONTROL, Fault::Refuse, 1, 1);
+        let error = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains(&format!("\"operation_id\":\"{}\"", ids[0])),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("\"audit_recorded\":false"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(&ids[1]), "{}", error.message);
+        assert!(
+            error.message.ends_with("; no operation was attempted"),
+            "{}",
+            error.message
+        );
+        if ids[0] == first {
+            released_by(&w, &first_tenant, &first);
+        } else {
+            released_by(&w, &second_tenant, &second);
+        }
+    }
+
+    #[test]
+    fn a_release_another_writer_won_is_not_redone_or_masked() {
+        // Another releaser wins between the read and the write: the CAS
+        // loses, and the readback confirms the release it wanted.
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        let intent = w.ops.load(&id).unwrap().intent;
+        let memory = w.memory.clone();
+        let raced = intent.clone();
+        w.memory.hook(Op::Put, CONTROL, move || {
+            let objects = Objects::new(memory.clone(), CONTROL);
+            Operations::new(memory, PREFIX)
+                .release(&objects, &raced, NOW)
+                .unwrap();
+        });
+        let result = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap();
+        assert_eq!(result["outcome"], "idle");
+        released_by(&w, &tenant, &id);
+
+        // ... and the tenant is reserved again by another operation before
+        // the sweep writes: that reservation is never released.
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        let intent = w.ops.load(&id).unwrap().intent;
+        let other = "b".repeat(32);
+        let memory = w.memory.clone();
+        let (raced, next) = (intent.clone(), other.clone());
+        w.memory.hook(Op::Put, CONTROL, move || {
+            let objects = Objects::new(memory.clone(), CONTROL);
+            Operations::new(memory, PREFIX)
+                .release(&objects, &raced, NOW)
+                .unwrap();
+            objects
+                .update(NOW, |current| {
+                    current.reserve(&raced.tenant_id, &next, Kind::Create, &"c".repeat(64))
+                })
+                .unwrap();
+        });
+        let generation = slot(&w, &tenant).generation;
+        let result = admin::run(&w.deployments(), &w.store, None, cli_work(), NOW).unwrap();
+        assert_eq!(result, json!({"outcome": "idle", "releases_recovered": []}));
+        let entry = slot(&w, &tenant);
+        assert_eq!(entry.generation, generation + 1);
+        assert!(matches!(
+            entry.slot,
+            Slot::Reserved { ref operation_id, cancellation_requested: false, receipt: None, .. }
+                if *operation_id == other
+        ));
+    }
+
+    #[test]
+    fn the_sweep_releases_only_sealed_cancellations_then_the_worker_runs() {
+        let w = world();
+        let lost = w.submit("a", "contoso");
+        let lost_tenant = lose_release(&w, &lost);
+        // Cancellation requested but not sealed: not the sweep's to end.
+        let unsealed = w.submit("b", "fabrikam");
+        let unsealed_intent = w.ops.load(&unsealed).unwrap().intent;
+        request_cancel(&w.ops, &w.objects, &unsealed_intent, NOW).unwrap();
+        let unsealed_slot = slot(&w, &unsealed_intent.tenant_id);
+        // Uncancelled: provisioned by the same invocation, after the sweep.
+        let live = w.submit("c", "northwind");
+        let live_tenant = w.ops.load(&live).unwrap().intent.tenant_id;
+        let arm = FakeArm::default();
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            Ok(Box::new(arm.clone()))
+        };
+        let result = admin::work(
+            &w.deployments(),
+            None,
+            &full(),
+            &adapter,
+            None,
+            "worker-1",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(result["outcome"], "provisioned");
+        assert_eq!(result["operation_id"], live.as_str());
+        assert_eq!(
+            result["releases_recovered"],
+            json!([{"operation_id": lost, "audit_recorded": false}])
+        );
+        released_by(&w, &lost_tenant, &lost);
+        assert_eq!(slot(&w, &unsealed_intent.tenant_id), unsealed_slot);
+        assert!(w.ops.terminal(&unsealed).unwrap().is_none());
+        assert!(matches!(
+            slot(&w, &live_tenant).slot,
+            Slot::Reserved {
+                cancellation_requested: false,
+                receipt: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_sealed_record_fails_the_sweep_closed() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let tenant = lose_release(&w, &id);
+        let other = w.submit("b", "fabrikam");
+        let arm = FakeArm::default();
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            Ok(Box::new(arm.clone()))
+        };
+        let work = || {
+            admin::work(
+                &w.deployments(),
+                None,
+                &full(),
+                &adapter,
+                None,
+                "worker-1",
+                NOW,
+            )
+        };
+        w.memory
+            .fault(Op::Get, "terminal.json", Fault::Refuse, 0, 1);
+        let error = work().unwrap_err();
+        assert_eq!(error.code, "operation_store_unavailable");
+        assert!(error.message.contains(&id), "{}", error.message);
+        assert!(
+            error.message.ends_with("; no operation was attempted"),
+            "{}",
+            error.message
+        );
+        let name = format!("{PREFIX}/operations/{id}/terminal.json");
+        let sealed = w.memory.raw(&name).unwrap();
+        w.memory.set_raw(&name, b"{");
+        assert!(work().is_err());
+        assert!(matches!(
+            slot(&w, &tenant).slot,
+            Slot::Reserved {
+                cancellation_requested: true,
+                ..
+            }
+        ));
+        assert!(w.journal_object(&other).is_none());
+        assert_eq!(arm.calls(), 0);
+        // Restored: the next run releases it and then provisions `other`.
+        w.memory.set_raw(&name, &sealed);
+        let result = work().unwrap();
+        assert_eq!(result["operation_id"], other.as_str());
+        released_by(&w, &tenant, &id);
+    }
+
     #[test]
     fn attempt_ids_are_fresh_and_bounded() {
-        let (a, b) = (attempt_id().unwrap(), attempt_id().unwrap());
+        let none = |_: &str| None;
+        let (a, b) = (
+            attempt_id_from(none).unwrap(),
+            attempt_id_from(none).unwrap(),
+        );
         assert_ne!(a, b);
         assert!(a.starts_with("worker-") && is_hex(&a["worker-".len()..], 32));
+    }
+
+    /// The ACA execution label is appended only for a well-formed
+    /// `<job>-<suffix>` pair; it stays within the claim's 128-character
+    /// bound, and every other shape yields the plain random ID.
+    #[test]
+    fn attempt_ids_label_only_well_formed_aca_executions() {
+        let env = |job: &'static str, execution: &'static str| {
+            move |name: &str| match name {
+                "CONTAINER_APP_JOB_NAME" => Some(job.to_owned()),
+                "CONTAINER_APP_JOB_EXECUTION_NAME" => Some(execution.to_owned()),
+                _ => None,
+            }
+        };
+        let labelled = attempt_id_from(env("vlite-worker", "vlite-worker-abc12")).unwrap();
+        let (random, label) = labelled.split_once('@').unwrap();
+        assert!(random.starts_with("worker-") && is_hex(&random["worker-".len()..], 32));
+        assert_eq!(label, "aca-execution:vlite-worker-abc12");
+        let (job, suffix) = ("a".repeat(32), "0".repeat(32));
+        let longest = format!("{job}-{suffix}");
+        let lookup = |name: &str| match name {
+            "CONTAINER_APP_JOB_NAME" => Some(job.clone()),
+            "CONTAINER_APP_JOB_EXECUTION_NAME" => Some(longest.clone()),
+            _ => None,
+        };
+        let id = attempt_id_from(lookup).unwrap();
+        assert!(id.ends_with(&longest) && id.len() <= 128, "{}", id.len());
+        for (job, execution) in [
+            ("vlite-worker", "other-job-abc12"),
+            ("vlite-worker", "vlite-worker"),
+            ("vlite-worker", "vlite-worker-"),
+            ("vlite-worker", "vlite-worker-ABC12"),
+            ("vlite-worker", "vlite-worker-ab-12"),
+            ("vlite-worker", "vlite-worker-a\nb"),
+            ("Bad_Name", "Bad_Name-abc12"),
+            ("9job", "9job-abc12"),
+            ("", "-abc12"),
+        ] {
+            let id = attempt_id_from(env(job, execution)).unwrap();
+            assert!(!id.contains('@'), "{job:?} {execution:?}: {id}");
+        }
+        let half = |name: &str| (name == "CONTAINER_APP_JOB_NAME").then(|| "vlite-worker".into());
+        assert!(!attempt_id_from(half).unwrap().contains('@'));
+    }
+
+    /// A labelled attempt is still just an attempt: a different labelled
+    /// attempt, even naming the same execution, is refused takeover.
+    #[test]
+    fn labelled_attempts_never_prove_a_holder_stopped() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let env = |name: &str| match name {
+            "CONTAINER_APP_JOB_NAME" => Some("vlite-worker".to_owned()),
+            "CONTAINER_APP_JOB_EXECUTION_NAME" => Some("vlite-worker-abc12".to_owned()),
+            _ => None,
+        };
+        let (holder, next) = (attempt_id_from(env).unwrap(), attempt_id_from(env).unwrap());
+        w.ops.claim(&id, &holder, None).unwrap();
+        let arm = FakeArm::default();
+        let done = w.work(&full(), &arm, Some(&id), &next).unwrap().unwrap();
+        assert_eq!(done.outcome, Outcome::Blocked);
+        let error = done.error.unwrap();
+        assert_eq!(error.code, "actuator_fence_unproven");
+        assert!(error.message.contains(&holder));
+        assert_eq!(w.ops.journal(&id).unwrap().attempt, Some(holder));
+        assert_eq!(arm.calls(), 0);
     }
 }

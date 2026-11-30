@@ -38,14 +38,21 @@
 //!   route with the reader endpoint, and removes a reader by unpublishing
 //!   the endpoint before stopping the app. The route stays writer-only and
 //!   the writer is never touched. [`Profile::reader`] is the offline reader
-//!   profile contract: no environment storage, volume or mount, so a reader
-//!   never mounts writer (or any) storage. Every proof (pin scope,
+//!   profile contract: no environment storage, and no volume or mount but
+//!   the owned app's exact reader layout of the delivery slice
+//!   ([`reader_delivery`]: one replica-local EmptyDir and one generation of
+//!   existing ACA secret file projections), so a reader never mounts writer
+//!   (or any shared) storage; readback refuses any other live or
+//!   active-revision storage ([`storage_drift`]). No source materializes
+//!   those secrets, so the production adapter refuses such a body
+//!   (`reader_secret_source_unproven`). Every proof (pin scope,
 //!   observation, stop) exists only in tests: production refuses (ITEM-008,
 //!   OD-002, OD-005).
 use super::guard::{self, Guards};
 use super::*;
 use crate::server::cloud_backup::{Pin, PinKind, Sets};
 use crate::server::unique_json::UniqueJson;
+use std::time::Duration;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
@@ -144,12 +151,64 @@ pub(super) struct Observed {
     pub(super) config_digest: String,
     pub(super) succeeded: bool,
     pub(super) revisions: Revisions,
+    /// EPIC-005 ITEM-012: the live resource or one of its active revisions
+    /// declares `volumes` or `volumeMounts` (any depth or letter case) other
+    /// than exactly its desired body's ([`storage_drift`]; any at all for an
+    /// unmapped resource). `config_digest` compares only what the profile
+    /// states, so it cannot see a volume added out of band; a reader
+    /// operation refuses on this. ha-reader-identity-contract: also set
+    /// when the live resource declares a managed identity other than the one
+    /// its desired body states ([`identity_drift`]).
+    pub(super) mounts: bool,
 }
 
 /// The ARM effects port. [`super::arm::ArmClient`] implements it; the worker
 /// builds one only past every gate (OD-002, OD-006,
 /// [`super::worker::production_arm`]).
 pub(super) trait Arm {
+    /// Whether this adapter may dispatch a new create ([`Verb::Put`] for a
+    /// resource with no journaled step). Every adapter must declare it; there
+    /// is no default. An adapter that cannot (as [`super::arm::ArmClient`])
+    /// returns false: the worker then refuses before claiming an operation
+    /// with no step, and [`Driver`] refuses a resource's new create before
+    /// its pre-read, record or dispatch. Journaled creates (persisted
+    /// handles) are resumed either way, and [`Arm::begin`] still refuses
+    /// whatever the adapter cannot do.
+    fn dispatches_new_creates(&self) -> bool;
+    /// Whether this adapter may dispatch a new update ([`Verb::Update`]
+    /// with no journaled step for its action). Every adapter must declare
+    /// it; there is no default. It requires a server-enforced conditional
+    /// update (an If-Match/ETag fence binding the owner check to the
+    /// write): without one, a replacement between the pre-read and the PUT
+    /// is overwritten and tagged ours, and readback cannot tell. An adapter
+    /// that lacks it (as [`super::arm::ArmClient`]) returns false: the
+    /// reader worker then refuses a pristine update change before its claim,
+    /// and [`Driver`] refuses a new update before its pre-read, withdrawal,
+    /// record or dispatch. Journaled updates (persisted handles, uncertain
+    /// steps) are resumed either way.
+    fn dispatches_new_updates(&self) -> bool;
+    /// Whether this adapter may dispatch a new delete ([`Verb::Delete`]
+    /// with no journaled step for its action). Every adapter must declare
+    /// it; there is no default. It requires a server-enforced ownership
+    /// fence binding the owner check to the DELETE: without one, a
+    /// replacement between the owner-check read and the DELETE is deleted.
+    /// An adapter that lacks it (as [`super::arm::ArmClient`]) returns
+    /// false: [`Driver`] then refuses a needed new delete
+    /// (`delete_fence_unproven`) before recording it. An absent resource
+    /// still settles by readback, and journaled deletes (persisted
+    /// handles, uncertain steps) are resumed either way, never redispatched.
+    fn dispatches_new_deletes(&self) -> bool;
+    /// Whether this adapter may dispatch a new stop ([`Verb::Stop`] with
+    /// no journaled step for its action). Every adapter must declare it;
+    /// there is no default. As for a delete, it requires a server-enforced
+    /// ownership fence binding the owner check to the revision
+    /// deactivations. An adapter that lacks it (as
+    /// [`super::arm::ArmClient`]) returns false: [`Driver`] then refuses a
+    /// needed new stop (`stop_fence_unproven`) before the route removal or
+    /// unpublish that precedes it and before recording it. An absent or
+    /// already-stopped app still settles by readback when no step was ever
+    /// recorded for it, and journaled stops are resumed either way.
+    fn dispatches_new_stops(&self) -> bool;
     /// Starts `call`. `Ok` is a handle [`Arm::poll`] can watch; it may name
     /// an effect the platform never accepted (an outcome unknown when the
     /// request was sent), whose poll then never reports `Succeeded` on its
@@ -270,26 +329,100 @@ impl Profile {
     /// (OD-006). A resolved profile still provisions nothing without every
     /// [`preflight`] proof.
     pub(super) fn resolve(loaded: &Loaded) -> Result<Self, ApiError> {
-        let Payload::Create { writer_profile, .. } = &loaded.intent.payload else {
+        let Payload::Create {
+            writer_profile,
+            resources,
+            ..
+        } = &loaded.intent.payload
+        else {
             return Err(conflict(
                 "profile_unsupported",
                 "no approved deployment profile schema exists for this operation kind yet (OD-006); nothing is provisioned",
             ));
         };
         // `load` verified every retained content, so it is present there.
-        let bytes = loaded.contents.get(writer_profile).ok_or_else(input_unavailable)?;
+        let bytes = loaded
+            .contents
+            .get(writer_profile)
+            .ok_or_else(input_unavailable)?;
         if sha256_hex(bytes) != *writer_profile {
             return Err(input_unavailable());
         }
         let profile = Self::parse(bytes)?;
+        profile.validate_inventory(resources)?;
         if profile.seed_configuration.is_some() {
             profile.seed_config(loaded)?;
         }
         Ok(profile)
     }
 
+    /// Validates a create's complete offline profile contract before any
+    /// submitted content is retained.
+    pub(super) fn validate_submission(
+        payload: &Payload,
+        profile_bytes: &[u8],
+        initialization_bytes: &[u8],
+    ) -> Result<(), ApiError> {
+        let Payload::Create {
+            writer_profile,
+            initialization,
+            resources,
+            secret_versions,
+            ..
+        } = payload
+        else {
+            return Err(conflict(
+                "profile_unsupported",
+                "no approved deployment profile schema exists for this operation kind yet (OD-006); nothing is provisioned",
+            ));
+        };
+        if sha256_hex(profile_bytes) != *writer_profile
+            || sha256_hex(initialization_bytes) != *initialization
+        {
+            return Err(input_unavailable());
+        }
+        let profile = Self::parse(profile_bytes)?;
+        profile.validate_inventory(resources)?;
+        if profile.seed_configuration.is_some() {
+            profile.seed_config_from(secret_versions, initialization_bytes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
-        let value = writer_input(bytes)?;
+        Self::build(writer_input(bytes)?)
+    }
+
+    /// The reader delivery slice: [`Self::parse`] for a reader profile. The
+    /// writer screen ([`secret`]) runs on every body except the
+    /// `properties.template.volumes` of one that declares exactly the reader
+    /// layout ([`reader_delivery`]), whose secret projection list names
+    /// existing ACA secrets by generation and carries no value. Any other
+    /// declaration is refused here or by [`Self::reader`]. The retained
+    /// value (and so every digest) is kept exactly as given.
+    pub(super) fn parse_reader(bytes: &[u8]) -> Result<Self, ApiError> {
+        let value = unique(bytes)?;
+        let mut screened = value.clone();
+        if let Some(entries) = screened.get_mut("resources").and_then(Value::as_array_mut) {
+            for body in entries.iter_mut().filter_map(|entry| entry.get_mut("body")) {
+                if reader_delivery(body)?.is_some() {
+                    // `reader_delivery` proved this exact path is an object.
+                    if let Some(template) = body
+                        .pointer_mut("/properties/template")
+                        .and_then(Value::as_object_mut)
+                    {
+                        template.remove("volumes");
+                    }
+                }
+            }
+        }
+        if secret(&screened) {
+            return Err(secret_material());
+        }
+        Self::build(value)
+    }
+
+    fn build(value: Value) -> Result<Self, ApiError> {
         let Ok(Document {
             resources: entries,
             seed_configuration,
@@ -373,13 +506,17 @@ impl Profile {
 
     /// EPIC-005 ITEM-012 (offline contract): the one container app a
     /// reader profile owns. Otherwise the profile may only verify container
-    /// apps and managed environments: it names no environment storage and
-    /// no body declares `volumes` or `volumeMounts` (anywhere, in any
-    /// letter case), so a reader mounts no storage at all, writer or
-    /// otherwise, until a qualified isolation boundary exists. Isolation is
-    /// never inferred from a name. This only adds refusals: a reader profile
-    /// still needs every [`preflight`] proof, and [`Profile::resolve`] still
-    /// refuses reader operations (`profile_unsupported`).
+    /// apps and managed environments: it names no environment storage, and
+    /// no body but the owned app's declares `volumes` or `volumeMounts`
+    /// (anywhere, in any letter case). The owned app declares either none or
+    /// exactly the reader layout of the delivery slice ([`reader_delivery`]:
+    /// one replica-local EmptyDir and one generation of existing ACA secret
+    /// file projections), so a reader never mounts writer (or any shared)
+    /// storage. A declaration is not qualified isolation and proves nothing
+    /// about the secrets' contents. Isolation is never inferred from a name.
+    /// This only adds refusals: a reader profile still needs every
+    /// [`preflight`] proof, and [`Profile::resolve`] still refuses reader
+    /// operations (`profile_unsupported`).
     pub(super) fn reader(&self) -> Result<&Desired, ApiError> {
         if self.seed_configuration.is_some() {
             return Err(reader_invalid(
@@ -404,19 +541,22 @@ impl Profile {
                 }
             }
         }
-        if self.bodies.values().any(mounts) {
-            return Err(reader_invalid(
-                "a reader profile must not declare volumes or volume mounts",
-            ));
-        }
         let mut owned = self
             .resources
             .iter()
             .filter(|d| d.ownership == Ownership::Owned);
-        match (owned.next(), owned.next()) {
-            (Some(reader), None) if reader.app => Ok(reader),
-            _ => Err(reader_invalid("a reader profile owns exactly one app")),
+        let reader = match (owned.next(), owned.next()) {
+            (Some(reader), None) if reader.app => reader,
+            _ => return Err(reader_invalid("a reader profile owns exactly one app")),
+        };
+        for (id, body) in &self.bodies {
+            if id == &reader.resource {
+                reader_delivery(body)?;
+            } else if mounts(body) {
+                return Err(reader_invalid(DELIVERY));
+            }
         }
+        Ok(reader)
     }
 
     fn reader_for(&self, min: u32, max: u32) -> Result<&Desired, ApiError> {
@@ -449,23 +589,52 @@ impl Profile {
         else {
             return Err(invalid("seed configuration requires a create intent"));
         };
-        let config = self.seed_configuration.as_ref().ok_or_else(|| {
-            seed::unsupported("writer profile does not specify a seed configuration")
-        })?;
-        let encryption = config.encryption();
-        if let seed::Encryption::SecretReference(reference) = &encryption
-            && secret_versions.iter().filter(|item| *item == reference).count() != 1
-        {
-            return Err(seed::unsupported(
-                "seed encryption secret version must occur once in the create intent",
-            ));
-        }
         let manifest = loaded
             .contents
             .get(initialization)
             .filter(|bytes| sha256_hex(bytes) == *initialization)
             .ok_or_else(input_unavailable)?;
+        self.seed_config_from(secret_versions, manifest)
+    }
+
+    fn seed_config_from(
+        &self,
+        secret_versions: &[String],
+        manifest: &[u8],
+    ) -> Result<seed::SeedConfig, ApiError> {
+        let config = self.seed_configuration.as_ref().ok_or_else(|| {
+            seed::unsupported("writer profile does not specify a seed configuration")
+        })?;
+        let encryption = config.encryption();
+        if let seed::Encryption::SecretReference(reference) = &encryption
+            && secret_versions
+                .iter()
+                .filter(|item| *item == reference)
+                .count()
+                != 1
+        {
+            return Err(seed::unsupported(
+                "seed encryption secret version must occur once in the create intent",
+            ));
+        }
         seed::SeedConfig::new(config.dimensions, encryption, manifest)
+    }
+
+    fn validate_inventory(&self, resources: &[String]) -> Result<(), ApiError> {
+        let accepted: std::collections::BTreeSet<_> =
+            resources.iter().map(|id| id.to_ascii_lowercase()).collect();
+        let planned: std::collections::BTreeSet<_> = self
+            .resources
+            .iter()
+            .map(|desired| desired.resource.to_ascii_lowercase())
+            .collect();
+        if accepted.len() != resources.len() || accepted != planned {
+            return Err(conflict(
+                "profile_resource_mismatch",
+                "the writer profile does not match the accepted resource inventory",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -478,7 +647,6 @@ impl Profile {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn resources(&self) -> &[Desired] {
         &self.resources
     }
@@ -521,9 +689,23 @@ fn reader_invalid(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "reader_profile_invalid", message)
 }
 
+/// ITEM-012 readback for a reader operation: the resource as read now
+/// declares exactly the storage its desired body does, live and on every
+/// active revision ([`Observed::mounts`]), and, for an app, its whole
+/// revision inventory was read. Never applied to writer operations.
+fn storage_free(found: &Observed) -> Result<(), ApiError> {
+    if found.mounts || found.revisions == Revisions::Incomplete {
+        return Err(conflict(
+            "reader_storage_unproven",
+            "a reader operation's live resource declares volumes, volume mounts or a managed identity other than its desired body's, or its revisions could not all be read",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a body declares a volume or a volume mount anywhere, in any
 /// letter case (ITEM-012).
-fn mounts(value: &Value) -> bool {
+pub(super) fn mounts(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
             key.eq_ignore_ascii_case("volumes")
@@ -533,6 +715,329 @@ fn mounts(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(mounts),
         _ => false,
     }
+}
+
+/// Every `volumes` or `volumeMounts` declaration in `value` (any depth or
+/// letter case), by its exact JSON pointer, with object members that are
+/// `null` dropped inside each declared value (ARM echoes unset members as
+/// `null`). A declaration that is itself `null` is kept.
+fn declarations(value: &Value) -> BTreeMap<String, Value> {
+    fn strip(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), strip(v)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    fn walk(value: &Value, path: &str, out: &mut BTreeMap<String, Value>) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let at = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    if key.eq_ignore_ascii_case("volumes")
+                        || key.eq_ignore_ascii_case("volumeMounts")
+                    {
+                        out.insert(at, strip(value));
+                    } else {
+                        walk(value, &at, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}/{index}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(value, "", &mut out);
+    out
+}
+
+/// Whether a body declares an ACA Secret volume anywhere: inside any
+/// `volumes` declaration (any depth or letter case), an object whose
+/// `storageType` is `Secret` or that carries a `secrets` list, in any
+/// letter case. Well-formed or not, so a malformed reader delivery is
+/// still seen as one (the reader delivery slice).
+pub(super) fn secret_volume(body: &Value) -> bool {
+    fn secret(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("secrets")
+                    || (key.eq_ignore_ascii_case("storageType")
+                        && value
+                            .as_str()
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("Secret")))
+                    || secret(value)
+            }),
+            Value::Array(items) => items.iter().any(secret),
+            _ => false,
+        }
+    }
+    declarations(body).values().any(secret)
+}
+
+/// The reader delivery slice: whether `found` (a live resource or one of
+/// its listed revisions) declares storage other than exactly `desired`'s
+/// (none for an unmapped resource), so storage added, removed or changed
+/// out of band is seen even where the subset digest is not.
+pub(super) fn storage_drift(desired: Option<&Value>, found: &Value) -> bool {
+    declarations(found) != desired.map(declarations).unwrap_or_default()
+}
+
+/// ha-reader-identity-contract: where `desired` states a top-level
+/// `identity` (a reader's), whether the live `found` declares any other: its
+/// `identity` missing or spelled twice, another `type`, or another set of
+/// `userAssignedIdentities` (IDs compared case-insensitively; ARM's echoed
+/// principal and client IDs ignored). The subset digest cannot see an
+/// identity added out of band. A body stating no identity is not compared.
+/// Declaration consistency only: never proof of what the identity may access.
+pub(super) fn identity_drift(desired: Option<&Value>, found: &Value) -> bool {
+    fn assigned(identity: &Value) -> Option<(&Value, BTreeSet<String>)> {
+        let ids = one(identity, "userAssignedIdentities")?.as_object()?;
+        Some((
+            one(identity, "type")?,
+            ids.keys().map(|id| id.to_ascii_lowercase()).collect(),
+        ))
+    }
+    let Some(want) = desired.and_then(|body| body.get("identity")) else {
+        return false;
+    };
+    match (assigned(want), one(found, "identity").and_then(assigned)) {
+        (Some(want), Some(found)) => want != found,
+        _ => true,
+    }
+}
+
+/// `key` of the object `value`, spelled once in any letter case.
+fn one<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    let map = value.as_object()?;
+    let mut spelled = map.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key));
+    match (spelled.next(), spelled.next()) {
+        (Some((_, value)), None) => Some(value),
+        _ => None,
+    }
+}
+
+/// ha-reader-materialization-contract: where `desired` declares the reader
+/// layout, whether the live `found` app's `configuration.secrets` names any
+/// set other than exactly that generation's projected secrets plus each
+/// `secretRef` the desired containers' `env` names (the token's existing
+/// reference). Names are compared exactly and as a set; a duplicate, a
+/// missing, twice-spelled or non-list `secrets`, an unnamed entry, or an
+/// entry stating anything but its `name` (an inline value, a Key Vault URL
+/// or identity) is drift. ARM's GET echoes no values, so a match proves only
+/// which names exist, never their contents. A body without the reader
+/// layout (a writer's) is not compared.
+pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
+    let Some(Ok(Some(delivery))) = desired.map(reader_delivery) else {
+        return false;
+    };
+    let mut want: BTreeSet<&str> = delivery
+        .projections
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let containers = desired
+        .and_then(|body| body.pointer("/properties/template/containers"))
+        .and_then(Value::as_array);
+    for container in containers.into_iter().flatten() {
+        let env = container.get("env").and_then(Value::as_array);
+        for var in env.into_iter().flatten() {
+            if let Some(name) = var.get("secretRef").and_then(Value::as_str) {
+                want.insert(name);
+            }
+        }
+    }
+    let live = one(found, "properties")
+        .and_then(|p| one(p, "configuration"))
+        .and_then(|c| one(c, "secrets"))
+        .and_then(Value::as_array);
+    let Some(live) = live else {
+        return true;
+    };
+    let mut seen = BTreeSet::new();
+    for entry in live {
+        let Some(map) = entry.as_object() else {
+            return true;
+        };
+        if map.iter().any(|(k, v)| k != "name" && !v.is_null()) {
+            return true;
+        }
+        match map.get("name").and_then(Value::as_str) {
+            Some(name) if seen.insert(name) => {}
+            _ => return true,
+        }
+    }
+    seen != want
+}
+/// The reader delivery slice (offline): the reader layout of
+/// `deploy/azure-container-apps/ha/templates.ps1`. Each projection is an
+/// existing ACA secret `<prefix>-g<N>` (all of one generation `N`) projected
+/// as `<file>` under [`READER_SECRET_MOUNT`], in this order: the order
+/// `New-VLiteHaAppTemplate` emits (`$files.Keys | Sort-Object`, by secret
+/// prefix).
+pub(super) const READER_PROJECTIONS: [(&str, &str); 5] = [
+    ("archive-target", "archive-target.json"),
+    ("backend-trust", "trust.json"),
+    ("control-target", "control-target.json"),
+    ("reader-config", "reader.json"),
+    ("verify", "public-keys.json"),
+];
+/// The longest supported container app secret name. The first-party
+/// `az containerapp secret set` documentation states 20-character secret
+/// keys; the REST limit is unverified, so readers keep to the stricter one.
+pub(super) const SECRET_NAME_MAX: usize = 20;
+
+/// A supported container app secret name: 1-[`SECRET_NAME_MAX`] lowercase
+/// letters, digits, `-` and `.`, starting and ending with a letter or digit.
+pub(super) fn secret_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=SECRET_NAME_MAX).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-.".contains(c))
+}
+
+/// Whether `generation` is a supported reader secret generation: `N >= 1`
+/// whose every projection name `<prefix>-g<N>` is a [`secret_name`]. An
+/// oversized generation is refused, never truncated or renamed.
+pub(super) fn reader_generation(generation: u64) -> bool {
+    generation >= 1
+        && READER_PROJECTIONS
+            .iter()
+            .all(|(prefix, _)| secret_name(&format!("{prefix}-g{generation}")))
+}
+/// Where the secret volume is mounted.
+pub(super) const READER_SECRET_MOUNT: &str = "/run/vlite";
+/// Where the replica-local EmptyDir is mounted: the follower directory.
+pub(super) const READER_DATA_MOUNT: &str = "/data";
+const CONFIG_VOLUME: &str = "vlite-config";
+const DATA_VOLUME: &str = "vlite-data";
+const DELIVERY: &str = "a reader profile may declare only its owned app's replica-local EmptyDir and one generation of the reader layout's ACA secret file projections";
+
+/// A reader app's declared delivery: which existing ACA secret each
+/// projected file names. A declaration only: it is not qualified
+/// isolation, not a source or materialization of those secrets and no
+/// proof of their contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Delivery {
+    /// The one secret generation every projection names.
+    pub(super) generation: u64,
+    /// `(secret reference, absolute projected path)`, in layout order.
+    pub(super) projections: Vec<(String, String)>,
+}
+
+/// The reader layout's `(volumes, volumeMounts)` at `generation`: the one
+/// declaration [`reader_delivery`] accepts (ha-reader-profile-generation).
+pub(super) fn reader_layout(generation: u64) -> (Value, Value) {
+    let secrets: Vec<Value> = READER_PROJECTIONS
+        .iter()
+        .map(|(prefix, file)| {
+            serde_json::json!({"secretRef": format!("{prefix}-g{generation}"), "path": file})
+        })
+        .collect();
+    (
+        serde_json::json!([
+            {"name": CONFIG_VOLUME, "storageType": "Secret", "secrets": secrets},
+            {"name": DATA_VOLUME, "storageType": "EmptyDir"}
+        ]),
+        serde_json::json!([
+            {"volumeName": CONFIG_VOLUME, "mountPath": READER_SECRET_MOUNT},
+            {"volumeName": DATA_VOLUME, "mountPath": READER_DATA_MOUNT}
+        ]),
+    )
+}
+
+/// The reader layout's `(volumes, volumeMounts)` at `generation`.
+#[cfg(test)]
+pub(super) fn delivery_for_test(generation: u64) -> (Value, Value) {
+    reader_layout(generation)
+}
+
+/// The reader layout exactly as `New-VLiteHaReaderTemplate`
+/// (`deploy/azure-container-apps/ha/templates.ps1`) emits it: a pure
+/// offline run at `SecretGeneration = 7` with the `ha/test.ps1` fixture
+/// configuration, `properties.template.volumes` and the container's
+/// `volumeMounts` through `ConvertTo-Json -Compress`. Names and paths only:
+/// the generator's secret values are never part of the layout.
+#[cfg(test)]
+pub(super) const GENERATED_READER_VOLUMES: &str = r#"[{"name":"vlite-config","storageType":"Secret","secrets":[{"path":"archive-target.json","secretRef":"archive-target-g7"},{"path":"trust.json","secretRef":"backend-trust-g7"},{"path":"control-target.json","secretRef":"control-target-g7"},{"path":"reader.json","secretRef":"reader-config-g7"},{"path":"public-keys.json","secretRef":"verify-g7"}]},{"name":"vlite-data","storageType":"EmptyDir"}]"#;
+#[cfg(test)]
+pub(super) const GENERATED_READER_MOUNTS: &str = r#"[{"volumeName":"vlite-config","mountPath":"/run/vlite"},{"volumeName":"vlite-data","mountPath":"/data"}]"#;
+
+/// The reader delivery slice: `None` if `body` declares no `volumes` or
+/// `volumeMounts` at all; the [`Delivery`] if it declares exactly the
+/// reader layout (at `properties.template.volumes` and the one container's
+/// `volumeMounts`, exact keys, order and letter case, one supported
+/// generation ([`reader_generation`]) in canonical decimal); otherwise
+/// refused. Any other volume, source, storage name, sub-path, mount,
+/// container or extra key is refused.
+pub(super) fn reader_delivery(body: &Value) -> Result<Option<Delivery>, ApiError> {
+    let found = declarations(body);
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let refuse = || reader_invalid(DELIVERY);
+    let keys: Vec<&str> = found.keys().map(String::as_str).collect();
+    if keys
+        != [
+            "/properties/template/containers/0/volumeMounts",
+            "/properties/template/volumes",
+        ]
+    {
+        return Err(refuse());
+    }
+    let containers = body
+        .pointer("/properties/template/containers")
+        .and_then(Value::as_array)
+        .ok_or_else(refuse)?;
+    if containers.len() != 1 {
+        return Err(refuse());
+    }
+    let secrets = body
+        .pointer("/properties/template/volumes/0/secrets")
+        .and_then(Value::as_array)
+        .ok_or_else(refuse)?;
+    let generation = secrets
+        .first()
+        .and_then(|entry| entry.get("secretRef"))
+        .and_then(Value::as_str)
+        .and_then(|name| name.strip_prefix(READER_PROJECTIONS[0].0))
+        .and_then(|rest| rest.strip_prefix("-g"))
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| reader_generation(*n))
+        .ok_or_else(refuse)?;
+    // Raw values, not `declarations`' null-stripped ones: the retained body
+    // must state the layout exactly.
+    let (volumes, mounts) = reader_layout(generation);
+    if body.pointer("/properties/template/volumes") != Some(&volumes)
+        || body.pointer("/properties/template/containers/0/volumeMounts") != Some(&mounts)
+    {
+        return Err(refuse());
+    }
+    let projections = READER_PROJECTIONS
+        .iter()
+        .map(|(prefix, file)| {
+            (
+                format!("{prefix}-g{generation}"),
+                format!("{READER_SECRET_MOUNT}/{file}"),
+            )
+        })
+        .collect();
+    Ok(Some(Delivery {
+        generation,
+        projections,
+    }))
 }
 
 /// A profile body is an object without secret material or the owner tag;
@@ -562,17 +1067,24 @@ fn check_body(body: &Value, app: bool) -> Result<(), ApiError> {
 /// Screen the exact document before retaining it, and again on worker recovery
 /// (existing operations may have been accepted before the admission check).
 pub(super) fn writer_input(bytes: &[u8]) -> Result<Value, ApiError> {
+    let value = unique(bytes)?;
+    if secret(&value) {
+        Err(secret_material())
+    } else {
+        Ok(value)
+    }
+}
+
+fn unique(bytes: &[u8]) -> Result<Value, ApiError> {
     let UniqueJson(value) = serde_json::from_slice(bytes)
         .ok()
         .filter(|UniqueJson(value)| value.is_object())
         .ok_or_else(|| invalid("writer profile does not match the deployment profile schema"))?;
-    if secret(&value) {
-        Err(invalid(
-            "writer profile bodies must not carry secret material",
-        ))
-    } else {
-        Ok(value)
-    }
+    Ok(value)
+}
+
+fn secret_material() -> ApiError {
+    invalid("writer profile bodies must not carry secret material")
 }
 
 /// Whether a body carries secret material: the key-name heuristic exempts
@@ -864,6 +1376,16 @@ pub(super) struct Preflighted {
     profile: Profile,
 }
 
+impl Preflighted {
+    /// Whether provisioning it creates anything (an owned resource).
+    pub(super) fn creates(&self) -> bool {
+        self.profile
+            .resources
+            .iter()
+            .any(|desired| desired.ownership == Ownership::Owned)
+    }
+}
+
 /// ITEM-011 preflight. Every missing proof is a `blocked` refusal (409),
 /// never success, in this order.
 pub(super) fn preflight(
@@ -1022,15 +1544,51 @@ impl ReaderPlan {
     }
 }
 
-/// The tenant's latest sealed receipt, its published route and owned apps,
-/// and the slot's released operation and terminal digest as read (what a
-/// reservation is bound to).
+/// The tenant's latest sealed receipt, its published route (ITEM-013: or
+/// that route with the receipt's reader endpoint `withdrawn` by a cancelled
+/// in-place change) and owned apps, and the slot's released operation and
+/// terminal digest as read (what a reservation is bound to). A change plans
+/// from `route`, the current route.
 struct Anchor {
     operation_id: String,
     receipt: Receipt,
     route: Route,
+    withdrawn: Option<String>,
     apps: Vec<App>,
     released: (String, String),
+}
+
+impl Anchor {
+    /// The digest of the current route a change is planned from.
+    fn planned(&self) -> String {
+        control_state::route_digest(&self.route)
+    }
+}
+
+/// ITEM-013: no reader app is a writer app. ARM resource IDs compare ASCII
+/// case-insensitively (the `ArmClient` key convention), so a reader ID that
+/// differs from a writer ID only in letter case names the writer and is
+/// refused (`reader_app_mismatch`).
+fn readers_disjoint(apps: &[App]) -> Result<(), ApiError> {
+    let writers: std::collections::BTreeSet<String> = apps
+        .iter()
+        .filter(|app| !app.reader)
+        .map(|app| app.name.to_ascii_lowercase())
+        .collect();
+    if apps
+        .iter()
+        .any(|app| app.reader && writers.contains(&app.name.to_ascii_lowercase()))
+    {
+        return Err(reader_aliases_writer());
+    }
+    Ok(())
+}
+
+fn reader_aliases_writer() -> ApiError {
+    conflict(
+        "reader_app_mismatch",
+        "a reader app ID names one of the tenant's writer apps (ARM IDs compare case-insensitively)",
+    )
 }
 
 fn app(word: &str) -> App {
@@ -1079,6 +1637,32 @@ fn failed() -> ApiError {
         "cloud_action_failed",
         "the cloud refused or failed the action",
     )
+}
+
+/// A new delete or stop the adapter cannot dispatch: no server-enforced
+/// ownership fence binds its owner check to the act ([`Arm::dispatches_new_deletes`],
+/// [`Arm::dispatches_new_stops`]). Nothing was journaled or dispatched for it.
+fn fence_unproven(verb: &Verb) -> ApiError {
+    match verb {
+        Verb::Delete => conflict(
+            "delete_fence_unproven",
+            "no server-enforced ownership fence is proven for a delete; no delete was \
+             recorded or dispatched, and operator reconciliation is required",
+        ),
+        _ => conflict(
+            "stop_fence_unproven",
+            "no server-enforced ownership fence is proven for a stop; no stop was recorded \
+             or dispatched, and operator reconciliation is required",
+        ),
+    }
+}
+
+/// The app is absent, or a complete inventory shows no active revision.
+fn stopped(found: Option<&Observed>) -> bool {
+    found.is_none_or(|found| {
+        matches!(&found.revisions, Revisions::Complete(revisions)
+            if revisions.iter().all(|r| !r.active))
+    })
 }
 
 fn failure(code: &str) -> String {
@@ -1134,22 +1718,57 @@ impl<'a> Driver<'a> {
     }
 
     fn owner(&self) -> String {
-        format!("{OWNER_TAG}:{}", self.intent.tenant_id)
+        owner_of(self.intent)
     }
 
     fn read(&self, resource: &str) -> Result<Option<Observed>, ApiError> {
         self.arm.read(resource).map_err(|_| unknown())
     }
 
-    fn action(&self, resource: &str, operation: &str, detail: &str, destructive: bool) -> Action {
-        Action {
-            resource: resource.to_owned(),
-            operation: operation.to_owned(),
-            request_digest: sha256_hex(
-                format!("{}\0{resource}\0{operation}\0{detail}", self.owner()).as_bytes(),
-            ),
-            destructive,
+    /// Whether the adapter may dispatch a new `verb` (delete or stop).
+    fn dispatches_new(&self, verb: &Verb) -> bool {
+        match verb {
+            Verb::Delete => self.arm.dispatches_new_deletes(),
+            Verb::Stop => self.arm.dispatches_new_stops(),
+            Verb::Put { .. } => self.arm.dispatches_new_creates(),
+            Verb::Update { .. } => self.arm.dispatches_new_updates(),
         }
+    }
+
+    /// Before the route removal or unpublish that precedes stopping `apps`:
+    /// refuses `stop_fence_unproven` when the adapter cannot dispatch a new
+    /// stop and one of them, with no journaled stop step, is present, ours
+    /// and not proven stopped (so its stop would need a new dispatch). Only
+    /// reads: nothing is journaled, held, removed or dispatched. An absent
+    /// or already-stopped app, or one already journaled (resumed by its
+    /// own step), passes; so does one owned by anyone else, which the stop
+    /// itself refuses as before.
+    fn stops_admissible<'s>(
+        &self,
+        apps: impl IntoIterator<Item = &'s str>,
+    ) -> Result<(), ApiError> {
+        if self.arm.dispatches_new_stops() {
+            return Ok(());
+        }
+        for app in apps {
+            if self.step(&self.action(app, STOP_APP, "", true))?.is_some() {
+                continue;
+            }
+            match self.read(app)? {
+                Some(found)
+                    if found.owner.as_deref() == Some(self.owner().as_str())
+                        && !stopped(Some(&found)) =>
+                {
+                    return Err(fence_unproven(&Verb::Stop));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn action(&self, resource: &str, operation: &str, detail: &str, destructive: bool) -> Action {
+        keyed(self.intent, resource, operation, detail, destructive)
     }
 
     fn settle(&self, sequence: u64, observed: &str) -> Result<(), ApiError> {
@@ -1291,6 +1910,14 @@ impl<'a> Driver<'a> {
                 ..
             }) => return created(&observed),
             Some(_) => {}
+            // A new create the adapter cannot make: refused before any read,
+            // record or dispatch, so nothing is journaled for it.
+            None if !self.arm.dispatches_new_creates() => {
+                return Err(conflict(
+                    "create_primitive_unproven",
+                    "the ARM adapter has no proven create-only primitive; no create was recorded",
+                ));
+            }
             // Never adopt: anything there before the first dispatch is not ours.
             None if self.read(&desired.resource)?.is_some() => return Err(ownership_conflict()),
             None => {}
@@ -1370,16 +1997,23 @@ impl<'a> Driver<'a> {
     /// verified, non-app, data or archive resource), resolving unknown
     /// creates by their owner tag first. The seal requires it
     /// ([`terminal_ready`]); the caller then calls `Operations::release`.
+    /// An operation withdrawn before it reserved (cancelled holding no
+    /// slot) never held a guard or acted, so only its unsettled reads —
+    /// which may never be redone once the anchor moves — are abandoned.
     pub(super) fn cleanup(&self, objects: &Objects, guards: &Guards) -> Result<(), ApiError> {
         let (snapshot, _) = objects.read()?;
-        if !matches!(
-            holds(&snapshot, self.intent),
-            Some(Slot::Reserved {
-                cancellation_requested: true,
-                receipt: None,
-                ..
-            })
-        ) {
+        let held = holds(&snapshot, self.intent);
+        let withdrawn = held.is_none() && snapshot.withdrawn(&self.intent.tenant_id, self.op());
+        if !withdrawn
+            && !matches!(
+                held,
+                Some(Slot::Reserved {
+                    cancellation_requested: true,
+                    receipt: None,
+                    ..
+                })
+            )
+        {
             return Err(conflict(
                 "operation_not_cancelled",
                 "cleanup runs only after a cancellation was requested",
@@ -1387,7 +2021,7 @@ impl<'a> Driver<'a> {
         }
         // A cancelled retirement never removed the route (the cancel and
         // the removal are mutually exclusive), so its guard is released.
-        if self.intent.kind() == Kind::Retire {
+        if self.intent.kind() == Kind::Retire && !withdrawn {
             self.release_guard(guards)?;
         }
         for step in self.ops.journal(self.op())?.steps {
@@ -1487,6 +2121,22 @@ impl<'a> Driver<'a> {
                 Some(found) if found.owner.as_deref() != Some(self.owner().as_str()) => {
                     return Err(ownership_conflict());
                 }
+                // No fence binds the owner check just read to a new
+                // delete or stop, so an adapter without one never starts
+                // it (nothing is journaled). An owned app already proven
+                // in the target state needs no act: as for an absent one,
+                // only a newly recorded step proves that no executor
+                // dispatched this action, so only then does the readback
+                // settle it.
+                Some(found) if !self.dispatches_new(&verb) => {
+                    if !proven(Some(&found)) {
+                        return Err(fence_unproven(&verb));
+                    }
+                    match self.ops.record(self.op(), &self.attempt, &action)? {
+                        Decision::Dispatch(n) => return self.settle(n, done),
+                        Decision::Reconcile(_) | Decision::Settled(_) => {}
+                    }
+                }
                 Some(_) => {}
             },
         }
@@ -1571,7 +2221,8 @@ impl<'a> Driver<'a> {
             return Err(mismatch());
         }
         // Every app the tenant owns, the reader's included, is stopped.
-        Ok([anchor.operation_id, anchor.receipt.route_digest]
+        let planned = anchor.planned();
+        Ok([anchor.operation_id, planned]
             .into_iter()
             .chain(anchor.apps.into_iter().map(|app| app.name))
             .collect::<Vec<_>>()
@@ -1586,75 +2237,7 @@ impl<'a> Driver<'a> {
     /// anchor's own plan names plus the readers it created, or, for the
     /// create, the apps it created. Anything else refuses `mismatch`.
     fn anchor(&self, objects: &Objects, mismatch: fn() -> ApiError) -> Result<Anchor, ApiError> {
-        let (snapshot, _) = objects.read()?;
-        let Some(Slot::Released {
-            operation_id,
-            terminal_digest,
-        }) = snapshot.lifecycle(&self.intent.tenant_id).map(|e| &e.slot)
-        else {
-            return Err(mismatch());
-        };
-        let Some((terminal, digest)) = self.ops.read_terminal(operation_id)? else {
-            return Err(mismatch());
-        };
-        if digest != *terminal_digest || terminal.tenant_id != self.intent.tenant_id {
-            return Err(mismatch());
-        }
-        let (anchor, terminal) = match &terminal.outcome {
-            TerminalOutcome::Succeeded { .. } => (operation_id.clone(), terminal),
-            TerminalOutcome::Cancelled => {
-                let journal = self.ops.journal(operation_id)?;
-                let mut words = plan(&journal).ok_or_else(mismatch)?.split(' ');
-                let anchor = words.next().ok_or_else(mismatch)?.to_owned();
-                let planned_route = words.next().ok_or_else(mismatch)?.to_owned();
-                let Some((terminal, _)) = self.ops.read_terminal(&anchor)? else {
-                    return Err(mismatch());
-                };
-                match &terminal.outcome {
-                    TerminalOutcome::Succeeded { receipt }
-                        if receipt.operation_id == anchor
-                            && receipt.route_digest == planned_route => {}
-                    _ => return Err(mismatch()),
-                }
-                (anchor, terminal)
-            }
-            TerminalOutcome::Retired => return Err(mismatch()),
-        };
-        let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
-            return Err(mismatch());
-        };
-        let route = snapshot.record_for(&self.intent.tenant_id).cloned();
-        if terminal.tenant_id != self.intent.tenant_id
-            || route.as_ref().map(control_state::route_digest).as_deref()
-                != Some(receipt.route_digest.as_str())
-        {
-            return Err(mismatch());
-        }
-        let journal = self.ops.journal(&anchor)?;
-        let created = apps(&journal, CREATE_APP, &["created"]);
-        let mut owned: Vec<App> = match plan(&journal).and_then(ReaderPlan::parse) {
-            Some(plan) => plan
-                .apps
-                .into_iter()
-                .chain(created.into_iter().map(|name| App { name, reader: true }))
-                .collect(),
-            None => created
-                .into_iter()
-                .map(|name| App {
-                    name,
-                    reader: false,
-                })
-                .collect(),
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        owned.retain(|app| seen.insert(app.name.clone()));
-        Ok(Anchor {
-            operation_id: anchor,
-            receipt,
-            route: route.ok_or_else(mismatch)?,
-            apps: owned,
-            released: (operation_id.clone(), terminal_digest.clone()),
-        })
+        anchor_of(self.ops, self.intent, objects, mismatch)
     }
 
     /// Reserves the slot for this operation's settled plan (its first two
@@ -1675,30 +2258,12 @@ impl<'a> Driver<'a> {
         mismatch: fn() -> ApiError,
         now: u64,
     ) -> Result<(), ApiError> {
-        if self.ops.read_terminal(self.op())?.is_some() {
-            return Err(ended());
-        }
-        let journal = self.ops.journal(self.op())?;
-        let mut words = plan(&journal).ok_or_else(mismatch)?.split(' ');
-        let (Some(planned), Some(route)) = (words.next(), words.next()) else {
-            return Err(mismatch());
+        let Some((anchor, route)) = planned_anchor(self.ops, self.intent, objects, mismatch)?
+        else {
+            return Ok(());
         };
-        let (snapshot, _) = objects.read()?;
-        if let Some(slot) = holds(&snapshot, self.intent) {
-            return match slot {
-                Slot::Reserved {
-                    expected_route: Some(held),
-                    ..
-                } if held == route => Ok(()),
-                _ => Err(mismatch()),
-            };
-        }
-        let anchor = self.anchor(objects, mismatch)?;
-        if anchor.operation_id != planned || anchor.receipt.route_digest != route {
-            return Err(mismatch());
-        }
         let (op, digest) = &anchor.released;
-        reserve_after(self.ops, objects, self.intent, (op, digest), route, now).map_err(|error| {
+        reserve_after(self.ops, objects, self.intent, (op, digest), &route, now).map_err(|error| {
             if error.code == "lifecycle_anchor_changed" {
                 mismatch()
             } else {
@@ -1741,6 +2306,9 @@ impl<'a> Driver<'a> {
             self.release_guard(guards)?;
             return Err(operation_cancelled());
         }
+        // A needed new stop the adapter cannot dispatch is refused before
+        // the guard is held or the route removed (nothing changes).
+        self.stops_admissible(planned.iter().map(String::as_str))?;
         self.hold_guard(guards)?;
         let removed = lifecycle_cas(
             objects,
@@ -1760,12 +2328,7 @@ impl<'a> Driver<'a> {
             return Err(error);
         }
         for app in &planned {
-            self.destructive(app, STOP_APP, Verb::Stop, "stopped", |found| {
-                found.is_none_or(|found| {
-                    matches!(&found.revisions, Revisions::Complete(revisions)
-                        if revisions.iter().all(|r| !r.active))
-                })
-            })?;
+            self.destructive(app, STOP_APP, Verb::Stop, "stopped", stopped)?;
         }
         self.ops.release(objects, self.intent, now)
     }
@@ -1897,6 +2460,291 @@ impl<'a> Driver<'a> {
 
 // ------------------------------------------------- EPIC-005 ITEM-012/013
 
+/// The read-only checks of `Driver::reserve_readers` before it records its
+/// plan: the change is a reader change, unsealed, writer-only, and names
+/// exactly one valid endpoint when present (none when absent). `None` when
+/// its plan check already settled; otherwise the tenant's current anchor
+/// (`readers_unanchored`), the published or withdrawn endpoint
+/// (`reader_endpoint_changed`) and the plan to record. Needs no claim and
+/// writes nothing.
+fn reader_plan(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    endpoint: Option<&str>,
+) -> Result<Option<(Action, String)>, ApiError> {
+    let Payload::SetReaders { fleet, .. } = &intent.payload else {
+        return Err(invalid("not a reader change"));
+    };
+    if ops.terminal(&intent.operation_id)?.is_some() {
+        return Err(ended());
+    }
+    match (fleet, endpoint) {
+        (Fleet::Present { read_routing, .. }, _)
+            if *read_routing != control_state::ReadRouting::WriterOnly =>
+        {
+            return Err(routing_unqualified());
+        }
+        (Fleet::Present { .. }, Some(endpoint)) if endpoint_valid(endpoint) => {}
+        (Fleet::Absent {}, None) => {}
+        _ => {
+            return Err(invalid(
+                "a reader fleet needs exactly one valid endpoint; removing it takes none",
+            ));
+        }
+    }
+    let action = Action {
+        resource: PLAN.to_owned(),
+        operation: VERIFY.to_owned(),
+        request_digest: intent.request_digest.clone(),
+        destructive: false,
+    };
+    if matches!(
+        ops.journal(&intent.operation_id)?
+            .steps
+            .into_iter()
+            .rev()
+            .find(|step| step.action == action),
+        Some(Step {
+            outcome: StepOutcome::Settled { .. },
+            ..
+        })
+    ) {
+        return Ok(None);
+    }
+    let anchor = anchor_of(ops, intent, objects, readers_unanchored)?;
+    let published = anchor
+        .route
+        .reader
+        .as_deref()
+        .or(anchor.withdrawn.as_deref());
+    if let (Some(endpoint), Some(current)) = (endpoint, published)
+        && endpoint != current
+    {
+        return Err(conflict(
+            "reader_endpoint_changed",
+            "the reader endpoint differs from the published (or withdrawn) one; remove the readers first",
+        ));
+    }
+    let mut target = anchor.route.clone();
+    target.reader = endpoint.map(str::to_owned);
+    let plan = [
+        anchor.operation_id.clone(),
+        anchor.planned(),
+        format!("{TARGET}{}", control_state::route_digest(&target)),
+        format!("{ENDPOINT}{}", endpoint.unwrap_or(NO_ENDPOINT)),
+    ]
+    .into_iter()
+    .chain(anchor.apps.into_iter().map(|app| {
+        if app.reader {
+            format!("{READER}{}", app.name)
+        } else {
+            app.name
+        }
+    }))
+    .collect::<Vec<_>>()
+    .join(" ");
+    Ok(Some((action, plan)))
+}
+
+/// ITEM-013 prerequisite (offline): the anchor/plan checks a worker can run
+/// before `Driver::new` claims a reader change, so a change
+/// `reserve_readers` would refuse on its anchor or plan is refused without a
+/// claim, a record or an ARM call. It mirrors `reserve_readers` with the
+/// same refusals: an unplanned change is checked as its plan would be; a
+/// planned one, by the read-only part of its reservation (`planned_anchor`).
+/// A pass is not a reservation or a proof against races: the anchor can
+/// move between this read and the claim, and the driver's own checks and
+/// the reservation CAS still decide. No production caller uses it yet.
+pub(super) fn readers_precheck(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    endpoint: Option<&str>,
+) -> Result<(), ApiError> {
+    if reader_plan(ops, objects, intent, endpoint)?.is_none() {
+        planned_readers_disjoint(ops, intent)?;
+        planned_anchor(ops, intent, objects, readers_unanchored)?;
+    }
+    Ok(())
+}
+
+/// ITEM-022: the reader plan a worker checked before its claim, with the
+/// writer and reader app IDs it names.
+pub(super) struct PlannedApps {
+    /// The exact plan: `Driver::reserve_readers_checked` reserves against
+    /// it or refuses; it never replans.
+    pub(super) plan: String,
+    pub(super) writers: Vec<String>,
+    pub(super) readers: Vec<String>,
+}
+
+/// ITEM-022 worker prerequisite (read-only): the plan a reader change
+/// reserves against and the app IDs it names: its persisted plan when it
+/// has one, else the plan `reserve_readers` would record from the tenant's
+/// current anchor. A worker matches its caller's writer anchors and the
+/// profile's reader app against them before it claims, then binds its
+/// reservation to this exact plan (`reserve_readers_checked`). Needs no
+/// claim and writes nothing.
+pub(super) fn reader_apps(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    endpoint: Option<&str>,
+) -> Result<PlannedApps, ApiError> {
+    let planned = match reader_plan(ops, objects, intent, endpoint)? {
+        Some((_, planned)) => Some(planned),
+        None => plan(&ops.journal(&intent.operation_id)?).map(str::to_owned),
+    }
+    .ok_or_else(readers_unverified)?;
+    let parsed = ReaderPlan::parse(&planned).ok_or_else(readers_unverified)?;
+    let (readers, writers): (Vec<App>, Vec<App>) =
+        parsed.apps.into_iter().partition(|app| app.reader);
+    let names = |apps: Vec<App>| apps.into_iter().map(|app| app.name).collect();
+    Ok(PlannedApps {
+        plan: planned,
+        writers: names(writers),
+        readers: names(readers),
+    })
+}
+
+fn reader_anchor_changed() -> ApiError {
+    conflict(
+        "reader_anchor_changed",
+        "the tenant's reader anchor or plan changed after it was checked; nothing was planned or reserved against the new one",
+    )
+}
+
+/// ITEM-022: every observed replica is still within its staleness bound
+/// now: its observed age advanced by the local monotonic time elapsed since
+/// `at` (read no later than the observation was acquired), subtracted at
+/// full resolution and rounded up to whole milliseconds, so no latency is
+/// ever rounded away. Equal to the bound passes only with no elapsed time
+/// beyond it; an age that overflows is ineligible. An unreadable clock, or
+/// one that ran backwards, fails closed (`fleet_clock_unavailable`): the
+/// age is then unproven.
+fn within_bounds(replicas: &[ReplicaStatus], at: Option<Duration>) -> Result<(), ApiError> {
+    let elapsed = at
+        .zip(monotonic())
+        .and_then(|(at, now)| now.checked_sub(at))
+        .ok_or_else(|| {
+            conflict(
+                "fleet_clock_unavailable",
+                "the local monotonic clock is unreadable or ran backwards; the observation's age is unproven",
+            )
+        })?;
+    let elapsed = u64::try_from(elapsed.as_nanos().div_ceil(1_000_000)).ok();
+    if replicas.iter().any(|r| {
+        elapsed
+            .and_then(|elapsed| r.age_ms.checked_add(elapsed))
+            .is_none_or(|age| age > r.bound_ms)
+    }) {
+        return Err(replica_ineligible());
+    }
+    Ok(())
+}
+
+fn replica_ineligible() -> ApiError {
+    conflict(
+        "replica_ineligible",
+        "a reader replica is not bound to the writer's head, lineage, binding and epoch within its staleness bound",
+    )
+}
+
+/// ITEM-022: the local monotonic clock (never wall time) at full
+/// resolution, used only to age a fleet observation by the time elapsed
+/// since it was acquired. `None` when it cannot be read.
+#[cfg(not(test))]
+fn monotonic() -> Option<Duration> {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    Some(BASE.get_or_init(std::time::Instant::now).elapsed())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' monotonic clock: it moves only when a test moves it.
+    static CLOCK: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(Some(std::time::Duration::ZERO)) };
+}
+
+#[cfg(test)]
+fn monotonic() -> Option<Duration> {
+    CLOCK.get()
+}
+
+/// Sets this test thread's monotonic clock to `ms` (`None`: unreadable).
+#[cfg(test)]
+pub(super) fn set_clock_for_test(ms: Option<u64>) {
+    CLOCK.set(ms.map(std::time::Duration::from_millis));
+}
+
+/// Advances this test thread's monotonic clock by `ms`.
+#[cfg(test)]
+pub(super) fn advance_clock_for_test(ms: u64) {
+    advance_clock_by_for_test(std::time::Duration::from_millis(ms));
+}
+
+/// Advances this test thread's monotonic clock by `by` (unreadable once
+/// it would overflow).
+#[cfg(test)]
+pub(super) fn advance_clock_by_for_test(by: std::time::Duration) {
+    CLOCK.set(CLOCK.get().and_then(|now| now.checked_add(by)));
+}
+/// Where `apply_readers` gets the fleet observation its eligibility proof
+/// judges: one the caller already holds, or one `After` acquires for the
+/// reader app only once the app runs its desired configuration (after its
+/// create or update), immediately before the proof.
+#[derive(Clone, Copy)]
+enum Observe<'o> {
+    Given(Option<&'o FleetObservation>),
+    After(&'o dyn Fn(&str) -> Result<FleetObservation, ApiError>),
+}
+
+/// ITEM-013: a persisted reader plan whose `reader=` app names one of its
+/// own writer apps (ASCII case-insensitively) is refused
+/// (`reader_app_mismatch`) before it is prechecked or reserved, as
+/// `set_readers` refuses it. Reader-only: `planned_anchor` (shared with
+/// retirement) is unchanged. A missing or unparsable plan is left to the
+/// existing checks. Reads the journal only.
+fn planned_readers_disjoint(ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+    let journal = ops.journal(&intent.operation_id)?;
+    match plan(&journal).and_then(ReaderPlan::parse) {
+        Some(plan) => readers_disjoint(&plan.apps),
+        None => Ok(()),
+    }
+}
+
+/// ITEM-013 prerequisite (offline): the container app IDs an adapter for
+/// this reader removal may stop with no body (`ArmClient::with_stop_only`):
+/// exactly the `reader=` apps of its persisted plan, the same list
+/// `set_readers` stops. A plan whose reader app names one of its own
+/// writer apps (ASCII case-insensitively) is refused
+/// (`reader_app_mismatch`), as `set_readers` refuses it. It only reads the
+/// journal. It does
+/// not recheck the anchor (`readers_precheck` and the reservation CAS do),
+/// claim, record or call ARM; the adapter still validates the IDs and the
+/// live owner tag. No production caller uses it yet.
+pub(super) fn removal_stop_ids(ops: &Operations, intent: &Intent) -> Result<Vec<String>, ApiError> {
+    if !matches!(
+        &intent.payload,
+        Payload::SetReaders {
+            fleet: Fleet::Absent {},
+            ..
+        }
+    ) {
+        return Err(invalid("not a reader removal"));
+    }
+    if ops.terminal(&intent.operation_id)?.is_some() {
+        return Err(ended());
+    }
+    let journal = ops.journal(&intent.operation_id)?;
+    let plan = plan(&journal)
+        .and_then(ReaderPlan::parse)
+        .ok_or_else(readers_unverified)?;
+    readers_disjoint(&plan.apps)?;
+    Ok(plan.readers().map(str::to_owned).collect())
+}
+
 impl Driver<'_> {
     /// ITEM-012/013: verifies a reader change against the tenant's latest
     /// sealed receipt and plans it (the anchor, its route, the route this
@@ -1909,77 +2757,60 @@ impl Driver<'_> {
         endpoint: Option<&str>,
         now: u64,
     ) -> Result<(), ApiError> {
-        let Payload::SetReaders { fleet, .. } = &self.intent.payload else {
-            return Err(invalid("not a reader change"));
-        };
-        if self.ops.terminal(self.op())?.is_some() {
-            return Err(ended());
-        }
-        match (fleet, endpoint) {
-            (Fleet::Present { read_routing, .. }, _)
-                if *read_routing != control_state::ReadRouting::WriterOnly =>
-            {
-                return Err(routing_unqualified());
+        self.reserve_readers_as(objects, endpoint, None, now)
+    }
+
+    /// ITEM-022: `reserve_readers` bound to the exact plan `checked` a
+    /// worker checked before its claim (`reader_apps`). If the tenant's
+    /// anchor moved meanwhile (or another plan was recorded), it refuses
+    /// `reader_anchor_changed` before recording a plan or reserving: it
+    /// never replans. A move after its plan is recorded is refused by the
+    /// reservation's anchor CAS, as for `reserve_readers`. The claim stands
+    /// either way.
+    pub(super) fn reserve_readers_checked(
+        &self,
+        objects: &Objects,
+        endpoint: Option<&str>,
+        checked: &str,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        self.reserve_readers_as(objects, endpoint, Some(checked), now)
+    }
+
+    fn reserve_readers_as(
+        &self,
+        objects: &Objects,
+        endpoint: Option<&str>,
+        checked: Option<&str>,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        if let Some((action, planned)) = reader_plan(self.ops, objects, self.intent, endpoint)? {
+            if checked.is_some_and(|checked| checked != planned) {
+                return Err(reader_anchor_changed());
             }
-            (Fleet::Present { .. }, Some(endpoint)) if endpoint_valid(endpoint) => {}
-            (Fleet::Absent {}, None) => {}
-            _ => {
-                return Err(invalid(
-                    "a reader fleet needs exactly one valid endpoint; removing it takes none",
-                ));
-            }
-        }
-        let action = Action {
-            resource: PLAN.to_owned(),
-            operation: VERIFY.to_owned(),
-            request_digest: self.intent.request_digest.clone(),
-            destructive: false,
-        };
-        if !matches!(
-            self.step(&action)?,
-            Some(Step {
-                outcome: StepOutcome::Settled { .. },
-                ..
-            })
-        ) {
-            let anchor = self.anchor(objects, readers_unanchored)?;
-            if let (Some(endpoint), Some(current)) = (endpoint, anchor.route.reader.as_deref())
-                && endpoint != current
-            {
-                return Err(conflict(
-                    "reader_endpoint_changed",
-                    "the reader endpoint differs from the published one; remove the readers first",
-                ));
-            }
-            let mut target = anchor.route.clone();
-            target.reader = endpoint.map(str::to_owned);
-            let plan = [
-                anchor.operation_id,
-                anchor.receipt.route_digest,
-                format!("{TARGET}{}", control_state::route_digest(&target)),
-                format!("{ENDPOINT}{}", endpoint.unwrap_or(NO_ENDPOINT)),
-            ]
-            .into_iter()
-            .chain(anchor.apps.into_iter().map(|app| {
-                if app.reader {
-                    format!("{READER}{}", app.name)
-                } else {
-                    app.name
-                }
-            }))
-            .collect::<Vec<_>>()
-            .join(" ");
             match self.ops.record(self.op(), &self.attempt, &action)? {
-                Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, &plan)?,
+                Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, &planned)?,
                 Decision::Settled(_) => {}
             }
         }
+        // The plan persisted for the change (whoever settled it: a
+        // same-attempt executor may have settled another one after the
+        // lookup above) is immutable once settled: reserve only against
+        // the one checked.
+        if let Some(checked) = checked
+            && plan(&self.ops.journal(self.op())?) != Some(checked)
+        {
+            return Err(reader_anchor_changed());
+        }
+        planned_readers_disjoint(self.ops, self.intent)?;
         self.reserve_planned(objects, readers_unanchored, now)
     }
 
     /// ITEM-012/013: applies the reserved reader change, then seals and
     /// releases it. Present: creates (or, when the tenant already owns one,
-    /// updates in place) exactly one private reader app, proves the
+    /// withdraws the endpoint and then updates in place; from the
+    /// withdrawal on the change cannot be cancelled) exactly one private
+    /// reader app, proves the
     /// observed fleet eligible, and only then publishes the endpoint with
     /// the receipt. Absent: unpublishes the endpoint first (from here on the
     /// change cannot be cancelled), proves every reader app stopped, then
@@ -1994,7 +2825,37 @@ impl Driver<'_> {
         observed: Option<&FleetObservation>,
         now: u64,
     ) -> Result<Sealed, ApiError> {
-        match self.apply_readers(objects, profile, scope, observed, now) {
+        self.seal_readers(objects, profile, scope, Observe::Given(observed), now)
+    }
+
+    /// ITEM-022: `set_readers` with the fleet observation acquired by
+    /// `observe` (given the reader app's ID) only after the reader app's
+    /// create or update took effect and was read back, immediately before
+    /// the eligibility proof, so the proof never judges a fleet observed
+    /// before the change. `observe` is not called when nothing is left to
+    /// prove (the change is sealed, or its receipt is held) or an earlier
+    /// step refuses; its error refuses publication like a missing
+    /// observation, with the journal and route left as they are.
+    pub(super) fn set_readers_observing(
+        &self,
+        objects: &Objects,
+        profile: Option<&Preflighted>,
+        scope: Option<&PinScope>,
+        observe: &dyn Fn(&str) -> Result<FleetObservation, ApiError>,
+        now: u64,
+    ) -> Result<Sealed, ApiError> {
+        self.seal_readers(objects, profile, scope, Observe::After(observe), now)
+    }
+
+    fn seal_readers(
+        &self,
+        objects: &Objects,
+        profile: Option<&Preflighted>,
+        scope: Option<&PinScope>,
+        observe: Observe<'_>,
+        now: u64,
+    ) -> Result<Sealed, ApiError> {
+        match self.apply_readers(objects, profile, scope, observe, now) {
             Ok(()) => self.ops.release(objects, self.intent, now),
             Err(error) => match self.ops.terminal(self.op())? {
                 Some(_) => self.ops.release(objects, self.intent, now),
@@ -2008,9 +2869,12 @@ impl Driver<'_> {
         objects: &Objects,
         profile: Option<&Preflighted>,
         scope: Option<&PinScope>,
-        observed: Option<&FleetObservation>,
+        observe: Observe<'_>,
         now: u64,
     ) -> Result<(), ApiError> {
+        // A given observation was acquired before this call: its age
+        // advances at least by everything this call reads.
+        let entered = monotonic();
         let Payload::SetReaders { fleet, .. } = &self.intent.payload else {
             return Err(invalid("not a reader change"));
         };
@@ -2028,12 +2892,11 @@ impl Driver<'_> {
             return Ok(());
         }
         let journal = self.ops.journal(self.op())?;
-        let plan = plan(&journal).and_then(ReaderPlan::parse).ok_or_else(|| {
-            conflict(
-                "readers_unverified",
-                "the reader change was not verified and reserved; reserve it first",
-            )
-        })?;
+        let plan = plan(&journal)
+            .and_then(ReaderPlan::parse)
+            .ok_or_else(readers_unverified)?;
+        // Before any withdrawal, publication or ARM call.
+        readers_disjoint(&plan.apps)?;
         let proof = sha256_hex(format!("readers\0{}\0{}", self.op(), plan.target).as_bytes());
         let publish = |reader: Option<&str>, proof: Option<&str>| {
             publish_readers(
@@ -2076,7 +2939,7 @@ impl Driver<'_> {
                 if plan
                     .apps
                     .iter()
-                    .any(|app| !app.reader && app.name == reader.resource)
+                    .any(|app| !app.reader && app.name.eq_ignore_ascii_case(&reader.resource))
                 {
                     return Err(mismatch());
                 }
@@ -2084,38 +2947,85 @@ impl Driver<'_> {
                 for desired in &profile.profile.resources {
                     if desired.ownership == Ownership::Verified {
                         self.verify(desired)?;
+                        // Re-read on every call: a settled verify is skipped.
+                        let found = self.read(&desired.resource)?.ok_or_else(|| {
+                            conflict(
+                                "prerequisite_missing",
+                                "a prerequisite the profile names as pre-existing does not exist",
+                            )
+                        })?;
+                        storage_free(&found)?;
                     }
                 }
                 let mut existing = plan.readers();
                 match existing.next() {
-                    Some(name) if name == reader.resource && existing.next().is_none() => {
-                        self.update(reader)?;
+                    // ARM IDs compare ASCII case-insensitively: a profile
+                    // naming the tenant's reader app in another case is the
+                    // same app, updated in place (never created again).
+                    Some(name)
+                        if name.eq_ignore_ascii_case(&reader.resource)
+                            && existing.next().is_none() =>
+                    {
+                        // ITEM-013: the endpoint leaves the route before the
+                        // in-place update (a scale-in among them) can act.
+                        self.update(reader, name, || match plan.endpoint.as_deref() {
+                            Some(endpoint) => withdraw_readers(
+                                self.ops,
+                                objects,
+                                self.intent,
+                                &plan.planned,
+                                endpoint,
+                                now,
+                            ),
+                            None => Ok(()),
+                        })?;
                     }
                     Some(_) => return Err(mismatch()),
                     None => self.create(reader)?,
                 }
                 self.holding(objects)?;
+                let fresh;
+                let (observed, at) = match observe {
+                    Observe::Given(observed) => (observed, entered),
+                    Observe::After(observe) => {
+                        // Read before the source is called, never after.
+                        let at = monotonic();
+                        fresh = observe(&reader.resource)?;
+                        (Some(&fresh), at)
+                    }
+                };
                 self.eligible(
                     objects,
                     reader,
                     &plan.target,
                     (*min_replicas, *max_replicas),
-                    observed,
+                    (observed, at),
                 )?;
-                publish(plan.endpoint.as_deref(), Some(&proof))
+                // Aged again through the eligibility reads and records and
+                // through each of the publication's own reads: checked in
+                // every CAS attempt as its last local step, after the
+                // next snapshot's bytes are prepared, before its write.
+                let replicas = observed.map_or(&[][..], |observed| &observed.replicas);
+                publish_readers_validated(
+                    self.ops,
+                    objects,
+                    self.intent,
+                    (&plan.planned, &plan.target),
+                    (plan.endpoint.as_deref(), Some(&proof)),
+                    now,
+                    || within_bounds(replicas, at),
+                )
             }
             Fleet::Absent {} => {
-                // An endpoint leaves the route before anything stops.
+                // An endpoint leaves the route before anything stops; a
+                // needed new stop the adapter cannot dispatch is refused
+                // before that unpublish (this refusal changes nothing).
                 self.holding(objects)?;
+                self.stops_admissible(plan.readers())?;
                 publish(None, None)?;
                 for app in plan.readers() {
                     self.removing(objects)?;
-                    self.destructive(app, STOP_APP, Verb::Stop, "stopped", |found| {
-                        found.is_none_or(|found| {
-                            matches!(&found.revisions, Revisions::Complete(revisions)
-                                if revisions.iter().all(|r| !r.active))
-                        })
-                    })?;
+                    self.destructive(app, STOP_APP, Verb::Stop, "stopped", stopped)?;
                 }
                 publish(None, Some(&proof))
             }
@@ -2147,9 +3057,33 @@ impl Driver<'_> {
 
     /// Updates the tenant's existing reader app in place: never one it does
     /// not own, settled only from this dispatch's successful operation and
-    /// an exact readback.
-    fn update(&self, desired: &Desired) -> Result<(), ApiError> {
-        let action = self.action(&desired.resource, UPDATE_APP, &desired.config_digest, false);
+    /// an exact readback. `withdraw` runs after the pre-dispatch checks and
+    /// before every dispatch (or reconcile), so the call never acts while
+    /// the reader endpoint is still published (ITEM-013), and a refused
+    /// withdrawal (a cancel won, a stale route) dispatches nothing.
+    ///
+    /// `app` is the reader app's name in the persisted plan (equal to
+    /// `desired.resource` ASCII case-insensitively): the journal action is
+    /// keyed by it, so a retry whose profile recases the ID reconciles the
+    /// same step instead of keying (and dispatching) another. ARM reads and
+    /// the call still use the profile's ID.
+    fn update(
+        &self,
+        desired: &Desired,
+        app: &str,
+        withdraw: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let Some(action) = self.update_action(desired, app)? else {
+            // Another action's outcome is unknown (possibly a newer update
+            // of this reader at another configuration): never replay an
+            // older settled update past it. Withdrawn first, as a dispatch
+            // the journal refuses would be.
+            withdraw()?;
+            return Err(conflict(
+                "prior_action_unknown",
+                "an earlier action's outcome is unknown; reconcile it first",
+            ));
+        };
         let updated = |observed: &str| {
             if observed == "updated" {
                 Ok(())
@@ -2158,11 +3092,32 @@ impl Driver<'_> {
             }
         };
         match self.step(&action)? {
+            // A settled step (possibly journaled by code that predates the
+            // withdrawal, with the endpoint still published) is not resent,
+            // but the endpoint still leaves the route before the caller
+            // verifies the fleet; idempotent once withdrawn.
             Some(Step {
                 outcome: StepOutcome::Settled { observed },
                 ..
-            }) => return updated(&observed),
+            }) => {
+                withdraw()?;
+                return updated(&observed);
+            }
             Some(_) => {}
+            // No conditional update is proven for this adapter (see
+            // `Arm::dispatches_new_updates`): refuse before the pre-read,
+            // the withdrawal, the record and the dispatch: this refusal
+            // journals nothing and withdraws nothing itself. The route
+            // stays as earlier work left it (published, or withdrawn by an
+            // earlier run of the same attempt).
+            None if !self.arm.dispatches_new_updates() => {
+                return Err(conflict(
+                    "update_fence_unproven",
+                    "the ARM adapter has no proven conditional update \
+                     (If-Match/ETag fence); no update was recorded and \
+                     this refusal withdrew nothing",
+                ));
+            }
             None => match self.read(&desired.resource)? {
                 None => {
                     return Err(conflict(
@@ -2173,9 +3128,11 @@ impl Driver<'_> {
                 Some(found) if found.owner.as_deref() != Some(self.owner().as_str()) => {
                     return Err(ownership_conflict());
                 }
-                Some(_) => {}
+                // Never roll a reader app that already mounts storage.
+                Some(found) => storage_free(&found)?,
             },
         }
+        withdraw()?;
         let call = Call {
             resource: desired.resource.clone(),
             owner: self.owner(),
@@ -2202,6 +3159,8 @@ impl Driver<'_> {
                     if found.owner.as_deref() == Some(self.owner().as_str())
                         && exact(desired, &found) =>
                 {
+                    // Left unsettled: a retry reconciles and reads again.
+                    storage_free(&found)?;
                     self.settle(sequence, "updated")
                 }
                 _ => Err(unknown()),
@@ -2214,6 +3173,46 @@ impl Driver<'_> {
         }
     }
 
+    /// The update action for reader app `app` (its plan name) at `desired`'s
+    /// configuration, or `None` when another action's outcome is unknown.
+    ///
+    /// Only the latest relevant step is inspected, never older history: an
+    /// uncertain step (at most one, the latest) is this update's own only
+    /// when it is an update of some ASCII recasing of `app` keyed exactly at
+    /// `desired` (reconciled); any other uncertain step, such as a newer
+    /// update at another configuration or an unrelated action, yields `None`
+    /// (an uncertain fleet proof is tolerated: it has no cloud effect and is
+    /// reconciled by the same call). Otherwise the latest update of a
+    /// recasing of `app` is replayed when keyed exactly at `desired` (a
+    /// legacy step keyed by an earlier profile's casing), so no second
+    /// action is created over it; else the action is keyed by `app`.
+    fn update_action(&self, desired: &Desired, app: &str) -> Result<Option<Action>, ApiError> {
+        let keyed =
+            |resource: &str| self.action(resource, UPDATE_APP, &desired.config_digest, false);
+        let ours = |action: &Action| {
+            action.operation == UPDATE_APP
+                && action.resource.eq_ignore_ascii_case(app)
+                && *action == keyed(&action.resource)
+        };
+        let steps = self.ops.journal(self.op())?.steps;
+        if let Some(step) = steps.iter().find(|step| {
+            step.outcome == StepOutcome::Uncertain {} && step.action.operation != ELIGIBLE
+        }) {
+            return Ok(ours(&step.action).then(|| step.action.clone()));
+        }
+        Ok(Some(
+            steps
+                .into_iter()
+                .rev()
+                .map(|step| step.action)
+                .find(|action| {
+                    action.operation == UPDATE_APP && action.resource.eq_ignore_ascii_case(app)
+                })
+                .filter(ours)
+                .unwrap_or_else(|| keyed(app)),
+        ))
+    }
+
     /// The observed fleet may serve the published route: the writer
     /// authority serves a head (no base transition), at the route's lineage
     /// and epoch; the tenant's reader app is ours and runs `desired` in a
@@ -2224,20 +3223,21 @@ impl Driver<'_> {
     /// is reduced). Proven afresh on every call, even after a retry's
     /// earlier proof was journaled: an endpoint is published only on a
     /// current observation.
+    ///
+    /// The journal is resolved only after that fresh proof. An uncertain
+    /// proof of this fleet keyed by another ASCII casing of the app (no cloud
+    /// effect) is the step this proof reconciles and settles; a settled proof
+    /// skips journaling only while no step is uncertain, so the journal's
+    /// guard refuses any other uncertain step before publication.
     fn eligible(
         &self,
         objects: &Objects,
         desired: &Desired,
         target: &str,
         (min, max): (u32, u32),
-        observed: Option<&FleetObservation>,
+        (observed, at): (Option<&FleetObservation>, Option<Duration>),
     ) -> Result<(), ApiError> {
-        let action = self.action(
-            &format!("fleet/{}", desired.resource),
-            ELIGIBLE,
-            target,
-            false,
-        );
+        let fleet = format!("fleet/{}", desired.resource);
         let observed = observed.ok_or_else(|| {
             conflict(
                 "fleet_observation_unavailable",
@@ -2249,6 +3249,7 @@ impl Driver<'_> {
                 if found.owner.as_deref() == Some(self.owner().as_str())
                     && exact(desired, &found) =>
             {
+                storage_free(&found)?;
                 match found.revisions {
                     Revisions::Complete(revisions) => revisions
                         .into_iter()
@@ -2279,12 +3280,7 @@ impl Driver<'_> {
                 ));
             }
         };
-        let ineligible = || {
-            conflict(
-                "replica_ineligible",
-                "a reader replica is not bound to the writer's head, lineage, binding and epoch within its staleness bound",
-            )
-        };
+        let ineligible = replica_ineligible;
         if authority.lineage != format!("{:016x}", route.lineage)
             || Some(authority.epoch) != route.epoch
         {
@@ -2311,7 +3307,8 @@ impl Driver<'_> {
             ));
         }
         if replicas.iter().any(|r| {
-            r.app != desired.resource
+            // The same app (ARM IDs compare ASCII case-insensitively).
+            !r.app.eq_ignore_ascii_case(&desired.resource)
                 || r.revision != revision
                 || r.set_id != head.set_id
                 || r.lineage != route.lineage
@@ -2319,16 +3316,34 @@ impl Driver<'_> {
                 || Some(r.epoch) != route.epoch
                 || r.failed
                 || r.bound_ms == 0
-                || r.age_ms > r.bound_ms
         }) {
             return Err(ineligible());
         }
-        if self
-            .step(&action)?
-            .is_some_and(|step| matches!(step.outcome, StepOutcome::Settled { .. }))
+        // Each age as of now, after this proof's ARM and control reads.
+        within_bounds(replicas, at)?;
+        let keyed = |resource: &str| self.action(resource, ELIGIBLE, target, false);
+        let steps = self.ops.journal(self.op())?.steps;
+        let action = match steps
+            .iter()
+            .find(|step| step.outcome == StepOutcome::Uncertain {})
         {
-            return Ok(());
-        }
+            Some(step)
+                if step.action.resource.eq_ignore_ascii_case(&fleet)
+                    && step.action == keyed(&step.action.resource) =>
+            {
+                step.action.clone()
+            }
+            Some(_) => keyed(&fleet),
+            None => {
+                let action = keyed(&fleet);
+                if steps.iter().any(|step| {
+                    step.action == action && matches!(step.outcome, StepOutcome::Settled { .. })
+                }) {
+                    return Ok(());
+                }
+                action
+            }
+        };
         match self.ops.record(self.op(), &self.attempt, &action)? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, "eligible"),
             Decision::Settled(_) => Ok(()),
@@ -2524,11 +3539,227 @@ fn readers_unanchored() -> ApiError {
     )
 }
 
+fn readers_unverified() -> ApiError {
+    conflict(
+        "readers_unverified",
+        "the reader change was not verified and reserved; reserve it first",
+    )
+}
+
 fn retirement_mismatch() -> ApiError {
     conflict(
         "retirement_receipt_mismatch",
         "the tenant's sealed activation, receipt or route does not match the retirement",
     )
+}
+
+/// The tenant's latest sealed receipt and the apps it owns; see
+/// `Driver::anchor`. Read-only: it needs no actuator claim. ITEM-013: an
+/// anchor whose reader app names one of its writer apps (ASCII
+/// case-insensitively) is refused (`reader_app_mismatch`) for every caller,
+/// retirement included; apps are deduplicated by the same identity.
+fn anchor_of(
+    ops: &Operations,
+    intent: &Intent,
+    objects: &Objects,
+    mismatch: fn() -> ApiError,
+) -> Result<Anchor, ApiError> {
+    let (snapshot, _) = objects.read()?;
+    let Some(Slot::Released {
+        operation_id,
+        terminal_digest,
+    }) = snapshot.lifecycle(&intent.tenant_id).map(|e| &e.slot)
+    else {
+        return Err(mismatch());
+    };
+    let Some((terminal, digest)) = ops.read_terminal(operation_id)? else {
+        return Err(mismatch());
+    };
+    if digest != *terminal_digest || terminal.tenant_id != intent.tenant_id {
+        return Err(mismatch());
+    }
+    let (anchor, terminal, hop) = match &terminal.outcome {
+        TerminalOutcome::Succeeded { .. } => (operation_id.clone(), terminal, None),
+        TerminalOutcome::Cancelled => {
+            let journal = ops.journal(operation_id)?;
+            let mut words = plan(&journal).ok_or_else(mismatch)?.split(' ');
+            let anchor = words.next().ok_or_else(mismatch)?.to_owned();
+            let planned_route = words.next().ok_or_else(mismatch)?.to_owned();
+            let Some((terminal, _)) = ops.read_terminal(&anchor)? else {
+                return Err(mismatch());
+            };
+            match &terminal.outcome {
+                TerminalOutcome::Succeeded { receipt } if receipt.operation_id == anchor => {}
+                _ => return Err(mismatch()),
+            }
+            (anchor, terminal, Some(planned_route))
+        }
+        TerminalOutcome::Retired => return Err(mismatch()),
+    };
+    let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
+        return Err(mismatch());
+    };
+    if terminal.tenant_id != intent.tenant_id {
+        return Err(mismatch());
+    }
+    let route = snapshot
+        .record_for(&intent.tenant_id)
+        .cloned()
+        .ok_or_else(mismatch)?;
+    let current = control_state::route_digest(&route);
+    let journal = ops.journal(&anchor)?;
+    let reader_plan = plan(&journal).and_then(ReaderPlan::parse);
+    // ITEM-013: after a cancelled change (only a cancel can leave it
+    // so), the route may be the receipt's with the endpoint the anchor
+    // published withdrawn: it stays withdrawn, and the next change
+    // plans from it (its fleet is unverified until then).
+    let withdrawn = match (&hop, &reader_plan) {
+        (Some(_), Some(plan)) if current != receipt.route_digest => {
+            plan.endpoint.clone().filter(|endpoint| {
+                plan.target == receipt.route_digest
+                    && control_state::reader_withdrawn(&route, &receipt.route_digest, endpoint)
+            })
+        }
+        _ => None,
+    };
+    if current != receipt.route_digest && withdrawn.is_none() {
+        return Err(mismatch());
+    }
+    // The cancelled change was planned on the receipt's route, or on
+    // that route withdrawn (a change after an earlier cancel).
+    if let Some(planned) = &hop
+        && *planned != receipt.route_digest
+        && !(withdrawn.is_some() && *planned == current)
+    {
+        return Err(mismatch());
+    }
+    let created = apps(&journal, CREATE_APP, &["created"]);
+    let mut owned: Vec<App> = match reader_plan {
+        Some(plan) => plan
+            .apps
+            .into_iter()
+            .chain(created.into_iter().map(|name| App { name, reader: true }))
+            .collect(),
+        None => created
+            .into_iter()
+            .map(|name| App {
+                name,
+                reader: false,
+            })
+            .collect(),
+    };
+    readers_disjoint(&owned)?;
+    let mut seen = std::collections::BTreeSet::new();
+    owned.retain(|app| seen.insert(app.name.to_ascii_lowercase()));
+    Ok(Anchor {
+        operation_id: anchor,
+        receipt,
+        route,
+        withdrawn,
+        apps: owned,
+        released: (operation_id.clone(), terminal_digest.clone()),
+    })
+}
+
+/// The read-only checks of `Driver::reserve_planned`: the operation is not
+/// sealed and has a settled plan; `None` when it already holds the slot
+/// reserved against that plan's route, else the current anchor (which must
+/// be the plan's anchor operation and route) and the route to reserve.
+/// Anything else refuses (`mismatch` for a missing, stale or differently
+/// bound plan). It needs no actuator claim and writes nothing; the
+/// reservation CAS still decides a race.
+fn planned_anchor(
+    ops: &Operations,
+    intent: &Intent,
+    objects: &Objects,
+    mismatch: fn() -> ApiError,
+) -> Result<Option<(Anchor, String)>, ApiError> {
+    if ops.read_terminal(&intent.operation_id)?.is_some() {
+        return Err(ended());
+    }
+    let journal = ops.journal(&intent.operation_id)?;
+    let mut words = plan(&journal).ok_or_else(mismatch)?.split(' ');
+    let (Some(planned), Some(route)) = (words.next(), words.next()) else {
+        return Err(mismatch());
+    };
+    let (snapshot, _) = objects.read()?;
+    if let Some(slot) = holds(&snapshot, intent) {
+        return match slot {
+            Slot::Reserved {
+                expected_route: Some(held),
+                ..
+            } if held == route => Ok(None),
+            _ => Err(mismatch()),
+        };
+    }
+    let anchor = anchor_of(ops, intent, objects, mismatch)?;
+    if anchor.operation_id != planned || anchor.planned() != route {
+        return Err(mismatch());
+    }
+    Ok(Some((anchor, route.to_owned())))
+}
+
+/// The owner tag the operation's resources carry.
+fn owner_of(intent: &Intent) -> String {
+    format!("{OWNER_TAG}:{}", intent.tenant_id)
+}
+
+/// The journal action `intent`'s driver keys for `operation` on `resource`
+/// at `detail` ([`Driver`]'s `action`).
+fn keyed(
+    intent: &Intent,
+    resource: &str,
+    operation: &str,
+    detail: &str,
+    destructive: bool,
+) -> Action {
+    Action {
+        resource: resource.to_owned(),
+        operation: operation.to_owned(),
+        request_digest: sha256_hex(
+            format!("{}\0{resource}\0{operation}\0{detail}", owner_of(intent)).as_bytes(),
+        ),
+        destructive,
+    }
+}
+
+/// EPIC-008 ITEM-020: whether every step `journal` holds is one of the
+/// settled, read-only verifies a present reader change records before its
+/// reader app's create or in-place update: its plan ([`reader_plan`]'s
+/// `control/receipt` verify keyed by the intent's request digest) or
+/// [`Driver`]'s verify of one of `profile`'s pre-existing resources at its
+/// configuration. None may be uncertain, carry a cloud operation handle or
+/// be destructive; any other step (a create, update, eligibility proof,
+/// stop, pin release, guard or a verify keyed otherwise) is not one. True
+/// for an empty journal. Such a history recorded no cloud effect to
+/// recover: the reader action its plan takes is still new.
+pub(super) fn reader_steps_read_only(
+    journal: &Journal,
+    intent: &Intent,
+    profile: &Preflighted,
+) -> bool {
+    let plan = Action {
+        resource: PLAN.to_owned(),
+        operation: VERIFY.to_owned(),
+        request_digest: intent.request_digest.clone(),
+        destructive: false,
+    };
+    journal.steps.iter().all(|step| {
+        matches!(step.outcome, StepOutcome::Settled { .. })
+            && step.arm_operation.is_none()
+            && (step.action == plan
+                || profile.profile.resources.iter().any(|desired| {
+                    desired.ownership == Ownership::Verified
+                        && step.action
+                            == keyed(
+                                intent,
+                                &desired.resource,
+                                VERIFY,
+                                &desired.config_digest,
+                                false,
+                            )
+                }))
+    })
 }
 
 fn plan(journal: &Journal) -> Option<&str> {
@@ -2540,6 +3771,27 @@ fn plan(journal: &Journal) -> Option<&str> {
         }
         _ => None,
     })
+}
+
+/// ITEM-013: the facts a `set_readers` cancel is judged on
+/// ([`control_state::Snapshot::request_cancel_readers`]): the endpoint an
+/// in-place (present) change plans (None for a removal or an unplanned
+/// change) and whether it journaled an in-place update.
+pub(super) fn reader_cancel_facts(journal: &Journal, payload: &Payload) -> (Option<String>, bool) {
+    let endpoint = match payload {
+        Payload::SetReaders {
+            fleet: Fleet::Present { .. },
+            ..
+        } => plan(journal)
+            .and_then(ReaderPlan::parse)
+            .and_then(|plan| plan.endpoint),
+        _ => None,
+    };
+    let dispatched = journal
+        .steps
+        .iter()
+        .any(|step| step.action.operation == UPDATE_APP);
+    (endpoint, dispatched)
 }
 
 /// Called by the sealing journal CAS: a cancelled operation ends only once
@@ -2592,16 +3844,24 @@ pub(super) fn terminal_ready(
                     && step.action.operation == RELEASE
                     && matches!(&step.outcome, StepOutcome::Settled { .. })
             });
+            // ITEM-013: an update or stop that may still act (its cloud
+            // operation never proven terminal) holds the seal: a cancelled
+            // change must not anchor the next one while it can still act.
+            let acting = journal.steps.iter().any(|step| {
+                matches!(step.action.operation.as_str(), UPDATE_APP | STOP_APP)
+                    && step.outcome == (StepOutcome::Uncertain {})
+            });
             if apps(journal, CREATE_APP, &["created"])
                 .iter()
                 .all(|app| deleted.contains(app))
                 && (!held || released)
+                && !acting
             {
                 Ok(())
             } else {
                 Err(conflict(
                     "cleanup_pending",
-                    "an app this operation created is not deleted yet, or its lifecycle guard is not released; run the cleanup",
+                    "an app this operation created is not deleted yet, an update or stop it sent is not proven terminal, or its lifecycle guard is not released; run the cleanup",
                 ))
             }
         }

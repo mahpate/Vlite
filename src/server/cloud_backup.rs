@@ -164,6 +164,14 @@ pub(super) struct Blob {
     pub etag: String,
 }
 
+pub(super) struct ObjectPage {
+    pub names: Vec<String>,
+    /// Opaque continuation marker. Pass it only to the same prefix listing.
+    pub next_marker: Option<String>,
+}
+
+const OBJECT_PAGE_MAX: usize = 5000;
+
 /// Blocking object store. Implementations never follow redirects, never log
 /// credentials and keep ETags verbatim.
 pub(super) trait ObjectStore: Send + Sync {
@@ -176,6 +184,34 @@ pub(super) trait ObjectStore: Send + Sync {
     /// Deleting a missing object succeeds.
     fn delete(&self, name: &str) -> Result<(), StoreError>;
     fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError>;
+
+    /// One ascending page under `prefix`; markers are opaque and exclusive.
+    /// Implementations with native paging should override this bounded
+    /// fallback, which preserves compatibility for in-memory wrappers.
+    fn list_page(
+        &self,
+        prefix: &str,
+        marker: Option<&str>,
+        count: usize,
+    ) -> Result<ObjectPage, StoreError> {
+        if !(1..=OBJECT_PAGE_MAX).contains(&count) {
+            return Err(StoreError::Failed("invalid listing page size".into()));
+        }
+        let mut names = self.list(prefix)?;
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(StoreError::Failed("the listing repeated an object".into()));
+        }
+        let start = marker.map_or(0, |marker| {
+            names.partition_point(|name| name.as_str() <= marker)
+        });
+        let end = start.saturating_add(count).min(names.len());
+        let next_marker = (end < names.len()).then(|| names[end - 1].clone());
+        Ok(ObjectPage {
+            names: names[start..end].to_vec(),
+            next_marker,
+        })
+    }
 }
 
 // ----------------------------------------------------------------- target
@@ -3236,6 +3272,46 @@ mod tests {
         assert_eq!(api.code, "writer_rebase_required");
         let (resolved, _, _) = env.sets.resolve_ha_baseline(&authority).unwrap().unwrap();
         assert_eq!(resolved, committed);
+    }
+
+    /// ITEM-007 barrier effect on a serving writer: a hold landing while a
+    /// publication is in flight retires the version it read, so that one
+    /// publication loses exactly like a rival commit (typed rebase, orphan
+    /// set never selected, head unchanged); the writer is not stopped and
+    /// its next publication, which re-reads the authority, commits.
+    #[test]
+    fn a_hold_during_publication_requires_one_rebase_then_publishes() {
+        use crate::server::tenant_provisioning::guard::{
+            Guards,
+            tests::{OPERATION, TENANT},
+        };
+        let env = setup();
+        let (authority, claim) = setup_ha(&env);
+        let original = authority.read().unwrap();
+        let (orphan, uploads) = prepare_ha(&env, &authority, &claim, BASE);
+        let holder = Guards::new(env.meta.clone(), &env.sets.prefix);
+        let key = format!("{}authority.json", env.sets.prefix);
+        env.meta.hook(Op::Put, &key, move || {
+            holder.hold(TENANT, OPERATION).unwrap();
+        });
+        let result = env
+            .sets
+            .publish_ha(&authority, &claim, &orphan, &uploads, BASE, &open);
+        let current = authority.read().unwrap();
+        assert_eq!(current.record, original.record);
+        assert_ne!(current.etag, original.etag);
+        let api = ApiError::from(result.unwrap_err());
+        assert_eq!(api.status, StatusCode::CONFLICT);
+        assert_eq!(api.code, "writer_rebase_required");
+        assert!(env.sets.resolve_ha_baseline(&authority).unwrap().is_none());
+        let (next, uploads) = prepare_ha(&env, &authority, &claim, BASE + 1000);
+        let committed = env
+            .sets
+            .publish_ha(&authority, &claim, &next, &uploads, BASE + 1000, &open)
+            .unwrap();
+        let (resolved, _, manifest) = env.sets.resolve_ha_baseline(&authority).unwrap().unwrap();
+        assert_eq!(resolved, committed);
+        assert_eq!(manifest, next);
     }
 
     #[test]

@@ -530,10 +530,156 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Moves `from` to `to` only while nothing exists at `to`. Unlike
-/// `std::fs::rename`, it never replaces a file or an empty directory. A
-/// file system without such a rename returns `Unsupported`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// `statfs` `f_type` of the SMB1 dialect of the Linux SMB client
+/// (`include/uapi/linux/magic.h`; `CIFS_MAGIC_NUMBER` before Linux 6.x).
+/// libc does not define it.
+#[cfg(target_os = "linux")]
+pub(in crate::server) const CIFS_SUPER_MAGIC: u32 = 0xFF53_4D42;
+/// `statfs` `f_type` the Linux SMB client reports for SMB2 and later
+/// dialects (`include/uapi/linux/magic.h`; `SMB2_MAGIC_NUMBER` before 6.x).
+#[cfg(target_os = "linux")]
+pub(in crate::server) const SMB2_SUPER_MAGIC: u32 = 0xFE53_4D42;
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Test-only: given a parent directory as passed to `rename_no_replace`,
+    /// `Some` replaces its `fstatfs` result; `None` keeps the real one.
+    #[allow(clippy::type_complexity)]
+    static FILE_SYSTEM: std::cell::RefCell<
+        Option<Box<dyn Fn(&FilePath) -> Option<std::io::Result<u32>>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: simulates the file system type of parents on this thread.
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) fn simulate_file_system(
+    f: impl Fn(&FilePath) -> Option<std::io::Result<u32>> + 'static,
+) {
+    FILE_SYSTEM.with(|seam| *seam.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) fn clear_simulated_file_system() {
+    FILE_SYSTEM.with(|seam| *seam.borrow_mut() = None);
+}
+
+/// Linux: one path's opened parent directory and final name. The rename and
+/// the file system check use the same directory handle, so swapping a parent
+/// path after the check cannot redirect the rename to an unchecked one.
+#[cfg(target_os = "linux")]
+struct OpenedParent {
+    dir: std::fs::File,
+    name: std::ffi::CString,
+}
+
+#[cfg(target_os = "linux")]
+impl OpenedParent {
+    fn open(path: &FilePath) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        // `Path` drops a trailing `/` or `/.`; requiring the raw bytes to end
+        // with the final name refuses them, as `file_name` refuses `..`, `/`.
+        let name = path.file_name().ok_or_else(invalid)?;
+        if !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
+            return Err(invalid());
+        }
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => FilePath::new("."),
+        };
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)?;
+        Self::refuse_smb(parent, &dir)?;
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid())?;
+        Ok(Self { dir, name })
+    }
+
+    /// The Linux SMB client enforces `RENAME_NOREPLACE` only against its own
+    /// cached view and sends the server a rename that replaces an existing
+    /// target, so another client's file created meanwhile is overwritten. A
+    /// parent on SMB/CIFS, or whose type cannot be read, is refused. This is
+    /// a deny-list, not a safety claim for any other file system.
+    fn refuse_smb(parent: &FilePath, dir: &std::fs::File) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        #[cfg(test)]
+        let simulated = FILE_SYSTEM.with(|seam| seam.borrow().as_ref().and_then(|f| f(parent)));
+        #[cfg(not(test))]
+        let simulated: Option<std::io::Result<u32>> = None;
+        let kind = match simulated {
+            Some(kind) => kind,
+            None => {
+                let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+                // SAFETY: `dir` is an open descriptor and `stat` is writable
+                // memory of the right type; it is read only on success.
+                if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
+                    // SAFETY: initialised by the successful call above.
+                    // `f_type`'s width varies by architecture; the magics are
+                    // 32-bit values.
+                    Ok(unsafe { stat.assume_init() }.f_type as u32)
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+        };
+        let unsupported = |why: String| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{why}; nothing was moved"),
+            )
+        };
+        match kind {
+            Ok(CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC) => Err(unsupported(format!(
+                "the file system at {} is SMB/CIFS, whose rename does not refuse \
+                 replacement on the server",
+                parent.display()
+            ))),
+            Ok(_) => Ok(()),
+            Err(error) => Err(unsupported(format!(
+                "the file system at {} could not be identified, so an SMB/CIFS \
+                 rename that may replace on the server cannot be excluded: {error}",
+                parent.display()
+            ))),
+        }
+    }
+}
+
+/// Moves `from` to `to` with the kernel's no-replace rename
+/// (`RENAME_NOREPLACE`), which asks the file system to fail rather than
+/// replace a file or an empty directory at `to`. Whether that holds against
+/// other clients or hosts is up to the file system and is not verified here.
+/// A file system that rejects the flag returns `Unsupported`, and a path
+/// without a final name is `InvalidInput`. The only extra guard (see
+/// `OpenedParent::refuse_smb`) returns `Unsupported` for a parent directory
+/// on SMB/CIFS or of unidentifiable type, because the Linux SMB client is
+/// known to replace on the server. It does not detect every unsafe file
+/// system: NFS, FUSE, 9p, and overlayfs (even over SMB/CIFS) are not
+/// qualified.
+#[cfg(target_os = "linux")]
+pub(in crate::server) fn rename_no_replace(from: &FilePath, to: &FilePath) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (from, to) = (OpenedParent::open(from)?, OpenedParent::open(to)?);
+    // SAFETY: both descriptors are open and both names are NUL-terminated
+    // strings that outlive the call.
+    let status = unsafe {
+        libc::renameat2(
+            from.dir.as_raw_fd(),
+            from.name.as_ptr(),
+            to.dir.as_raw_fd(),
+            to.name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
+        return Ok(());
+    }
+    Err(exclusive_rename_error(std::io::Error::last_os_error()))
+}
+
+/// macOS: `renamex_np` with `RENAME_EXCL`.
+#[cfg(target_os = "macos")]
 pub(in crate::server) fn rename_no_replace(from: &FilePath, to: &FilePath) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = |path: &FilePath| {
@@ -542,30 +688,22 @@ pub(in crate::server) fn rename_no_replace(from: &FilePath, to: &FilePath) -> st
     };
     let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both pointers are NUL-terminated strings that outlive the call.
-    #[cfg(target_os = "linux")]
-    let status = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    // SAFETY: as above.
-    #[cfg(target_os = "macos")]
     let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     if status == 0 {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    // EINVAL, ENOSYS or ENOTSUP: the file system has no exclusive rename.
-    Err(match error.raw_os_error() {
+    Err(exclusive_rename_error(std::io::Error::last_os_error()))
+}
+
+/// EINVAL, ENOSYS or ENOTSUP: the file system has no exclusive rename.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exclusive_rename_error(error: std::io::Error) -> std::io::Error {
+    match error.raw_os_error() {
         Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => {
             std::io::Error::new(std::io::ErrorKind::Unsupported, error)
         }
         _ => error,
-    })
+    }
 }
 
 /// Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`.
@@ -2178,6 +2316,77 @@ pub(in crate::server) mod tests {
         rename_no_replace(&from, &to).unwrap();
         assert!(!from.exists());
         assert_eq!(std::fs::read(to.join("data")).unwrap(), b"x");
+    }
+
+    /// Linux: an SMB/CIFS parent on either side, or one whose file system
+    /// cannot be identified, is refused before anything moves, even onto a
+    /// free name. Any other type keeps the kernel's own no-replace rename.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_no_replace_refuses_smb_or_unidentified_parents_before_moving() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let from = left.join("from");
+        std::fs::write(&from, b"x").unwrap();
+        let to = right.join("to");
+        for refused in [Some(CIFS_SUPER_MAGIC), Some(SMB2_SUPER_MAGIC), None] {
+            for side in [&left, &right] {
+                let side = side.clone();
+                simulate_file_system(move |parent| {
+                    (parent == side).then(|| refused.ok_or_else(|| std::io::Error::other("down")))
+                });
+                let error = rename_no_replace(&from, &to).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"x", "{error}");
+                assert!(!to.exists(), "{error}");
+            }
+        }
+        // ext4's magic: no safety claim, just the unchanged kernel rename.
+        simulate_file_system(|_| Some(Ok(0xEF53)));
+        rename_no_replace(&from, &to).unwrap();
+        clear_simulated_file_system();
+        assert_eq!(std::fs::read(&to).unwrap(), b"x");
+    }
+
+    /// Linux: the check and the rename share one opened parent, so a path
+    /// that names no final entry is refused rather than re-resolved.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_no_replace_refuses_paths_without_a_final_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::create_dir(&from).unwrap();
+        let free = dir.path().join("free");
+        let mut slash = from.clone().into_os_string();
+        slash.push("/");
+        for (source, target) in [
+            (PathBuf::from(&slash), free.clone()),
+            (from.join("."), free.clone()),
+            (from.clone(), dir.path().join("free/..")),
+            (from.clone(), PathBuf::from("/")),
+        ] {
+            let error = rename_no_replace(&source, &target).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{source:?}");
+            assert!(from.is_dir() && !free.exists(), "{source:?} {target:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publication_onto_an_smb_output_parent_is_refused_before_moving() {
+        let env = setup();
+        let output = env.request().output;
+        simulate_file_system(|_| Some(Ok(SMB2_SUPER_MAGIC)));
+        let error = env.restore(&env.request()).unwrap_err();
+        clear_simulated_file_system();
+        assert_eq!(error.code, "restore_publication_unsupported", "{error}");
+        assert!(!output.exists());
+        assert_eq!(env.pins(), 0);
+        assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+        env.restore(&env.request()).unwrap();
+        assert_eq!(names(&output), ["admin", "database.vlite"]);
     }
 
     #[test]

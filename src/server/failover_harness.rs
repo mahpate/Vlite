@@ -3,6 +3,8 @@
 
 //! An offline interleaving model, not an executing coordinator or fence.
 
+mod prototype;
+
 use sha2::{Digest, Sha256};
 
 use super::authority::{HeadRef, Observed, Phase, Record};

@@ -14,7 +14,7 @@ use vlite::{
         BearerToken, CloudRestore, GatewayTrust, GatewayTrustConfig, GroupCommitConfig, Managed,
         ManagedHandle, ReaderApply, ReaderApplyConfig, RecoveryError, RestoreMode, ServeMode,
         ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configured_admin_router,
-        read_token_file, selected_database,
+        read_token_file, secret_projection::SecretProjection, selected_database,
     },
 };
 
@@ -23,6 +23,46 @@ vlite-server failover report|execute --target-file <json> [options] (run without
 vlite-server authority init|show --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
 Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database)";
+
+/// Every option the server launch parser `config()` accepts, in parser order.
+/// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
+/// the list against the parser. This is capability evidence only: a listed
+/// flag says the binary parses it, not that its behaviour is qualified.
+const SERVER_FLAGS: &[&str] = &[
+    "--authority-target-file",
+    "--authority-shared-key-file",
+    "--authority-recheck-ms",
+    "--archive-policy-file",
+    "--reader-apply-file",
+    "--tenant-deployments-file",
+    "--gateway-trust-file",
+    "--providers-file",
+    "--memory-bindings-file",
+    "--lock-held-reads",
+    "--group-commit",
+    "--group-commit-requests",
+    "--group-commit-bytes",
+    "--group-commit-delay-ms",
+    "--durability",
+    "--flush-interval-ms",
+    "--serve-mode",
+    "--otlp-endpoint",
+    "--create-if-missing",
+    "--create-format",
+    "--bind",
+    "--grpc-bind",
+    "--tls-cert",
+    "--tls-key",
+    "--grpc-tls-client-ca",
+    "--grpc-tls-cert",
+    "--grpc-tls-key",
+    "--log-buffer",
+    "--ann-snapshot",
+    "--encryption-key-file",
+    "--allow-remote",
+    "--token-file",
+    "--insecure-local",
+];
 
 struct Config {
     providers: vlite::server::providers::ProviderRegistry,
@@ -57,6 +97,9 @@ struct Config {
     accounts: AccountSettings,
     /// EPIC-002: `--serve-mode` / `VLITE_SERVE_MODE`, default standalone.
     serve_mode: ServeMode,
+    /// Value-free `/ready` witness of the mounted HA secret files
+    /// (`VLITE_HA_PROJECTION_*`), bound to `serve_mode`.
+    secret_projection: Option<SecretProjection>,
     /// EPIC-004: `--gateway-trust-file`, validated (nothing contacted yet).
     gateway_trust: Option<GatewayTrustConfig>,
     reader_apply: Option<ReaderApplyConfig>,
@@ -409,6 +452,16 @@ fn config() -> Result<Config, Box<dyn Error>> {
                 .map_err(|_| "VLITE_SERVE_MODE must be standalone, writer or reader")?,
         },
     };
+    // A value-free `/ready` witness of the mounted HA secret files, bound to
+    // the role this process serves.
+    let secret_projection = SecretProjection::from_env()?;
+    if let Some(projection) = &secret_projection {
+        projection.require_role(match serve_mode {
+            ServeMode::Writer => "writer",
+            ServeMode::Reader => "reader",
+            ServeMode::Standalone => "standalone",
+        })?;
+    }
     if authority_target_file.is_some()
         || authority_shared_key_file.is_some()
         || authority_recheck_ms.is_some()
@@ -719,6 +772,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
         tenant_deployments,
+        secret_projection,
     };
     // Validate every option before creating or opening a database.
     options(&config, None).validate()?;
@@ -1197,6 +1251,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         Some(deployments) => service.with_managed_tenant_deployments(deployments),
         None => service,
     };
+    let service = service.with_secret_projection(config.secret_projection.clone());
     let registered = (|| -> Result<(), Box<dyn Error>> {
         if let Some(tls) = &config.rest_tls {
             service.register_tls(tls.clone())?;
@@ -1494,6 +1549,17 @@ async fn serve(
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Only `--help` as the sole argument: no environment, file or database is
+    // read. With any other argument it keeps its previous meaning (a database
+    // path first, an unknown option later), so a database literally named
+    // --help is still served when options follow it, or with a ./ prefix.
+    if args.len() == 1 && args[0] == "--help" {
+        println!(
+            "{USAGE}\nvlite-server --help (only as the sole argument): print this text and exit without reading the environment or opening, creating or locking anything\nserver flags: {}",
+            SERVER_FLAGS.join(" ")
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some(command) = args
         .first()
         .and_then(|first| first.to_str())

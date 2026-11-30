@@ -1125,6 +1125,8 @@ mod tests {
         /// The old and new epoch of each promotion.
         promoted: Mutex<Vec<(u64, u64)>>,
         during_probe: Hook,
+        /// Runs before the fence command is issued (nothing fenced yet).
+        before_fence: Hook,
         during_fence: Hook,
     }
 
@@ -1157,6 +1159,9 @@ mod tests {
         }
 
         fn fence(&self, record: &Record) -> Result<u64, String> {
+            if let Some(before) = self.before_fence.lock().unwrap().take() {
+                before();
+            }
             self.fenced
                 .lock()
                 .unwrap()
@@ -1465,6 +1470,47 @@ mod tests {
         let mut supervisor = supervisor(&memory, &fake, 1);
         seen_ready(&mut supervisor, &fake);
         assert_eq!(supervisor.tick(), Tick::Aborted("lifecycle_reserved"));
+        assert_eq!(fake.fences(), 1);
+        assert_eq!(fake.promotes(), 0);
+        assert_eq!(authority(&memory).read().unwrap().record, before.record);
+    }
+
+    /// ITEM-007 limit, not closed by the authority barrier: a hold that is
+    /// fully established (guard and barrier) after promotion checked the
+    /// guard but before it issues the fence command does not stop the
+    /// fence, an external effect no store compare-and-swap conditions. Only
+    /// the transfer is refused; the old writer stays fenced, unpromoted.
+    #[test]
+    fn drill_a_hold_established_before_the_fence_command_does_not_stop_it() {
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let held = memory.clone();
+        *fake.before_fence.lock().unwrap() = Some(Box::new(move || {
+            crate::server::tenant_provisioning::guard::tests::held(&held, "test/", false);
+        }));
+        let mut supervisor = supervisor(&memory, &fake, 1);
+        seen_ready(&mut supervisor, &fake);
+        assert_eq!(supervisor.tick(), Tick::Aborted("lifecycle_reserved"));
+        assert_eq!(fake.fences(), 1, "the fence still ran under the hold");
+        assert_eq!(fake.promotes(), 0);
+        assert_eq!(authority(&memory).read().unwrap().record, before.record);
+    }
+
+    /// ITEM-007: a hold taken after `execute` checked the guard, just before
+    /// its transfer write, still stops the transfer.
+    #[test]
+    fn drill_a_hold_taken_inside_the_transfer_aborts_it() {
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let held = memory.clone();
+        memory.hook(Op::Put, "authority.json", move || {
+            crate::server::tenant_provisioning::guard::tests::held(&held, "test/", false);
+        });
+        let mut supervisor = supervisor(&memory, &fake, 1);
+        seen_ready(&mut supervisor, &fake);
+        assert_eq!(supervisor.tick(), Tick::Aborted("authority_changed"));
         assert_eq!(fake.fences(), 1);
         assert_eq!(fake.promotes(), 0);
         assert_eq!(authority(&memory).read().unwrap().record, before.record);

@@ -930,7 +930,7 @@ impl Accounts {
         self.https || self.loopback_only || self.trusted_proxy
     }
 
-    fn secure_request(&self, headers: &HeaderMap) -> bool {
+    pub(super) fn secure_request(&self, headers: &HeaderMap) -> bool {
         self.https
             || (self.trusted_proxy
                 && forwarded(headers, "x-forwarded-proto")

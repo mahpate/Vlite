@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, Database, Progress, Service, log_stderr};
+use super::{ApiError, Clock, Database, Progress, Service, log_stderr};
 use crate::server::{
     cloud_backup::{
         self as cloud, HaIdentity, Manifest, PinKind, Record, SetState, Sets, archive::Follow,
@@ -144,11 +144,64 @@ fn io_error(error: std::io::Error) -> ApiError {
     )
 }
 
-fn replica() -> String {
-    std::env::var("CONTAINER_APP_REPLICA_NAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| format!("pid-{}", std::process::id()))
-        .chars()
+const CLOCK_INVALID: &str = "the local monotonic clock cannot age a freshness confirmation";
+
+fn clock_invalid() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "reader_apply_clock_invalid",
+        CLOCK_INVALID,
+    )
+}
+
+/// A step that cannot anchor or publish confirms nothing and is retried.
+fn log_clock_invalid() {
+    log_stderr(
+        "warn",
+        "reader_apply",
+        json!({"event":"reader_apply_clock_invalid","reason":CLOCK_INVALID}).to_string(),
+    );
+}
+
+fn replica(isolated: bool) -> Result<String, ApiError> {
+    replica_identity(
+        std::env::var("CONTAINER_APP_REPLICA_NAME").ok(),
+        std::env::var("HOSTNAME").ok(),
+        std::process::id(),
+        isolated,
+    )
+}
+
+/// The pin-owner name of this replica: the platform replica name, else
+/// the host name, else `pid-<pid>`. Isolated pins release and recover by
+/// this name, so there it must be a set, non-empty platform name usable
+/// verbatim: a `pid-<pid>` fallback, or a name rewritten or truncated by
+/// sanitizing, could equal another live replica's and release its pins.
+fn replica_identity(
+    container: Option<String>,
+    host: Option<String>,
+    pid: u32,
+    isolated: bool,
+) -> Result<String, ApiError> {
+    let raw = container.or(host);
+    let name = sanitize(raw.as_deref().unwrap_or(&format!("pid-{pid}")));
+    if isolated
+        && raw
+            .as_deref()
+            .is_none_or(|raw| raw.is_empty() || raw != name)
+    {
+        return Err(error(
+            "reader_apply_invalid",
+            "isolated reader pins need a unique platform replica name \
+             (CONTAINER_APP_REPLICA_NAME or HOSTNAME) of at most 120 \
+             characters from [A-Za-z0-9._-]",
+        ));
+    }
+    Ok(name)
+}
+
+fn sanitize(raw: &str) -> String {
+    raw.chars()
         .take(120)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -197,10 +250,12 @@ fn clean_slots(dirs: &[PathBuf; 2]) {
 
 impl ReaderApply {
     pub fn enroll(config: ReaderApplyConfig) -> Result<Self, String> {
+        let fail = |error: ApiError| format!("{}: {}", error.code, error.message);
+        // Before any store access: an ambiguous pin owner touches nothing.
+        let replica = replica(config.isolated_pins).map_err(fail)?;
         let sets = cloud_recovery::connect(&config.target_file, config.shared_key_file.as_deref())
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        Self::enroll_with(sets, config, &replica(), unix_ms())
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+        Self::enroll_with(sets, config, &replica, unix_ms()).map_err(fail)
     }
 
     pub(super) fn enroll_with(
@@ -209,6 +264,22 @@ impl ReaderApply {
         replica: &str,
         now: u64,
     ) -> Result<Self, ApiError> {
+        Self::enroll_clocked(sets, config, replica, now, Clock::system())
+    }
+
+    /// Enrolls with `clock` as the local monotonic freshness source; `now`
+    /// is wall time for pins and diagnostics only.
+    pub(super) fn enroll_clocked(
+        sets: Sets,
+        config: ReaderApplyConfig,
+        replica: &str,
+        now: u64,
+        clock: Clock,
+    ) -> Result<Self, ApiError> {
+        let progress = Arc::new(Progress::with_clock(clock));
+        // Anchored before the authoritative read: every read, fetch, apply
+        // and copy below consumes the staleness bound.
+        let anchor = progress.sample().ok_or_else(clock_invalid)?;
         let authority = sets.read_authority()?;
         let head = authority
             .as_ref()
@@ -348,12 +419,13 @@ impl ReaderApply {
                 return Err(error);
             }
         };
-        let progress = Arc::new(Progress::default());
         progress.set_bound(config.staleness_bound_ms);
-        progress.confirm(sequence, now);
         // Only an HA follower, whose authority scope is checked, stamps.
-        if let (Some(head), Some(_)) = (head, &fetched.ha) {
-            progress.set_epoch(head.epoch);
+        let epoch = head.filter(|_| fetched.ha.is_some()).map(|head| head.epoch);
+        if !progress.publish(sequence, epoch, anchor, now) {
+            clean_slots(&dirs);
+            release(&sets, isolated, &chosen.set_id, &pin.id, now);
+            return Err(clock_invalid());
         }
         log_stderr(
             "info",
@@ -493,6 +565,12 @@ impl Follower {
         if self.progress.failure().is_some() || state.released {
             return Step::Stopped;
         }
+        // Anchored before the authoritative read: the reads, apply and swap
+        // of this step consume the staleness bound.
+        let Some(anchor) = self.progress.sample() else {
+            log_clock_invalid();
+            return Step::Retry;
+        };
         let result = (|| {
             let authority = self.sets.read_authority()?;
             if self.ha.is_some() && authority.is_none() {
@@ -580,12 +658,17 @@ impl Follower {
                         .follow_archive(&self.record, &self.manifest, &self.slots[standby])?
                 }
             };
-            let confirmed_at = if authority.as_ref().is_some_and(|observed| {
+            // A recovering authority's frozen base confirms nothing: what is
+            // served is recorded, but the earlier anchor is kept.
+            let recovering = authority.as_ref().is_some_and(|observed| {
                 observed.record.phase == crate::server::authority::Phase::Recovering
-            }) {
-                self.progress.applied().1
-            } else {
-                now
+            });
+            let record = |sequence: u64| {
+                if recovering {
+                    self.progress.hold(sequence, epoch)
+                } else {
+                    self.progress.publish(sequence, epoch, anchor, now)
+                }
             };
             let (sequence, segments) = match followed {
                 Follow::Applied { sequence, segments } => (sequence, segments),
@@ -602,9 +685,9 @@ impl Follower {
                 ));
             }
             if sequence == served {
-                self.progress.confirm(served, confirmed_at);
-                if let Some(epoch) = epoch {
-                    self.progress.set_epoch(epoch);
+                if !record(served) {
+                    log_clock_invalid();
+                    return Ok(Step::Retry);
                 }
                 return Ok(Step::Confirmed);
             }
@@ -622,9 +705,12 @@ impl Follower {
                 .swap_reader_generation(next)
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
             state.served = standby;
-            self.progress.confirm(sequence, confirmed_at);
-            if let Some(epoch) = epoch {
-                self.progress.set_epoch(epoch);
+            if !record(sequence) {
+                // The new generation is served; its sequence must not stay
+                // behind it, so keep the earlier anchor and retry.
+                self.progress.hold(sequence, epoch);
+                log_clock_invalid();
+                return Ok(Step::Retry);
             }
             log_stderr(
                 "info",
@@ -666,6 +752,59 @@ impl Follower {
                 );
                 Step::Failed
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replica_identity;
+
+    fn name(container: Option<&str>, host: Option<&str>, isolated: bool) -> Result<String, String> {
+        replica_identity(container.map(Into::into), host.map(Into::into), 1, isolated)
+            .map_err(|error| error.code.to_owned())
+    }
+
+    /// design-tenant-provisioning ITEM-008: with isolated pins, enrollment
+    /// releases every reader pin object carrying this replica's reason and
+    /// control recovery selects a stopped replica's pins by it, so two
+    /// replicas sharing a name would release each other's live pins. The
+    /// legacy record-pin mode keeps its existing derivation unchanged.
+    #[test]
+    fn isolated_reader_pins_need_an_unambiguous_replica_name() {
+        let long = "r".repeat(121);
+        // Legacy mode: unchanged, including the colliding fallbacks.
+        assert_eq!(name(None, None, false).unwrap(), "pid-1");
+        assert_eq!(name(Some(""), Some("host"), false).unwrap(), "");
+        assert_eq!(name(Some("a b"), None, false).unwrap(), "a_b");
+        assert_eq!(name(Some(&long), None, false).unwrap(), "r".repeat(120));
+        // Isolated mode: the platform name, else the host name, verbatim.
+        let aca = "tenant-reader--g7-7d9f8c6b5-xk2lp";
+        assert_eq!(name(Some(aca), Some("host"), true).unwrap(), aca);
+        assert_eq!(
+            name(None, Some("host-1.local"), true).unwrap(),
+            "host-1.local"
+        );
+        assert_eq!(
+            name(Some(&"r".repeat(120)), None, true).unwrap(),
+            "r".repeat(120)
+        );
+        // Every replica of a container fleet can be `pid-1`; an empty name,
+        // a rewritten character or a truncation can equal another replica's.
+        for (container, host) in [
+            (None, None),
+            (Some(""), Some("host")),
+            (None, Some("")),
+            (Some("a b"), None),
+            (Some("a_b/"), None),
+            (Some("caf\u{e9}"), None),
+            (Some(long.as_str()), None),
+        ] {
+            assert_eq!(
+                name(container, host, true),
+                Err("reader_apply_invalid".to_owned()),
+                "{container:?} {host:?}"
+            );
         }
     }
 }

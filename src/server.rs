@@ -79,6 +79,7 @@ mod reader_staleness;
 mod record_put;
 mod recovery_bundle;
 mod reserved;
+pub mod secret_projection;
 mod serve_mode;
 #[cfg(feature = "otel")]
 pub mod telemetry;
@@ -86,6 +87,7 @@ mod tenant_migration;
 mod tenant_provisioning;
 mod tenants;
 pub mod tls;
+mod unique_json;
 mod users;
 mod webhooks;
 mod writer_authority;
@@ -279,6 +281,9 @@ pub struct Service {
     /// design-tenant-provisioning ITEM-004: the managed tenant-deployment
     /// store; unset, those routes answer `tenant_deployments_not_configured`.
     tenant_deployments: Option<Arc<tenant_provisioning::Deployments>>,
+    /// design-tenant-provisioning: value-free witness of the role's mounted
+    /// HA secret files, reported by `/ready`; unset outside HA apps.
+    secret_projection: Option<Arc<secret_projection::SecretProjection>>,
 }
 
 impl Service {
@@ -379,7 +384,18 @@ impl Service {
             trust: None,
             reader: None,
             tenant_deployments: None,
+            secret_projection: None,
         })
+    }
+
+    /// Reports the mounted HA secret projection on `/ready` (see
+    /// `secret_projection`); `None` leaves `/ready` unchanged.
+    pub fn with_secret_projection(
+        mut self,
+        projection: Option<secret_projection::SecretProjection>,
+    ) -> Self {
+        self.secret_projection = projection.map(Arc::new);
+        self
     }
 
     /// Install opt-in startup provider state for managed REST inference.
@@ -666,6 +682,7 @@ impl Service {
         next.writer_fence = self.writer_fence.clone();
         next.trust = self.trust.clone();
         next.reader = self.reader.clone();
+        next.secret_projection = self.secret_projection.clone();
         if let Some(config) = self.group_commit_config {
             next = next.with_group_commit(config)?;
         }
@@ -2559,7 +2576,7 @@ async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> 
     }
     if let Some(trust) = &service.trust {
         // Fresh control state is what lets this backend authorize anything.
-        let body = ready_identity(&service, trust.ready()?);
+        let body = ready_identity(&service, trust.ready()?)?;
         return service
             .run_read(move |db| {
                 db.get(0)?;
@@ -2567,7 +2584,7 @@ async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> 
             })
             .await;
     }
-    let body = ready_identity(&service, json!({"status": "ready"}));
+    let body = ready_identity(&service, json!({"status": "ready"}))?;
     service
         .run_read(move |db| {
             db.get(0)?;
@@ -2576,14 +2593,19 @@ async fn ready(State(service): State<Service>) -> Result<Json<Value>, ApiError> 
         .await
 }
 
-fn ready_identity(service: &Service, mut body: Value) -> Value {
+fn ready_identity(service: &Service, mut body: Value) -> Result<Value, ApiError> {
     if service.serve.mode == ServeMode::Writer
         && let Some(epoch) = service.writer_fence.epoch()
     {
         body["mode"] = json!("writer");
         body["epoch"] = json!(epoch);
     }
-    body
+    if let Some(projection) = &service.secret_projection
+        && let Some(report) = projection.ready_report()?
+    {
+        body["secret_projection"] = report;
+    }
+    Ok(body)
 }
 
 async fn info(

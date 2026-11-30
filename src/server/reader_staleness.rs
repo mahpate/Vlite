@@ -8,15 +8,25 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use super::{ApiError, ServeMode, Service, serve_mode::unix_ms};
+use super::{ApiError, ServeMode, Service, reader_apply::Freshness};
 
 impl Service {
-    pub(super) fn reader_stale(&self, now: u64) -> bool {
-        self.serve.mode == ServeMode::Reader
-            && self.reader.as_ref().is_some_and(|progress| {
-                let bound = progress.bound();
-                bound > 0 && progress.age_ms(now).is_none_or(|age| age > bound)
-            })
+    /// Whether a bounded reader is past its staleness bound. Freshness ages
+    /// on the reader's local monotonic clock; the wall time a caller passes
+    /// is not consulted, so a stepped wall clock never renews freshness.
+    pub(super) fn reader_stale(&self, _now: u64) -> bool {
+        self.reader_freshness()
+            .is_some_and(|freshness| freshness.stale)
+    }
+
+    /// The freshness of a reader's last confirmation, `None` when this
+    /// service does not follow an archive.
+    fn reader_freshness(&self) -> Option<Freshness> {
+        if self.serve.mode != ServeMode::Reader {
+            return None;
+        }
+        let progress = self.reader.as_ref()?;
+        Some(progress.freshness(progress.observation()))
     }
 }
 
@@ -28,13 +38,14 @@ pub(super) fn stale() -> ApiError {
     )
 }
 
-pub(super) fn report(service: &Service, hide: bool, now: u64) -> Option<Value> {
+pub(super) fn report(service: &Service, hide: bool, _now: u64) -> Option<Value> {
     service.reader.as_ref().map(|progress| {
+        let freshness = progress.freshness(progress.observation());
         json!({
-            "applied_sequence": if hide { None } else { Some(progress.applied().0) },
-            "age_ms": progress.age_ms(now),
+            "applied_sequence": if hide { None } else { Some(freshness.sequence) },
+            "age_ms": freshness.age_ms,
             "bound_ms": progress.bound(),
-            "stale": service.reader_stale(now),
+            "stale": service.serve.mode == ServeMode::Reader && freshness.stale,
             "failed": progress.failure().is_some(),
         })
     })
@@ -50,11 +61,19 @@ pub(super) async fn headers(
     request: Request,
     next: Next,
 ) -> Response {
+    // Sampled before the request runs: a generation is published only after
+    // it is swapped in, so the response was produced from this generation or
+    // a newer one, and its stamp is never newer than what served it.
+    let observed = service
+        .reader
+        .as_ref()
+        .map(|progress| progress.observation());
     let mut response = next.run(request).await;
     if service.serve.mode == ServeMode::Reader
         && response.extensions().get::<Authenticated>().is_some()
-        && let Some(progress) = &service.reader
+        && let (Some(progress), Some(observed)) = (&service.reader, observed)
     {
+        let freshness = progress.freshness(observed);
         let values = [
             (
                 "x-vlite-lineage",
@@ -66,15 +85,15 @@ pub(super) async fn headers(
             ),
             (
                 "x-vlite-applied-age-ms",
-                progress.age_ms(unix_ms()).map(|age| age.to_string()),
+                freshness.age_ms.map(|age| age.to_string()),
             ),
             (
                 "x-vlite-applied-sequence",
-                (!service.metrics_blocked_by_memory()).then(|| progress.applied().0.to_string()),
+                (!service.metrics_blocked_by_memory()).then(|| freshness.sequence.to_string()),
             ),
             (
                 "x-vlite-epoch",
-                progress.epoch().map(|epoch| epoch.to_string()),
+                freshness.epoch.map(|epoch| epoch.to_string()),
             ),
         ];
         for (name, value) in values {
@@ -88,7 +107,6 @@ pub(super) async fn headers(
     }
     response
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -118,9 +136,139 @@ mod tests {
         let mut service = Service::new(Database::open_read_only(&path).unwrap())
             .with_serve_mode(ServeMode::Reader)
             .unwrap();
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress::manual(1_000));
         service.reader = Some(progress.clone());
         (dir, service, progress)
+    }
+
+    /// Publishes a confirmation of `sequence` at `epoch` read at the
+    /// current (manual) clock.
+    fn confirm(progress: &Progress, sequence: u64, epoch: Option<u64>) {
+        let anchor = progress.sample().unwrap();
+        assert!(progress.publish(sequence, epoch, anchor, 0));
+    }
+
+    fn tagged(response: &Response) -> bool {
+        response
+            .headers()
+            .keys()
+            .any(|key| key.as_str().starts_with("x-vlite-"))
+    }
+
+    #[tokio::test]
+    async fn readiness_reads_status_and_headers_share_one_local_age() {
+        let (_dir, service, progress) = reader();
+        progress.set_bound(30_000);
+        confirm(&progress, 7, Some(5));
+        // age == bound is fresh on every path.
+        progress.set_clock_ms(31_000);
+        for uri in ["/ready", "/v1/vectors/1"] {
+            let response = request(&service, uri).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(response.headers()["x-vlite-applied-age-ms"], "30000");
+        }
+        let status = body(request(&service, "/v1/admin/serve-status").await).await;
+        assert_eq!(status["reader"]["age_ms"], 30_000);
+        assert_eq!(status["reader"]["stale"], false);
+        // One nanosecond past the bound rounds up and is stale everywhere.
+        progress.set_clock(
+            std::time::Duration::from_millis(31_000) + std::time::Duration::from_nanos(1),
+        );
+        for uri in ["/ready", "/v1/vectors/1"] {
+            let response = request(&service, uri).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(response.headers()["x-vlite-applied-age-ms"], "30001");
+            assert_eq!(body(response).await["error"]["code"], "reader_stale");
+        }
+        let status = body(request(&service, "/v1/admin/serve-status").await).await;
+        assert_eq!(status["reader"]["age_ms"], 30_001);
+        assert_eq!(status["reader"]["stale"], true);
+        // A clock below the confirmation is refused, never age zero.
+        progress.set_clock_ms(999);
+        for uri in ["/ready", "/v1/vectors/1"] {
+            let response = request(&service, uri).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(!response.headers().contains_key("x-vlite-applied-age-ms"));
+            assert_eq!(body(response).await["error"]["code"], "reader_stale");
+        }
+        let status = body(request(&service, "/v1/admin/serve-status").await).await;
+        assert!(status["reader"]["age_ms"].is_null());
+        assert_eq!(status["reader"]["stale"], true);
+        assert_eq!(status["reader"]["applied_sequence"], 7);
+    }
+
+    #[tokio::test]
+    async fn headers_never_pair_a_response_with_a_newer_observation() {
+        use axum::{response::IntoResponse, routing::get};
+        let (_dir, service, progress) = reader();
+        confirm(&progress, 7, Some(5));
+        let swapping = progress.clone();
+        // The handler produced its answer from the generation confirmed at
+        // 7/epoch 5; a swap then publishes 9/epoch 6 before it returns.
+        let app = axum::Router::new()
+            .route(
+                "/probe",
+                get(move || async move {
+                    swapping.set_clock_ms(2_000);
+                    confirm(&swapping, 9, Some(6));
+                    let mut response = StatusCode::OK.into_response();
+                    response.extensions_mut().insert(super::Authenticated);
+                    response
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                service.clone(),
+                super::headers,
+            ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let headers = response.headers();
+        assert_eq!(headers["x-vlite-applied-sequence"], "7");
+        assert_eq!(headers["x-vlite-epoch"], "5");
+        assert_eq!(headers["x-vlite-applied-age-ms"], "1000");
+        assert_eq!(progress.applied().0, 9);
+        assert_eq!(progress.epoch(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn stale_or_rejected_callers_get_no_reader_metadata() {
+        const TOKEN: &str = "reader_token_reader_token_reader_tok_1";
+        let (_dir, service, progress) = reader();
+        progress.set_bound(30_000);
+        confirm(&progress, 7, Some(5));
+        progress.set_clock_ms(40_000);
+        let app = authenticated_router(service, BearerToken::new(TOKEN).unwrap());
+        for (uri, token, status) in [
+            ("/v1/vectors/1", None, StatusCode::UNAUTHORIZED),
+            ("/v1/vectors/1", Some("wrong"), StatusCode::UNAUTHORIZED),
+            ("/v1/admin/serve-status", None, StatusCode::UNAUTHORIZED),
+            (
+                "/v1/vectors/1",
+                Some(TOKEN),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let mut request = Request::builder().uri(uri);
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{uri} {token:?}");
+            assert_eq!(tagged(&response), token == Some(TOKEN), "{uri} {token:?}");
+            let text = body(response).await.to_string();
+            assert!(!text.contains("applied_sequence"), "{uri} {token:?}");
+        }
     }
 
     async fn request(service: &Service, uri: &str) -> Response {
@@ -138,11 +286,11 @@ mod tests {
     async fn stale_reader_refuses_readiness_and_reads_but_reports_status() {
         let (_dir, service, progress) = reader();
         progress.set_bound(60_000);
-        progress.confirm(7, super::unix_ms());
+        confirm(&progress, 7, None);
         for uri in ["/ready", "/v1/vectors/1"] {
             assert_eq!(request(&service, uri).await.status(), StatusCode::OK);
         }
-        progress.confirm(7, super::unix_ms().saturating_sub(120_000));
+        progress.set_clock_ms(121_000);
         for uri in ["/ready", "/v1/vectors/1"] {
             let response = request(&service, uri).await;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -153,7 +301,7 @@ mod tests {
         let status = body(response).await;
         assert_eq!(status["binding_generation"], 0);
         assert_eq!(status["reader"]["applied_sequence"], 7);
-        assert!(status["reader"]["age_ms"].as_u64().unwrap() >= 120_000);
+        assert_eq!(status["reader"]["age_ms"], 120_000);
         assert_eq!(status["reader"]["bound_ms"], 60_000);
         assert_eq!(status["reader"]["stale"], true);
         assert_eq!(status["reader"]["failed"], false);
@@ -181,9 +329,11 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE
             );
         }
-        progress.confirm(1, 1_000);
-        assert!(!service.reader_stale(1_100));
-        assert!(service.reader_stale(1_101));
+        confirm(&progress, 1, None);
+        progress.set_clock_ms(1_100);
+        assert!(!service.reader_stale(0));
+        progress.set_clock_ms(1_101);
+        assert!(service.reader_stale(0));
         progress.set_bound(0);
         assert!(!service.reader_stale(u64::MAX));
         assert_eq!(
@@ -195,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn reader_headers_cover_success_and_errors_and_hide_memory_positions() {
         let (_dir, mut service, progress) = reader();
-        progress.confirm(7, super::unix_ms());
+        confirm(&progress, 7, None);
         for uri in ["/v1/vectors/1", "/v1/vectors/99", "/health"] {
             let response = request(&service, uri).await;
             let headers = response.headers();
@@ -248,10 +398,10 @@ mod tests {
     #[tokio::test]
     async fn reader_stamps_its_followed_epoch_only_once_known() {
         let (_dir, service, progress) = reader();
-        progress.confirm(7, super::unix_ms());
+        confirm(&progress, 7, None);
         let response = request(&service, "/v1/vectors/1").await;
         assert!(!response.headers().contains_key("x-vlite-epoch"));
-        progress.set_epoch(5);
+        confirm(&progress, 7, Some(5));
         for uri in ["/v1/vectors/1", "/v1/vectors/99", "/health"] {
             let response = request(&service, uri).await;
             assert_eq!(
@@ -270,8 +420,7 @@ mod tests {
     async fn reader_headers_go_only_to_authenticated_callers() {
         const TOKEN: &str = "reader_token_reader_token_reader_tok_1";
         let (_dir, service, progress) = reader();
-        progress.confirm(7, super::unix_ms());
-        progress.set_epoch(5);
+        confirm(&progress, 7, Some(5));
         let app = authenticated_router(service, BearerToken::new(TOKEN).unwrap());
         for (uri, token, status) in [
             ("/health", None, StatusCode::OK),

@@ -431,9 +431,9 @@ pub(super) fn execute(
         {
             return Err(FailoverError::ReportStale);
         }
-        // ITEM-007: checked last, so the window before the transfer CAS is
-        // as small as possible; a holder still re-reads the authority after
-        // holding to catch a transfer that passed this check first.
+        // ITEM-007: checked after reading `current`. A hold landing after
+        // this check retires `current` before it succeeds (the guard's
+        // authority barrier), so the transfer CAS below then loses.
         Guards::of(store)
             .check_transfer()
             .map_err(FailoverError::Lifecycle)?;
@@ -775,6 +775,11 @@ pub(super) mod api {
         pub terminal: Option<TerminalOutcome>,
     }
 }
+
+/// Offline journal contract; intentionally not connected to routes or the CLI.
+#[allow(dead_code)]
+#[path = "failover_operations.rs"]
+pub(super) mod operations;
 
 #[cfg(test)]
 mod tests {
@@ -1494,6 +1499,46 @@ mod tests {
         );
     }
 
+    /// ITEM-007: a transfer that passed `check_transfer` before a hold and
+    /// is still in flight must not land after it. The hold rewrites the
+    /// authority unchanged ([`Guards::hold`]), so the transfer's CAS against
+    /// the version it read loses; the record, and so the report, stay valid.
+    #[test]
+    fn a_hold_defeats_an_in_flight_transfer_and_keeps_the_report_valid() {
+        use crate::server::tenant_provisioning::guard::{
+            Guards, Refusal, State,
+            tests::{OPERATION, TENANT},
+        };
+        let (memory, store, _, _) = setup();
+        let report = build_report(&store, None, None).unwrap();
+        let before = store.read().unwrap();
+        {
+            let store = store.clone();
+            // Just after `check_transfer` passed, before the transfer's write.
+            memory.hook(Op::Put, "authority.json", move || {
+                Guards::of(&store).hold(TENANT, OPERATION).unwrap();
+            });
+        }
+        assert_eq!(
+            execute(&store, &report, &ack(&report)).unwrap_err(),
+            FailoverError::Conflict
+        );
+        let after = store.read().unwrap();
+        assert_eq!(after.record, before.record, "nothing transferred");
+        assert_ne!(after.etag, before.etag, "the read version was retired");
+        let guards = Guards::of(&store);
+        assert_eq!(guards.current().unwrap().unwrap().state, State::Held);
+        assert_eq!(guards.check_transfer(), Err(Refusal::Reserved));
+        // The same report and acknowledgement still apply once released.
+        guards.release(TENANT, OPERATION).unwrap();
+        assert_eq!(
+            execute(&store, &report, &ack(&report))
+                .unwrap()
+                .record
+                .epoch,
+            2
+        );
+    }
     #[test]
     fn failover_error_codes_are_stable() {
         for (error, code) in [

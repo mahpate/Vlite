@@ -278,6 +278,12 @@ fn map_intent_error(error: api::IntentError) -> OperationError {
     }
 }
 
+/// HA:ITEM-044 test-only ACA mutation custody model; not a fence and not
+/// connected to this journal (see the module notes).
+#[cfg(test)]
+#[path = "failover_harness/custody.rs"]
+mod custody;
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

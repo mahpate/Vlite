@@ -666,6 +666,17 @@ async fn a_projection_backend_serves_only_the_pending_validator_read_only() {
             token(fixture::VALIDATOR, fixture::T, &[Op::Read], 1),
             (StatusCode::UNAUTHORIZED, "envelope_stale"),
         ),
+        (
+            key.sign(&claims_for(
+                fixture::VALIDATOR,
+                Some(fixture::T),
+                lineage ^ 1,
+                &[Op::Read],
+                2,
+            ))
+            .unwrap(),
+            (StatusCode::UNAUTHORIZED, "envelope_invalid"),
+        ),
     ] {
         let (status, body) = call(&router, "GET", "/v1/collections", &[(header, &token)]).await;
         assert_eq!(

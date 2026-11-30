@@ -4,9 +4,14 @@
 //! opened read-only and swapped in under the database write lock, so a read
 //! sees either the old generation or the new one, never a partial apply.
 
-use std::sync::{
-    Mutex, PoisonError,
-    atomic::{AtomicU64, Ordering},
+#[cfg(test)]
+use std::sync::Arc;
+use std::{
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
@@ -19,23 +24,117 @@ mod follower;
 pub(in crate::server) use follower::pin_reason;
 pub use follower::{ReaderApply, ReaderApplyConfig};
 
+/// The local monotonic time source a reader ages its confirmations with.
+#[derive(Clone)]
+pub(super) enum Clock {
+    /// Elapsed time since this origin.
+    Monotonic(Instant),
+    /// Test-only: nanoseconds set explicitly by the test.
+    #[cfg(test)]
+    Manual(Arc<AtomicU64>),
+}
+
+impl Clock {
+    pub(super) fn system() -> Self {
+        Self::Monotonic(Instant::now())
+    }
+
+    /// Elapsed time since the origin, `None` when it cannot be read.
+    fn now(&self) -> Option<Duration> {
+        match self {
+            Self::Monotonic(origin) => Instant::now().checked_duration_since(*origin),
+            #[cfg(test)]
+            Self::Manual(nanos) => Some(Duration::from_nanos(nanos.load(Ordering::SeqCst))),
+        }
+    }
+
+    /// Test-only: sets a manual clock to `at` since its origin.
+    #[cfg(test)]
+    pub(super) fn set(&self, at: Duration) {
+        match self {
+            Self::Manual(nanos) => {
+                nanos.store(u64::try_from(at.as_nanos()).unwrap(), Ordering::SeqCst);
+            }
+            Self::Monotonic(_) => panic!("not a manual clock"),
+        }
+    }
+}
+
+/// One coherent local confirmation: the served generation was at
+/// `sequence` (stamped with `epoch`) as of `anchor`, a local monotonic
+/// instant sampled before the authoritative read that confirmed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Observation {
+    sequence: u64,
+    epoch: Option<u64>,
+    anchor: Duration,
+    /// Wall time of the confirming step, for diagnostics only.
+    wall_unix_ms: u64,
+}
+
+/// The freshness of one observation, computed once and shared by
+/// readiness, admission, status and response headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Freshness {
+    /// The served sequence; 0 before the first confirmation.
+    pub(super) sequence: u64,
+    pub(super) epoch: Option<u64>,
+    /// Local milliseconds since the anchor, rounded up; `None` before the
+    /// first confirmation or when the local clock cannot age it.
+    pub(super) age_ms: Option<u64>,
+    pub(super) stale: bool,
+}
+
 /// Apply progress shared by every clone and generation of one reader.
-#[derive(Default)]
 pub(super) struct Progress {
+    clock: Clock,
     /// Set once when applying stops for good; only a restart re-enrolls.
     failed: Mutex<Option<String>>,
-    applied_sequence: AtomicU64,
-    /// When the reader last confirmed that it serves the newest verified
-    /// checkpoint of the archive it follows.
-    confirmed_unix_ms: AtomicU64,
+    /// The last published confirmation; replaced as a whole so sequence,
+    /// epoch and anchor are always read together.
+    observed: Mutex<Option<Observation>>,
     /// The configured staleness bound in milliseconds; 0 until set.
     bound_ms: AtomicU64,
-    /// The epoch of the authority head the served generation was last
-    /// confirmed against; 0 when the reader follows no authority.
-    epoch: AtomicU64,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self::with_clock(Clock::system())
+    }
 }
 
 impl Progress {
+    pub(super) fn with_clock(clock: Clock) -> Self {
+        Self {
+            clock,
+            failed: Mutex::default(),
+            observed: Mutex::default(),
+            bound_ms: AtomicU64::default(),
+        }
+    }
+
+    /// Test-only: a progress on a manual clock reading `start_ms`.
+    #[cfg(test)]
+    pub(super) fn manual(start_ms: u64) -> Self {
+        Self::with_clock(Self::manual_clock(start_ms))
+    }
+
+    #[cfg(test)]
+    pub(super) fn manual_clock(start_ms: u64) -> Clock {
+        Clock::Manual(Arc::new(AtomicU64::new(start_ms * 1_000_000)))
+    }
+
+    /// Test-only: sets a manual clock to `at` since its origin.
+    #[cfg(test)]
+    pub(super) fn set_clock(&self, at: Duration) {
+        self.clock.set(at);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_clock_ms(&self, ms: u64) {
+        self.set_clock(Duration::from_millis(ms));
+    }
+
     /// Stops applying; readiness fails from now on. The first reason wins.
     pub(super) fn fail(&self, reason: String) {
         let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -56,19 +155,79 @@ impl Progress {
             .clone()
     }
 
-    /// Records that the served generation is at `sequence`, the newest
-    /// verified checkpoint as of `at` (Unix milliseconds).
-    pub(super) fn confirm(&self, sequence: u64, at: u64) {
-        self.applied_sequence.store(sequence, Ordering::SeqCst);
-        self.confirmed_unix_ms.store(at, Ordering::SeqCst);
+    /// Samples the local clock as the anchor of a confirmation that is
+    /// about to start; `None` when the clock cannot be read.
+    pub(super) fn sample(&self) -> Option<Duration> {
+        self.clock.now()
     }
 
-    /// The served sequence and when it was last confirmed current.
+    /// Publishes that the served generation is at `sequence`, stamped with
+    /// `epoch`, as of `anchor` (from [`Self::sample`], taken before the
+    /// confirming read). Call only after the generation is served. Refuses
+    /// an anchor ahead of the clock or behind the published one.
+    pub(super) fn publish(
+        &self,
+        sequence: u64,
+        epoch: Option<u64>,
+        anchor: Duration,
+        wall_unix_ms: u64,
+    ) -> bool {
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.clock.now().is_none_or(|now| anchor > now)
+            || observed.is_some_and(|previous| anchor < previous.anchor)
+        {
+            return false;
+        }
+        *observed = Some(Observation {
+            sequence,
+            epoch,
+            anchor,
+            wall_unix_ms,
+        });
+        true
+    }
+
+    /// Records a newly served `sequence` and `epoch` that do not confirm
+    /// freshness (a recovering authority): the earlier anchor is kept.
+    pub(super) fn hold(&self, sequence: u64, epoch: Option<u64>) -> bool {
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        match observed.as_mut() {
+            Some(observation) => {
+                observation.sequence = sequence;
+                observation.epoch = epoch;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The last published confirmation, read as one unit.
+    pub(super) fn observation(&self) -> Option<Observation> {
+        *self.observed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ages `observed` on the local clock now. Beyond a non-zero bound, an
+    /// unknown age (none yet, or a clock below the anchor) is stale.
+    pub(super) fn freshness(&self, observed: Option<Observation>) -> Freshness {
+        let age_ms = observed.and_then(|observation| {
+            let age = self.clock.now()?.checked_sub(observation.anchor)?;
+            u64::try_from(age.as_nanos().div_ceil(1_000_000)).ok()
+        });
+        let bound = self.bound();
+        Freshness {
+            sequence: observed.map_or(0, |observation| observation.sequence),
+            epoch: observed.and_then(|observation| observation.epoch),
+            age_ms,
+            stale: bound > 0 && age_ms.is_none_or(|age| age > bound),
+        }
+    }
+
+    /// The served sequence and the wall time (diagnostic only) of the step
+    /// that last confirmed it current.
     pub(super) fn applied(&self) -> (u64, u64) {
-        (
-            self.applied_sequence.load(Ordering::SeqCst),
-            self.confirmed_unix_ms.load(Ordering::SeqCst),
-        )
+        self.observation().map_or((0, 0), |observation| {
+            (observation.sequence, observation.wall_unix_ms)
+        })
     }
 
     /// Sets the staleness bound (ITEM-020): beyond it the reader fails
@@ -82,32 +241,14 @@ impl Progress {
         self.bound_ms.load(Ordering::SeqCst)
     }
 
-    /// Records the epoch of the authority head the served generation was
-    /// just confirmed against (ITEM-021). Set after the swap, so a response
-    /// can carry an older epoch, which a gateway refuses, never a newer one.
-    pub(super) fn set_epoch(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::SeqCst);
-    }
-
-    /// The epoch a reader stamps on responses, `None` without an authority.
+    /// Test-only: the epoch a reader stamps, `None` without an authority.
+    /// Production reads it with the rest of an observation, so a stamp is
+    /// never paired with another generation's sequence or age (ITEM-021).
+    #[cfg(test)]
     pub(super) fn epoch(&self) -> Option<u64> {
-        match self.epoch.load(Ordering::SeqCst) {
-            0 => None,
-            epoch => Some(epoch),
-        }
-    }
-
-    /// Milliseconds since the served generation was last confirmed current,
-    /// or `None` before the first confirmation. A clock that went backwards
-    /// reads as age 0.
-    pub(super) fn age_ms(&self, now_unix_ms: u64) -> Option<u64> {
-        match self.confirmed_unix_ms.load(Ordering::SeqCst) {
-            0 => None,
-            at => Some(now_unix_ms.saturating_sub(at)),
-        }
+        self.observation().and_then(|observation| observation.epoch)
     }
 }
-
 /// Readiness answer of a reader that stopped applying. The reason is kept
 /// in the log; positions it may name are not part of the response.
 pub(super) fn failed() -> ApiError {
@@ -185,7 +326,7 @@ fn refuse(next: Database, reason: &str) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::server) mod tests {
     use std::{path::Path, sync::Arc};
 
     use axum::{
@@ -617,6 +758,336 @@ mod tests {
     }
 
     #[test]
+    fn ha_reader_enrollment_is_refused_while_its_grants_have_not_taken_effect() {
+        // design-tenant-provisioning ITEM-013 (policy lag), offline model
+        // only: a grant that has not taken effect yet is a refused store
+        // request (`StoreError::Failed`, as the Azure classifier maps a 403).
+        // While any needed access is refused, enrollment fails closed: no
+        // pin is written, no follower slot exists and no `ReaderApply` is
+        // returned (the binary exits before serving). No propagation bound
+        // is assumed: each refused attempt is the same. Only a fresh
+        // enrollment (a restart) after access takes effect recovers. This
+        // does not show Azure RBAC/ABAC, mounts or propagation timing.
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let config = || {
+            let mut config = config(&env);
+            config.isolated_pins = true;
+            config
+        };
+        let control = || -> Vec<(String, Vec<u8>)> {
+            env.meta
+                .names()
+                .into_iter()
+                .filter(|name| !name.starts_with("vlite/prod/reader-pins/"))
+                .map(|name| {
+                    let bytes = env.meta.raw(&name).unwrap();
+                    (name, bytes)
+                })
+                .collect()
+        };
+        let pins = || -> Vec<(String, String)> {
+            let mut pins: Vec<_> = env
+                .sets
+                .reader_pins()
+                .unwrap()
+                .into_iter()
+                .map(|(_, pin)| (pin.id, pin.reason))
+                .collect();
+            pins.sort();
+            pins
+        };
+        let slots =
+            || ["reader-a", "reader-b"].map(|name| config().follower_dir.join(name).exists());
+        // A pin left by this replica's previous process.
+        let stale = env
+            .sets
+            .pin_reader(&env.set_id, "reader-apply:replica", 1)
+            .unwrap();
+        let control_before = control();
+        let pins_before = pins();
+        let refused = |sets: cloud::Sets, code: &str, pins_after: &[(String, String)]| {
+            let error = ReaderApply::enroll_with(sets, config(), "replica", 1_000)
+                .err()
+                .expect("enrollment must be refused while access is denied");
+            assert_eq!(error.code, code, "{}", error.message);
+            assert_eq!(control(), control_before);
+            assert_eq!(pins(), pins_after);
+            assert_eq!(slots(), [false, false]);
+        };
+        let denied = |writable: Option<&str>| {
+            cloud::Sets::new(
+                Arc::new(cloud::fake::Scoped {
+                    inner: env.meta.clone(),
+                    writable: writable.map(Into::into),
+                }),
+                Arc::new(cloud::fake::Scoped {
+                    inner: env.data.clone(),
+                    writable: None,
+                }),
+                false,
+                "vlite/prod/".into(),
+            )
+        };
+        // Read access effective, pin-write access not yet: every attempt is
+        // refused alike, however often it is retried.
+        for _ in 0..3 {
+            refused(denied(None), "cloud_store_failed", &pins_before);
+        }
+        // Pin create effective but delete not yet: the stale pin cannot be
+        // replaced, so no second pin of this replica is taken.
+        env.meta
+            .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 1);
+        refused(
+            denied(Some("vlite/prod/reader-pins/")),
+            "cloud_store_failed",
+            &pins_before,
+        );
+        // Coordination reads not yet effective (the authority read fails
+        // before anything is listed or pinned).
+        env.meta
+            .fault(Op::Get, "authority.json", Fault::Refuse, 0, 1);
+        refused(
+            cloud::fake::reader_view(&env.meta, &env.data, "vlite/prod/"),
+            "writer_authority_unavailable",
+            &pins_before,
+        );
+        // Data reads not yet effective: the stale pin is released, the new
+        // pin is taken, then withdrawn with its slots when the fetch fails.
+        env.data.fault(Op::Get, "", Fault::Refuse, 0, 1);
+        refused(
+            cloud::fake::reader_view(&env.meta, &env.data, "vlite/prod/"),
+            "cloud_store_failed",
+            &[],
+        );
+        // Once the scoped grants take effect, a fresh enrollment replaces the
+        // stale pin and follows; nothing outside `reader-pins/` is written.
+        let apply = ReaderApply::enroll_with(
+            cloud::fake::reader_view(&env.meta, &env.data, "vlite/prod/"),
+            config(),
+            "replica",
+            2_000,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        assert_eq!(apply.progress().applied(), (6, 2_000));
+        let held = pins();
+        assert_eq!(held.len(), 1);
+        assert_ne!(held[0].0, stale.id);
+        assert_eq!(held[0].1, "reader-apply:replica");
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        assert_eq!(apply.step(&service, 3_000), Step::Confirmed);
+        apply.stop();
+        assert_eq!(control(), control_before);
+        assert!(pins().is_empty());
+    }
+
+    /// An isolated-pin HA reader of `env`, enrolled at simulated time 1_000.
+    fn enroll_isolated(env: &Env) -> ReaderApply {
+        let mut config = config(env);
+        config.isolated_pins = true;
+        ReaderApply::enroll_clocked(
+            cloud::fake::reader_view(&env.meta, &env.data, "vlite/prod/"),
+            config,
+            "replica",
+            1_000,
+            Progress::manual_clock(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    }
+
+    /// design-tenant-provisioning ITEM-013: drives an isolated-pin HA
+    /// reader of `env` (checkpointed to sequence 6) into the state of
+    /// `ha_reader_denied_data_reads_after_enrollment_fails_closed_and_cleans_its_pin`
+    /// with pin delete refused: its data read is refused after enrollment,
+    /// the failure-time, shutdown and drop releases are all refused, and the
+    /// replica never re-enrolls. Returns the retained `reader-apply:replica`
+    /// pin id; no fault is left armed. Used by the control-owned
+    /// `recover_pins` regression in `tenant_provisioning::tests`.
+    pub(in crate::server) fn leave_denied_reader_pin(
+        env: &Env,
+        authority: &crate::server::authority::AuthorityStore,
+        claim: &crate::server::authority::Claim,
+    ) -> String {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+        let apply = enroll_isolated(env);
+        let service = reader(&slot(env, "reader-a")).with_reader_apply(&apply);
+        checkpoint_ha(env, authority, claim, 7..=8);
+        env.data.fault(Op::Get, "", Fault::Refuse, 0, 1);
+        env.meta
+            .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 3);
+        assert_eq!(apply.step(&service, 2_000), Step::Failed);
+        apply.stop();
+        drop(service);
+        let left: Vec<_> = env
+            .sets
+            .reader_pins()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, pin)| pin.reason == "reader-apply:replica")
+            .map(|(_, pin)| pin.id)
+            .collect();
+        assert_eq!(left.len(), 1, "the denied release must retain one pin");
+        left.into_iter().next().unwrap()
+    }
+
+    fn reader_pin_reasons(env: &Env) -> Vec<String> {
+        env.sets
+            .reader_pins()
+            .unwrap()
+            .into_iter()
+            .map(|(_, pin)| pin.reason)
+            .collect()
+    }
+
+    async fn error_code(service: &Service, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = router(service.clone())
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ha_reader_denied_coordination_reads_after_enrollment_retries_until_stale() {
+        // design-tenant-provisioning ITEM-013 (policy lag after enrollment),
+        // offline model only: the reader's authority read is refused
+        // (`StoreError::Failed`, as the Azure classifier maps a 403) after it
+        // enrolled. The authority store maps every read failure to
+        // `writer_authority_unavailable`, so the follower retries: it does
+        // not latch a failure, keeps serving its verified generation and
+        // keeps its pin, but it confirms nothing, so the staleness bound
+        // alone fails reads and readiness closed. When the read is allowed
+        // again the next step catches up without a restart. Simulated `now`
+        // values drive the bound; this says nothing about Azure enforcement
+        // or propagation timing. A manual local clock drives the bound.
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let apply = enroll_isolated(&env);
+        assert_eq!(apply.progress().applied(), (6, 1_000));
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        checkpoint_ha(&env, &authority, &claim, 7..=8);
+        env.meta
+            .fault(Op::Get, "authority.json", Fault::Refuse, 0, 3);
+        for now in [2_000, 20_000, 31_001] {
+            apply.progress().set_clock_ms(now);
+            assert_eq!(apply.step(&service, now), Step::Retry, "{now}");
+            assert_eq!(apply.progress().applied(), (6, 1_000));
+            assert!(apply.progress().failure().is_none());
+            assert_eq!(reader_pin_reasons(&env), ["reader-apply:replica"]);
+        }
+        // Fresh up to the bound (age == bound), stale one millisecond later.
+        apply.progress().set_clock_ms(31_000);
+        assert!(!service.reader_stale(0));
+        apply.progress().set_clock_ms(31_001);
+        assert!(service.reader_stale(0));
+        // Over HTTP reads and readiness refuse as stale, not as failed;
+        // status reports it.
+        for uri in ["/ready", "/v1/vectors/6"] {
+            let (code, body) = error_code(&service, uri).await;
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(body["error"]["code"], "reader_stale", "{uri}");
+        }
+        let (code, body) = error_code(&service, "/v1/admin/serve-status").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["reader"]["stale"], true);
+        assert_eq!(body["reader"]["failed"], false);
+        // Access takes effect again: the next step applies and confirms.
+        apply.progress().set_clock_ms(40_000);
+        assert_eq!(apply.step(&service, 40_000), Step::Swapped);
+        assert_eq!(apply.progress().applied(), (8, 40_000));
+        assert_eq!(apply.progress().epoch(), Some(claim.epoch));
+        apply.progress().set_clock_ms(70_000);
+        assert!(!service.reader_stale(0));
+        assert_eq!(status(&service, "/v1/vectors/8").await, StatusCode::OK);
+        assert_eq!(status(&service, "/ready").await, StatusCode::OK);
+        apply.stop();
+        assert!(reader_pin_reasons(&env).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ha_reader_denied_data_reads_after_enrollment_fails_closed_and_cleans_its_pin() {
+        // design-tenant-provisioning ITEM-013 (policy lag after enrollment),
+        // offline model only: after enrollment the reader's archive data
+        // reads are refused (`StoreError::Failed`, a classified 403) while a
+        // newer checkpoint is pending. That is a permanent follower failure:
+        // readiness answers `reader_apply_failed` at once, no further store
+        // call is made even after access returns (only a restart
+        // re-enrolls), and the last verified generation is still read until
+        // the staleness bound, after which reads refuse as stale. The pin is
+        // released on failure; if the pin delete is refused as well, the pin
+        // stays as cleanup debt through `stop` and only the next enrollment
+        // of the same replica, once its delete is allowed, replaces it.
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        for pin_delete_denied in [false, true] {
+            let (env, authority, claim) = setup_ha();
+            checkpoint_ha(&env, &authority, &claim, 5..=6);
+            let apply = enroll_isolated(&env);
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            checkpoint_ha(&env, &authority, &claim, 7..=8);
+            env.data.fault(Op::Get, "", Fault::Refuse, 0, 1);
+            if pin_delete_denied {
+                env.meta
+                    .fault(Op::Delete, "reader-pins/", Fault::Refuse, 0, 3);
+            }
+            assert_eq!(apply.step(&service, 2_000), Step::Failed);
+            assert_eq!(
+                apply.progress().failure().as_deref(),
+                Some("cloud_store_failed")
+            );
+            assert_eq!(apply.progress().applied(), (6, 1_000));
+            assert_eq!(
+                reader_pin_reasons(&env).len(),
+                usize::from(pin_delete_denied)
+            );
+            // Access returns, but the failure is latched: no store call.
+            let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = called.clone();
+            env.meta.hook(Op::Get, "", move || {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            assert_eq!(apply.step(&service, 3_000), Step::Stopped);
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+            // Readiness fails closed immediately; reads of the last verified
+            // generation stay within the bound, then refuse as stale.
+            let (code, body) = error_code(&service, "/ready").await;
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "reader_apply_failed");
+            apply.progress().set_clock_ms(31_000);
+            assert!(!service.reader_stale(0));
+            apply.progress().set_clock_ms(31_001);
+            assert!(service.reader_stale(0));
+            let (code, body) = error_code(&service, "/v1/vectors/6").await;
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "reader_stale");
+            // `stop` (shutdown, then drop) retries the release; a delete
+            // still refused through both attempts keeps the pin, which a
+            // fresh enrollment of this replica replaces once allowed.
+            apply.stop();
+            assert_eq!(
+                reader_pin_reasons(&env).len(),
+                usize::from(pin_delete_denied)
+            );
+            if pin_delete_denied {
+                let stale = env.sets.reader_pins().unwrap()[0].1.id.clone();
+                drop(service);
+                let again = enroll_isolated(&env);
+                let pins = env.sets.reader_pins().unwrap();
+                assert_eq!(pins.len(), 1);
+                assert_ne!(pins[0].1.id, stale);
+                assert_eq!(again.progress().applied(), (8, 1_000));
+                again.stop();
+                assert!(reader_pin_reasons(&env).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn ha_reader_enrolls_at_head_swaps_and_retries_authority_outages() {
         use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
         let (env, authority, claim) = setup_ha();
@@ -652,12 +1123,18 @@ mod tests {
         let recovering = authority
             .prepare_transfer(&current, current.record.epoch, &current.record.revision)
             .unwrap();
-        let apply = enroll(&env);
+        let apply = enroll_manual(&env);
         assert_eq!(apply.progress().applied(), (6, 1_000));
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        apply.progress().set_clock_ms(2_000);
         assert_eq!(apply.step(&service, 2_000), Step::Confirmed);
         assert_eq!(apply.progress().applied(), (6, 1_000));
-        assert_eq!(apply.progress().age_ms(40_000), Some(39_000));
+        apply.progress().set_clock_ms(40_000);
+        let progress = apply.progress();
+        assert_eq!(
+            progress.freshness(progress.observation()).age_ms,
+            Some(39_000)
+        );
         // The frozen base keeps the old epoch, below the recovering record's.
         assert_eq!(apply.progress().epoch(), Some(claim.epoch));
         assert!(recovering.record.epoch > claim.epoch);
@@ -899,6 +1376,124 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("reader_apply_failed"));
     }
 
+    /// A reader of `env` enrolled at wall and manual-clock time 1_000 ms.
+    fn enroll_manual(env: &Env) -> ReaderApply {
+        ReaderApply::enroll_clocked(
+            env.sets.clone(),
+            config(env),
+            "replica",
+            1_000,
+            Progress::manual_clock(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    }
+
+    #[test]
+    fn freshness_ages_on_the_local_clock_and_wall_time_never_rejuvenates() {
+        let env = setup();
+        let apply = enroll_manual(&env);
+        let progress = apply.progress();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        progress.set_clock_ms(31_000);
+        assert!(!service.reader_stale(0));
+        progress.set_clock_ms(31_001);
+        // A wall clock stepped back to (or before) the confirmation, or
+        // forward, is not consulted: the local elapsed time decides.
+        for wall in [0, 500, 1_000, 31_001, u64::MAX] {
+            assert!(service.reader_stale(wall), "{wall}");
+        }
+        // A retried step confirms nothing and renews nothing.
+        env.meta.fault(Op::Get, "record.json", Fault::Before, 0, 1);
+        assert_eq!(apply.step(&service, 500), Step::Retry);
+        assert!(service.reader_stale(500));
+        // A successful authoritative read renews from its own start, even
+        // under a wall clock that went backwards (kept for diagnostics).
+        assert_eq!(apply.step(&service, 500), Step::Confirmed);
+        assert_eq!(progress.applied(), (4, 500));
+        assert!(!service.reader_stale(0));
+        progress.set_clock_ms(61_001);
+        assert!(!service.reader_stale(0));
+        progress.set_clock_ms(61_002);
+        assert!(service.reader_stale(0));
+    }
+
+    #[test]
+    fn slow_source_reads_and_apply_consume_the_bound() {
+        let env = setup();
+        let apply = enroll_manual(&env);
+        let progress = apply.progress();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        checkpoint(&env, puts(5..=6), None);
+        progress.set_clock_ms(10_000);
+        // The archive data read takes 30 001 ms of local time.
+        let slow = progress.clone();
+        env.data
+            .hook(Op::Get, "", move || slow.set_clock_ms(40_001));
+        assert_eq!(apply.step(&service, 10_000), Step::Swapped);
+        assert_eq!(progress.applied(), (6, 10_000));
+        // Anchored at the step's start, before the authoritative read.
+        assert!(service.reader_stale(10_000));
+        progress.set_clock_ms(9_999);
+        assert!(service.reader_stale(10_000), "a regressed clock is refused");
+    }
+
+    #[test]
+    fn slow_enrollment_reads_consume_the_bound() {
+        let env = setup();
+        let clock = Progress::manual_clock(1_000);
+        let slow = clock.clone();
+        env.data.hook(Op::Get, "", move || {
+            slow.set(std::time::Duration::from_millis(31_001));
+        });
+        let apply =
+            ReaderApply::enroll_clocked(env.sets.clone(), config(&env), "replica", 1_000, clock)
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        assert_eq!(apply.progress().applied(), (4, 1_000));
+        assert!(service.reader_stale(1_000));
+    }
+
+    #[test]
+    fn recovery_retries_and_failures_keep_the_earlier_confirmation() {
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let apply = enroll_manual(&env);
+        let progress = apply.progress();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        assert_eq!(progress.epoch(), Some(claim.epoch));
+        // An unavailable authority read renews nothing.
+        progress.set_clock_ms(10_000);
+        env.meta
+            .fault(Op::Get, "authority.json", Fault::Before, 0, 1);
+        assert_eq!(apply.step(&service, 10_000), Step::Retry);
+        // Under a recovering (non-serving) authority the frozen base is
+        // followed and served, but neither a no-op confirmation nor an
+        // applied base renews the earlier confirmation.
+        checkpoint_ha(&env, &authority, &claim, 7..=8);
+        let current = authority.read().unwrap();
+        let recovering = authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        progress.set_clock_ms(20_000);
+        assert_eq!(apply.step(&service, 20_000), Step::Swapped);
+        assert_eq!(progress.applied(), (8, 1_000));
+        assert_eq!(progress.epoch(), Some(claim.epoch));
+        assert!(recovering.record.epoch > claim.epoch);
+        progress.set_clock_ms(25_000);
+        assert_eq!(apply.step(&service, 25_000), Step::Confirmed);
+        assert_eq!(progress.applied(), (8, 1_000));
+        progress.set_clock_ms(31_000);
+        assert!(!service.reader_stale(25_000));
+        progress.set_clock_ms(31_001);
+        assert!(service.reader_stale(25_000));
+        // A failed step renews nothing either, and the failure latches.
+        env.meta.remove("vlite/prod/authority.json");
+        assert_eq!(apply.step(&service, 40_000), Step::Failed);
+        assert_eq!(progress.applied(), (8, 1_000));
+        assert!(service.reader_stale(40_000));
+    }
+
     fn file(dir: &Path, name: &str, ids: std::ops::RangeInclusive<u64>) -> std::path::PathBuf {
         let path = dir.join(name);
         let mut db = Database::create(&path, 1).unwrap();
@@ -1020,20 +1615,51 @@ mod tests {
 
     #[test]
     fn progress_reports_the_confirmed_position() {
-        let progress = Progress::default();
-        progress.confirm(7, 1_000);
+        let progress = Progress::manual(1_000);
+        assert_eq!(progress.applied(), (0, 0));
+        assert!(progress.publish(7, Some(3), progress.sample().unwrap(), 1_000));
         assert_eq!(progress.applied(), (7, 1_000));
+        assert_eq!(progress.epoch(), Some(3));
+        // Recovery records what is served but keeps anchor and wall time.
+        progress.set_clock_ms(5_000);
+        assert!(progress.hold(8, Some(2)));
+        assert_eq!(progress.applied(), (8, 1_000));
+        let observed = progress.freshness(progress.observation());
+        assert_eq!((observed.sequence, observed.epoch), (8, Some(2)));
+        assert_eq!(observed.age_ms, Some(4_000));
+        assert!(!Progress::manual(1_000).hold(8, None));
     }
 
     #[test]
-    fn age_is_unknown_until_confirmed_and_never_negative() {
-        let progress = Progress::default();
+    fn age_is_unknown_until_confirmed_and_a_regressing_clock_is_refused() {
+        use std::time::Duration;
+        let progress = Progress::manual(1_000);
         assert_eq!(progress.bound(), 0);
-        assert_eq!(progress.age_ms(5_000), None);
+        let none = progress.freshness(progress.observation());
+        assert_eq!((none.sequence, none.epoch, none.age_ms), (0, None, None));
+        assert!(!none.stale, "no bound, never stale");
         progress.set_bound(30_000);
-        progress.confirm(3, 1_000);
+        assert!(progress.freshness(None).stale, "bounded and unconfirmed");
+        // An anchor ahead of the clock is refused.
+        assert!(!progress.publish(3, None, Duration::from_millis(1_001), 1));
+        assert!(progress.publish(3, None, progress.sample().unwrap(), 1));
+        progress.set_clock_ms(5_000);
         assert_eq!(progress.bound(), 30_000);
-        assert_eq!(progress.age_ms(5_000), Some(4_000));
-        assert_eq!(progress.age_ms(500), Some(0));
+        assert_eq!(
+            progress.freshness(progress.observation()).age_ms,
+            Some(4_000)
+        );
+        // An older anchor never replaces a newer one.
+        assert!(!progress.publish(4, None, Duration::from_millis(999), 2));
+        assert_eq!(progress.applied(), (3, 1));
+        // A clock below the anchor has no age and is stale.
+        progress.set_clock_ms(500);
+        let regressed = progress.freshness(progress.observation());
+        assert_eq!(regressed.age_ms, None);
+        assert!(regressed.stale);
+        // A system progress ages on Instant.
+        let system = Progress::default();
+        assert!(system.publish(1, None, system.sample().unwrap(), 0));
+        assert!(system.freshness(system.observation()).age_ms.is_some());
     }
 }
