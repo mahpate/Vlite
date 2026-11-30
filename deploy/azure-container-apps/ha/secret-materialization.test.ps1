@@ -403,6 +403,27 @@ try {
         Assert (-not "$_".Contains($leakySecret)) 'A failing body factory must not leak its message.'
     }
     Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent } 'Body'
+    # Non-terminating factory errors under the default preference must not escape or reach a valid body.
+    $writeErrorSecret = 'write-error-secret-' + [Guid]::NewGuid().ToString('N')
+    $validBody = New-ApplyBody
+    $writeErrorFactories = @(
+        { Write-Error "factory failed with $writeErrorSecret"; $validBody }.GetNewClosure()
+        { $ErrorActionPreference = 'Continue'; Write-Error "factory failed with $writeErrorSecret"; $validBody }.GetNewClosure()
+    )
+    foreach ($writeErrorFactory in $writeErrorFactories) {
+        $captured = & {
+            $ErrorActionPreference = 'Continue'
+            try {
+                Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $writeErrorFactory -Observation $absent *>&1 |
+                    ForEach-Object { "STREAM: $_" }
+            } catch {
+                "CAUGHT: $($_.Exception.Message)"
+            }
+        }
+        $text = @($captured) -join "`n"
+        Assert ($text -match '^CAUGHT: secret_application_body_unavailable') "A Write-Error body factory must fail closed with body_unavailable; received $text"
+        Assert (-not $text.Contains($writeErrorSecret)) 'A Write-Error body factory must not expose its message in output or error streams.'
+    }
 
     $wrongTarget = @{} + $applyArgs; $wrongTarget.ResourceGroup = 'other-rg'
     Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -BodyFactory $countingFactory -Observation $absent } 'secret_application_target_mismatch'

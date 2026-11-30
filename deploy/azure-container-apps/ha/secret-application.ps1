@@ -304,10 +304,18 @@ function Invoke-VLiteHaSecretApplication {
         $resolved.action = 'Stop'
         return $resolved
     }
+    # Any factory error, terminating or not (even if the factory lowers its own preference), fails
+    # closed; error records are captured rather than emitted, and other streams are discarded.
+    $unavailable = 'secret_application_body_unavailable: the body factory failed; details are withheld.'
     try {
-        $produced = @(& $BodyFactory)
+        $ErrorActionPreference = 'Stop'
+        $produced = @(& $BodyFactory 2>&1 3>$null 4>$null 5>$null 6>$null)
     } catch {
-        throw 'secret_application_body_unavailable: the body factory failed; details are withheld.'
+        throw $unavailable
+    }
+    if (@($produced | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Count -ne 0) {
+        $produced = $null
+        throw $unavailable
     }
     if ($produced.Count -ne 1) {
         throw 'secret_application_body_mismatch: request body is not bound exactly to the plan; contents are withheld.'
