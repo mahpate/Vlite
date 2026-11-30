@@ -1,0 +1,411 @@
+#Requires -Version 7.2
+# Offline tests for the ACA app-secret materialization contract (secret-materialization.ps1).
+# No Azure CLI/REST call is made; state lives in a temporary directory, never $HOME.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'deploy.ps1')
+. (Join-Path $PSScriptRoot 'secret-materialization.ps1')
+. (Join-Path $PSScriptRoot 'secret-application.ps1')
+
+function Assert($Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
+    $failure = $null
+    try { & $Action | Out-Null } catch { $failure = $_.Exception.Message }
+    Assert ($failure -and $failure -match $Pattern) "Expected refusal /$Pattern/; received: $failure"
+}
+
+function Get-Sha256Hex([byte[]]$Bytes) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function New-TestSecretNameObservation($Plan, $Names) {
+    [ordered]@{
+        schema = 'vlite.ha-secret-name-observation/1'
+        statusCode = 200
+        complete = $true
+        deploymentId = $Plan.binding.deploymentId
+        appName = $Plan.binding.appName
+        environmentId = $Plan.binding.environmentId
+        names = $Names
+    }
+}
+
+$config = @{
+    EnableHa = $true; AllowUnqualifiedWriterStorage = $true; EnableReaders = $true
+    SubscriptionId = 'test-sub'; ResourceGroup = 'test-rg'; Location = 'test-region'
+    DeploymentId = 'test-ha'; Environment = 'test-ha-env'
+    SubnetId = '/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet'
+    GatewayName = 'test-gateway'; WriterName = 'test-writer'; ReaderName = 'test-reader'
+    StorageAccount = 'teststorage'; ShareName = 'test-ha-share'; WriterStorageName = 'test-ha-storage'
+    Image = ('example.invalid/vlite@sha256:' + ('a' * 64)); WorkloadProfileName = 'Consumption'
+    GatewayMinReplicas = 2; GatewayMaxReplicas = 4; GatewayHttpConcurrency = 5
+    ReaderMinReplicas = 1; ReaderMaxReplicas = 3; ReaderHttpConcurrency = 5
+    ReaderCapacityBytes = 1048576; ReaderStalenessBoundMs = 10000; ReaderPollIntervalMs = 100
+    SCtlMs = 5000; PollIntervalMs = 100; EnvelopeLifetimeMs = 1000; MaxLifetimeMs = 1000
+    SkewMs = 100; ReadinessPropagationMs = 1000; DrainTimeoutMs = 1000; SafetyMarginMs = 1000
+    GatewayTerminationGracePeriodSeconds = 4; WriterTerminationGracePeriodSeconds = 4
+    ReaderTerminationGracePeriodSeconds = 4
+    GatewayStartupBudgetSeconds = 100; WriterStartupBudgetSeconds = 100; ReaderStartupBudgetSeconds = 100
+    WriterStopBudgetMs = 1000; ReaderStopBudgetMs = 1000
+    MaxRequestBytes = 1024; MaxInFlight = 10; UpstreamTimeoutMs = 1000; MaxBuckets = 10
+    SecretGeneration = 7; ActiveKid = 'test-key'; WriterAudience = 'test-writer'; ReaderAudience = 'test-reader'
+    TimeoutSeconds = 1
+    ControlTargetFile = '/run/vlite/control-target.json'; ControlObject = 'control.json'
+    SigningKeyFile = '/run/vlite/signing-key'; PublicKeyBundleFile = '/run/vlite/public-keys.json'
+    ReaderTargetFile = '/run/vlite/archive-target.json'; FollowerDir = '/data'
+}
+$groupId = '/subscriptions/test-sub/resourceGroups/test-rg'
+$environmentId = "$groupId/providers/Microsoft.App/managedEnvironments/test-ha-env"
+foreach ($role in @('Gateway', 'Writer', 'Reader')) {
+    $config["${role}IdentityId"] = "$groupId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-$($role.ToLowerInvariant())"
+    $config["${role}Cpu"] = 0.25
+    $config["${role}Memory"] = '0.5Gi'
+}
+$config.ControlTarget = @{
+    account = 'teststorage'; container = 'test-control'; coordination_container = 'test-control-coordination'
+    prefix = 'test/control/'; auth = 'managed_identity'; client_id = 'test-gateway-client'
+}
+$config.ArchiveTarget = @{
+    account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
+    prefix = 'test/tenant/'; auth = 'managed_identity'; client_id = 'test-writer-client'
+}
+$clientIds = @{ writer = 'test-writer-client'; reader = 'test-reader-client' }
+
+# Builds private generation material exactly as Invoke-VLiteHaDeployment does (deploy.ps1).
+function New-FixtureGenerationSecrets([hashtable]$Config, [int]$Generation, [string]$Seed) {
+    $g = "g$Generation"
+    $cfg = $Config.Clone()
+    $cfg.SecretGeneration = $Generation
+    $secrets = @{
+        "gw-seed-$g" = $Seed
+        "verify-$g" = '{"keys":[{"kid":"test-key","public_key":"' + ('b' * 43) + '"}]}'
+    }
+    $files = @{
+        "gateway-config-$g" = New-VLiteHaGatewayConfig -Config $cfg
+        "control-target-$g" = $cfg.ControlTarget
+        "archive-target-$g" = $cfg.ArchiveTarget
+    }
+    foreach ($role in @('writer', 'reader') | Where-Object { $_ -eq 'writer' -or $cfg.EnableReaders }) {
+        $backendConfig = $cfg.Clone()
+        $backendConfig.Audience = $cfg["${role}Audience"]
+        $files["$role-trust-$g"] = New-VLiteHaTrustConfig -Config $backendConfig
+        $target = $cfg.ControlTarget.Clone(); $target.client_id = $clientIds[$role]
+        $files["$role-control-target-$g"] = $target
+        $target = $cfg.ArchiveTarget.Clone(); $target.client_id = $clientIds[$role]
+        $files["$role-archive-target-$g"] = $target
+    }
+    $writerConfig = $cfg.Clone()
+    $writerConfig.ArchiveTarget = $files["writer-archive-target-$g"]
+    $files["writer-archive-policy-$g"] = New-VLiteHaWriterArchivePolicy -Config $writerConfig
+    if ($cfg.EnableReaders) { $files["reader-config-$g"] = New-VLiteHaReaderApplyConfig -Config $cfg }
+    foreach ($key in $files.Keys) {
+        $secrets[$key] = ConvertTo-VLiteHaOrderedValue $files[$key] | ConvertTo-Json -Depth 30 -Compress
+    }
+    $secrets
+}
+
+function New-FixtureState([string]$Root, [hashtable]$Config, [int]$Generation, [string]$Seed) {
+    $dir = Join-Path $Root (Join-Path 'azure-ha' (Join-Path 'test-sub' (Join-Path 'test-rg' $Config.DeploymentId)))
+    [IO.Directory]::CreateDirectory($dir) | Out-Null
+    $secrets = New-FixtureGenerationSecrets $Config $Generation $Seed
+    Write-VLiteHaPrivateJson (Join-Path $dir "generation-g$Generation.json") $secrets
+    Write-VLiteHaPrivateJson (Join-Path $dir 'deployment.json') @{
+        Generation = $Generation; EnvironmentId = $environmentId
+        WriterName = $Config.WriterName; GatewayName = $Config.GatewayName; ReaderName = $Config.ReaderName
+        StorageAccount = $Config.StorageAccount; ShareName = $Config.ShareName
+        WriterStorageName = $Config.WriterStorageName; InitializationAttempted = $true
+    }
+    @{ Directory = $dir; Secrets = $secrets }
+}
+
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("vlite-secret-mat-" + [Guid]::NewGuid().ToString('N'))
+$seed = 'seed-' + [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
+try {
+    $fixture = New-FixtureState $tempRoot $config 7 $seed
+    $dir = $fixture.Directory
+    $state = Read-VLiteHaGenerationState -StateDirectory $dir -DeploymentId 'test-ha' -Generation 7
+
+    # --- Source of truth: exact bytes of durable private generation state are digested.
+    Assert ($state.generationSha256 -ceq (Get-Sha256Hex ([IO.File]::ReadAllBytes((Join-Path $dir 'generation-g7.json'))))) 'Generation digest must cover exact file bytes.'
+    Assert ($state.deploymentSha256 -ceq (Get-Sha256Hex ([IO.File]::ReadAllBytes((Join-Path $dir 'deployment.json'))))) 'Deployment digest must cover exact file bytes.'
+    Assert-Throws { Read-VLiteHaGenerationState -StateDirectory $dir -DeploymentId 'other-ha' -Generation 7 } 'secret_materialization_binding_mismatch'
+    Assert-Throws { Read-VLiteHaGenerationState -StateDirectory $dir -DeploymentId 'test-ha' -Generation 8 } 'secret_materialization_generation_mismatch'
+    Assert-Throws { Read-VLiteHaGenerationState -StateDirectory (Join-Path $tempRoot 'missing') -DeploymentId 'missing' -Generation 7 } 'secret_materialization_state_unavailable'
+
+    # --- Role projection equals the template secret volume and passes template content validation.
+    $expectedNames = @{
+        gateway = @('control-target-g7', 'gateway-config-g7', 'gw-seed-g7', 'verify-g7')
+        writer = @('archive-policy-g7', 'archive-target-g7', 'backend-trust-g7', 'control-target-g7', 'verify-g7')
+        reader = @('archive-target-g7', 'backend-trust-g7', 'control-target-g7', 'reader-config-g7', 'verify-g7')
+    }
+    $plans = @{}
+    foreach ($role in @('Gateway', 'Writer', 'Reader')) {
+        $plan = New-VLiteHaSecretMaterializationPlan -State $state -Role $role
+        $plans[$role] = $plan
+        $lower = $role.ToLowerInvariant()
+        Assert ($plan.schema -ceq 'vlite.ha-secret-materialization/1') 'Plan schema differs.'
+        Assert ($plan.binding.deploymentId -ceq 'test-ha' -and $plan.binding.role -ceq $lower -and
+            $plan.binding.generation -eq 7 -and $plan.binding.environmentId -ceq $environmentId -and
+            $plan.binding.appName -ceq $config["${role}Name"] -and
+            $plan.binding.generationSha256 -ceq $state.generationSha256 -and
+            $plan.binding.deploymentSha256 -ceq $state.deploymentSha256) "$role binding is incomplete."
+        $names = @($plan.entries | ForEach-Object { $_.secretName })
+        Assert (($names -join ',') -ceq ($expectedNames[$lower] -join ',')) "$role secret names differ: $($names -join ',')"
+        $roleSecrets = @{}
+        foreach ($entry in $plan.entries) {
+            Assert ($entry.sha256 -ceq (Get-Sha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($fixture.Secrets[$entry.source])))) "$role $($entry.secretName) digest differs."
+            $roleSecrets[$entry.secretName] = $fixture.Secrets[$entry.source]
+        }
+        $roleConfig = $config.Clone()
+        if ($role -eq 'Writer') { $roleConfig.ArchiveTarget = ($fixture.Secrets['writer-archive-target-g7'] | ConvertFrom-Json -AsHashtable) }
+        $template = New-VLiteHaAppTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision 'g7-test' -Role $role
+        $volume = @($template.properties.template.volumes | Where-Object { $_.name -eq 'vlite-config' })[0]
+        $templatePairs = @($volume.secrets | ForEach-Object { "$($_.secretRef)=$($_.path)" } | Sort-Object -CaseSensitive) -join ','
+        $planPairs = @($plan.entries | ForEach-Object { "$($_.secretName)=$($_.path)" } | Sort-Object -CaseSensitive) -join ','
+        Assert ($templatePairs -ceq $planPairs) "$role plan projections differ from template: $planPairs vs $templatePairs"
+        Assert ($plan.planSha256 -match '^[0-9a-f]{64}$') "$role plan digest missing."
+        Assert ((Get-VLiteHaSecretMaterializationPlanDigest $plan) -ceq $plan.planSha256) "$role plan digest is not reproducible."
+        $json = ConvertTo-VLiteHaSecretMaterializationJson $plan
+        foreach ($entry in $plan.entries) {
+            Assert (-not $json.Contains($fixture.Secrets[$entry.source])) "$role plan leaks the value of $($entry.secretName)."
+        }
+        Assert (-not $json.Contains($seed)) "$role plan leaks the gateway seed."
+    }
+    Assert (-not (@($plans.Writer.entries + $plans.Reader.entries) | Where-Object { $_.source -like 'gw-seed-*' })) 'Backends must never receive the gateway seed.'
+    Assert ((@($plans.Writer.entries | Where-Object secretName -eq 'control-target-g7')[0].source) -ceq 'writer-control-target-g7') 'Writer control target must use the writer identity projection.'
+    Assert ((@($plans.Gateway.entries | Where-Object secretName -eq 'control-target-g7')[0].source) -ceq 'control-target-g7') 'Gateway control target must use the gateway projection.'
+
+    # --- Worker job and unknown roles are refused; seed material never reaches the worker.
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Worker' } 'worker_seed_material_prohibited'
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Admin' } 'secret_materialization_role_refused'
+
+    # --- Missing/invalid source material fails closed.
+    $broken = @{} + $state; $broken.material = @{} + $state.material; $broken.material.Remove('reader-config-g7')
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $broken -Role 'Reader' } 'secret_materialization_source_missing'
+    $broken = @{} + $state; $broken.material = @{} + $state.material; $broken.material['verify-g7'] = ' '
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $broken -Role 'Gateway' } 'secret_materialization_source_missing'
+    $badDir = Join-Path $tempRoot 'bad'
+    $bad = New-FixtureState $badDir $config 7 $seed
+    Remove-Item -LiteralPath (Join-Path $bad.Directory 'generation-g7.json')
+    $tampered = @{} + $bad.Secrets; $tampered['Bad-Key-g7'] = 'x'
+    Write-VLiteHaPrivateJson (Join-Path $bad.Directory 'generation-g7.json') $tampered
+    Assert-Throws { Read-VLiteHaGenerationState -StateDirectory $bad.Directory -DeploymentId 'test-ha' -Generation 7 } 'secret_materialization_state_invalid'
+    $oversized = @{} + $state; $oversized.material = @{} + $state.material; $oversized.material['gw-seed-g7'] = 'x' * 1025
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $oversized -Role 'Gateway' } 'secret_materialization_value_bound'
+
+    # --- Create-only intent journal: replay identical, refuse conflicts, never overwrite.
+    $gw = $plans.Gateway
+    $intent = Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $gw
+    Assert ($intent.result -ceq 'Recorded') 'First intent must be recorded.'
+    $intentPath = Join-Path $dir 'materialization-g7-gateway.json'
+    $intentBytes = [IO.File]::ReadAllBytes($intentPath)
+    Assert (-not ([Text.Encoding]::UTF8.GetString($intentBytes).Contains($seed))) 'Intent leaks the seed.'
+    $replay = Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $gw
+    Assert ($replay.result -ceq 'Replayed') 'Identical intent must replay.'
+    Assert ((Get-Sha256Hex ([IO.File]::ReadAllBytes($intentPath))) -ceq (Get-Sha256Hex $intentBytes)) 'Replay must not rewrite the intent.'
+    $other = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway'
+    $other.binding.appName = 'other-gateway'
+    $other.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $other
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $other } 'secret_materialization_binding_mismatch'
+    $forged = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway'
+    $forged.entries[0].sha256 = 'f' * 64
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forged } 'secret_materialization_plan_digest_mismatch'
+    $drifted = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $drifted.binding.generationSha256 = '0' * 64
+    $drifted.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $drifted
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $drifted } 'secret_materialization_state_drift'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-reader.json'))) 'Drifted plan must not journal an intent.'
+    $forgedBinding = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $forgedBinding.binding.appName = 'other-reader'
+    $forgedBinding.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $forgedBinding
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forgedBinding } 'secret_materialization_binding_mismatch'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-reader.json'))) 'A rebound app must not journal an intent.'
+    $forgedEnvironment = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $forgedEnvironment.binding.environmentId = "$environmentId/other"
+    $forgedEnvironment.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $forgedEnvironment
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forgedEnvironment } 'secret_materialization_binding_mismatch'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-reader.json'))) 'A rebound environment must not journal an intent.'
+    $forgedContent = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer'
+    $forgedContent.entries[0].sha256 = 'f' * 64
+    $forgedContent.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $forgedContent
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forgedContent } 'secret_materialization_state_drift'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-writer.json'))) 'A forged content digest must not journal an intent.'
+
+    # --- Unknown-outcome classification observes names only and never returns Verified.
+    $writer = $plans.Writer
+    Assert-Throws { Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $writer -LiveSecretObservation (New-TestSecretNameObservation $writer @()) } 'intent_unrecorded'
+    Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $writer | Out-Null
+    $writerNames = @($writer.entries | ForEach-Object { $_.secretName })
+    $cases = @(
+        @{ Names = $null; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @('verify-g7', $null); Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @(); WrongApp = $true; Result = 'Unknown'; Reason = 'materialization_observation_binding_mismatch' }
+        @{ Names = @(); Complete = $false; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @(); StatusCode = '200'; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @(); ContainsValue = $true; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @(); Result = 'NotApplied'; Action = 'ApplySamePlan' }
+        @{ Names = @('verify-g6', 'backend-trust-g6'); Result = 'NotApplied'; Action = 'ApplySamePlan'; Retained = 'backend-trust-g6,verify-g6' }
+        @{ Names = @('verify-g7'); Result = 'Indeterminate'; Reason = 'partial_generation_requires_new_generation' }
+        @{ Names = $writerNames; Result = 'NamesPresent'; Reason = 'runtime_projection_collection_unproven' }
+        @{ Names = $writerNames + @('gw-seed-g7'); Result = 'Conflict'; Reason = 'unplanned_secret_in_generation' }
+        @{ Names = $writerNames + @('admin-token'); Result = 'Conflict'; Reason = 'unplanned_secret_in_generation' }
+        @{ Names = @('VERIFY-g7'); Result = 'Conflict'; Reason = 'unplanned_secret_in_generation' }
+        @{ Names = @('verify-g8'); Result = 'Conflict'; Reason = 'future_generation_present' }
+        @{ Names = @(); StatusCode = 404; Result = 'Absent'; Reason = 'app_absent'; Action = 'CreateSamePlan' }
+        @{ Names = @('verify-g7'); StatusCode = 404; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+        @{ Names = @(); StatusCode = 404; Complete = $false; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
+    )
+    foreach ($case in $cases) {
+        $observation = if ($null -eq $case.Names) { $null } else { New-TestSecretNameObservation $writer $case.Names }
+        if ($case.WrongApp) { $observation.appName = 'other-writer' }
+        if ($case.ContainsKey('Complete')) { $observation.complete = $case.Complete }
+        if ($case.ContainsKey('StatusCode')) { $observation.statusCode = $case.StatusCode }
+        if ($case.ContainsKey('ContainsValue') -and $case['ContainsValue']) {
+            $observation['secretValue'] = 'must-not-be-read-or-carried'
+        }
+        $outcome = Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $writer -LiveSecretObservation $observation
+        $label = "case $($case.Names -join '|')"
+        Assert ($outcome.result -ceq $case.Result) "$label expected $($case.Result), received $($outcome.result)."
+        if ($case.Reason) { Assert ($outcome.reason -ceq $case.Reason) "$label reason $($outcome.reason)." }
+        if ($case.Action) { Assert ($outcome.action -ceq $case.Action) "$label action $($outcome.action)." }
+        if ($case.Retained) { Assert ((@($outcome.retainedOtherGenerations) -join ',') -ceq $case.Retained) "$label retained set differs." }
+        Assert ($outcome.result -notin @('Verified', 'Qualified', 'Applied')) "$label returned a success-shaped result."
+        Assert ($outcome.planSha256 -ceq $writer.planSha256) "$label must bind the plan digest."
+        if ($outcome.result -notin @('NotApplied', 'Absent')) { Assert ($outcome.action -ceq 'Stop') "$label must stop." }
+    }
+    Assert-Throws { Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $other -LiveSecretObservation (New-TestSecretNameObservation $other @()) } 'secret_materialization_binding_mismatch'
+
+    # --- Rotation: explicit immutable successor generations only; old names retained.
+    $next = New-FixtureState (Join-Path $tempRoot 'next') $config 8 ('seed-' + [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N'))
+    $state8 = Read-VLiteHaGenerationState -StateDirectory $next.Directory -DeploymentId 'test-ha' -Generation 8
+    $gw8 = New-VLiteHaSecretMaterializationPlan -State $state8 -Role 'Gateway'
+    $succession = Test-VLiteHaGenerationSuccession -Previous $gw -Next $gw8
+    Assert ($succession.result -ceq 'SuccessionPlanned') 'Successor generation must be accepted for planning.'
+    Assert ((@($succession.retainedSecretNames) -join ',') -ceq 'control-target-g7,gateway-config-g7,gw-seed-g7,verify-g7') 'Old generation names must be retained.'
+    Assert ($succession.retirement -ceq 'manual_runbook_required') 'Retirement must remain manual.'
+    Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw8 -Next $gw } 'generation_not_increasing'
+    Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw -Next $gw } 'generation_not_increasing'
+    Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw -Next (New-VLiteHaSecretMaterializationPlan -State $state8 -Role 'Writer') } 'succession_binding_mismatch'
+    $tamperedNext = New-VLiteHaSecretMaterializationPlan -State $state8 -Role 'Gateway'
+    $tamperedNext.binding.generation = 9
+    Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw -Next $tamperedNext } 'secret_materialization_plan_digest_mismatch'
+
+    # --- Generation-bound application: create-only full-body PUT for an absent app, fail closed otherwise.
+    $apply = New-FixtureState (Join-Path $tempRoot 'apply') $config 7 $seed
+    $applyState = Read-VLiteHaGenerationState -StateDirectory $apply.Directory -DeploymentId 'test-ha' -Generation 7
+    $applyPlan = New-VLiteHaSecretMaterializationPlan -State $applyState -Role 'Gateway'
+    function New-ApplyBody {
+        $roleSecrets = @{}
+        foreach ($entry in $applyPlan.entries) { $roleSecrets[$entry.secretName] = $apply.Secrets[$entry.source] }
+        $body = New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets $roleSecrets -Revision 'g7-apply' -Role 'Gateway'
+        $body
+    }
+    $absent = New-TestSecretNameObservation $applyPlan @(); $absent.statusCode = 404
+    $applyArgs = @{
+        StateDirectory = $apply.Directory; Plan = $applyPlan; SubscriptionId = 'test-sub'; ResourceGroup = 'test-rg'
+    }
+    $allValues = @($apply.Secrets.Values) + @($seed)
+    function Assert-NoValues($Value, [string]$Label) {
+        $json = $Value | ConvertTo-Json -Depth 10 -Compress
+        foreach ($secret in $allValues) { Assert (-not $json.Contains($secret)) "$Label leaks a secret value." }
+    }
+
+    # No effect before the exact intent is journaled.
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent } 'intent_unrecorded'
+    Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $applyPlan | Out-Null
+
+    # Body/target binding refusals happen before any actuation.
+    $bodyCases = @(
+        @{ Label = 'extra secret'; Edit = { param($b) $b.properties.configuration.secrets += @{ name = 'admin-token'; value = 'x' } } }
+        @{ Label = 'missing secret'; Edit = { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Select-Object -Skip 1) } }
+        @{ Label = 'changed value'; Edit = { param($b) $b.properties.configuration.secrets[0].value = 'tampered' } }
+        @{ Label = 'key vault reference'; Edit = { param($b) $b.properties.configuration.secrets[0].keyVaultUrl = 'https://example.invalid/s' } }
+        @{ Label = 'other generation'; Edit = { param($b) $b.properties.configuration.secrets[0].name = 'verify-g6' } }
+        @{ Label = 'role tag'; Edit = { param($b) $b.tags.vliteHaRole = 'writer' } }
+        @{ Label = 'deployment tag'; Edit = { param($b) $b.tags.vliteHaDeployment = 'other-ha' } }
+        @{ Label = 'environment'; Edit = { param($b) $b.properties.managedEnvironmentId = "$environmentId-other" } }
+        @{ Label = 'app name'; Edit = { param($b) $b.name = 'other-gateway' } }
+        @{ Label = 'projection path'; Edit = { param($b) $b.properties.template.volumes[0].secrets[0].path = 'other.json' } }
+        @{ Label = 'secret volume name'; Edit = { param($b) $b.properties.template.volumes[0].name = 'other-config' } }
+        @{ Label = 'unplanned projection'; Edit = { param($b) $b.properties.template.volumes[0].secrets += @{ secretRef = 'admin-token'; path = 'admin' } } }
+        @{ Label = 'second secret volume'; Edit = { param($b) $b.properties.template.volumes += @{ name = 'x'; storageType = 'Secret'; secrets = @() } } }
+        @{ Label = 'env secretRef'; Edit = { param($b) $b.properties.template.containers[0].env = @(@{ name = 'T'; secretRef = 'admin-token' }) } }
+        @{ Label = 'planned env secretRef'; Edit = { param($b) $b.properties.template.containers[0].env = @(@{ name = 'T'; secretRef = 'gw-seed-g7' }) } }
+        @{ Label = 'extra env'; Edit = { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; value = 'x' } } }
+        @{ Label = 'missing projection env'; Edit = { param($b) $b.properties.template.containers[0].env = @($b.properties.template.containers[0].env | Select-Object -SkipLast 1) } }
+        @{ Label = 'no projection env'; Edit = { param($b) $b.properties.template.containers[0].env = @() } }
+        @{ Label = 'projection env generation'; Edit = { param($b) $b.properties.template.containers[0].env[3].value = '6' } }
+        @{ Label = 'projection env role'; Edit = { param($b) $b.properties.template.containers[0].env[2].value = 'writer' } }
+        @{ Label = 'projection env app'; Edit = { param($b) $b.properties.template.containers[0].env[1].value = 'other-gateway' } }
+        @{ Label = 'projection env deployment'; Edit = { param($b) $b.properties.template.containers[0].env[0].value = 'other-ha' } }
+        @{ Label = 'projection env secretRef'; Edit = { param($b) $b.properties.template.containers[0].env[3] = @{ name = 'VLITE_HA_PROJECTION_GENERATION'; secretRef = 'gw-seed-g7' } } }
+        @{ Label = 'projection env extra key'; Edit = { param($b) $b.properties.template.containers[0].env[0].secretRef = 'gw-seed-g7' } }
+        @{ Label = 'projection env order'; Edit = { param($b) $e = $b.properties.template.containers[0].env; $b.properties.template.containers[0].env = @($e[1], $e[0], $e[2], $e[3]) } }
+        @{ Label = 'registry secret ref'; Edit = { param($b) $b.properties.configuration.registries = @(@{ passwordSecretRef = 'admin-token' }) } }
+        @{ Label = 'unplanned mount'; Edit = { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/tmp/config' } } }
+    )
+    foreach ($case in $bodyCases) {
+        $body = New-ApplyBody
+        & $case.Edit $body
+        Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body $body -Observation $absent } 'secret_application_body_mismatch'
+    }
+    $wrongTarget = @{} + $applyArgs; $wrongTarget.ResourceGroup = 'other-rg'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -Body (New-ApplyBody) -Observation $absent } 'secret_application_target_mismatch'
+    $wrongTarget = @{} + $applyArgs; $wrongTarget.SubscriptionId = 'other/sub'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -Body (New-ApplyBody) -Observation $absent } 'secret_application_target_mismatch'
+    $rebound = New-VLiteHaSecretMaterializationPlan -State $applyState -Role 'Gateway'
+    $rebound.binding.appName = 'other-gateway'; $rebound.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $rebound
+    $reboundArgs = @{} + $applyArgs; $reboundArgs.Plan = $rebound
+    Assert-Throws { Invoke-VLiteHaSecretApplication @reboundArgs -Body (New-ApplyBody) -Observation $absent } 'secret_materialization_binding_mismatch'
+
+    # Existing app without the planned names: no proven no-read write primitive.
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation (New-TestSecretNameObservation $applyPlan @()) } 'secret_write_primitive_unproven.*direct secret-set paths read values.*returns the secret list'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation (New-TestSecretNameObservation $applyPlan @('verify-g6')) } 'secret_write_primitive_unproven'
+
+    # Every other observation stops with the resolver outcome.
+    foreach ($stop in @(
+        @{ Observation = $null; Result = 'Unknown' }
+        @{ Observation = (New-TestSecretNameObservation $applyPlan @($applyPlan.entries | ForEach-Object { $_.secretName })); Result = 'NamesPresent' }
+        @{ Observation = (New-TestSecretNameObservation $applyPlan @('verify-g7')); Result = 'Indeterminate' }
+        @{ Observation = (New-TestSecretNameObservation $applyPlan @('verify-g8')); Result = 'Conflict' }
+    )) {
+        $outcome = Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $stop.Observation
+        Assert ($outcome.result -ceq $stop.Result -and $outcome.action -ceq 'Stop') "Observation $($stop.Result) must stop; received $($outcome.result)/$($outcome.action)."
+    }
+
+    # ACA ignored If-None-Match in the live ARM probe, so absence never authorizes a PUT.
+    $outcome = Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent
+    Assert ($outcome.result -ceq 'Refused' -and $outcome.action -ceq 'Stop' -and $outcome.reason -ceq 'secret_write_primitive_unproven') "An absent app must be refused without a proven create-only operation; received $($outcome.result)/$($outcome.reason)."
+    Assert ($outcome.planSha256 -ceq $applyPlan.planSha256) 'Outcome must bind the plan digest.'
+    Assert-NoValues $outcome 'Refused outcome'
+
+    foreach ($role in @('Writer', 'Reader')) {
+        $rolePlan = New-VLiteHaSecretMaterializationPlan -State $applyState -Role $role
+        Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $rolePlan | Out-Null
+        $roleSecrets = @{}
+        foreach ($entry in $rolePlan.entries) { $roleSecrets[$entry.secretName] = $apply.Secrets[$entry.source] }
+        $roleBody = New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets $roleSecrets -Revision "g7-$($role.ToLower())-apply" -Role $role
+        $roleObservation = New-TestSecretNameObservation $rolePlan @(); $roleObservation.statusCode = 404
+        $roleOutcome = Invoke-VLiteHaSecretApplication -StateDirectory $apply.Directory -Plan $rolePlan -Body $roleBody `
+            -SubscriptionId 'test-sub' -ResourceGroup 'test-rg' -Observation $roleObservation
+        Assert ($roleOutcome.result -ceq 'Refused' -and $roleOutcome.reason -ceq 'secret_write_primitive_unproven') "$role template must pass validation and fail closed at the write gate."
+    }
+
+    # --- Not wired: the production gate and deployment remain untouched.
+    $applicationSource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'secret-application.ps1')
+    Assert (-not ($applicationSource -match '(?m)^[^#]*\baz\b\s')) 'Secret application must not invoke Azure CLI.'
+    $applicationCode = ($applicationSource -split '\r?\n' | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+    Assert (-not ($applicationCode -match 'listSecrets|Invoke-RestMethod|Invoke-WebRequest|HttpClient|get-access-token|If-None-Match')) 'Secret application must have no live transport or unproven write precondition.'
+    Assert (-not (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')).Contains('secret-application')) 'deploy.ps1 must not wire the secret application.'
+    $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
+    Assert (-not $deploySource.Contains('secret-materialization')) 'deploy.ps1 must not wire the materialization contract.'
+    Assert-Throws { Assert-VLiteHaQualification $config } 'HA deployment is blocked'
+    $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'secret-materialization.ps1')
+    Assert (-not ($source -match '(?m)^[^#]*\baz\b\s')) 'Materialization contract must not invoke Azure CLI.'
+    Assert (-not ($source -match 'listSecrets|Invoke-RestMethod|Invoke-WebRequest')) 'Materialization contract must not read secret bytes from Azure.'
+} finally {
+    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+}
+'secret-materialization tests passed'

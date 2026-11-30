@@ -394,8 +394,8 @@ class RuntimeTests(unittest.TestCase):
                 self.put(root / "measurement.json", self.metadata())
                 config = self.config_for("observe", role, bootstrap_dir=str(root), duration_secs=20)
                 reference_url = "https://time.example.internal/clock"
-                if role == "gateway":
-                    config["clock_reference"] = {"url": reference_url}
+                reference = {"url": reference_url, "interval_ms": 2000, "timeout_ms": 500}
+                config["clock_reference"] = reference
                 database = self.work / (role + ".vlite")
                 if role != "gateway":
                     self.put(database, b"fixture")
@@ -407,10 +407,7 @@ class RuntimeTests(unittest.TestCase):
                     self.assertEqual(native_config["mode"], "observe")
                     self.assertEqual(native_config["role"], "gateway" if role == "gateway" else "backend")
                     self.assertEqual(native_config["ready_url"], "http://127.0.0.1:8080/ready")
-                    if role == "gateway":
-                        self.assertEqual(native_config["clock_reference"], {"url": reference_url})
-                    else:
-                        self.assertNotIn("clock_reference", native_config)
+                    self.assertEqual(native_config["clock_reference"], reference)
                     args = native_config["server"]["args"]
                     if role == "gateway":
                         self.assertEqual(args, ["gateway", "--config", str(root / "gateway.json")])
@@ -428,9 +425,8 @@ class RuntimeTests(unittest.TestCase):
                 with patch.object(runtime, "run_native", side_effect=native):
                     code, data = runtime.Runtime(config).execute()
                 self.assertEqual(code, 0)
-                if role == "gateway":
-                    # The URL is private runtime configuration, not observer evidence.
-                    self.assertNotIn(reference_url.encode(), data)
+                # The URL is private runtime configuration, not observer evidence.
+                self.assertNotIn(reference_url.encode(), data)
 
     def test_observer_rejects_unknown_clock_reference_fields(self):
         self.fixture()

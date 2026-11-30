@@ -137,7 +137,9 @@ base in private staging, checks the lineage and sequence, and CAS-claims the
 prepared epoch using that same authority observation. Missing, invalid, unavailable or unresolved
 authority fails closed. A lineage mismatch returns
 `writer_authority_lineage_mismatch`; an existing writer returns
-`writer_authority_claimed`. A base verification mismatch (set, manifest,
+`writer_authority_claimed`. With authority configured and no restore admitted,
+a missing database also returns `writer_authority_lineage_mismatch` before
+`--create-if-missing` can create a file at the path. A base verification mismatch (set, manifest,
 installation/scope, lineage, epoch, index/chain or sequence) returns HTTP 409
 `writer_authority_base_mismatch` without replacing the local file.
 Unsupported recovery configurations return HTTP 409
@@ -306,7 +308,11 @@ It syncs the staged file, moves an existing database aside using a no-replace
 rename to `<database>.superseded-epoch<base.epoch>`, installs the restored
 file and syncs its parent directory. The operation pin is released and staging
 removed on success or failure.
-An existing superseded path refuses startup; it is never overwritten.
+On Linux, this restore refuses a directly mounted SMB/CIFS parent, or a parent
+whose filesystem type cannot be determined, with `writer_authority_unavailable`:
+the Linux SMB client cannot guarantee no replacement against another client.
+This check does not qualify overlay-on-CIFS or other network filesystems.
+An existing superseded path refuses startup.
 Disposable ANN caches are removed so no stale cache is loaded.
 Only then does the writer claim the observed epoch, with no CAS retry.
 Commits after the verified base are not restored: they were never archived.
@@ -679,7 +685,11 @@ future qualified path must keep.
   endpoint is published by compare-and-swap. A later operation must keep the
   same endpoint (`reader_endpoint_changed`). Reader apps are private copies
   owned by the plan. A writer app or a different reader gives
-  `reader_app_mismatch`. A deleted planned reader gives `reader_app_missing`.
+  `reader_app_mismatch`; writer and reader app IDs are compared ASCII
+  case-insensitively (as ARM compares them), so a reader ID differing from a
+  writer ID only in letter case is refused too, including in a persisted plan
+  or anchor, before any endpoint change or ARM call. A deleted planned reader
+  gives `reader_app_missing`.
   The writer's identity and intent are never changed. **Not enforced:** a
   reader profile must never mount the writer's storage. The check above only
   compares app names, and the profile schema that would expose mounts
@@ -706,8 +716,10 @@ future qualified path must keep.
   one of its planned reader apps. The pins themselves carry only the replica
   name: no tenant, app or lineage. Recovery therefore scans every set, and
   replica names can collide (the follower falls back to the host name or
-  `pid-<pid>`). Scoping pins to a tenant needs ITEM-008, and a production
-  observation and stop-proof source does not exist.
+  `pid-<pid>`). An opt-in isolated-pin layout and offline tenant-scoped grant
+  template exist (ITEM-008), but they do not add tenant identity to pin
+  records or prove effective production scope. A production observation and
+  stop-proof source does not exist.
 - **Cleanup debt:** cancelling a reader add deletes only the reader it
   created. A cancelled reader update is not rolled back: the app keeps the
   new configuration while the route is unchanged. A stopped
@@ -715,7 +727,7 @@ future qualified path must keep.
   release is resolved only by rerunning recovery. Retirement must name the
   latest receipt and also stops owned readers.
 - **Missing production proof (all refuse):** reader pin scope (ITEM-008),
-  a real ARM adapter and stop/update proof, a replica observation source,
+  qualified ARM preflight and stop/update evidence, a replica observation source,
   replica clock proof, reader qualification, profile/quota/budget (including
   the writer-storage mount check, OD-006), reader credentials and the
   control-worker/REST composition.
@@ -757,7 +769,8 @@ procedures in this guide.
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
 | `cancel` | Seals and releases a reserved operation that has not activated (`retirement_required` once activated). Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
 | `readers`, `retire` | Recorded as intent only (`accepted`, `observed.reserved: false`). The actuators exist only in offline fixtures. | No |
-| `migrate`, `rollback`, `release`, `acknowledge-delivery`, `replace-credentials` | Excluded (see below). | No |
+| `migrate`, `rollback`, `release` | Excluded (see below). | No |
+| `issue-credentials`, `acknowledge-delivery`, `replace-credentials` | REST only for minting (the CLI refuses `issue-credentials` and `replace-credentials`). Deliver a reserved, seeded create's candidate credential once in the admin response, acknowledge it or replace a lost one ([API](API.md)). Production has no seed recorder yet, so issue answers `seed_unrecorded`; delivery never routes the tenant. | No |
 
 **Before you start.** REST is off by default. Without the flag, authenticated,
 well-formed requests answer 409 `tenant_deployments_not_configured`;
@@ -939,11 +952,11 @@ contract removes the route and stops apps. It never deletes data
 
 **Migration and release: excluded.** Existing-tenant migration (EPIC-006) is
 not implemented and is outside this runbook. Do not submit `migrate`: the
-route only records an unreserved intent and nothing runs it. `rollback`,
+route only records an unreserved intent and nothing runs it. `rollback` and
 `release` (which first needs `ack_irreversible: true`, otherwise 422
-`irreversible_ack_required`), `acknowledge-delivery` and
-`replace-credentials` answer 409 `transition_unavailable`. There is no data
-barrier, cutover, credential delivery or source release. Move tenants only
+`irreversible_ack_required`) answer 409 `transition_unavailable`, as does
+credential delivery for a migration. There is no data
+barrier, cutover, migration credential delivery or source release. Move tenants only
 with the reviewed manual procedures.
 
 **Retained data.** Cancellation and retirement keep databases, archives,
@@ -978,11 +991,14 @@ forward again or keeping the new version. Never strip `lifecycle`,
 `withdrawn`, reservations, receipts or operation records to make an older
 binary start: stripping `withdrawn` would let a cancelled operation reserve.
 
-**Effective permissions are not proven.** Fixtures prove neither Azure RBAC
-nor mount isolation. Reader pins rewrite the writer's set record, so no
-tenant-scoped grant exists (ITEM-008). The writer-storage mount exclusion is
-not enforced (OD-006). Treat every permission statement here as a design
-requirement, not a verified property.
+**Effective permissions are not proven.** Legacy reader pins rewrite the
+writer's set record, so that path cannot use a pin-only tenant grant. The
+opt-in isolated-pin layout and offline per-tenant grant template now exist
+(ITEM-008), but fake-store and template tests prove neither Azure RBAC/ABAC
+enforcement nor mount isolation. Keep isolated mode disabled until every
+writer and janitor on the prefix is upgraded and the cloud grant is qualified.
+Writer-storage mount exclusion is also not enforced (OD-006). Treat every
+permission statement here as a design requirement, not a verified property.
 
 **Local fault suites.** These run without Azure and are the only evidence for
 this surface:
@@ -1020,10 +1036,24 @@ It takes the same `--target-file`, `--object`, `--admin-dir` and optional
 (`admin_dir_busy` while a server or another CLI holds it). One invocation does
 the following, once:
 
+0. **Release sweep (ITEM-024).** Before selecting anything, it finishes
+   every sealed cancellation whose reservation release failed: a slot
+   still reserved by an operation with the cancellation requested, no
+   receipt and a sealed `Cancelled` terminal record. It reuses that seal
+   and the same release an admin cancel runs, and it never seals, activates
+   or touches another operation's slot. Each confirmed release attempts an
+   audit event (`tenant_deployment_release_recovered`) and is listed in the
+   output's `releases_recovered`, with whether that event was recorded. If a
+   record is unreadable or a release stays
+   unconfirmed, the invocation fails, the error names the operation and
+   ends `; no operation was attempted`, and nothing is selected or
+   claimed. Errors after any confirmed releases list their operation IDs
+   and audit-recording status in the error message.
 1. **Select.** With `--operation`, that operation. Otherwise, the unclaimed,
    unsealed `create` with the lowest operation ID whose reservation is held
-   and not cancelled. If there is none, it prints `{"outcome": "idle"}` and
-   exits 0. An unknown ID answers `operation_not_found`. Without
+   and not cancelled. If there is none, it prints
+   `{"outcome": "idle", "releases_recovered": [...]}` and exits 0. An
+   unknown ID answers `operation_not_found`. Without
    `--operation`, the worker lists the operations prefix once per invocation
    and stops at the first unreadable store or record (it fails closed rather
    than skipping it). Neither claims anything.
@@ -1056,7 +1086,8 @@ the following, once:
    and an explicit `--operation` refuses `actuator_fence_unproven`.
 4. **Attempt.** It runs one provision attempt. Each cloud action is journaled
    before it is sent and is settled only from an exact readback. The worker
-   never retries an action and never writes the control state. Only the
+   never retries an action, and apart from the step 0 release sweep it
+   never writes the control state. Only the
    existing activation compare-and-swap publishes a route, and that needs
    readiness and delivery proofs that nothing produces yet.
 
@@ -1264,3 +1295,15 @@ test recovery or reuse old credentials on the new lineage.
   the `tenant-deployment` surface records intent only, and its control worker
   refuses before any cloud call (see
   [managed tenant deployments](#managed-tenant-deployments-local-intent-only-not-aca-qualified)).
+- Qualified secret projection. When the HA template sets the four
+  non-secret `VLITE_HA_PROJECTION_*` env vars, writer and reader `/ready`
+  include a value-free `secret_projection` digest of the role's planned
+  `/run/vlite` files. The public, unauthenticated gateway `/ready` deliberately
+  omits this secret fingerprint. If a planned file is missing or an extra file
+  is present on a backend, `/ready` returns 503.
+  `deploy/azure-container-apps/ha/secret-projection.ps1` checks one report
+  against the materialization plan offline. Nothing collects proof from every
+  replica, so this is not qualification evidence. A disposable one-replica
+  probe confirmed that ACA secret-volume files matched the UTF-8 bytes of
+  synthetic ASCII and multibyte values; this does not prove VLite runtime
+  projections or production qualification.

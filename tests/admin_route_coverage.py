@@ -108,8 +108,9 @@ INVENTORY = {
     ("POST", "/v1/admin/tenant-deployments/{tenant}/readers"): ("admin-tools.js", "tenant-deployment-readers"),
     ("POST", "/v1/admin/tenant-deployments/{tenant}/retire"): ("admin-tools.js", "tenant-deployment-retire"),
     ("GET", "/v1/admin/tenant-deployment-operations/{operation}"): ("admin-tools.js", "tenant-deployment-check"),
-    # The only action the dashboard sends is cancel; resume, acknowledge-delivery, replace-credentials,
-    # rollback and release stay API/CLI only.
+    # The dashboard sends cancel and the DD-002 first-credential delivery actions (tenant-deployment-issue,
+    # -acknowledge and -replace; the one-time token is shown only on the page, never stored). Resume, rollback and
+    # release stay API/CLI only.
     ("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}"): ("admin-tools.js", "tenant-deployment-cancel"),
     # Live monitor > Server role and replication panel, refreshed with the other observability reads.
     ("GET", "/v1/admin/serve-status"): ("observability.js", "obs-refresh"),
@@ -120,7 +121,7 @@ INVENTORY = {
 BACKEND_ONLY = {
     ("POST", "/v1/admin/tenant-deployments/{tenant}/migrations"): (
         "design-tenant-provisioning ITEM-024: tenant migration is excluded from the dashboard (do not use it); "
-        "the Tenant deployments panel offers create, readers, retire and cancel only"
+        "the Tenant deployments panel offers create, readers, retire, cancel and create-stage credential delivery only"
     ),
 }
 

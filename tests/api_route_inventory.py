@@ -4,7 +4,12 @@ import re
 import unittest
 from pathlib import Path
 
-from api_reference import canonical_rest_key, rest_keys, route_keys
+from api_reference import (
+    canonical_rest_key,
+    rest_keys,
+    route_keys,
+    without_test_modules,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,6 +157,19 @@ class RouteInventoryTests(unittest.TestCase):
             let documentation = r#".route("/also-fake", post(write))"#;
             Router::new().route("/real", get(read))
         '''), {"rest:GET /real"})
+
+    def test_cfg_test_routes_are_not_public(self):
+        source = '''
+            Router::new().route("/real", get(read))
+            #[cfg(test)]
+            mod tests {
+                Router::new().route("/probe", get(read))
+            }
+        '''
+        self.assertEqual(
+            route_keys(without_test_modules(source)),
+            {"rest:GET /real"},
+        )
 
     def test_graph_query_dispatch(self):
         source = '''

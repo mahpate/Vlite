@@ -156,21 +156,33 @@ class OpenApiTests(unittest.TestCase):
         self.assertEqual(set(page["required"]), {"operations", "next_after"})
         self.assertEqual(page["properties"]["operations"]["items"],
                          {"$ref": "#/components/schemas/TenantDeploymentOperation"})
-        self.assertIn({"type": "null"}, page["properties"]["next_after"]["anyOf"])
+        next_after = page["properties"]["next_after"]
+        self.assertIn({"type": "null"}, next_after["anyOf"])
+        self.assertEqual(next_after["anyOf"][0]["pattern"],
+                         "^v1\\.[A-Za-z0-9_-]*\\.[0-9a-f]{32}$")
         query = {p["name"]: p["schema"] for p in listed["parameters"] if p["in"] == "query"}
         self.assertEqual(set(query), {"limit", "after"})
         self.assertEqual((query["limit"]["minimum"], query["limit"]["maximum"],
                           query["limit"]["default"]), (1, 100, 50))
-        self.assertEqual(query["after"]["pattern"], "^[0-9a-f]{32}$")
+        self.assertEqual(query["after"]["maxLength"], 16384)
+        self.assertEqual(
+            {item["pattern"] for item in query["after"]["oneOf"]},
+            {"^[0-9a-f]{32}$", "^v1\\.[A-Za-z0-9_-]*\\.[0-9a-f]{32}$"},
+        )
         acting = operation + "/{action}"
         self.assertEqual(body(acting), action)
         self.assertTrue({"200", "401", "403", "404", "409", "422", "503"}
                         <= set(paths[acting]["post"]["responses"]))
+        # DD-002: issue and replace refuse to mint over plain HTTP with 403
+        # insecure_transport, and the action's 403 says so.
+        forbidden = paths[acting]["post"]["responses"]["403"]["description"]
+        for named in ("insecure_transport", "issue-credentials", "replace-credentials"):
+            self.assertIn(named, forbidden)
         # The action enum is exactly the verbs the handler parses.
         verbs = set(re.findall(r'Self::\w+ => "([a-z-]+)"',
                                (ROOT / "src" / "server" / "tenant_provisioning" / "admin.rs")
                                .read_text(encoding="utf-8")))
-        self.assertEqual(verbs, {"resume", "cancel", "acknowledge-delivery",
+        self.assertEqual(verbs, {"resume", "cancel", "issue-credentials", "acknowledge-delivery",
                                  "replace-credentials", "rollback", "release"})
         parameters = paths[acting].get("parameters", []) + paths[acting]["post"].get(
             "parameters", [])

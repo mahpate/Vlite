@@ -376,6 +376,21 @@ RPC_RE = re.compile(r"(?m)^\s*rpc\s+(\w+)\s*\(")
 CORE_TOOL_RE = re.compile(r'"name":"(vlite_\w+)","description"')
 GRAPH_TOOL_RE = re.compile(r'tool\(\s*(\w+|"[a-z_]+"),')
 GRAPH_CONST_RE = re.compile(r'const (\w+_TOOL): &str = "(\w+)";')
+TEST_MODULE_RE = re.compile(
+    r"(?m)^[ \t]*#\[cfg\(test\)\][ \t]*\r?\n"
+    r"[ \t]*(?:pub(?:\([^)]*\))? )?mod \w+\s*\{"
+)
+
+
+def without_test_modules(source: str) -> str:
+    """Remove cfg(test) modules before inventorying production routes."""
+    parts, offset = [], 0
+    for match in TEST_MODULE_RE.finditer(source):
+        end = block_end(source, match.end()) + 1
+        parts.append(source[offset:match.start()])
+        offset = end
+    parts.append(source[offset:])
+    return "".join(parts)
 
 
 def route_keys(source: str) -> set[str]:
@@ -438,7 +453,10 @@ def rest_keys(root: Path) -> set[str]:
         # The agent-memory routes register through path constants in one module.
         root / "src/server/memory/routes.rs",
     ]
-    keys = set().union(*(route_keys(path.read_text(encoding="utf-8")) for path in sources))
+    keys = set().union(*(
+        route_keys(without_test_modules(path.read_text(encoding="utf-8")))
+        for path in sources
+    ))
     declared = set()
     for spec in ("src/openapi.json", "src/openapi_graph.json"):
         doc = json.loads((root / spec).read_text(encoding="utf-8"))

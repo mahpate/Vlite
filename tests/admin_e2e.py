@@ -899,9 +899,12 @@ def deployment(index, **extra):
 class TenantDeploymentApi(AdminApi):
     """The read-only operation list with its documented page shape and refusals; nothing is executed."""
 
-    def __init__(self, role="admin", refusal=None):
+    def __init__(self, role="admin", refusal=None, advertised=True):
         super().__init__(role=role)
         self.refusal = refusal
+        # None leaves the flag out, like an older server that never reports it.
+        if advertised is not None:
+            self.caps["features"]["tenant_deployments"] = advertised
         self.operations = [deployment(1, next_step=HOSTILE)] + [deployment(i) for i in range(2, 23)] + [
             deployment(23, kind="retire", phase="retired", desired={"kind": "retire"})]
 
@@ -973,13 +976,33 @@ def exercise_tenant_deployments(browser):
     assert not errors, errors
     context.close()
 
+    # Not advertised (false, or absent on an older server): locked with the reason before anything is requested.
+    for advertised in (False, None):
+        fake = TenantDeploymentApi(advertised=advertised)
+        context, page, errors = mocked_page(browser, fake)
+        control(page, "#admin-tenant-deployments")
+        for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check",
+                         "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
+                         "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
+                         "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
+                         "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
+            expect(page.locator(selector)).to_be_disabled()
+        for selector in ("#tenant-deployment-help", "#tenant-deployment-operation-help"):
+            expect(page.locator(selector)).to_contain_text("does not offer tenant deployments")
+            expect(page.locator(selector)).to_contain_text("--tenant-deployments-file")
+        assert not calls(fake, DEPLOY_OPS, "GET")
+        assert not errors, errors
+        context.close()
+
     # Reader sign-in: locked with the reason, and nothing is requested.
     fake = TenantDeploymentApi("read_only")
     context, page, errors = mocked_page(browser, fake)
     control(page, "#admin-tenant-deployments")
     for selector in ("#tenant-deployment-refresh", "#tenant-deployment-next", "#tenant-deployment-check",
                      "#tenant-deployment-cancel", "#tenant-deployment-create", "#tenant-deployment-readers",
-                     "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file"):
+                     "#tenant-deployment-retire", "#tenant-deployment-name", "#tenant-deployment-writer-file",
+                     "#tenant-deployment-issue", "#tenant-deployment-acknowledge", "#tenant-deployment-replace",
+                     "#tenant-deployment-grant-name", "#tenant-deployment-token-copy"):
         expect(page.locator(selector)).to_be_disabled()
     expect(page.locator("#tenant-deployment-help")).to_contain_text("requires a super admin")
     expect(page.locator("#tenant-deployment-operation-help")).to_contain_text("requires a super admin")
@@ -1479,7 +1502,7 @@ if __name__ == "__main__":
           "acknowledgement and revision, unguarded turn-off, conflict message, no overflow, sign-out clearing and "
           "unavailable/role gates.")
     print("PASS tenant deployments panel: no read on connect, paged list with plain-language status, untrusted text "
-          "kept literal, no overflow at 1280/768/390, sign-out clearing, not-configured explanation and reader gate.")
+          "kept literal, no overflow at 1280/768/390, sign-out clearing, not-configured explanation, capability gate (false or absent) and reader gate.")
     print("PASS tenant deployment requests: create/readers/retire with browser SHA-256 digests of the exact file or "
           "pasted text, declined confirmation sends nothing, unknown outcome retried with the same key and shown as "
           "already recorded, edits get a new key, cancel reads fresh tokens and explains a stale one, ended operations "

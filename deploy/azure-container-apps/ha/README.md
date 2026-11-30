@@ -45,7 +45,10 @@ Approval does not bypass the currently blocked capabilities.
 
 ## Prerequisites (provisioned and approved separately)
 
-Use PowerShell 7.2+, and a pinned/recorded Azure CLI and Container Apps extension
+Use PowerShell 7.2+ on Windows; on Linux/macOS use PowerShell 7.3+ (.NET 7+),
+which private state needs for atomic owner-only file modes. Older Unix runtimes
+refuse before creating private state or secret files; permissions are never
+downgraded or applied after writing. Use a pinned/recorded Azure CLI and Container Apps extension
 whose JSON manifests, revision inventories and complete environment HTTP-route
 listing have been qualified. The script does not install or upgrade tooling.
 Have an existing colocated resource group and owned, ready, **zone-redundant
@@ -246,7 +249,9 @@ pwsh -NoProfile -File deploy/azure-container-apps/test.ps1
 
 HA orchestration tests bypass the blocked verifier only inside the test process
 to exercise ordering/cleanup. They do not qualify an image, Azure storage,
-effective grants, platform manifests or live routing.
+effective grants, platform manifests or live routing. On Linux/macOS with
+PowerShell older than 7.3, the HA test verifies the private-state refusal and
+then fails explicitly because its recording-mock deployment cases need private state.
 
 ## Managed tenant provisioning (offline contract only)
 

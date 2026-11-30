@@ -1548,8 +1548,12 @@ cloud backup policy and by `cloud-sets` and `cloud-restore`: `account`,
 `emulator_shared_key` for a loopback Azurite only). The control state is the
 object named by `object` under the coordination container's prefix. The name
 uses `[a-z0-9._/-]`, has no empty, `.` or `..` segments, and cannot be
-`owner.json`, `catalog.json` or under `sets/`. The emulator key comes from
-`shared_key_file` or `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE`.
+`owner.json`, `catalog.json`, `authority.json`, `auto-failover.json`, or
+`lifecycle-guard.json`, or be under `sets/`, `reader-pins/`, or
+`tenant-operations/`. Existing configurations using newly reserved names need
+an offline migration to a different control-state object before upgrading;
+changing the name alone does not copy the existing state. The emulator key
+comes from `shared_key_file` or `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE`.
 
 **Publish and update.** A standalone server issues tenants and credentials
 into its `VLITE_ADMIN_DIR` (`POST /v1/admin/tenants`,
@@ -1670,8 +1674,9 @@ local token configuration.
 
 These admin routes record durable, idempotent tenant lifecycle intents in the
 control-state store. They do **not** provision, deploy, route or stop any
-Azure resource. There is no production ARM adapter, the control worker refuses before any claim or cloud call in production, and there is no
-ACA-qualified behavior. The operator runbook and its local test evidence are
+Azure resource. A production ARM adapter is wired behind fail-closed gates,
+but the control worker refuses before any claim or cloud call in production,
+and there is no ACA-qualified behavior. The operator runbook and its local test evidence are
 in [HA-ACA](HA-ACA.md#managed-tenant-deployments-local-intent-only-not-aca-qualified).
 
 The routes are off by default. Without
@@ -1684,7 +1689,11 @@ needs `VLITE_ADMIN_DIR` and an admin token, and refuses `--insecure-local` and
 `--durability none`. The server then holds the admin directory's lock, and
 `vlite-server tenant-deployment ...` (same contracts, offline) answers
 `admin_dir_busy`. Requests without admin credentials get
-401 `admin_auth_required`.
+401 `admin_auth_required`. `GET /v1/capabilities` reports
+`features.tenant_deployments: true` exactly when these routes are configured
+(`false` otherwise; older servers omit it). It says nothing about cloud
+execution, which stays refused. The dashboard keeps its Tenant deployments card
+locked unless the flag is `true`.
 
 | Route | Effect today |
 |-------|--------------|
@@ -1692,7 +1701,7 @@ needs `VLITE_ADMIN_DIR` and an admin token, and refuses `--insecure-local` and
 | `POST /v1/admin/tenant-deployments/{tenant}/readers` | Records a reader change (202, phase `accepted`, `observed.reserved: false`). Nothing runs it. |
 | `POST /v1/admin/tenant-deployments/{tenant}/retire` | Records a retirement naming `expected_receipt` (`data_disposition: "retain"` only). Nothing runs it. |
 | `POST /v1/admin/tenant-deployments/{tenant}/migrations` | **Excluded.** Records an unreserved intent that nothing runs. Migration is not implemented. Do not use it. |
-| `GET /v1/admin/tenant-deployment-operations` | Lists the redacted status of operations from the records (not live Azure state), ascending by operation ID: `limit` (1-100, default 50) and an exclusive `after` operation ID page it, and `next_after` names the next `after` (null on the last page). |
+| `GET /v1/admin/tenant-deployment-operations` | Lists redacted operation status from records (not live Azure state), ascending by operation ID. `limit` is 1-100 (default 50); pass `next_after` back unchanged as the opaque `after` cursor for the next page (`null` means the last page). A legacy 32-character lowercase-hex operation ID is also accepted as `after`. |
 | `GET /v1/admin/tenant-deployment-operations/{operation}` | Status: `phase`, `next_step`, generation tokens, `desired` and `observed` from the records (not live Azure state). |
 | `POST /v1/admin/tenant-deployment-operations/{operation}/{action}` | `resume` (no-op, never cloud execution) and `cancel`. Every other action is refused (below). |
 
@@ -1713,6 +1722,18 @@ another unrouted tenant for `create`. Within the same principal's namespace,
 a duplicate returns the same operation; the same key with different content
 answers 409 `operation_request_conflict`. A path/body
 mismatch answers 422 `operation_request_invalid`.
+
+For a new `create`, the writer profile must be a JSON object with no duplicate
+keys, including in nested objects. Before storing any submitted content, the
+server screens this profile for recognizable credentials and rejects it with
+422 `operation_request_invalid` if the screen fails. This includes named
+credential fields such as `access_token` and `apiKey`, and VLite encryption
+keys set inline in `command` or `args`. Use secret references or mounted
+files such as `--encryption-key-file` instead. The screen does not validate the
+full deployment schema or guarantee that arbitrary text is secret-free.
+Accepted content keeps its original bytes. A retry of an existing operation
+does not rewrite its inputs; the worker checks the writer profile again before
+using it. This does not remove a credential previously stored or rotate it.
 
 **Action body:** `{"idempotency_key", "expected_operation_generation",
 "expected_lifecycle_generation", "expected_receipt"?, "ack_irreversible"?}`,
@@ -1739,10 +1760,70 @@ using tokens from the latest status. Results:
   never pruned; past 1,024 in the control state, cancel answers 409
   `withdrawal_capacity` and writes nothing. An unreserved `create` or
   `migrate` answers 409 `transition_unavailable`.
-* `acknowledge-delivery`, `replace-credentials`, `rollback` and `release`:
-  409 `transition_unavailable`. `release` without `ack_irreversible: true`
-  answers 422 `irreversible_ack_required` first.
+* `rollback` and `release`: 409 `transition_unavailable`. `release` without
+  `ack_irreversible: true` answers 422 `irreversible_ack_required` first.
+* Credential delivery (DD-002), for a `create` that holds an uncancelled,
+  unactivated reservation and whose database seed is recorded (otherwise
+  409 `operation_not_provisionable` or `seed_unrecorded`; a migration
+  answers `transition_unavailable`). Each verb takes only its own fields
+  (otherwise 422 `operation_request_invalid`), checked before anything is
+  persisted.
+  * `issue-credentials` takes an explicit `grant` (`name`, `operations`,
+    optional `graphs`, `expires_unix_ms` at most 365 days ahead; checked by
+    the credential API's rules). It mints the tenant's first candidate
+    credential, bound to the tenant and its seeded lineage, hash-only in the
+    control-state view, and returns `token` in this response only. The
+    token is never stored, logged or replayed: a resend of the same key
+    returns the stored result without it, and any other issue answers 409
+    `delivery_candidate_exists`. The response carries `delivery`
+    (`generation`, `credential_id`, `acknowledged`, `revoked`).
+  * `acknowledge-delivery` quotes the exact `delivery_generation` and
+    `credential_id` (409 `delivery_stale` otherwise) of a candidate the view
+    publishes live for the tenant (409 `credential_view_unpublished`
+    otherwise; replace it).
+  * `replace-credentials` quotes the current unacknowledged generation and
+    `credential_id`, needs `ack_irreversible: true` (422
+    `irreversible_ack_required`) and a new `grant`. It revokes that
+    candidate and returns the replacement `token` once. Use it when the
+    first response was lost; `observed.credential_delivery` shows the
+    generation and ID to quote. An acknowledged candidate is never replaced.
+  * A minted `token` is returned only beside exactly its own candidate:
+    the response's `delivery` and `observed.credential_delivery` name the
+    generation and `credential_id` it was minted as. The server reads the
+    delivery record and then, as its last check, the control-state view.
+    If another request replaces the candidate, or cancels the create,
+    before that last check, the token is discarded (that replacement or
+    cancellation revokes it) and the request answers 409
+    `candidate_superseded`; a resend of the same key mints nothing. A
+    replacement or cancellation after that check still revokes the token
+    the client receives: receiving it never prevents a later revocation.
+    In that case acknowledging the returned generation answers 409
+    `delivery_stale`, or the status shows the cancellation. Read the
+    operation's status for the current candidate.
+  * The minting verbs are refused (409 `transition_unavailable`) from the
+    CLI. Delivery never routes the tenant; activation still needs readiness
+    proof that production does not have yet.
+  * The minting verbs need HTTPS, proven the way account sessions prove it:
+    native REST TLS, or `VLITE_TRUSTED_PROXY=1` with the proxy's
+    `X-Forwarded-Proto: https`. Otherwise 403 `insecure_transport`, loopback
+    included, before anything is minted or persisted.
+  * Cancelling the create revokes its candidate credentials in the same
+    control-state write that records the cancellation, so a cancelled
+    create leaves none live. Releasing the cancelled create revokes any
+    candidate that is still live.
+  * The dashboard's Tenant deployments panel offers these three verbs as an
+    opt-in form for a create operation: an explicit grant (nothing ticked
+    by default, expiry 1 to 365 days), a confirmation before each request,
+    an acknowledgement and a revocation consent bound to the exact
+    generation and credential ID shown, and the token in a masked, copyable,
+    dismissible box held only in page memory (never browser storage, the
+    URL or the request inspector). The box is cleared when a status shows
+    another candidate or a closed delivery (cancelled, released, ended or
+    activated). It does not change the HTTPS check or
+    any gate, and without a recorded seed the server still answers
+    `seed_unrecorded`.
 
-Responses never include the idempotency key, profile contents, secrets or
-tokens. Audit events are `tenant_deployment_accepted` and
+Responses never include the idempotency key, profile contents or secrets.
+The only token a response carries is a freshly minted candidate's, as
+above. Audit events are `tenant_deployment_accepted` and
 `tenant_deployment_action`.

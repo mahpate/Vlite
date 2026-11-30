@@ -75,13 +75,14 @@ function Assert-VLiteHaControlConfig {
         $Config.PublicKeyBundleFile -cne '/run/vlite/public-keys.json') {
         throw 'Config.ControlTargetFile and Config.PublicKeyBundleFile must match /run/vlite/control-target.json and /run/vlite/public-keys.json projections.'
     }
-    # Match control_state::valid_object_name, including the reserved set protocol.
+    # Match control_state::valid_object_name, including reserved coordination names.
     $object = $Config.ControlObject
     if ($object -isnot [string] -or $object.Length -gt 256 -or
         $object -cnotmatch '^[a-z0-9._/-]+$' -or $object.StartsWith('/') -or
         @($object.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count -gt 0 -or
-        $object -in @('owner.json', 'catalog.json', 'authority.json') -or $object.StartsWith('sets/')) {
-        throw 'Config.ControlObject must be a relative [a-z0-9._/-] object outside the reserved set protocol.'
+        $object -in @('owner.json', 'catalog.json', 'authority.json', 'auto-failover.json', 'lifecycle-guard.json') -or
+        $object.StartsWith('sets/') -or $object.StartsWith('reader-pins/') -or $object.StartsWith('tenant-operations/')) {
+        throw 'Config.ControlObject must be a relative [a-z0-9._/-] object outside reserved coordination names.'
     }
     Assert-VLiteHaInteger $Config 'SCtlMs' 1 3600000
     Assert-VLiteHaInteger $Config 'PollIntervalMs' 1 3600000
@@ -157,7 +158,10 @@ function New-VLiteHaTrustConfig {
 
 function New-VLiteHaReaderApplyConfig {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][hashtable]$Config)
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [switch]$IsolatedPins
+    )
 
     Assert-VLiteHaKeys $Config @('ReaderTargetFile', 'FollowerDir')
     if ($Config.ReaderTargetFile -isnot [string] -or $Config.FollowerDir -isnot [string] -or
@@ -178,13 +182,16 @@ function New-VLiteHaReaderApplyConfig {
     if ($Config.ContainsKey('ReaderSharedKeyFile') -and $null -ne $Config.ReaderSharedKeyFile) {
         throw 'Config.ReaderSharedKeyFile is not supported for HA: use preprovisioned managed identity, not production shared-key authentication.'
     }
-    @{
+    $result = @{
         target_file = $Config.ReaderTargetFile
         follower_dir = $Config.FollowerDir
         capacity_bytes = [long]$Config.ReaderCapacityBytes
         staleness_bound_ms = [long]$Config.ReaderStalenessBoundMs
         poll_interval_ms = [long]$Config.ReaderPollIntervalMs
     }
+    # Kept off the deployment entry point until scoped grants and fleet compatibility are qualified.
+    if ($IsolatedPins) { $result.isolated_pins = $true }
+    $result
 }
 
 # One explicit Consumption CPU/RAM pair for a role (Gateway, Writer, Reader or Worker).
@@ -387,9 +394,13 @@ function New-VLiteHaWriterArchivePolicy {
 function New-VLiteHaAppTemplate {
     param(
         [hashtable]$Config, [string]$EnvironmentId, [hashtable]$Secrets,
-        [string]$Revision, [ValidateSet('Gateway', 'Writer', 'Reader')][string]$Role
+        [string]$Revision, [ValidateSet('Gateway', 'Writer', 'Reader')][string]$Role,
+        [switch]$IsolatedReaderPins
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
+    if ($IsolatedReaderPins -and $Role -ne 'Reader') {
+        throw 'IsolatedReaderPins is valid only for the Reader role.'
+    }
     if ($Role -eq 'Reader' -and -not $Config['EnableReaders']) {
         throw 'Config.EnableReaders must be explicitly enabled to build a reader template.'
     }
@@ -468,7 +479,8 @@ function New-VLiteHaAppTemplate {
                 -Expected (New-VLiteHaWriterArchivePolicy -Config $Config) -Label 'Writer archive policy projection'
         } elseif ($Role -eq 'Reader') {
             Assert-VLiteHaConfigDocument -Json $Secrets["reader-config-g$generation"] `
-                -Expected (New-VLiteHaReaderApplyConfig -Config $Config) -Label 'Reader apply projection'
+                -Expected (New-VLiteHaReaderApplyConfig -Config $Config -IsolatedPins:$IsolatedReaderPins) `
+                -Label 'Reader apply projection'
         }
     }
     if ([Text.Encoding]::UTF8.GetByteCount($Secrets["verify-g$generation"]) -gt 65536) {
@@ -531,7 +543,14 @@ function New-VLiteHaAppTemplate {
                     image = $Config.Image
                     command = @('/usr/local/bin/vlite-server')
                     args = $arguments
-                    env = @()
+                    # Non-secret binding for the value-free /ready secret-projection witness
+                    # (src/server/secret_projection.rs, secret-projection.ps1).
+                    env = @(
+                        @{ name = 'VLITE_HA_PROJECTION_DEPLOYMENT_ID'; value = $Config.DeploymentId }
+                        @{ name = 'VLITE_HA_PROJECTION_APP_NAME'; value = $Config["${Role}Name"] }
+                        @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $Role.ToLowerInvariant() }
+                        @{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = [string][int]$Config.SecretGeneration }
+                    )
                     resources = @{ cpu = [double]$Config["${Role}Cpu"]; memory = $Config["${Role}Memory"] }
                     volumeMounts = $mounts
                     probes = @(
@@ -583,9 +602,11 @@ function New-VLiteHaReaderTemplate {
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][hashtable]$Secrets,
-        [Parameter(Mandatory)][string]$Revision
+        [Parameter(Mandatory)][string]$Revision,
+        [switch]$IsolatedReaderPins
     )
-    New-VLiteHaAppTemplate -Config $Config -EnvironmentId $EnvironmentId -Secrets $Secrets -Revision $Revision -Role Reader
+    New-VLiteHaAppTemplate -Config $Config -EnvironmentId $EnvironmentId -Secrets $Secrets `
+        -Revision $Revision -Role Reader -IsolatedReaderPins:$IsolatedReaderPins
 }
 
 # Tenant-scoped reader storage grants (design-tenant-provisioning ITEM-008).
@@ -609,7 +630,7 @@ function New-VLiteHaReaderTemplate {
 # principal object ID.
 function Assert-VLiteHaBlobPrefix {
     param([string]$Prefix, [string]$Label)
-    # Same rule as cloud_backup.rs valid_prefix; also excludes quotes, so a
+    # Same rule as cloud_backup.rs Target::validate; also excludes quotes, so a
     # prefix cannot alter the generated condition.
     if ($Prefix -cnotmatch '^[a-z0-9._/-]{1,200}\z' -or -not $Prefix.EndsWith('/') -or
         $Prefix.Contains('//') -or
@@ -810,6 +831,7 @@ function New-VLiteHaWorkerJobTemplate {
             vliteHaDeployment = $Config.DeploymentId
             vliteHaRole = 'worker'
             vliteHaProduction = 'false'
+            vliteHaStorage = 'unqualified-azure-files'
         }
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = $identityAssignments }
         properties = @{

@@ -250,6 +250,199 @@ foreach ($grant in $grants.assignments) {
         $grant.conditionVersion -ceq '2.0') 'Grant principal/condition version drifted.'
     Assert ($grant.condition -cnotmatch "(?i)shared.?key|\bsas\b|\*") 'Grant condition mentions shared keys/SAS or wildcards.'
 }
+
+# Structural ABAC checks (ITEM-008 follow-up). The rendered conditions are
+# parsed into a tree and checked for what they constrain, so a privilege change
+# fails with a named reason. The parser accepts only the generated subset and
+# refuses mixed AND/OR without parentheses, so no operator precedence is
+# assumed. The checks read each clause '(gate) OR (constraint)' with gate
+# '!(actions)' as "a matching request must satisfy the constraint" (boolean
+# logic only); action/sub-operation matching, attribute values and Azure
+# enforcement are not evaluated here, so passing is not cloud qualification.
+function ConvertFrom-AbacCondition([string]$Text) {
+    $rx = [regex]::new("\G\s*(?:(?<p>[()])|(?<neg>!)|(?<kw>AND|OR|NOT)(?![A-Za-z])|" +
+        "(?<fn>ActionMatches|SubOperationMatches)\{'(?<fv>[^']*)'\}|(?<attr>@[A-Za-z]+\[[^\]]+\])|" +
+        "(?<op>String[A-Za-z]+)|'(?<lit>[^']*)')")
+    $tokens = [Collections.Generic.List[hashtable]]::new()
+    $at = 0
+    while ($at -lt $Text.Length) {
+        $m = $rx.Match($Text, $at)
+        if (-not $m.Success -or $m.Length -eq 0) { throw "ABAC parse: unexpected text at offset $at" }
+        $at += $m.Length
+        if ($m.Groups['p'].Success) { $tokens.Add(@{ k = $m.Groups['p'].Value }) }
+        elseif ($m.Groups['neg'].Success -or $m.Groups['kw'].Value -ceq 'NOT') { $tokens.Add(@{ k = 'not' }) }
+        elseif ($m.Groups['kw'].Success) { $tokens.Add(@{ k = $m.Groups['kw'].Value.ToLowerInvariant() }) }
+        elseif ($m.Groups['fn'].Success) {
+            $kind = if ($m.Groups['fn'].Value -ceq 'ActionMatches') { 'action' } else { 'subop' }
+            $tokens.Add(@{ k = $kind; v = $m.Groups['fv'].Value })
+        }
+        elseif ($m.Groups['attr'].Success) { $tokens.Add(@{ k = 'attr'; v = $m.Groups['attr'].Value }) }
+        elseif ($m.Groups['op'].Success) { $tokens.Add(@{ k = 'op'; v = $m.Groups['op'].Value }) }
+        else { $tokens.Add(@{ k = 'lit'; v = $m.Groups['lit'].Value }) }
+    }
+    $state = @{ t = $tokens; i = 0 }
+    $tree = Read-AbacExpression $state
+    if ($state.i -ne $tokens.Count) { throw 'ABAC parse: trailing tokens' }
+    $tree
+}
+function Read-AbacExpression($State) {
+    $items = [Collections.Generic.List[object]]::new()
+    $items.Add((Read-AbacTerm $State))
+    $joiner = $null
+    while ($State.i -lt $State.t.Count -and $State.t[$State.i].k -cin @('and', 'or')) {
+        $kind = $State.t[$State.i].k
+        if ($joiner -and $kind -cne $joiner) { throw 'ABAC parse: AND/OR mixed without parentheses' }
+        $joiner = $kind; $State.i++
+        $items.Add((Read-AbacTerm $State))
+    }
+    if (-not $joiner) { return $items[0] }
+    @{ k = $joiner; items = @($items) }
+}
+function Read-AbacTerm($State) {
+    if ($State.i -ge $State.t.Count) { throw 'ABAC parse: unexpected end' }
+    $token = $State.t[$State.i]; $State.i++
+    if ($token.k -ceq 'not') { return @{ k = 'not'; x = (Read-AbacTerm $State) } }
+    if ($token.k -ceq '(') {
+        $inner = Read-AbacExpression $State
+        if ($State.i -ge $State.t.Count -or $State.t[$State.i].k -cne ')') { throw 'ABAC parse: missing )' }
+        $State.i++
+        return $inner
+    }
+    if ($token.k -cin @('action', 'subop')) { return $token }
+    if ($token.k -ceq 'attr' -and $State.i + 1 -lt $State.t.Count -and
+        $State.t[$State.i].k -ceq 'op' -and $State.t[$State.i + 1].k -ceq 'lit') {
+        $node = @{ k = 'cmp'; attr = $token.v; op = $State.t[$State.i].v; v = $State.t[$State.i + 1].v }
+        $State.i += 2
+        return $node
+    }
+    throw "ABAC parse: unexpected token '$($token.k)'"
+}
+# Clauses of a condition: each '(gate) OR (constraint)' becomes the actions the
+# gate selects (sub = '*' any, '+X' only sub-operation X, '-X' all but X) and
+# the attribute comparisons the constraint requires (a pure conjunction).
+function Get-AbacClauses([string]$Condition) {
+    $tree = ConvertFrom-AbacCondition $Condition
+    $clauses = if ($tree.k -ceq 'and') { $tree.items } else { @($tree) }
+    foreach ($clause in $clauses) {
+        if ($clause.k -cne 'or' -or $clause.items.Count -ne 2) { throw 'ABAC clause is not (gate) OR (constraint).' }
+        $gate = $clause.items[0]
+        $selectors = foreach ($part in @(if ($gate.k -ceq 'and') { $gate.items } else { $gate })) {
+            $x = $part.x
+            if ($part.k -cne 'not') { throw 'ABAC gate must negate action matches.' }
+            if ($x.k -ceq 'action') { @{ action = $x.v; sub = '*' }; continue }
+            if ($x.k -ceq 'and' -and $x.items.Count -eq 2 -and $x.items[0].k -ceq 'action') {
+                $sub = $x.items[1]
+                if ($sub.k -ceq 'subop') { @{ action = $x.items[0].v; sub = "+$($sub.v)" }; continue }
+                if ($sub.k -ceq 'not' -and $sub.x.k -ceq 'subop') { @{ action = $x.items[0].v; sub = "-$($sub.x.v)" }; continue }
+            }
+            throw 'ABAC gate has an unrecognised shape.'
+        }
+        $constraint = $clause.items[1]
+        $comparisons = @(if ($constraint.k -ceq 'and') { $constraint.items } else { $constraint })
+        if (@($comparisons | Where-Object { $_.k -cne 'cmp' }).Count) {
+            throw 'ABAC constraint must be a conjunction of attribute comparisons.'
+        }
+        @{ selectors = @($selectors); comparisons = $comparisons }
+    }
+}
+function Assert-ReaderGrantStructure($Grants, [string]$SubscriptionId, [hashtable]$Target,
+    [string]$PrincipalId, [string[]]$Siblings) {
+    $blob = 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs'
+    $read = "$blob/read"
+    $writes = @("$blob/write", "$blob/add/action", "$blob/delete")
+    $prefix = $Target.prefix
+    $containers = "/subscriptions/$SubscriptionId/resourceGroups/test-rg/providers/Microsoft.Storage/storageAccounts/$($Target.account)/blobServices/default/containers"
+    $roleIds = "/subscriptions/$SubscriptionId/providers/Microsoft.Authorization/roleDefinitions"
+    $assignments = @($Grants.assignments)
+    if ($assignments.Count -ne 2) { throw 'Structure: expected exactly two assignments.' }
+    $expected = @(
+        @{ container = $Target.coordination_container; role = "$roleIds/$($Grants.roleDefinition.name)"
+            actions = @($Grants.roleDefinition.dataActions); writable = $true },
+        # Built-in Storage Blob Data Reader: its action list is not available
+        # offline, so only the read gates its condition carries are checked.
+        @{ container = $Target.container; role = "$roleIds/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1"
+            actions = @($read); writable = $false })
+    for ($n = 0; $n -lt 2; $n++) {
+        $grant = $assignments[$n]; $want = $expected[$n]
+        if ($grant.scope -cne "$containers/$($want.container)") { throw "Structure: assignment $n scope is not container '$($want.container)'." }
+        if ($grant.roleDefinitionId -cne $want.role) { throw "Structure: assignment $n role drifted." }
+        if ($grant.principalId -cne $PrincipalId -or $grant.principalType -cne 'ServicePrincipal') {
+            throw "Structure: assignment $n principal binding drifted."
+        }
+        $covered = @{}
+        foreach ($clause in @(Get-AbacClauses $grant.condition)) {
+            $kinds = @{}
+            foreach ($cmp in $clause.comparisons) {
+                $kind = switch -CaseSensitive ($cmp.attr) {
+                    '@Resource[Microsoft.Storage/storageAccounts/blobServices/containers:name]' { 'container'; break }
+                    "@Resource[$($blob):path]" { 'path'; break }
+                    "@Request[$($blob):prefix]" { 'list'; break }
+                    default { throw "Structure: unexpected attribute $($cmp.attr) (only container name, blob path and list prefix are bound)." }
+                }
+                $op = if ($kind -ceq 'container') { 'StringEquals' } else { 'StringStartsWith' }
+                if ($cmp.op -cne $op -or $kinds.ContainsKey($kind)) { throw "Structure: $kind comparison drifted or repeated." }
+                $kinds[$kind] = $cmp.v
+            }
+            if ($kinds.container -cne $want.container) {
+                throw "Structure: assignment $n constraint binds container '$($kinds.container)', not its scope '$($want.container)'."
+            }
+            foreach ($value in @($kinds.path, $kinds.list) | Where-Object { $null -ne $_ }) {
+                foreach ($sibling in $Siblings) {
+                    if ($sibling.StartsWith($value, [StringComparison]::Ordinal) -or $value.StartsWith($sibling, [StringComparison]::Ordinal)) {
+                        throw "Structure: prefix '$value' reaches sibling tenant prefix '$sibling'."
+                    }
+                }
+            }
+            foreach ($selector in $clause.selectors) {
+                $label = "$($selector.action)$($selector.sub)"
+                if ($selector.action -cin $writes -and $selector.sub -ceq '*') {
+                    if (-not $want.writable) { throw "Structure: read-only data container grant gates write $label." }
+                    if ($kinds.path -cne "$($prefix)reader-pins/" -or $kinds.ContainsKey('list')) {
+                        throw "Structure: write $label is not confined to '$($prefix)reader-pins/'."
+                    }
+                } elseif ($selector.action -ceq $read -and $selector.sub -ceq '-Blob.List') {
+                    if ($kinds.path -cne $prefix -or $kinds.ContainsKey('list')) { throw "Structure: blob read is not confined to tenant prefix '$prefix'." }
+                } elseif ($selector.action -ceq $read -and $selector.sub -ceq '+Blob.List') {
+                    if ($kinds.list -cne $prefix -or $kinds.ContainsKey('path')) { throw "Structure: list is not confined to tenant prefix '$prefix'." }
+                } else {
+                    throw "Structure: unexpected gate $label."
+                }
+                $covered[$label] = $true
+            }
+        }
+        foreach ($action in $want.actions) {
+            $ok = if ($action -ceq $read) { $covered["$read-Blob.List"] -and $covered["$read+Blob.List"] } else { $covered["$action*"] }
+            if (-not $ok) { throw "Structure: assignment $n leaves data action $action unconstrained." }
+        }
+    }
+}
+Assert-ReaderGrantStructure $grants $grantSub $grantArgs.Target $grantPrincipal $grantArgs.SiblingPrefixes
+# A second tenant on the same account binds only its own prefix and principal.
+$tenantBArgs = $grantArgs.Clone(); $tenantBArgs.Target = $config.ArchiveTarget.Clone()
+$tenantBArgs.Target.prefix = 'test/tenant-b/'; $tenantBArgs.PrincipalId = '00000000-0000-4000-8000-0000000000bb'
+$tenantBArgs.SiblingPrefixes = @('test/other/', 'test/tenant/')
+Assert-ReaderGrantStructure (New-VLiteHaReaderStorageGrants @tenantBArgs) $grantSub $tenantBArgs.Target `
+    $tenantBArgs.PrincipalId $tenantBArgs.SiblingPrefixes
+# Representative adverse mutations of the rendered grants must be refused.
+$blobAction = 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs'
+$listClause = " AND ((!(ActionMatches{'$blobAction/read'} AND SubOperationMatches{'Blob.List'}))"
+foreach ($mutation in @(
+        @{ Pattern = 'write .* not confined'; Edit = { param($g) $g.assignments[0].condition = $g.assignments[0].condition.Replace("'test/tenant/reader-pins/'", "'test/tenant/'") } },
+        @{ Pattern = 'sibling'; Edit = { param($g) $g.assignments[0].condition = $g.assignments[0].condition.Replace("StringStartsWith 'test/tenant/'))", "StringStartsWith 'test/'))") } },
+        @{ Pattern = 'not confined to tenant prefix'; Edit = { param($g) $g.assignments[1].condition = $g.assignments[1].condition.Replace("path] StringStartsWith 'test/tenant/'", "path] StringStartsWith 'test/tenant-c/'") } },
+        @{ Pattern = 'unconstrained'; Edit = { param($g) $c = $g.assignments[1].condition; $g.assignments[1].condition = $c.Substring(0, $c.IndexOf($listClause)) } },
+        @{ Pattern = 'unconstrained'; Edit = { param($g) $g.assignments[0].condition = $g.assignments[0].condition.Replace(" AND !(ActionMatches{'$blobAction/delete'})", '') } },
+        @{ Pattern = 'unconstrained'; Edit = { param($g) $g.roleDefinition.dataActions += "$blobAction/deleteBlobVersion/action" } },
+        @{ Pattern = 'binds container'; Edit = { param($g) $g.assignments[0].condition = $g.assignments[0].condition.Replace("StringEquals 'test-coordination' AND @Resource", "StringEquals 'test-data' AND @Resource") } },
+        @{ Pattern = 'conjunction'; Edit = { param($g) $g.assignments[1].condition = $g.assignments[1].condition.Replace("'test-data' AND @Resource", "'test-data' OR @Resource") } },
+        @{ Pattern = 'read-only'; Edit = { param($g) $g.assignments[1].condition = "((!(ActionMatches{'$blobAction/write'})) OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers:name] StringEquals 'test-data' AND @Resource[$($blobAction):path] StringStartsWith 'test/tenant/reader-pins/')) AND " + $g.assignments[1].condition } },
+        @{ Pattern = 'unexpected attribute'; Edit = { param($g) $g.assignments[1].condition = $g.assignments[1].condition.Replace("StringEquals 'test-data' AND", "StringEquals 'test-data' AND @Principal[Microsoft.Directory/CustomSecurityAttributes/Attributes:x] StringEquals 'y' AND") } },
+        @{ Pattern = 'principal'; Edit = { param($g) $g.assignments[1].principalId = '00000000-0000-4000-8000-0000000000bb' } })) {
+    $mutant = $grants | ConvertTo-Json -Depth 10 | ConvertFrom-Json -AsHashtable
+    & $mutation.Edit $mutant
+    Assert ((ConvertTo-Json $mutant -Depth 10 -Compress) -cne (ConvertTo-Json $grants -Depth 10 -Compress)) "Mutation /$($mutation.Pattern)/ did not change the grants."
+    Assert-Throws { Assert-ReaderGrantStructure $mutant $grantSub $grantArgs.Target $grantPrincipal $grantArgs.SiblingPrefixes } $mutation.Pattern
+}
 $blobs = 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs'
 $containerName = "@Resource[Microsoft.Storage/storageAccounts/blobServices/containers:name] StringEquals"
 $path = "@Resource[$($blobs):path] StringStartsWith"
@@ -374,7 +567,13 @@ foreach ($role in @('Gateway', 'Writer', 'Reader')) {
         $template.tags.vliteHaDeployment -ceq $config.DeploymentId -and
         $template.tags.vliteHaProduction -ceq 'false') "$role ownership/evaluation tags missing."
     Assert ($props.template.terminationGracePeriodSeconds -eq $config["${role}TerminationGracePeriodSeconds"]) "$role grace ignored."
-    Assert ($props.template.containers[0].env.Count -eq 0) "$role has credential/admin environment variables."
+    $envPairs = @($props.template.containers[0].env | ForEach-Object {
+        Assert ((@($_.Keys | Sort-Object -CaseSensitive) -join ',') -ceq 'name,value') "$role env must be plain name/value entries."
+        "$($_.name)=$($_.value)"
+    }) -join ';'
+    $expectedEnv = "VLITE_HA_PROJECTION_DEPLOYMENT_ID=$($config.DeploymentId);VLITE_HA_PROJECTION_APP_NAME=$($config["${role}Name"]);" +
+        "VLITE_HA_PROJECTION_ROLE=$($role.ToLowerInvariant());VLITE_HA_PROJECTION_GENERATION=7"
+    Assert ($envPairs -ceq $expectedEnv) "$role env must be exactly the non-secret projection-witness binding; got $envPairs."
     Assert (($template | ConvertTo-Json -Depth 30) -notmatch 'admin-token|VLITE_ADMIN_DIR|VLITE_AUTH_TOKEN') "$role contains admin credentials."
     $projection = @($props.template.volumes | Where-Object { $_.storageType -ceq 'Secret' })[0]
     $expectedPaths = @{
@@ -507,7 +706,9 @@ Assert ($jobConfig.triggerType -ceq 'Manual' -and $jobConfig.manualTriggerConfig
     $jobConfig.replicaRetryLimit -eq 0) 'Worker Job must be one manual replica that is never retried.'
 Assert ($jobConfig.replicaTimeout -eq 1800) 'Worker replica timeout default differs.'
 Assert ($job.tags.vliteHaRole -ceq 'worker' -and $job.tags.vliteHaDeployment -ceq $config.DeploymentId -and
-    $job.tags.vliteHaProduction -ceq 'false') 'Worker ownership/evaluation tags missing.'
+    $job.tags.vliteHaProduction -ceq 'false' -and
+    $job.tags.vliteHaStorage -ceq $templates.Writer.tags.vliteHaStorage -and
+    $job.tags.vliteHaStorage -ceq 'unqualified-azure-files') 'Worker ownership/evaluation tags missing.'
 $jobIdentities = @($job.identity.userAssignedIdentities.Keys)
 Assert ($job.identity.type -ceq 'UserAssigned' -and $jobIdentities.Count -eq 1 -and
     $jobIdentities[0] -ceq $workerConfig.WorkerIdentityId) 'Worker Job must run as exactly its own identity.'
@@ -736,6 +937,31 @@ function Assert-NoManifests {
     foreach ($path in $script:paths) { Assert (-not (Test-Path -LiteralPath $path)) 'Submitted manifest retained.' }
 }
 
+# Private state needs atomic owner-only creation. A Unix runtime without .NET 7
+# UnixFileMode/UnixCreateMode must refuse before any directory or file exists;
+# a supported runtime is checked by simulating the probe result.
+$realPrivateRuntime = ${function:Test-VLitePrivateStateRuntime}
+$runtimeSupported = Test-VLitePrivateStateRuntime
+Assert ($runtimeSupported -is [bool] -and
+    $runtimeSupported -eq ($IsWindows -or [Environment]::Version.Major -ge 7)) 'Private-state runtime probe is wrong.'
+$runtimeProbe = Join-Path ([IO.Path]::GetTempPath()) "vlite-ha-runtime-$([Guid]::NewGuid().ToString('N'))"
+try {
+    if ($runtimeSupported) { function Test-VLitePrivateStateRuntime { $false } }
+    Assert-Throws { Set-VLitePrivateDirectory (Join-Path $runtimeProbe 'private') } 'requires \.NET 7'
+    Assert (-not (Test-Path -LiteralPath $runtimeProbe)) 'Unsupported runtime created a private directory.'
+    Assert-Throws { Write-VLiteHaPrivateJson "$runtimeProbe.json" @{ secret = 'TEST-ONLY-SECRET' } } 'requires \.NET 7'
+    Assert (-not (Test-Path -LiteralPath "$runtimeProbe.json")) 'Unsupported runtime wrote a secret-bearing file.'
+} finally {
+    ${function:Test-VLitePrivateStateRuntime} = $realPrivateRuntime
+    foreach ($path in @($runtimeProbe, "$runtimeProbe.json")) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
+if (-not $runtimeSupported) {
+    Write-Host 'Unsupported-runtime private-state refusal verified; nothing was created.'
+    throw 'Recording-mock deployment safety tests need private state, which requires .NET 7+ (PowerShell 7.3+) on Linux/macOS.'
+}
+
 $script:testRoot = Join-Path ([IO.Path]::GetTempPath()) "vlite-ha-tests-$([Guid]::NewGuid().ToString('N'))"
 $realQualification = ${function:Assert-VLiteHaQualification}
 function Get-VLiteHaStateRoot { Join-Path $script:testRoot 'state' }
@@ -766,6 +992,14 @@ try {
     Assert-Throws { Invoke-VLiteHaDeployment $config } 'HA deployment is blocked'
     Assert-NoMutation
     Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) 'Blocked capabilities wrote local state.'
+    Reset-Mock
+    try {
+        # The qualification gate still refuses first on an unsupported runtime.
+        function Test-VLitePrivateStateRuntime { $false }
+        Assert-Throws { Invoke-VLiteHaDeployment $config } 'HA deployment is blocked'
+        Assert-NoMutation
+        Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) 'Unsupported runtime bypassed qualification.'
+    } finally { ${function:Test-VLitePrivateStateRuntime} = $realPrivateRuntime }
     Reset-Mock
     $writerOnly = $config.Clone(); $writerOnly.EnableReaders = $false
     foreach ($key in @($writerOnly.Keys | Where-Object { $_ -match '^Reader' })) { $writerOnly.Remove($key) }
@@ -819,6 +1053,17 @@ try {
         ($writerArgs -contains '--create-if-missing') -or ($writerArgs -contains '--create-format')
     }
     $initial = $config.Clone(); $initial.InitializeTenant = $true; $initial.Dimensions = 8; $initial.CreateFormat = 4
+
+    # Past qualification, an unsupported runtime refuses before private state,
+    # secret material, manifests, or any Azure mutation.
+    Reset-Mock -FreshWriter
+    try {
+        function Test-VLitePrivateStateRuntime { $false }
+        Assert-Throws { Invoke-VLiteHaDeployment $initial } 'requires \.NET 7'
+        Assert-NoMutation
+        Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) 'Unsupported runtime created private state.'
+        Assert ($script:captured.Count -eq 0) 'Unsupported runtime submitted a manifest.'
+    } finally { ${function:Test-VLitePrivateStateRuntime} = $realPrivateRuntime }
 
     # If the flagless replacement cannot be applied, the run fails closed before
     # readers/gateway, and a rerun without InitializeTenant replaces the init writer.

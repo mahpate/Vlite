@@ -93,7 +93,22 @@ function Invoke-VLiteAz([string[]]$Arguments) {
     return ,$result
 }
 
+function Test-VLitePrivateStateRuntime {
+    # Unix private state needs .NET 7 UnixFileMode for atomic owner-only creation;
+    # never fall back to umask defaults or chmod after writing.
+    $IsWindows -or ($null -ne ('System.IO.UnixFileMode' -as [type]) -and
+        $null -ne [IO.FileStreamOptions].GetProperty('UnixCreateMode'))
+}
+
+function Assert-VLitePrivateStateRuntime {
+    if (-not (Test-VLitePrivateStateRuntime)) {
+        throw ('Private HA state on Linux/macOS requires .NET 7+ (PowerShell 7.3 or later) for atomic ' +
+            'owner-only file modes; refusing before creating private state or secret files.')
+    }
+}
+
 function Set-VLitePrivateDirectory([string]$Path) {
+    Assert-VLitePrivateStateRuntime
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Private state must not be a symbolic link or junction.'
@@ -114,6 +129,7 @@ function Set-VLitePrivateDirectory([string]$Path) {
 
 function Write-VLiteHaPrivateJson([string]$Path, [hashtable]$Value) {
     # CreateNew refuses stale manifests, symlinks, and accidental secret replacement.
+    Assert-VLitePrivateStateRuntime
     $options = [IO.FileStreamOptions]::new()
     $options.Mode = [IO.FileMode]::CreateNew
     $options.Access = [IO.FileAccess]::Write

@@ -41,6 +41,9 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
     "name", "max-vectors", "resources", "secrets", "create", "create-message",
     "readers-tenant", "readers-mode", "readers-present", "readers-min", "readers-max", "readers-routing", "readers", "readers-message",
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
+    "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
+    "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
+    ...["read", "search", "search_build", "write", "import", "index", "collections", "diagnostics", "backup", "graph_read", "graph_write"].map((op) => `grant-op-${op}`),
     ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`, `${p}-note`])].map((id) => `tenant-deployment-${id}`)];
 const elements = Object.fromEntries(ids.map((id) => [id, element(id, id.endsWith("-result") ? "PRE" : "BUTTON")]));
 // File inputs: clearing the value clears the chosen files, as in a browser.
@@ -71,6 +74,7 @@ const sandbox = {
   },
 };
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync("src/dashboard/tenant-deployments.js", "utf8"), sandbox);
 vm.runInContext(fs.readFileSync("src/dashboard/admin-tools.js", "utf8"), sandbox);
 const { init, utils } = sandbox.window.VLiteAdminTools;
 const { tenantName, maxVectors, tenantId, tenantRequest, tenantPath, tenantList, tenantSettings, tenantUsage, identity, exportPath, exportSegment, exportFilename, availability, explain,
@@ -605,6 +609,7 @@ const reset = () => { for (const e of Object.values(elements)) { e.listeners.len
   await autoFailoverTests();
   await tenantDeploymentTests();
   await tenantDeploymentWriteTests();
+  await deliveryTests();
   console.log("admin tools tests passed");
 })().catch((error) => { console.error(error); process.exit(1); });
 
@@ -1275,11 +1280,15 @@ async function tenantDeploymentTests() {
     desired: { kind: "create", name: "acme", max_vectors: 1000, writer_profile: "d".repeat(64), initialization: "e".repeat(64), resources: [], secret_versions: 1 },
     observed: { reserved: true, routed: false, cancellation_requested: false, journal_steps: 2, uncertain_steps: 0, terminal: false }, ...extra });
 
-  // Paths: page size 1..100 and a 32-hex cursor; anything else is refused before a request.
+  // Paths preserve opaque continuation tokens through URL encoding.
   assert.equal(deploymentListPath(), "/v1/admin/tenant-deployment-operations?limit=20");
   assert.equal(deploymentListPath(A), `/v1/admin/tenant-deployment-operations?limit=20&after=${A}`);
   assert.equal(deploymentListPath(null, 100), "/v1/admin/tenant-deployment-operations?limit=100");
-  for (const bad of ["", "A".repeat(32), "a".repeat(31), `${A}&limit=1`, "../x"]) assert.throws(() => deploymentListPath(bad), /not a valid operation ID/, bad);
+  const opaque = "page token/+=&ü";
+  const encodedOpaque = "page%20token%2F%2B%3D%26%C3%BC";
+  assert.equal(deploymentListPath(opaque), `/v1/admin/tenant-deployment-operations?limit=20&after=${encodedOpaque}`);
+  assert.equal(deploymentListPath(""), "/v1/admin/tenant-deployment-operations?limit=20&after=");
+  for (const bad of [{}, 1]) assert.throws(() => deploymentListPath(bad), /continuation token/, String(bad));
   for (const bad of [0, 101, 1.5, "20"]) assert.throws(() => deploymentListPath(null, bad), /page size/);
 
   // View: plain-language kind and phase; server text stays data; unknown values are labelled, not dropped.
@@ -1302,14 +1311,15 @@ async function tenantDeploymentTests() {
   assert.equal(deploymentRequest("set_readers", { fleet: { state: "present", min_replicas: -1, max_replicas: 2.5, read_routing: "sideways" } }),
     "? to ? reader replicas; reads go to Unrecognized (sideways)");
   assert.equal(deploymentRequest("set_readers", { fleet: { state: "frozen" } }), "Reader replicas: Unrecognized (frozen)");
-  // List: shape-checked, including the cursor, which must move forward from the page it was read after.
+  // List: shape-checked; opaque cursors are not normalized or lexically ordered.
   assert.equal(deploymentList({ operations: [op(A)], next_after: A }).next, A);
   assert.equal(deploymentList({ operations: [], next_after: null }).items.length, 0);
   assert.equal(deploymentList({ operations: [], next_after: B }, A).next, B);
+  assert.equal(deploymentList({ operations: [], next_after: opaque }, A).next, opaque);
   assert.equal(deploymentList({ operations: [], next_after: null }, A).next, null);
-  for (const bad of [null, {}, { operations: {}, next_after: null }, { operations: [], next_after: "x" }, { operations: [] }])
+  for (const bad of [null, {}, { operations: {}, next_after: null }, { operations: [], next_after: 1 }, { operations: [] }])
     assert.throws(() => deploymentList(bad), /unexpected tenant deployment list/);
-  for (const next of [A, "0".repeat(32)]) assert.throws(() => deploymentList({ operations: [], next_after: next }, A), /unexpected tenant deployment list/);
+  for (const next of [A]) assert.throws(() => deploymentList({ operations: [], next_after: next }, A), /unexpected tenant deployment list/);
 
   // Refusals: "not available here" codes are explained, not treated as failures; unknown codes still show.
   assert.match(deploymentBlocked(fail(409, "tenant_deployments_not_configured")), /--tenant-deployments-file/);
@@ -1329,7 +1339,20 @@ async function tenantDeploymentTests() {
   assert.equal(deploymentExplain(new Error("network down")), "network down");
 
   // Availability: super admin only; everyone else is told why, including about the HA gateway.
-  assert.equal(availability({ role: "admin", features: {}, routes: [] }).tenantDeployments.allowed, true);
+  // Capability: the card opens only when the server advertises features.tenant_deployments === true.
+  assert.deepEqual({ ...availability({ role: "admin", features: { tenant_deployments: true }, routes: [] }).tenantDeployments }, { allowed: true, reason: "" });
+  for (const features of [{ tenant_deployments: false }, {}, { tenant_deployments: "true" }, { tenant_deployments: 1 }, undefined]) {
+    const off = availability({ role: "admin", features, routes: [] }).tenantDeployments;
+    assert.equal(off.allowed, false, JSON.stringify(features));
+    assert.match(off.reason, /^This server does not offer tenant deployments.*--tenant-deployments-file.*older/s);
+  }
+  // Older servers never send the flag; the dashboard does not fall back to probing for 404.
+  assert.equal(availability({ role: "admin", features: { tenants: true, compaction: true }, routes: ["/v1/admin/tenant-deployment-operations"] }).tenantDeployments.allowed, false);
+  // Admin-only and no-admin-token reasons still win, whether or not the capability is advertised.
+  for (const features of [{}, { tenant_deployments: true }]) {
+    assert.match(availability({ role: "read_only", features, routes: [] }).tenantDeployments.reason, /requires a super admin.*HA gateway/s);
+    assert.match(availability({ role: "admin", identity: { kind: "open", label: "Open access" }, features, routes: [] }).tenantDeployments.reason, /^Tenant deployments needs configured admin authentication/);
+  }
   const reader = availability({ role: "read_only", features: {}, routes: [] }).tenantDeployments;
   assert.equal(reader.allowed, false);
   assert.match(reader.reason, /requires a super admin.*HA gateway/s);
@@ -1343,7 +1366,7 @@ async function tenantDeploymentTests() {
   // Wiring: nothing loads on sign-in; Load operations reads page 1 and Next page follows next_after.
   reset(); timers.length = 0;
   const ctx = fakeCtx();
-  const caps = { role: "admin", features: {}, routes: [] };
+  const caps = { role: "admin", features: { tenant_deployments: true }, routes: [] };
   ctx.caps = caps;
   const tools = init(ctx);
   tools.capabilities(caps);
@@ -1355,7 +1378,7 @@ async function tenantDeploymentTests() {
   assert.match(el("help").textContent, /first 20/);
 
   const hostile = "<img src=x onerror=alert(1)>";
-  ctx.responses.push({ operations: [op(A, { next_step: hostile }), op(B, { kind: "retire", phase: "retired" })], next_after: B });
+  ctx.responses.push({ operations: [op(A, { next_step: hostile }), op(B, { kind: "retire", phase: "retired" })], next_after: opaque });
   await el("refresh").click();
   assert.deepEqual(plain(ctx.calls), [{ method: "GET", path: "/v1/admin/tenant-deployment-operations?limit=20", options: { data: false } }]);
   assert.equal(el("list").hidden, false);
@@ -1369,7 +1392,7 @@ async function tenantDeploymentTests() {
 
   ctx.responses.push({ operations: [op("f".repeat(32))], next_after: null });
   await el("next").click();
-  assert.equal(ctx.calls[1].path, `/v1/admin/tenant-deployment-operations?limit=20&after=${B}`);
+  assert.equal(ctx.calls[1].path, `/v1/admin/tenant-deployment-operations?limit=20&after=${encodedOpaque}`);
   assert.equal(el("status").textContent, "Page 2: 1 operation. Listed in operation ID order, not by time.");
   assert.equal(el("next").disabled, true);
   // Next page without a cursor sends nothing.
@@ -1411,10 +1434,10 @@ async function tenantDeploymentTests() {
   await el("next").click();
   assert.deepEqual([el("list").hidden, el("next").disabled], [true, true]);
   assert.match(el("result").textContent, /start again from the first page/);
-  // A page whose next position does not move forward is refused, so paging cannot loop.
+  // A page that repeats the same opaque continuation token is refused, so paging cannot loop.
   ctx.responses.push({ operations: [op(B)], next_after: B });
   await el("refresh").click();
-  ctx.responses.push({ operations: [op(A)], next_after: A });
+  ctx.responses.push({ operations: [op(A)], next_after: B });
   await el("next").click();
   assert.match(el("result").textContent, /unexpected tenant deployment list/);
   assert.match(el("status").textContent, /^Could not load/);
@@ -1633,11 +1656,11 @@ async function tenantDeploymentWriteTests() {
   const raised = new Set();
   for (const path of ["src/server/tenant_provisioning.rs", "src/server/tenant_provisioning/admin.rs", "src/server/control_state.rs"])
     for (const match of sourceOf(path).matchAll(raising)) raised.add(match[1]);
-  // Raised only by the cloud worker, actuators, credential delivery, migration and rollback, or control-state setup: never by the routes this panel calls.
+  // Raised only by the cloud worker, actuators, migration and rollback, or control-state setup: never by the routes this panel calls.
+  // (Credential delivery codes are raised by the delivery actions, which this panel now calls, so they need hints.)
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
-    "candidate_revocation_unconfirmed", "control_state_exists", "credential_delivery_unacknowledged", "credential_view_unpublished",
-    "delivery_candidate_exists", "delivery_conflict", "delivery_stale", "directory_invalid", "migration_source_released",
-    "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch", "seed_unrecorded",
+    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "migration_source_released",
+    "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch",
     "tenant_migration_ack_required"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
   assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
@@ -1723,8 +1746,8 @@ async function tenantDeploymentWriteTests() {
   assert.match(RELEASE_LOST, /only for the account that sent it[\s\S]*signs out or its session ends/);
   // Whose a saved cancel is: a verified account (the server's actor names), never a role alone; anything else is no account.
   const ALICE = "a1".repeat(16), BOB = "b2".repeat(16), STORE = "vlite.tenant-deployment.cancel.";
-  const userCaps = (id, accountRole = "super_admin") => ({ role: "admin", identity: { kind: "user", user_id: id, account_role: accountRole, label: "x" }, features: {}, routes: [] });
-  const tokenCaps = { role: "admin", identity: { kind: "super_admin", label: "Super admin (bootstrap admin token)" }, features: {}, routes: [] };
+  const userCaps = (id, accountRole = "super_admin") => ({ role: "admin", identity: { kind: "user", user_id: id, account_role: accountRole, label: "x" }, features: { tenant_deployments: true }, routes: [] });
+  const tokenCaps = { role: "admin", identity: { kind: "super_admin", label: "Super admin (bootstrap admin token)" }, features: { tenant_deployments: true }, routes: [] };
   assert.equal(deploymentPrincipal(userCaps(ALICE)), `user:${ALICE}`);
   assert.equal(deploymentPrincipal(tokenCaps), "admin_token");
   for (const caps of [null, {}, { role: "admin" }, { role: "admin", features: {}, routes: [] }, { role: "admin", identity: "user" },
@@ -2305,7 +2328,7 @@ async function tenantDeploymentWriteTests() {
   tools.disconnect({ sessionEnded: true });
   assert.equal(session.has(keyOf("admin_token", M)), false);
   // A role without a verified account (fails closed): the cancel is kept only in the page's memory, never saved, and says so.
-  signIn({ role: "admin", features: {}, routes: [] });
+  signIn({ role: "admin", features: { tenant_deployments: true }, routes: [] });
   assert.deepEqual(disabled(), []);
   const keysBefore = [...session.keys()];
   const memoryBody = await leaveReleasePending(N);
@@ -2320,11 +2343,15 @@ async function tenantDeploymentWriteTests() {
     [{ role: "read_only", features: {}, routes: [] }, /requires a super admin/],
     [{ role: "scoped", scope: { tenant: "t" }, features: {}, routes: [] }, /requires a super admin/],
     [{ role: "admin", identity: { kind: "open", label: "Open access" }, features: {}, routes: [] }, /needs configured admin authentication/],
+    [{ ...caps, features: { ...caps.features, tenant_deployments: false } }, /does not offer tenant deployments.*--tenant-deployments-file/s],
+    [{ ...caps, features: Object.fromEntries(Object.entries(caps.features).filter(([name]) => name !== "tenant_deployments")) }, /does not offer tenant deployments.*older/s],
   ]) {
     ctx.caps = locked;
     tools.capabilities(locked);
     assert.deepEqual(disabled(), [...FIELDS, ...BUTTONS]);
     assert.match(el("operation-help").textContent, reason);
+    assert.match(elements["tenant-deployment-help"].textContent, reason);
+    assert.deepEqual([elements["tenant-deployment-refresh"].disabled, elements["tenant-deployment-next"].disabled], [true, true]);
     const count = ctx.calls.length;
     el("name").value = "acme"; el("writer-text").value = "{}"; el("init-text").value = "{}"; el("operation").value = A;
     for (const id of BUTTONS) await el(id).click();
@@ -2517,4 +2544,412 @@ async function tenantDeploymentWriteTests() {
     assert.deepEqual(cancelKeys(), kept.sort(), base);
     for (const key of kept) session.delete(key);
   }
+}
+
+// ---- DD-002 first-credential delivery: pure helpers, then the panel against a fake backend. ----
+async function deliveryTests() {
+  const { deliveryGrant, deliveryState, deliveryRequest, deliveryMask, deliveryBound, DELIVERY_OPS, DELIVERY_HINTS, DELIVERY_UNKNOWN, DEPLOY_HINTS } = utils;
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  const fail = (status, code) => Object.assign(new Error(`HTTP ${status}: ${code}: x`), { status, code });
+  const A = "a".repeat(32), B = "b".repeat(32), C = "e".repeat(32), T = "c".repeat(32), DAY = 86400000;
+  const op = (id, observed = {}, extra = {}) => ({ operation_id: id, kind: "create", tenant_id: T, phase: "reserved", next_step: "x",
+    operation_generation: 4, lifecycle_generation: 2, receipt_digest: null, created_unix_ms: 0, desired: { kind: "create", name: "acme" },
+    observed: { journal_steps: 1, uncertain_steps: 0, terminal: false, reserved: true, credential_delivery: null, ...observed }, ...extra });
+  const cand = (generation, credential_id, acknowledged = false) => ({ credential_delivery: { generation, credential_id, acknowledged } });
+
+  // The grant mirrors the server's candidate rules; every refusal happens before anything is sent.
+  assert.deepEqual(plain(DELIVERY_OPS), ["read", "search", "search_build", "write", "import", "index", "collections", "diagnostics", "backup", "graph_read", "graph_write"]);
+  assert.deepEqual(plain(deliveryGrant({ name: " first ", operations: ["search", "read"], graphs: " ", days: "30" }, 1000)),
+    { name: "first", operations: ["read", "search"], expires_unix_ms: 1000 + 30 * DAY });
+  assert.deepEqual(plain(deliveryGrant({ name: "g", operations: ["graph_read"], graphs: "g1, g-2\nz_3", days: "1" }, 0)),
+    { name: "g", operations: ["graph_read"], graphs: ["g1", "g-2", "z_3"], expires_unix_ms: DAY });
+  assert.deepEqual(plain(deliveryGrant({ name: "g", operations: ["graph_write"], graphs: "*", days: "365" }, 0)).graphs, ["*"]);
+  for (const [input, message] of [
+    [{ name: "", operations: ["read"], days: "30" }, /Credential name is required/],
+    [{ name: "\u00e9".repeat(33), operations: ["read"], days: "30" }, /up to 64 characters/],
+    [{ name: "a\u0007", operations: ["read"], days: "30" }, /no control characters/],
+    [{ name: "k", operations: [], days: "30" }, /at least one operation/],
+    [{ name: "k", operations: ["admin"], days: "30" }, /unknown operation/],
+    [{ name: "k", operations: ["graph_read"], graphs: "", days: "30" }, /needs graph names/],
+    [{ name: "k", operations: ["read"], graphs: "g1", days: "30" }, /apply only with Graph read or Graph write/],
+    [{ name: "k", operations: ["graph_read"], graphs: "*, g1", days: "30" }, /Graphs must be \* alone/],
+    [{ name: "k", operations: ["graph_read"], graphs: "g1,g1", days: "30" }, /Graphs must be/],
+    [{ name: "k", operations: ["graph_read"], graphs: "G1", days: "30" }, /Graphs must be/],
+    [{ name: "k", operations: ["graph_read"], graphs: `a${"b".repeat(28)}`, days: "30" }, /Graphs must be/],
+    [{ name: "k", operations: ["graph_read"], graphs: Array.from({ length: 65 }, (_, i) => `g${i}`).join(","), days: "30" }, /Graphs must be/],
+    ...["", "0", "366", "1.5", "-1", "x"].map((days) => [{ name: "k", operations: ["read"], days }, /1 to 365 days/]),
+  ]) assert.throws(() => deliveryGrant(input, 0), (error) => message.test(error.message) && /Nothing was sent\.$/.test(error.message), JSON.stringify(input));
+
+  // Delivery is open only for an uncancelled, receipt-less create that holds its reservation.
+  assert.deepEqual(plain(deliveryState(op(A))), { open: true, reason: "", delivery: null });
+  assert.deepEqual(plain(deliveryState(op(A, cand(2, "cred_2")))).delivery, { generation: 2, credentialId: "cred_2", acknowledged: false });
+  for (const [value, reason] of [
+    [op(A, {}, { kind: "retire" }), /only for create operations/],
+    [op(A, { terminal: true }, { phase: "cancelled" }), /has ended/],
+    [op(A, { cancellation_requested: true }), /Cancellation was requested/],
+    [op(A, {}, { receipt_digest: "d".repeat(64) }), /already activated its route/],
+    [op(A, { reserved: false }), /does not hold its tenant's reservation/],
+    [op(A, cand(0, "cred_0")), /unexpected delivery record/],
+    [op(A, cand(1, "bad id!")), /unexpected delivery record/],
+    [op(A, { credential_delivery: { generation: 1, credential_id: "c" } }), /unexpected delivery record/],
+    [null, /only for create operations/],
+  ]) { const state = deliveryState(value); assert.equal(state.open, false); assert.match(state.reason, reason); }
+
+  // Each action sends exactly the fields the server takes for it (ActionRequest refuses any other).
+  const grant = { name: "k", operations: ["read"], expires_unix_ms: 5 };
+  const candidate = { generation: 3, credentialId: "cred_3", acknowledged: false };
+  const tokens = { idempotency_key: "K", expected_operation_generation: 4, expected_lifecycle_generation: 2 };
+  assert.deepEqual(plain(deliveryRequest(op(A), "K", "issue-credentials", { grant })),
+    { path: `/v1/admin/tenant-deployment-operations/${A}/issue-credentials`, body: { ...tokens, grant } });
+  assert.deepEqual(plain(deliveryRequest(op(A), "K", "acknowledge-delivery", { grant, delivery: candidate })),
+    { path: `/v1/admin/tenant-deployment-operations/${A}/acknowledge-delivery`, body: { ...tokens, delivery_generation: 3, credential_id: "cred_3" } });
+  assert.deepEqual(plain(deliveryRequest(op(A), "K", "replace-credentials", { grant, delivery: candidate })),
+    { path: `/v1/admin/tenant-deployment-operations/${A}/replace-credentials`, body: { ...tokens, delivery_generation: 3, credential_id: "cred_3", grant, ack_irreversible: true } });
+  assert.throws(() => deliveryRequest(op(A), "K", "acknowledge-delivery", {}), /No recorded candidate/);
+  assert.throws(() => deliveryRequest(op(A), "K", "replace-credentials", { delivery: candidate }), /No grant to send/);
+  assert.throws(() => deliveryRequest(op("x"), "K", "issue-credentials", { grant }), /unexpected operation status/);
+  assert.throws(() => deliveryRequest(op(A), "K", "cancel", { grant }), /Unknown delivery action/);
+
+  // The mask never shows the secret part.
+  const SECRET = "Zq9Secret0123456789abcdefghijklmnopqrstuvw";
+  const TOKEN = `vlk_abcdefghijk2_${SECRET}`;
+  assert.equal(deliveryMask(TOKEN), `vlk_abcdefghijk2_${"\u2022".repeat(12)} (${SECRET.length}-character secret hidden)`);
+  assert.ok(!deliveryMask("odd-token-shape").includes("odd"));
+
+  // A token is accepted only beside exactly its own candidate: the generation the action produces, the same candidate
+  // in the returned status, and the credential ID inside the token itself.
+  const ID1 = "abcdefghijk2", ID2 = "mnopqrstuvw3";
+  const dv = (generation, credential_id) => ({ generation, credential_id });
+  const c3 = { generation: 3, credentialId: ID1 };
+  for (const [verb, candidate, delivery, observed, token, bound] of [
+    ["issue", null, dv(1, ID1), dv(1, ID1), TOKEN, true],
+    ["issue", null, dv(1, ID1), dv(1, ID1), undefined, true],
+    ["issue", null, dv(1, ID2), dv(1, ID2), TOKEN, false],          // the token of one candidate beside another's ID
+    ["issue", null, dv(2, ID1), dv(2, ID1), TOKEN, false],          // an issue never produces generation 2
+    ["issue", null, dv(1, ID1), dv(2, ID2), TOKEN, false],          // the status names a newer candidate
+    ["issue", null, dv(1, ID1), null, TOKEN, false],
+    ["issue", null, dv(1, ID1), dv(1, ID1), "odd-token-shape", false],
+    ["issue", null, dv(1, ID1), dv(1, ID1), `vlk_${ID1}_`, false],
+    ["replace", c3, dv(4, ID2), dv(4, ID2), `vlk_${ID2}_x`, true],
+    ["replace", c3, dv(4, ID2), dv(4, ID2), TOKEN, false],
+    ["replace", c3, dv(5, ID2), dv(5, ID2), `vlk_${ID2}_x`, false], // a later replacement overtook this one
+    ["replace", c3, dv(4, ID1), dv(4, ID1), TOKEN, false],
+    ["acknowledge", c3, dv(3, ID1), dv(3, ID1), undefined, true],
+    ["acknowledge", c3, dv(3, ID2), dv(3, ID2), undefined, false],
+    ["acknowledge", c3, dv(4, ID1), dv(4, ID1), undefined, false],
+    ["acknowledge", c3, dv(3, ID1), dv(3, ID1), TOKEN, false],
+  ]) assert.equal(deliveryBound(verb, candidate, delivery, observed, token), bound, JSON.stringify([verb, delivery, observed, token]));
+
+  // Delivery codes are explained, specific to delivery where the general text speaks of cancels or tenant records.
+  for (const code of ["insecure_transport", "seed_unrecorded", "delivery_candidate_exists", "delivery_stale", "credential_view_unpublished",
+    "delivery_conflict", "credential_candidate_exists", "credential_limit", "candidate_revocation_unconfirmed"]) {
+    assert.ok(Object.hasOwn(DEPLOY_HINTS, code), code);
+    assert.equal(DELIVERY_HINTS[code], DEPLOY_HINTS[code], code);
+  }
+  for (const [code, hint] of Object.entries(DELIVERY_HINTS)) assert.ok(typeof hint === "string" && hint.length > 20 && !/[<>]/.test(hint), code);
+  assert.match(DELIVERY_HINTS.insecure_transport, /needs HTTPS[\s\S]*cannot bypass/);
+  assert.match(DELIVERY_HINTS.seed_unrecorded, /OD-002/);
+  assert.notEqual(DELIVERY_HINTS.candidate_superseded, DEPLOY_HINTS.candidate_superseded);
+  assert.match(DELIVERY_HINTS.candidate_superseded, /replaced or cancelled[\s\S]*no token is shown[\s\S]*Check status/);
+  for (const code of ["invalid_input", "operation_generation_stale", "operation_indeterminate", "internal_error"]) assert.notEqual(DELIVERY_HINTS[code], DEPLOY_HINTS[code], code);
+  for (const code of ["operation_indeterminate", "internal_error"]) assert.ok(DELIVERY_HINTS[code].includes(DELIVERY_UNKNOWN), code);
+  for (const hint of Object.values(DELIVERY_HINTS)) assert.doesNotMatch(hint, /same request key|without changing anything/);
+
+  // ---- Wiring ----
+  reset(); timers.length = 0;
+  const ctx = fakeCtx();
+  const caps = { role: "admin", identity: { kind: "user", user_id: "a1".repeat(16), account_role: "super_admin", label: "x" }, features: { tenant_deployments: true }, routes: [] };
+  ctx.caps = caps;
+  const tools = init(ctx);
+  tools.capabilities(caps);
+  const el = (id) => elements[`tenant-deployment-${id}`];
+  const sessionBefore = JSON.stringify([...session]);
+  const sent = () => ctx.calls.length;
+  const choose = (name, ops, days = "30", graphs = "") => {
+    el("grant-name").value = name; el("grant-days").value = days; el("grant-graphs").value = graphs;
+    for (const o of DELIVERY_OPS) el(`grant-op-${o}`).checked = ops.includes(o);
+  };
+  const tick = (box, on = true) => { el(box).checked = on; el(box).change(); };
+  const issueAnswer = (id, generation, credential_id, token, revoked = []) => ({ action: "issue-credentials", operation: op(id, cand(generation, credential_id)),
+    delivery: { generation, credential_id, acknowledged: false, revoked }, ...(token === undefined ? {} : { token }) });
+  const NO_TOKEN = "No credential token on this page.";
+
+  // Nothing is offered until a create's status is shown; the token box starts empty and cannot be copied.
+  assert.equal(el("token").textContent, NO_TOKEN);
+  assert.deepEqual([el("token-copy").disabled, el("token-dismiss").disabled, el("issue").disabled, el("acknowledge").disabled, el("replace").disabled,
+    el("ack-confirm").disabled, el("replace-confirm").disabled, el("grant-name").disabled], [true, true, true, true, true, true, true, false]);
+  assert.match(el("delivery-help").textContent, /^Enter a create operation's ID above and select Check status/);
+  assert.equal(sent(), 0);
+
+  // A non-create operation: delivery stays off and says why.
+  el("operation").value = B; el("operation").input();
+  ctx.responses.push({ operation: op(B, {}, { kind: "retire" }) });
+  await el("check").click();
+  assert.equal(el("issue").disabled, true);
+  assert.equal(el("delivery-help").textContent, "Credential delivery is only for create operations.");
+
+  // A reserved create with no candidate: Issue is offered, and the help says the server refuses it today.
+  el("operation").value = A; el("operation").input();
+  ctx.responses.push({ operation: op(A) });
+  await el("check").click();
+  assert.equal(el("issue").disabled, false);
+  assert.equal(el("ack-confirm").disabled, true);
+  assert.match(el("delivery-help").textContent, /^No credential issued yet[\s\S]*needs HTTPS[\s\S]*seed_unrecorded[\s\S]*OD-002/);
+
+  // An invalid grant is refused before any request, even the status read.
+  choose("", ["read"]);
+  let before = sent();
+  await el("issue").click();
+  assert.equal(sent(), before);
+  assert.match(el("delivery-message").textContent, /^Credential name is required[\s\S]*Nothing was sent\.$/);
+
+  // Issue reads the status first; declining the confirmation sends nothing else.
+  choose("first", ["search", "read"]);
+  ctx.answer = false;
+  ctx.responses.push({ operation: op(A) });
+  before = sent();
+  await el("issue").click();
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET"]);
+  assert.match(ctx.confirms.at(-1), /^Issue the first credential for tenant c{32} \(operation a{32}\)\?\nGrant: name "first"; operations read, search; expires [^;]+; every collection of the tenant\.\n[\s\S]*shown once[\s\S]*stored nowhere[\s\S]*does not route the tenant, deploy anything or enable production provisioning/);
+  assert.equal(el("delivery-message").textContent, "Nothing was sent.");
+  ctx.answer = true;
+
+  // Real refusals are shown as the server sent them, with an explanation; each click is a new request (new key).
+  const keys = [];
+  for (const [error, hint, unknown] of [
+    [fail(409, "seed_unrecorded"), /No first database \(seed\) is recorded[\s\S]*OD-002/, false],
+    [fail(403, "insecure_transport"), /needs HTTPS[\s\S]*cannot bypass this/, false],
+    [fail(422, "invalid_input"), /refused the grant/, false],
+    [fail(503, "operation_store_unavailable"), /./, true],
+    [fail(500, "internal_error"), /internal error/, true],
+  ]) {
+    ctx.responses.push({ operation: op(A) }, error);
+    before = sent();
+    await el("issue").click();
+    const post = ctx.calls.at(-1);
+    assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET", "POST"]);
+    assert.equal(post.path, `/v1/admin/tenant-deployment-operations/${A}/issue-credentials`);
+    assert.deepEqual(Object.keys(post.body).sort(), ["expected_lifecycle_generation", "expected_operation_generation", "grant", "idempotency_key"]);
+    assert.deepEqual(plain(post.options), { data: false, sensitive: true, inspectorSummary: { action: "issue-credentials", operation: A, grant: plain(post.body.grant) } });
+    keys.push(post.body.idempotency_key);
+    const text = el("delivery-message").textContent;
+    assert.ok(text.startsWith(error.message), text);
+    assert.match(text, hint);
+    assert.equal(text.includes(DELIVERY_UNKNOWN), unknown, error.code);
+    assert.equal(el("token").textContent, NO_TOKEN);
+  }
+  assert.equal(new Set(keys).size, keys.length, "every Issue click is a new request; none is resent");
+  assert.deepEqual(plain(ctx.calls.at(-1).body.grant), { name: "first", operations: ["read", "search"], expires_unix_ms: ctx.calls.at(-1).body.grant.expires_unix_ms });
+  assert.ok(Math.abs(ctx.calls.at(-1).body.grant.expires_unix_ms - (Date.now() + 30 * DAY)) < 60000);
+
+  // An answer that does not name this operation is not trusted: any token in it is discarded.
+  ctx.responses.push({ operation: op(A) }, issueAnswer(B, 1, "abcdefghijk2", TOKEN));
+  await el("issue").click();
+  assert.match(el("delivery-message").textContent, /did not confirm this delivery[\s\S]*discarded/);
+  assert.ok(el("delivery-message").textContent.includes(DELIVERY_UNKNOWN));
+  assert.equal(el("token").textContent, NO_TOKEN);
+
+  // A token beside a candidate other than its own (a concurrent replacement), or beside a generation this issue could
+  // not have produced, is never shown; nor is any token the server withheld as superseded.
+  for (const answer of [
+    issueAnswer(A, 1, "mnopqrstuvw3", TOKEN),
+    issueAnswer(A, 2, "abcdefghijk2", TOKEN),
+    { ...issueAnswer(A, 1, "abcdefghijk2", TOKEN), operation: op(A, cand(2, "mnopqrstuvw3")) },
+  ]) {
+    ctx.responses.push({ operation: op(A) }, answer);
+    await el("issue").click();
+    assert.match(el("delivery-message").textContent, /exactly the candidate this request acted on[\s\S]*discarded/);
+    assert.ok(el("delivery-message").textContent.includes(DELIVERY_UNKNOWN));
+    assert.equal(el("token").textContent, NO_TOKEN);
+  }
+  ctx.responses.push({ operation: op(A) }, fail(409, "candidate_superseded"));
+  await el("issue").click();
+  assert.match(el("delivery-message").textContent, /^HTTP 409: candidate_superseded: x\nAnother request replaced or cancelled this candidate/);
+  assert.equal(el("delivery-message").textContent.includes(DELIVERY_UNKNOWN), false);
+  assert.equal(el("token").textContent, NO_TOKEN);
+
+  // Success: the token appears only in the token box (masked), with its generation and credential ID.
+  ctx.responses.push({ operation: op(A) }, issueAnswer(A, 1, "abcdefghijk2", TOKEN));
+  await el("issue").click();
+  assert.equal(el("token").textContent.includes(SECRET), false);
+  assert.match(el("token").textContent, /^One-time credential token for tenant c{32}, generation 1, credential ID abcdefghijk2: vlk_abcdefghijk2_\u2022+ \(\d+-character secret hidden\)\. Shown once and stored nowhere/);
+  assert.match(el("delivery-message").textContent, /^Issued: candidate generation 1, credential ID abcdefghijk2\. Copy its token[\s\S]*not routed or live \(OD-002\)/);
+  assert.deepEqual([el("token-copy").disabled, el("token-dismiss").disabled, el("issue").disabled, el("ack-confirm").disabled, el("replace-confirm").disabled,
+    el("acknowledge").disabled, el("replace").disabled], [false, false, true, false, false, true, true]);
+  assert.equal(el("ack-text").textContent, "I have stored the token of generation 1, credential ID abcdefghijk2 safely.");
+  assert.match(el("delivery-help").textContent, /^Candidate generation 1, credential ID abcdefghijk2 is not acknowledged yet/);
+
+  // Re-rendering (gating, another Check status) never sends anything new and keeps the token.
+  before = sent();
+  tools.gate();
+  assert.equal(sent(), before);
+  ctx.responses.push({ operation: op(A, cand(1, "abcdefghijk2")) });
+  await el("check").click();
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET"]);
+  assert.match(el("token").textContent, /generation 1, credential ID abcdefghijk2/);
+
+  // Copy needs the Clipboard API; without it the token is still never shown in full.
+  await el("token-copy").click();
+  assert.match(el("delivery-message").textContent, /^Clipboard unavailable/);
+  assert.equal(el("token").textContent.includes(SECRET), false);
+  const copied = [];
+  sandbox.navigator = { clipboard: { writeText: async (text) => { copied.push(text); } } };
+  await el("token-copy").click();
+  delete sandbox.navigator;
+  assert.deepEqual(copied, [TOKEN]);
+  assert.match(el("delivery-message").textContent, /^Token copied to the clipboard/);
+
+  // Acknowledge needs the box ticked for the exact candidate; Dismiss removes the token from the page.
+  await el("token-dismiss").click();
+  assert.equal(el("token").textContent, NO_TOKEN);
+  assert.deepEqual([el("token-copy").disabled, el("token-dismiss").disabled], [true, true]);
+  assert.match(el("delivery-message").textContent, /^Token removed from this page/);
+  tick("ack-confirm");
+  assert.equal(el("acknowledge").disabled, false);
+  tick("ack-confirm", false);
+  assert.equal(el("acknowledge").disabled, true);
+  tick("ack-confirm");
+  ctx.responses.push({ operation: op(A, cand(1, "abcdefghijk2")) }, { action: "acknowledge-delivery", operation: op(A, cand(1, "abcdefghijk2", true)),
+    delivery: { generation: 1, credential_id: "abcdefghijk2", acknowledged: true, revoked: [] } });
+  before = sent();
+  await el("acknowledge").click();
+  const ack = ctx.calls.at(-1);
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET", "POST"]);
+  assert.equal(ack.path, `/v1/admin/tenant-deployment-operations/${A}/acknowledge-delivery`);
+  assert.deepEqual(plain(ack.body), { idempotency_key: ack.body.idempotency_key, expected_operation_generation: 4, expected_lifecycle_generation: 2, delivery_generation: 1, credential_id: "abcdefghijk2" });
+  assert.deepEqual(plain(ack.options), { data: false, sensitive: true, inspectorSummary: { action: "acknowledge-delivery", operation: A, delivery_generation: 1, credential_id: "abcdefghijk2" } });
+  assert.match(ctx.confirms.at(-1), /^Acknowledge credential ID abcdefghijk2 \(generation 1\) for tenant c{32}\?/);
+  assert.match(el("delivery-message").textContent, /^Acknowledged generation 1, credential ID abcdefghijk2\. Delivery for this operation is done/);
+  assert.deepEqual([el("issue").disabled, el("acknowledge").disabled, el("replace").disabled, el("ack-confirm").checked, el("ack-confirm").disabled], [true, true, true, false, true]);
+  assert.match(el("delivery-help").textContent, /is acknowledged\. Delivery for this operation is done\./);
+
+  // A lost token: Replace needs its own box ticked for the exact candidate, and a candidate that changed sends nothing.
+  el("operation").value = B; el("operation").input();
+  ctx.responses.push({ operation: op(B, cand(3, "cred_3")) });
+  await el("check").click();
+  assert.deepEqual([el("issue").disabled, el("replace-confirm").disabled, el("replace").disabled], [true, false, true]);
+  assert.match(el("replace-text").textContent, /^I lost the token of generation 3, credential ID cred_3: revoke it for good/);
+  tick("replace-confirm");
+  assert.equal(el("replace").disabled, false);
+  choose("second", ["read"]);
+  ctx.responses.push({ operation: op(B, cand(4, "cred_4")) });
+  before = sent();
+  await el("replace").click();
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET"]);
+  assert.match(el("delivery-message").textContent, /not the one you confirmed[\s\S]*Nothing was sent\.$/);
+  assert.deepEqual([el("replace-confirm").checked, el("replace").disabled], [false, true]);
+  // ...and the same for Acknowledge.
+  tick("ack-confirm");
+  ctx.responses.push({ operation: op(B, cand(5, "cred_5")) });
+  before = sent();
+  await el("acknowledge").click();
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET"]);
+  assert.match(el("delivery-message").textContent, /not the one you confirmed/);
+
+  // Replace names the irreversible revocation and the next generation; declining sends nothing.
+  tick("replace-confirm");
+  ctx.answer = false;
+  ctx.responses.push({ operation: op(B, cand(5, "cred_5")) });
+  before = sent();
+  await el("replace").click();
+  assert.deepEqual(ctx.calls.slice(before).map((c) => c.method), ["GET"]);
+  assert.match(ctx.confirms.at(-1), /^Replace credential ID cred_5 \(generation 5\) for tenant c{32}\?\nThis revokes it for good[\s\S]*cannot be restored\.\nA new candidate \(generation 6\)[\s\S]*name "second"/);
+  ctx.answer = true;
+  const TOKEN2 = `vlk_mnopqrstuvw3_${SECRET}2`;
+  ctx.responses.push({ operation: op(B, cand(5, "cred_5")) }, { action: "replace-credentials", operation: op(B, cand(6, "mnopqrstuvw3")),
+    delivery: { generation: 6, credential_id: "mnopqrstuvw3", acknowledged: false, revoked: ["cred_5"] }, token: TOKEN2 });
+  await el("replace").click();
+  const replace = ctx.calls.at(-1);
+  assert.equal(replace.path, `/v1/admin/tenant-deployment-operations/${B}/replace-credentials`);
+  assert.deepEqual(plain(replace.body), { idempotency_key: replace.body.idempotency_key, expected_operation_generation: 4, expected_lifecycle_generation: 2,
+    delivery_generation: 5, credential_id: "cred_5", grant: plain(replace.body.grant), ack_irreversible: true });
+  assert.equal(replace.options.sensitive, true);
+  assert.match(el("delivery-message").textContent, /^Replaced: candidate generation 6, credential ID mnopqrstuvw3\. Revoked: cred_5\./);
+  assert.match(el("token").textContent, /generation 6, credential ID mnopqrstuvw3/);
+  assert.deepEqual([el("replace-confirm").checked, el("replace").disabled], [false, true]);
+
+  // Another operation in the box removes the token from the page.
+  el("operation").value = A; el("operation").input();
+  assert.equal(el("token").textContent, NO_TOKEN);
+
+  // A repeated request answered without a token shows none and says how to recover.
+  el("operation").value = B; el("operation").input();
+  ctx.responses.push({ operation: op(B, cand(6, "mnopqrstuvw3")) });
+  await el("check").click();
+  tick("replace-confirm");
+  ctx.responses.push({ operation: op(B, cand(6, "mnopqrstuvw3")) }, { action: "replace-credentials", operation: op(B, cand(7, "cred_7")),
+    delivery: { generation: 7, credential_id: "cred_7", acknowledged: false, revoked: ["mnopqrstuvw3"] } });
+  await el("replace").click();
+  assert.match(el("delivery-message").textContent, /^The server answered without a token[\s\S]*returned only once[\s\S]*replace it\.$/);
+  assert.equal(el("token").textContent, NO_TOKEN);
+  // Acknowledging an unpublished candidate is explained (replace it instead).
+  tick("ack-confirm");
+  ctx.responses.push({ operation: op(B, cand(7, "cred_7")) }, fail(409, "credential_view_unpublished"));
+  await el("acknowledge").click();
+  assert.match(el("delivery-message").textContent, /^HTTP 409: credential_view_unpublished: x\n[\s\S]*Replace it instead\.$/);
+  assert.equal(el("delivery-message").textContent.includes(DELIVERY_UNKNOWN), false);
+
+  // A token answer arriving after sign-out is dropped; sign-out also clears the grant.
+  el("operation").value = C; el("operation").input();
+  ctx.responses.push({ operation: op(C) });
+  await el("check").click();
+  choose("third", ["read", "graph_read"], "7", "g1");
+  ctx.responses.push({ operation: op(C) }, () => { tools.disconnect({ sessionEnded: true }); ctx.isConnected = false; return issueAnswer(C, 1, "abcdefghijk2", TOKEN); });
+  await el("issue").click();
+  assert.equal(el("token").textContent, NO_TOKEN);
+  assert.deepEqual([el("grant-name").value, el("grant-graphs").value, el("grant-days").value, el("grant-op-read").checked, el("grant-op-graph_read").checked], ["", "", "30", false, false]);
+  assert.deepEqual([el("issue").disabled, el("grant-name").disabled], [true, true]);
+  // ...and a token on the page is removed by sign-out too.
+  ctx.isConnected = true;
+  tools.capabilities(caps);
+  el("operation").value = C; el("operation").input();
+  ctx.responses.push({ operation: op(C) });
+  await el("check").click();
+  choose("third", ["read"]);
+  ctx.responses.push({ operation: op(C) }, issueAnswer(C, 1, "abcdefghijk2", TOKEN));
+  await el("issue").click();
+  assert.match(el("token").textContent, /credential ID abcdefghijk2/);
+  tools.capabilities(caps);
+  assert.equal(el("token").textContent, NO_TOKEN);
+  // ...and by a sign-out.
+  ctx.responses.push({ operation: op(C) });
+  await el("check").click();
+  choose("third", ["read"]);
+  ctx.responses.push({ operation: op(C) }, issueAnswer(C, 1, "abcdefghijk2", TOKEN));
+  await el("issue").click();
+  assert.match(el("token").textContent, /credential ID abcdefghijk2/);
+  tools.disconnect({ sessionEnded: true });
+  assert.equal(el("token").textContent, NO_TOKEN);
+
+  // Review finding: a status refresh still naming the token's candidate but with its delivery closed (cancelled,
+  // released, ended or activated: the server revoked it or no longer offers it) removes the token, so it cannot be copied.
+  ctx.isConnected = true;
+  tools.capabilities(caps);
+  el("operation").value = C; el("operation").input();
+  for (const [closed, help] of [
+    [{ observed: { cancellation_requested: true } }, /^Cancellation was requested for this operation/],
+    [{ observed: { reserved: false } }, /^This create does not hold its tenant's reservation/],
+    [{ observed: { terminal: true }, phase: "cancelled" }, /^This operation has ended/],
+    [{ receipt_digest: "f".repeat(64) }, /^This create already activated its route/],
+  ]) {
+    ctx.responses.push({ operation: op(C) });
+    await el("check").click();
+    choose("third", ["read"]);
+    ctx.responses.push({ operation: op(C) }, issueAnswer(C, 1, "abcdefghijk2", TOKEN));
+    await el("issue").click();
+    assert.match(el("token").textContent, /credential ID abcdefghijk2/);
+    const { observed = {}, ...extra } = closed;
+    ctx.responses.push({ operation: op(C, { ...cand(1, "abcdefghijk2"), ...observed }, extra) });
+    await el("check").click();
+    assert.equal(el("token").textContent, NO_TOKEN, JSON.stringify(closed));
+    assert.deepEqual([el("token-copy").disabled, el("token-dismiss").disabled], [true, true]);
+    assert.match(el("delivery-help").textContent, help);
+  }
+
+  // The secret never left the token box: not in storage, messages, statuses, confirmations, errors or request summaries.
+  assert.equal(JSON.stringify([...session]), sessionBefore);
+  const seen = JSON.stringify([Object.values(elements).map((e) => [e.textContent, e.value, e.attributes]), ctx.statuses, ctx.confirms,
+    ctx.errors.map((e) => String(e?.message ?? e)), ctx.calls.map((c) => [c.path, c.body, c.options])]);
+  assert.equal(seen.includes(SECRET), false);
+  assert.equal(ctx.errors.filter((e) => /Clipboard unavailable|did not confirm|HTTP/.test(String(e?.message))).length > 0, true);
 }
