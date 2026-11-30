@@ -122,9 +122,11 @@ pub(super) fn aca_job_name(id: &str) -> Option<&str> {
 /// its holder) to that execution's status and logs. The label is
 /// unattested: any process can set those variables and pass `--aca-job`,
 /// and the claim records nothing that binds the holder to the execution.
-/// So nothing may treat the label as binding the attempt to an execution,
-/// or as evidence that it stopped (OD-002). Takeover still needs
-/// `ActuatorStopped`.
+/// A stop request or terminal execution status also does not prove that the
+/// old principal cannot submit another ARM mutation or that its already
+/// admitted mutations are terminal and reconciled. Nothing may treat the
+/// label as binding the attempt to an execution or as takeover evidence
+/// (OD-002). Takeover still needs `ActuatorStopped`.
 pub(super) fn attempt_id(job: Option<&str>) -> Result<String, ApiError> {
     attempt_id_from(job, |name| std::env::var(name).ok())
 }

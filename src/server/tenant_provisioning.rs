@@ -338,8 +338,10 @@ pub(super) enum Decision {
     Settled(u64),
 }
 
-/// Proof that a former actuator attempt can no longer dispatch (OD-002).
-/// Only tests construct it today, so production takeover fails closed.
+/// Proof that a former actuator cannot admit another ARM mutation and that
+/// every mutation it already admitted is terminal and reconciled (OD-002).
+/// Only tests construct this combined proof today, so production takeover
+/// fails closed.
 pub(super) struct ActuatorStopped {
     attempt: String,
 }
