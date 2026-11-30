@@ -292,7 +292,7 @@ try {
     $tamperedNext.binding.generation = 9
     Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw -Next $tamperedNext } 'secret_materialization_plan_digest_mismatch'
 
-    # --- Generation-bound application: create-only full-body PUT for an absent app, fail closed otherwise.
+    # --- Generation-bound application: lazy body for an observed-absent app, then refused; fail closed otherwise.
     $apply = New-FixtureState (Join-Path $tempRoot 'apply') $config 7 $seed
     $applyState = Read-VLiteHaGenerationState -StateDirectory $apply.Directory -DeploymentId 'test-ha' -Generation 7
     $applyPlan = New-VLiteHaSecretMaterializationPlan -State $applyState -Role 'Gateway'
@@ -312,8 +312,16 @@ try {
         foreach ($secret in $allValues) { Assert (-not $json.Contains($secret)) "$Label leaks a secret value." }
     }
 
+    # The secret-bearing body is built lazily, only after a validated Absent observation.
+    $script:bodyFactoryCalls = 0
+    $countingFactory = { $script:bodyFactoryCalls++; New-ApplyBody }
+    function Assert-FactoryNotInvoked([string]$Label) {
+        Assert ($script:bodyFactoryCalls -eq 0) "$Label must not invoke the secret-bearing body factory."
+    }
+
     # No effect before the exact intent is journaled.
-    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent } 'intent_unrecorded'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $countingFactory -Observation $absent } 'intent_unrecorded'
+    Assert-FactoryNotInvoked 'An unjournaled intent'
     Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $applyPlan | Out-Null
 
     # Body/target binding refusals happen before any actuation.
@@ -323,11 +331,24 @@ try {
         @{ Label = 'changed value'; Edit = { param($b) $b.properties.configuration.secrets[0].value = 'tampered' } }
         @{ Label = 'key vault reference'; Edit = { param($b) $b.properties.configuration.secrets[0].keyVaultUrl = 'https://example.invalid/s' } }
         @{ Label = 'other generation'; Edit = { param($b) $b.properties.configuration.secrets[0].name = 'verify-g6' } }
+        @{ Label = 'secret order'; Edit = { param($b) $s = $b.properties.configuration.secrets; $b.properties.configuration.secrets = @($s[1], $s[0]) + @($s | Select-Object -Skip 2) } }
         @{ Label = 'role tag'; Edit = { param($b) $b.tags.vliteHaRole = 'writer' } }
         @{ Label = 'deployment tag'; Edit = { param($b) $b.tags.vliteHaDeployment = 'other-ha' } }
+        @{ Label = 'production tag'; Edit = { param($b) $b.tags.vliteHaProduction = 'true' } }
+        @{ Label = 'storage tag'; Edit = { param($b) $b.tags.vliteHaStorage = 'qualified' } }
+        @{ Label = 'qualification tag'; Edit = { param($b) $b.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage' } }
         @{ Label = 'environment'; Edit = { param($b) $b.properties.managedEnvironmentId = "$environmentId-other" } }
+        @{ Label = 'workload profile'; Edit = { param($b) $b.properties.workloadProfileName = @{ name = 'x' } } }
         @{ Label = 'app name'; Edit = { param($b) $b.name = 'other-gateway' } }
+        @{ Label = 'ingress external'; Edit = { param($b) $b.properties.configuration.ingress.external = $false } }
+        @{ Label = 'ingress insecure'; Edit = { param($b) $b.properties.configuration.ingress.allowInsecure = $true } }
+        @{ Label = 'ingress extra key'; Edit = { param($b) $b.properties.configuration.ingress.clientCertificateMode = 'accept' } }
+        @{ Label = 'ingress port'; Edit = { param($b) $b.properties.configuration.ingress.targetPort = 9090 } }
+        @{ Label = 'ingress traffic'; Edit = { param($b) $b.properties.configuration.ingress.traffic = @(@{ revisionName = 'old'; weight = 100 }) } }
+        @{ Label = 'ingress port mapping'; Edit = { param($b) $b.properties.configuration.ingress.additionalPortMappings = @(@{ targetPort = 9000; external = $true }) } }
         @{ Label = 'projection path'; Edit = { param($b) $b.properties.template.volumes[0].secrets[0].path = 'other.json' } }
+        @{ Label = 'projection order'; Edit = { param($b) $s = $b.properties.template.volumes[0].secrets; $b.properties.template.volumes[0].secrets = @($s[1], $s[0]) + @($s | Select-Object -Skip 2) } }
+        @{ Label = 'projection extra key'; Edit = { param($b) $b.properties.template.volumes[0].secrets[0].mode = '0644' } }
         @{ Label = 'secret volume name'; Edit = { param($b) $b.properties.template.volumes[0].name = 'other-config' } }
         @{ Label = 'unplanned projection'; Edit = { param($b) $b.properties.template.volumes[0].secrets += @{ secretRef = 'admin-token'; path = 'admin' } } }
         @{ Label = 'second secret volume'; Edit = { param($b) $b.properties.template.volumes += @{ name = 'x'; storageType = 'Secret'; secrets = @() } } }
@@ -345,38 +366,82 @@ try {
         @{ Label = 'projection env order'; Edit = { param($b) $e = $b.properties.template.containers[0].env; $b.properties.template.containers[0].env = @($e[1], $e[0], $e[2], $e[3]) } }
         @{ Label = 'registry secret ref'; Edit = { param($b) $b.properties.configuration.registries = @(@{ passwordSecretRef = 'admin-token' }) } }
         @{ Label = 'unplanned mount'; Edit = { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/tmp/config' } } }
+        @{ Label = 'mount extra key'; Edit = { param($b) $b.properties.template.containers[0].volumeMounts[0].subPath = 'signing-key' } }
+        @{ Label = 'command'; Edit = { param($b) $b.properties.template.containers[0].command = @('/bin/sh', '-c') } }
+        @{ Label = 'args'; Edit = { param($b) $b.properties.template.containers[0].args = @('gateway', '--config', '/tmp/gateway.json') } }
+        @{ Label = 'extra arg'; Edit = { param($b) $b.properties.template.containers[0].args += '--insecure' } }
+        @{ Label = 'image'; Edit = { param($b) $b.properties.template.containers[0].image = '' } }
+        @{ Label = 'resources extra key'; Edit = { param($b) $b.properties.template.containers[0].resources.ephemeralStorage = '1Gi' } }
+        @{ Label = 'probe exec'; Edit = { param($b) $b.properties.template.containers[0].probes[0].exec = @{ command = @('cat', '/run/vlite/signing-key') } } }
+        @{ Label = 'probe header'; Edit = { param($b) $b.properties.template.containers[0].probes[1].httpGet.httpHeaders = @(@{ name = 'x'; value = 'y' }) } }
+        @{ Label = 'probe path'; Edit = { param($b) $b.properties.template.containers[0].probes[2].httpGet.path = '/run/vlite/signing-key' } }
+        @{ Label = 'missing probe'; Edit = { param($b) $b.properties.template.containers[0].probes = @($b.properties.template.containers[0].probes | Select-Object -Skip 1) } }
+        @{ Label = 'scale secret rule'; Edit = { param($b) $b.properties.template.scale.rules = @(@{ name = 'q'; custom = @{ type = 'azure-queue'; auth = @(@{ secretRef = 'gw-seed-g7'; triggerParameter = 'connection' }) } }) } }
+        @{ Label = 'scale extra key'; Edit = { param($b) $b.properties.template.scale.cooldownPeriod = 1 } }
+        @{ Label = 'scale bounds'; Edit = { param($b) $b.properties.template.scale.minReplicas = -1 } }
+        @{ Label = 'revision suffix'; Edit = { param($b) $b.properties.template.revisionSuffix = 'Bad--Suffix' } }
+        @{ Label = 'grace period'; Edit = { param($b) $b.properties.template.terminationGracePeriodSeconds = 'x' } }
+        @{ Label = 'init container'; Edit = { param($b) $b.properties.template.initContainers = @(@{ name = 'i'; image = 'x' }) } }
     )
     foreach ($case in $bodyCases) {
         $body = New-ApplyBody
         & $case.Edit $body
-        Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body $body -Observation $absent } 'secret_application_body_mismatch'
+        $factory = { $body }.GetNewClosure()
+        Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $factory -Observation $absent } 'secret_application_body_mismatch'
     }
+    # The factory must yield exactly one body; failures withhold the factory's message.
+    $twoBodies = { New-ApplyBody; New-ApplyBody }
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $twoBodies -Observation $absent } 'secret_application_body_mismatch'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory { } -Observation $absent } 'secret_application_body_mismatch'
+    $leakySecret = $apply.Secrets.Values | Select-Object -First 1
+    $failingFactory = { throw "factory failed with $leakySecret" }.GetNewClosure()
+    try {
+        Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $failingFactory -Observation $absent | Out-Null
+        throw 'A failing body factory must refuse.'
+    } catch {
+        Assert ("$_" -match 'secret_application_body_unavailable') "A failing body factory must refuse with body_unavailable; received $_"
+        Assert (-not "$_".Contains($leakySecret)) 'A failing body factory must not leak its message.'
+    }
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent } 'Body'
+
     $wrongTarget = @{} + $applyArgs; $wrongTarget.ResourceGroup = 'other-rg'
-    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -Body (New-ApplyBody) -Observation $absent } 'secret_application_target_mismatch'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -BodyFactory $countingFactory -Observation $absent } 'secret_application_target_mismatch'
     $wrongTarget = @{} + $applyArgs; $wrongTarget.SubscriptionId = 'other/sub'
-    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -Body (New-ApplyBody) -Observation $absent } 'secret_application_target_mismatch'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @wrongTarget -BodyFactory $countingFactory -Observation $absent } 'secret_application_target_mismatch'
     $rebound = New-VLiteHaSecretMaterializationPlan -State $applyState -Role 'Gateway'
     $rebound.binding.appName = 'other-gateway'; $rebound.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $rebound
     $reboundArgs = @{} + $applyArgs; $reboundArgs.Plan = $rebound
-    Assert-Throws { Invoke-VLiteHaSecretApplication @reboundArgs -Body (New-ApplyBody) -Observation $absent } 'secret_materialization_binding_mismatch'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @reboundArgs -BodyFactory $countingFactory -Observation $absent } 'secret_materialization_binding_mismatch'
+    Assert-FactoryNotInvoked 'A target or plan-binding refusal'
 
     # Existing app without the planned names: no proven no-read write primitive.
-    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation (New-TestSecretNameObservation $applyPlan @()) } 'secret_write_primitive_unproven.*direct secret-set paths read values.*returns the secret list'
-    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation (New-TestSecretNameObservation $applyPlan @('verify-g6')) } 'secret_write_primitive_unproven'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $countingFactory -Observation (New-TestSecretNameObservation $applyPlan @()) } 'secret_write_primitive_unproven.*direct secret-set paths read values.*returns the secret list'
+    Assert-Throws { Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $countingFactory -Observation (New-TestSecretNameObservation $applyPlan @('verify-g6')) } 'secret_write_primitive_unproven'
+    Assert-FactoryNotInvoked 'An existing-app observation'
 
-    # Every other observation stops with the resolver outcome.
+    # Every other observation stops with the resolver outcome, without building the body.
+    $mismatchedAbsent = New-TestSecretNameObservation $applyPlan @(); $mismatchedAbsent.statusCode = 404
+    $mismatchedAbsent.appName = 'other-gateway'
+    $incompleteAbsent = New-TestSecretNameObservation $applyPlan @(); $incompleteAbsent.statusCode = 404
+    $incompleteAbsent.complete = $false
+    $namedAbsent = New-TestSecretNameObservation $applyPlan @('verify-g7'); $namedAbsent.statusCode = 404
     foreach ($stop in @(
         @{ Observation = $null; Result = 'Unknown' }
+        @{ Observation = $mismatchedAbsent; Result = 'Unknown' }
+        @{ Observation = $incompleteAbsent; Result = 'Unknown' }
+        @{ Observation = $namedAbsent; Result = 'Unknown' }
         @{ Observation = (New-TestSecretNameObservation $applyPlan @($applyPlan.entries | ForEach-Object { $_.secretName })); Result = 'NamesPresent' }
         @{ Observation = (New-TestSecretNameObservation $applyPlan @('verify-g7')); Result = 'Indeterminate' }
         @{ Observation = (New-TestSecretNameObservation $applyPlan @('verify-g8')); Result = 'Conflict' }
     )) {
-        $outcome = Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $stop.Observation
+        $outcome = Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $countingFactory -Observation $stop.Observation
         Assert ($outcome.result -ceq $stop.Result -and $outcome.action -ceq 'Stop') "Observation $($stop.Result) must stop; received $($outcome.result)/$($outcome.action)."
+        Assert-FactoryNotInvoked "Observation $($stop.Result)"
     }
 
     # ACA ignored If-None-Match in the live ARM probe, so absence never authorizes a PUT.
-    $outcome = Invoke-VLiteHaSecretApplication @applyArgs -Body (New-ApplyBody) -Observation $absent
+    $outcome = Invoke-VLiteHaSecretApplication @applyArgs -BodyFactory $countingFactory -Observation $absent
+    Assert ($script:bodyFactoryCalls -eq 1) "An Absent observation must build the body exactly once; built $($script:bodyFactoryCalls)."
     Assert ($outcome.result -ceq 'Refused' -and $outcome.action -ceq 'Stop' -and $outcome.reason -ceq 'secret_write_primitive_unproven') "An absent app must be refused without a proven create-only operation; received $($outcome.result)/$($outcome.reason)."
     Assert ($outcome.planSha256 -ceq $applyPlan.planSha256) 'Outcome must bind the plan digest.'
     Assert-NoValues $outcome 'Refused outcome'
@@ -386,11 +451,31 @@ try {
         Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $rolePlan | Out-Null
         $roleSecrets = @{}
         foreach ($entry in $rolePlan.entries) { $roleSecrets[$entry.secretName] = $apply.Secrets[$entry.source] }
-        $roleBody = New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets $roleSecrets -Revision "g7-$($role.ToLower())-apply" -Role $role
+        $roleRevision = "g7-$($role.ToLower())-apply"
+        $roleFactory = { New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $roleRevision -Role $role }.GetNewClosure()
         $roleObservation = New-TestSecretNameObservation $rolePlan @(); $roleObservation.statusCode = 404
-        $roleOutcome = Invoke-VLiteHaSecretApplication -StateDirectory $apply.Directory -Plan $rolePlan -Body $roleBody `
-            -SubscriptionId 'test-sub' -ResourceGroup 'test-rg' -Observation $roleObservation
+        $roleArgs = @{
+            StateDirectory = $apply.Directory; Plan = $rolePlan; SubscriptionId = 'test-sub'; ResourceGroup = 'test-rg'
+            Observation = $roleObservation
+        }
+        $roleOutcome = Invoke-VLiteHaSecretApplication @roleArgs -BodyFactory $roleFactory
         Assert ($roleOutcome.result -ceq 'Refused' -and $roleOutcome.reason -ceq 'secret_write_primitive_unproven') "$role template must pass validation and fail closed at the write gate."
+        $roleCases = @(
+            { param($b) $b.properties.template.scale.rules = @(@{ name = 'q'; custom = @{ type = 'azure-queue'; auth = @(@{ secretRef = 'verify-g7'; triggerParameter = 'connection' }) } }) }
+            { param($b) $b.properties.configuration.ingress.external = $true }
+            { param($b) $b.properties.template.containers[0].args[0] = '/data/other.vlite' }
+        )
+        if ($role -ceq 'Writer') {
+            $roleCases += { param($b) $b.properties.template.scale.maxReplicas = 2 }
+            $roleCases += { param($b) ($b.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' }).mountOptions = 'uid=0,gid=0,file_mode=0777,dir_mode=0777' }
+            $roleCases += { param($b) $b.tags.vliteHaQualification = 'nonproduction-unqualified-writer-storage' }
+        }
+        foreach ($edit in $roleCases) {
+            $roleBody = & $roleFactory
+            & $edit $roleBody
+            $tampered = { $roleBody }.GetNewClosure()
+            Assert-Throws { Invoke-VLiteHaSecretApplication @roleArgs -BodyFactory $tampered } 'secret_application_body_mismatch'
+        }
     }
 
     # --- Not wired: the production gate and deployment remain untouched.

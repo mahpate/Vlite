@@ -2312,16 +2312,20 @@ ITEM-010/012/013/019 remain Partial or Blocked.
 **Implemented (`secret-application.ps1`, no transport, not referenced by `deploy.ps1`):**
 - **Observation:** `ConvertFrom-VLiteHaSecretNameArmResponse` and `Get-VLiteHaSecretNameObservation` accept a 404 only when `error.code` is exactly `ResourceNotFound`. They return a plan-bound, name-only absence envelope (`statusCode = 404`, complete, no names). Any other 404, such as `ResourceGroupNotFound`, an unparsable body or a code in a different case, throws `secret_observation_unavailable`.
 - **Resolver:** `Resolve-VLiteHaSecretMaterialization` maps that envelope to `Absent` / `app_absent` / `CreateSamePlan`. A 404 that carries names, or that is not complete, maps to `Unknown`.
-- **Safety gate:** `Invoke-VLiteHaSecretApplication` performs these checks before it refuses any write:
+- **Safety gate:** `Invoke-VLiteHaSecretApplication` takes a `-BodyFactory` scriptblock instead of a prebuilt body. It performs these checks, in order, before it refuses any write:
   - The plan digest and the current private state are valid.
   - The explicit target matches: the subscription and RG equal the `azure-ha/<sub>/<rg>/<deploymentId>` state path and the plan environment. Otherwise it throws `secret_application_target_mismatch`.
-  - The body is constrained to the HA app-template shape and bound to the plan. Otherwise it throws `secret_application_body_mismatch`. The checks are:
-    - app name, deployment and role tags, and environment;
-    - each secret entry has exactly the keys `{name, value}`, with the exact planned names and the plan SHA-256 of each value;
-    - one `vlite-config` Secret volume whose projection pairs equal the plan, with exact role-specific mounts and volumes;
-    - empty container environment, no init containers or extra configuration fields that could introduce another secret reference.
-  - The intent is journaled with identical bytes (`intent_unrecorded` and `materialization_conflict` are unchanged).
-- **Actuation:** there is no transport and no request construction. An `Absent` observation returns `Refused` / `secret_write_primitive_unproven` / `Stop`; an existing app throws `secret_write_primitive_unproven`, and every other observation stops. The pre-read/PUT route remains disabled because the live probe disproved its create-only assumption.
+  - The intent is journaled with identical bytes (`intent_unrecorded` and `materialization_conflict` are unchanged), and the observation resolves.
+  - Only an `Absent` resolution invokes the factory, exactly once. An existing app (`NotApplied`), `NamesPresent`, `Indeterminate`, `Conflict` and every `Unknown` (null, mismatched binding, incomplete or named 404) return or throw without building the secret-bearing body. A factory that fails throws `secret_application_body_unavailable` with its message withheld; one that yields zero or several objects throws `secret_application_body_mismatch`.
+  - The body must match the trusted `New-VLiteHaAppTemplate` output and be bound to the plan. Otherwise it throws `secret_application_body_mismatch`. The checks are:
+    - app name and environment; exactly the four template tags, with the plan deployment and role, `vliteHaProduction = false` and `vliteHaStorage = unqualified-azure-files` (the `deploy.ps1` `vliteHaQualification` tag is refused);
+    - secrets in plan order, each with exactly the keys `{name, value}`, the planned name and the plan SHA-256 of its value;
+    - one `vlite-config` Secret volume whose `{secretRef, path}` projections equal the plan in order, with exact role-specific mounts and volumes, including the writer Azure Files mount options;
+    - the template ingress (role-specific `external`, port 8080, `http`, no insecure access, no extra port mappings, no sticky sessions, latest-revision traffic only);
+    - the container: name, image, the exact `vlite-server` command and role argument vector, `{cpu, memory}` resources, the three template `/ready`/`/health` HTTP probes, and the four projection-witness environment entries;
+    - the revision suffix and grace period, and scale with only the template HTTP concurrency rule (none and a single replica for the writer), so no custom scale rule can carry a `secretRef`;
+    - no init containers or extra configuration fields that could introduce another secret reference.
+- **Actuation:** there is no transport. A validated `Absent` body returns `Refused` / `secret_write_primitive_unproven` / `Stop`; an existing app throws `secret_write_primitive_unproven`, and every other observation stops. The pre-read/PUT route remains disabled because the live probe disproved its create-only assumption.
 - **Disclosure:** the gate does not serialize, log, persist or return the body or secret values. Its refusal outcome carries only the result, reason, action and plan digest. No result is success-shaped (`Applied`, `Verified` or `Qualified`).
 - **Recovery:** fresh name observations continue to resolve `Absent`, `NamesPresent`, `Indeterminate`, `Conflict` or `Unknown`, but none authorizes a write. Names-only evidence is never verification.
 
@@ -2329,11 +2333,11 @@ ITEM-010/012/013/019 remain Partial or Blocked.
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/secret-materialization.test.ps1`, which adds:
   - the 404 resolver cases;
   - no actuation without an intent;
-  - body-tamper cases, 2 target mismatches and a rebound plan;
+  - body-tamper cases, 2 target mismatches and a rebound plan; the template-alignment cases (tags, ingress, command, arguments, probes, scale rules, order, writer mount options) were accepted by the previous validator and are now refused;
   - an existing app refused with `secret_write_primitive_unproven`;
-  - each non-absent observation stops;
-  - an absent app is refused because the tested ACA API ignores `If-None-Match`;
-  - valid Gateway, Writer and Reader template shapes pass validation and are refused at the write gate;
+  - each non-absent observation stops; a counting factory proves that no unjournaled, mismatched-target, existing-app, `NamesPresent`, `Indeterminate`, `Conflict` or `Unknown` outcome invokes the body factory (RED: `-BodyFactory` did not exist);
+  - an absent app invokes the factory exactly once, validates the body, and is refused because the tested ACA API ignores `If-None-Match`; failing or multi-object factories are refused without leaking values;
+  - valid Gateway, Writer and Reader template shapes pass validation and are refused at the write gate, and role-specific tampering is refused;
   - static checks: no Azure CLI or REST calls, no `HttpClient`, no secret-read calls, and not referenced by `deploy.ps1`;
   - `Assert-VLiteHaQualification` still refuses.
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/secret-observation.test.ps1`: the exact `ResourceNotFound` absence envelope and refusal of other 404 bodies.
