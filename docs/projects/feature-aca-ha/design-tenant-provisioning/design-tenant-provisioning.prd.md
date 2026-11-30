@@ -2316,7 +2316,7 @@ ITEM-010/012/013/019 remain Partial or Blocked.
   - The plan digest and the current private state are valid.
   - The explicit target matches: the subscription and RG equal the `azure-ha/<sub>/<rg>/<deploymentId>` state path and the plan environment. Otherwise it throws `secret_application_target_mismatch`.
   - The intent is journaled with identical bytes (`intent_unrecorded` and `materialization_conflict` are unchanged), and the observation resolves.
-  - Only an `Absent` resolution invokes the factory, exactly once. An existing app (`NotApplied`), `NamesPresent`, `Indeterminate`, `Conflict` and every `Unknown` (null, mismatched binding, incomplete or named 404) return or throw without building the secret-bearing body. A factory that fails throws `secret_application_body_unavailable` with its message withheld; one that yields zero or several objects throws `secret_application_body_mismatch`.
+  - Only an `Absent` resolution invokes the factory, exactly once. An existing app (`NotApplied`), `NamesPresent`, `Indeterminate`, `Conflict` and every `Unknown` (null, mismatched binding, incomplete or named 404) return or throw without building the secret-bearing body. Terminating and non-terminating factory errors are captured and fail with `secret_application_body_unavailable` without exposing their message on output/error streams; one that yields zero or several objects throws `secret_application_body_mismatch`.
   - The body must match the trusted `New-VLiteHaAppTemplate` output and be bound to the plan. Otherwise it throws `secret_application_body_mismatch`. The checks are:
     - app name and environment; exactly the four template tags, with the plan deployment and role, `vliteHaProduction = false` and `vliteHaStorage = unqualified-azure-files` (the `deploy.ps1` `vliteHaQualification` tag is refused);
     - secrets in plan order, each with exactly the keys `{name, value}`, the planned name and the plan SHA-256 of its value;
@@ -2336,7 +2336,7 @@ ITEM-010/012/013/019 remain Partial or Blocked.
   - body-tamper cases, 2 target mismatches and a rebound plan; the template-alignment cases (tags, ingress, command, arguments, probes, scale rules, order, writer mount options) were accepted by the previous validator and are now refused;
   - an existing app refused with `secret_write_primitive_unproven`;
   - each non-absent observation stops; a counting factory proves that no unjournaled, mismatched-target, existing-app, `NamesPresent`, `Indeterminate`, `Conflict` or `Unknown` outcome invokes the body factory (RED: `-BodyFactory` did not exist);
-  - an absent app invokes the factory exactly once, validates the body, and is refused because the tested ACA API ignores `If-None-Match`; failing or multi-object factories are refused without leaking values;
+  - an absent app invokes the factory exactly once, validates the body, and is refused because the tested ACA API ignores `If-None-Match`; terminating failures, default-preference `Write-Error`, and `Write-Error` after lowering its preference are refused without exposing the message on output/error streams, and multi-object factories are refused;
   - valid Gateway, Writer and Reader template shapes pass validation and are refused at the write gate, and role-specific tampering is refused;
   - static checks: no Azure CLI or REST calls, no `HttpClient`, no secret-read calls, and not referenced by `deploy.ps1`;
   - `Assert-VLiteHaQualification` still refuses.
