@@ -233,6 +233,31 @@ pub(super) fn resolve(
             })
     };
     let (profile_bytes, scaling_bytes) = (retained(reader_profile)?, retained(scaling_rule)?);
+    // The store-bound archive record first: it reads no retained content,
+    // so a tenant whose storage authority is absent, foreign or unbound is
+    // named as such even while every other evidence source is missing.
+    let archive = archive.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "reader_archive_unavailable",
+            "the tenant's writer archive is not known, so the reader's storage targets cannot be bound",
+        )
+    })?;
+    if archive.tenant_id != *tenant_id {
+        return Err(archive_mismatch());
+    }
+    if archive.writer_identities.is_empty()
+        || !archive.writer_identities.iter().all(Identity::valid)
+    {
+        return Err(conflict(
+            "reader_identity_unanchored",
+            "the tenant's writer identities are not known as user-assigned identities, so the reader identity cannot be shown distinct",
+        ));
+    }
+    let bound = archive
+        .control_projection
+        .as_ref()
+        .ok_or_else(projection_unbound)?;
     // Approval before interpretation: unapproved content is not read.
     let approval = approval.ok_or_else(|| {
         ApiError::new(
@@ -261,28 +286,6 @@ pub(super) fn resolve(
             "the tenant's writer apps are not known as container app resource IDs, so the reader app cannot be shown distinct",
         ));
     }
-    let archive = archive.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "reader_archive_unavailable",
-            "the tenant's writer archive is not known, so the reader's storage targets cannot be bound",
-        )
-    })?;
-    if archive.tenant_id != *tenant_id {
-        return Err(archive_mismatch());
-    }
-    if archive.writer_identities.is_empty()
-        || !archive.writer_identities.iter().all(Identity::valid)
-    {
-        return Err(conflict(
-            "reader_identity_unanchored",
-            "the tenant's writer identities are not known as user-assigned identities, so the reader identity cannot be shown distinct",
-        ));
-    }
-    let bound = archive
-        .control_projection
-        .as_ref()
-        .ok_or_else(projection_unbound)?;
 
     let scaling: ScalingDoc = document(
         scaling_bytes,
@@ -2128,6 +2131,42 @@ mod tests {
             "reader_approval_unavailable",
         );
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// The trusted record holds no retained content, so it is checked
+    /// before the approval: a production caller with only the store-bound
+    /// archive consumes it, and an absent, foreign, unanchored or
+    /// projection-free record is never masked by the missing approval.
+    /// Unapproved retained content is still not interpreted.
+    #[test]
+    fn the_store_record_is_checked_before_the_missing_approval() {
+        let case = base();
+        let without = |archive: Option<&Archive>| resolve(&case.loaded(), &[], archive, None);
+        refused(without(None), "reader_archive_unavailable");
+        let foreign = Archive {
+            tenant_id: "fedcba9876543210fedcba9876543210".into(),
+            ..archive()
+        };
+        refused(without(Some(&foreign)), "reader_archive_mismatch");
+        let unanchored = Archive {
+            writer_identities: Vec::new(),
+            ..archive()
+        };
+        refused(without(Some(&unanchored)), "reader_identity_unanchored");
+        let unbound = Archive {
+            control_projection: None,
+            ..archive()
+        };
+        refused(without(Some(&unbound)), "reader_projection_unbound");
+        refused(without(Some(&archive())), "reader_approval_unavailable");
+        let garbage = Case {
+            profile: b"not a reader profile".to_vec(),
+            ..base()
+        };
+        refused(
+            resolve(&garbage.loaded(), &[], Some(&archive()), None),
+            "reader_approval_unavailable",
+        );
     }
 
     #[test]

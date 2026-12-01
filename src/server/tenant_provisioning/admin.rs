@@ -1378,6 +1378,7 @@ pub(super) fn work(
         adapter,
         operation,
         attempt,
+        now,
     )
     .map_err(|mut error| {
         error.message = format!("{}{}", error.message, first(&recovered));
@@ -4163,6 +4164,16 @@ mod tests {
         assert_eq!(target["operation_id"], bound.as_str());
         assert_eq!(target["generation"], 1);
         assert_eq!(target["account"], "contosoarchive");
+        // The control projection is the same record's, never caller-supplied.
+        assert_eq!(
+            target["control_projection"],
+            json!({
+                "account": "contosoarchive",
+                "container": "control-projection",
+                "coordination_container": "control-coordination",
+                "prefix": "tenants/contoso/",
+            })
+        );
         assert!(is_hex(target["tenant_id"].as_str().unwrap(), 32));
         assert_eq!(read(&deployments, DEPLOYMENT).unwrap(), view);
         assert_eq!(
@@ -4194,6 +4205,14 @@ mod tests {
             &["archive-target", "--aca-job", JOB],
             &["archive-target", "--operation", &bound],
             &["archive-target", "--deployment"],
+            // No caller file names or overrides the projection.
+            &[
+                "archive-target",
+                "--deployment",
+                DEPLOYMENT,
+                "--control-projection",
+                "x",
+            ],
         ] {
             let error = tenant_deployment_command(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");

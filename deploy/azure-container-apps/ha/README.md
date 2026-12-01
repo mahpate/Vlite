@@ -129,8 +129,18 @@ record before rollout checks. Every archive-target secret (`archive-target-gN`,
 store binding, not from `ArchiveTarget`. The reader copy must name exactly the
 bound location under the reader identity, never a writer identity. This lookup
 does not bypass the qualification gate or apply a secret-materialization plan.
-Readers still use the shared `ControlTarget` rather than a tenant control
-projection.
+With `EnableReaders`, the reader control target (`reader-control-target-gN`)
+is rendered from that same record's `control_projection` under the reader
+identity, not from `ControlTarget`. The projection must be bound
+(`secret_materialization_archive_projection_unbound`), in `StorageAccount`,
+and share no container with `ControlTarget`
+(`secret_materialization_archive_projection_mismatch`). A malformed one is
+`secret_materialization_archive_unverified`, and a moved one is restart drift.
+Its containers must already exist. Deployment grants no role on them and does
+not publish or check the reader control object (`ControlObject`) in them.
+Writers and the gateway keep `ControlTarget`, and a writer-only deployment
+does not require a projection. State recorded before the store reported a
+projection is refused as drift.
 
 `IsolatedReaderPins` is an optional Boolean in `-Config` or an explicit
 `-IsolatedReaderPins` switch. It requires `EnableReaders` and adds

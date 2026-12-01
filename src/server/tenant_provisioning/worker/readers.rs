@@ -12,7 +12,8 @@
 //! 2. only a present fleet is run here (`profile_unsupported`);
 //! 3. the tenant's create-time writer archive binding is reloaded and
 //!    verified ([`archive_target::for_tenant`]), then the retained reader
-//!    inputs resolve ([`reader_inputs::resolve`]) against that archive and
+//!    inputs resolve ([`reader_inputs::resolve`]) against that archive
+//!    (tenant, writer identities and bound control projection first) and
 //!    the trusted caller's [`Evidence`]: its approval and writer apps
 //!    (never request fields);
 //! 4. [`aca::preflight`] with the qualification, quota and budget proofs;
@@ -74,9 +75,13 @@
 //! flight) is not covered. A source error
 //! after the change publishes
 //! nothing and leaves the change claimed. Success is only a sealed
-//! `succeeded` outcome. No production caller can supply [`Evidence`]: the
-//! proofs it carries have only test constructors and no production
-//! observation source exists.
+//! `succeeded` outcome. Production ([`work`]) runs this same composition
+//! with [`Evidence::none`]: the tenant's store-bound archive record, its
+//! deployment link and its control projection are reread and checked
+//! (step 3), and then the missing approval refuses
+//! `reader_approval_unavailable` before the claim. No production caller can
+//! supply any other [`Evidence`]: the proofs it carries have only test
+//! constructors and no production observation source exists.
 use super::*;
 use crate::server::tenant_provisioning::archive_target;
 use crate::server::tenant_provisioning::reader_inputs::{self, Approval};
@@ -86,8 +91,8 @@ use crate::server::tenant_provisioning::reader_inputs::{self, Approval};
 /// missing part refuses before the claim. The tenant's writer archive is
 /// not part of it: it is always reloaded from the tenant's create-time
 /// binding ([`archive_target::for_tenant`]), never supplied by a caller.
-/// No production source exists for the rest yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// No production source exists for the rest yet: production runs with
+/// [`Evidence::none`].
 pub(in crate::server::tenant_provisioning) struct Evidence {
     /// The tenant's writer container apps.
     pub(in crate::server::tenant_provisioning) writer_apps: Vec<String>,
@@ -98,6 +103,20 @@ pub(in crate::server::tenant_provisioning) struct Evidence {
     /// only after the app's create or update took effect and was read
     /// back, immediately before its eligibility proof; never earlier.
     pub(in crate::server::tenant_provisioning) observe: Option<Observer>,
+}
+
+impl Evidence {
+    /// What production holds: no approval, writer apps, pin scope or
+    /// observation source. The store-bound archive is still reloaded and
+    /// checked, then the missing approval refuses before the claim.
+    pub(super) fn none() -> Self {
+        Self {
+            writer_apps: Vec::new(),
+            approval: None,
+            scope: None,
+            observe: None,
+        }
+    }
 }
 
 /// A fresh fleet and writer-authority observation source; see
@@ -162,32 +181,6 @@ fn startable(
     Ok(journal.attempt.as_deref() == Some(attempt))
 }
 
-/// [`work`]'s reader path: the tenant's bound writer archive is reloaded
-/// and verified ([`archive_target::for_tenant`]), and then, with no other
-/// trusted evidence, a change that passes the shared gates refuses before
-/// the claim.
-pub(super) fn refuse(
-    objects: &Objects,
-    ops: &Operations,
-    loaded: &Loaded,
-    attempt: &str,
-) -> Result<(), (Outcome, ApiError)> {
-    let held = startable(objects, ops, loaded, attempt)?;
-    archive_target::for_tenant(ops, &loaded.intent.tenant_id).map_err(blocked)?;
-    Err(blocked(evidence_unavailable(held)))
-}
-
-fn evidence_unavailable(held: bool) -> ApiError {
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "reader_evidence_unavailable",
-        format!(
-            "the tenant's bound writer archive is verified, but no trusted reader evidence (approval, writer apps, pin scope, fleet observation) is available; {}",
-            unclaimed(held)
-        ),
-    )
-}
-
 /// One attempt on the named reader change `operation` with the caller's
 /// `evidence`. An error means no operation was selected (an unknown ID or
 /// an unreadable record): nothing was claimed or dispatched.
@@ -224,8 +217,12 @@ pub(in crate::server::tenant_provisioning) fn work_readers(
     })
 }
 
+/// The composition itself, shared by [`work`] (production, with
+/// [`Evidence::none`]) and [`work_readers`]: the tenant's archive is always
+/// the store-bound record [`archive_target::for_tenant`] rereads, and the
+/// retained inputs resolve against it and `evidence`.
 #[allow(clippy::too_many_arguments)]
-fn run(
+pub(super) fn run(
     objects: &Objects,
     ops: &Operations,
     proofs: &Proofs,
@@ -244,7 +241,10 @@ fn run(
         Some(&archive),
         evidence.approval.as_ref(),
     )
-    .map_err(blocked)?;
+    .map_err(|mut error| {
+        error.message = format!("{}; {}", error.message, unclaimed(held));
+        blocked(error)
+    })?;
     let materialization = reader_inputs::Materialization::of(ops, &intent.operation_id, &resolved);
     let endpoint = resolved.endpoint;
     let bodies = resolved.profile.bodies().clone();
@@ -817,14 +817,27 @@ mod tests {
         let (calls, before) = (arm.calls(), state(&w, &reader.id));
         // Never auto-selected, so it cannot starve a create.
         assert!(w.work(&full(), &arm, None, ATTEMPT).unwrap().is_none());
-        // Named, even with every preflight proof, it has no reader evidence.
+        // Named, even with every preflight proof, production runs the same
+        // gates with only the tenant's store-bound archive: it checks that
+        // record, then has no controller approval (before any preflight).
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        assert_eq!(
+            done.error.as_ref().unwrap().status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            done.error
+                .as_ref()
+                .unwrap()
+                .message
+                .ends_with("; nothing was claimed")
+        );
         let done = w
             .work(&Proofs::default(), &arm, Some(&reader.id), ATTEMPT)
             .unwrap()
             .unwrap();
-        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
     }
 
@@ -878,11 +891,12 @@ mod tests {
         assert!(adapted.borrow().is_empty());
         assert!(log.borrow().is_empty());
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
-        // The exact record restored, production reaches its evidence gate.
+        // The exact record restored, production consumes it and stops at
+        // its first absent evidence, the approval.
         w.memory.delete(&name).unwrap();
         w.memory.put(&name, &bound, Cond::Create).unwrap();
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
     }
 
     #[test]
@@ -932,11 +946,12 @@ mod tests {
         assert!(adapted.borrow().is_empty());
         assert!(log.borrow().is_empty());
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
-        // The exact link restored, production reaches its evidence gate.
+        // The exact link restored, production consumes the record and stops
+        // at its first absent evidence, the approval.
         w.memory.delete(&name).unwrap();
         w.memory.put(&name, &linked, Cond::Create).unwrap();
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
     }
 
     /// The reader's control target is the tenant's record-bound control
@@ -975,10 +990,10 @@ mod tests {
                 &adapted,
             );
             refused(&done, Outcome::Blocked, "reader_projection_mismatch");
-            // Production verifies the same record, then stops at its
-            // evidence gate.
+            // Production verifies the same record, then, with no approval,
+            // never interprets the unapproved profile.
             let done = w.attempt(&full(), &arm, Some(&reader.id));
-            refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+            refused(&done, Outcome::Blocked, "reader_approval_unavailable");
             assert!(adapted.borrow().is_empty());
             assert!(log.borrow().is_empty());
             assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
@@ -1562,7 +1577,7 @@ mod tests {
             .work(&full(), &arm, Some(&reader.id), ATTEMPT)
             .unwrap()
             .unwrap();
-        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
         no_new_claim(&done);
         let mut evidence = reader.evidence(observer(&arm, &log));
         evidence.observe = None;

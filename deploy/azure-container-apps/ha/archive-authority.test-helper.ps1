@@ -17,6 +17,11 @@ Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'response.json')
         account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
         prefix = 'test/tenant/'
         writer_identities = @([ordered]@{ client_id = 'test-writer-client'; resource_id = '/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-writer' })
+        # The same record's reader control projection: isolated containers, never the archive's.
+        control_projection = [ordered]@{
+            account = 'teststorage'; container = 'test-reader-control'
+            coordination_container = 'test-reader-control-coordination'; prefix = 'test/tenant/'
+        }
     }
     $handle = @{
         Dir = $stubDir

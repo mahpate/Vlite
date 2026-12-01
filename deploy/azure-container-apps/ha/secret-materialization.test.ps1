@@ -226,6 +226,7 @@ try {
     function Set-ArchiveEdit([scriptblock]$Edit) {
         $binding = [ordered]@{} + $archive.Binding
         $binding.writer_identities = @($archive.Binding.writer_identities | ForEach-Object { [ordered]@{} + $_ })
+        $binding.control_projection = [ordered]@{} + $archive.Binding.control_projection
         & $Edit $binding
         Set-TestArchiveResponse $archive $binding
     }
@@ -234,11 +235,26 @@ try {
         { param($b) $b.operation_id = 'D' * 32 }, { param($b) $b.tenant_id = 'T' * 32 },
         { param($b) $b.request_digest = 'c' * 63 }, { param($b) $b.generation = '1' },
         { param($b) $b.writer_identities = @() }, { param($b) $b.endpoint = 'https://example.invalid' },
-        { param($b) $b.Remove('prefix') }
+        { param($b) $b.Remove('prefix') },
+        # The record's control projection is exact: present (null when unbound), exactly its four
+        # keys, a valid location, and never one of the archive's containers.
+        { param($b) $b.Remove('control_projection') }, { param($b) $b.control_projection = 'test-reader-control' },
+        { param($b) $b.control_projection.endpoint = 'https://example.invalid' },
+        { param($b) $b.control_projection.Remove('coordination_container') },
+        { param($b) $b.control_projection.Remove('prefix') }, { param($b) $b.control_projection.container = '' },
+        { param($b) $b.control_projection.coordination_container = '' },
+        { param($b) $b.control_projection.container = 'test-data' },
+        { param($b) $b.control_projection.coordination_container = 'test-coordination' }
     )) {
         Set-ArchiveEdit $edit
         Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
     }
+    # A writer does not consume the projection: a create that bound none still resolves for writers,
+    # and an unbound coordination container is explicit null.
+    Set-ArchiveEdit { param($b) $b.control_projection = $null }
+    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs | Out-Null
+    Set-ArchiveEdit { param($b) $b.control_projection.coordination_container = $null }
+    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs | Out-Null
     Set-Content -LiteralPath (Join-Path $archive.Dir 'response.json') -Value 'not json'
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
 

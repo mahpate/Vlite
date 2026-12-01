@@ -311,11 +311,26 @@ function Get-VLiteHaDeploymentArchiveBinding([hashtable]$Config, $WriterIdentity
         throw 'secret_materialization_archive_identity_mismatch: the writer identity is not a bound writer identity of the store archive binding.'
     }
     $target = New-VLiteHaBoundArchiveTarget $binding $WriterIdentity.clientId
+    # Readers take their control target only from the same record's control projection, never the
+    # operator ControlTarget: it must be bound, in the approved account, and isolated from the
+    # control-plane store's containers (the reader identity never reads the operation store).
+    $projection = $binding.control_projection
+    if ($Config.EnableReaders) {
+        if ($null -eq $projection) {
+            throw 'secret_materialization_archive_projection_unbound: the store record for this deployment binds no reader control projection; readers are refused.'
+        }
+        $shared = @($Config.ControlTarget.container, $Config.ControlTarget.coordination_container)
+        if ($projection.account -cne $Config.StorageAccount -or @(@($projection.container, $projection.coordination_container) |
+            Where-Object { $null -ne $_ -and $_ -cin $shared }).Count) {
+            throw 'secret_materialization_archive_projection_mismatch: the store-bound reader control projection is outside the approved storage account or shares the control-plane store containers; contents are withheld.'
+        }
+    }
     @{ binding = $binding; record = $store.record; target = $target }
 }
 
-# The store-bound archive location under one app identity's managed-identity client; every archive-target
-# secret (writer and reader) is derived from it, never from the operator ArchiveTarget.
+# A store-bound location (the archive, or its reader control projection) under one app identity's
+# managed-identity client; every archive-target secret (writer and reader) and the reader control
+# target are derived from it, never from the operator ArchiveTarget or ControlTarget.
 function New-VLiteHaBoundArchiveTarget($Binding, [string]$ClientId) {
     $target = @{ account = $Binding.account; container = $Binding.container }
     if ($null -ne $Binding.coordination_container) { $target.coordination_container = $Binding.coordination_container }
@@ -542,8 +557,13 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         throw 'Control/archive target client IDs do not match the explicitly assigned identities.'
     }
     $archiveBinding = Get-VLiteHaDeploymentArchiveBinding $Config $identities.writer
-    foreach ($container in @($Config.ControlTarget.container, $Config.ControlTarget.coordination_container,
-        $Config.ArchiveTarget.container, $Config.ArchiveTarget.coordination_container) | Select-Object -Unique) {
+    $containers = @($Config.ControlTarget.container, $Config.ControlTarget.coordination_container,
+        $Config.ArchiveTarget.container, $Config.ArchiveTarget.coordination_container)
+    if ($Config.EnableReaders) {
+        $containers += @($archiveBinding.binding.control_projection.container,
+            $archiveBinding.binding.control_projection.coordination_container) | Where-Object { $null -ne $_ }
+    }
+    foreach ($container in $containers | Select-Object -Unique) {
         $found = Invoke-VLiteAz @('storage', 'container', 'show', '--account-name', $Config.StorageAccount,
             '--name', $container, '--auth-mode', 'login', '--subscription', $Config.SubscriptionId)
         if ($found.name -ne $container) { throw 'Approved Blob container could not be verified.' }
@@ -639,8 +659,12 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
             $backendConfig = $Config.Clone()
             $backendConfig.Audience = $Config["${role}Audience"]
             $files["$role-trust-$g"] = New-VLiteHaTrustConfig -Config $backendConfig
-            $target = $Config.ControlTarget.Clone()
-            $target.client_id = $identities[$role].clientId
+            if ($role -eq 'reader') {
+                $target = New-VLiteHaBoundArchiveTarget $archiveBinding.binding.control_projection $identities.reader.clientId
+            } else {
+                $target = $Config.ControlTarget.Clone()
+                $target.client_id = $identities[$role].clientId
+            }
             $files["$role-control-target-$g"] = $target
             $files["$role-archive-target-$g"] = New-VLiteHaBoundArchiveTarget $archiveBinding.binding $identities[$role].clientId
         }

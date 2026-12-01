@@ -2209,9 +2209,50 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Still open (exact contracts).**
   - No production projection `Publisher` or store writes the record's control projection. The record only names the location, and nothing proves that it exists, is fresh or is readable.
   - Reader `Evidence` (approval, writer apps, `PinScope`, fleet observer) has no production source.
-  - HA deploy readers still read the shared `ControlTarget` (`reader-control-target-gN`), not the tenant projection. `writer_secret` (and so `tenant-deployment archive-target`) does not render `control_projection`.
+  - HA deploy readers still read the shared `ControlTarget` (`reader-control-target-gN`), not the tenant projection. `writer_secret` (and so `tenant-deployment archive-target`) does not render `control_projection`. (Superseded: both are done; see the next section.)
   - The reader materialization plan does not bind the archive authority. Only the writer plan does.
   - Qualification still refuses (`qualification_missing` and every other unrelated gate unchanged). Reader routing remains writer-only. This is one wired consumer, not HA qualification. No Azure call, resource or secret was added.
+
+### Store-bound reader control projection: CLI, HA deploy and production reader composition (offline, 2026-12-02; agent implementation decisions under the approved design)
+
+- **Store read (Rust).** `archive_target::writer_secret`, which backs `tenant-deployment archive-target --deployment <id>`, now emits `control_projection` from the same verified record. The value is `{account, container, coordination_container, prefix}`, with `coordination_container` an explicit `null` when unbound, or `null` when the create bound no projection. The key is always present. The CLI accepts no projection flag (`--control-projection` is refused `invalid_arguments`), so no caller file or argument can supply it. A writer whose create bound no projection still resolves, which keeps writer compatibility.
+- **Parser (PowerShell).** `Get-VLiteHaStoreArchiveBinding` requires the exact key set including `control_projection`. A non-null projection must have exactly its four keys, non-empty `account`/`container`/`prefix` strings, a null or non-empty `coordination_container`, and must not reuse either archive container in the archive's account. Anything else is refused `secret_materialization_archive_unverified`. `bindingSha256` covers the whole response, so a moved projection is restart drift.
+- **HA deploy consumer.** With `EnableReaders`, `Get-VLiteHaDeploymentArchiveBinding` runs before the qualification gate, any local state or any mutation. It refuses:
+  - `secret_materialization_archive_projection_unbound` when the record binds no projection;
+  - `secret_materialization_archive_projection_mismatch` when the projection is outside `StorageAccount` or shares a container with the operator `ControlTarget`.
+
+  Both rules are agent decisions. The control-plane operation store stays separate, so the reader identity never needs the operation store. The projection containers join the existing `storage container show` checks. `reader-control-target-gN` is now `New-VLiteHaBoundArchiveTarget` over the projection under the reader identity. The writer `writer-control-target-gN` and the gateway `control-target-gN` keep the operator `ControlTarget`. A writer-only deploy neither requires nor inspects the projection.
+
+  On restart:
+  - a moved projection is refused `secret_materialization_archive_drift`;
+  - a since-unbound one is refused `_projection_unbound`;
+  - retained reader control material naming the shared control-plane target is refused as immutable.
+
+  Existing private state recorded before the response carried `control_projection` hashes differently and is refused as drift. No migration exists; no qualified HA deployment exists.
+- **Production reader composition (Rust).** `worker::work` (CLI `tenant-deployment work` → `admin::work`) now dispatches `SetReaders` to the same `readers::run` composition as the tests, with `readers::Evidence::none()`. `readers::refuse` and `reader_evidence_unavailable` were removed. Earlier sections that mention them describe the state before this slice. The production chain is: `run` → held/claim gates → `startable` → `archive_target::for_tenant` (record, create, deployment link and projection) → `reader_inputs::resolve`.
+
+  `resolve` now checks the store-bound archive and projection before approval, in this order:
+  1. the archive is present (`reader_archive_unavailable`);
+  2. the tenant matches (`reader_archive_mismatch`);
+  3. the writer identities are anchored (`reader_identity_unanchored`);
+  4. the projection is bound (`reader_projection_unbound`).
+
+  Only then does `resolve` refuse the missing approval, `reader_approval_unavailable` (503, ending `; nothing was claimed` or noting the existing claim stands). So the store-bound storage portion is consumed in production, while approval, writer apps, `PinScope` and the fleet observer remain explicitly unavailable. `work()` takes the caller's `now`. Writer creates are unchanged and still refuse `qualification_missing`.
+- **Tests (written first).** The Rust red run had 9 `tenant_provisioning::` failures; the green run passed all 606. The PowerShell suites failed before the parser accepted the key. Against the old `deploy.ps1`, `ha/test.ps1` failed on the unbound-projection refusal.
+  - *Rust.* New `reader_inputs::tests::the_store_record_is_checked_before_the_missing_approval`. Updated tests:
+    - `archive_target::tests::{the_writer_secret_view_resolves_by_deployment_after_a_restart, the_reader_consumer_rereads_the_record_bound_projection_after_a_restart, the_reader_consumer_requires_a_linked_create_with_a_bound_projection}` (exact restart view, projection equal to the record, explicit `null` when unbound);
+    - `readers::tests::{production_work_refuses_a_named_reader_change_before_the_claim, a_reader_change_uses_only_the_tenant_s_store_bound_archive, a_reader_change_refuses_a_lost_tampered_or_rebound_deployment_link, a_reader_control_target_comes_only_from_the_tenant_s_record}`, covering tenant/generation mismatch, tampered or removed record or link, restart reread and moved projection on the production path;
+    - the `worker::tests` gate-order cases;
+    - `admin::tests::cli_archive_target_resolves_the_store_linked_deployment` (projection output; `--control-projection` refused `invalid_arguments`).
+  - *PowerShell, `secret-materialization.test.ps1`.* Missing key, scalar, extra or missing projection keys, empty values and archive-sharing containers are refused. A null projection or null coordination container resolves for writers.
+  - *PowerShell, `ha/test.ps1`.* Exact reader, writer and gateway `control-target-g7` bytes. Unbound, malformed, archive-sharing, foreign-account and control-store-sharing projections are refused with no mutation or state. A writer-only deploy accepts an unbound projection. Restart cases `projection-moved`, `projection-unbound` and `reader-control-tampered`.
+- **Still open (exact external contracts).**
+  - *Reader evidence.* No production source for reader approval, writer apps, `PinScope` or the fleet observer. Production `SetReaders` refuses `reader_approval_unavailable` after the store checks; no reader change is claimed or applied.
+  - *Projection contents.* No projection `Publisher` writes the reader control object. Nothing proves that the object exists, is fresh or is readable. Deploy only verifies that the containers exist. The reader control object name stays the fixed `ControlObject`.
+  - *Reader access.* No role operation was added. Reader-identity access to the projection containers must be granted and qualified separately.
+  - *Archive authority.* The reader materialization plan does not bind the archive authority. The deployment ID is declared by the authenticated admin create, not attested by ARM.
+  - *Qualification.* Qualification, quota and budget proofs are absent: writer creates refuse `qualification_missing`, HA deploy refuses at `Assert-VLiteHaQualification`, and routing stays writer-only.
+  - No Azure call, resource, role or secret was added.
 
 ### Offline continuation: exact writer/reader intent and dashboard status (2026-11-26)
 

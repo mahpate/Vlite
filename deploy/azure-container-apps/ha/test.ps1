@@ -83,6 +83,7 @@ $config.ArchiveAuthority = $archive.Authority
 function Set-ArchiveEdit([scriptblock]$Edit) {
     $binding = [ordered]@{} + $archive.Binding
     $binding.writer_identities = @($archive.Binding.writer_identities | ForEach-Object { [ordered]@{} + $_ })
+    $binding.control_projection = [ordered]@{} + $archive.Binding.control_projection
     & $Edit $binding
     Set-TestArchiveResponse $archive $binding
 }
@@ -889,7 +890,9 @@ function Reset-Mock([switch]$FreshWriter) {
             @{ id = $a[3]; clientId = "test-$role-client"; principalId = "test-$role-principal" }
         }
     }
-    foreach ($container in @('test-control', 'test-control-coordination', 'test-data', 'test-coordination')) {
+    # The record's reader control projection containers (and a moved one, for the restart drift case).
+    foreach ($container in @('test-control', 'test-control-coordination', 'test-data', 'test-coordination',
+        'test-reader-control', 'test-reader-control-coordination', 'test-reader-control-moved')) {
         Add-Az @('storage', 'container', 'show', '--account-name', 'teststorage', '--name', $container,
             '--auth-mode', 'login', '--subscription', 'test-sub') { param($a) @{ name = $a[6] } }
     }
@@ -1036,6 +1039,18 @@ try {
     foreach ($key in @('account', 'container', 'coordination_container', 'prefix')) {
         $archiveRefusals += @{ Edit = [scriptblock]::Create("param(`$b) `$b.$key = 'other'"); Error = 'secret_materialization_archive_mismatch' }
     }
+    # Readers take their control target only from the same record's projection: an unbound, malformed
+    # or archive-sharing projection, one outside the approved account, or one sharing the control-plane
+    # store's containers refuses before any state or mutation.
+    $archiveRefusals += @(
+        @{ Edit = { param($b) $b.control_projection = $null }; Error = 'secret_materialization_archive_projection_unbound' },
+        @{ Edit = { param($b) $b.Remove('control_projection') }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.control_projection.Remove('prefix') }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.control_projection.container = 'test-data' }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.control_projection.account = 'otherstorage' }; Error = 'secret_materialization_archive_projection_mismatch' },
+        @{ Edit = { param($b) $b.control_projection.container = 'test-control' }; Error = 'secret_materialization_archive_projection_mismatch' },
+        @{ Edit = { param($b) $b.control_projection.coordination_container = 'test-control-coordination' }; Error = 'secret_materialization_archive_projection_mismatch' }
+    )
     foreach ($case in $archiveRefusals) {
         Reset-Mock
         if ($case.Mode) { Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value $case.Mode }
@@ -1058,6 +1073,12 @@ try {
     Assert-Throws { Invoke-VLiteHaDeployment $writerOnly } 'HA deployment is blocked'
     Assert-NoMutation
     Assert (-not @($script:calls | Where-Object { $_ -match 'test-reader' }).Count) 'Readers were enabled implicitly.'
+    # A writer-only deployment does not consume the projection: an unbound one still reaches the gate.
+    Reset-Mock
+    Set-ArchiveEdit { param($b) $b.control_projection = $null }
+    Assert-Throws { Invoke-VLiteHaDeployment $writerOnly } 'HA deployment is blocked'
+    Assert-NoMutation
+    Assert (-not @($script:calls | Where-Object { $_ -match 'test-reader-control' }).Count) 'Writer-only deploy inspected the reader projection.'
 
     Reset-Mock
     $isolatedDeploy = $config.Clone(); $isolatedDeploy.IsolatedReaderPins = $true
@@ -1212,6 +1233,15 @@ try {
         Assert-Throws { Assert-VLiteHaReaderArchiveSecret $storeBinding ($secret | ConvertTo-Json -Compress) 'test-reader-client' } $case.Error
     }
     Assert-Throws { Assert-VLiteHaReaderArchiveSecret $storeBinding $writerArchive 'test-writer-client' } 'secret_materialization_archive_identity_mismatch'
+    # The reader control target is the same record's projection under the reader identity, never the
+    # shared control-plane store target; the writer and gateway keep the operator ControlTarget.
+    $controlSecret = { param($Role) @($script:captured | Where-Object { $_.tags.vliteHaRole -ceq $Role })[0].properties.configuration.secrets |
+        Where-Object { $_.name -ceq 'control-target-g7' } | Select-Object -ExpandProperty value }
+    $readerControl = & $controlSecret 'reader'
+    Assert ($readerControl -ceq '{"account":"teststorage","auth":"managed_identity","client_id":"test-reader-client","container":"test-reader-control","coordination_container":"test-reader-control-coordination","prefix":"test/tenant/"}') "Reader control target is not the store projection: $readerControl"
+    Assert ((& $controlSecret 'writer') -ceq '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-control","coordination_container":"test-control-coordination","prefix":"test/control/"}') 'Writer control target must stay the operator ControlTarget.'
+    Assert ((& $controlSecret 'gateway') -ceq '{"account":"teststorage","auth":"managed_identity","client_id":"test-gateway-client","container":"test-control","coordination_container":"test-control-coordination","prefix":"test/control/"}') 'Gateway control target must stay the operator ControlTarget.'
+    Assert (@($script:calls | Where-Object { $_ -match '^storage container show .*--name test-reader-control(-coordination)? ' }).Count -eq 2) 'Deploy did not verify the projection containers.'
     $originalMaterial = [IO.File]::ReadAllText($generationPath)
     $originalState = [IO.File]::ReadAllText($statePath)
     $ownedApps = $script:apps.Clone()
@@ -1261,7 +1291,7 @@ try {
     Assert-NoManifests
     foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
         'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered',
-        'reader-archive-tampered')) {
+        'reader-archive-tampered', 'projection-moved', 'projection-unbound', 'reader-control-tampered')) {
         Reset-Mock; $script:apps = $ownedApps.Clone()
         $candidate = $config.Clone()
         $pattern = ''
@@ -1303,6 +1333,23 @@ try {
                 Remove-Item -LiteralPath $generationPath; Write-VLiteHaPrivateJson $generationPath $material
                 $pattern = 'immutable'
             }
+            # Restart: a moved or since-unbound projection is drift/refusal, and retained reader control
+            # material pointing at the shared control-plane store is never reused.
+            'projection-moved' {
+                Set-ArchiveEdit { param($b) $b.control_projection.container = 'test-reader-control-moved' }
+                $pattern = 'secret_materialization_archive_drift'
+            }
+            'projection-unbound' {
+                Set-ArchiveEdit { param($b) $b.control_projection = $null }
+                $pattern = 'secret_materialization_archive_projection_unbound'
+            }
+            'reader-control-tampered' {
+                $material = Read-VLiteHaPrivateJson $generationPath
+                $shared = $config.ControlTarget.Clone(); $shared.client_id = 'test-reader-client'
+                $material['reader-control-target-g7'] = ConvertTo-VLiteHaOrderedValue $shared | ConvertTo-Json -Compress
+                Remove-Item -LiteralPath $generationPath; Write-VLiteHaPrivateJson $generationPath $material
+                $pattern = 'immutable'
+            }
         }
         try {
             Assert-Throws { Invoke-VLiteHaDeployment $candidate } $pattern
@@ -1322,7 +1369,7 @@ try {
             Assert (-not @($script:calls | Where-Object { $_ -match 'revision activate|rollback' }).Count) 'Failure reactivated old writer.'
         } finally {
             if ($case -like 'archive-provenance-*') { Remove-Item -LiteralPath $statePath }
-            if ($case -ceq 'reader-archive-tampered') { Remove-Item -LiteralPath $generationPath }
+            if ($case -cin @('reader-archive-tampered', 'reader-control-tampered')) { Remove-Item -LiteralPath $generationPath }
             if (-not (Test-Path -LiteralPath $statePath)) { [IO.File]::WriteAllText($statePath, $originalState) }
             if (-not (Test-Path -LiteralPath $generationPath)) { [IO.File]::WriteAllText($generationPath, $originalMaterial) }
         }

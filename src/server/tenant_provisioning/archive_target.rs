@@ -476,7 +476,9 @@ pub(super) fn writer(
 /// the tenant and operation are the store's. An unlinked or malformed
 /// deployment, a lost, tampered or rebound link, a create without a target,
 /// a lost, tampered or stale record, or a profile identity outside the
-/// binding refuses; it reads and writes nothing else.
+/// binding refuses; it reads and writes nothing else. `control_projection`
+/// is that same verified record's reader control target, or null when the
+/// create bound none (a writer still resolves; no reader does).
 pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value, ApiError> {
     // Also keeps a caller-chosen ID out of object names.
     if !deployment_id_valid(deployment) {
@@ -511,6 +513,12 @@ pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value,
         "coordination_container": archive.coordination_container,
         "prefix": archive.prefix,
         "writer_identities": archive.writer_identities,
+        "control_projection": archive.control_projection.as_ref().map(|p| json!({
+            "account": p.account,
+            "container": p.container,
+            "coordination_container": p.coordination_container,
+            "prefix": p.prefix,
+        })),
     }))
 }
 /// The reader consumer: the tenant's newest binding, re-derived from the
@@ -956,6 +964,13 @@ pub(super) mod tests {
                     "resource_id": WRITER_MI,
                     "client_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
                 }],
+                // The same record's control projection, never the archive.
+                "control_projection": {
+                    "account": "contosoarchive",
+                    "container": "control-projection",
+                    "coordination_container": "control-coordination",
+                    "prefix": "tenants/contoso/",
+                },
             })
         );
         // Reading writes nothing.
@@ -1223,6 +1238,11 @@ pub(super) mod tests {
         let restarted = Operations::new(memory.clone(), PREFIX);
         let archive = for_tenant(&restarted, &intent.tenant_id).unwrap();
         assert_eq!(archive.control_projection, Some(projection()));
+        // The deployment's view carries exactly the same record's projection.
+        assert_eq!(
+            writer_secret(&restarted, DEPLOYMENT).unwrap()["control_projection"],
+            value["target"]["control_projection"]
+        );
         // The record's, not the archive's: distinct containers.
         assert_ne!(
             archive.control_projection.as_ref().unwrap().container,
@@ -1291,7 +1311,10 @@ pub(super) mod tests {
         t.control_projection = None;
         let intent = accept(&ops, &bytes, Some(t)).unwrap();
         assert!(writer(&ops, &ops.load(&intent.operation_id).unwrap(), &profile).is_ok());
-        assert!(writer_secret(&ops, DEPLOYMENT).is_ok());
+        // The writer's view names no projection, so no reader consumes it.
+        let view = writer_secret(&ops, DEPLOYMENT).unwrap();
+        assert_eq!(view.get("control_projection"), Some(&Value::Null));
+        assert_eq!(view["container"], "sets");
         let error = for_tenant(&ops, &intent.tenant_id).unwrap_err();
         assert_eq!(
             (error.status, error.code),

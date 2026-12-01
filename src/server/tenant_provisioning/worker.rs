@@ -41,10 +41,15 @@
 //!   here produces.
 //! - Reader changes ([`readers`], EPIC-005): never auto-selected, so a
 //!   reader change can never starve a create. Named here, a present
-//!   `set_readers` change refuses `reader_evidence_unavailable` once the
-//!   held and claim gates pass, before the claim: this entry point has no
-//!   trusted reader evidence. [`readers::work_readers`] composes the same
-//!   gates with explicitly supplied evidence; no production caller has any.
+//!   `set_readers` change runs the reader composition
+//!   ([`readers::run`]) with [`readers::Evidence::none`]: after the held
+//!   and claim gates it rereads the tenant's store-bound archive record and
+//!   its control projection ([`archive_target::for_tenant`]), checks them
+//!   against the change ([`reader_inputs::resolve`]), and then refuses
+//!   `reader_approval_unavailable` before the claim: this entry point has
+//!   no approval, writer apps, pin scope or fleet observation source.
+//!   [`readers::work_readers`] composes the same gates with explicitly
+//!   supplied evidence; no production caller has any.
 use super::*;
 
 mod readers;
@@ -212,6 +217,7 @@ pub(super) struct Attempt {
 /// gets exactly one attempt as `attempt`. None: nothing to claim. An error
 /// means no operation was selected (an unknown ID, or a store or record
 /// that could not be read): nothing was claimed or dispatched.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn work(
     objects: &Objects,
     ops: &Operations,
@@ -219,17 +225,34 @@ pub(super) fn work(
     adapter: &Adapter<'_>,
     operation: Option<&str>,
     attempt: &str,
+    now: u64,
 ) -> Result<Option<Attempt>, ApiError> {
     let Some(loaded) = select(objects, ops, operation)? else {
         return Ok(None);
     };
-    let result = match loaded.intent.kind() {
-        // No trusted reader evidence reaches this entry point.
-        Kind::SetReaders => readers::refuse(objects, ops, &loaded, attempt),
-        _ => run(objects, ops, proofs, adapter, &loaded, attempt),
+    let (result, done) = match loaded.intent.kind() {
+        // The reader composition, with the store-bound archive it reloads
+        // itself and none of the evidence production lacks.
+        Kind::SetReaders => (
+            readers::run(
+                objects,
+                ops,
+                proofs,
+                &readers::Evidence::none(),
+                adapter,
+                &loaded,
+                attempt,
+                now,
+            ),
+            Outcome::Applied,
+        ),
+        _ => (
+            run(objects, ops, proofs, adapter, &loaded, attempt),
+            Outcome::Provisioned,
+        ),
     };
     let (outcome, error) = match result {
-        Ok(()) => (Outcome::Provisioned, None),
+        Ok(()) => (done, None),
         Err((outcome, error)) => (outcome, Some(error)),
     };
     Ok(Some(Attempt {
@@ -814,6 +837,7 @@ mod tests {
                 &adapter,
                 operation,
                 attempt,
+                NOW,
             )
         }
 
@@ -1059,7 +1083,7 @@ mod tests {
             ),
         ];
         for (proofs, code) in cases {
-            let done = work(&w.objects, &w.ops, &proofs, &adapter, None, "worker-1")
+            let done = work(&w.objects, &w.ops, &proofs, &adapter, None, "worker-1", NOW)
                 .unwrap()
                 .unwrap();
             refused(&done, Outcome::Blocked, code);
@@ -1068,7 +1092,7 @@ mod tests {
         assert_eq!((built.get(), arm.calls()), (0, 0));
         assert!(w.journal_object(&id).is_none());
         // With every proof and an adapter, the same operation proceeds.
-        let done = work(&w.objects, &w.ops, &full, &adapter, None, "worker-1")
+        let done = work(&w.objects, &w.ops, &full, &adapter, None, "worker-1", NOW)
             .unwrap()
             .unwrap();
         assert_eq!(done.outcome, Outcome::Provisioned);
@@ -1111,7 +1135,7 @@ mod tests {
             }
             // Even with every proof and an adapter: no adapter, claim or
             // journal before the binding verifies.
-            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1", NOW)
                 .unwrap()
                 .unwrap();
             refused(&done, Outcome::Blocked, code);
@@ -1122,7 +1146,7 @@ mod tests {
         // The exact record restored, the same create proceeds.
         let _ = w.memory.delete(&name);
         w.memory.put(&name, &bound, Cond::Create).unwrap();
-        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1", NOW)
             .unwrap()
             .unwrap();
         assert_eq!(done.outcome, Outcome::Provisioned);
@@ -1151,7 +1175,7 @@ mod tests {
             if let Some(bytes) = stored {
                 w.memory.put(&name, bytes, Cond::Create).unwrap();
             }
-            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1", NOW)
                 .unwrap()
                 .unwrap();
             refused(&done, Outcome::Blocked, code);
@@ -1160,7 +1184,7 @@ mod tests {
         assert!(w.journal_object(&id).is_none());
         w.memory.delete(&name).unwrap();
         w.memory.put(&name, &linked, Cond::Create).unwrap();
-        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1", NOW)
             .unwrap()
             .unwrap();
         assert_eq!(done.outcome, Outcome::Provisioned);
@@ -1220,9 +1244,17 @@ mod tests {
         let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
             panic!("a mismatched profile must be refused before the ARM adapter")
         };
-        let result = work(&w.objects, &w.ops, &full(), &adapter, Some(&id), "worker-1")
-            .unwrap()
-            .unwrap();
+        let result = work(
+            &w.objects,
+            &w.ops,
+            &full(),
+            &adapter,
+            Some(&id),
+            "worker-1",
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
         refused(&result, Outcome::Blocked, "profile_resource_mismatch");
         assert!(w.journal_object(&id).is_none());
         assert_eq!(w.memory.raw(CONTROL).unwrap(), before);
@@ -1261,6 +1293,7 @@ mod tests {
             &counted,
             None,
             "worker-1",
+            NOW,
         )
         .unwrap()
         .unwrap();
@@ -1311,7 +1344,7 @@ mod tests {
             Ok(Box::new(NoPort(production(bodies)?)))
         };
         for _ in 0..2 {
-            let done = work(&w.objects, &w.ops, &full(), &wrapped, None, "worker-1")
+            let done = work(&w.objects, &w.ops, &full(), &wrapped, None, "worker-1", NOW)
                 .unwrap()
                 .unwrap();
             refused(&done, Outcome::Blocked, "create_primitive_unproven");
@@ -1330,6 +1363,7 @@ mod tests {
             &wrapped,
             None,
             "worker-1",
+            NOW,
         )
         .unwrap()
         .unwrap();
@@ -1339,9 +1373,17 @@ mod tests {
         // own claim stands); another attempt is still fenced first.
         w.ops.claim(&id, "worker-1", None).unwrap();
         let journal = w.journal_object(&id);
-        let done = work(&w.objects, &w.ops, &full(), &wrapped, Some(&id), "worker-1")
-            .unwrap()
-            .unwrap();
+        let done = work(
+            &w.objects,
+            &w.ops,
+            &full(),
+            &wrapped,
+            Some(&id),
+            "worker-1",
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
         refused(&done, Outcome::Blocked, "create_primitive_unproven");
         let message = &done.error.as_ref().unwrap().message;
         assert!(
@@ -1355,9 +1397,17 @@ mod tests {
             Some("worker-1")
         );
         assert_eq!(built.get(), 3);
-        let done = work(&w.objects, &w.ops, &full(), &wrapped, Some(&id), "worker-2")
-            .unwrap()
-            .unwrap();
+        let done = work(
+            &w.objects,
+            &w.ops,
+            &full(),
+            &wrapped,
+            Some(&id),
+            "worker-2",
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
         refused(&done, Outcome::Blocked, "actuator_fence_unproven");
         assert_eq!(built.get(), 3);
         assert_eq!(w.memory.raw(CONTROL).unwrap(), control);

@@ -203,7 +203,19 @@ function Get-VLiteHaStoreArchiveBinding($Locator) {
     if ($value -isnot [hashtable] -or (& $keys $value) -cne 'archive_target') { throw $unverified }
     $binding = $value.archive_target
     if ($binding -isnot [hashtable] -or (& $keys $binding) -cne
-        'account,container,coordination_container,deployment_id,generation,operation_id,prefix,request_digest,tenant_id,writer_identities') {
+        'account,container,control_projection,coordination_container,deployment_id,generation,operation_id,prefix,request_digest,tenant_id,writer_identities') {
+        throw $unverified
+    }
+    # The same record's reader control projection (null when the create bound none; only readers need it):
+    # exactly its location keys, and never one of the archive's own containers in the same account.
+    $projection = $binding.control_projection
+    if ($null -ne $projection -and (
+        $projection -isnot [hashtable] -or (& $keys $projection) -cne 'account,container,coordination_container,prefix' -or
+        @('account', 'container', 'prefix' | Where-Object { $projection[$_] -isnot [string] -or $projection[$_] -ceq '' }).Count -or
+        ($null -ne $projection.coordination_container -and
+            ($projection.coordination_container -isnot [string] -or $projection.coordination_container -ceq '')) -or
+        ($projection.account -ceq $binding.account -and @(@($projection.container, $projection.coordination_container) |
+            Where-Object { $null -ne $_ -and $_ -cin @($binding.container, $binding.coordination_container) }).Count))) {
         throw $unverified
     }
     $identities = @($binding.writer_identities)
