@@ -344,15 +344,46 @@ all replicas/capacity from ingress samples. Do not label non-triggered or
 backend/driver-saturated profiles scale successes. The fixed-two overhead trial
 uses runtime/platform max 2, not 4.
 
-**Resource ownership prerequisite.** `measure.ps1` always selects a new
-`vlite-ha-meas-<id>` resource group. The live gateway orchestrator refuses an
-existing group and deletes the whole created group in `finally`. It cannot safely
-run under an authorization limited to an existing resource group. Do not override
-the generated name or bypass the existence check: that would expose unrelated
-resources to group deletion. Supporting that scope requires an explicit existing-RG,
-create-only mode with an exact-ID ownership ledger, reconciliation of unknown create
-outcomes, per-resource cleanup and tests proving that preexisting resources and the
-group itself cannot be modified or deleted. That mode is not implemented.
+**Resource ownership.** By default `measure.ps1` selects a new
+`vlite-ha-meas-<id>` resource group; the live gateway orchestrator refuses an
+existing group and deletes the whole created group in `finally`. Do not override
+the generated name or bypass that existence check: that would expose unrelated
+resources to group deletion.
+
+`-TargetResourceGroup vlite-ha-test-20261126` selects the **existing-group mode**,
+for an authorization limited to that one pre-existing group. Any other value is
+refused; the name is fixed in `measure-gateway.ps1`. In this mode:
+
+- Every run-owned resource has a run-derived name (`vlite-meas-<id>-*` apps, jobs,
+  identities and a run workspace, plus the run storage account, registry and
+  environment) and the tags `vliteMeasurement=<id>`,
+  `vliteMeasurementOwner=ha-harness` and `vliteMeasurementExpires=<UTC+1 day>`.
+- Preflight, before any create, refuses unless the group already exists, none of
+  the exact run resource IDs exists in it, and the environment's managed
+  infrastructure group (`ME_<environment>_<group>_<location>`) does not exist. It
+  records the group's resource IDs and role-assignment IDs as the baseline; a
+  listing that is not a list or has missing, malformed or duplicate IDs is refused.
+  A refusal writes no `summary.json`.
+- The group is never created or deleted. The environment is created through an
+  owner-only request-body file, so the run workspace key never reaches argv; the
+  file is removed whether or not the PUT succeeds. Returned IDs must be the exact
+  run IDs, and the environment must report the run workspace.
+- Cleanup deletes only grants held by run principals that were absent from the
+  baseline, then only the exact run resource IDs that are present, dependants
+  first. Because preflight proved those IDs absent, a run-named resource whose
+  create outcome was unknown is still found and deleted. Cleanup refuses if any
+  baseline resource is missing. It then waits until no run resource, run grant or
+  managed group remains. A resource that is neither baseline nor run-named is left
+  in place and reported as a cleanup failure. Any cleanup failure is reported as
+  `MEASUREMENT CLEANUP FAILED: delete resources tagged vliteMeasurement=<id> in
+  vlite-ha-test-20261126 manually; never delete the group.`
+
+These properties are proven by offline stateful-mock tests in
+`measure-gateway.test.ps1` (success, every refusal, early-failure cleanup, failed
+environment, foreign leftover, sticky resource and fixture-cleanup failure).
+Twelve deliberate source mutations of the preflight, environment and cleanup code
+(seven against `62c835ba`, five against `ceef4d2c`) each made the suite fail. The
+mode has not yet run against Azure, so it is not live-qualified.
 
 ## 3. MEAS-005 process observers
 
