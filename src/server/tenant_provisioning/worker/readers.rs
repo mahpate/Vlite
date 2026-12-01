@@ -464,6 +464,7 @@ mod tests {
                 resource_id: READER_MI.replace("contoso-reader", "contoso-writer"),
                 client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
             }],
+            control_projection: Some(archive_target::tests::projection()),
         }
     }
 
@@ -833,15 +834,28 @@ mod tests {
         let (calls, before) = (arm.calls(), state(&w, &reader.id));
         let name = format!("{PREFIX}/archive-targets/{}/g1.json", reader.tenant);
         let bound = w.memory.raw(&name).unwrap();
-        let mut tampered: Value = serde_json::from_slice(&bound).unwrap();
-        tampered["target"]["account"] = json!("otherarchive");
-        let tampered = serde_json::to_vec(&tampered).unwrap();
+        let edited = |edit: fn(&mut Value)| {
+            let mut value: Value = serde_json::from_slice(&bound).unwrap();
+            edit(&mut value);
+            serde_json::to_vec(&value).unwrap()
+        };
+        let tampered = edited(|v| v["target"]["account"] = json!("otherarchive"));
+        // The record's control projection drifted, or was dropped.
+        let moved = edited(|v| v["target"]["control_projection"]["container"] = json!("elsewhere"));
+        let dropped = edited(|v| {
+            v["target"]
+                .as_object_mut()
+                .unwrap()
+                .remove("control_projection");
+        });
         let adapted = Adapted::default();
         let log = Log::default();
         let evidence = reader.evidence(observer(&arm, &log));
         for (stored, code) in [
             (None, "archive_target_unbound"),
             (Some(&tampered), "archive_target_mismatch"),
+            (Some(&moved), "archive_target_mismatch"),
+            (Some(&dropped), "archive_target_mismatch"),
         ] {
             w.memory.delete(&name).unwrap();
             if let Some(bytes) = stored {
@@ -924,6 +938,83 @@ mod tests {
         let done = w.attempt(&full(), &arm, Some(&reader.id));
         refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
     }
+
+    /// The reader's control target is the tenant's record-bound control
+    /// projection, never the archive or the profile's own choice: a change
+    /// whose profile names the archive (the former derivation) or a stale
+    /// projection refuses before the claim, and an applied change delivers
+    /// exactly the record's projection, re-read after a restart.
+    #[test]
+    fn a_reader_control_target_comes_only_from_the_tenant_s_record() {
+        let archive_derived = reader_inputs::ProjectionTarget {
+            account: "contosoarchive".into(),
+            container: "sets".into(),
+            coordination_container: Some("coordination".into()),
+            prefix: "tenants/contoso/".into(),
+        };
+        let stale = reader_inputs::ProjectionTarget {
+            container: "control-old".into(),
+            ..archive_target::tests::projection()
+        };
+        for projection in [archive_derived, stale] {
+            let w = world();
+            let arm = FakeArm::default();
+            let tenant = activated(&w, &arm);
+            let reader = accept_with(&w, &tenant, &reader_app(), "info", |s| {
+                s.archive.control_projection = Some(projection)
+            });
+            let (calls, before) = (arm.calls(), state(&w, &reader.id));
+            let (adapted, log) = (Adapted::default(), Log::default());
+            let evidence = reader.evidence(observer(&arm, &log));
+            let done = attempt(
+                &w,
+                (&full(), &evidence),
+                &arm,
+                &reader.id,
+                ATTEMPT,
+                &adapted,
+            );
+            refused(&done, Outcome::Blocked, "reader_projection_mismatch");
+            // Production verifies the same record, then stops at its
+            // evidence gate.
+            let done = w.attempt(&full(), &arm, Some(&reader.id));
+            refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+            assert!(adapted.borrow().is_empty());
+            assert!(log.borrow().is_empty());
+            assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
+        }
+        let (w, _, reader) = created();
+        let restarted = Operations::new(w.memory.clone(), PREFIX);
+        let record = archive_target::for_tenant(&restarted, &reader.tenant).unwrap();
+        assert_eq!(
+            record.control_projection,
+            Some(archive_target::tests::projection())
+        );
+        let resolved = reader_inputs::resolve(
+            &restarted.load(&reader.id).unwrap(),
+            &[writer("contoso")],
+            Some(&record),
+            Some(&reader.approval()),
+        )
+        .unwrap();
+        let control = resolved
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("/control-target.json"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&control.bytes).unwrap(),
+            json!({
+                "account": "contosoarchive",
+                "container": "control-projection",
+                "coordination_container": "control-coordination",
+                "prefix": "tenants/contoso/",
+                "auth": "managed_identity",
+                "client_id": READER_CLIENT
+            })
+        );
+    }
+
     #[test]
     fn missing_evidence_refuses_before_the_claim_the_adapter_and_arm() {
         let (w, arm, reader) = setup();

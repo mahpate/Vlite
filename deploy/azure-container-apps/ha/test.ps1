@@ -1191,6 +1191,27 @@ try {
         $recordedArchive.operationId -ceq ('b' * 32) -and $recordedArchive.requestDigest -ceq ('c' * 64) -and
         $recordedArchive.generation -eq 1 -and
         $recordedArchive.bindingSha256 -ceq (Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($responseText)))) 'Deployment state must record the store archive binding.'
+    # The reader archive-target secret is the same store binding under the reader's own identity, and
+    # the reader consumer refuses any other location, extra key, foreign or bound-writer identity.
+    $readerArchive = @($script:captured | Where-Object { $_.tags.vliteHaRole -ceq 'reader' })[0].properties.configuration.secrets |
+        Where-Object { $_.name -ceq 'archive-target-g7' } | Select-Object -ExpandProperty value
+    Assert ($readerArchive -ceq '{"account":"teststorage","auth":"managed_identity","client_id":"test-reader-client","container":"test-data","coordination_container":"test-coordination","prefix":"test/tenant/"}') "Reader archive target is not the store binding: $readerArchive"
+    $storeBinding = ($responseText | ConvertFrom-Json -AsHashtable).archive_target
+    Assert-VLiteHaReaderArchiveSecret $storeBinding $readerArchive 'test-reader-client'
+    $readerRefusals = @(
+        @{ Edit = { param($s) $s.prefix = 'test/other/' }; Error = 'secret_materialization_archive_mismatch' },
+        @{ Edit = { param($s) $s.container = 'test-control' }; Error = 'secret_materialization_archive_mismatch' },
+        @{ Edit = { param($s) $s.Remove('coordination_container') }; Error = 'secret_materialization_archive_mismatch' },
+        @{ Edit = { param($s) $s.endpoint = 'https://elsewhere.invalid' }; Error = 'secret_materialization_archive_mismatch' },
+        @{ Edit = { param($s) $s.client_id = 'test-writer-client' }; Error = 'secret_materialization_archive_identity_mismatch' },
+        @{ Edit = { param($s) $s.client_id = 'other-client' }; Error = 'secret_materialization_archive_identity_mismatch' }
+    )
+    foreach ($case in $readerRefusals) {
+        $secret = $readerArchive | ConvertFrom-Json -AsHashtable
+        & $case.Edit $secret
+        Assert-Throws { Assert-VLiteHaReaderArchiveSecret $storeBinding ($secret | ConvertTo-Json -Compress) 'test-reader-client' } $case.Error
+    }
+    Assert-Throws { Assert-VLiteHaReaderArchiveSecret $storeBinding $writerArchive 'test-writer-client' } 'secret_materialization_archive_identity_mismatch'
     $originalMaterial = [IO.File]::ReadAllText($generationPath)
     $originalState = [IO.File]::ReadAllText($statePath)
     $ownedApps = $script:apps.Clone()
@@ -1239,7 +1260,8 @@ try {
     Assert ($script:qualificationCalls -eq 2) 'Missing post-stop authority gate.'
     Assert-NoManifests
     foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
-        'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered')) {
+        'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered',
+        'reader-archive-tampered')) {
         Reset-Mock; $script:apps = $ownedApps.Clone()
         $candidate = $config.Clone()
         $pattern = ''
@@ -1274,6 +1296,13 @@ try {
                 Remove-Item -LiteralPath $statePath; Write-VLiteHaPrivateJson $statePath $stateValue
                 $pattern = 'secret_materialization_archive_drift'
             }
+            # Restart: retained reader material naming a bound writer identity is never reused.
+            'reader-archive-tampered' {
+                $material = Read-VLiteHaPrivateJson $generationPath
+                $material['reader-archive-target-g7'] = $writerArchive
+                Remove-Item -LiteralPath $generationPath; Write-VLiteHaPrivateJson $generationPath $material
+                $pattern = 'immutable'
+            }
         }
         try {
             Assert-Throws { Invoke-VLiteHaDeployment $candidate } $pattern
@@ -1293,6 +1322,7 @@ try {
             Assert (-not @($script:calls | Where-Object { $_ -match 'revision activate|rollback' }).Count) 'Failure reactivated old writer.'
         } finally {
             if ($case -like 'archive-provenance-*') { Remove-Item -LiteralPath $statePath }
+            if ($case -ceq 'reader-archive-tampered') { Remove-Item -LiteralPath $generationPath }
             if (-not (Test-Path -LiteralPath $statePath)) { [IO.File]::WriteAllText($statePath, $originalState) }
             if (-not (Test-Path -LiteralPath $generationPath)) { [IO.File]::WriteAllText($generationPath, $originalMaterial) }
         }

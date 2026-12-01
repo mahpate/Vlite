@@ -75,8 +75,8 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'templates.ps1')
-# Only the store-bound archive authority (ConvertTo-VLiteHaArchiveAuthority,
-# Get-VLiteHaStoreArchiveBinding, Assert-VLiteHaWriterArchiveSecret) is consumed from this file.
+# Only the store-bound archive authority (ConvertTo-VLiteHaArchiveAuthority, Get-VLiteHaStoreArchiveBinding,
+# Assert-VLiteHaWriterArchiveSecret, Assert-VLiteHaReaderArchiveSecret) is consumed from this file.
 . (Join-Path $PSScriptRoot 'secret-materialization.ps1')
 
 function Invoke-VLiteAz([string[]]$Arguments) {
@@ -310,12 +310,19 @@ function Get-VLiteHaDeploymentArchiveBinding([hashtable]$Config, $WriterIdentity
     }).Count -ne 1) {
         throw 'secret_materialization_archive_identity_mismatch: the writer identity is not a bound writer identity of the store archive binding.'
     }
-    $target = @{ account = $binding.account; container = $binding.container }
-    if ($null -ne $binding.coordination_container) { $target.coordination_container = $binding.coordination_container }
-    $target.prefix = $binding.prefix
-    $target.auth = 'managed_identity'
-    $target.client_id = $WriterIdentity.clientId
+    $target = New-VLiteHaBoundArchiveTarget $binding $WriterIdentity.clientId
     @{ binding = $binding; record = $store.record; target = $target }
+}
+
+# The store-bound archive location under one app identity's managed-identity client; every archive-target
+# secret (writer and reader) is derived from it, never from the operator ArchiveTarget.
+function New-VLiteHaBoundArchiveTarget($Binding, [string]$ClientId) {
+    $target = @{ account = $Binding.account; container = $Binding.container }
+    if ($null -ne $Binding.coordination_container) { $target.coordination_container = $Binding.coordination_container }
+    $target.prefix = $Binding.prefix
+    $target.auth = 'managed_identity'
+    $target.client_id = $ClientId
+    $target
 }
 
 function Assert-VLiteHaArchiveProvenance($Recorded, $Current) {
@@ -626,7 +633,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         $files = @{
             "gateway-config-$g" = New-VLiteHaGatewayConfig -Config $Config
             "control-target-$g" = $Config.ControlTarget
-            "archive-target-$g" = $Config.ArchiveTarget
+            "archive-target-$g" = $archiveBinding.target
         }
         foreach ($role in @('writer', 'reader') | Where-Object { $_ -eq 'writer' -or $Config.EnableReaders }) {
             $backendConfig = $Config.Clone()
@@ -635,13 +642,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
             $target = $Config.ControlTarget.Clone()
             $target.client_id = $identities[$role].clientId
             $files["$role-control-target-$g"] = $target
-            if ($role -eq 'writer') {
-                $files["$role-archive-target-$g"] = $archiveBinding.target
-            } else {
-                $target = $Config.ArchiveTarget.Clone()
-                $target.client_id = $identities[$role].clientId
-                $files["$role-archive-target-$g"] = $target
-            }
+            $files["$role-archive-target-$g"] = New-VLiteHaBoundArchiveTarget $archiveBinding.binding $identities[$role].clientId
         }
         $writerConfig = $Config.Clone()
         $writerConfig.ArchiveTarget = $files["writer-archive-target-$g"]
@@ -666,6 +667,9 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
             throw 'Original signing seed/public bundle is missing; refusing regeneration.'
         }
         Assert-VLiteHaWriterArchiveSecret $archiveBinding.binding $secrets["writer-archive-target-$g"]
+        if ($Config.EnableReaders) {
+            Assert-VLiteHaReaderArchiveSecret $archiveBinding.binding $secrets["reader-archive-target-$g"] $identities.reader.clientId
+        }
         if (-not $hasState) {
             Write-VLiteHaPrivateJson $generationPath $secrets
             Write-VLiteHaPrivateJson $statePath @{

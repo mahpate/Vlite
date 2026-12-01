@@ -124,8 +124,13 @@ attestation parameter is invented where an operational protocol is missing.
 `vlite-server` control-store read; do not add `OperationId`, `TenantId`, or
 `DeploymentId`. The deployment resolves its own ID through the create-time
 store link and requires `ArchiveTarget` and the writer identity to match that
-record before rollout checks. This lookup does not bypass the qualification
-gate or apply a secret-materialization plan.
+record before rollout checks. Every archive-target secret (`archive-target-gN`,
+`writer-archive-target-gN`, `reader-archive-target-gN`) is rendered from that
+store binding, not from `ArchiveTarget`. The reader copy must name exactly the
+bound location under the reader identity, never a writer identity. This lookup
+does not bypass the qualification gate or apply a secret-materialization plan.
+Readers still use the shared `ControlTarget` rather than a tenant control
+projection.
 
 `IsolatedReaderPins` is an optional Boolean in `-Config` or an explicit
 `-IsolatedReaderPins` switch. It requires `EnableReaders` and adds

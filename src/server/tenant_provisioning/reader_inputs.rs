@@ -101,8 +101,9 @@ impl Identity {
 
 /// The tenant's writer archive location, as the trusted caller knows it
 /// from its own authoritative record of the tenant (never from the
-/// request or the reader inputs). Every storage target a reader reads must
-/// name exactly this location; without it resolution refuses.
+/// request or the reader inputs). The reader's archive target must name
+/// exactly this location, its control target exactly the same record's
+/// `control_projection`; without it resolution refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Archive {
     pub(super) tenant_id: String,
@@ -114,6 +115,25 @@ pub(super) struct Archive {
     /// write this archive, from the same authoritative record. A reader
     /// identity must be none of them; without them resolution refuses.
     pub(super) writer_identities: Vec<Identity>,
+    /// The tenant's control-projection location, from the same
+    /// authoritative record (never derived from the archive, nor read from
+    /// the reader inputs). The reader's control target must name exactly
+    /// it; without it resolution refuses (`reader_projection_unbound`).
+    pub(super) control_projection: Option<ProjectionTarget>,
+}
+
+/// Where a tenant's control projection is read: a managed-identity Blob
+/// location at the account's default endpoint, named create-only in the
+/// tenant's archive target record. A declaration of where it must be,
+/// never proof that a projection was published there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectionTarget {
+    pub(super) account: String,
+    pub(super) container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) coordination_container: Option<String>,
+    pub(super) prefix: String,
 }
 
 /// A file to project into the reader container, by absolute POSIX path.
@@ -259,6 +279,10 @@ pub(super) fn resolve(
             "the tenant's writer identities are not known as user-assigned identities, so the reader identity cannot be shown distinct",
         ));
     }
+    let bound = archive
+        .control_projection
+        .as_ref()
+        .ok_or_else(projection_unbound)?;
 
     let scaling: ScalingDoc = document(
         scaling_bytes,
@@ -342,7 +366,7 @@ pub(super) fn resolve(
     let body = &bodies[&doc.reader_app_id];
     let process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
-    let (files, client_id) = files(&doc, &process, archive)?;
+    let (files, client_id) = files(&doc, &process, archive, bound)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -694,9 +718,11 @@ pub(super) struct Spec {
     pub(super) skew_ms: u64,
     pub(super) max_lifetime_ms: u64,
     pub(super) readiness_propagation_ms: u64,
-    /// The control-state object under the archive (`control_projection`).
+    /// The control-state object under the tenant's record-bound control
+    /// projection (`archive.control_projection`).
     pub(super) control_object: String,
-    /// The tenant's writer archive: both storage targets name exactly it.
+    /// The tenant's authoritative record: the archive target names exactly
+    /// its archive, the control target exactly its `control_projection`.
     pub(super) archive: Archive,
     /// ha-reader-identity-contract: the reader's own user-assigned identity,
     /// declared on the body and named by both storage targets. Must be none
@@ -791,16 +817,26 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
         path("control-target"),
     );
     let archive = &spec.archive;
-    let mut storage = serde_json::json!({
-        "account": archive.account,
-        "container": archive.container,
-        "prefix": archive.prefix,
-        "auth": "managed_identity",
-        "client_id": spec.identity.client_id
-    });
-    if let Some(coordination) = &archive.coordination_container {
-        storage["coordination_container"] = Value::from(coordination.as_str());
-    }
+    let bound = archive
+        .control_projection
+        .as_ref()
+        .ok_or_else(projection_unbound)?;
+    let storage_at = |(account, container, coordination, prefix): Location<'_>| {
+        let mut storage = serde_json::json!({
+            "account": account,
+            "container": container,
+            "prefix": prefix,
+            "auth": "managed_identity",
+            "client_id": spec.identity.client_id
+        });
+        if let Some(coordination) = coordination {
+            storage["coordination_container"] = Value::from(coordination);
+        }
+        storage
+    };
+    let storage = storage_at(archive_at(archive));
+    // The control target is the record-bound projection, never the archive.
+    let control_storage = storage_at(bound_at(bound));
     let mut assigned = serde_json::Map::new();
     assigned.insert(spec.identity.resource_id.clone(), serde_json::json!({}));
     let (volumes, mounts) = aca::reader_layout(spec.generation);
@@ -867,7 +903,7 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
             }},
             {"path": target, "kind": "storage_target", "content": storage},
             {"path": keys, "kind": "public_key_bundle", "content": spec.public_keys},
-            {"path": control, "kind": "storage_target", "content": storage}
+            {"path": control, "kind": "storage_target", "content": control_storage}
         ]
     });
     let scaling = serde_json::json!({
@@ -1194,12 +1230,15 @@ fn token(env: Option<&Value>) -> Result<String, ApiError> {
 
 /// Resolves every file the process reads against the retained files: each
 /// reference names a retained file of its kind, and every retained file is
-/// referenced. Returns them with the one client ID both storage targets
-/// name (ha-reader-identity-contract).
-fn files<'a>(
-    doc: &'a ProfileDoc,
+/// referenced. The archive target must name exactly `archive`, the control
+/// target exactly the record-bound control projection `bound`. Returns
+/// them with the one client ID both storage targets name
+/// (ha-reader-identity-contract).
+fn files(
+    doc: &ProfileDoc,
     process: &Process,
-    archive: &'a Archive,
+    archive: &Archive,
+    bound: &ProjectionTarget,
 ) -> Result<(Vec<ProjectedFile>, String), ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
@@ -1233,7 +1272,6 @@ fn files<'a>(
     let mut files = Files {
         retained,
         used: BTreeSet::new(),
-        archive,
     };
 
     let apply: ApplyFile = typed(files.take(&process.apply_file, FileKind::ReaderApply)?)?;
@@ -1273,7 +1311,7 @@ fn files<'a>(
             "retained reader files must not nest in each other or the follower directory",
         ));
     }
-    let client_id = files.target(&apply.target_file)?;
+    let client_id = files.target(&apply.target_file, archive_at(archive), archive_mismatch)?;
 
     let trust: TrustDoc = typed(files.take(&process.trust_file, FileKind::GatewayTrust)?)?;
     if trust.control_state.is_some() {
@@ -1312,7 +1350,7 @@ fn files<'a>(
         .target_file
         .to_str()
         .ok_or_else(|| unresolved("a reader file reference is not a POSIX path"))?;
-    if files.target(store)? != client_id {
+    if files.target(store, bound_at(bound), projection_mismatch)? != client_id {
         return Err(mismatch(
             "both reader storage targets must name the reader's one managed identity client ID",
         ));
@@ -1372,7 +1410,27 @@ fn files<'a>(
 struct Files<'a> {
     retained: BTreeMap<&'a str, (FileKind, &'a Value)>,
     used: BTreeSet<&'a str>,
-    archive: &'a Archive,
+}
+
+/// A storage location: account, container, coordination container, prefix.
+type Location<'a> = (&'a str, &'a str, Option<&'a str>, &'a str);
+
+fn archive_at(archive: &Archive) -> Location<'_> {
+    (
+        &archive.account,
+        &archive.container,
+        archive.coordination_container.as_deref(),
+        &archive.prefix,
+    )
+}
+
+fn bound_at(bound: &ProjectionTarget) -> Location<'_> {
+    (
+        &bound.account,
+        &bound.container,
+        bound.coordination_container.as_deref(),
+        &bound.prefix,
+    )
 }
 
 impl<'a> Files<'a> {
@@ -1390,9 +1448,15 @@ impl<'a> Files<'a> {
 
     /// A storage target the reader reaches with its managed identity at the
     /// account's default endpoint (no shared key, no custom endpoint), at
-    /// exactly the trusted writer archive's location. Returns the identity's
-    /// client ID, which it must name (ha-reader-identity-contract).
-    fn target(&mut self, path: &str) -> Result<String, ApiError> {
+    /// exactly the trusted location `at` (else `elsewhere`). Returns the
+    /// identity's client ID, which it must name
+    /// (ha-reader-identity-contract).
+    fn target(
+        &mut self,
+        path: &str,
+        at: Location<'_>,
+        elsewhere: fn() -> ApiError,
+    ) -> Result<String, ApiError> {
         let target: cloud_backup::Target = typed(self.take(path, FileKind::StorageTarget)?)?;
         let client_id = target.client_id.clone().filter(|id| lower_guid(id));
         if target.validate().is_err()
@@ -1404,13 +1468,14 @@ impl<'a> Files<'a> {
                 "a reader storage target must use managed identity, named by its lowercase canonical GUID client ID, at the default endpoint",
             ));
         }
-        let archive = self.archive;
-        if target.account != archive.account
-            || target.container != archive.container
-            || target.coordination_container != archive.coordination_container
-            || target.prefix != archive.prefix
-        {
-            return Err(archive_mismatch());
+        let named = (
+            target.account.as_str(),
+            target.container.as_str(),
+            target.coordination_container.as_deref(),
+            target.prefix.as_str(),
+        );
+        if named != at {
+            return Err(elsewhere());
         }
         Ok(client_id.unwrap_or_default())
     }
@@ -1534,7 +1599,21 @@ fn shared() -> ApiError {
 fn archive_mismatch() -> ApiError {
     conflict(
         "reader_archive_mismatch",
-        "a reader storage target must name exactly the tenant's writer archive",
+        "the reader archive target must name exactly the tenant's writer archive",
+    )
+}
+
+fn projection_unbound() -> ApiError {
+    conflict(
+        "reader_projection_unbound",
+        "the tenant's record binds no control projection, so the reader's control target cannot be bound",
+    )
+}
+
+fn projection_mismatch() -> ApiError {
+    conflict(
+        "reader_projection_mismatch",
+        "the reader control target must name exactly the tenant's record-bound control projection",
     )
 }
 
@@ -1721,6 +1800,18 @@ mod tests {
                 resource_id: WRITER_MI.into(),
                 client_id: WRITER_CLIENT.into(),
             }],
+            control_projection: Some(projection()),
+        }
+    }
+
+    /// The control-projection location the tenant's record binds:
+    /// isolated from the archive's containers.
+    fn projection() -> ProjectionTarget {
+        ProjectionTarget {
+            account: "t1archive".into(),
+            container: "control".into(),
+            coordination_container: Some("control-coordination".into()),
+            prefix: "tenants/t1/".into(),
         }
     }
 
@@ -1805,8 +1896,8 @@ mod tests {
             {"path": KEYS, "kind": "public_key_bundle", "content": bundle()},
             {"path": CONTROL_TARGET, "kind": "storage_target", "content": {
                 "account": "t1archive",
-                "container": "sets",
-                "coordination_container": "coordination",
+                "container": "control",
+                "coordination_container": "control-coordination",
                 "prefix": "tenants/t1/",
                 "auth": "managed_identity",
                 "client_id": READER_CLIENT
@@ -2978,17 +3069,18 @@ mod tests {
             }),
             "reader_archive_mismatch",
         );
-        // The projection store's target is bound too, not only the apply one.
+        // The projection store's target is bound to the record's control
+        // projection, not merely to some valid location.
         refused(
             with(|d| {
-                let mut other = d["files"][2].clone();
+                let mut other = d["files"][4].clone();
                 other["path"] = json!("/etc/vlite/projection-target.json");
                 other["content"]["account"] = json!("t2archive");
                 d["files"].as_array_mut().unwrap().push(other);
                 d["files"][1]["content"]["control_projection"]["store"]["target_file"] =
                     json!("/etc/vlite/projection-target.json");
             }),
-            "reader_archive_mismatch",
+            "reader_projection_mismatch",
         );
         // ha-reader-identity-contract: both targets name the one reader
         // identity, and it is the approved one.
@@ -3010,18 +3102,53 @@ mod tests {
         );
     }
 
+    /// The control target comes from the tenant's authoritative record
+    /// (the same one that binds the archive), never from the archive or
+    /// the reader's own files.
     #[test]
-    fn control_target_cannot_diverge_from_the_tenant_archive() {
-        let edits: [fn(&mut Value); 4] = [
+    fn control_target_is_exactly_the_record_bound_projection() {
+        assert!(base().run().is_ok());
+        // At the archive's own location (no longer an implied projection).
+        let error = refused(
+            with_file(4, |target| *target = files()[2]["content"].clone()),
+            "reader_projection_mismatch",
+        );
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        let edits: [fn(&mut Value); 5] = [
             |target| target["account"] = json!("t2archive"),
             |target| target["container"] = json!("other"),
             |target| target["coordination_container"] = json!("coordination-2"),
+            |target| {
+                target
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coordination_container");
+            },
             |target| target["prefix"] = json!("tenants/t2/"),
         ];
         for edit in edits {
-            let error = refused(with_file(4, edit), "reader_archive_mismatch");
+            let error = refused(with_file(4, edit), "reader_projection_mismatch");
             assert_eq!(error.status, StatusCode::CONFLICT);
         }
+        // The record binds the projection elsewhere: the profile cannot
+        // follow it to the location the files name.
+        let mut case = base();
+        case.archive = Some(Archive {
+            control_projection: Some(ProjectionTarget {
+                container: "control-2".into(),
+                ..projection()
+            }),
+            ..archive()
+        });
+        refused(case.run(), "reader_projection_mismatch");
+        // No record-bound projection: refused whatever the files name.
+        let mut case = base();
+        case.archive = Some(Archive {
+            control_projection: None,
+            ..archive()
+        });
+        let error = refused(case.run(), "reader_projection_unbound");
+        assert_eq!(error.status, StatusCode::CONFLICT);
     }
 
     // ----------------------------------- ha-reader-identity-contract
@@ -3404,14 +3531,16 @@ mod tests {
             swap(CONTROL_TARGET, "/run/vlite/control.json"),
             "reader_file_undelivered",
         );
-        // The archive and control targets are distinct projections.
+        // The archive and control targets are distinct projections: the
+        // archive's file can never serve as the control target, so the
+        // record-bound location refuses it first.
         refused(
             with(|d| {
                 d["files"].as_array_mut().unwrap().remove(4);
                 d["files"][1]["content"]["control_projection"]["store"]["target_file"] =
                     json!(TARGET);
             }),
-            "reader_file_undelivered",
+            "reader_projection_mismatch",
         );
         // Two role files swapped between their projected paths.
         refused(
@@ -3657,10 +3786,56 @@ mod tests {
             .filter(|f| f.kind == FileKind::StorageTarget)
             .collect();
         assert_eq!(targets.len(), 2);
-        for target in targets {
+        for target in &targets {
             let content: Value = serde_json::from_slice(&target.bytes).unwrap();
             assert_eq!(content["client_id"], json!(READER_CLIENT));
         }
+        // The control target is the record's projection; the archive
+        // target is the archive: never one derived from the other.
+        let at = |path: &str| -> Value {
+            let file = targets.iter().find(|f| f.path == path).unwrap();
+            serde_json::from_slice(&file.bytes).unwrap()
+        };
+        assert_eq!(
+            at(CONTROL_TARGET),
+            json!({
+                "account": "t1archive",
+                "container": "control",
+                "coordination_container": "control-coordination",
+                "prefix": "tenants/t1/",
+                "auth": "managed_identity",
+                "client_id": READER_CLIENT
+            })
+        );
+        assert_eq!(at(TARGET)["container"], json!("sets"));
+        // A projection without a coordination container is emitted
+        // without one, and resolves only against that same record.
+        let record = Archive {
+            control_projection: Some(ProjectionTarget {
+                coordination_container: None,
+                ..projection()
+            }),
+            ..archive()
+        };
+        let bare = generate(&Spec {
+            archive: record.clone(),
+            ..spec(7)
+        })
+        .unwrap();
+        refused(generated_case(&bare).run(), "reader_projection_mismatch");
+        let bare = Case {
+            archive: Some(record),
+            ..generated_case(&bare)
+        }
+        .run()
+        .unwrap();
+        let control = bare
+            .files
+            .iter()
+            .find(|f| f.path == CONTROL_TARGET)
+            .unwrap();
+        let control: Value = serde_json::from_slice(&control.bytes).unwrap();
+        assert!(control.get("coordination_container").is_none());
         assert_eq!(body["properties"]["managedEnvironmentId"], json!(env_id()));
         assert!(body["properties"].get("environmentId").is_none());
         assert!(body["properties"]["configuration"].get("secrets").is_none());
@@ -3836,8 +4011,12 @@ mod tests {
     #[test]
     fn generation_refuses_unsupported_inputs() {
         type Change = fn(&mut Spec);
-        let cases: [(Change, &str); 13] = [
+        let cases: [(Change, &str); 14] = [
             (|s| s.generation = 0, "reader_profile_invalid"),
+            (
+                |s| s.archive.control_projection = None,
+                "reader_projection_unbound",
+            ),
             (
                 |s| s.identity.resource_id = writer_app(),
                 "reader_profile_invalid",

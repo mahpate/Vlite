@@ -25,7 +25,11 @@
 //! - the reader worker ([`for_tenant`]): the tenant's newest record, checked
 //!   the same way against the create intent it names, becomes the
 //!   [`Archive`] of the reader evidence; a `set_readers` request never
-//!   supplies one;
+//!   supplies one. A reader additionally needs the create's deployment
+//!   link and its `control_projection` (the reader control target, bound in
+//!   the same record, in containers isolated from the archive's);
+//!   [`reader_inputs::resolve`] then accepts a reader control target only
+//!   if it names exactly that projection;
 //! - the HA writer-secret materializer ([`writer_secret`], CLI
 //!   `tenant-deployment archive-target`): the same checks as the writer
 //!   worker, rendered for `secret-materialization.ps1` to compare its
@@ -36,7 +40,7 @@
 //! holds a matching target file. It grants nothing and dispatches nothing.
 use super::*;
 use crate::server::cloud_backup::{AuthMode, Target};
-use reader_inputs::{Archive, Identity};
+use reader_inputs::{Archive, Identity, ProjectionTarget};
 
 const SCHEMA: &str = "vlite.archive-target-binding/1";
 const MAX_GENERATION: u64 = 1_000_000;
@@ -62,6 +66,11 @@ pub(in crate::server) struct ArchiveTarget {
     /// ([`bind`]). Absent: no deployment may resolve this tenant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) deployment_id: Option<String>,
+    /// Where the tenant's readers read its control projection, bound in
+    /// the same record. Absent: no reader resolves this tenant. Boxed to
+    /// keep `Payload::Create` small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) control_projection: Option<Box<ProjectionTarget>>,
 }
 
 /// deploy.ps1's `DeploymentId` grammar (a private state path component),
@@ -106,6 +115,33 @@ impl ArchiveTarget {
                 .deployment_id
                 .as_deref()
                 .is_none_or(deployment_id_valid)
+            && self
+                .control_projection
+                .as_deref()
+                .is_none_or(|projection| self.projection_valid(projection, &target))
+    }
+
+    /// The control projection is a storage target of the same grammar
+    /// whose containers share none of the archive's (in the same account):
+    /// readers never read their control state from the writer archive.
+    fn projection_valid(&self, projection: &ProjectionTarget, archive: &Target) -> bool {
+        let target = Target {
+            account: projection.account.clone(),
+            container: projection.container.clone(),
+            coordination_container: projection.coordination_container.clone(),
+            prefix: projection.prefix.clone(),
+            ..archive.clone()
+        };
+        let containers = |t: &Target| {
+            let mut names = vec![t.container.clone()];
+            names.extend(t.coordination_container.clone());
+            names
+        };
+        let shared = target.account == archive.account
+            && containers(&target)
+                .iter()
+                .any(|name| containers(archive).contains(name));
+        target.validate().is_ok() && !shared
     }
 }
 
@@ -389,6 +425,7 @@ fn verify(ops: &Operations, intent: &Intent) -> Result<Archive, ApiError> {
         coordination_container: target.coordination_container.clone(),
         prefix: target.prefix.clone(),
         writer_identities: target.writer_identities.clone(),
+        control_projection: target.control_projection.as_deref().cloned(),
     })
 }
 
@@ -477,7 +514,10 @@ pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value,
     }))
 }
 /// The reader consumer: the tenant's newest binding, re-derived from the
-/// create intent it names.
+/// create intent it names. A reader also needs the create to have linked
+/// its deployment (`deployment_link_unbound`) and bound a control
+/// projection (`archive_target_projection_unbound`): the reader's control
+/// target is that record's projection, never derived from the archive.
 pub(super) fn for_tenant(ops: &Operations, tenant: &str) -> Result<Archive, ApiError> {
     let generation = newest(ops, tenant)?.ok_or_else(unbound)?;
     let (stored, _) = ops
@@ -498,7 +538,17 @@ pub(super) fn for_tenant(ops: &Operations, tenant: &str) -> Result<Archive, ApiE
     if create.tenant_id != tenant || create.kind() != Kind::Create {
         return Err(mismatch());
     }
-    verify(ops, &create)
+    let archive = verify(ops, &create)?;
+    if expected_link(&create).is_none() {
+        return Err(link_unbound());
+    }
+    if archive.control_projection.is_none() {
+        return Err(conflict(
+            "archive_target_projection_unbound",
+            "the tenant's create bound no control projection; no reader resolves",
+        ));
+    }
+    Ok(archive)
 }
 
 #[cfg(test)]
@@ -518,15 +568,29 @@ pub(super) mod tests {
                 client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
             }],
             deployment_id: None,
+            control_projection: None,
         }
     }
 
     pub(in crate::server::tenant_provisioning) const DEPLOYMENT: &str = "contoso-ha";
 
-    /// [`target`] linked to the HA deployment [`DEPLOYMENT`].
+    /// The control-projection location [`linked`] binds: isolated from the
+    /// archive's containers, in the same account.
+    pub(in crate::server::tenant_provisioning) fn projection() -> ProjectionTarget {
+        ProjectionTarget {
+            account: "contosoarchive".into(),
+            container: "control-projection".into(),
+            coordination_container: Some("control-coordination".into()),
+            prefix: "tenants/contoso/".into(),
+        }
+    }
+
+    /// [`target`] linked to the HA deployment [`DEPLOYMENT`], binding its
+    /// readers' control projection at [`projection`].
     pub(in crate::server::tenant_provisioning) fn linked(generation: u64) -> ArchiveTarget {
         ArchiveTarget {
             deployment_id: Some(DEPLOYMENT.into()),
+            control_projection: Some(Box::new(projection())),
             ..target(generation)
         }
     }
@@ -1105,5 +1169,133 @@ pub(super) mod tests {
         // Old intents (no target) keep their request digest.
         let value = serde_json::to_value(&intent.payload).unwrap();
         assert!(value.get("archive_target").is_none());
+    }
+
+    #[test]
+    fn a_control_projection_is_valid_only_in_its_grammar_and_isolated_from_the_archive() {
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        assert!(linked(1).valid());
+        let edits: [fn(&mut ProjectionTarget); 8] = [
+            |p| p.account = "Not-An-Account".into(),
+            |p| p.container = "x".into(),
+            |p| p.prefix = "../escape/".into(),
+            |p| p.coordination_container = Some("control-projection".into()),
+            // Sharing a container with the archive, either way round.
+            |p| p.container = "sets".into(),
+            |p| p.container = "coordination".into(),
+            |p| p.coordination_container = Some("sets".into()),
+            |p| p.coordination_container = Some("coordination".into()),
+        ];
+        for (at, edit) in edits.iter().enumerate() {
+            let mut t = linked(1);
+            edit(t.control_projection.as_deref_mut().unwrap());
+            assert!(!t.valid(), "case {at}");
+            let error = accept(&ops, &profile_bytes(None), Some(t)).unwrap_err();
+            assert_eq!(error.code, "operation_request_invalid", "case {at}");
+        }
+        assert!(memory.list("").unwrap().is_empty());
+        // The same container names in another account are isolated.
+        let mut t = linked(1);
+        t.control_projection = Some(Box::new(ProjectionTarget {
+            account: "contosocontrol".into(),
+            container: "sets".into(),
+            coordination_container: Some("coordination".into()),
+            ..projection()
+        }));
+        assert!(t.valid());
+    }
+
+    #[test]
+    fn the_reader_consumer_rereads_the_record_bound_projection_after_a_restart() {
+        let (memory, ops, intent, _) = bound();
+        let (stored, _) = ops.get(&record(&ops, &intent, 1)).unwrap().unwrap();
+        let value: Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            value["target"]["control_projection"],
+            json!({
+                "account": "contosoarchive",
+                "container": "control-projection",
+                "coordination_container": "control-coordination",
+                "prefix": "tenants/contoso/",
+            })
+        );
+        let restarted = Operations::new(memory.clone(), PREFIX);
+        let archive = for_tenant(&restarted, &intent.tenant_id).unwrap();
+        assert_eq!(archive.control_projection, Some(projection()));
+        // The record's, not the archive's: distinct containers.
+        assert_ne!(
+            archive.control_projection.as_ref().unwrap().container,
+            archive.container
+        );
+        // A target binding no projection serializes as before, so earlier
+        // requests keep their digests.
+        let unlinked = serde_json::to_value(target(1)).unwrap();
+        assert!(unlinked.get("control_projection").is_none());
+    }
+
+    #[test]
+    fn a_tampered_or_removed_projection_mismatches_every_consumer() {
+        let (memory, ops, intent, profile) = bound();
+        for edit in [
+            Box::new(|v: &mut Value| {
+                v["target"]["control_projection"]["container"] = json!("elsewhere")
+            }) as Box<dyn FnOnce(&mut Value)>,
+            Box::new(|v: &mut Value| {
+                v["target"]["control_projection"]["account"] = json!("otherarchive")
+            }),
+            Box::new(|v: &mut Value| {
+                v["target"]["control_projection"]["prefix"] = json!("tenants/other/")
+            }),
+            Box::new(|v: &mut Value| {
+                v["target"]["control_projection"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("coordination_container");
+            }),
+            Box::new(|v: &mut Value| {
+                v["target"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("control_projection");
+            }),
+        ] {
+            tamper(&memory, &ops, &intent, 1, edit);
+            assert_eq!(
+                codes(&ops, &intent, &profile),
+                ["archive_target_mismatch"; 3]
+            );
+        }
+    }
+
+    #[test]
+    fn the_reader_consumer_requires_a_linked_create_with_a_bound_projection() {
+        // Bound but naming no deployment: the writer consumer still
+        // resolves; no reader does.
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        let bytes = profile_bytes(Some(WRITER_MI));
+        let profile = aca::Profile::parse(&bytes).unwrap();
+        let unlinked = accept(&ops, &bytes, Some(target(1))).unwrap();
+        assert!(writer(&ops, &ops.load(&unlinked.operation_id).unwrap(), &profile).is_ok());
+        let error = for_tenant(&ops, &unlinked.tenant_id).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "deployment_link_unbound")
+        );
+        // Linked but binding no projection: the writer and its secret still
+        // resolve; no reader does.
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        let mut t = linked(1);
+        t.control_projection = None;
+        let intent = accept(&ops, &bytes, Some(t)).unwrap();
+        assert!(writer(&ops, &ops.load(&intent.operation_id).unwrap(), &profile).is_ok());
+        assert!(writer_secret(&ops, DEPLOYMENT).is_ok());
+        let error = for_tenant(&ops, &intent.tenant_id).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "archive_target_projection_unbound")
+        );
     }
 }

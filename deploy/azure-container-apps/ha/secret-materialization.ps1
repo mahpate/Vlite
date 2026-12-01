@@ -13,7 +13,9 @@
 # must equal the per-tenant+generation binding of the create linked to this DeploymentId, re-read from
 # the control-plane operation store through `vlite-server tenant-deployment archive-target --deployment`
 # on every consumer. deploy.ps1 resolves the same binding (Get-VLiteHaStoreArchiveBinding) to derive
-# the writer archive-target secret; it calls nothing else here.
+# the writer and reader archive-target secrets and checks each (Assert-VLiteHaWriterArchiveSecret,
+# Assert-VLiteHaReaderArchiveSecret); it calls nothing else here. The reader plan does not yet bind
+# the archive authority.
 
 $script:VLiteHaMaterializationSchema = 'vlite.ha-secret-materialization/1'
 $script:VLiteHaSecretNameMax = 20  # ACA secret-name bound (aca::SECRET_NAME_MAX).
@@ -234,28 +236,44 @@ function Get-VLiteHaStoreArchiveBinding($Locator) {
     }
 }
 
-# The writer's archive-target secret must name exactly the bound account, containers and prefix with
-# managed-identity auth, as one of the bound writer identities; no other key (e.g. an endpoint).
-function Assert-VLiteHaWriterArchiveSecret($Binding, $Value) {
-    $mismatch = 'secret_materialization_archive_mismatch: the writer archive-target secret does not name the store-bound archive target; contents are withheld.'
+# An archive-target secret must name exactly the bound account, containers and prefix with
+# managed-identity auth; no other key (e.g. an endpoint). Returns the parsed secret.
+function Assert-VLiteHaArchiveSecretLocation($Binding, $Value, [string]$Mismatch) {
     try {
         $secret = $Value | ConvertFrom-Json -AsHashtable -ErrorAction Stop
     } catch {
-        throw $mismatch
+        throw $Mismatch
     }
-    if ($secret -isnot [hashtable]) { throw $mismatch }
+    if ($secret -isnot [hashtable]) { throw $Mismatch }
     $expected = @('account', 'auth', 'client_id', 'container', 'prefix')
     if ($null -ne $Binding.coordination_container) { $expected += 'coordination_container' }
     $actual = @($secret.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive) -join ','
     if ($actual -cne (@($expected | Sort-Object -CaseSensitive) -join ',') -or $secret.auth -cne 'managed_identity') {
-        throw $mismatch
+        throw $Mismatch
     }
     foreach ($key in @('account', 'container', 'prefix', 'coordination_container')) {
-        if ($null -ne $Binding[$key] -and $secret[$key] -cne $Binding[$key]) { throw $mismatch }
+        if ($null -ne $Binding[$key] -and $secret[$key] -cne $Binding[$key]) { throw $Mismatch }
     }
+    $secret
+}
+
+# The writer's archive-target secret names the bound location as one of the bound writer identities.
+function Assert-VLiteHaWriterArchiveSecret($Binding, $Value) {
+    $secret = Assert-VLiteHaArchiveSecretLocation $Binding $Value 'secret_materialization_archive_mismatch: the writer archive-target secret does not name the store-bound archive target; contents are withheld.'
     if ($secret.client_id -isnot [string] -or
         @($Binding.writer_identities | Where-Object { $_.client_id -ceq $secret.client_id }).Count -ne 1) {
         throw 'secret_materialization_archive_identity_mismatch: the writer archive-target secret names an identity that is not a bound writer identity.'
+    }
+}
+
+# The reader's archive-target secret names the same bound location as the reader's own identity,
+# which is never a bound writer identity.
+function Assert-VLiteHaReaderArchiveSecret($Binding, $Value, [string]$ReaderClientId) {
+    $secret = Assert-VLiteHaArchiveSecretLocation $Binding $Value 'secret_materialization_archive_mismatch: the reader archive-target secret does not name the store-bound archive target; contents are withheld.'
+    if ([string]::IsNullOrEmpty($ReaderClientId) -or $secret.client_id -isnot [string] -or
+        $secret.client_id -cne $ReaderClientId -or
+        @($Binding.writer_identities | Where-Object { $_.client_id -ceq $ReaderClientId }).Count) {
+        throw 'secret_materialization_archive_identity_mismatch: the reader archive-target secret names an identity other than the reader identity, or a bound writer identity.'
     }
 }
 
