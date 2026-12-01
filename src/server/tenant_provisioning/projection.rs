@@ -25,6 +25,11 @@
 //! never extended by rereading the same witness, however healthy the
 //! projection reads are. A wall clock that falls behind the monotonic one by
 //! more than the uncertainty is a sticky `projection_clock_regressed`.
+//! A source-read start ahead of the consumer by more than that same proven
+//! uncertainty is `projection_freshness_unproven`, including on a first read
+//! after restart; it cannot grant an extra freshness budget.
+//! Once either clock expires an accepted witness, wall-clock motion within
+//! the allowance cannot make that witness fresh again.
 //!
 //! Not covered (see the PRD, section 15): there is no production publisher
 //! (the control worker, ITEM-010/016). A backend opts in only by its
@@ -368,6 +373,11 @@ impl Publisher {
 /// The approved pairwise clock uncertainty, backed by qualified clock
 /// evidence (OD-005). Nothing can produce one outside tests yet: no
 /// configured number, flag, file or caller assertion is clock evidence.
+/// The missing prerequisite is separately acquired run-wide calibration
+/// covering the source/publisher/consumer clocks and their exact process
+/// lifetimes, from the source read through the unchanged witness deadline.
+/// Endpoint samples without an independent continuity envelope cannot supply
+/// it, nor can a proof from a process lifetime before a restart.
 pub(in crate::server) struct ClockProof {
     uncertainty_ms: u64,
 }
@@ -391,6 +401,17 @@ struct Accepted {
     digest: String,
     /// Monotonic ms at which the witness expires here.
     expires: u64,
+}
+
+impl Accepted {
+    fn expired(&mut self, wall: u64, mono: u64, uncertainty: u64) -> bool {
+        if wall.saturating_add(uncertainty) >= self.projection.deadline_unix_ms {
+            // Remember wall expiry on the monotonic clock too; a later wall
+            // correction within the allowance must not revive this witness.
+            self.expires = self.expires.min(mono);
+        }
+        mono >= self.expires
+    }
 }
 
 #[derive(Default)]
@@ -541,16 +562,22 @@ impl Reader {
                     "the control projection went backwards",
                 ));
             }
-            if projection.witness_revision == old.witness_revision {
-                // A reread never renews the witness; past its expiry the
-                // poll reports the same staleness `current` refuses with.
-                if mono >= accepted.expires
-                    || wall.saturating_add(uncertainty) >= old.deadline_unix_ms
-                {
-                    return Err(stale());
-                }
-                return Ok(old.source_generation);
+        }
+        // A causally completed source read cannot start beyond the proven
+        // pairwise allowance. In particular, restart must not accept a future
+        // witness and turn its clock mismatch into more than S_ctl of validity.
+        if projection.read_start_unix_ms > wall.saturating_add(uncertainty) {
+            return Err(unproven());
+        }
+        if let Some(accepted) = &mut state.accepted
+            && projection.witness_revision == accepted.projection.witness_revision
+        {
+            // A reread never renews the witness; past its expiry the
+            // poll reports the same staleness `current` refuses with.
+            if accepted.expired(wall, mono, uncertainty) {
+                return Err(stale());
             }
+            return Ok(accepted.projection.source_generation);
         }
         let remaining = projection
             .deadline_unix_ms
@@ -582,15 +609,13 @@ impl Reader {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (wall, mono) = now();
         let uncertainty = self.check_clock(&mut state, wall, mono)?;
-        let accepted = state.accepted.as_ref().ok_or_else(|| {
+        let accepted = state.accepted.as_mut().ok_or_else(|| {
             unavailable(
                 "projection_unavailable",
                 "the control projection has not been read",
             )
         })?;
-        if mono >= accepted.expires
-            || wall.saturating_add(uncertainty) >= accepted.projection.deadline_unix_ms
-        {
+        if accepted.expired(wall, mono, uncertainty) {
             return Err(stale());
         }
         Ok(accepted.projection.clone())
@@ -954,6 +979,58 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn a_future_source_witness_is_unproven_including_after_restart() {
+        let memory = world(true, 0x1234);
+        publisher(&memory).publish(T, None, || 1_000).unwrap();
+        let reader = reader(&memory);
+        reader.poll_at(1_000, 0).unwrap();
+        publisher(&memory).publish(T, None, || 2_000).unwrap();
+        let published = memory.raw(NAME).unwrap();
+
+        assert_eq!(
+            code(reader.poll_at(1_499, 499)),
+            "projection_freshness_unproven"
+        );
+        // Refusing a newer witness cannot renew or replace the accepted one.
+        assert_eq!(reader.current_at(1_499, 499).unwrap().witness_revision, 1);
+        let restarted = super::tests::reader(&memory);
+        assert_eq!(
+            code(restarted.poll_at(1_499, 0)),
+            "projection_freshness_unproven"
+        );
+        assert_eq!(
+            code(restarted.current_at(1_499, 0)),
+            "projection_unavailable"
+        );
+        assert_eq!(memory.raw(NAME).unwrap(), published);
+
+        // Exactly the existing allowance is valid, but leaves at most the
+        // original S_ctl, not S_ctl plus an ahead-of-consumer source clock.
+        restarted.poll_at(1_500, 1).unwrap();
+        assert!(restarted.current_at(1_500 + S_CTL - 1, S_CTL).is_ok());
+        assert_eq!(
+            code(restarted.current_at(1_500 + S_CTL, 1 + S_CTL)),
+            "projection_stale"
+        );
+        // The rejected poll also did not extend the older reader's deadline.
+        assert_eq!(code(reader.current_at(10_500, 9_500)), "projection_stale");
+    }
+
+    #[test]
+    fn a_future_source_witness_cannot_borrow_validity_from_a_large_timestamp() {
+        let memory = world(true, 0x1234);
+        publisher(&memory)
+            .publish(T, None, || u64::MAX - S_CTL)
+            .unwrap();
+        let reader = reader(&memory);
+        assert_eq!(
+            code(reader.poll_at(1_000, 0)),
+            "projection_freshness_unproven"
+        );
+        assert_eq!(code(reader.current_at(1_000, 0)), "projection_unavailable");
+    }
+
+    #[test]
     fn a_stalled_publisher_expires_at_the_original_deadline_despite_healthy_reads() {
         let memory = world(true, 0x1234);
         let objects = Objects::new(memory.clone(), SOURCE);
@@ -1012,6 +1089,33 @@ pub(in crate::server) mod tests {
         assert!(wall.current_at(10_499, 4_999).is_ok());
         assert_eq!(code(wall.poll_at(10_500, 5_000)), "projection_stale");
         assert_eq!(code(wall.current_at(10_500, 5_000)), "projection_stale");
+    }
+
+    #[test]
+    fn wall_expiry_cannot_be_undone_by_a_clock_correction_within_the_allowance() {
+        for expire_by_poll in [false, true] {
+            let memory = world(true, 0x1234);
+            publisher(&memory).publish(T, None, || 1_000).unwrap();
+            let reader = reader(&memory);
+            reader.poll_at(1_200, 0).unwrap();
+            assert!(reader.current_at(10_499, 4_999).is_ok());
+            if expire_by_poll {
+                assert_eq!(code(reader.poll_at(10_500, 5_000)), "projection_stale");
+            } else {
+                assert_eq!(code(reader.current_at(10_500, 5_000)), "projection_stale");
+            }
+            // Only 2 ms behind the monotonic expectation: not a clock-proof
+            // regression, but the original witness has already expired.
+            assert_eq!(code(reader.current_at(10_499, 5_001)), "projection_stale");
+            assert_eq!(code(reader.poll_at(10_499, 5_001)), "projection_stale");
+            // A genuinely new source read may renew validity as before.
+            publisher(&memory).publish(T, None, || 10_500).unwrap();
+            assert_eq!(reader.poll_at(10_500, 5_002).unwrap(), 1);
+            assert_eq!(
+                reader.current_at(10_500, 5_002).unwrap().witness_revision,
+                2
+            );
+        }
     }
 
     #[test]
