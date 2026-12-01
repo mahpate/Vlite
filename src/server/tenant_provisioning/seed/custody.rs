@@ -3,6 +3,8 @@
 use super::*;
 use std::fs::File;
 
+pub(in super::super) mod delivery;
+
 fn refused() -> ApiError {
     conflict(
         "seed_key_custody_unproven",
@@ -164,15 +166,21 @@ impl SeedKeySource for Original {
 }
 
 impl Original {
-    /// Commit to the exact ASCII bytes the writer must receive, without
-    /// exporting the original to the CLI, its caller or the control worker.
-    pub(in super::super) fn writer_binding(&self) -> Value {
+    /// The lower-case hex projection the writer receives; the caller wipes it.
+    fn encoded(&self) -> [u8; 64] {
         const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut encoded = [0; 64];
         for (pair, &byte) in encoded.as_chunks_mut::<2>().0.iter_mut().zip(&self.bytes.0) {
             pair[0] = DIGITS[usize::from(byte >> 4)];
             pair[1] = DIGITS[usize::from(byte & 15)];
         }
+        encoded
+    }
+
+    /// Commit to the exact ASCII bytes the writer must receive, without
+    /// exporting the original to the CLI, its caller or the control worker.
+    pub(in super::super) fn writer_binding(&self) -> Value {
+        let mut encoded = self.encoded();
         let digest = sha256_hex(&encoded);
         crate::crypto::wipe(&mut encoded);
         json!({

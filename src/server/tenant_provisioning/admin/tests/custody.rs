@@ -2,6 +2,10 @@ use super::*;
 use crate::server::tenant_provisioning::{archive_target::tests::linked, seed_tests};
 
 fn request(key: &str) -> Submission {
+    request_with(key, |_| {})
+}
+
+fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
     let mut value = create_request(key, "encrypted");
     let reference = aca::seed_key_reference(&Operations::operation_id(CLI_ACTOR, key)).unwrap();
     let mut profile: Value = serde_json::from_str(PROFILE).unwrap();
@@ -9,6 +13,7 @@ fn request(key: &str) -> Submission {
         "dimensions": 3, "encryption": {"mode": "secret_reference", "secretRef": reference},
     });
     seed_tests::create::launch(&mut profile);
+    edit(&mut profile);
     let profile = profile.to_string();
     let init = r#"{"mode":"empty"}"#;
     value["contents"] = json!([profile, init]);
@@ -258,5 +263,380 @@ mod linux {
             "seed_key_custody_unproven"
         );
         assert!(memory.names().is_empty());
+    }
+
+    mod delivery {
+        use super::*;
+        use crate::server::tenant_provisioning::seed::custody::delivery::{
+            Delivery, Recording, Reply, Transport, deliver,
+        };
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        const WRITER: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/writer";
+        const DELIVERY: &str = "writer-key-delivery.json";
+
+        /// Method, URL, content type and body of one recorded request.
+        type Sent = (String, String, Option<String>, Option<Vec<u8>>);
+
+        /// Records every request in memory; answers from a script and
+        /// fails, without answering, any request beyond it.
+        #[derive(Default)]
+        struct Arm {
+            replies: RefCell<VecDeque<Result<Reply, ApiError>>>,
+            sent: RefCell<Vec<Sent>>,
+        }
+
+        impl Recording for Arm {}
+
+        impl Transport for Arm {
+            fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
+                self.sent.borrow_mut().push((
+                    request.method().to_string(),
+                    request.url().to_string(),
+                    request
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .map(|v| v.to_str().unwrap().to_owned()),
+                    request.body().map(|b| b.as_bytes().unwrap().to_vec()),
+                ));
+                self.replies
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| Err(conflict("unscripted", "unscripted request")))
+            }
+        }
+
+        fn arm(replies: impl IntoIterator<Item = Result<Reply, ApiError>>) -> Arm {
+            Arm {
+                replies: RefCell::new(replies.into_iter().collect()),
+                ..Arm::default()
+            }
+        }
+
+        fn status(status: u16) -> Result<Reply, ApiError> {
+            Ok(Reply {
+                status,
+                bytes: Vec::new(),
+            })
+        }
+
+        fn found(app: &Value) -> Result<Reply, ApiError> {
+            Ok(Reply {
+                status: 200,
+                bytes: app.to_string().into_bytes(),
+            })
+        }
+
+        fn methods(arm: &Arm) -> Vec<String> {
+            arm.sent.borrow().iter().map(|s| s.0.clone()).collect()
+        }
+
+        fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
+            deliver(&d.ops, "contoso", || d.custody(), arm)
+        }
+
+        /// What a later read of the delivered app would show: ARM lists
+        /// secret names, never values.
+        fn live(sent: &Value) -> Value {
+            let mut app = sent.clone();
+            app["id"] = json!(WRITER);
+            app["type"] = json!("Microsoft.App/containerApps");
+            for secret in app["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+            {
+                secret.as_object_mut().unwrap().remove("value");
+            }
+            app
+        }
+
+        fn no_key_stored(memory: &Memory, key: &[u8]) {
+            let encoded = hex(key);
+            for name in memory.names() {
+                let stored = memory.raw(&name).unwrap();
+                assert!(!stored.windows(32).any(|s| s == key));
+                assert!(!String::from_utf8_lossy(&stored).contains(&encoded));
+            }
+        }
+
+        /// Delivers once successfully and returns the PUT body.
+        fn delivered(d: &Deployments) -> Value {
+            submit(d, "contoso").unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(d, &arm).unwrap(), Delivery::Dispatched);
+            serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap()
+        }
+
+        #[test]
+        fn creates_the_absent_writer_once_with_the_sole_retained_key_on_the_pinned_launch() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let accepted = submit(&d, "contoso").unwrap();
+            let id = &accepted.intent.operation_id;
+            let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
+            let encoded = hex(&key);
+            let binding = view(&d, "contoso").unwrap()["writer_key"].clone();
+            let name = binding["reference"]
+                .as_str()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_owned();
+
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let url = format!("https://management.azure.com{WRITER}?api-version=2026-07-01");
+            let sent = arm.sent.borrow();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                (sent[0].0.as_str(), sent[0].1.as_str(), &sent[0].3),
+                ("GET", url.as_str(), &None)
+            );
+            assert_eq!(
+                (sent[1].0.as_str(), sent[1].1.as_str()),
+                ("PUT", url.as_str())
+            );
+            assert_eq!(sent[1].2.as_deref(), Some("application/json"));
+            let body: Value = serde_json::from_slice(sent[1].3.as_ref().unwrap()).unwrap();
+
+            // Exactly the retained body, its owner, and one {name, value}.
+            let loaded = d.ops.load(id).unwrap();
+            let profile = aca::Profile::resolve(&loaded).unwrap();
+            let mut expected = profile.bodies().get(WRITER).unwrap().clone();
+            expected["tags"] =
+                json!({"vlite-tenant": format!("vlite-tenant:{}", loaded.intent.tenant_id)});
+            expected["properties"]["configuration"]["secrets"] =
+                json!([{"name": name, "value": encoded}]);
+            assert!(body == expected, "value-bearing writer body differs");
+            assert_eq!(binding["projected_sha256"], sha(&encoded));
+            let container = &body["properties"]["template"]["containers"][0];
+            assert!(container["image"].as_str().unwrap().contains("@sha256:"));
+            assert_eq!(container["command"], json!(["/usr/local/bin/vlite-server"]));
+            assert_eq!(
+                container["env"],
+                json!([{"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": name}])
+            );
+
+            // The journal is value-free and names the bound target.
+            let intent: Value =
+                serde_json::from_slice(&memory.raw(&d.ops.name(id, DELIVERY)).unwrap()).unwrap();
+            assert_eq!(intent["writer"], WRITER);
+            assert_eq!(intent["secret_name"], name);
+            assert_eq!(intent["projected_sha256"], sha(&encoded));
+            no_key_stored(&memory, &key);
+        }
+
+        #[test]
+        fn restart_only_reads_back_and_never_resends_or_takes_names_as_proof() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let sent = delivered(&d);
+            drop(d);
+            let d = open(&memory, dir.path());
+
+            let bound = arm([found(&live(&sent))]);
+            assert_eq!(run(&d, &bound).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&bound), ["GET"]);
+
+            let mut foreign = live(&sent);
+            foreign["properties"]["template"]["containers"][0]["image"] = json!(format!(
+                "example.azurecr.io/vlite@sha256:{}",
+                "1".repeat(64)
+            ));
+            let mut unnamed = live(&sent);
+            unnamed["properties"]["configuration"]["secrets"] = json!([]);
+            let mut moved = live(&sent);
+            moved["properties"]["environmentId"] = json!(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/other"
+            );
+            let mut unowned = live(&sent);
+            unowned["tags"]["vlite-tenant"] = json!("vlite-tenant:other");
+            let mut other_id = live(&sent);
+            other_id["id"] = json!(format!("{WRITER}-other"));
+            let mut extra = live(&sent);
+            extra["properties"]["template"]["initContainers"] = json!([{"name":"unbound"}]);
+            for app in [foreign, unnamed, moved, unowned, other_id, extra] {
+                let arm = arm([found(&app)]);
+                assert_eq!(
+                    run(&d, &arm).unwrap_err().code,
+                    "writer_key_delivery_target_unproven"
+                );
+                assert_eq!(methods(&arm), ["GET"]);
+            }
+            for reply in [status(404), status(500), Err(conflict("lost", "lost"))] {
+                let arm = arm([reply]);
+                assert_eq!(
+                    run(&d, &arm).unwrap_err().code,
+                    "writer_key_delivery_unconfirmed"
+                );
+                assert_eq!(methods(&arm), ["GET"]);
+            }
+        }
+
+        #[test]
+        fn lost_or_failed_create_is_unconfirmed_and_never_retried() {
+            for failure in [status(500), Err(conflict("lost", "lost"))] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                submit(&d, "contoso").unwrap();
+                let first = arm([status(404), failure]);
+                assert_eq!(
+                    run(&d, &first).unwrap_err().code,
+                    "writer_key_delivery_unconfirmed"
+                );
+                assert_eq!(methods(&first), ["GET", "PUT"]);
+                drop(d);
+                let d = open(&memory, dir.path());
+                let again = arm([status(404)]);
+                assert_eq!(
+                    run(&d, &again).unwrap_err().code,
+                    "writer_key_delivery_unconfirmed"
+                );
+                assert_eq!(methods(&again), ["GET"]);
+            }
+        }
+
+        #[test]
+        fn ambiguous_intent_create_sends_nothing_and_then_only_reconciles() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = submit(&d, "contoso").unwrap().intent.operation_id;
+            memory.fault(Op::Put, DELIVERY, Fault::After, 0, 1);
+            // The landed-but-unacknowledged intent may have been anyone's:
+            // read the app back, never send.
+            let first = arm([status(404), status(404)]);
+            assert_eq!(
+                run(&d, &first).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&first), ["GET", "GET"]);
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_some());
+            let again = arm([status(404)]);
+            assert_eq!(
+                run(&d, &again).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&again), ["GET"]);
+        }
+
+        #[test]
+        fn existing_or_unreadable_target_is_never_written_or_journaled() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = submit(&d, "contoso").unwrap().intent.operation_id;
+            let before = memory.names();
+            for reply in [
+                found(&json!({"properties": {}})),
+                status(403),
+                status(200),
+                Err(conflict("lost", "lost")),
+            ] {
+                let arm = arm([reply]);
+                assert_eq!(
+                    run(&d, &arm).unwrap_err().code,
+                    "writer_key_delivery_target_unproven"
+                );
+                assert_eq!(methods(&arm), ["GET"]);
+            }
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+            assert_eq!(memory.names(), before);
+        }
+
+        #[test]
+        fn tampered_original_commitment_intent_or_link_sends_nothing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            delivered(&d);
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let silent = |d: &Deployments, deployment: &str| {
+                let arm = arm([]);
+                let code = deliver(&d.ops, deployment, || d.custody(), &arm)
+                    .unwrap_err()
+                    .code;
+                assert!(arm.sent.borrow().is_empty());
+                code
+            };
+
+            let intent = d.ops.name(&id, DELIVERY);
+            let recorded = memory.raw(&intent).unwrap();
+            let mut changed: Value = serde_json::from_slice(&recorded).unwrap();
+            changed["projected_sha256"] = json!(sha("rotated"));
+            memory.set_raw(&intent, changed.to_string().as_bytes());
+            assert_eq!(silent(&d, "contoso"), "writer_key_delivery_intent_mismatch");
+            memory.set_raw(&intent, &recorded);
+
+            let p = key_path(dir.path(), "contoso");
+            let bytes = fs::read(&p).unwrap();
+            let mut tampered = bytes.clone();
+            tampered[40] ^= 1;
+            fs::write(&p, &tampered).unwrap();
+            assert_eq!(silent(&d, "contoso"), "seed_key_custody_unproven");
+            fs::write(&p, &bytes).unwrap();
+
+            let record = d.ops.name(&id, "seed-key-custody.json");
+            let commitment = memory.raw(&record).unwrap();
+            memory.set_raw(&record, b"{}");
+            assert_eq!(silent(&d, "contoso"), "seed_key_custody_unproven");
+            memory.set_raw(&record, &commitment);
+
+            // No admin custody, or no linked create: nothing to deliver.
+            let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
+            assert_eq!(silent(&unlocked, "contoso"), "seed_key_custody_unproven");
+            assert_eq!(silent(&d, "fabrikam"), "deployment_link_unbound");
+            assert_eq!(memory.raw(&intent).unwrap(), recorded);
+            no_key_stored(&memory, &bytes[32..]);
+        }
+
+        #[test]
+        fn a_launch_with_any_other_secret_input_or_environment_is_not_delivered() {
+            let auth = |profile: &mut Value| {
+                profile["resources"][0]["body"]["properties"]["template"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "VLITE_AUTH_TOKEN", "secretRef": "auth-token"}));
+            };
+            let environments = |profile: &mut Value| {
+                let body = &mut profile["resources"][0]["body"]["properties"];
+                body["managedEnvironmentId"] = body["environmentId"].clone();
+            };
+            let all_secrets_volume = |profile: &mut Value| {
+                profile["resources"][0]["body"]["properties"]["template"]["volumes"] =
+                    json!([{"name": "material", "storageType": "Secret"}]);
+            };
+            for edit in [
+                &auth as &dyn Fn(&mut Value),
+                &environments,
+                &all_secrets_volume,
+            ] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                accept(
+                    &d,
+                    CLI_ACTOR,
+                    Kind::Create,
+                    None,
+                    request_with("contoso", edit),
+                    NOW,
+                )
+                .unwrap();
+                let before = memory.names();
+                let arm = arm([]);
+                assert_eq!(
+                    run(&d, &arm).unwrap_err().code,
+                    "writer_key_delivery_launch_unbound"
+                );
+                assert!(arm.sent.borrow().is_empty());
+                assert_eq!(memory.names(), before);
+            }
+        }
     }
 }

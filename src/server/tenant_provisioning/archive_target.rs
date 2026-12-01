@@ -485,6 +485,22 @@ pub(super) fn writer_secret_with_custody(
     deployment: &str,
     custody: impl FnOnce() -> Result<seed::custody::Directory, ApiError>,
 ) -> Result<Value, ApiError> {
+    let (loaded, profile, mut view) = linked_writer(ops, deployment)?;
+    if profile.seed_key_version().is_some() {
+        view["writer_key"] = custody()?
+            .original(ops, &loaded, &profile, None)?
+            .writer_binding();
+    }
+    Ok(view)
+}
+
+/// The authority chain of [`writer_secret_with_custody`], without custody:
+/// the create linked to `deployment`, its resolved writer profile and the
+/// value-free view. Writer key delivery rereads exactly this chain.
+pub(super) fn linked_writer(
+    ops: &Operations,
+    deployment: &str,
+) -> Result<(Loaded, aca::Profile, Value), ApiError> {
     // Also keeps a caller-chosen ID out of object names.
     if !deployment_id_valid(deployment) {
         return Err(link_unbound());
@@ -507,7 +523,7 @@ pub(super) fn writer_secret_with_custody(
     let (target, _) = expected(&loaded.intent).ok_or_else(unbound)?;
     let profile = aca::Profile::resolve(&loaded)?;
     let archive = writer(ops, &loaded, &profile)?;
-    let mut view = json!({
+    let view = json!({
         "deployment_id": deployment,
         "tenant_id": archive.tenant_id,
         "operation_id": loaded.intent.operation_id,
@@ -525,12 +541,7 @@ pub(super) fn writer_secret_with_custody(
             "prefix": p.prefix,
         })),
     });
-    if profile.seed_key_version().is_some() {
-        view["writer_key"] = custody()?
-            .original(ops, &loaded, &profile, None)?
-            .writer_binding();
-    }
-    Ok(view)
+    Ok((loaded, profile, view))
 }
 
 #[cfg(test)]

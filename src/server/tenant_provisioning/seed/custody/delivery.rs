@@ -1,0 +1,313 @@
+//! DD-006 writer key delivery, offline only. The locked admin rereads the
+//! linked accepted create, the private original and the retained launch,
+//! then creates the target writer app once: its exact retained body
+//! (digest-pinned image, explicit command and args, sole key input) plus
+//! exactly one ACA app secret `{name, value}`, the shape of the existing
+//! app-secret contract (`secret-application.ps1`), sent only after the app
+//! reads absent. A value-free intent is created before the body exists; once
+//! it exists the key is never sent again, only the app is read back.
+//!
+//! No production transport exists: ACA ignores `If-None-Match: *`, so a
+//! pre-read 404 does not make the PUT create-only, and neither a 2xx nor a
+//! listed secret name proves the bytes a writer received or what it runs.
+//! Writer activation stays refused until that provenance evidence exists.
+// Only the Linux admin custody tests reach this path; nothing in production.
+#![cfg_attr(not(all(test, target_os = "linux")), allow(dead_code))]
+use super::*;
+use crate::server::tenant_provisioning::{archive_target, digest, resource_id};
+use crate::server::unique_json::UniqueJson;
+use reqwest::blocking::Request;
+use reqwest::{Method, Url};
+
+const BASE: &str = "https://management.azure.com";
+const API_VERSION: &str = "2026-07-01";
+const INTENT: &str = "writer-key-delivery.json";
+const SCHEMA: &str = "vlite.writer-key-delivery/1";
+
+mod offline {
+    pub trait Recording {}
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server::tenant_provisioning) use offline::Recording;
+
+/// One ARM request for the target writer app. An adapter must authorize only
+/// that app, bound the reply, and never redirect, retry or list secret values.
+/// Only a recording adapter exists until create-only delivery is qualified.
+pub(in crate::server::tenant_provisioning) trait Transport:
+    offline::Recording
+{
+    fn send(&self, request: Request) -> Result<Reply, ApiError>;
+}
+
+pub(in crate::server::tenant_provisioning) struct Reply {
+    pub(in crate::server::tenant_provisioning) status: u16,
+    pub(in crate::server::tenant_provisioning) bytes: Vec<u8>,
+}
+
+/// Neither outcome is runtime proof.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::server::tenant_provisioning) enum Delivery {
+    /// This call sent the one create and ARM answered 2xx.
+    Dispatched,
+    /// A later read found the app on the retained launch and naming the key
+    /// secret; the value it holds is not observed.
+    NamesPresent,
+}
+
+fn unconfirmed() -> ApiError {
+    conflict(
+        "writer_key_delivery_unconfirmed",
+        "writer key delivery may have been applied; reconcile the exact writer app read-only, never resend or rotate the key",
+    )
+}
+
+fn target() -> ApiError {
+    conflict(
+        "writer_key_delivery_target_unproven",
+        "the target writer app is not proven absent or bound to the retained launch; no key is sent",
+    )
+}
+
+fn launch() -> ApiError {
+    conflict(
+        "writer_key_delivery_launch_unbound",
+        "the retained writer launch is not a key-only create this path can deliver",
+    )
+}
+
+fn mismatch() -> ApiError {
+    conflict(
+        "writer_key_delivery_intent_mismatch",
+        "the recorded writer key delivery intent does not match the retained create, launch or original",
+    )
+}
+
+/// The `environmentId`/`managedEnvironmentId` values `app` declares.
+fn environments(app: &Value) -> Vec<&str> {
+    ["environmentId", "managedEnvironmentId"]
+        .iter()
+        .filter_map(|k| app.get("properties")?.get(*k))
+        .map(|v| v.as_str().unwrap_or_default())
+        .collect()
+}
+
+/// Every `secretRef` anywhere in `value` (`None` if one is not a string).
+fn refs<'a>(value: &'a Value, found: &mut Vec<&'a str>) -> Option<()> {
+    match value {
+        Value::Array(items) => items.iter().try_for_each(|v| refs(v, found)),
+        Value::Object(map) => map.iter().try_for_each(|(k, v)| {
+            if k.eq_ignore_ascii_case("secretRef") {
+                found.push(v.as_str()?);
+                Some(())
+            } else {
+                refs(v, found)
+            }
+        }),
+        _ => Some(()),
+    }
+}
+
+fn container(app: &Value) -> Option<&Value> {
+    let containers = app.pointer("/properties/template/containers")?.as_array()?;
+    (containers.len() == 1).then(|| &containers[0])
+}
+
+/// A read-only GET: `Some(None)` absent, `Some(Some(app))` present, `None`
+/// unknown.
+fn observe(arm: &dyn Transport, url: &Url) -> Option<Option<Value>> {
+    let reply = arm.send(Request::new(Method::GET, url.clone())).ok()?;
+    match reply.status {
+        404 => Some(None),
+        200 if reply.bytes.len() <= 4 * 1024 * 1024 => {
+            serde_json::from_slice::<UniqueJson>(&reply.bytes)
+                .ok()
+                .map(|v| v.0)
+                .filter(Value::is_object)
+                .map(Some)
+        }
+        _ => None,
+    }
+}
+
+/// The live app carries the operation's owner, the bound environment and
+/// the retained launch, and names the key secret exactly once.
+fn bound(
+    found: &Value,
+    body: &Value,
+    writer: &str,
+    owner: &str,
+    environment: &str,
+    name: &str,
+) -> bool {
+    let live = environments(found);
+    found
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.eq_ignore_ascii_case(writer))
+        && found
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
+        && found.pointer("/properties/configuration/secrets") == Some(&json!([{"name": name}]))
+        && found
+            .pointer("/properties/template/initContainers")
+            .is_none()
+        && found.pointer("/properties/template/volumes")
+            == body.pointer("/properties/template/volumes")
+        && digest::observed_digest(body, found) == digest::config_digest(body)
+        && !live.is_empty()
+        && live.iter().all(|e| e.eq_ignore_ascii_case(environment))
+        && found
+            .get("tags")
+            .and_then(|t| t.get(aca::OWNER_TAG))
+            .and_then(Value::as_str)
+            == Some(owner)
+        && matches!((container(found), container(body)), (Some(live), Some(want))
+            if ["name", "image", "command", "args", "env", "volumeMounts"].iter().all(|k| live.get(k) == want.get(k)))
+}
+
+/// Delivers the retained original to the writer linked to `deployment`, at
+/// most once. Only the locked admin's `custody` can supply the original;
+/// the caller supplies no body, name or value.
+pub(in crate::server::tenant_provisioning) fn deliver(
+    ops: &Operations,
+    deployment: &str,
+    custody: impl FnOnce() -> Result<Directory, ApiError>,
+    arm: &dyn Transport,
+) -> Result<Delivery, ApiError> {
+    let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
+    if profile.seed_key_version().is_none() {
+        return Err(launch());
+    }
+    let original = custody()?.original(ops, &loaded, &profile, None)?;
+    let intent = &loaded.intent;
+    let writer = &original.writer;
+    let body = profile.bodies().get(writer).ok_or_else(launch)?;
+    let name = original.reference.split_once('@').ok_or_else(launch)?.0;
+    let environment = match environments(body)[..] {
+        [one] => one,
+        _ => return Err(launch()),
+    };
+    let mut secrets = Vec::new();
+    if refs(body, &mut secrets).is_none()
+        || secrets != [name]
+        || body.pointer("/properties/configuration/secrets").is_some()
+        || body
+            .pointer("/properties/template/volumes")
+            .is_some_and(|v| {
+                !v.as_array().is_some_and(|volumes| {
+                    volumes.iter().all(|volume| {
+                        matches!(
+                            volume.get("storageType").and_then(Value::as_str),
+                            Some("AzureFile" | "EmptyDir")
+                        )
+                    })
+                })
+            })
+        || !matches!(
+            resource_id::parse(writer),
+            Some((resource_id::Type::ContainerApp, _))
+        )
+        || !matches!(
+            resource_id::parse(environment),
+            Some((resource_id::Type::ManagedEnvironment, _))
+        )
+        || !body.get("properties").is_some_and(Value::is_object)
+        || !body
+            .pointer("/properties/configuration")
+            .is_none_or(Value::is_object)
+        || !body.get("tags").is_none_or(|t| {
+            t.as_object()
+                .is_some_and(|t| !t.keys().any(|k| k.eq_ignore_ascii_case(aca::OWNER_TAG)))
+        })
+    {
+        return Err(launch());
+    }
+    let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
+    let mut url = Url::parse(&format!("{BASE}{writer}")).map_err(|_| launch())?;
+    url.query_pairs_mut()
+        .append_pair("api-version", API_VERSION);
+    let record = serde_json::to_vec(&json!({
+        "schema": SCHEMA,
+        "deployment_id": deployment,
+        "operation_id": intent.operation_id,
+        "tenant_id": intent.tenant_id,
+        "request_digest": intent.request_digest,
+        "writer": writer,
+        "environment": environment,
+        "config_digest": digest::config_digest(body),
+        "secret_name": name,
+        "projected_sha256": original.writer_binding()["projected_sha256"],
+    }))
+    .map_err(|_| mismatch())?;
+    let key = ops.name(&intent.operation_id, INTENT);
+    // Once an intent may exist, only read the app back; never resend.
+    let reconcile = || {
+        if ops.get(&key)?.ok_or_else(unconfirmed)?.0 != record {
+            return Err(mismatch());
+        }
+        match observe(arm, &url).ok_or_else(unconfirmed)? {
+            Some(found) if bound(&found, body, writer, &owner, environment, name) => {
+                Ok(Delivery::NamesPresent)
+            }
+            Some(_) => Err(target()),
+            None => Err(unconfirmed()),
+        }
+    };
+    if ops.get(&key)?.is_some() {
+        return reconcile();
+    }
+    if observe(arm, &url).ok_or_else(target)?.is_some() {
+        return Err(target());
+    }
+    if !ops.create(&key, &record)? {
+        return reconcile();
+    }
+    match original.create_writer(arm, url, body, name, &owner) {
+        Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
+        _ => Err(unconfirmed()),
+    }
+}
+
+impl Original {
+    /// The only value-bearing request: shaped in memory from the retained
+    /// body and handed to `arm` once. Never returned, logged or stored.
+    fn create_writer(
+        &self,
+        arm: &dyn Transport,
+        url: Url,
+        body: &Value,
+        name: &str,
+        owner: &str,
+    ) -> Result<Reply, ApiError> {
+        let mut body = body.clone();
+        body["tags"][aca::OWNER_TAG] = json!(owner);
+        // Size the buffer first so serialization never reallocates the key.
+        body["properties"]["configuration"]["secrets"] =
+            json!([{"name": name, "value": "0".repeat(64)}]);
+        let size = serde_json::to_vec(&body).map_err(|_| refused())?.len();
+        let mut encoded = self.encoded();
+        let value = String::from_utf8(encoded.to_vec()).map_err(|_| refused());
+        crate::crypto::wipe(&mut encoded);
+        body["properties"]["configuration"]["secrets"][0]["value"] = Value::String(value?);
+        let mut bytes = Vec::with_capacity(size);
+        let written = serde_json::to_writer(&mut bytes, &body);
+        if let Some(Value::String(value)) = body
+            .pointer_mut("/properties/configuration/secrets/0/value")
+            .map(Value::take)
+        {
+            crate::crypto::wipe(&mut value.into_bytes());
+        }
+        if written.is_err() {
+            crate::crypto::wipe(&mut bytes);
+            return Err(refused());
+        }
+        let mut request = Request::new(Method::PUT, url);
+        request.headers_mut().insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        *request.body_mut() = Some(bytes.into());
+        arm.send(request)
+    }
+}
