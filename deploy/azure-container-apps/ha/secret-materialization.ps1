@@ -204,6 +204,9 @@ function Get-VLiteHaStoreArchiveBinding($Locator) {
     $keys = { param($v) @($v.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive) -join ',' }
     if ($value -isnot [hashtable] -or (& $keys $value) -cne 'archive_target') { throw $unverified }
     $binding = $value.archive_target
+    if ($binding -is [hashtable] -and $binding.Contains('writer_key')) {
+        throw 'secret_materialization_encrypted_projection_unproven: the linked create requires a private writer key; the current template cannot deliver its bound environment projection.'
+    }
     if ($binding -isnot [hashtable] -or (& $keys $binding) -cne
         'account,container,control_projection,coordination_container,deployment_id,generation,operation_id,prefix,request_digest,tenant_id,writer_identities') {
         throw $unverified

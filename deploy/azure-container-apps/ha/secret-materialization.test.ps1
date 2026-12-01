@@ -271,7 +271,9 @@ try {
         Set-ArchiveEdit $edit
         Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
     }
-    # A writer does not consume the projection: a create that bound none still resolves for writers,
+    Set-ArchiveEdit { param($b) $b.writer_key = @{ reference = 'test-key-reference' } }
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role Writer @writerArgs } 'secret_materialization_encrypted_projection_unproven'
+    # A writer does not consume the control projection: a create that bound none still resolves for writers,
     # and an unbound coordination container is explicit null.
     Set-ArchiveEdit { param($b) $b.control_projection = $null }
     $other = $state.Clone(); $other.archiveBinding = (Get-VLiteHaStoreArchiveBinding $locator).record

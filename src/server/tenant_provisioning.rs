@@ -269,6 +269,9 @@ pub(super) struct Accepted {
     pub(super) intent: Intent,
     /// The operation already existed with the same request.
     pub(super) duplicate: bool,
+    /// Only a definite successful create of the intent authorizes minting an
+    /// original. Exact readback after an unknown outcome is not that proof.
+    created_here: bool,
 }
 
 #[derive(Debug)]
@@ -597,13 +600,26 @@ impl Operations {
 
     /// ITEM-001: accepts or reconciles the operation for `(principal, key)`.
     /// `contents` must be exactly the content the payload references.
-    pub(super) fn accept(
+    #[cfg(test)]
+    fn accept(
         &self,
         principal: &str,
         key: &str,
         payload: &Payload,
         contents: &[Vec<u8>],
         now: u64,
+    ) -> Result<Accepted, ApiError> {
+        self.accept_with_custody(principal, key, payload, contents, now, || Ok(()))
+    }
+
+    fn accept_with_custody(
+        &self,
+        principal: &str,
+        key: &str,
+        payload: &Payload,
+        contents: &[Vec<u8>],
+        now: u64,
+        require_custody: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<Accepted, ApiError> {
         if !text(principal) || !text(key) || key.len() > 256 {
             return Err(invalid("principal and idempotency key are required"));
@@ -645,11 +661,17 @@ impl Operations {
         };
         if let Some((bytes, _)) = self.get(&name)? {
             let intent = check(Self::parse(&bytes)?)?;
+            if let Payload::Create { writer_profile, .. } = payload
+                && aca::encrypted_retry(supplied[writer_profile])?
+            {
+                require_custody()?;
+            }
             // A retry or restart completes (or exactly re-reads) the binding.
             archive_target::bind(self, &intent)?;
             return Ok(Accepted {
                 intent,
                 duplicate: true,
+                created_here: false,
             });
         }
         if let Payload::Create {
@@ -658,7 +680,7 @@ impl Operations {
             ..
         } = payload
         {
-            aca::Profile::validate_submission(
+            let profile = aca::Profile::validate_submission(
                 payload,
                 &operation_id,
                 supplied[writer_profile].as_slice(),
@@ -666,6 +688,9 @@ impl Operations {
             )?;
             archive_target::check_submission(payload, supplied[writer_profile].as_slice())?;
             archive_target::check_link(self, payload, &operation_id)?;
+            if profile.seed_key_version().is_some() {
+                require_custody()?;
+            }
         }
         for (digest, content) in &supplied {
             let content_name = self.content_name(digest);
@@ -705,6 +730,7 @@ impl Operations {
             return Ok(Accepted {
                 intent,
                 duplicate: false,
+                created_here: true,
             });
         }
         let (stored, _) = self.get(&name)?.ok_or_else(indeterminate)?;
@@ -713,6 +739,7 @@ impl Operations {
         Ok(Accepted {
             duplicate: stored != intent,
             intent: stored,
+            created_here: false,
         })
     }
 

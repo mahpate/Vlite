@@ -91,7 +91,7 @@ impl Drop for EncryptionKey {
     }
 }
 
-fn wipe(bytes: &mut [u8]) {
+pub(crate) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: `byte` is a valid, exclusive reference.
         unsafe { std::ptr::write_volatile(byte, 0) };

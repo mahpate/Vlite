@@ -563,6 +563,24 @@ pub(in crate::server) fn clear_simulated_file_system() {
     FILE_SYSTEM.with(|seam| *seam.borrow_mut() = None);
 }
 
+/// Linux filesystem magic for an already opened directory (not a path
+/// lookup, which could resolve to a different mount).
+#[cfg(target_os = "linux")]
+pub(super) fn opened_filesystem(_parent: &FilePath, dir: &std::fs::File) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if let Some(result) = FILE_SYSTEM.with(|seam| seam.borrow().as_ref().and_then(|f| f(_parent))) {
+        return result;
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: dir is open and stat is writable and read only on success.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: initialized above. Filesystem magic numbers are 32-bit.
+    Ok(unsafe { stat.assume_init() }.f_type as u32)
+}
+
 /// Linux: one path's opened parent directory and final name. The rename and
 /// the file system check use the same directory handle, so swapping a parent
 /// path after the check cannot redirect the rename to an unchecked one.
@@ -603,27 +621,7 @@ impl OpenedParent {
     /// parent on SMB/CIFS, or whose type cannot be read, is refused. This is
     /// a deny-list, not a safety claim for any other file system.
     fn refuse_smb(parent: &FilePath, dir: &std::fs::File) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        #[cfg(test)]
-        let simulated = FILE_SYSTEM.with(|seam| seam.borrow().as_ref().and_then(|f| f(parent)));
-        #[cfg(not(test))]
-        let simulated: Option<std::io::Result<u32>> = None;
-        let kind = match simulated {
-            Some(kind) => kind,
-            None => {
-                let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-                // SAFETY: `dir` is an open descriptor and `stat` is writable
-                // memory of the right type; it is read only on success.
-                if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
-                    // SAFETY: initialised by the successful call above.
-                    // `f_type`'s width varies by architecture; the magics are
-                    // 32-bit values.
-                    Ok(unsafe { stat.assume_init() }.f_type as u32)
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            }
-        };
+        let kind = opened_filesystem(parent, dir);
         let unsupported = |why: String| {
             std::io::Error::new(
                 std::io::ErrorKind::Unsupported,

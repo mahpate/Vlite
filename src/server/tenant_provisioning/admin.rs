@@ -26,7 +26,7 @@ pub(in crate::server) struct Deployments {
     ops: Operations,
     /// A serving process's hold on its admin directory's control-state
     /// lock (`TenantDeploymentsConfig::open`); the OS releases it on exit.
-    _lock: Option<std::fs::File>,
+    locked_admin: Option<(PathBuf, std::fs::File)>,
 }
 
 impl Deployments {
@@ -38,8 +38,12 @@ impl Deployments {
         Self {
             objects: Objects::new(store.clone(), control_object),
             ops: Operations::new(store, ops_prefix),
-            _lock: None,
+            locked_admin: None,
         }
+    }
+
+    fn custody(&self) -> Result<seed::custody::Directory, ApiError> {
+        seed::custody::Directory::open(self.locked_admin.as_ref())
     }
 
     /// The control-state object of `source` and the operation records beside
@@ -123,7 +127,7 @@ impl TenantDeploymentsConfig {
         let deployments = Deployments::connect(&self.source)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         Ok(TenantDeployments(Arc::new(Deployments {
-            _lock: Some(lock),
+            locked_admin: Some((directory, lock)),
             ..deployments
         })))
     }
@@ -334,9 +338,26 @@ fn accept(
         .into_iter()
         .map(String::into_bytes)
         .collect();
-    deployments
-        .ops
-        .accept(actor, &submission.idempotency_key, &payload, &contents, now)
+    // Refuse an unverifiable custody host before committing even the
+    // intent. Ordinary creates and non-create commands need no key store.
+    let mut custody = None;
+    let accepted = deployments.ops.accept_with_custody(
+        actor,
+        &submission.idempotency_key,
+        &payload,
+        &contents,
+        now,
+        || {
+            custody = Some(deployments.custody()?);
+            Ok(())
+        },
+    )?;
+    if let Some(directory) = custody {
+        let loaded = deployments.ops.load(&accepted.intent.operation_id)?;
+        let profile = aca::Profile::resolve(&loaded)?;
+        directory.original(&deployments.ops, &loaded, &profile, Some(&accepted))?;
+    }
+    Ok(accepted)
 }
 
 /// `create` only: the local tenant under the persisted ID (idempotent).
@@ -1297,7 +1318,7 @@ pub(super) enum Command {
         operation: String,
     },
     /// The writer archive target of the create linked to an HA deployment
-    /// ([`super::archive_target::writer_secret`]); read-only, unaudited.
+    /// ([`super::archive_target::writer_secret_with_custody`]); read-only, unaudited.
     ArchiveTarget {
         deployment: String,
     },
@@ -1472,7 +1493,9 @@ pub(super) fn run(
         }
         Command::Status { operation } => Ok(json!({"operation": status(deployments, &operation)?})),
         Command::ArchiveTarget { deployment } => Ok(json!({
-            "archive_target": super::archive_target::writer_secret(&deployments.ops, &deployment)?
+            "archive_target": super::archive_target::writer_secret_with_custody(
+                &deployments.ops, &deployment, || deployments.custody()
+            )?
         })),
         Command::ApproveReaders { request } => {
             let (view, new) =
@@ -1657,15 +1680,29 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     let store = tenants::Store::load(&directory).map_err(io("tenants"))?;
     let deployments = Deployments::connect(&source)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    let result = run(&deployments, &store, Some(&log), command, now())
-        .map_err(|error| format!("{}: {}", error.code, error.message));
-    drop(lock);
-    result
+    let deployments = if matches!(
+        command,
+        Command::Submit {
+            kind: Kind::Create,
+            ..
+        } | Command::ArchiveTarget { .. }
+    ) {
+        Deployments {
+            locked_admin: Some((directory, lock)),
+            ..deployments
+        }
+    } else {
+        // The lock still spans the command, but workers receive no custody handle.
+        deployments
+    };
+    run(&deployments, &store, Some(&log), command, now())
+        .map_err(|error| format!("{}: {}", error.code, error.message))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod custody;
     use crate::server::cloud_backup::fake::{Fault, Memory, Op};
     use crate::server::control_state::Route;
     use crate::server::{BearerToken, credentials};

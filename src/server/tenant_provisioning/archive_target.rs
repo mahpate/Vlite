@@ -30,7 +30,7 @@
 //!   the same record, in containers isolated from the archive's);
 //!   [`reader_inputs::resolve`] then accepts a reader control target only
 //!   if it names exactly that projection;
-//! - the HA writer-secret materializer ([`writer_secret`], CLI
+//! - the HA writer-secret materializer ([`writer_secret_with_custody`], CLI
 //!   `tenant-deployment archive-target`): the same checks as the writer
 //!   worker, rendered for `secret-materialization.ps1` to compare its
 //!   writer archive-target secret against before any plan or intent.
@@ -476,10 +476,15 @@ pub(super) fn writer(
 /// the tenant and operation are the store's. An unlinked or malformed
 /// deployment, a lost, tampered or rebound link, a create without a target,
 /// a lost, tampered or stale record, or a profile identity outside the
-/// binding refuses; it reads and writes nothing else. `control_projection`
-/// is that same verified record's reader control target, or null when the
-/// create bound none (a writer still resolves; no reader does).
-pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value, ApiError> {
+/// binding refuses. The optional `writer_key` comes only from rereading
+/// the committed private original; this function writes nothing.
+/// `control_projection` is the record's reader control target, or null
+/// when the create bound none (a writer still resolves; no reader does).
+pub(super) fn writer_secret_with_custody(
+    ops: &Operations,
+    deployment: &str,
+    custody: impl FnOnce() -> Result<seed::custody::Directory, ApiError>,
+) -> Result<Value, ApiError> {
     // Also keeps a caller-chosen ID out of object names.
     if !deployment_id_valid(deployment) {
         return Err(link_unbound());
@@ -502,7 +507,7 @@ pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value,
     let (target, _) = expected(&loaded.intent).ok_or_else(unbound)?;
     let profile = aca::Profile::resolve(&loaded)?;
     let archive = writer(ops, &loaded, &profile)?;
-    Ok(json!({
+    let mut view = json!({
         "deployment_id": deployment,
         "tenant_id": archive.tenant_id,
         "operation_id": loaded.intent.operation_id,
@@ -519,7 +524,18 @@ pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value,
             "coordination_container": p.coordination_container,
             "prefix": p.prefix,
         })),
-    }))
+    });
+    if profile.seed_key_version().is_some() {
+        view["writer_key"] = custody()?
+            .original(ops, &loaded, &profile, None)?
+            .writer_binding();
+    }
+    Ok(view)
+}
+
+#[cfg(test)]
+fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value, ApiError> {
+    writer_secret_with_custody(ops, deployment, || seed::custody::Directory::open(None))
 }
 /// The reader consumer: the tenant's newest binding, re-derived from the
 /// create intent it names. A reader also needs the create to have linked

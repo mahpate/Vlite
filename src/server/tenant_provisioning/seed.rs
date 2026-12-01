@@ -28,19 +28,14 @@
 //!   (OD-002, isolated host/mount evidence);
 //! - qualification of the retained writer profile and execution environment
 //!   (OD-006); extracting its seed configuration does not qualify it;
-//! - the key: a secret reference is bound into the configuration digest,
-//!   but no repository contract resolves it to key bytes or generates and
-//!   stores a new key. [`seed_create_from`], [`publish_create_from`],
-//!   [`recover_receipt_from`] and [`download_create_from`] ask an explicit
-//!   [`SeedKeySource`] for exactly
-//!   the retained version, but no production source exists, and neither
-//!   the source's answer nor the receipt proves the key is the referenced
-//!   secret version.
+//! - writer delivery: [`custody`] retains an encrypted create's original
+//!   in private admin state. This does not prove ACA received that original.
 use super::*;
 use crate::{CreateOptions, Database, EncryptionKey, FormatVersion, MAX_DIMENSIONS};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
+pub(super) mod custody;
 pub(super) mod filerest;
 
 pub(super) const RECEIPT_SCHEMA: &str = "vlite.tenant-seed-receipt/1";

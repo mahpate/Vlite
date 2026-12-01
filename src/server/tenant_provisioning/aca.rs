@@ -322,6 +322,21 @@ pub(super) struct Profile {
     seed_configuration: Option<SeedConfiguration>,
 }
 
+/// Identifying a duplicate is not permission to execute its profile. Keep
+/// historical plain retries independent of later profile screening rules.
+pub(super) fn encrypted_retry(bytes: &[u8]) -> Result<bool, ApiError> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default, deserialize_with = "present_seed_configuration")]
+        seed_configuration: Option<SeedConfiguration>,
+    }
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| input_unavailable())?;
+    Ok(matches!(
+        header.seed_configuration.map(|c| c.encryption),
+        Some(SeedEncryption::SecretReference { .. })
+    ))
+}
+
 impl Profile {
     /// A create operation's retained writer profile, read under the strict
     /// [`Document`] schema; every refusal is a 422 that never echoes the
@@ -364,7 +379,7 @@ impl Profile {
         operation_id: &str,
         profile_bytes: &[u8],
         initialization_bytes: &[u8],
-    ) -> Result<(), ApiError> {
+    ) -> Result<Self, ApiError> {
         let Payload::Create {
             writer_profile,
             initialization,
@@ -390,7 +405,7 @@ impl Profile {
             profile.seed_launch()?;
             profile.seed_key_binding(operation_id)?;
         }
-        Ok(())
+        Ok(profile)
     }
 
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
@@ -606,17 +621,21 @@ impl Profile {
     /// Intent binding only: this neither resolves a key nor proves its origin,
     /// existence, immutability or ACL. The app namespace is also intent-bound.
     fn seed_key_binding(&self, operation_id: &str) -> Result<(), ApiError> {
-        if let Some(SeedConfiguration {
-            encryption: SeedEncryption::SecretReference { secret_ref },
-            ..
-        }) = &self.seed_configuration
-            && *secret_ref != seed_key_reference(operation_id)?
+        if let Some(reference) = self.seed_key_version()
+            && reference != seed_key_reference(operation_id)?
         {
             return Err(seed::unsupported(
                 "seed key reference is not bound to this create operation",
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn seed_key_version(&self) -> Option<&str> {
+        match &self.seed_configuration.as_ref()?.encryption {
+            SeedEncryption::SecretReference { secret_ref } => Some(secret_ref),
+            SeedEncryption::None {} => None,
+        }
     }
 
     fn seed_launch(&self) -> Result<(), ApiError> {

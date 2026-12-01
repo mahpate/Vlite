@@ -46,7 +46,7 @@ fn receipt(dir: &Path) -> std::path::PathBuf {
 /// others can reach is refused (`seed_staging_unavailable`), so every
 /// fixture directory is made private; a test of a reachable directory sets
 /// that mode itself.
-fn private_dir() -> tempfile::TempDir {
+pub(super) fn private_dir() -> tempfile::TempDir {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -313,7 +313,7 @@ fn seeds_of_different_operations_are_independent() {
 /// `seed::seed_create` seeds it and journals the receipt's seed through
 /// `Operations::record_seed`. The key is caller-supplied; no secret
 /// reference is resolved here.
-mod create {
+pub(super) mod create {
     use super::*;
     use crate::server::cloud_backup::fake::Memory;
     use serde_json::{Value, json};
@@ -345,7 +345,7 @@ mod create {
         serde_json::to_vec(&document).unwrap()
     }
 
-    fn launch(document: &mut Value) {
+    pub(in crate::server::tenant_provisioning) fn launch(document: &mut Value) {
         let Some(reference) = document["seed_configuration"]["encryption"]["secretRef"]
             .as_str()
             .map(|r| r.split('@').next().unwrap().to_owned())
