@@ -88,7 +88,6 @@ function Test-VLiteMeasGatewayParameters([hashtable]$Config, [hashtable]$Options
         # One expiry for every run-owned create, including manifests rendered again during the live run.
         $Config.Expires = [DateTime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
         $names += $Config.Workspace
-        if (-not $Config.Plan) { throw 'Existing-group live mode is not yet implemented; refusing.' }
     }
     foreach ($name in $names) { Assert-VLiteMeasName $name }
 }
@@ -941,9 +940,17 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
     function Fixture([string]$Name, [hashtable]$Extra = @{}) {
         Invoke-VLiteMeasLocal 'python3' (Expand $Name '' $Extra) $provenance
     }
-    $exists = InvokeGatewayStep 'CheckGroup'
-    if ($exists -isnot [bool]) { throw 'Group existence check did not return a boolean.' }
-    if ($exists) { throw 'Measurement resource group already exists; refusing to reuse or delete it.' }
+    $baseline = $null
+    if ($Config.ExistingGroup) {
+        # The shared group must exist and hold none of this run's names; cleanup may then remove only additions.
+        $baseline = Read-VLiteMeasGatewayBaseline $Config $Config.SubscriptionId @{ CheckGroup = (Expand 'CheckGroup')
+            ListResources = (Expand 'ListResources'); ListAssignments = (Expand 'ListAssignments')
+            CheckManagedGroup = (Expand 'CheckManagedGroup') }
+    } else {
+        $exists = InvokeGatewayStep 'CheckGroup'
+        if ($exists -isnot [bool]) { throw 'Group existence check did not return a boolean.' }
+        if ($exists) { throw 'Measurement resource group already exists; refusing to reuse or delete it.' }
+    }
     foreach ($check in 'CheckRegistryName', 'CheckStorageName') {
         $availability = InvokeGatewayStep $check
         if ($availability.nameAvailable -isnot [bool] -or -not $availability.nameAvailable) {
@@ -965,7 +972,7 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
     }
     $privateValues = [Collections.Generic.List[string]]::new()
     $privateValues.Add($Config.SubscriptionId)
-    $work = $null; $prepared = $false; $stage = 'Start'; $workspace = ''
+    $work = $null; $prepared = $false; $stage = 'Start'; $workspace = ''; $principals = @{}
     function Save-Evidence([string]$Name, [byte[]]$Bytes, [string]$Kind) {
         [IO.File]::WriteAllBytes((Join-Path $Config.OutDir $Name), $Bytes)
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
@@ -1037,7 +1044,8 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
     function Add-Incomplete([string]$Reason) { if (-not $summary.incompleteReasons.Contains($Reason)) { $summary.incompleteReasons.Add($Reason) } }
     try {
         $work = New-VLiteMeasPrivateDirectory ''
-        foreach ($name in 'CreateGroup', 'CreateRegistry') { $stage = $name; $null = InvokeGatewayStep $name }
+        if (-not $Config.ExistingGroup) { $stage = 'CreateGroup'; $null = InvokeGatewayStep 'CreateGroup' }
+        $stage = 'CreateRegistry'; $null = InvokeGatewayStep 'CreateRegistry'
         $stage = 'BuildMeasureImage'
         $build = InvokeGatewayStep 'BuildMeasureImage'
         if ($build.status -cne 'Succeeded') { throw (New-VLiteMeasFailure 'GatewayImageBuild' 'Gateway image build did not succeed.') }
@@ -1045,7 +1053,6 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
         $digest = [string](InvokeGatewayStep 'ShowMeasureImage').digest
         if ($digest -cnotmatch '\Asha256:[a-f0-9]{64}\z') { throw 'Measurement image digest is invalid.' }
         $values = Get-VLiteMeasGatewayValues $Config $Config.SubscriptionId '<pending>'
-        $principals = @{}
         foreach ($role in $script:VLiteMeasGatewayRoles) {
             $stage = 'CreateIdentity'
             $identity = InvokeGatewayStep 'CreateIdentity' $role
@@ -1063,7 +1070,12 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
         foreach ($container in 'control-data', 'control-coordination') { $stage = 'CreateControlContainer'; $null = InvokeGatewayStep 'CreateControlContainer' $container }
         foreach ($role in $script:VLiteMeasGatewayRoles) { $stage = 'GrantControl'; $null = InvokeGatewayStep 'GrantControl' $role }
         $stage = 'CreateEnvironment'
-        $environment = InvokeGatewayStep 'CreateEnvironment'
+        $environment = if ($Config.ExistingGroup) {
+            $bodyFile = Join-Path $work 'environment-body.json'
+            New-VLiteMeasGatewayEnvironment $Config $Config.SubscriptionId $bodyFile @{ CreateWorkspace = (Expand 'CreateWorkspace')
+                WorkspaceKeys = (Expand 'WorkspaceKeys'); ShowEnvironment = (Expand 'ShowEnvironment')
+                CreateEnvironmentRest = (Expand 'CreateEnvironmentRest' '' @{ '<env-body>' = $bodyFile }) }
+        } else { InvokeGatewayStep 'CreateEnvironment' }
         $domain = [string]$environment.properties.defaultDomain
         $workspace = [string]$environment.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId
         if ([string]$environment.id -ine $values.EnvironmentId -or $domain -cnotmatch '\A[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z' -or
@@ -1321,15 +1333,28 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
             }
             if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
             try {
-                $cleanupStep = 'DeleteGroup'
-                $null = Invoke-VLiteMeasAz (Expand 'DeleteGroup')
-                $cleanupStep = 'WaitDeleted'
-                Wait-VLiteMeasDeleted (Expand 'WaitDeleted')
-                $summary.cleanupStatus = 'Deleted'
+                if ($Config.ExistingGroup) {
+                    # The shared group is never deleted: only this run's grants and named resources are removed.
+                    $cleanupStep = 'RemoveRunResources'
+                    $byId = { param($Name) @((Find $Name).Arguments | ForEach-Object { $_.Replace('<subscription>', $Config.SubscriptionId) }) }
+                    Remove-VLiteMeasGatewayRunResources $Config $Config.SubscriptionId $baseline @($principals.Values) @{
+                        ListResources = (Expand 'ListResources'); ListAssignments = (Expand 'ListAssignments')
+                        CheckManagedGroup = (Expand 'CheckManagedGroup'); DeleteWorkspace = (Expand 'DeleteWorkspace')
+                        DeleteAssignment = (& $byId 'DeleteAssignment'); DeleteResource = (& $byId 'DeleteResource') }
+                    $summary.cleanupStatus = 'Restored'
+                } else {
+                    $cleanupStep = 'DeleteGroup'
+                    $null = Invoke-VLiteMeasAz (Expand 'DeleteGroup')
+                    $cleanupStep = 'WaitDeleted'
+                    Wait-VLiteMeasDeleted (Expand 'WaitDeleted')
+                    $summary.cleanupStatus = 'Deleted'
+                }
             } catch {
                 $summary.cleanupStatus = 'Failed'
                 $summary.cleanupFailedStep = $cleanupStep
-                $cleanupFailures.Insert(0, "MEASUREMENT CLEANUP FAILED: delete tagged resource group $($Config.ResourceGroup) manually.")
+                $cleanupFailures.Insert(0, $(if ($Config.ExistingGroup) {
+                    "MEASUREMENT CLEANUP FAILED: delete resources tagged vliteMeasurement=$($Config.Id) in $($Config.ResourceGroup) manually; never delete the group."
+                } else { "MEASUREMENT CLEANUP FAILED: delete tagged resource group $($Config.ResourceGroup) manually." }))
             }
         } finally {
             $summary | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath (Join-Path $Config.OutDir 'summary.json') -Encoding utf8

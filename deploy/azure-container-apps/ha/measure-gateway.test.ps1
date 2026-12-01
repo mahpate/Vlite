@@ -527,8 +527,9 @@ try {
     $script:VLiteMeasIsLinux = $true
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004') }) } 'FixtureServer is required'
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-005'); FixtureServer = '/a/b' }) } 'ControlProgram is required'
-    Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004'); FixtureServer = '/a/b'
-                TargetResourceGroup = 'vlite-ha-test-20261126' }) } 'not yet implemented'
+    $liveExisting = Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004'); FixtureServer = '/a/b'
+            TargetResourceGroup = 'vlite-ha-test-20261126' })
+    Assert ($liveExisting.ExistingGroup -eq $true -and -not $liveExisting.Plan) 'Live existing-group mode is accepted for the authorized group'
 
     # ---- Existing-group preflight: baseline snapshot and collision refusals (offline, mocked). ----
     $rgBase = "/subscriptions/$subscription/resourceGroups/vlite-ha-test-20261126/providers"
@@ -1244,6 +1245,180 @@ try {
     Assert ($result.Error -match 'FIXTURE CLEANUP FAILED' -and $result.Summary.fixtureCleanup -ceq 'Failed') 'Fixture cleanup failure is loud'
     Assert ($script:Calls -contains "group delete --name vlite-ha-meas-t26 --yes --no-wait --subscription $subscription") 'Group still deleted'
 
+    # ---- Live existing-group orchestration: the shared group is modeled statefully; other calls reach the main mock. ----
+    $mainMock = ${function:Invoke-VLiteMeasAz}
+    $savedBase = $base
+    $base = "/subscriptions/$subscription/resourceGroups/vlite-ha-test-20261126"
+    $orchKey = 'SECRET-ORCHKEY/xyz=='
+    $orchCustomer = '22222222-3333-4444-5555-666666666666'
+    $existingExtra = @{ TargetResourceGroup = 'vlite-ha-test-20261126' }
+    function Invoke-VLiteMeasAz {
+        param([string[]]$Arguments, [switch]$Raw)
+        $line = $Arguments -join ' '
+        $g = $script:Shared
+        function Value([string]$Flag) { $Arguments[[array]::IndexOf($Arguments, $Flag) + 1] }
+        function Track([string]$Id) { if ($g.Resources -notcontains $Id) { $g.Resources = @($g.Resources) + $Id } }
+        function Drop([string]$Id) {
+            if ($g.Sticky -contains $Id) { return }
+            $g.Resources = @($g.Resources | Where-Object { $_ -ine $Id })
+            if ($Id -ieq $envId) { $g.Managed = $false; $g.ManagedLinger = 1 }
+        }
+        $created = switch -Regex ($line) {
+            '^acr create ' { "$base/providers/Microsoft.ContainerRegistry/registries/$(Value '--name')" }
+            '^identity create ' { "$base/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$(Value '--name')" }
+            '^storage account create ' { "$base/providers/Microsoft.Storage/storageAccounts/$(Value '--name')" }
+            '^containerapp create ' { "$base/providers/Microsoft.App/containerApps/$(Value '--name')" }
+            '^containerapp job create ' { "$base/providers/Microsoft.App/jobs/$(Value '--name')" }
+        }
+        if ($created) { $result = & $mainMock -Arguments $Arguments; Track $created; return $result }
+        if ($line -clike 'role assignment create *') {
+            $g.Assignments = @($g.Assignments) + @(@{ id = "$(Value '--scope')/providers/Microsoft.Authorization/roleAssignments/run-$(@($g.Assignments).Count)"
+                    principalId = (Value '--assignee-object-id') })
+            return & $mainMock -Arguments $Arguments
+        }
+        if ($line -cnotmatch '^(group exists|resource (list|delete)|role assignment (list|delete)|monitor log-analytics workspace|rest --method put|containerapp env show) ') {
+            & $mainMock -Arguments $Arguments -Raw:$Raw
+            return
+        }
+        $script:Calls.Add($line)
+        Assert ($Arguments[-2] -ceq '--subscription' -and $Arguments[-1] -ceq $subscription) "Missing subscription: $line"
+        Assert ($line -notmatch '<[a-z0-9-]+(:[a-z0-9-]+)?>') "Unresolved placeholder: $line"
+        switch -Regex ($line) {
+            '^group exists --name vlite-ha-test-20261126 ' { return $g.Group }
+            '^group exists --name ME_' {
+                if ($g.ManagedLinger -gt 0) { $g.ManagedLinger--; return $true }
+                return $g.Managed
+            }
+            '^resource list ' { return ,@($g.Resources | ForEach-Object { @{ id = $_ } }) }
+            '^role assignment list ' { return ,@($g.Assignments | ForEach-Object { $_ }) }
+            '^role assignment delete ' { $id = Value '--ids'; $g.Assignments = @($g.Assignments | Where-Object { $_.id -ine $id }); return }
+            '^resource delete ' { Drop (Value '--ids'); return }
+            '^monitor log-analytics workspace create ' {
+                Track $wsId
+                return @{ id = $wsId; customerId = $orchCustomer; provisioningState = 'Succeeded' }
+            }
+            '^monitor log-analytics workspace get-shared-keys ' { return @{ primarySharedKey = $orchKey } }
+            '^monitor log-analytics workspace delete ' { Drop $wsId; return }
+            '^rest --method put ' {
+                Assert ((Value '--uri') -ceq "https://management.azure.com$envId`?api-version=2024-03-01") "Environment PUT targets a foreign URI: $line"
+                $g.BodyPath = (Value '--body').Substring(1)
+                $g.Body = [IO.File]::ReadAllText($g.BodyPath) | ConvertFrom-Json -AsHashtable
+                Track $envId; $g.Managed = $true
+                return @{ id = $envId; properties = @{ provisioningState = 'Waiting' } }
+            }
+            '^containerapp env show ' {
+                $state = if ($g.EnvStates.Count -gt 1) { $g.EnvStates[0]; $g.EnvStates.RemoveAt(0) } else { $g.EnvStates[0] }
+                return @{ id = $envId; properties = @{ provisioningState = $state; defaultDomain = 'calm-sea-1.westus2.azurecontainerapps.io'
+                        appLogsConfiguration = @{ logAnalyticsConfiguration = @{ customerId = $orchCustomer } } } }
+            }
+            default { throw "Unexpected shared-group call: $line" }
+        }
+    }
+    function Reset-Shared([string]$Measurement = 'MEAS-004') {
+        Reset-Mock $Measurement
+        $script:Shared = @{ Group = $true; Managed = $false; ManagedLinger = 0; Sticky = @(); BodyPath = $null; Body = $null
+            Resources = @($originals); Assignments = @(@{ id = $baselineGrant; principalId = 'p-baseline' })
+            EnvStates = [Collections.Generic.List[string]]@('InfrastructureSetupInProgress', 'Succeeded') }
+    }
+    $mutatingCall = '^(acr (create|run|build)|identity create|storage (account create|container-rm)|containerapp (create|job create|job start)|monitor log-analytics workspace (create|delete)|rest |role assignment (create|delete)|resource delete|group (create|delete))'
+    function Assert-NoSharedGroupMutation([string]$Label) {
+        Assert (-not ($script:Calls | Where-Object { $_ -clike 'group create *' -or $_ -clike 'group delete *' })) "$Label`: the shared group was created or deleted"
+        Assert (-not ($script:Calls | Where-Object { $line = $_; $line -clike '* delete *' -and ($originals | Where-Object { $line.Contains($_) }) })) "$Label`: an original resource was deleted"
+        Assert (-not ($script:Calls | Where-Object { $_.Contains('vlite-ha-meas-t26') })) "$Label`: a call targeted the dedicated-group name"
+        Assert (-not (($script:Calls -join '|').Contains($orchKey))) "$Label`: the workspace key reached argv"
+    }
+    function Assert-Restored($Result, [string]$Label) {
+        Assert ($Result.Summary.cleanupStatus -ceq 'Restored' -and $null -eq $Result.Summary.cleanupFailedStep) "$Label`: cleanup status $($Result.Summary.cleanupStatus)"
+        Assert ((@($script:Shared.Resources) -join '|') -ceq ($originals -join '|')) "$Label`: shared group not restored: $(@($script:Shared.Resources) -join '|')"
+        Assert ((@($script:Shared.Assignments | ForEach-Object { $_.id }) -join '|') -ceq $baselineGrant) "$Label`: run grants remain"
+        Assert (-not $script:Shared.Managed -and $script:Shared.ManagedLinger -eq 0) "$Label`: managed group remains"
+        Assert-NoSharedGroupMutation $Label
+        Assert (-not $Result.SummaryText.Contains($orchKey)) "$Label`: summary leaked the workspace key"
+        if ($script:LocalCalls.Count) {
+            Assert (@($script:LocalCalls | Where-Object { $_.Arguments -contains 'cleanup' }).Count -ge 1) "$Label`: fixture cleanup missing"
+        }
+    }
+
+    foreach ($measurement in 'MEAS-004', 'MEAS-005') {
+        Reset-Shared $measurement
+        $result = Invoke-Live $measurement $existingExtra
+        Assert (-not $result.Error) "Existing-group $measurement run failed: $($result.Error)"
+        Assert ($result.Summary.status -ceq 'Succeeded' -and $result.Summary.resourceGroup -ceq 'vlite-ha-test-20261126') "Existing-group $measurement summary"
+        Assert ((@($script:Calls)[0..3] -join '|') -ceq ("group exists --name vlite-ha-test-20261126 --subscription $subscription|" +
+            "resource list --resource-group vlite-ha-test-20261126 --subscription $subscription|role assignment list --all --subscription $subscription|" +
+            "group exists --name ME_vlite-meas-t26-env_vlite-ha-test-20261126_westus2 --subscription $subscription")) "$measurement baseline precedes everything: $(@($script:Calls)[0..3] -join '|')"
+        $runGrants = @($script:Calls | Where-Object { $_ -clike 'role assignment create *' }).Count
+        Assert ($runGrants -gt 0 -and @($script:Calls | Where-Object { $_ -clike 'role assignment delete *' }).Count -eq $runGrants) "$measurement deletes exactly its own grants"
+        Assert (@($script:Calls | Where-Object { $_ -clike 'rest --method put *' }).Count -eq 1 -and
+            -not ($script:Calls | Where-Object { $_ -clike 'containerapp env create *' })) "$measurement creates its environment only through the body-file PUT"
+        Assert ($script:Shared.Body.tags.vliteMeasurement -ceq 't26' -and
+            $script:Shared.Body.properties.appLogsConfiguration.logAnalyticsConfiguration.sharedKey -ceq $orchKey) "$measurement PUT body is tagged and bound to the run workspace"
+        Assert (-not (Test-Path -LiteralPath $script:Shared.BodyPath)) "$measurement environment body file is removed"
+        Assert (@($script:Calls | Where-Object { $_ -clike 'group exists --name ME_*' }).Count -ge 3) "$measurement waits for the managed group to disappear"
+        Assert ($script:Calls -contains "monitor log-analytics workspace delete --resource-group vlite-ha-test-20261126 --workspace-name vlite-meas-t26-law --force --yes --subscription $subscription") "$measurement force-deletes its workspace"
+        Assert-Restored $result "existing-$measurement"
+    }
+
+    Reset-Shared
+    $script:Shared.Group = $false
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -match 'absent; refusing to create it' -and $null -eq $result.Summary) 'An absent shared group is refused, never created'
+    Assert (-not ($script:Calls | Where-Object { $_ -cmatch $mutatingCall })) 'Absent group stops before any mutation'
+
+    foreach ($runId in $runIds) {
+        Reset-Shared
+        $script:Shared.Resources = @($originals) + $runId
+        $result = Invoke-Live 'MEAS-004' $existingExtra
+        Assert ($result.Error -match 'already exists in the shared group' -and $null -eq $result.Summary) "Collision on $runId is refused: $($result.Error)"
+        Assert (-not ($script:Calls | Where-Object { $_ -cmatch $mutatingCall })) "Collision on $runId stops before any create or delete"
+    }
+    Reset-Shared
+    $script:Shared.Managed = $true
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -match 'managed infrastructure group already exists') 'A preexisting managed group is refused'
+    Assert (-not ($script:Calls | Where-Object { $_ -cmatch $mutatingCall })) 'Managed-group collision stops before any mutation'
+
+    Reset-Shared
+    $script:BuildStatus = 'Failed'
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Summary.failedStep -ceq 'BuildMeasureImage' -and -not ($script:Calls | Where-Object { $_ -clike 'identity create *' })) 'Early failure precedes identities'
+    Assert ($script:Calls -contains "resource delete --ids $($runIds[-1]) --subscription $subscription") 'Early failure deletes the run registry'
+    Assert-Restored $result 'existing-early-failure'
+
+    Reset-Shared
+    $script:Shared.EnvStates = [Collections.Generic.List[string]]@('InfrastructureSetupInProgress', 'Failed')
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -ceq 'MEAS-004 failed at CreateEnvironment; diagnostics withheld.') "Environment failure is reported: $($result.Error)"
+    Assert (-not ($script:Calls | Where-Object { $_ -clike 'containerapp create *' -or $_ -clike 'containerapp job create *' })) 'No apps after a failed environment'
+    Assert ($script:Calls -contains "resource delete --ids $envId --subscription $subscription") 'A failed environment is still deleted'
+    Assert-Restored $result 'existing-environment-failure'
+
+    Reset-Shared
+    $foreignLeft = "$rgBase/Microsoft.Storage/storageAccounts/someoneelse"
+    $script:OnCall = { param($line) if ($line -clike 'containerapp job start --name vlite-meas-t26-drv*') { $script:Shared.Resources = @($script:Shared.Resources) + $foreignLeft } }
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -ceq 'MEASUREMENT CLEANUP FAILED: delete resources tagged vliteMeasurement=t26 in vlite-ha-test-20261126 manually; never delete the group.') "Foreign leftover is loud: $($result.Error)"
+    Assert ($result.Summary.status -ceq 'Succeeded' -and $result.Summary.cleanupStatus -ceq 'Failed' -and
+        $result.Summary.cleanupFailedStep -ceq 'RemoveRunResources') 'Foreign leftover is recorded separately from the measurement'
+    Assert ((@($script:Shared.Resources) -join '|') -ceq (($originals + $foreignLeft) -join '|')) 'Run resources are removed and the foreign one is left in place'
+    Assert (-not ($script:Calls | Where-Object { $_ -clike '* delete *' -and $_.Contains('someoneelse') })) 'A foreign resource is never deleted'
+    Assert-NoSharedGroupMutation 'existing-foreign'
+
+    Reset-Shared
+    $script:Shared.Sticky = @($runIds[0])
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -clike 'MEASUREMENT CLEANUP FAILED: delete resources tagged vliteMeasurement=t26 *' -and
+        $result.Summary.cleanupStatus -ceq 'Failed' -and $result.Summary.cleanupFailedStep -ceq 'RemoveRunResources') 'A stuck run resource fails cleanup after the bounded wait'
+    Assert-NoSharedGroupMutation 'existing-timeout'
+
+    Reset-Shared
+    $script:FixtureCleanupExit = 1
+    $result = Invoke-Live 'MEAS-004' $existingExtra
+    Assert ($result.Error -match 'FIXTURE CLEANUP FAILED' -and $result.Summary.cleanupStatus -ceq 'Restored') 'Fixture cleanup failure is loud and the shared group is still restored'
+    Assert ((@($script:Shared.Resources) -join '|') -ceq ($originals -join '|')) 'Shared group restored after a fixture cleanup failure'
+
+    $base = $savedBase
+    Set-Item function:Invoke-VLiteMeasAz $mainMock
     Write-Output 'Gateway measurement orchestration offline tests passed.'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
