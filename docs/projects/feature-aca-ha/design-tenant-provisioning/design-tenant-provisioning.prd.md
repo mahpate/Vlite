@@ -2348,6 +2348,37 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `pin_recovery_target_unproven`, `replica_stop_unproven`, `reader_secret_source_unproven`, `seed_key_provenance_unproven`, `reader_evidence_unproven` and GATE-005 all still refuse. No production path changed, and no dependency was added.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2935 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
 
+#### OD-002 slice 1b: read-only ARM fleet adapter (offline, 2026-12-01; agent implementation decisions)
+
+- **Decision.** `ArmFleet` implements the sealed `FleetReadSource` behind the existing `collect_fleet`. It reads the reader app's platform inventory over the observer's GET-only `ArmGet` port. The result is a bounded-staleness observation, never a fence. `ArmFleet` has no production constructor, and nothing is wired into a production path, so every live collector still refuses `reader_evidence_unproven`.
+- **Read order.**
+  1. `check_grant`, as in slice 1a. The observer must be a sole, unconditioned Reader on the HA group and distinct from the reader, writer and actuator identities.
+  2. Before any read, the declared reader app body (`desired`) must yield a reader delivery and match the binding's `config_digest` and `delivery_generation`.
+  3. One GET of the bound app (`api-version=2026-07-01`). Its observed digest must equal the binding's. Storage, identity or secret drift against `desired` refuses.
+  4. The app's single user-assigned identity must be the bound reader identity and echo its `clientId` and a GUID `principalId`. One GET of that identity resource must agree on `principalId` and `clientId` and give a GUID `tenantId`, which becomes the subject's directory tenant.
+  5. List every revision. Then list the replicas of every active revision only; inactive revisions are listed but never read for replicas.
+  6. The lease is `min(observer bound, binding staleness bound) - elapsed`. An exhausted lease refuses.
+- **Nothing is filled from `desired`.** Each field comes from the read. A missing, malformed, foreign or duplicate field refuses `reader_evidence_unproven`. This covers:
+  - non-200 or oversized bodies, duplicate JSON keys and a mismatched echoed `id`;
+  - zero or several assigned identities, and a `clientId`, `principalId` or `tenantId` mismatch or non-GUID;
+  - revision names outside `{app}--{suffix}` or the safe-name grammar (ASCII alphanumerics and `-`, at most 128), a foreign `id` or `type`, a non-boolean `active`, a non-whole replica count or a non-object template;
+  - duplicate revision or replica names (case-insensitive), including one replica listed under two revisions;
+  - a blank version (the app `etag`, else `systemData.lastModifiedAt`).
+- **Collection checks stay in `collect_fleet`.** A revision is active when flagged or when it runs replicas. Its digest is the app's with that revision's template. A fleet whose one active revision has a stale template still reads, but `collect_fleet` then refuses it. `collect_fleet` also refuses a subject tenant that disagrees with the pin scope, replicas that differ from the serving set, and zero or several active revisions.
+- **Doc-derived and unqualified.** These come from the published REST reference, not a live run:
+  - Container Apps API version `2026-07-01`, with its app, revision-list and replica-list paths and shapes;
+  - managed-identity resource API version `2023-01-31` and its `tenantId`/`principalId`/`clientId` shape;
+  - the app `etag` (else `systemData.lastModifiedAt`) as the read version.
+  Revision `active` and replica counts are eventually consistent platform state. They are observations only and never prove that a replica stopped (`replica_stop_unproven` still refuses).
+- **Tests (5 new).**
+  - `the_reader_fleet_is_read_from_arm_and_collected`
+  - `inactive_revisions_are_listed_but_not_read_for_replicas`
+  - `any_unproven_inventory_field_refuses` (23 cases)
+  - `an_unbound_or_unreadable_fleet_read_refuses`
+  - `a_fleet_disagreeing_with_scope_or_serving_refuses_collection`
+- **Gates unchanged.** Every gate listed for slice 1a still refuses. No production path changed, and no dependency was added.
+- **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2940 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
+
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 
 - **Status and scope.** FileREST observation `120127aa` is committed at `b1b46a7d1c2038364227b96616c05eceb2854f7e`; ACA actuator observation `238a9f2d` at `ac1d07e676456e74ceb5e00d712ca673aa6e03f9`. Neither completes HA qualification. This follow-up made read-only Azure queries and local checks only: no new clock/scale deployment or live MEAS-004/005 result. The remaining work is not waiting for routine user approval, and no unspecified "measurement design decision" is claimed as a blocker.

@@ -18,7 +18,7 @@
 //! observable here.
 
 use super::*;
-use crate::server::tenant_provisioning::{NonFenceEvidence, resource_id};
+use crate::server::tenant_provisioning::{NonFenceEvidence, aca, digest, resource_id};
 use crate::server::unique_json::UniqueJson;
 use reqwest::Url;
 use serde_json::Value;
@@ -224,9 +224,295 @@ fn pinned(url: &Url) -> Vec<(String, String)> {
     pairs
 }
 
+/// Unqualified: the Container Apps API version the ARM adapter pins.
+const ACA_API: &str = "2026-07-01";
+/// Unqualified: taken from the published REST reference, not a live run.
+const IDENTITY_API: &str = "2023-01-31";
+const NAME_MAX: usize = 128;
+const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
+
+/// The reader app's platform inventory read by the observer (option A item
+/// 1b): the app, its reader identity's directory mapping, every listed
+/// revision and every replica of each active revision. A bounded-staleness
+/// observation, never a fence and never filled from `desired`: a field the
+/// read does not show exactly refuses `reader_evidence_unproven`.
+///
+/// Doc-derived and unqualified (design PRD OD-002): the replica list path
+/// and shape, the managed-identity resource API version and its
+/// `tenantId`/`principalId`/`clientId` shape, and the app `etag` (else
+/// `systemData.lastModifiedAt`) as the read version.
+pub(in crate::server::tenant_provisioning) struct ArmFleet<'a> {
+    pub(in crate::server::tenant_provisioning) observer: Observer,
+    pub(in crate::server::tenant_provisioning) arm: &'a dyn ArmGet,
+    pub(in crate::server::tenant_provisioning) actuators: Vec<Identity>,
+    /// The reader app body the binding's `config_digest` names.
+    pub(in crate::server::tenant_provisioning) desired: Value,
+}
+
+impl sealed::Source for ArmFleet<'_> {}
+
+impl FleetReadSource for ArmFleet<'_> {
+    fn read_fleet(&self, request: &Request) -> Result<Read<PlatformFleet>, ApiError> {
+        let started = Instant::now();
+        let binding = &request.binding;
+        check_grant(&self.observer, self.arm, binding, &self.actuators)?;
+        let (value, version) = self.inventory(binding)?;
+        let bound = self
+            .observer
+            .staleness_bound
+            .min(Duration::from_millis(binding.staleness_bound_ms));
+        let remaining_lease = bound
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(unproven)?;
+        Ok(Read {
+            request: request.clone(),
+            completeness: Completeness::Complete,
+            version,
+            remaining_lease,
+            value,
+        })
+    }
+}
+
+impl ArmFleet<'_> {
+    fn inventory(&self, binding: &Binding) -> Result<(PlatformFleet, String), ApiError> {
+        let desired = &self.desired;
+        let delivery = aca::reader_delivery(desired)
+            .ok()
+            .flatten()
+            .ok_or_else(unproven)?;
+        let Some((resource_id::Type::ContainerApp, name)) = resource_id::parse(&binding.app) else {
+            return Err(unproven());
+        };
+        if !binding.identity.valid()
+            || digest::config_digest(desired) != binding.config_digest
+            || delivery.generation != binding.delivery_generation
+        {
+            return Err(unproven());
+        }
+        let app = object(self.arm, &binding.app, ACA_API)?;
+        let config_digest = digest::observed_digest(desired, &app);
+        if config_digest != binding.config_digest
+            || aca::storage_drift(Some(desired), &app)
+            || aca::identity_drift(Some(desired), &app)
+            || aca::secret_drift(Some(desired), &app)
+        {
+            return Err(unproven());
+        }
+        let version = app_version(&app).ok_or_else(unproven)?;
+        let subject = self.reader(binding, &app)?;
+        let revisions = self.revisions(&binding.app, name, desired, &app)?;
+        let mut replicas = Vec::new();
+        let mut names = BTreeSet::new();
+        for revision in revisions.iter().filter(|r| r.active) {
+            for replica in self.replicas(&binding.app, &revision.name)? {
+                if !names.insert(replica.to_ascii_lowercase()) {
+                    return Err(unproven());
+                }
+                replicas.push((replica, revision.name.clone()));
+            }
+        }
+        let fleet = PlatformFleet {
+            target_generation: binding.target_generation,
+            subject,
+            app: binding.app.clone(),
+            config_digest,
+            delivery_generation: delivery.generation,
+            revisions,
+            replicas,
+        };
+        Ok((fleet, version))
+    }
+
+    /// The reader identity's authenticated directory mapping: the app's one
+    /// user-assigned identity is the bound one, and the identity resource's
+    /// own read agrees with the app's echo.
+    fn reader(&self, binding: &Binding, app: &Value) -> Result<Subject, ApiError> {
+        let want = &binding.identity;
+        let assigned = app
+            .get("identity")
+            .and_then(|i| i.get("userAssignedIdentities"))
+            .and_then(Value::as_object)
+            .ok_or_else(unproven)?;
+        let mut entries = assigned.iter();
+        let (Some((id, echo)), None) = (entries.next(), entries.next()) else {
+            return Err(unproven());
+        };
+        let text =
+            |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        let echoed = text(echo, "principalId").filter(|p| guid(p));
+        if !id.eq_ignore_ascii_case(&want.resource_id)
+            || text(echo, "clientId").as_deref() != Some(want.client_id.as_str())
+            || echoed.is_none()
+        {
+            return Err(unproven());
+        }
+        let found = object(self.arm, &want.resource_id, IDENTITY_API)?;
+        let properties = found.get("properties").ok_or_else(unproven)?;
+        let tenant = text(properties, "tenantId").filter(|t| guid(t));
+        let principal = text(properties, "principalId");
+        match tenant {
+            Some(tenant)
+                if principal == echoed
+                    && text(properties, "clientId").as_deref() == Some(want.client_id.as_str()) =>
+            {
+                Ok(Subject {
+                    identity: want.clone(),
+                    directory_tenant: tenant,
+                    principal: principal.ok_or_else(unproven)?,
+                })
+            }
+            _ => Err(unproven()),
+        }
+    }
+
+    /// Every listed revision of `app`, mirroring the ARM adapter's revision
+    /// grammar; any malformed, foreign or duplicate item refuses.
+    fn revisions(
+        &self,
+        app: &str,
+        name: &str,
+        desired: &Value,
+        found: &Value,
+    ) -> Result<Vec<Revision>, ApiError> {
+        let url = Url::parse(&format!("{BASE}{app}/revisions?api-version={ACA_API}"))
+            .map_err(|_| unproven())?;
+        let prefix = format!("{name}--");
+        let mut seen = BTreeSet::new();
+        let mut revisions = Vec::new();
+        for item in list(self.arm, url)? {
+            let revision = revision(&item, app, &prefix, desired, found).ok_or_else(unproven)?;
+            if !seen.insert(revision.name.to_ascii_lowercase()) {
+                return Err(unproven());
+            }
+            revisions.push(revision);
+        }
+        Ok(revisions)
+    }
+
+    /// Every listed replica name of `revision`; any malformed, foreign or
+    /// duplicate item refuses.
+    fn replicas(&self, app: &str, revision: &str) -> Result<Vec<String>, ApiError> {
+        let path = format!("{app}/revisions/{revision}/replicas");
+        let url =
+            Url::parse(&format!("{BASE}{path}?api-version={ACA_API}")).map_err(|_| unproven())?;
+        let mut seen = BTreeSet::new();
+        let mut replicas = Vec::new();
+        for item in list(self.arm, url)? {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(unproven)?;
+            let id_ok = match item.get("id") {
+                None => true,
+                Some(Value::String(id)) => id.eq_ignore_ascii_case(&format!("{path}/{name}")),
+                Some(_) => false,
+            };
+            if !safe_name(name) || !id_ok || !seen.insert(name.to_ascii_lowercase()) {
+                return Err(unproven());
+            }
+            replicas.push(name.to_owned());
+        }
+        Ok(replicas)
+    }
+}
+
+/// One GET of the resource `id`: a 200 with a duplicate-free JSON object
+/// whose `id` is `id`.
+fn object(arm: &dyn ArmGet, id: &str, api: &str) -> Result<Value, ApiError> {
+    let url = Url::parse(&format!("{BASE}{id}?api-version={api}")).map_err(|_| unproven())?;
+    if url.path() != id || url.query() != Some(&format!("api-version={api}")) {
+        return Err(unproven());
+    }
+    let (status, body) = arm.get(&url).map_err(|_| unproven())?;
+    if status != 200 || body.len() > BODY_MAX {
+        return Err(unproven());
+    }
+    let UniqueJson(found) = serde_json::from_slice(&body).map_err(|_| unproven())?;
+    let echoed = found.get("id").and_then(Value::as_str);
+    if !found.is_object() || !echoed.is_some_and(|echoed| echoed.eq_ignore_ascii_case(id)) {
+        return Err(unproven());
+    }
+    Ok(found)
+}
+
+/// The app's `etag`, else its `systemData.lastModifiedAt`; nonblank.
+fn app_version(app: &Value) -> Option<String> {
+    let nonblank = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    nonblank(app.get("etag")).or_else(|| nonblank(app.pointer("/systemData/lastModifiedAt")))
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_MAX
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+/// The ARM adapter's revision grammar: a name `{app}--{suffix}`, an `id`
+/// (when listed) `{app id}/revisions/{name}`, a `type` (when listed)
+/// [`REVISION_TYPE`], a boolean `active`, a whole replica count and an
+/// object template. Active while flagged or running replicas; its digest
+/// is the app's with this revision's template.
+fn revision(
+    item: &Value,
+    id: &str,
+    prefix: &str,
+    desired: &Value,
+    found: &Value,
+) -> Option<Revision> {
+    let name = item.get("name")?.as_str()?;
+    let own = name.len() > prefix.len()
+        && name
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix));
+    if !own || !safe_name(name) {
+        return None;
+    }
+    match item.get("id") {
+        None => {}
+        Some(Value::String(listed))
+            if listed.eq_ignore_ascii_case(&format!("{id}/revisions/{name}")) => {}
+        Some(_) => return None,
+    }
+    match item.get("type") {
+        None => {}
+        Some(Value::String(listed)) if listed.eq_ignore_ascii_case(REVISION_TYPE) => {}
+        Some(_) => return None,
+    }
+    let properties = item.get("properties")?;
+    let flagged = properties.get("active")?.as_bool()?;
+    let count = properties.get("replicas")?;
+    let replicas = count.as_u64().or_else(|| {
+        count
+            .as_f64()
+            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+            .map(|n| n as u64)
+    })?;
+    let template = properties.get("template").filter(|t| t.is_object())?;
+    let mut shadow = found.clone();
+    shadow
+        .as_object_mut()?
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        .as_object_mut()?
+        .insert("template".into(), template.clone());
+    Some(Revision {
+        name: name.into(),
+        active: flagged || replicas > 0,
+        config_digest: digest::observed_digest(desired, &shadow),
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{binding, subject};
+    use super::super::tests::{
+        Permissions, ServingReads, access, binding, recorded, serving, subject,
+    };
     use super::*;
     use crate::server::tenant_provisioning::{ActuatorStopped, Fence};
     use serde_json::json;
@@ -607,5 +893,352 @@ mod tests {
             let refused = ActuatorStopped::from_evidence(&owner, evidence);
             assert_eq!(refused.err().unwrap().code, "actuator_fence_unproven");
         }
+    }
+
+    const APP: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/contoso-reader";
+    const REVISION: &str = "contoso-reader--rev1";
+    const OTHER_GUID: &str = "ffffffff-1111-2222-3333-bbbbbbbbbbbb";
+
+    fn desired() -> Value {
+        let (volumes, mounts) = aca::reader_layout(1);
+        let mut assigned = serde_json::Map::new();
+        assigned.insert(subject().identity.resource_id, json!({}));
+        json!({
+            "identity": {"type": "UserAssigned", "userAssignedIdentities": assigned},
+            "properties": {"template": {
+                "containers": [{"name": "reader", "image": "contoso.azurecr.io/vlite:1", "volumeMounts": mounts}],
+                "volumes": volumes
+            }}
+        })
+    }
+
+    fn fleet_binding() -> Binding {
+        let mut b = binding();
+        b.config_digest = digest::config_digest(&desired());
+        b
+    }
+
+    /// Recorded ARM reads of the reader app's inventory.
+    struct Inventory {
+        app: Value,
+        identity: Value,
+        revisions: Vec<Value>,
+        replicas: Vec<Value>,
+    }
+
+    impl Inventory {
+        fn new() -> Self {
+            let reader = subject();
+            let mut app = desired();
+            app["id"] = json!(APP);
+            app["etag"] = json!("\"app-etag-1\"");
+            app["identity"]["userAssignedIdentities"][reader.identity.resource_id.as_str()] = json!({
+                "clientId": reader.identity.client_id,
+                "principalId": reader.principal
+            });
+            let secrets: Vec<Value> = aca::reader_delivery(&desired())
+                .unwrap()
+                .unwrap()
+                .projections
+                .into_iter()
+                .map(|(name, _)| json!({ "name": name }))
+                .collect();
+            app["properties"]["configuration"] = json!({ "secrets": secrets });
+            Self {
+                app,
+                identity: json!({
+                    "id": reader.identity.resource_id,
+                    "properties": {
+                        "tenantId": reader.directory_tenant,
+                        "principalId": reader.principal,
+                        "clientId": reader.identity.client_id
+                    }
+                }),
+                revisions: vec![revision_item(REVISION, true, 1)],
+                replicas: vec![json!({
+                    "id": format!("{APP}/revisions/{REVISION}/replicas/replica-0"),
+                    "name": "replica-0"
+                })],
+            }
+        }
+
+        fn arm(&self) -> Recorded {
+            let reader = subject().identity.resource_id;
+            let body = |value: &Value| serde_json::to_vec(value).unwrap();
+            let mut pages = reader_only().pages;
+            pages.extend([
+                (
+                    key(&format!("{BASE}{APP}?api-version={ACA_API}")),
+                    200,
+                    body(&self.app),
+                ),
+                (
+                    key(&format!("{BASE}{reader}?api-version={IDENTITY_API}")),
+                    200,
+                    body(&self.identity),
+                ),
+                (
+                    key(&format!("{BASE}{APP}/revisions?api-version={ACA_API}")),
+                    200,
+                    page(self.revisions.clone(), None),
+                ),
+                (
+                    key(&format!(
+                        "{BASE}{APP}/revisions/{REVISION}/replicas?api-version={ACA_API}"
+                    )),
+                    200,
+                    page(self.replicas.clone(), None),
+                ),
+            ]);
+            arm(pages)
+        }
+    }
+
+    fn revision_item(name: &str, active: bool, replicas: u64) -> Value {
+        json!({
+            "id": format!("{APP}/revisions/{name}"),
+            "name": name,
+            "type": REVISION_TYPE,
+            "properties": {
+                "active": active,
+                "replicas": replicas,
+                "template": desired()["properties"]["template"].clone()
+            }
+        })
+    }
+
+    fn fleet(reads: &Recorded) -> ArmFleet<'_> {
+        ArmFleet {
+            observer: observer(),
+            arm: reads,
+            actuators: actuators(),
+            desired: desired(),
+        }
+    }
+
+    fn read(reads: &Recorded) -> Result<Read<PlatformFleet>, ApiError> {
+        fleet(reads).read_fleet(&Request::new(&fleet_binding())?)
+    }
+
+    #[track_caller]
+    fn unproven_read(result: Result<Read<PlatformFleet>, ApiError>) {
+        assert_eq!(result.err().unwrap().code, "reader_evidence_unproven");
+    }
+
+    fn collect(reads: &Recorded) -> Result<FleetObservation, ApiError> {
+        let b = fleet_binding();
+        let scope = collect_scope(&b, &Permissions(|r: &Request| Ok(recorded(r, access()))))?;
+        collect_fleet(
+            &scope,
+            APP,
+            &fleet(reads),
+            &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, REVISION)))),
+        )
+    }
+
+    #[test]
+    fn the_reader_fleet_is_read_from_arm_and_collected() {
+        let reads = Inventory::new().arm();
+        let fleet = read(&reads).unwrap();
+        assert!(matches!(fleet.completeness, Completeness::Complete));
+        assert_eq!(fleet.version, "\"app-etag-1\"");
+        assert!(fleet.remaining_lease <= Duration::from_millis(1_000));
+        assert_eq!(fleet.value.subject, subject());
+        assert_eq!(fleet.value.config_digest, fleet_binding().config_digest);
+        assert_eq!(
+            fleet.value.replicas,
+            vec![("replica-0".to_string(), REVISION.to_string())]
+        );
+        assert_eq!(collect(&reads).unwrap().replicas.len(), 1);
+    }
+
+    #[test]
+    fn inactive_revisions_are_listed_but_not_read_for_replicas() {
+        let mut inventory = Inventory::new();
+        inventory
+            .revisions
+            .push(revision_item("contoso-reader--rev0", false, 0));
+        let reads = inventory.arm();
+        let fleet = read(&reads).unwrap();
+        assert_eq!(fleet.value.revisions.len(), 2);
+        assert_eq!(fleet.value.replicas.len(), 1);
+        assert!(reads.seen.borrow().iter().all(|url| !url.contains("rev0")));
+    }
+
+    #[track_caller]
+    fn refuses(case: &str, change: impl FnOnce(&mut Inventory)) {
+        let mut inventory = Inventory::new();
+        change(&mut inventory);
+        let result = read(&inventory.arm());
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some("reader_evidence_unproven"),
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn any_unproven_inventory_field_refuses() {
+        let other =
+            format!("{GROUP}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/other");
+        let reader = subject().identity.resource_id;
+        let image = "/properties/template/containers/0/image";
+        refuses("app not an object", |i| i.app = json!(null));
+        refuses("app elsewhere", |i| i.app["id"] = json!(format!("{APP}x")));
+        refuses("template drifted", |i| {
+            *i.app.pointer_mut(image).unwrap() = json!("other:2")
+        });
+        refuses("extra identity", |i| {
+            i.app["identity"]["userAssignedIdentities"][other.as_str()] =
+                json!({"clientId": OTHER_GUID, "principalId": OTHER_GUID})
+        });
+        refuses("client echo differs", |i| {
+            i.app["identity"]["userAssignedIdentities"][reader.as_str()]["clientId"] =
+                json!(OTHER_GUID)
+        });
+        refuses("principal echo malformed", |i| {
+            i.app["identity"]["userAssignedIdentities"][reader.as_str()]["principalId"] =
+                json!("reader")
+        });
+        refuses("secret not projected", |i| {
+            i.app["properties"]["configuration"]["secrets"] = json!([])
+        });
+        refuses("extra secret", |i| {
+            i.app["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "other-g1"}))
+        });
+        refuses("no version", |i| {
+            i.app.as_object_mut().unwrap().remove("etag");
+        });
+        refuses("blank version", |i| i.app["etag"] = json!(" "));
+        refuses("identity elsewhere", |i| i.identity["id"] = json!(other));
+        refuses("tenant malformed", |i| {
+            i.identity["properties"]["tenantId"] = json!("contoso")
+        });
+        refuses("principal differs", |i| {
+            i.identity["properties"]["principalId"] = json!(OTHER_GUID)
+        });
+        refuses("client differs", |i| {
+            i.identity["properties"]["clientId"] = json!(OTHER_GUID)
+        });
+        refuses("foreign revision", |i| {
+            i.revisions[0]["name"] = json!("contoso-other--rev1")
+        });
+        refuses("revision elsewhere", |i| {
+            i.revisions[0]["id"] = json!(format!("{APP}/revisions/rev9"))
+        });
+        refuses("revision type", |i| {
+            i.revisions[0]["type"] = json!("Microsoft.App/jobs")
+        });
+        refuses("fractional replicas", |i| {
+            i.revisions[0]["properties"]["replicas"] = json!(1.5)
+        });
+        refuses("no active flag", |i| {
+            i.revisions[0]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("active");
+        });
+        refuses("duplicate revision", |i| {
+            let upper = REVISION.to_ascii_uppercase();
+            let mut twin = i.revisions[0].clone();
+            twin["name"] = json!(upper);
+            twin["id"] = json!(format!("{APP}/revisions/{upper}"));
+            i.revisions.push(twin);
+        });
+        refuses("malformed replica", |i| {
+            i.replicas[0] = json!({"name": "replica_0"})
+        });
+        refuses("replica elsewhere", |i| {
+            i.replicas[0]["id"] = json!(format!(
+                "{APP}/revisions/contoso-reader--rev9/replicas/replica-0"
+            ))
+        });
+        refuses("duplicate replica", |i| {
+            let twin = i.replicas[0].clone();
+            i.replicas.push(twin);
+        });
+    }
+
+    #[test]
+    fn an_unbound_or_unreadable_fleet_read_refuses() {
+        let reads = Inventory::new().arm();
+        let request = || Request::new(&fleet_binding()).unwrap();
+        let mut elsewhere = request();
+        elsewhere.binding.config_digest = "3".repeat(64);
+        unproven_read(fleet(&reads).read_fleet(&elsewhere));
+        let mut generation = request();
+        generation.binding.delivery_generation = 2;
+        unproven_read(fleet(&reads).read_fleet(&generation));
+        let mut expired = request();
+        expired.binding.staleness_bound_ms = 0;
+        unproven_read(fleet(&reads).read_fleet(&expired));
+        let mut drifted = fleet(&reads);
+        drifted.desired["properties"]["template"]["containers"][0]["image"] = json!("other:2");
+        unproven_read(drifted.read_fleet(&request()));
+        let mut same = fleet(&reads);
+        same.observer.identity = subject().identity;
+        unproven_read(same.read_fleet(&request()));
+
+        let mut anonymous = Inventory::new().arm();
+        anonymous.subject = None;
+        unproven_read(read(&anonymous));
+        let mut failing = Inventory::new().arm();
+        for page in failing
+            .pages
+            .iter_mut()
+            .filter(|(url, ..)| url.contains("/revisions?"))
+        {
+            page.1 = 500;
+        }
+        unproven_read(read(&failing));
+        let mut missing = Inventory::new().arm();
+        missing
+            .pages
+            .retain(|(url, ..)| !url.contains("/replicas?"));
+        unproven_read(read(&missing));
+    }
+
+    #[test]
+    fn a_fleet_disagreeing_with_scope_or_serving_refuses_collection() {
+        let mut tenant = Inventory::new();
+        tenant.identity["properties"]["tenantId"] = json!(OTHER_GUID);
+        let reads = tenant.arm();
+        assert!(read(&reads).is_ok());
+        assert_eq!(
+            collect(&reads).err().unwrap().code,
+            "reader_evidence_unproven"
+        );
+
+        let mut replica = Inventory::new();
+        replica.replicas[0] = json!({"name": "replica-1"});
+        let reads = replica.arm();
+        assert!(read(&reads).is_ok());
+        assert_eq!(
+            collect(&reads).err().unwrap().code,
+            "reader_evidence_unproven"
+        );
+
+        let mut stale = Inventory::new();
+        *stale.revisions[0]
+            .pointer_mut("/properties/template/containers/0/image")
+            .unwrap() = json!("other:2");
+        let reads = stale.arm();
+        assert!(read(&reads).is_ok());
+        assert_eq!(
+            collect(&reads).err().unwrap().code,
+            "reader_evidence_unproven"
+        );
+
+        let mut idle = Inventory::new();
+        idle.revisions[0] = revision_item(REVISION, false, 0);
+        let reads = idle.arm();
+        assert!(read(&reads).unwrap().value.replicas.is_empty());
+        assert_eq!(
+            collect(&reads).err().unwrap().code,
+            "reader_evidence_unproven"
+        );
     }
 }
