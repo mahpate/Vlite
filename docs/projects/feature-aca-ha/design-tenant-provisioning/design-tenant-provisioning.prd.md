@@ -2272,7 +2272,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **What this does not do.**
   - It fences this journal, not ARM requests. A former actuator's already-admitted ARM operations, and requests it can still send with a live token, are outside it (§3.3 item 5). Takeover still needs both proof A and proof B; the generation only stops a superseded actuator from recording, observing or settling, and so from dispatching through the driver.
   - Attempt-only journal mutations remain on the seed receipt (`record_seed`), the FileREST installer (`seed/filerest.rs`) and reader materialization (`worker/readers.rs`), and `aca/evidence.rs` binds evidence to the attempt only. They are not converted in this slice. They still check the owner, and a takeover that would change the owner needs the proof that production cannot construct.
-  - No takeover path reads wall-clock time; option A item 4 adds the explicit test.
+  - No takeover path accepts wall-clock time as proof. Time appears only as audit timestamps, refuse-only staleness bounds, or behind proofs production cannot construct; option A item 4 below lists each path and adds the explicit tests.
 - **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `reader_secret_source_unproven` and `seed_key_provenance_unproven` all still refuse. ITEM-009 stays **Partial**, and no production path changed.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2918 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
 
@@ -2297,6 +2297,27 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - Blob conditional create is assumed to be exclusive, as the journal already assumes. That assumption is not live-qualified here.
 - **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `pin_recovery_target_unproven`, `reader_secret_source_unproven` and `seed_key_provenance_unproven` all still refuse. ITEM-044 stays offline only, and no production path changed.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2923 passed, 0 failed, 10 ignored; the 29 `phase_two_` tests included) pass. No Azure call was made, and the `ha/` suites were not touched.
+
+### OD-002: wall-clock time is never takeover proof (offline, 2026-12-01; option A item 4, agent implementation decisions)
+
+- **Decision.** Option A item 4 keeps the clock diagnostic-only. Takeover depends on the fence generation (item 3), the authority epoch and ETag, and the reservation claim (item 2), never on elapsed time. `ClockProof` keeps no production constructor. A review of every takeover path found none that accepts time as proof, so this slice adds tests and wording only; no production code changed.
+- **Each takeover path and its use of time.**
+  - Journal ownership (`tenant_provisioning.rs` `claim`): fence generation only. `NonFenceEvidence::Elapsed` reaches only `ActuatorStopped::from_evidence`, which always refuses `actuator_fence_unproven`.
+  - Authority claim and transfer (`authority.rs` `claim`, `prepare_transfer`, `verify_writer`): epoch and ETag CAS only. `claimed_unix_ms` is an audit timestamp; `prepare_transfer` clears it, and no decision reads it.
+  - Writer authority (`writer_authority.rs`): `admin::now_ms()` stamps audit records only.
+  - Failover harness custody (`failover_harness/custody.rs` `take_over`): expected generation only.
+  - ITEM-044 phase two (`failover_phase_two.rs` `check_safety`): the no-new-mutations, stop and prior-operation proofs and the reservation claim are each required. The stop proof's `(now_ms, max_age_ms)` window in `failover_proof.rs` `check_target` can only refuse: freshness is necessary, never sufficient.
+  - ACA pin recovery (`aca.rs` `recover_pins`): needs `PinScope` and `ReplicaStopped`, which only tests construct, and `check_pin_recovery` refuses a collected scope `pin_recovery_target_unproven`. `ReplicaStopped.stopped_unix_ms` therefore never reaches production.
+  - ACA fleet eligibility (`aca.rs` `within_bounds`): ages an observation with the local monotonic clock (never wall time) and can only refuse `fleet_clock_unavailable` or `replica_ineligible`.
+  - Auto-failover detector (`auto_failover.rs` `Detector`): counts consecutive failed probes, not time; GATE-005 stays closed.
+  - Projection freshness (`projection.rs` `ClockProof`): `for_test` is `#[cfg(test)]`, so every decision refuses `projection_freshness_unproven`.
+- **Tests.**
+  - New: `authority::tests::authority_claim_and_transfer_ignore_wall_clock_time`. For `now_ms` of 0, 1, 42 and `u64::MAX`, a claim records the time only as `claimed_unix_ms`; re-claiming the same record at any time is `Lost`; a transfer with the wrong epoch is `Invalid` and with the right epoch clears `claimed_unix_ms`; the old claim is `Fenced` afterwards; a stale transfer is `Lost` and leaves the stored bytes unchanged; and a fresh claim at time 0 succeeds while a second at `u64::MAX` is `Lost`.
+  - New: `phase_two::tests::phase_two_wall_clock_never_substitutes_for_exclusion_proof`. With the no-new-mutations, prior-operation or stop proof omitted, every clock, including `(u64::MAX, u64::MAX)` whose window saturates to all time, refuses `MissingProof` with no ARM call and the journal still `TransferPending`. With every proof present, a stop read outside the window (clock too early, too late or `u64::MAX`) also refuses; only an in-window clock dispatches.
+  - Existing: `fencing_fault_clock_skew_never_changes_epoch_or_writer_identity_decisions`, `platform_signals_and_elapsed_time_are_never_a_fence` and `every_decision_needs_a_clock_proof`.
+- **What this does not do.** It does not qualify any clock, calibrate clock uncertainty (OD-005, `ClockCalibrationUnavailable`), or fence ARM requests (§3.3 item 5). The clock prerequisites in the follow-up below are unchanged.
+- **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `pin_recovery_target_unproven`, `replica_stop_unproven`, `reader_secret_source_unproven`, `seed_key_provenance_unproven` and GATE-005 all still refuse. No production path changed.
+- **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2925 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
 
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 

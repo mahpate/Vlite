@@ -48,6 +48,8 @@ struct RecordingAdapter {
     omit: Omit,
     safety_reads: usize,
     lose_proof_at: Option<usize>,
+    /// `(now_ms, max_age_ms)` replacing the default `(NOW, 1_000)`.
+    clock: Option<(u64, u64)>,
 }
 
 impl RecordingAdapter {
@@ -128,6 +130,10 @@ impl OfflineAdapter for RecordingAdapter {
             now_ms: NOW,
             max_age_ms: 1_000,
         };
+        if let Some((now_ms, max_age_ms)) = self.clock {
+            safety.now_ms = now_ms;
+            safety.max_age_ms = max_age_ms;
+        }
         match self.omit {
             Omit::Nothing => {}
             Omit::Exclusion => safety.no_new_mutations = None,
@@ -286,6 +292,7 @@ impl World {
             omit: Omit::Nothing,
             safety_reads: 0,
             lose_proof_at: None,
+            clock: None,
         }
     }
 
@@ -402,6 +409,55 @@ fn phase_two_requires_each_independent_proof_before_report_or_dispatch() {
         assert_eq!(world.status().phase, OperationPhase::TransferPending);
         assert_eq!(world.count(), 0);
     }
+}
+
+/// OD-002 option A item 4: the clock only narrows. No `(now, max_age)`
+/// stands in for a missing exclusion, prior-operation or stop proof, and a
+/// stop read outside its window refuses even with every other proof present.
+#[test]
+fn phase_two_wall_clock_never_substitutes_for_exclusion_proof() {
+    let refuse = |omit: Omit, clock: (u64, u64)| {
+        let world = World::new();
+        world.pending();
+        let mut driver = world.driver();
+        driver.adapter.omit = omit;
+        driver.adapter.clock = Some(clock);
+        assert_eq!(
+            driver.dispatch(world.id(), OWNER, 5),
+            Err(Error::MissingProof)
+        );
+        assert_eq!(world.status().phase, OperationPhase::TransferPending);
+        assert_eq!(world.count(), 0);
+    };
+    for omit in [Omit::Exclusion, Omit::PriorInventory, Omit::Stopped] {
+        for clock in [
+            (0, 1_000),
+            (NOW, 1_000),
+            (NOW, u64::MAX),
+            (NOW + 1_000, 1_000),
+            (u64::MAX, 1_000),
+            (u64::MAX, u64::MAX),
+        ] {
+            refuse(omit, clock);
+        }
+    }
+    for clock in [
+        (0, 1_000),
+        (NOW - 200, 1_000),
+        (NOW + 1_000, 1_000),
+        (u64::MAX, 1_000),
+    ] {
+        refuse(Omit::Nothing, clock);
+    }
+    let world = World::new();
+    world.pending();
+    let mut driver = world.driver();
+    driver.adapter.clock = Some((NOW, 1_000));
+    assert_eq!(
+        driver.dispatch(world.id(), OWNER, 5).unwrap().phase,
+        OperationPhase::TransferPrepared
+    );
+    assert_eq!(world.count(), 1);
 }
 
 #[test]

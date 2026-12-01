@@ -706,6 +706,54 @@ mod tests {
         ));
     }
 
+    /// OD-002 option A item 4: `claimed_unix_ms` is an audit timestamp.
+    /// Claim, transfer and fencing are decided by ETag, epoch and revision;
+    /// no wall-clock value wins, loses or extends authority.
+    #[test]
+    fn authority_claim_and_transfer_ignore_wall_clock_time() {
+        for now_ms in [0, 1, 42, u64::MAX] {
+            let (memory, store) = setup();
+            let prepared = create(&store);
+            let (claim, claimed) = store.claim(&prepared, now_ms).unwrap();
+            assert_eq!(claimed.record.claimed_unix_ms, Some(now_ms));
+            for later in [0, now_ms, u64::MAX] {
+                assert!(matches!(
+                    store.claim(&prepared, later),
+                    Err(AuthorityError::Lost)
+                ));
+            }
+            let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+            assert!(matches!(
+                store.prepare_transfer(&served, 2, &served.record.revision),
+                Err(AuthorityError::Invalid)
+            ));
+            let transferred = store
+                .prepare_transfer(&served, 1, &served.record.revision)
+                .unwrap();
+            assert!(transferred.record.claimed_unix_ms.is_none());
+            assert!(matches!(
+                store.verify_writer(&claim),
+                Err(AuthorityError::Fenced { observed_epoch: 2 })
+            ));
+            let frozen = memory.raw(KEY).unwrap();
+            assert!(matches!(
+                store.prepare_transfer(&served, 1, &served.record.revision),
+                Err(AuthorityError::Lost)
+            ));
+            assert_eq!(memory.raw(KEY).unwrap(), frozen);
+            let (next, _) = store.claim(&transferred, 0).unwrap();
+            assert_eq!(next.epoch, 2);
+            assert!(matches!(
+                store.claim(&transferred, u64::MAX),
+                Err(AuthorityError::Lost)
+            ));
+            assert!(matches!(
+                store.verify_writer(&claim),
+                Err(AuthorityError::Fenced { observed_epoch: 2 })
+            ));
+        }
+    }
+
     #[test]
     fn head_unknown_commit_requires_exact_reference() {
         let (memory, store) = setup();
