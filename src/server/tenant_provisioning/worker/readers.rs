@@ -87,11 +87,12 @@
 //! it refuses before the claim at preflight (step 4; no production proof
 //! exists, OD-006) or, given every proof, at the missing pin scope
 //! (`pin_scope_unproven`). No production caller can
-//! supply any other [`Evidence`]: the pin scope has only a test
-//! constructor and no production observation source exists.
+//! supply any other [`Evidence`]: the offline authenticated collectors have no
+//! production providers. They establish no platform or clock qualification.
 use super::*;
 use crate::server::tenant_provisioning::archive_target;
 use crate::server::tenant_provisioning::reader_inputs;
+use std::rc::Rc;
 
 /// The trusted caller's evidence for one reader change that the control
 /// store cannot supply: a pin-scope proof and a fleet observation source.
@@ -101,7 +102,7 @@ use crate::server::tenant_provisioning::reader_inputs;
 /// from the store ([`archive_target::for_reader`]). No production source
 /// exists for either part yet: production runs with [`Evidence::none`].
 pub(in crate::server::tenant_provisioning) struct Evidence {
-    pub(in crate::server::tenant_provisioning) scope: Option<aca::PinScope>,
+    pub(in crate::server::tenant_provisioning) scope: Option<Rc<aca::PinScope>>,
     /// Acquires a fresh observation of the reader app's fleet and the
     /// writer authority (given the reader app's ID). The driver calls it
     /// only after the app's create or update took effect and was read
@@ -110,6 +111,25 @@ pub(in crate::server::tenant_provisioning) struct Evidence {
 }
 
 impl Evidence {
+    /// Offline injection point. No production provider implements these
+    /// authenticated contracts, and `work` continues to use `none`.
+    #[allow(dead_code)]
+    pub(in crate::server::tenant_provisioning) fn collect(
+        binding: &aca::evidence::Binding,
+        permissions: &dyn aca::evidence::EffectivePermissionSource,
+        platform: Box<dyn aca::evidence::FleetReadSource>,
+        serving: Box<dyn aca::evidence::ServingReadSource>,
+    ) -> Result<Self, ApiError> {
+        let scope = Rc::new(aca::evidence::collect_scope(binding, permissions)?);
+        let observing_scope = scope.clone();
+        Ok(Self {
+            scope: Some(scope),
+            observe: Some(Box::new(move |app| {
+                aca::evidence::collect_fleet(&observing_scope, app, &*platform, &*serving)
+            })),
+        })
+    }
+
     /// What production holds: no pin scope or observation source. The
     /// store-bound archive, writer apps and approval are still reread and
     /// checked, then preflight runs and the missing pin scope refuses
@@ -249,6 +269,11 @@ pub(super) fn run(
         error.message = format!("{}; {}", error.message, unclaimed(held));
         blocked(error)
     })?;
+    if let Some(scope) = &evidence.scope {
+        scope
+            .check_reader(objects, intent, attempt, &reader, &resolved)
+            .map_err(blocked)?;
+    }
     let materialization = reader_inputs::Materialization::of(ops, &intent.operation_id, &resolved);
     let endpoint = resolved.endpoint;
     let bodies = resolved.profile.bodies().clone();
@@ -264,6 +289,7 @@ pub(super) fn run(
         error.message = format!("{}; {}", error.message, unclaimed(held));
         blocked(error)
     })?;
+    scope.check(intent, attempt).map_err(blocked)?;
     let app = resolved.reader.resource;
     // Only its presence is checked here: the driver calls it after the
     // change, never before.
@@ -659,7 +685,7 @@ mod tests {
         /// approval and writer apps are the store's.
         fn evidence(&self, observe: Observer) -> Evidence {
             Evidence {
-                scope: Some(PinScope::for_test()),
+                scope: Some(Rc::new(PinScope::for_test())),
                 observe: Some(observe),
             }
         }
@@ -824,6 +850,137 @@ mod tests {
         let reader = accept(&w, &tenant, &reader_app(), "info");
         environment(&w, &arm, &reader);
         (w, arm, reader)
+    }
+
+    fn collected(
+        w: &World,
+        reader: &Reader,
+        arm: &FakeArm,
+        completeness: Rc<std::cell::Cell<aca::evidence::Completeness>>,
+    ) -> Evidence {
+        use aca::evidence::{self, PlatformFleet, Request};
+        use evidence::tests::{
+            FleetReads, Permissions, ServingReads, access, recorded, serving, subject,
+        };
+        let loaded = w.ops.load(&reader.id).unwrap();
+        let binding =
+            evidence::Binding::for_reader(&w.ops, &w.objects, &loaded.intent, ATTEMPT).unwrap();
+        let fleet_arm = arm.clone();
+        let state_arm = arm.clone();
+        let fleet_app = reader.app.clone();
+        let state_app = reader.app.clone();
+        Evidence::collect(
+            &binding,
+            &Permissions(|r: &Request| Ok(recorded(r, access()))),
+            Box::new(FleetReads(move |r: &Request| {
+                let observed = fleet_arm.read(&fleet_app).unwrap().unwrap();
+                let Revisions::Complete(revisions) = observed.revisions else {
+                    return Err(conflict(
+                        "recording_incomplete",
+                        "the recording has no revision inventory",
+                    ));
+                };
+                let revision = revisions.iter().find(|r| r.active).unwrap().name.clone();
+                Ok(recorded(
+                    r,
+                    PlatformFleet {
+                        target_generation: 1,
+                        subject: subject(),
+                        app: fleet_app.clone(),
+                        config_digest: observed.config_digest,
+                        delivery_generation: 1,
+                        revisions,
+                        replicas: vec![("replica-0".into(), revision)],
+                    },
+                ))
+            })),
+            Box::new(ServingReads(move |r: &Request| {
+                let revision = active(&state_arm, &state_app).unwrap();
+                let mut state = serving(&state_app, &revision);
+                state.replicas[0].bound_ms = 30_000;
+                let mut read = recorded(r, state);
+                read.completeness = completeness.get();
+                Ok(read)
+            })),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn authenticated_collectors_recover_without_redispatch_or_fabricating_a_fleet() {
+        use aca::evidence::Completeness;
+        let (w, arm, reader) = setup();
+        let completeness = Rc::new(std::cell::Cell::new(Completeness::Partial));
+        let evidence = collected(&w, &reader, &arm, completeness.clone());
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        refused(&done, Outcome::Failed, "reader_evidence_unproven");
+        assert_eq!(route_reader(&w, &reader.tenant), None);
+        assert_eq!(
+            w.ops.journal(&reader.id).unwrap().attempt.as_deref(),
+            Some(ATTEMPT)
+        );
+        let calls = arm.calls();
+        assert!(active(&arm, &reader.app).is_some());
+
+        completeness.set(Completeness::Complete);
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        assert_eq!(done.outcome, Outcome::Applied);
+        assert_eq!(arm.calls(), calls);
+        assert_eq!(route_reader(&w, &reader.tenant).as_deref(), Some(ENDPOINT));
+
+        let next = accept(&w, &reader.tenant, &reader.app, "debug");
+        let before = state(&w, &next.id);
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &next.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        refused(&done, Outcome::Blocked, "reader_evidence_unproven");
+        assert_eq!(arm.calls(), calls);
+        assert_eq!(state(&w, &next.id), before);
+    }
+
+    #[test]
+    fn collected_pin_scope_cannot_authorize_another_actuator_attempt() {
+        let (w, arm, reader) = setup();
+        let evidence = collected(
+            &w,
+            &reader,
+            &arm,
+            Rc::new(std::cell::Cell::new(aca::evidence::Completeness::Complete)),
+        );
+        let before = state(&w, &reader.id);
+        let calls = arm.calls();
+        let adapted = Adapted::default();
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            "different-attempt",
+            &adapted,
+        );
+        refused(&done, Outcome::Blocked, "reader_evidence_unproven");
+        assert_eq!(state(&w, &reader.id), before);
+        assert_eq!(arm.calls(), calls);
+        assert!(adapted.borrow().is_empty());
     }
 
     /// `setup`'s change applied: the tenant owns its reader app, published.

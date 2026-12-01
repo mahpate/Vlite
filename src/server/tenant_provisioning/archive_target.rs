@@ -617,7 +617,16 @@ impl Binding {
     /// The verified create's owned container apps, from its own retained
     /// writer profile (never a reader request or the reader inputs).
     fn writer_apps(&self) -> Result<Vec<String>, ApiError> {
-        Ok(aca::Profile::resolve(&self.loaded)?
+        let profile = aca::Profile::resolve(&self.loaded)?;
+        let Payload::Create {
+            archive_target: Some(target),
+            ..
+        } = &self.loaded.intent.payload
+        else {
+            return Err(unbound());
+        };
+        identities(&profile, target)?;
+        Ok(profile
             .resources()
             .iter()
             .filter(|desired| desired.app && desired.ownership == aca::Ownership::Owned)
@@ -756,6 +765,9 @@ pub(super) fn approve_readers(
 
 /// What the reader worker consumes from the store for one reader change.
 pub(super) struct Reader {
+    pub(super) create_operation: String,
+    pub(super) create_request_digest: String,
+    pub(super) target_generation: u64,
     /// [`for_tenant`]'s archive.
     pub(super) archive: Archive,
     /// The verified create's owned container apps.
@@ -817,6 +829,9 @@ pub(super) fn for_reader(ops: &Operations, intent: &Intent) -> Result<Reader, Ap
         _ => None,
     };
     Ok(Reader {
+        create_operation: binding.loaded.intent.operation_id,
+        create_request_digest: binding.loaded.intent.request_digest,
+        target_generation: binding.generation,
         archive: binding.archive,
         writer_apps,
         approval,

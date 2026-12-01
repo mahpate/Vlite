@@ -46,13 +46,16 @@
 //!   active-revision storage ([`storage_drift`]). No source materializes
 //!   those secrets, so the production adapter refuses such a body
 //!   (`reader_secret_source_unproven`). Every proof (pin scope,
-//!   observation, stop) exists only in tests: production refuses (ITEM-008,
-//!   OD-002, OD-005).
+//!   observation) can be collected offline only from independent authenticated
+//!   sources ([`evidence`]); none has a production provider. Stop proofs remain
+//!   test-only: production refuses (ITEM-008, OD-002, OD-005).
 use super::guard::{self, Guards};
 use super::*;
 use crate::server::cloud_backup::{Pin, PinKind, Sets};
 use crate::server::unique_json::UniqueJson;
 use std::time::Duration;
+
+pub(super) mod evidence;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
@@ -1637,14 +1640,16 @@ pub(super) fn preflight(
 }
 
 /// EPIC-005: proof that a reader's set pins are scoped to its tenant
-/// (ITEM-008). None can exist while pins rewrite the whole set record in
-/// the writer's coordination scope; only tests construct it, so every
-/// production reader fleet refuses `pin_scope_unproven`.
-pub(super) struct PinScope(());
+/// (ITEM-008). [`evidence::collect_scope`] requires a complete authenticated
+/// effective-rights read for isolated pins. No production provider exists, so
+/// every production reader fleet still refuses `pin_scope_unproven`.
+pub(super) struct PinScope {
+    collected: Option<evidence::ScopeProof>,
+}
 
 /// EPIC-005: one reader replica as observed (enrollment and follower
-/// status). No production source exists yet; only tests construct a
-/// [`FleetObservation`].
+/// status). [`evidence`] requires an independent verifier, never a replica's
+/// self-report. No production source exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReplicaStatus {
     pub(super) replica: String,
@@ -1668,6 +1673,7 @@ pub(super) struct ReplicaStatus {
 pub(super) struct FleetObservation {
     authority: authority::Record,
     replicas: Vec<ReplicaStatus>,
+    collected: Option<evidence::FleetProof>,
 }
 
 /// Platform proof that a reader replica of `tenant`'s reader `app` stopped
@@ -1683,7 +1689,7 @@ pub(super) struct ReplicaStopped {
 #[cfg(test)]
 impl PinScope {
     pub(super) fn for_test() -> Self {
-        Self(())
+        Self { collected: None }
     }
 }
 
@@ -1693,6 +1699,7 @@ impl FleetObservation {
         Self {
             authority,
             replicas,
+            collected: None,
         }
     }
 }
@@ -3144,9 +3151,13 @@ impl Driver<'_> {
                 if *read_routing != control_state::ReadRouting::WriterOnly {
                     return Err(routing_unqualified());
                 }
-                if scope.is_none() {
-                    return Err(pin_scope_unproven());
-                }
+                let scope = scope.ok_or_else(pin_scope_unproven)?;
+                scope.check(self.intent, &self.attempt)?;
+                scope.check_route(
+                    snapshot
+                        .record_for(&self.intent.tenant_id)
+                        .ok_or_else(state_invalid)?,
+                )?;
                 let profile = profile.ok_or_else(|| {
                     conflict(
                         "profile_unsupported",
@@ -3154,6 +3165,7 @@ impl Driver<'_> {
                     )
                 })?;
                 let reader = profile.profile.reader_for(*min_replicas, *max_replicas)?;
+                scope.check_app(reader)?;
                 let mismatch = || {
                     conflict(
                         "reader_app_mismatch",
@@ -3218,6 +3230,9 @@ impl Driver<'_> {
                         (Some(&fresh), at)
                     }
                 };
+                if let Some(observed) = observed {
+                    observed.check(scope, self.intent, &self.attempt)?;
+                }
                 self.eligible(
                     objects,
                     reader,
@@ -3237,7 +3252,13 @@ impl Driver<'_> {
                     (&plan.planned, &plan.target),
                     (plan.endpoint.as_deref(), Some(&proof)),
                     now,
-                    || within_bounds(replicas, at),
+                    || {
+                        scope.check(self.intent, &self.attempt)?;
+                        if let Some(observed) = observed {
+                            observed.current()?;
+                        }
+                        within_bounds(replicas, at)
+                    },
                 )
             }
             Fleet::Absent {} => {
@@ -3494,6 +3515,7 @@ impl Driver<'_> {
         let route = snapshot
             .record_for(&self.intent.tenant_id)
             .ok_or_else(state_invalid)?;
+        observed.check_route(route)?;
         let authority = &observed.authority;
         let head = match (authority.validate(), &authority.head) {
             (Ok(()), Some(head)) if authority.phase == authority::Phase::Serving => head,
@@ -3599,15 +3621,20 @@ impl Driver<'_> {
                 "pin recovery runs only within a held reader reservation",
             ));
         }
-        if scope.is_none() {
-            return Err(pin_scope_unproven());
-        }
+        let scope = scope.ok_or_else(pin_scope_unproven)?;
+        scope.check(self.intent, &self.attempt)?;
+        scope.check_route(
+            snapshot
+                .record_for(&self.intent.tenant_id)
+                .ok_or_else(state_invalid)?,
+        )?;
         let stopped = stopped.ok_or_else(|| {
             conflict(
                 "replica_stop_unproven",
                 "no platform proof that the replica stopped",
             )
         })?;
+        scope.check_pin_recovery()?;
         // The proof must name this tenant and one of the reader apps it
         // owned when the change was planned. Pins themselves carry only the
         // replica name (ITEM-008), so this binds the proof, not the pins.

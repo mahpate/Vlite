@@ -1,0 +1,481 @@
+use super::*;
+use crate::server::tenant_provisioning::archive_target;
+
+pub(in crate::server::tenant_provisioning) struct Permissions<F>(pub F);
+impl<F> sealed::Source for Permissions<F> {}
+impl<F: Fn(&Request) -> Result<Read<EffectiveAccess>, ApiError>> EffectivePermissionSource
+    for Permissions<F>
+{
+    fn read_effective(&self, request: &Request) -> Result<Read<EffectiveAccess>, ApiError> {
+        (self.0)(request)
+    }
+}
+
+pub(in crate::server::tenant_provisioning) struct FleetReads<F>(pub F);
+impl<F> sealed::Source for FleetReads<F> {}
+impl<F: Fn(&Request) -> Result<Read<PlatformFleet>, ApiError>> FleetReadSource for FleetReads<F> {
+    fn read_fleet(&self, request: &Request) -> Result<Read<PlatformFleet>, ApiError> {
+        (self.0)(request)
+    }
+}
+
+pub(in crate::server::tenant_provisioning) struct ServingReads<F>(pub F);
+impl<F> sealed::Source for ServingReads<F> {}
+impl<F: Fn(&Request) -> Result<Read<ServingState>, ApiError>> ServingReadSource
+    for ServingReads<F>
+{
+    fn read_serving(&self, request: &Request) -> Result<Read<ServingState>, ApiError> {
+        (self.0)(request)
+    }
+}
+
+pub(in crate::server::tenant_provisioning) fn recorded<T>(request: &Request, value: T) -> Read<T> {
+    Read {
+        request: request.clone(),
+        completeness: Completeness::Complete,
+        version: "recording-version-7".into(),
+        remaining_lease: Duration::from_secs(60),
+        value,
+    }
+}
+
+const IDENTITY: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/contoso-reader";
+const APP: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/contoso-reader";
+const HEAD: &str = "20260101T000000Z-0123456789abcdef";
+
+pub(in crate::server::tenant_provisioning) fn subject() -> Subject {
+    Subject {
+        identity: Identity {
+            resource_id: IDENTITY.into(),
+            client_id: "11111111-2222-4333-8444-555555555555".into(),
+        },
+        directory_tenant: "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb".into(),
+        principal: "cccccccc-1111-2222-3333-dddddddddddd".into(),
+    }
+}
+
+/// Independent effective-rights recording, not the collector's expected-rights
+/// builder or a role/template serialization.
+pub(in crate::server::tenant_provisioning) fn access() -> EffectiveAccess {
+    let mut permissions = Vec::new();
+    for container in [
+        "sets",
+        "coordination",
+        "control-projection",
+        "control-coordination",
+    ] {
+        for access in [Access::Read, Access::List] {
+            permissions.push(Permission {
+                account: "contosoarchive".into(),
+                container: container.into(),
+                prefix: "tenants/contoso/".into(),
+                access,
+            });
+        }
+    }
+    for access in [Access::Write, Access::Add, Access::Delete] {
+        permissions.push(Permission {
+            account: "contosoarchive".into(),
+            container: "coordination".into(),
+            prefix: "tenants/contoso/reader-pins/".into(),
+            access,
+        });
+    }
+    EffectiveAccess {
+        target_generation: 1,
+        subject: subject(),
+        permissions,
+    }
+}
+
+fn binding() -> Binding {
+    Binding {
+        tenant: "t1".into(),
+        operation: "1".repeat(32),
+        request_digest: "2".repeat(64),
+        attempt: "attempt-1".into(),
+        create_operation: "6".repeat(32),
+        create_request_digest: "7".repeat(64),
+        target_generation: 1,
+        archive: Archive {
+            tenant_id: "t1".into(),
+            account: "contosoarchive".into(),
+            container: "sets".into(),
+            coordination_container: Some("coordination".into()),
+            prefix: "tenants/contoso/".into(),
+            writer_identities: vec![],
+            control_projection: Some(archive_target::tests::projection()),
+        },
+        identity: subject().identity,
+        app: APP.into(),
+        config_digest: "3".repeat(64),
+        delivery_generation: 1,
+        staleness_bound_ms: 1_000,
+        lineage: 0x1234,
+        binding_generation: 3,
+        epoch: Some(1),
+    }
+}
+
+fn scope() -> PinScope {
+    collect_scope(
+        &binding(),
+        &Permissions(|r: &Request| Ok(recorded(r, access()))),
+    )
+    .unwrap()
+}
+
+fn platform() -> PlatformFleet {
+    PlatformFleet {
+        target_generation: 1,
+        subject: subject(),
+        app: APP.into(),
+        config_digest: "3".repeat(64),
+        delivery_generation: 1,
+        revisions: vec![Revision {
+            name: "rev-7".into(),
+            active: true,
+            config_digest: "3".repeat(64),
+        }],
+        replicas: vec![("replica-0".into(), "rev-7".into())],
+    }
+}
+
+pub(in crate::server::tenant_provisioning) fn serving(app: &str, revision: &str) -> ServingState {
+    ServingState {
+        archive: ArchiveScope {
+            account: "contosoarchive".into(),
+            container: "sets".into(),
+            coordination_container: Some("coordination".into()),
+            prefix: "tenants/contoso/".into(),
+        },
+        target_generation: 1,
+        authority: authority::Record {
+            schema: "vlite.writer-authority/1".into(),
+            installation_id: "install".into(),
+            scope_id: "scope".into(),
+            lineage: "0000000000001234".into(),
+            writer_id: Some("a".repeat(32)),
+            epoch: 1,
+            revision: "b".repeat(32),
+            phase: authority::Phase::Serving,
+            base: None,
+            head: Some(authority::HeadRef {
+                epoch: 1,
+                set_id: HEAD.into(),
+                manifest_sha256: "c".repeat(64),
+                index_sha256: None,
+                sequence: 1,
+                chain_sha256: "d".repeat(64),
+            }),
+            claimed_unix_ms: Some(1_000),
+        },
+        replicas: vec![ReplicaStatus {
+            replica: "replica-0".into(),
+            app: app.into(),
+            revision: revision.into(),
+            set_id: HEAD.into(),
+            lineage: 0x1234,
+            binding_generation: 3,
+            epoch: 1,
+            age_ms: 100,
+            bound_ms: 1_000,
+            failed: false,
+        }],
+    }
+}
+
+fn observe(scope: &PinScope) -> Result<FleetObservation, ApiError> {
+    collect_fleet(
+        scope,
+        APP,
+        &FleetReads(|r: &Request| Ok(recorded(r, platform()))),
+        &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+    )
+}
+
+fn intent() -> Intent {
+    Intent {
+        schema: "vlite.tenant-operation/1".into(),
+        operation_id: "1".repeat(32),
+        principal: "admin".into(),
+        idempotency_key_digest: "0".repeat(64),
+        request_digest: "2".repeat(64),
+        tenant_id: "t1".into(),
+        payload: Payload::SetReaders {
+            tenant_id: "t1".into(),
+            fleet: Fleet::Present {
+                min_replicas: 1,
+                max_replicas: 2,
+                reader_profile: "a".repeat(64),
+                scaling_rule: "b".repeat(64),
+                read_routing: control_state::ReadRouting::WriterOnly,
+            },
+        },
+        contents: vec![],
+        created_unix_ms: 1_000,
+    }
+}
+
+#[test]
+fn effective_rights_are_closed_world_and_exactly_scoped() {
+    let edits: Vec<fn(&mut EffectiveAccess)> = vec![
+        |r| r.target_generation += 1,
+        |r| r.subject.identity.client_id = "eeeeeeee-1111-2222-3333-ffffffffffff".into(),
+        |r| r.subject.identity.resource_id.push_str("-other"),
+        |r| r.subject.principal.clear(),
+        |r| r.subject.directory_tenant.clear(),
+        |r| {
+            r.permissions.pop();
+        },
+        |r| r.permissions.push(r.permissions[0].clone()),
+        |r| r.permissions[0].account = "siblingaccount".into(),
+        |r| r.permissions[0].container = "sibling".into(),
+        |r| r.permissions[0].prefix = "tenants/".into(),
+        |r| r.permissions[0].prefix = "tenants/contoso-other/".into(),
+        |r| r.permissions[0].access = Access::Other,
+        |r| r.permissions[8].prefix = "tenants/contoso/".into(),
+        |r| {
+            r.permissions.push(Permission {
+                account: "*".into(),
+                container: "*".into(),
+                prefix: "".into(),
+                access: Access::Other,
+            })
+        },
+    ];
+    for edit in edits {
+        let source = Permissions(|r: &Request| {
+            let mut value = access();
+            edit(&mut value);
+            Ok(recorded(r, value))
+        });
+        assert!(collect_scope(&binding(), &source).is_err());
+    }
+    assert!(observe(&scope()).is_ok());
+}
+
+#[test]
+fn permissions_reject_partial_ambiguous_expired_and_replayed_receipts() {
+    for completeness in [Completeness::Partial, Completeness::Ambiguous] {
+        let source = Permissions(|r: &Request| {
+            let mut read = recorded(r, access());
+            read.completeness = completeness;
+            Ok(read)
+        });
+        assert!(collect_scope(&binding(), &source).is_err());
+    }
+    let old = Request::new(&binding()).unwrap();
+    let edits: Vec<Box<dyn Fn(&mut Read<EffectiveAccess>)>> = vec![
+        Box::new(|r| r.remaining_lease = Duration::ZERO),
+        Box::new(|r| r.version.clear()),
+        Box::new(move |r| r.request = old.clone()),
+        Box::new(|r| r.request.binding.attempt = "other".into()),
+        Box::new(|r| r.request.binding.archive.prefix = "tenants/other/".into()),
+    ];
+    for edit in edits {
+        let source = Permissions(|r: &Request| {
+            let mut read = recorded(r, access());
+            edit(&mut read);
+            Ok(read)
+        });
+        assert!(collect_scope(&binding(), &source).is_err());
+    }
+}
+
+#[test]
+fn fleet_requires_exact_complete_independent_inventory() {
+    let edits: Vec<fn(&mut PlatformFleet)> = vec![
+        |r| r.target_generation += 1,
+        |r| r.subject.principal = "eeeeeeee-1111-2222-3333-ffffffffffff".into(),
+        |r| r.app.push_str("-other"),
+        |r| r.config_digest = "4".repeat(64),
+        |r| r.delivery_generation += 1,
+        |r| r.revisions.clear(),
+        |r| {
+            r.revisions.push(Revision {
+                name: "other".into(),
+                active: true,
+                config_digest: "3".repeat(64),
+            })
+        },
+        |r| r.revisions.push(r.revisions[0].clone()),
+        |r| r.revisions[0].active = false,
+        |r| r.replicas.clear(),
+        |r| r.replicas.push(r.replicas[0].clone()),
+        |r| r.replicas.push(("other".into(), "rev-7".into())),
+        |r| r.replicas[0].1 = "old-revision".into(),
+    ];
+    let scope = scope();
+    for edit in edits {
+        let platform = FleetReads(|r: &Request| {
+            let mut value = platform();
+            edit(&mut value);
+            Ok(recorded(r, value))
+        });
+        assert!(
+            collect_fleet(
+                &scope,
+                APP,
+                &platform,
+                &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn serving_evidence_cannot_be_a_different_head_replica_or_generation() {
+    let edits: Vec<fn(&mut ServingState)> = vec![
+        |r| r.archive.account.push_str("other"),
+        |r| r.archive.container.push_str("-other"),
+        |r| r.archive.coordination_container = None,
+        |r| r.archive.prefix = "tenants/other/".into(),
+        |r| r.target_generation += 1,
+        |r| r.authority.phase = authority::Phase::Recovering,
+        |r| r.authority.lineage = "0000000000005678".into(),
+        |r| r.authority.epoch += 1,
+        |r| r.authority.head = None,
+        |r| r.replicas.clear(),
+        |r| r.replicas.push(r.replicas[0].clone()),
+        |r| r.replicas[0].replica = "other".into(),
+        |r| r.replicas[0].app.push_str("-other"),
+        |r| r.replicas[0].revision = "old".into(),
+        |r| r.replicas[0].set_id = "20260101T000001Z-0123456789abcdef".into(),
+        |r| r.replicas[0].lineage += 1,
+        |r| r.replicas[0].binding_generation += 1,
+        |r| r.replicas[0].epoch += 1,
+        |r| r.replicas[0].failed = true,
+        |r| r.replicas[0].bound_ms = 0,
+        |r| r.replicas[0].bound_ms = 10_000,
+        |r| r.replicas[0].age_ms = 1_001,
+        |r| r.replicas[0].age_ms = u64::MAX,
+    ];
+    let scope = scope();
+    for edit in edits {
+        let serving_source = ServingReads(|r: &Request| {
+            let mut value = serving(APP, "rev-7");
+            edit(&mut value);
+            Ok(recorded(r, value))
+        });
+        assert!(
+            collect_fleet(
+                &scope,
+                APP,
+                &FleetReads(|r: &Request| Ok(recorded(r, platform()))),
+                &serving_source
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn fleet_reads_reject_partial_stale_unavailable_and_replay_then_recover() {
+    let scope = scope();
+    for completeness in [Completeness::Partial, Completeness::Ambiguous] {
+        let fleet = FleetReads(|r: &Request| {
+            let mut read = recorded(r, platform());
+            read.completeness = completeness;
+            Ok(read)
+        });
+        assert!(
+            collect_fleet(
+                &scope,
+                APP,
+                &fleet,
+                &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+            )
+            .is_err()
+        );
+    }
+    let old = Request::new(&binding()).unwrap();
+    for replay in [false, true] {
+        let state = ServingReads(|r: &Request| {
+            let mut read = recorded(r, serving(APP, "rev-7"));
+            if replay {
+                read.request = old.clone();
+            } else {
+                read.remaining_lease = Duration::ZERO;
+            }
+            Ok(read)
+        });
+        assert!(
+            collect_fleet(
+                &scope,
+                APP,
+                &FleetReads(|r: &Request| Ok(recorded(r, platform()))),
+                &state
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        collect_fleet(
+            &scope,
+            APP,
+            &FleetReads(|_: &Request| Err(unavailable())),
+            &ServingReads(|r: &Request| Ok(recorded(r, serving(APP, "rev-7")))),
+        )
+        .is_err()
+    );
+    assert!(observe(&scope).is_ok());
+}
+
+#[test]
+fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
+    let scope = scope();
+    let edits: Vec<fn(&mut Binding)> = vec![
+        |b| b.tenant = "other".into(),
+        |b| b.operation = "4".repeat(32),
+        |b| b.request_digest = "5".repeat(64),
+        |b| b.attempt = "attempt-2".into(),
+        |b| b.target_generation += 1,
+        |b| b.create_operation = "8".repeat(32),
+        |b| b.create_request_digest = "9".repeat(64),
+        |b| b.identity.client_id = "eeeeeeee-1111-2222-3333-ffffffffffff".into(),
+        |b| b.archive.account.push_str("other"),
+        |b| b.archive.prefix.push_str("other/"),
+        |b| b.delivery_generation += 1,
+        |b| b.binding_generation += 1,
+        |b| b.app.push_str("-other"),
+    ];
+    for edit in edits {
+        let mut other = binding();
+        edit(&mut other);
+        assert!(scope.check_binding(&other).is_err());
+    }
+    let fleet = observe(&scope).unwrap();
+    assert!(fleet.check(&scope, &intent(), "attempt-2").is_err());
+    assert!(scope.check(&intent(), "attempt-2").is_err());
+    fleet.check(&scope, &intent(), "attempt-1").unwrap();
+    assert!(fleet.check(&scope, &intent(), "attempt-1").is_err());
+    assert!(scope.check_pin_recovery().is_err());
+    assert!(
+        observe(&scope)
+            .unwrap()
+            .check(&PinScope::for_test(), &intent(), "attempt-1")
+            .is_err()
+    );
+    assert!(
+        collect_fleet(
+            &scope,
+            &format!("{APP}-other"),
+            &FleetReads(|_: &Request| panic!("wrong target must not read")),
+            &ServingReads(|_: &Request| panic!("wrong target must not read"))
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn held_observations_and_permission_leases_expire_before_consumption() {
+    let mut scope = scope();
+    let fleet = observe(&scope).unwrap();
+    advance_clock_for_test(901);
+    assert!(fleet.current().is_err());
+    set_clock_for_test(Some(0));
+    scope.collected.as_mut().unwrap().lease.duration = Duration::ZERO;
+    assert!(observe(&scope).is_err());
+}
