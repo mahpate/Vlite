@@ -88,7 +88,7 @@ pub(in crate::server::tenant_provisioning) fn access() -> EffectiveAccess {
     }
 }
 
-fn binding() -> Binding {
+pub(super) fn binding() -> Binding {
     Binding {
         tenant: "t1".into(),
         operation: "1".repeat(32),

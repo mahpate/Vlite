@@ -5,7 +5,9 @@
 //! access/inventory and a remaining read lease. A lease must come from that
 //! authority, never a locally invented timestamp or clock qualification. Desired
 //! bodies, role names, templates and tenant/replica self-reports cannot implement
-//! these contracts. There are deliberately no production implementations.
+//! these contracts. There are deliberately no production implementations; the
+//! read-only ARM adapters in `providers` are offline, mocked, never a fence and
+//! not production-enabled (OD-002).
 //!
 //! Local monotonic lease aging only narrows validity; it does not qualify OD-005
 //! or cover a pause between the final check and a remote publication commit.
@@ -422,6 +424,8 @@ fn expected_permissions(binding: &Binding) -> BTreeSet<Permission> {
 
 #[cfg(test)]
 pub(in crate::server::tenant_provisioning) mod tests;
+
+mod providers;
 
 /// Only an authenticated effective-permission read can mint a usable scope.
 pub(in crate::server::tenant_provisioning) fn collect_scope(

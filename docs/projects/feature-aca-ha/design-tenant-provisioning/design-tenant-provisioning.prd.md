@@ -2319,6 +2319,35 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `pin_recovery_target_unproven`, `replica_stop_unproven`, `reader_secret_source_unproven`, `seed_key_provenance_unproven` and GATE-005 all still refuse. No production path changed.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2925 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
 
+### OD-002: read-only ARM evidence providers (offline, 2026-12-01; option A item 1, agent implementation decisions)
+
+- **Decision.** Option A item 1 adds read-only ARM evidence providers in `aca/evidence/providers.rs`. They run as a dedicated observer identity, separate from the actuator, and their output is a bounded-staleness observation, never a fence. This first slice (1a) adds the GET-only transport port, the observer's grant check and the observation-to-evidence mapping. The fleet (revisions/replicas) adapter behind `collect_fleet` and the job-execution reader follow in later slices. `ArmGet` has no production implementation, and nothing is wired into a production path, so every live collector still refuses `reader_evidence_unproven`.
+- **Observer identity.** `Observer` declares a user-assigned identity, the HA resource group (`/subscriptions/{guid}/resourceGroups/{group}`) and a non-zero staleness bound. A declaration is not evidence. `check_grant` accepts the observer only when all of these hold:
+  - The declared identity is valid and shares no identifier with the binding's reader identity, any writer identity or any declared actuator. An empty actuator list refuses.
+  - The transport's authenticated subject is the declared identity, with GUID directory tenant and principal.
+  - Listing that principal's role assignments at the resource group returns exactly one: built-in Reader (`acdd72a7-3385-48ef-bd42-f606fba81ae7`) at exactly that group scope, for that principal, with no `condition` and no `delegatedManagedIdentityResourceId`.
+  Any other grant, a second grant (for example a subscription-scope assignment, which the filter also lists), or any failed, non-200, oversized, duplicate-key or malformed read refuses `reader_evidence_unproven`.
+- **Paging.** Each page must be a 200 with a duplicate-free JSON body (at most 4 MiB) holding a `value` array. A `nextLink` that is absent, null or empty ends the list. Otherwise it must stay under `https://management.azure.com` with no userinfo or fragment, on the same path, with the same `api-version` and `$filter` (once each, as sent). This is stricter than `arm.rs`. More than 20 pages refuses.
+- **Observations are never a fence.** `ActuatorObservation` (execution stopped or deleted, replica deleted, identity deleted, role assignment absent, unchanged for a duration) converts only through `non_fence()` to `NonFenceEvidence`. `ActuatorStopped::from_evidence` always refuses `actuator_fence_unproven`, consistent with the live evidence (write admitted ~31 s after stop, token valid 845 s+ after identity delete, RBAC revocation non-monotonic over 304-444 s). Takeover still requires the item 3 fence generation.
+- **Doc-derived and unqualified.** These are taken from the published REST reference, not a live run:
+  - `Microsoft.Authorization` API version `2022-04-01`.
+  - A `principalId` filter at resource-group scope lists that principal's assignments at, above and below the group.
+  - The `nextLink` shape.
+  Not observable here: access inherited through group membership, deny assignments, and anything the list omits (for example management-group visibility).
+- **Tests (10 new).**
+  - `a_sole_reader_grant_on_the_group_is_accepted`
+  - `a_continued_list_is_read_to_its_end`
+  - `an_unauthenticated_or_mismatched_observer_refuses`
+  - `an_observer_not_separate_from_reader_writer_or_actuator_refuses`
+  - `a_malformed_observer_declaration_refuses`
+  - `any_grant_other_than_a_sole_unconditioned_group_reader_refuses`
+  - `a_failed_or_malformed_read_refuses`
+  - `an_unbound_next_link_refuses`
+  - `more_than_the_page_limit_refuses`
+  - `no_observation_is_accepted_as_a_fence`
+- **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `qualification_missing`, `create_primitive_unproven`, `ClockCalibrationUnavailable`, `pin_scope_unproven`, `pin_recovery_target_unproven`, `replica_stop_unproven`, `reader_secret_source_unproven`, `seed_key_provenance_unproven`, `reader_evidence_unproven` and GATE-005 all still refuse. No production path changed, and no dependency was added.
+- **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2935 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
+
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 
 - **Status and scope.** FileREST observation `120127aa` is committed at `b1b46a7d1c2038364227b96616c05eceb2854f7e`; ACA actuator observation `238a9f2d` at `ac1d07e676456e74ceb5e00d712ca673aa6e03f9`. Neither completes HA qualification. This follow-up made read-only Azure queries and local checks only: no new clock/scale deployment or live MEAS-004/005 result. The remaining work is not waiting for routine user approval, and no unspecified "measurement design decision" is claimed as a blocker.
