@@ -1,0 +1,957 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use super::*;
+use crate::server::{
+    authority::{AuthorityStore, HeadRef},
+    cloud_backup::{
+        ObjectStore,
+        fake::{Fault, Memory, Op},
+    },
+    failover::{
+        self,
+        api::{Intent, Mode},
+    },
+    failover_proof::tests::stopped_fixture,
+    tenant_provisioning::guard::Guards,
+};
+
+const OWNER: &str = "attempt-a";
+const NOW: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Default)]
+enum Omit {
+    #[default]
+    Nothing,
+    Exclusion,
+    PriorInventory,
+    Stopped,
+    PriorPending,
+    PriorUnknown,
+    PriorForeignResource,
+    PriorUninventoriedRevision,
+    UnexcludedMutator,
+    ForeignBinding,
+    ForeignReservation,
+    SharedTarget,
+    StaleStop,
+}
+
+/// No credentials, transport, ARM mutations or production permission source.
+struct RecordingAdapter {
+    memory: Arc<Memory>,
+    target: TargetBinding,
+    reservation: Reservation,
+    dispatches: Arc<AtomicUsize>,
+    omit: Omit,
+    safety_reads: usize,
+    lose_proof_at: Option<usize>,
+}
+
+impl RecordingAdapter {
+    fn store(&self) -> AuthorityStore {
+        AuthorityStore::new(self.memory.clone(), self.target.authority_prefix.clone())
+    }
+
+    fn check_target(&self, target: &TargetBinding) -> Result<(), Error> {
+        if *target == self.target {
+            Ok(())
+        } else {
+            Err(Error::Binding)
+        }
+    }
+}
+
+impl OfflineAdapter for RecordingAdapter {
+    fn reservation(
+        &mut self,
+        operation: &OperationIntent,
+        owner: &str,
+    ) -> Result<Reservation, Error> {
+        if operation.operation_id != self.reservation.operation_id
+            || owner != self.reservation.owner
+        {
+            return Err(Error::Ownership);
+        }
+        Ok(self.reservation.clone())
+    }
+
+    fn safety(&mut self, _: &Reservation) -> Result<Safety, Error> {
+        self.safety_reads += 1;
+        if self.lose_proof_at == Some(self.safety_reads) {
+            return Err(Error::MissingProof);
+        }
+        let mutators = BTreeSet::from(["old-worker".to_string(), "operator".to_string()]);
+        let mut safety = Safety {
+            binding: self.target.clone(),
+            reservation: self.reservation.clone(),
+            target_tenants: vec![self.reservation.tenant.clone()],
+            mutators: mutators.clone(),
+            no_new_mutations: Some(NoNewMutations {
+                reservation: self.reservation.clone(),
+                excluded_mutators: mutators,
+                platform: PlatformExclusion::RecordedNonReactivation,
+                evidence_digest: "a".repeat(64),
+            }),
+            prior_operations: Some(PriorOperations {
+                reservation: self.reservation.clone(),
+                inventory_digest: "b".repeat(64),
+                admissions: vec![
+                    PriorAdmission {
+                        resource_id: self.target.app_resource_id.clone(),
+                        operation_id: "exact-old-update-operation".into(),
+                        request_digest: "c".repeat(64),
+                        outcome: PriorOutcome::RecordedTerminalWithoutDelayedEffects {
+                            evidence_digest: "d".repeat(64),
+                        },
+                    },
+                    PriorAdmission {
+                        resource_id: format!(
+                            "{}/revisions/writer--one",
+                            self.target.app_resource_id
+                        ),
+                        operation_id: "exact-old-revision-deactivation".into(),
+                        request_digest: "e".repeat(64),
+                        outcome: PriorOutcome::RecordedTerminalWithoutDelayedEffects {
+                            evidence_digest: "f".repeat(64),
+                        },
+                    },
+                ],
+            }),
+            stopped: Some(stopped_fixture(
+                &self.target,
+                self.reservation.generation,
+                NOW,
+            )),
+            now_ms: NOW,
+            max_age_ms: 1_000,
+        };
+        match self.omit {
+            Omit::Nothing => {}
+            Omit::Exclusion => safety.no_new_mutations = None,
+            Omit::PriorInventory => safety.prior_operations = None,
+            Omit::Stopped => safety.stopped = None,
+            Omit::PriorPending => {
+                safety.prior_operations.as_mut().unwrap().admissions[0].outcome =
+                    PriorOutcome::Pending
+            }
+            Omit::PriorUnknown => {
+                safety.prior_operations.as_mut().unwrap().admissions[0].outcome =
+                    PriorOutcome::Unknown
+            }
+            Omit::PriorForeignResource => safety.prior_operations.as_mut().unwrap().admissions[0]
+                .resource_id
+                .push_str("-other"),
+            Omit::PriorUninventoriedRevision => {
+                safety.prior_operations.as_mut().unwrap().admissions[1]
+                    .resource_id
+                    .push_str("-other")
+            }
+            Omit::UnexcludedMutator => {
+                safety.mutators.insert("portal-admin".into());
+            }
+            Omit::ForeignBinding => safety.binding.authority_store_id.push_str("-other"),
+            Omit::ForeignReservation => safety.reservation.owner.push_str("-other"),
+            Omit::SharedTarget => safety.target_tenants.push("tenant-b".into()),
+            Omit::StaleStop => safety.now_ms += 10_000,
+        }
+        Ok(safety)
+    }
+
+    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error> {
+        self.check_target(&operation.intent.target)?;
+        // The real CLI report builder supplies loss semantics and rendering.
+        // This fixture does not accept caller diagnostic/fence claims.
+        if operation.intent.diagnostics.is_some() {
+            return Err(Error::MissingProof);
+        }
+        let report =
+            failover::build_report(&self.store(), None, None).map_err(|_| Error::Indeterminate)?;
+        Ok((report, self.authority(&operation.intent.target)?))
+    }
+
+    fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
+        self.check_target(target)?;
+        self.store()
+            .read()
+            .map(Into::into)
+            .map_err(|_| Error::Indeterminate)
+    }
+
+    fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error> {
+        self.check_target(target)?;
+        Guards::of(&self.store())
+            .check_transfer()
+            .map_err(|_| Error::MissingProof)
+    }
+
+    fn compare_exchange(
+        &mut self,
+        target: &TargetBinding,
+        expected: &Snapshot,
+        candidate: &Record,
+    ) -> Result<(), Error> {
+        self.check_target(target)?;
+        self.dispatches.fetch_add(1, Ordering::SeqCst);
+        let name = format!("{}authority.json", target.authority_prefix);
+        let bytes = serde_json::to_vec(candidate).unwrap();
+        self.memory
+            .put(&name, &bytes, Cond::Match(&expected.etag))
+            .map(drop)
+            .map_err(|error| match error {
+                StoreError::Conflict => Error::Conflict,
+                _ => Error::Indeterminate,
+            })
+    }
+}
+
+struct World {
+    memory: Arc<Memory>,
+    accepted: AcceptedOperation,
+    journal: OperationJournal,
+    dispatches: Arc<AtomicUsize>,
+    initial: Record,
+}
+
+impl World {
+    fn new() -> Self {
+        let memory = Arc::new(Memory::default());
+        let journal = OperationJournal::new(memory.clone(), "control/").unwrap();
+        let intent = Intent {
+            target: TargetBinding {
+                target_id: "dedicated".into(),
+                app_resource_id: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/containerApps/writer".into(),
+                environment_resource_id: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env".into(),
+                installation_id: "installation".into(),
+                scope_id: "scope".into(),
+                lineage: "0123456789abcdef".into(),
+                authority_store_id: "store".into(),
+                authority_prefix: "authority/".into(),
+                route_receipt_digest: "a".repeat(64),
+                lifecycle_generation: 7u64.into(),
+            },
+            reason: "offline control-host recovery exercise".into(),
+            mode: Mode::Unplanned,
+            diagnostics: None,
+        };
+        let initial = Record {
+            schema: "vlite.writer-authority/1".into(),
+            installation_id: "installation".into(),
+            scope_id: "scope".into(),
+            lineage: "0123456789abcdef".into(),
+            writer_id: Some("a".repeat(32)),
+            epoch: 1,
+            revision: "b".repeat(32),
+            phase: Phase::Serving,
+            base: None,
+            head: Some(HeadRef {
+                epoch: 1,
+                set_id: "20261118T000000Z-0123456789abcdef".into(),
+                manifest_sha256: "c".repeat(64),
+                index_sha256: Some("d".repeat(64)),
+                sequence: 10,
+                chain_sha256: "e".repeat(64),
+            }),
+            claimed_unix_ms: Some(42),
+        };
+        initial.validate().unwrap();
+        memory.set_raw(
+            "authority/authority.json",
+            &serde_json::to_vec(&initial).unwrap(),
+        );
+        let accepted = journal.accept("operator", "key", &intent).unwrap();
+        Self {
+            memory,
+            accepted,
+            journal,
+            dispatches: Arc::default(),
+            initial,
+        }
+    }
+
+    fn adapter(&self) -> RecordingAdapter {
+        RecordingAdapter {
+            memory: self.memory.clone(),
+            target: self.accepted.intent.intent.target.clone(),
+            reservation: Reservation {
+                operation_id: self.accepted.intent.operation_id.clone(),
+                owner: OWNER.into(),
+                tenant: "tenant-a".into(),
+                generation: 8,
+                target: self.accepted.intent.intent.target.clone(),
+            },
+            dispatches: self.dispatches.clone(),
+            omit: Omit::Nothing,
+            safety_reads: 0,
+            lose_proof_at: None,
+        }
+    }
+
+    fn driver(&self) -> Driver<'_, RecordingAdapter> {
+        Driver::recording(&self.journal, self.adapter())
+    }
+
+    fn id(&self) -> &str {
+        &self.accepted.intent.operation_id
+    }
+
+    fn status(&self) -> Status {
+        self.journal.status(self.id()).unwrap().unwrap().status
+    }
+
+    fn ready(&self) -> Status {
+        let mut driver = self.driver();
+        let reserved = driver.reserve(&self.accepted, OWNER).unwrap();
+        assert_eq!(reserved.operation_generation.0, 2);
+        driver.publish_report(self.id(), OWNER, 2).unwrap()
+    }
+
+    fn pending(&self) -> Status {
+        let ready = self.ready();
+        let mut driver = self.driver();
+        let acknowledged = driver
+            .acknowledge(self.id(), OWNER, acknowledgement(&ready))
+            .unwrap();
+        driver
+            .prepare(self.id(), OWNER, acknowledged.operation_generation.0)
+            .unwrap()
+    }
+
+    fn count(&self) -> usize {
+        self.dispatches.load(Ordering::SeqCst)
+    }
+}
+
+fn acknowledgement(status: &Status) -> Acknowledgement {
+    let report = status.report.as_ref().unwrap();
+    Acknowledgement {
+        actor: "operator".into(),
+        report_id: report.report_id.clone(),
+        expected_epoch: report.epoch,
+        expected_revision: report.revision.clone(),
+        report_generation: status.report_generation,
+        operation_generation: status.operation_generation,
+        lifecycle_generation: status.lifecycle_generation,
+    }
+}
+
+#[test]
+fn phase_two_journal_round_trip_preserves_cli_report_and_exact_transfer() {
+    let world = World::new();
+    let pending = world.pending();
+    assert_eq!(pending.operation_generation.0, 5);
+    assert_eq!(pending.phase, OperationPhase::TransferPending);
+    assert_eq!(
+        pending.report.as_ref().unwrap().loss,
+        failover::api::Loss::Unknown
+    );
+    let before = world.driver().load(world.id()).unwrap();
+    let candidate = before.record.execution.unwrap().candidate.unwrap();
+    let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    assert!(!done.indeterminate);
+    assert_eq!(candidate.epoch, 2);
+    assert_eq!(candidate.phase, Phase::Recovering);
+    assert!(candidate.writer_id.is_none());
+    assert_eq!(candidate.base, world.initial.head);
+    assert!(candidate.head.is_none());
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.driver().reconcile(world.id(), OWNER).unwrap(), done);
+    assert_eq!(
+        world
+            .journal
+            .accept("operator", "key", &world.accepted.intent.intent)
+            .unwrap()
+            .status,
+        done
+    );
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_requires_each_independent_proof_before_report_or_dispatch() {
+    for omit in [
+        Omit::Exclusion,
+        Omit::PriorInventory,
+        Omit::Stopped,
+        Omit::PriorPending,
+        Omit::PriorUnknown,
+        Omit::PriorForeignResource,
+        Omit::PriorUninventoriedRevision,
+        Omit::UnexcludedMutator,
+        Omit::ForeignBinding,
+        Omit::ForeignReservation,
+        Omit::SharedTarget,
+        Omit::StaleStop,
+    ] {
+        let world = World::new();
+        world.driver().reserve(&world.accepted, OWNER).unwrap();
+        let mut driver = world.driver();
+        driver.adapter.omit = omit;
+        assert!(driver.publish_report(world.id(), OWNER, 2).is_err());
+        assert_eq!(world.status().phase, OperationPhase::Reserved);
+        assert_eq!(world.count(), 0);
+
+        let world = World::new();
+        world.pending();
+        let mut driver = world.driver();
+        driver.adapter.omit = omit;
+        assert!(driver.dispatch(world.id(), OWNER, 5).is_err());
+        assert_eq!(world.status().phase, OperationPhase::TransferPending);
+        assert_eq!(world.count(), 0);
+    }
+}
+
+#[test]
+fn phase_two_rechecks_proofs_after_uncertainty_is_journaled() {
+    let world = World::new();
+    world.pending();
+    let mut driver = world.driver();
+    driver.adapter.lose_proof_at = Some(2);
+    assert_eq!(
+        driver.dispatch(world.id(), OWNER, 5),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    assert!(world.status().indeterminate);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 6),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_unknown_authority_outcomes_only_reconcile_the_exact_candidate() {
+    for (fault, applied) in [
+        (Fault::Before, false),
+        (Fault::After, true),
+        (Fault::Refuse, false),
+    ] {
+        let world = World::new();
+        world.pending();
+        world.memory.fault(Op::Put, "authority.json", fault, 0, 1);
+        let result = world.driver().dispatch(world.id(), OWNER, 5);
+        if applied {
+            assert_eq!(result.unwrap().phase, OperationPhase::TransferPrepared);
+        } else {
+            assert_eq!(result, Err(Error::Indeterminate));
+            for _ in 0..3 {
+                assert_eq!(
+                    world.driver().reconcile(world.id(), OWNER),
+                    Err(Error::Indeterminate)
+                );
+                assert!(world.driver().dispatch(world.id(), OWNER, 6).is_err());
+            }
+            assert!(world.status().terminal.is_none());
+        }
+        assert_eq!(world.count(), 1);
+    }
+}
+
+#[test]
+fn phase_two_unknown_dispatch_journal_ack_never_grants_a_ticket() {
+    for fault in [Fault::Before, Fault::After] {
+        let world = World::new();
+        world.pending();
+        world
+            .memory
+            .fault(Op::Put, "failover-operations", fault, 0, 1);
+        assert_eq!(
+            world.driver().dispatch(world.id(), OWNER, 5),
+            Err(Error::Indeterminate)
+        );
+        assert_eq!(world.count(), 0);
+        if matches!(fault, Fault::After) {
+            assert_eq!(world.status().phase, OperationPhase::Reconciling);
+            assert_eq!(
+                world.driver().reconcile(world.id(), OWNER),
+                Err(Error::Indeterminate)
+            );
+        } else {
+            assert_eq!(world.status().phase, OperationPhase::TransferPending);
+        }
+    }
+}
+
+#[test]
+fn phase_two_restart_cannot_repeat_an_admitted_transfer_or_take_over() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(
+        world.driver().reconcile(world.id(), "new-host"),
+        Err(Error::Ownership)
+    );
+    assert!(world.driver().reserve(&world.accepted, "new-host").is_err());
+    assert!(world.driver().publish_report(world.id(), OWNER, 6).is_err());
+    assert!(
+        world
+            .journal
+            .cancel_accepted(world.id(), "operator", 1)
+            .is_err()
+    );
+    assert!(world.driver().dispatch(world.id(), OWNER, 6).is_err());
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_uncertain_journal_readback_keeps_dispatch_closed() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "failover-operations", Fault::After, 0, 1);
+    world
+        .memory
+        .fault(Op::Get, "failover-operations", Fault::Before, 1, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.count(), 0);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+}
+
+#[test]
+fn phase_two_concurrent_dispatch_has_one_cas_winner() {
+    let world = World::new();
+    world.pending();
+    let memory = world.memory.clone();
+    let adapter = world.adapter();
+    let id = world.id().to_owned();
+    world.memory.hook(Op::Put, "failover-operations", move || {
+        let journal = OperationJournal::new(memory, "control/").unwrap();
+        let done = Driver::recording(&journal, adapter)
+            .dispatch(&id, OWNER, 5)
+            .unwrap();
+        assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Conflict)
+    );
+    assert_eq!(world.status().phase, OperationPhase::TransferPrepared);
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_stale_reports_require_a_new_generation_and_acknowledgement() {
+    let world = World::new();
+    let ready = world.ready();
+    let ack = acknowledgement(&ready);
+    let acknowledged = world
+        .driver()
+        .acknowledge(world.id(), OWNER, ack.clone())
+        .unwrap();
+    let mut moved = world.initial.clone();
+    moved.head.as_mut().unwrap().sequence += 1;
+    world.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(&moved).unwrap(),
+    );
+    assert_eq!(
+        world
+            .driver()
+            .prepare(world.id(), OWNER, acknowledged.operation_generation.0),
+        Err(Error::Stale)
+    );
+    let refreshed = world
+        .driver()
+        .publish_report(world.id(), OWNER, acknowledged.operation_generation.0)
+        .unwrap();
+    assert_eq!(refreshed.report_generation.0, 2);
+    assert!(refreshed.acknowledgement.is_none());
+    assert_ne!(
+        refreshed.report.as_ref().unwrap().report_id,
+        ready.report.as_ref().unwrap().report_id
+    );
+    assert!(world.driver().acknowledge(world.id(), OWNER, ack).is_err());
+    assert!(
+        world
+            .driver()
+            .prepare(world.id(), OWNER, refreshed.operation_generation.0)
+            .is_err()
+    );
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_acknowledgement_binds_every_identity_and_generation() {
+    let world = World::new();
+    let ready = world.ready();
+    for field in 0..7 {
+        let mut ack = acknowledgement(&ready);
+        match field {
+            0 => ack.actor.push_str("-other"),
+            1 => ack.report_id.push('a'),
+            2 => ack.expected_epoch = 2u64.into(),
+            3 => ack.expected_revision.push('a'),
+            4 => ack.report_generation = 2u64.into(),
+            5 => ack.operation_generation = 4u64.into(),
+            _ => ack.lifecycle_generation = 9u64.into(),
+        }
+        assert!(world.driver().acknowledge(world.id(), OWNER, ack).is_err());
+        assert_eq!(world.status(), ready);
+    }
+    assert!(
+        world
+            .driver()
+            .acknowledge(world.id(), "other-attempt", acknowledgement(&ready))
+            .is_err()
+    );
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_missing_foreign_or_unreadable_authority_never_claims_success() {
+    for missing in [true, false] {
+        let world = World::new();
+        world.pending();
+        world
+            .memory
+            .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+        assert_eq!(
+            world.driver().dispatch(world.id(), OWNER, 5),
+            Err(Error::Indeterminate)
+        );
+        if missing {
+            world.memory.remove("authority/authority.json");
+        } else {
+            let mut foreign = world.initial.clone();
+            foreign.revision = "f".repeat(32);
+            world.memory.set_raw(
+                "authority/authority.json",
+                &serde_json::to_vec(&foreign).unwrap(),
+            );
+        }
+        assert!(world.driver().reconcile(world.id(), OWNER).is_err());
+        let status = world.status();
+        assert!(status.indeterminate);
+        assert!(status.terminal.is_none());
+        assert_eq!(world.count(), 1);
+    }
+}
+
+#[test]
+fn phase_two_exact_pending_candidate_can_settle_after_late_delivery() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    let retained = world.driver().load(world.id()).unwrap();
+    let candidate = retained.record.execution.unwrap().candidate.unwrap();
+    world.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(&candidate).unwrap(),
+    );
+    let done = world.driver().reconcile(world.id(), OWNER).unwrap();
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_cannot_seal_success_when_the_terminal_journal_write_is_unknown_and_absent() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "failover-operations", Fault::Before, 1, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    assert_eq!(world.count(), 1);
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER).unwrap().phase,
+        OperationPhase::TransferPrepared
+    );
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_matching_authority_does_not_replace_missing_exclusion_on_recovery() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "failover-operations", Fault::Before, 1, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    let mut restarted = world.driver();
+    restarted.adapter.omit = Omit::Exclusion;
+    assert_eq!(
+        restarted.reconcile(world.id(), OWNER),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    assert!(world.status().terminal.is_none());
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER).unwrap().phase,
+        OperationPhase::TransferPrepared
+    );
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_existing_guard_refusals_are_not_bypassed() {
+    for state in ["held", "write_enabled", "invalid"] {
+        let world = World::new();
+        world.pending();
+        let guard = serde_json::json!({
+            "schema": "vlite.lifecycle-guard/1",
+            "tenant": "a".repeat(32),
+            "operation_id": "b".repeat(32),
+            "state": state,
+        });
+        world.memory.set_raw(
+            "authority/lifecycle-guard.json",
+            &serde_json::to_vec(&guard).unwrap(),
+        );
+        assert_eq!(
+            world.driver().dispatch(world.id(), OWNER, 5),
+            Err(Error::MissingProof)
+        );
+        assert_eq!(world.count(), 0);
+    }
+}
+
+#[test]
+fn phase_two_tampered_pending_or_terminal_records_fail_closed() {
+    for field in [
+        "candidate",
+        "owner",
+        "target",
+        "report",
+        "generation",
+        "terminal",
+    ] {
+        let world = World::new();
+        world.pending();
+        if field == "terminal" {
+            world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+        }
+        let name = world.journal.object_name(world.id()).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&world.memory.raw(&name).unwrap()).unwrap();
+        match field {
+            "candidate" => record["execution"]["candidate"]["revision"] = "f".repeat(32).into(),
+            "owner" => record["execution"]["reservation"]["owner"] = "other".into(),
+            "target" => {
+                record["execution"]["reservation"]["target"]["authority_store_id"] = "other".into()
+            }
+            "report" => record["status"]["report"]["report_id"] = "f".repeat(64).into(),
+            "generation" => record["status"]["operation_generation"] = "999".into(),
+            _ => record["execution"]["terminal_digest"] = "f".repeat(64).into(),
+        }
+        world
+            .memory
+            .set_raw(&name, &serde_json::to_vec(&record).unwrap());
+        assert_eq!(
+            world.journal.status(world.id()),
+            Err(OperationError::Corrupt)
+        );
+        assert!(world.driver().dispatch(world.id(), OWNER, 5).is_err());
+    }
+}
+
+#[test]
+fn phase_two_generation_overflow_and_missing_reservation_proof_refuse() {
+    let world = World::new();
+    let mut driver = world.driver();
+    driver.adapter.reservation.generation = u64::MAX;
+    assert!(driver.reserve(&world.accepted, OWNER).is_err());
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_dispatch_detects_a_head_change_even_when_report_was_once_valid() {
+    let world = World::new();
+    world.pending();
+    let mut moved = world.initial.clone();
+    moved.head.as_mut().unwrap().sequence += 1;
+    world.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(&moved).unwrap(),
+    );
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_cancel_is_cas_serialized_and_never_undoes_uncertain_dispatch() {
+    let world = World::new();
+    world.pending();
+    let cancelled = world.driver().cancel(world.id(), OWNER, 5).unwrap();
+    assert_eq!(cancelled.phase, OperationPhase::Cancelled);
+    assert_eq!(cancelled.terminal, Some(TerminalOutcome::Cancelled));
+    assert_eq!(world.status(), cancelled);
+    assert!(world.driver().dispatch(world.id(), OWNER, 5).is_err());
+    assert!(world.driver().dispatch(world.id(), OWNER, 6).is_err());
+    assert!(world.driver().reserve(&world.accepted, OWNER).is_err());
+    assert_eq!(world.count(), 0);
+
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert!(world.driver().cancel(world.id(), OWNER, 6).is_err());
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_cancellation_wins_against_a_stale_dispatcher() {
+    let world = World::new();
+    world.pending();
+    let memory = world.memory.clone();
+    let adapter = world.adapter();
+    let id = world.id().to_owned();
+    world.memory.hook(Op::Put, "failover-operations", move || {
+        let journal = OperationJournal::new(memory, "control/").unwrap();
+        Driver::recording(&journal, adapter)
+            .cancel(&id, OWNER, 5)
+            .unwrap();
+    });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Conflict)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Cancelled);
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_a_competing_authority_cas_cannot_be_misattributed() {
+    let world = World::new();
+    world.pending();
+    let memory = world.memory.clone();
+    let mut competitor = world.initial.clone();
+    competitor.head.as_mut().unwrap().sequence += 1;
+    world.memory.hook(Op::Put, "authority.json", move || {
+        memory.set_raw(
+            "authority/authority.json",
+            &serde_json::to_vec(&competitor).unwrap(),
+        );
+    });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Conflict)
+    );
+    assert!(world.status().terminal.is_none());
+    assert!(world.status().indeterminate);
+    assert_eq!(world.count(), 1);
+    assert!(world.driver().dispatch(world.id(), OWNER, 6).is_err());
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_a_refreshed_pending_report_cannot_reuse_the_old_ticket_or_ack() {
+    let world = World::new();
+    let pending = world.pending();
+    let old_ack = pending.acknowledgement.unwrap();
+    let refreshed = world.driver().publish_report(world.id(), OWNER, 5).unwrap();
+    assert_eq!(refreshed.phase, OperationPhase::ReportReady);
+    assert_eq!(refreshed.report_generation.0, 2);
+    assert!(refreshed.acknowledgement.is_none());
+    assert!(world.driver().dispatch(world.id(), OWNER, 5).is_err());
+    assert!(world.driver().dispatch(world.id(), OWNER, 6).is_err());
+    assert!(
+        world
+            .driver()
+            .acknowledge(world.id(), OWNER, old_ack)
+            .is_err()
+    );
+    let acknowledged = world
+        .driver()
+        .acknowledge(world.id(), OWNER, acknowledgement(&refreshed))
+        .unwrap();
+    let pending = world
+        .driver()
+        .prepare(world.id(), OWNER, acknowledged.operation_generation.0)
+        .unwrap();
+    assert_eq!(
+        world
+            .driver()
+            .dispatch(world.id(), OWNER, pending.operation_generation.0)
+            .unwrap()
+            .phase,
+        OperationPhase::TransferPrepared
+    );
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_lost_authority_read_after_applied_dispatch_resumes_by_read_only() {
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Get, "authority.json", Fault::Before, 2, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER).unwrap().phase,
+        OperationPhase::TransferPrepared
+    );
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_epoch_overflow_refuses_without_a_candidate_or_dispatch() {
+    let world = World::new();
+    let mut maximum = world.initial.clone();
+    maximum.epoch = u64::MAX;
+    maximum.head.as_mut().unwrap().epoch = u64::MAX;
+    maximum.validate().unwrap();
+    world.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(&maximum).unwrap(),
+    );
+    let ready = world.ready();
+    let acknowledged = world
+        .driver()
+        .acknowledge(world.id(), OWNER, acknowledgement(&ready))
+        .unwrap();
+    assert_eq!(
+        world
+            .driver()
+            .prepare(world.id(), OWNER, acknowledged.operation_generation.0),
+        Err(Error::Invalid)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Acknowledged);
+    assert_eq!(world.count(), 0);
+}

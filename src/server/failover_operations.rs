@@ -26,12 +26,14 @@ pub(super) struct AcceptedOperation {
     pub replayed: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OperationRecord {
     schema: String,
     intent: OperationIntent,
     status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution: Option<phase_two::Execution>,
 }
 
 pub(super) struct OperationJournal {
@@ -64,6 +66,7 @@ impl OperationJournal {
             schema: SCHEMA.into(),
             status: initial_status(&operation),
             intent: operation.clone(),
+            execution: None,
         };
         let bytes = serde_json::to_vec(&record).map_err(|_| OperationError::Invalid)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
@@ -135,6 +138,7 @@ impl OperationJournal {
             schema: SCHEMA.into(),
             intent: current.intent,
             status,
+            execution: None,
         };
         let bytes = serde_json::to_vec(&record).map_err(|_| OperationError::Invalid)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
@@ -263,13 +267,20 @@ fn validate_record(record: &OperationRecord, operation_id: &str) -> Result<(), O
     if record.schema != SCHEMA
         || record.intent.operation_id != operation_id
         || record.intent.request_digest != format!("{:x}", Sha256::digest(request))
-        || (record.status != initial_status(&record.intent)
-            && record.status != cancelled_status(&record.intent))
     {
         return Err(OperationError::Corrupt);
     }
+    match &record.execution {
+        Some(execution) => phase_two::validate(&record.intent, &record.status, execution)?,
+        None if record.status == initial_status(&record.intent)
+            || record.status == cancelled_status(&record.intent) => {}
+        None => return Err(OperationError::Corrupt),
+    }
     Ok(())
 }
+
+#[path = "failover_phase_two.rs"]
+mod phase_two;
 
 fn map_intent_error(error: api::IntentError) -> OperationError {
     match error {

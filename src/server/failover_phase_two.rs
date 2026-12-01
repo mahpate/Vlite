@@ -1,0 +1,731 @@
+//! ITEM-044 architecture decision (offline, not production qualification):
+//! use an independent control host, with durable failover state in the existing
+//! operation journal. Its role needs exact-target authority write and ARM read
+//! scope, never ARM mutation permission. The operator/other actuator stops the
+//! old writer; neither this host nor recovery may reactivate it.
+//!
+//! A complete stopped-revision inventory is not exclusion evidence. Transfer
+//! also needs independent evidence that no principal/platform can admit a new
+//! old-writer mutation, plus exact-resource settlement of every prior admission
+//! (including delayed effects). Stopping a Job, revoking an identity, a custody
+//! ledger seal, and caller flags cannot establish these facts.
+//!
+//! This extends the manual journal and earlier interleaving model. The adapter
+//! seam is private and its only implementation/driver constructor are test-only.
+//! There is no production actuator, host, permission source or lifecycle adapter.
+//! Production guards, CLI, routes and qualification gates are unchanged.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    AcceptedOperation, OperationError, OperationJournal, OperationRecord, initial_status,
+    validate_record,
+};
+use crate::server::{
+    authority::{Observed, Phase, Record},
+    cloud_backup::{Cond, StoreError},
+    failover::{
+        LossReport,
+        api::{
+            Acknowledgement, OperationIntent, OperationPhase, Status, TargetBinding,
+            TerminalOutcome,
+        },
+    },
+    failover_proof::WriterFenceProof,
+};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    operation_id: String,
+    owner: String,
+    tenant: String,
+    generation: u64,
+    target: TargetBinding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    record: Record,
+    etag: String,
+}
+
+impl From<Observed> for Snapshot {
+    fn from(observed: Observed) -> Self {
+        Self {
+            record: observed.record,
+            etag: observed.etag,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Execution {
+    reservation: Reservation,
+    expected: Option<Snapshot>,
+    report: Option<LossReport>,
+    candidate: Option<Record>,
+    evidence_digest: Option<String>,
+    terminal_digest: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Error {
+    Journal(OperationError),
+    MissingProof,
+    Binding,
+    Ownership,
+    Generation,
+    Stale,
+    Acknowledgement,
+    Conflict,
+    Indeterminate,
+    Invalid,
+}
+
+impl From<OperationError> for Error {
+    fn from(error: OperationError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+// These are typed source results, not deserializable request DTOs. Only the
+// recording fixture can mint them; no production authentication is implied.
+// Exclusion must cover the resource across transfer/restart, not merely a
+// point-in-time permission read. A terminal admission must have no delayed effect.
+struct NoNewMutations {
+    reservation: Reservation,
+    excluded_mutators: BTreeSet<String>,
+    platform: PlatformExclusion,
+    evidence_digest: String,
+}
+
+enum PlatformExclusion {
+    RecordedNonReactivation,
+}
+
+struct PriorAdmission {
+    resource_id: String,
+    operation_id: String,
+    request_digest: String,
+    outcome: PriorOutcome,
+}
+
+enum PriorOutcome {
+    Pending,
+    Unknown,
+    RecordedTerminalWithoutDelayedEffects { evidence_digest: String },
+}
+
+struct PriorOperations {
+    reservation: Reservation,
+    inventory_digest: String,
+    admissions: Vec<PriorAdmission>,
+}
+
+struct Safety {
+    binding: TargetBinding,
+    reservation: Reservation,
+    target_tenants: Vec<String>,
+    mutators: BTreeSet<String>,
+    no_new_mutations: Option<NoNewMutations>,
+    prior_operations: Option<PriorOperations>,
+    stopped: Option<WriterFenceProof>,
+    now_ms: u64,
+    max_age_ms: u64,
+}
+
+/// Read-only observations except the one exact authority CAS. There is no ARM
+/// mutation, claim/reclaim, replacement start, or old-writer activation method.
+trait OfflineAdapter {
+    fn reservation(
+        &mut self,
+        operation: &OperationIntent,
+        owner: &str,
+    ) -> Result<Reservation, Error>;
+    fn safety(&mut self, reservation: &Reservation) -> Result<Safety, Error>;
+    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error>;
+    fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>;
+    fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error>;
+    fn compare_exchange(
+        &mut self,
+        target: &TargetBinding,
+        expected: &Snapshot,
+        candidate: &Record,
+    ) -> Result<(), Error>;
+}
+
+struct Driver<'a, A> {
+    journal: &'a OperationJournal,
+    adapter: A,
+}
+
+struct Retained {
+    record: OperationRecord,
+    etag: String,
+    direct: bool,
+}
+
+fn digest(value: &impl Serialize) -> Result<String, Error> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn candidate(operation: &OperationIntent, execution: &Execution) -> Result<Record, Error> {
+    let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+    let report = execution.report.as_ref().ok_or(Error::Invalid)?;
+    let mut record = expected.record.clone();
+    record.epoch = record.epoch.checked_add(1).ok_or(Error::Invalid)?;
+    record.base = record.head.take().or(record.base);
+    record.writer_id = None;
+    record.claimed_unix_ms = None;
+    record.phase = Phase::Recovering;
+    record.revision = digest(&(
+        "vlite.failover-transfer/1",
+        &operation.operation_id,
+        &execution.reservation,
+        &expected.etag,
+        &report.report_id,
+    ))?[..32]
+        .into();
+    record.validate().map_err(|_| Error::Invalid)?;
+    Ok(record)
+}
+
+fn report_matches(report: &LossReport, expected: &Snapshot, target: &TargetBinding) -> bool {
+    let record = &expected.record;
+    record.validate().is_ok()
+        && !expected.etag.is_empty()
+        && record.installation_id == target.installation_id
+        && record.scope_id == target.scope_id
+        && record.lineage == target.lineage
+        && report.scope_id == record.scope_id
+        && report.lineage == record.lineage
+        && report.epoch == record.epoch
+        && report.revision == record.revision
+        && report.phase == record.phase
+        && report.archived.as_ref() == record.head.as_ref().or(record.base.as_ref())
+        && report.writer_id_prefix
+            == record
+                .writer_id
+                .as_ref()
+                .map(|id| id.chars().take(8).collect())
+        && report
+            .digest()
+            .is_ok_and(|digest| digest == report.report_id)
+}
+
+fn seal(
+    operation: &OperationIntent,
+    status: &Status,
+    execution: &Execution,
+) -> Result<String, Error> {
+    digest(&(
+        "vlite.failover-terminal/1",
+        &operation.operation_id,
+        &execution.reservation,
+        &execution.expected,
+        &execution.report,
+        &execution.candidate,
+        &execution.evidence_digest,
+        &status.acknowledgement,
+        status.report_generation,
+        &status.terminal,
+    ))
+}
+
+pub(super) fn validate(
+    operation: &OperationIntent,
+    status: &Status,
+    execution: &Execution,
+) -> Result<(), OperationError> {
+    validate_execution(operation, status, execution).map_err(|_| OperationError::Corrupt)
+}
+
+fn validate_execution(
+    operation: &OperationIntent,
+    status: &Status,
+    execution: &Execution,
+) -> Result<(), Error> {
+    use OperationPhase::*;
+    let reservation = &execution.reservation;
+    if reservation.operation_id != operation.operation_id
+        || reservation.owner.is_empty()
+        || reservation.tenant.is_empty()
+        || reservation.target != operation.intent.target
+        || operation
+            .intent
+            .target
+            .lifecycle_generation
+            .0
+            .checked_add(1)
+            != Some(reservation.generation)
+        || status.operation_id != operation.operation_id
+        || status.attempt_id.as_deref() != Some(&reservation.owner)
+        || status.lifecycle_generation.0 != reservation.generation
+        || status.operation_generation.0 < 2
+        || (status.phase == Reserved && status.operation_generation.0 != 2)
+        || status.refusal_code.is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    match (&execution.expected, &execution.report, &status.report) {
+        (None, None, None)
+            if matches!(status.phase, Reserved | Cancelled)
+                && status.report_generation.0 == 0
+                && status.text.is_none() => {}
+        (Some(expected), Some(report), Some(dto))
+            if status.phase != Reserved
+                && report_matches(report, expected, &operation.intent.target)
+                && *dto == report.into()
+                && status.text.as_deref() == Some(report.render().as_str())
+                && status.report_generation.0 > 0
+                && status.report_generation.0 <= status.operation_generation.0 - 2 => {}
+        _ => return Err(Error::Invalid),
+    }
+    let offset = match status.phase {
+        Reserved | ReportReady | Cancelled => 0,
+        Acknowledged => 1,
+        TransferPending => 2,
+        Reconciling => 3,
+        TransferPrepared => 4,
+        _ => return Err(Error::Invalid),
+    };
+    if offset == 0 {
+        if status.acknowledgement.is_some() {
+            return Err(Error::Invalid);
+        }
+    } else {
+        let ack = status.acknowledgement.as_ref().ok_or(Error::Invalid)?;
+        let report = status.report.as_ref().ok_or(Error::Invalid)?;
+        if ack.actor != operation.principal
+            || ack.report_id != report.report_id
+            || ack.expected_epoch != report.epoch
+            || ack.expected_revision != report.revision
+            || ack.report_generation != status.report_generation
+            || ack.lifecycle_generation != status.lifecycle_generation
+            || ack.operation_generation.0.checked_add(offset) != Some(status.operation_generation.0)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    let pending = matches!(
+        status.phase,
+        TransferPending | Reconciling | TransferPrepared
+    );
+    if pending {
+        if execution.candidate.as_ref() != Some(&candidate(operation, execution)?)
+            || !execution
+                .evidence_digest
+                .as_deref()
+                .is_some_and(valid_digest)
+        {
+            return Err(Error::Invalid);
+        }
+    } else if execution.candidate.is_some() || execution.evidence_digest.is_some() {
+        return Err(Error::Invalid);
+    }
+    if status.indeterminate != (status.phase == Reconciling) {
+        return Err(Error::Invalid);
+    }
+    match (&status.terminal, &execution.terminal_digest) {
+        (Some(TerminalOutcome::TransferPrepared { record, etag }), Some(retained))
+            if status.phase == TransferPrepared
+                && execution.candidate.as_ref().map(Into::into).as_ref()
+                    == Some(record.as_ref())
+                && !etag.is_empty()
+                && execution
+                    .expected
+                    .as_ref()
+                    .is_some_and(|expected| *etag != expected.etag)
+                && *retained == seal(operation, status, execution)? => {}
+        (Some(TerminalOutcome::Cancelled), Some(retained))
+            if status.phase == Cancelled && *retained == seal(operation, status, execution)? => {}
+        (None, None) if !matches!(status.phase, TransferPrepared | Cancelled) => {}
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
+}
+
+impl<A: OfflineAdapter> Driver<'_, A> {
+    #[cfg(test)]
+    fn recording(journal: &OperationJournal, adapter: A) -> Driver<'_, A> {
+        Driver { journal, adapter }
+    }
+
+    fn load(&self, id: &str) -> Result<Retained, Error> {
+        let name = self.journal.object_name(id)?;
+        let blob = self
+            .journal
+            .store
+            .get(&name, super::MAX_RECORD_BYTES)
+            .map_err(|error| match error {
+                StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
+                _ => Error::Journal(OperationError::Unavailable),
+            })?;
+        let record = super::decode_record(&blob.bytes)?;
+        validate_record(&record, id)?;
+        if blob.etag.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(Retained {
+            record,
+            etag: blob.etag,
+            direct: false,
+        })
+    }
+
+    fn owned(&self, id: &str, owner: &str, generation: u64) -> Result<Retained, Error> {
+        let current = self.load(id)?;
+        let execution = current.record.execution.as_ref().ok_or(Error::Ownership)?;
+        if execution.reservation.owner != owner {
+            return Err(Error::Ownership);
+        }
+        if current.record.status.operation_generation.0 != generation {
+            return Err(Error::Generation);
+        }
+        Ok(current)
+    }
+
+    fn persist(&self, current: &Retained, record: OperationRecord) -> Result<Retained, Error> {
+        validate_record(&record, &record.intent.operation_id)?;
+        let bytes = serde_json::to_vec(&record).map_err(|_| Error::Invalid)?;
+        if bytes.len() as u64 > super::MAX_RECORD_BYTES {
+            return Err(Error::Invalid);
+        }
+        let name = self.journal.object_name(&record.intent.operation_id)?;
+        match self
+            .journal
+            .store
+            .put(&name, &bytes, Cond::Match(&current.etag))
+        {
+            Ok(etag) if !etag.is_empty() && etag != current.etag => Ok(Retained {
+                record,
+                etag,
+                direct: true,
+            }),
+            Err(error @ (StoreError::Conflict | StoreError::Unknown(_))) => {
+                // Exact readback can settle a journal transition, but never
+                // grants a dispatch ticket to this caller.
+                let retained = self.load(&record.intent.operation_id)?;
+                if serde_json::to_vec(&retained.record).map_err(|_| Error::Invalid)? == bytes {
+                    Ok(retained)
+                } else if matches!(error, StoreError::Conflict) {
+                    Err(Error::Conflict)
+                } else {
+                    Err(Error::Indeterminate)
+                }
+            }
+            Ok(_) | Err(StoreError::NotFound | StoreError::Failed(_) | StoreError::TooLarge) => {
+                Err(Error::Journal(OperationError::Unavailable))
+            }
+        }
+    }
+
+    fn advance(record: &mut OperationRecord, phase: OperationPhase) -> Result<(), Error> {
+        record.status.operation_generation = record
+            .status
+            .operation_generation
+            .0
+            .checked_add(1)
+            .ok_or(Error::Invalid)?
+            .into();
+        record.status.phase = phase;
+        Ok(())
+    }
+
+    fn reserve(&mut self, accepted: &AcceptedOperation, owner: &str) -> Result<Status, Error> {
+        let current = self.load(&accepted.intent.operation_id)?;
+        if current.record.intent != accepted.intent
+            || current.etag != accepted.etag
+            || current.record.status != initial_status(&accepted.intent)
+            || owner.is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let reservation = self.adapter.reservation(&current.record.intent, owner)?;
+        let mut next = current.record.clone();
+        next.status.attempt_id = Some(owner.into());
+        next.status.lifecycle_generation = reservation.generation.into();
+        Self::advance(&mut next, OperationPhase::Reserved)?;
+        next.execution = Some(Execution {
+            reservation,
+            expected: None,
+            report: None,
+            candidate: None,
+            evidence_digest: None,
+            terminal_digest: None,
+        });
+        self.adapter.check_guard(&next.intent.intent.target)?;
+        Ok(self.persist(&current, next)?.record.status)
+    }
+
+    fn check_safety(&mut self, execution: &Execution) -> Result<String, Error> {
+        let expected = &execution.reservation;
+        let safety = self.adapter.safety(expected)?;
+        if safety.binding != expected.target
+            || safety.reservation != *expected
+            || safety.target_tenants != [expected.tenant.clone()]
+        {
+            return Err(Error::Binding);
+        }
+        let excluded = safety.no_new_mutations.ok_or(Error::MissingProof)?;
+        if excluded.reservation != *expected
+            || safety.mutators.is_empty()
+            || excluded.excluded_mutators != safety.mutators
+            || !valid_digest(&excluded.evidence_digest)
+        {
+            return Err(Error::MissingProof);
+        }
+        let PlatformExclusion::RecordedNonReactivation = excluded.platform;
+        let stopped = safety.stopped.ok_or(Error::MissingProof)?;
+        let stopped_digest = stopped
+            .check_target(
+                &expected.target,
+                expected.generation,
+                safety.now_ms,
+                safety.max_age_ms,
+            )
+            .ok_or(Error::MissingProof)?;
+        let prior = safety.prior_operations.ok_or(Error::MissingProof)?;
+        if prior.reservation != *expected || !valid_digest(&prior.inventory_digest) {
+            return Err(Error::MissingProof);
+        }
+        let mut ids = BTreeSet::new();
+        let mut settled = Vec::new();
+        for admission in prior.admissions {
+            if !stopped.covers_resource(&admission.resource_id)
+                || admission.operation_id.is_empty()
+                || !ids.insert(admission.operation_id.clone())
+                || !valid_digest(&admission.request_digest)
+            {
+                return Err(Error::MissingProof);
+            }
+            match admission.outcome {
+                PriorOutcome::RecordedTerminalWithoutDelayedEffects { evidence_digest }
+                    if valid_digest(&evidence_digest) =>
+                {
+                    settled.push((
+                        admission.resource_id,
+                        admission.operation_id,
+                        admission.request_digest,
+                        evidence_digest,
+                    ));
+                }
+                _ => return Err(Error::MissingProof),
+            }
+        }
+        self.adapter.check_guard(&expected.target)?;
+        digest(&(
+            expected,
+            excluded.evidence_digest,
+            prior.inventory_digest,
+            settled,
+            stopped_digest,
+        ))
+    }
+
+    fn publish_report(&mut self, id: &str, owner: &str, generation: u64) -> Result<Status, Error> {
+        let current = self.owned(id, owner, generation)?;
+        if !matches!(
+            current.record.status.phase,
+            OperationPhase::Reserved
+                | OperationPhase::ReportReady
+                | OperationPhase::Acknowledged
+                | OperationPhase::TransferPending
+        ) {
+            return Err(Error::Indeterminate);
+        }
+        self.check_safety(current.record.execution.as_ref().ok_or(Error::Invalid)?)?;
+        let (report, authority) = self.adapter.report(&current.record.intent)?;
+        if !report_matches(&report, &authority, &current.record.intent.intent.target)
+            || self
+                .adapter
+                .authority(&current.record.intent.intent.target)?
+                != authority
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = current.record.clone();
+        Self::advance(&mut next, OperationPhase::ReportReady)?;
+        next.status.report_generation = next
+            .status
+            .report_generation
+            .0
+            .checked_add(1)
+            .ok_or(Error::Invalid)?
+            .into();
+        next.status.report = Some((&report).into());
+        next.status.text = Some(report.render());
+        next.status.acknowledgement = None;
+        let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
+        execution.expected = Some(authority);
+        execution.report = Some(report);
+        execution.candidate = None;
+        execution.evidence_digest = None;
+        Ok(self.persist(&current, next)?.record.status)
+    }
+
+    fn acknowledge(
+        &mut self,
+        id: &str,
+        owner: &str,
+        ack: Acknowledgement,
+    ) -> Result<Status, Error> {
+        let current = self.owned(id, owner, ack.operation_generation.0)?;
+        if current.record.status.phase != OperationPhase::ReportReady {
+            return Err(Error::Acknowledgement);
+        }
+        let mut next = current.record.clone();
+        Self::advance(&mut next, OperationPhase::Acknowledged)?;
+        next.status.acknowledgement = Some(ack);
+        validate_record(&next, id).map_err(|_| Error::Acknowledgement)?;
+        Ok(self.persist(&current, next)?.record.status)
+    }
+
+    fn prepare(&mut self, id: &str, owner: &str, generation: u64) -> Result<Status, Error> {
+        let current = self.owned(id, owner, generation)?;
+        if current.record.status.phase != OperationPhase::Acknowledged {
+            return Err(Error::Acknowledgement);
+        }
+        let mut next = current.record.clone();
+        let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
+        if Some(self.adapter.authority(&next.intent.intent.target)?) != execution.expected {
+            return Err(Error::Stale);
+        }
+        execution.evidence_digest = Some(self.check_safety(execution)?);
+        execution.candidate = Some(candidate(&next.intent, execution)?);
+        Self::advance(&mut next, OperationPhase::TransferPending)?;
+        Ok(self.persist(&current, next)?.record.status)
+    }
+
+    fn cancel(&mut self, id: &str, owner: &str, generation: u64) -> Result<Status, Error> {
+        let current = self.owned(id, owner, generation)?;
+        if !matches!(
+            current.record.status.phase,
+            OperationPhase::Reserved
+                | OperationPhase::ReportReady
+                | OperationPhase::Acknowledged
+                | OperationPhase::TransferPending
+        ) {
+            return Err(Error::Indeterminate);
+        }
+        let mut next = current.record.clone();
+        Self::advance(&mut next, OperationPhase::Cancelled)?;
+        next.status.acknowledgement = None;
+        next.status.terminal = Some(TerminalOutcome::Cancelled);
+        let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
+        execution.candidate = None;
+        execution.evidence_digest = None;
+        execution.terminal_digest = Some(seal(&next.intent, &next.status, execution)?);
+        Ok(self.persist(&current, next)?.record.status)
+    }
+
+    fn dispatch(&mut self, id: &str, owner: &str, generation: u64) -> Result<Status, Error> {
+        let current = self.owned(id, owner, generation)?;
+        if current.record.status.phase != OperationPhase::TransferPending {
+            return Err(Error::Indeterminate);
+        }
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        let evidence_digest = self.check_safety(execution)?;
+        if Some(
+            self.adapter
+                .authority(&current.record.intent.intent.target)?,
+        ) != execution.expected
+        {
+            return Err(Error::Stale);
+        }
+        let mut next = current.record.clone();
+        next.execution
+            .as_mut()
+            .ok_or(Error::Invalid)?
+            .evidence_digest = Some(evidence_digest);
+        Self::advance(&mut next, OperationPhase::Reconciling)?;
+        next.status.indeterminate = true;
+        let retained = self.persist(&current, next)?;
+        if !retained.direct {
+            return Err(Error::Indeterminate);
+        }
+        let execution = retained.record.execution.as_ref().ok_or(Error::Invalid)?;
+        // Repeat after persistence: loss of any proof consumes the ticket.
+        // Restart never recreates it, even if authority still looks unchanged.
+        self.check_safety(execution)?;
+        let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+        if self
+            .adapter
+            .authority(&retained.record.intent.intent.target)?
+            != *expected
+        {
+            return Err(Error::Stale);
+        }
+        let candidate = execution.candidate.as_ref().ok_or(Error::Invalid)?;
+        match self.adapter.compare_exchange(
+            &retained.record.intent.intent.target,
+            expected,
+            candidate,
+        ) {
+            Ok(()) | Err(Error::Conflict | Error::Indeterminate) => {}
+            Err(error) => return Err(error),
+        }
+        self.reconcile(id, owner)
+    }
+
+    /// Read-only authority recovery. Never dispatch, claim, release custody,
+    /// cancel or infer success from an unchanged/foreign/missing authority.
+    fn reconcile(&mut self, id: &str, owner: &str) -> Result<Status, Error> {
+        let current = self.load(id)?;
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        if execution.reservation.owner != owner {
+            return Err(Error::Ownership);
+        }
+        if current.record.status.phase == OperationPhase::TransferPrepared {
+            return Ok(current.record.status);
+        }
+        if current.record.status.phase != OperationPhase::Reconciling {
+            return Err(Error::Indeterminate);
+        }
+        let observed = self
+            .adapter
+            .authority(&current.record.intent.intent.target)?;
+        let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+        if Some(&observed.record) != execution.candidate.as_ref() {
+            return Err(if observed == *expected {
+                Error::Indeterminate
+            } else {
+                Error::Conflict
+            });
+        }
+        if observed.etag.is_empty() || observed.etag == expected.etag {
+            return Err(Error::Indeterminate);
+        }
+        // A matching CAS settles the authority write, not the exclusion of
+        // the old writer. Do not seal a new terminal record without both.
+        self.check_safety(execution)?;
+        let mut next = current.record.clone();
+        Self::advance(&mut next, OperationPhase::TransferPrepared)?;
+        next.status.indeterminate = false;
+        next.status.terminal = Some(TerminalOutcome::TransferPrepared {
+            record: Box::new((&observed.record).into()),
+            etag: observed.etag,
+        });
+        let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
+        execution.terminal_digest = Some(seal(&next.intent, &next.status, execution)?);
+        Ok(self.persist(&current, next)?.record.status)
+    }
+}
+
+#[cfg(test)]
+#[path = "failover_phase_two_tests.rs"]
+mod tests;
