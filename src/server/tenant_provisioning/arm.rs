@@ -35,6 +35,10 @@
 //! - a revision inventory holds only the app's own revisions, read along
 //!   its own list: a listed name or ID of another resource, or a next page
 //!   off that list, leaves it incomplete, so it proves no stop;
+//! - resource readbacks require the requested ARM ID, and all JSON
+//!   observations reject duplicate keys: ambiguous or mis-bound status
+//!   cannot settle a previously admitted mutation. Even an exact terminal
+//!   readback is not proof that its old principal cannot submit new writes;
 //! - [`ArmError::Refused`] means nothing mutating took effect; anything
 //!   uncertain is [`ArmError::Unknown`].
 //!
@@ -45,6 +49,7 @@ use super::resource_id::{self, Type};
 use super::{digest, invalid, is_hex, text};
 use crate::server::ApiError;
 use crate::server::cloud_backup::azure::{self, IdentitySource, ManagementCredential};
+use crate::server::unique_json::UniqueJson;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -285,7 +290,17 @@ impl ArmClient {
             .ok_or("unavailable")?;
         match reply.status {
             404 => Ok(None),
-            200 => reply.json().map(Some).ok_or_else(|| "unparseable".into()),
+            200 => {
+                let found = reply.json().ok_or("unparseable")?;
+                if !found
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|returned| returned.eq_ignore_ascii_case(id))
+                {
+                    return Err("resource_mismatch".into());
+                }
+                Ok(Some(found))
+            }
             status => Err(format!("http_{status}")),
         }
     }
@@ -852,11 +867,10 @@ struct Reply {
 }
 
 impl Reply {
-    /// The body as a JSON object.
+    /// The body as an unambiguous JSON object, including nested fields.
     fn json(&self) -> Option<Value> {
-        serde_json::from_slice::<Value>(self.body.as_deref()?)
-            .ok()
-            .filter(Value::is_object)
+        let UniqueJson(value) = serde_json::from_slice(self.body.as_deref()?).ok()?;
+        value.is_object().then_some(value)
     }
 
     /// ARM's `error.code`, sanitized.
@@ -2288,6 +2302,136 @@ mod tests {
         blocked_destructive(false);
     }
 
+    #[test]
+    fn ambiguous_or_incomplete_status_cannot_reconcile_an_old_mutation() {
+        for body in [
+            r#"{"status":"Running","status":"Succeeded"}"#,
+            r#"{"status":"Succeeded","status":"Running"}"#,
+            r#"{"status":"Succeeded","error":{"code":"Conflict","code":"Other"}}"#,
+            r#"{"state":"Succeeded"}"#,
+            r#"{"status":null}"#,
+        ] {
+            let (listener, base) = bind();
+            let id = app("app-1");
+            let arm = adapter(&base, mapped(&id), None);
+            let fixture = Destructive::new(false, &arm);
+            let handle = fixture.handle(&format!("async:{base}/operations/old absent:{id}"));
+            let sequence = fixture.seed(Some(&handle));
+            let fake = serve(
+                listener,
+                vec![
+                    token(),
+                    on("GET /operations/old", reply(200, &[], body)),
+                    on(line("GET", &id), status(404)),
+                ],
+            );
+
+            assert_eq!(
+                fixture.run(&arm, ATTEMPT, None).unwrap_err().code,
+                "cloud_outcome_unknown",
+                "{body}"
+            );
+            fixture.assert_open(sequence, Some(&handle), ATTEMPT);
+            assert_eq!(
+                fixture.run(&arm, "successor", None).unwrap_err().code,
+                "actuator_fence_unproven"
+            );
+            fixture.assert_open(sequence, Some(&handle), ATTEMPT);
+            assert!(
+                fake.finish()
+                    .iter()
+                    .all(|request| request.line.starts_with("GET "))
+            );
+        }
+    }
+
+    #[test]
+    fn a_misbound_readback_cannot_reconcile_an_old_stop_or_release_its_guard() {
+        for returned_id in [Value::Null, json!(app("other-app"))] {
+            let (listener, base) = bind();
+            let id = app("app-1");
+            let arm = adapter(&base, mapped(&id), None);
+            let fixture = Destructive::new(true, &arm);
+            let handle = fixture.handle(&format!("stop:{id}"));
+            let sequence = fixture.seed(Some(&handle));
+            let mut resource = found(IMAGE, Some(&fixture.owner()));
+            if returned_id.is_null() {
+                resource.as_object_mut().unwrap().remove("id");
+            } else {
+                resource["id"] = returned_id;
+            }
+            let fake = serve(
+                listener,
+                vec![
+                    token(),
+                    on(line("GET", &id), ok(resource.clone())),
+                    on(line("GET", &id), ok(resource)),
+                ],
+            );
+
+            assert_eq!(
+                fixture.run(&arm, ATTEMPT, None).unwrap_err().code,
+                "cloud_outcome_unknown"
+            );
+            fixture.assert_open(sequence, Some(&handle), ATTEMPT);
+            assert_eq!(
+                fixture.guards.check_transfer(),
+                Err(super::super::guard::Refusal::Reserved)
+            );
+            assert_eq!(
+                fixture.run(&arm, "successor", None).unwrap_err().code,
+                "actuator_fence_unproven"
+            );
+            fixture.assert_open(sequence, Some(&handle), ATTEMPT);
+            assert!(
+                fake.finish()
+                    .iter()
+                    .all(|request| request.line.starts_with("GET "))
+            );
+        }
+    }
+
+    #[test]
+    fn resource_readbacks_require_a_unique_matching_id_before_observation() {
+        let (listener, base) = bind();
+        let id = app("app-1");
+        let valid = found(IMAGE, Some(OWNER));
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("id");
+        let mut foreign = valid.clone();
+        foreign["id"] = json!(app("other-app"));
+        let mut null = valid.clone();
+        null["id"] = Value::Null;
+        let mut recased = valid.clone();
+        recased["id"] = json!(id.to_ascii_uppercase());
+        let duplicate = format!(
+            r#"{{"id":"{}",{}"#,
+            app("other-app"),
+            &valid.to_string()[1..]
+        );
+        let invalid = [
+            missing.to_string(),
+            foreign.to_string(),
+            null.to_string(),
+            duplicate,
+        ];
+        let mut steps = vec![token()];
+        for body in &invalid {
+            steps.push(on(line("GET", &id), reply(200, &[], body)));
+            steps.push(on(line("GET", &id), reply(200, &[], body)));
+        }
+        steps.push(on(line("GET", &id), ok(recased)));
+        let fake = serve(listener, steps);
+        let arm = adapter(&base, mapped(&id), None);
+        let handle = v1(format!("resource:{id}"));
+        for _ in invalid {
+            assert_eq!(arm.read(&id), Err(ArmError::Unknown));
+            assert_eq!(arm.poll(&handle), Err(ArmError::Unknown));
+        }
+        assert_eq!(arm.poll(&handle), Ok(Poll::Succeeded));
+        fake.finish();
+    }
+
     fn no_handle_requires_reconciliation(stop: bool) {
         let (listener, base) = bind();
         let id = app("app-1");
@@ -2975,11 +3119,13 @@ mod tests {
         let (listener, base) = bind();
         let id = app("app-2");
         let list = format!("{id}/revisions");
+        let mut resource = found(IMAGE, Some(OWNER));
+        resource["id"] = json!(id);
         let fake = serve(
             listener,
             vec![
                 token(),
-                on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
+                on(line("GET", &id), ok(resource)),
                 on(
                     line("GET", &list),
                     page(vec![entry("app-2--r1", false, 0, IMAGE)], None),
@@ -3106,6 +3252,8 @@ mod tests {
         let list = format!("{id}/revisions");
         let next = format!("{base}{list}?api-version={API_VERSION}&$skiptoken=page-2");
         let unmapped = app("app-2");
+        let mut unmapped_resource = found(IMAGE, None);
+        unmapped_resource["id"] = json!(unmapped);
         let mut pending = found(IMAGE, Some(OWNER));
         pending["properties"]["provisioningState"] = json!("InProgress");
         let fake = serve(
@@ -3130,7 +3278,7 @@ mod tests {
                     ok(found("example.azurecr.io/other:2", Some(OWNER))),
                 ),
                 on(line("GET", &list), page(vec![], None)),
-                on(line("GET", &unmapped), ok(found(IMAGE, None))),
+                on(line("GET", &unmapped), ok(unmapped_resource)),
                 on(
                     line("GET", &format!("{unmapped}/revisions")),
                     page(vec![entry("app-2--r1", true, 0, IMAGE)], None),
@@ -3264,11 +3412,13 @@ mod tests {
                 // A managed environment body is checked the same way.
                 on(
                     line("GET", &env),
-                    ok(json!({"properties": {"provisioningState": "Succeeded", "volumes": []}})),
+                    ok(
+                        json!({"id": env, "properties": {"provisioningState": "Succeeded", "volumes": []}}),
+                    ),
                 ),
                 on(
                     line("GET", &env),
-                    ok(json!({"properties": {"provisioningState": "Succeeded"}})),
+                    ok(json!({"id": env, "properties": {"provisioningState": "Succeeded"}})),
                 ),
             ],
         );
@@ -3703,7 +3853,7 @@ mod tests {
         let (listener, base) = bind();
         let env = format!("{SCOPE}/managedEnvironments/env-1");
         let tagged = |tags: Value| {
-            ok(json!({"tags": tags, "properties": {"provisioningState": "Succeeded"}}))
+            ok(json!({"id": env, "tags": tags, "properties": {"provisioningState": "Succeeded"}}))
         };
         let fake = serve(
             listener,
@@ -3712,7 +3862,7 @@ mod tests {
                 on(line("GET", &env), tagged(json!({"VLITE-TENANT": OWNER}))),
                 on(line("GET", &env), tagged(json!({"team": "data"}))),
                 on(line("GET", &env), tagged(Value::Null)),
-                on(line("GET", &env), ok(json!({"properties": {}}))),
+                on(line("GET", &env), ok(json!({"id": env, "properties": {}}))),
                 on(line("GET", &env), tagged(json!({"vlite-tenant": 7}))),
                 on(
                     line("GET", &env),
@@ -3916,7 +4066,9 @@ mod tests {
         let retyped = json!("microsoft.app/ContainerApps/REVISIONS");
         steps.extend([ours(), listed(vec![typed(Some(retyped))])]);
         steps.extend([ours(), listed(vec![typed(None)])]);
-        steps.push(on(line("GET", &probe), ok(found(IMAGE, None))));
+        let mut probe_resource = found(IMAGE, None);
+        probe_resource["id"] = json!(probe);
+        steps.push(on(line("GET", &probe), ok(probe_resource)));
         steps.push(on(
             line("GET", &format!("{probe}/revisions")),
             page(
@@ -4122,7 +4274,9 @@ mod tests {
         stored["id"] = json!(storage);
         stored["name"] = json!("share-1");
         let state = |state: &str| {
-            ok(json!({"location": "West US 2", "properties": {"provisioningState": state}}))
+            ok(
+                json!({"id": env, "location": "West US 2", "properties": {"provisioningState": state}}),
+            )
         };
         let fake = serve(
             listener,
@@ -4210,7 +4364,10 @@ mod tests {
                 on(line("GET", &id), state("Canceled")),
                 on(line("GET", &id), status(404)),
                 on(line("GET", &id), status(500)),
-                on(line("GET", &storage), ok(json!({"properties": {}}))),
+                on(
+                    line("GET", &storage),
+                    ok(json!({"id": storage, "properties": {}})),
+                ),
                 on(line("GET", &id), status(500)),
                 on(line("GET", &id), ok(found(IMAGE, Some(OWNER)))),
                 on(line("GET", &format!("{id}/revisions")), status(500)),
