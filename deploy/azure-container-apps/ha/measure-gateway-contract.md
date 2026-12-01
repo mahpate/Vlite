@@ -335,8 +335,10 @@ For scale pilots, the required configuration is a separately declared HTTP concu
 threshold (proposed sweep 10/25/50/100), fixed min 2/max 4 and matching runtime
 `max_replicas:4`, with the same driver. This is a requirement, not a shipped mode:
 `measure-gateway.ps1` currently renders min=max 2 with no HTTP scale rule, labels the
-driver `fixed-two`, and expects exactly two gateways in its before/after inventories;
-`measure-gateway-fixture.py` generates and verifies runtime max 2. A scale mode must
+driver `fixed-two`, and expects exactly two gateways in its before/after inventories.
+`measure-gateway-fixture.py` takes the runtime maximum from the plan (`max_replicas`,
+exactly 2 or 4), writes it into bootstrap and refuses a gateway config that differs;
+the harness currently always plans 2. A scale mode must
 change those coupled contracts and collect independently timestamped replica
 inventories/readiness throughout the trial, outside this tool. `scale_out` stays **unknown**,
 `replica_seconds` null: the driver neither invents a replica header nor infers

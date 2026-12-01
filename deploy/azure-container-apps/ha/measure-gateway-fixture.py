@@ -58,7 +58,7 @@ FIXTURE_FILE = "/opt/vlite-measure/fixture/database.vlite"
 CREDENTIAL_LIFETIME_MS = 7_200_000
 PLAN_KEYS = {"server", "writer_url", "audience", "control_target", "control_object",
              "generation", "registry", "base_image", "fixture_repository",
-             "poll_interval_ms", "revocations"}
+             "poll_interval_ms", "revocations", "max_replicas"}
 TARGET_KEYS = {"account", "container", "coordination_container", "prefix"}
 REPOSITORY = "[a-z0-9]+(?:[._/-][a-z0-9]+)*"
 
@@ -100,7 +100,9 @@ def load_plan(path):
     plan = entry.read_json(entry.absolute(path))
     require(isinstance(plan, dict) and set(plan) == PLAN_KEYS, "invalid_plan")
     require(type(plan["poll_interval_ms"]) is int and 1 <= plan["poll_interval_ms"] <= 5000
-            and type(plan["revocations"]) is int and 1 <= plan["revocations"] <= 100,
+            and type(plan["revocations"]) is int and 1 <= plan["revocations"] <= 100
+            # Fixed-two overhead trials use runtime max 2; only the HTTP-scale trial uses 4.
+            and type(plan["max_replicas"]) is int and plan["max_replicas"] in (2, 4),
             "invalid_plan")
     entry.absolute(plan["server"])
     target = plan["control_target"]
@@ -191,7 +193,7 @@ def build(root, plan, revision, dirty):
     entry.write_new(native, entry.encode({"output_dir": str(bootstrap),
         "control_state": {"target_file": str(target_file), "object": plan["control_object"]},
         "writer_url": plan["writer_url"], "audience": plan["audience"],
-        "poll_interval_ms": plan["poll_interval_ms"], "max_replicas": 2,
+        "poll_interval_ms": plan["poll_interval_ms"], "max_replicas": plan["max_replicas"],
         "revocations": plan["revocations"]}))
     config = root / "runtime-bootstrap.json"
     entry.write_new(config, entry.encode({**common, "operation": "bootstrap",
@@ -208,7 +210,8 @@ def build(root, plan, revision, dirty):
     require(all(type(config.get("poll_interval_ms")) is int
                 and config["poll_interval_ms"] == plan["poll_interval_ms"]
                 for config in (gateway, trust))
-            and type(gateway.get("max_replicas")) is int and gateway["max_replicas"] == 2
+            and type(gateway.get("max_replicas")) is int
+            and gateway["max_replicas"] == plan["max_replicas"]
             and sum(c.get("purpose") == "revocation" for c in manifest["credentials"])
                 == plan["revocations"], "bootstrap_settings_mismatch")
     database = entry.read_bytes(bootstrap / "database.vlite", entry.FIXTURE_LIMIT)

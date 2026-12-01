@@ -107,6 +107,8 @@ function Get-VLiteMeasGatewaySettings([hashtable]$Config) {
         Load = $load
         PollIntervalMs = $Config.GatewayPollMs
         Revocations = if ($controlPilot) { 1 } else { 10 }
+        # The fixed-two trial pins the gateway runtime maximum to its two fixed replicas.
+        RuntimeMaxReplicas = 2
         ObservationDeadlineMs = $deadline
         Mutations = $mutations
         DriverBoundMs = $mutations * ($deadline + $Config.GatewayPollMs + 138000L)
@@ -301,6 +303,7 @@ function New-VLiteMeasFixturePlan([hashtable]$Config, [string]$Domain, [string]$
         control_object = 'gateway/control.json'; generation = $Config.Id; registry = $Config.Registry
         base_image = "$($Config.Registry).azurecr.io/gateway-measure@$Digest"; fixture_repository = 'gateway-measure-fixture'
         poll_interval_ms = $settings.PollIntervalMs; revocations = $settings.Revocations
+        max_replicas = $settings.RuntimeMaxReplicas
     }
 }
 

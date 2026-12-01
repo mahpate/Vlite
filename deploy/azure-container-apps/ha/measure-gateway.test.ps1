@@ -387,7 +387,8 @@ try {
         $build = ($steps | Where-Object Step -ceq 'BuildFixtureImage').Arguments
         Assert (($build[0..11] -join ' ') -ceq 'acr build --registry vlitemeast26 --platform linux/amd64 --no-logs --file /measurement/image/Dockerfile --image gateway-measure-fixture:t26-<fixture-sha12> /measurement/image') 'Fixture build must follow the helper plan'
         $fixturePlan = ($steps | Where-Object Step -ceq 'PrepareFixture').Manifest
-        Assert ((@($fixturePlan.Keys) -join ',') -ceq 'server,writer_url,audience,control_target,control_object,generation,registry,base_image,fixture_repository,poll_interval_ms,revocations') 'Fixture plan keys differ'
+        Assert ((@($fixturePlan.Keys) -join ',') -ceq 'server,writer_url,audience,control_target,control_object,generation,registry,base_image,fixture_repository,poll_interval_ms,revocations,max_replicas') 'Fixture plan keys differ'
+        Assert ($fixturePlan.max_replicas -is [int] -and $fixturePlan.max_replicas -eq 2) 'Fixed-two fixture plan pins runtime max 2'
         Assert ($fixturePlan.writer_url -ceq 'https://vlite-meas-t26-wr.internal.<default-domain>') 'Fixture writer URL differs'
         foreach ($create in $steps | Where-Object { $_.Step -cin 'CreateApp', 'CreatePublishJob', 'CreateDriverJob' }) {
             $manifest = $create.Manifest
@@ -827,7 +828,8 @@ try {
     Assert (@($script:LocalCalls | Where-Object { $_.Arguments -contains 'prepare' }).Count -eq 1) 'Exactly one bootstrap'
     Assert ($script:FixturePlan.server -ceq '/opt/vlite/bin/vlite-server' -and
         $script:FixturePlan.writer_url -ceq 'https://vlite-meas-t26-wr.internal.calm-sea-1.westus2.azurecontainerapps.io' -and
-        $script:FixturePlan.base_image -ceq "vlitemeast26.azurecr.io/gateway-measure@sha256:$('b' * 64)") 'Fixture plan uses live values'
+        $script:FixturePlan.base_image -ceq "vlitemeast26.azurecr.io/gateway-measure@sha256:$('b' * 64)" -and
+        $script:FixturePlan.max_replicas -eq 2) 'Fixture plan uses live values'
     $prepareIndex = $script:Calls.IndexOf(($script:Calls | Where-Object { $_ -like 'containerapp env create*' }))
     $measureBuildIndex = $script:Calls.IndexOf(($script:Calls | Where-Object { $_ -like 'acr run*gateway-build.yaml*' }))
     $buildIndex = $script:Calls.IndexOf(($script:Calls | Where-Object { $_ -like 'acr build*gateway-measure-fixture*' }))

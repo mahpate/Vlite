@@ -128,7 +128,7 @@ class FixturePreparationTests(unittest.TestCase):
             "control_object": "gateway/control.json", "generation": "g1",
             "registry": "vlitemeasrun", "base_image": BASE,
             "fixture_repository": "vlite-gateway-measure-fixture",
-            "poll_interval_ms": 100, "revocations": 1}
+            "poll_interval_ms": 100, "revocations": 1, "max_replicas": 2}
 
     def write_plan(self, **changes):
         plan = {**self.plan, **changes}
@@ -256,6 +256,26 @@ class FixturePreparationTests(unittest.TestCase):
                     self.assertEqual(json.loads(base64.b64decode(files[name]))["poll_interval_ms"], poll)
                 fixture.clear(self.root)
 
+    def test_scale_runtime_max_replicas_reaches_bootstrap_and_gateway_config(self):
+        for replicas in (2, 4):
+            with self.subTest(replicas=replicas):
+                status, out, err, native = self.run_prepare(max_replicas=replicas)
+                self.assertEqual((status, err), (0, ""))
+                self.assertEqual(native.configs[0]["max_replicas"], replicas)
+                files = self.decode_export(json.loads(out)["exports"]["gateway"]["file"])[2]["files"]
+                self.assertEqual(json.loads(base64.b64decode(files["gateway.json"]))["max_replicas"], replicas)
+                fixture.clear(self.root)
+        native = FakeNative()
+        def ignored(argv, timeout, work, serving=False):
+            result = native(argv, timeout, work, serving)
+            path = self.root / "bootstrap" / "gateway.json"
+            config = json.loads(path.read_bytes())
+            config["max_replicas"] = 2
+            put(path, config)
+            return result
+        self.assert_failed(self.run_prepare(native=ignored, max_replicas=4), "bootstrap_settings_mismatch")
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_bootstrap_cannot_silently_ignore_polling_or_revocation_settings(self):
         for name, field, value in (("gateway.json", "poll_interval_ms", 1000),
                                    ("trust.json", "poll_interval_ms", 1000),
@@ -288,6 +308,8 @@ class FixturePreparationTests(unittest.TestCase):
                 *[({key: value}, "invalid_plan")
                   for key, maximum in (("poll_interval_ms", 5000), ("revocations", 100))
                   for value in (True, "100", 0, maximum + 1, 1.5)],
+                *[({"max_replicas": value}, "invalid_plan")
+                  for value in (True, "2", None, 1, 3, 5, 64, 2.0, 4.0)],
                 ({"server": "relative/server"}, "unsafe_path"),
                 ({"control_target": {**self.plan["control_target"], "auth": "shared_key"}},
                  "invalid_plan")):
