@@ -45,13 +45,18 @@ fn reply(status: u16, bytes: Vec<u8>) -> Reply {
     }
 }
 
-fn run(w: &World, attempt: &str, files: &dyn Transport) -> Result<SeedReceipt, ApiError> {
+/// The fence the owning attempt currently holds (a same-owner claim writes nothing).
+fn owner(w: &World) -> Fence {
+    w.ops.claim(w.op(), ATTEMPT, None).unwrap()
+}
+
+fn run(w: &World, fence: &Fence, files: &dyn Transport) -> Result<SeedReceipt, ApiError> {
     let ops = Operations::new(w.memory.clone(), "provisioning");
     install(
         &ops,
         &w.objects,
         w.op(),
-        attempt,
+        fence,
         w.dir.path(),
         &key_source::right(),
         files,
@@ -134,7 +139,7 @@ fn lost_rename_ack_reconciles_exact_target_without_a_second_write() {
         });
         if ack_lost {
             assert_eq!(
-                run(&w, ATTEMPT, &service).unwrap_err().code,
+                run(&w, &owner(&w), &service).unwrap_err().code,
                 "seed_install_unconfirmed"
             );
             assert_eq!(
@@ -143,13 +148,13 @@ fn lost_rename_ack_reconciles_exact_target_without_a_second_write() {
             );
             published.set(false);
             assert_eq!(
-                run(&w, ATTEMPT, &service).unwrap_err().code,
+                run(&w, &owner(&w), &service).unwrap_err().code,
                 "seed_install_unconfirmed"
             );
             published.set(true);
         }
-        assert_eq!(run(&w, ATTEMPT, &service).unwrap(), receipt);
-        assert_eq!(run(&w, ATTEMPT, &service).unwrap(), receipt);
+        assert_eq!(run(&w, &owner(&w), &service).unwrap(), receipt);
+        assert_eq!(run(&w, &owner(&w), &service).unwrap(), receipt);
         assert_eq!(
             *writes.borrow(),
             vec![
@@ -233,7 +238,7 @@ fn mutation_acks_and_matching_competitors_cannot_substitute_for_observing_the_mo
             Ok(reply(201, vec![]))
         });
         assert_eq!(
-            run(&w, ATTEMPT, &service).unwrap_err().code,
+            run(&w, &owner(&w), &service).unwrap_err().code,
             first,
             "{fault}"
         );
@@ -243,7 +248,7 @@ fn mutation_acks_and_matching_competitors_cannot_substitute_for_observing_the_mo
         );
         replay.set(true);
         assert_eq!(
-            run(&w, ATTEMPT, &service).unwrap_err().code,
+            run(&w, &owner(&w), &service).unwrap_err().code,
             resumed,
             "{fault}"
         );
@@ -272,8 +277,8 @@ fn partial_or_foreign_stage_is_never_reopened_and_cancellation_stops_before_uplo
         } else {
             "seed_install_unconfirmed"
         };
-        assert_eq!(run(&w, ATTEMPT, &service).unwrap_err().code, expected);
-        assert_eq!(run(&w, ATTEMPT, &service).unwrap_err().code, expected);
+        assert_eq!(run(&w, &owner(&w), &service).unwrap_err().code, expected);
+        assert_eq!(run(&w, &owner(&w), &service).unwrap_err().code, expected);
         assert_eq!(puts.get(), 1);
         assert_eq!(
             w.ops.journal(w.op()).unwrap().steps.last().unwrap().outcome,
@@ -290,12 +295,16 @@ fn existing_foreign_final_and_misbound_profiles_cannot_dispatch() {
         assert_eq!(r.url().path(), "/tenant-data/vectors.vlite");
         Ok(reply(200, b"different database".to_vec()))
     });
+    let foreign_fence = Fence {
+        attempt: "not-the-owner".into(),
+        epoch: owner(&w).epoch,
+    };
     assert_eq!(
-        run(&w, "not-the-owner", &foreign).unwrap_err().code,
+        run(&w, &foreign_fence, &foreign).unwrap_err().code,
         "actuator_not_owner"
     );
     assert_eq!(
-        run(&w, ATTEMPT, &foreign).unwrap_err().code,
+        run(&w, &owner(&w), &foreign).unwrap_err().code,
         "seed_install_conflict"
     );
     let changes: &[fn(&mut Value)] = &[
@@ -322,11 +331,90 @@ fn existing_foreign_final_and_misbound_profiles_cannot_dispatch() {
         let (w, _) = setup(p);
         let journal = w.ops.journal(w.op()).unwrap();
         assert_eq!(
-            run(&w, ATTEMPT, &Recording(|_| panic!("sent before binding")))
-                .unwrap_err()
-                .code,
+            run(
+                &w,
+                &owner(&w),
+                &Recording(|_| panic!("sent before binding"))
+            )
+            .unwrap_err()
+            .code,
             "seed_share_unbound"
         );
         assert_eq!(w.ops.journal(w.op()).unwrap(), journal);
     }
+}
+
+/// The installer holds the fence generation it was claimed at. After the
+/// owner changes and even returns (A/1 -> B/2 -> A/3), a retained A/1
+/// installer is refused `actuator_fence_stale` before any request, and
+/// journals nothing; the attempt name alone does not admit it.
+#[test]
+fn a_superseded_installer_fence_sends_nothing_even_after_its_owner_returns() {
+    let (w, _) = setup(profile());
+    let old = w.ops.claim(w.op(), ATTEMPT, None).unwrap();
+    assert_eq!(old.epoch, 1);
+    let stopped = |attempt: &str, fence| ActuatorStopped::proven_for_test(attempt, fence);
+    w.ops
+        .claim(w.op(), "worker-b", Some(&stopped(ATTEMPT, 1)))
+        .unwrap();
+    let back = w
+        .ops
+        .claim(w.op(), ATTEMPT, Some(&stopped("worker-b", 2)))
+        .unwrap();
+    assert_eq!(back.epoch, 3);
+    let journal = w.ops.journal(w.op()).unwrap();
+    let sent = Cell::new(0);
+    let service = Recording(|_| {
+        sent.set(sent.get() + 1);
+        Ok(reply(404, vec![]))
+    });
+    assert_eq!(
+        run(&w, &old, &service).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(sent.get(), 0);
+    assert_eq!(w.ops.journal(w.op()).unwrap(), journal);
+}
+
+/// A supersession while a request is in flight is not revoked by the
+/// journal (a resource-side storage fence is still required), but the
+/// installer's next request admission is: no further PUT is sent, and the
+/// new owner reconciles the uncertain stage instead of replaying it.
+#[test]
+fn an_installer_superseded_mid_flight_admits_no_further_request() {
+    let (w, _) = setup(profile());
+    let old = w.ops.claim(w.op(), ATTEMPT, None).unwrap();
+    let puts = Cell::new(0);
+    let service = Recording(|r: Request| {
+        if r.method() == reqwest::Method::GET {
+            return Ok(reply(404, vec![]));
+        }
+        puts.set(puts.get() + 1);
+        if puts.get() == 1 {
+            assert_eq!(r.url().query(), Some("restype=directory"));
+            let stopped = |attempt: &str, fence| ActuatorStopped::proven_for_test(attempt, fence);
+            w.ops
+                .claim(w.op(), "worker-b", Some(&stopped(ATTEMPT, 1)))
+                .unwrap();
+            w.ops
+                .claim(w.op(), ATTEMPT, Some(&stopped("worker-b", 2)))
+                .unwrap();
+        }
+        Ok(reply(201, vec![]))
+    });
+    assert_eq!(
+        run(&w, &old, &service).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(puts.get(), 1);
+    let step = w.ops.journal(w.op()).unwrap().steps.pop().unwrap();
+    assert_eq!(step.action.operation, "stage_seed_filerest_v1");
+    assert_eq!(step.outcome, StepOutcome::Uncertain {});
+    let current = owner(&w);
+    assert_eq!(current.epoch, 3);
+    assert_eq!(
+        run(&w, &current, &service).unwrap_err().code,
+        "seed_install_unconfirmed"
+    );
+    assert_eq!(puts.get(), 1);
 }

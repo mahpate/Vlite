@@ -1,5 +1,8 @@
-//! Offline FileREST installation protocol. No production transport is installed:
-//! claim admission is not a storage fence, and a FileREST read is not an SMB mount check.
+//! Offline FileREST installation protocol. No production transport is installed.
+//! Every request admission and journal mutation presents the claimed fence
+//! generation, so a superseded installer is refused `actuator_fence_stale` even
+//! after its owner returns. That journal fence is not a storage fence: a request
+//! already in flight is not revoked, and a FileREST read is not an SMB mount check.
 //! A receipt reconciles content, not the identity of the winner or proof of no overwrite.
 use super::*;
 use reqwest::blocking::Request;
@@ -142,7 +145,7 @@ pub(in super::super) fn install(
     ops: &Operations,
     objects: &Objects,
     operation: &str,
-    attempt: &str,
+    fence: &Fence,
     staging: &Path,
     source: &dyn SeedKeySource,
     files: &dyn Transport,
@@ -153,9 +156,7 @@ pub(in super::super) fn install(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         Ok(candidate_seed(ops, objects, &loaded.intent)?.0)
     };
     let recorded = admitted()?;
@@ -259,7 +260,7 @@ pub(in super::super) fn install(
         step.sequence
     } else {
         // Only this fresh dispatch may progress from stage verification to rename.
-        let Decision::Dispatch(seq) = ops.record(operation, attempt, &stage_action)? else {
+        let Decision::Dispatch(seq) = ops.record_fenced(operation, fence, &stage_action)? else {
             return Err(unknown());
         };
         if read(&target)? {
@@ -305,8 +306,8 @@ pub(in super::super) fn install(
             return Err(unknown());
         }
         current()?;
-        ops.settle(operation, attempt, seq, &receipt.database_digest)?;
-        let Decision::Dispatch(seq) = ops.record(operation, attempt, &action)? else {
+        ops.settle_fenced(operation, fence, seq, &receipt.database_digest)?;
+        let Decision::Dispatch(seq) = ops.record_fenced(operation, fence, &action)? else {
             return Err(unknown());
         };
         let reply = put(
@@ -321,11 +322,11 @@ pub(in super::super) fn install(
             (200, _) => (),
             // Backup intent is not proof of permission (Rename documents an owner restriction).
             (401 | 403, _) => {
-                ops.settle(operation, attempt, seq, "rename_unauthorized")?;
+                ops.settle_fenced(operation, fence, seq, "rename_unauthorized")?;
                 return Err(unauthorized());
             }
             (409, Some("ResourceAlreadyExists")) => {
-                ops.settle(operation, attempt, seq, "destination_exists")?;
+                ops.settle_fenced(operation, fence, seq, "destination_exists")?;
                 return Err(occupied());
             }
             _ => return Err(unknown()),
@@ -336,6 +337,6 @@ pub(in super::super) fn install(
         return Err(unknown());
     }
     current()?;
-    ops.settle(operation, attempt, sequence, &receipt.database_digest)?;
+    ops.settle_fenced(operation, fence, sequence, &receipt.database_digest)?;
     Ok(receipt)
 }
