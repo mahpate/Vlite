@@ -967,6 +967,59 @@ try {
         -not (Test-Path (Join-Path $result.Out 'MEAS-004-replicas.json'))) 'Mid-run duplicate replica identity must fail the scale trial'
     Assert-Cleaned $result 'MEAS-004-scale-duplicate'
 
+    # ARM marks replica containers and restart counts optional; a replica still provisioning or
+    # terminating mid-run is a settling, not-ready sample, never a failure or a ready replica.
+    Reset-Mock 'MEAS-004'
+    $script:JobStatusSequence.AddRange([string[]]@('Running', 'Running'))
+    $script:DuringGatewayCount = 4
+    $script:TamperInventory = { param($replicas, $before)
+        if (-not $before -and $replicas.Count -eq 4) {
+            $replicas[2].properties.Remove('containers')
+            $replicas[3].properties.containers[0].Remove('restartCount')
+            $replicas[3].properties.containers[0].ready = $true
+        }
+        $replicas
+    }
+    $result = Invoke-Live 'MEAS-004' @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }
+    Assert (-not $result.Error -and $result.Summary.status -ceq 'Succeeded') "Settling mid-run replicas must not fail the scale trial: $($result.Error)"
+    $replicaEvidence = [IO.File]::ReadAllText((Join-Path $result.Out 'MEAS-004-replicas.json')) | ConvertFrom-Json -AsHashtable
+    $sampled = @($replicaEvidence.samples)
+    Assert ($sampled.Count -eq 2 -and $sampled[0].counts.gateway -eq 4 -and $sampled[0].settling.gateway -eq 2 -and
+        $sampled[0].settling.writer -eq 0 -and $sampled[0].ready -eq $false -and
+        $sampled[1].counts.gateway -eq 2 -and $sampled[1].settling.gateway -eq 0) 'Settling replicas are counted and never ready'
+    Assert ($replicaEvidence.scale_out -ceq 'unknown' -and $null -eq $replicaEvidence.replica_seconds) 'Settling samples make no scale-out claim'
+    Assert-Cleaned $result 'MEAS-004-scale-settling'
+
+    # Settling tolerance is sampling-only: identity, foreign container and malformed counts still fail mid-run.
+    foreach ($duringCase in
+        @('ContainerIdentity', { param($replicas, $before) if (-not $before) { $replicas[0].properties.containers[0].name = 'foreign' }; $replicas }),
+        @('RestartCount', { param($replicas, $before) if (-not $before) { $replicas[0].properties.containers[0].restartCount = -1 }; $replicas }),
+        @('RestartCount', { param($replicas, $before) if (-not $before) { $replicas[0].properties.containers[0].restartCount = '0' }; $replicas }),
+        @('ContainerCount', { param($replicas, $before) if (-not $before) { $replicas[0].properties.containers += $replicas[0].properties.containers[0] }; $replicas }),
+        @('Identity', { param($replicas, $before) if (-not $before) { $replicas[0].id = $replicas[0].id.Replace('/containerApps/', '/foreignApps/') }; $replicas })) {
+        Reset-Mock 'MEAS-004'
+        $script:JobStatusSequence.Add('Running')
+        $script:TamperInventory = $duringCase[1]
+        $result = Invoke-Live 'MEAS-004' @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }
+        $diagnostic = $result.Summary.failureDiagnostic
+        Assert ($result.Summary.status -ceq 'Failed' -and $result.Summary.failedStep -ceq 'PollDriver' -and
+            $result.Summary.failureReason -ceq 'Inventory' -and $diagnostic.category -ceq 'Inventory' -and
+            $diagnostic.reason -ceq $duringCase[0] -and
+            -not (Test-Path (Join-Path $result.Out 'MEAS-004-replicas.json'))) "Mid-run malformed or foreign replica must fail the scale trial ($($duringCase[0]))"
+        Assert (($diagnostic.Keys | Sort-Object) -join ',' -ceq 'category,consoleEvidence,jobExitCode,logAnalyticsAttempts,logAnalyticsEvidence,reason') 'Inventory diagnostic shape differs'
+        Assert (-not $result.SummaryText.Contains('foreign')) 'Inventory diagnostic leaked replica text'
+        Assert-Cleaned $result 'MEAS-004-scale-malformed'
+    }
+
+    # Before the driver starts, a settling replica is still not a fixed inventory.
+    Reset-Mock 'MEAS-004'
+    $script:TamperInventory = { param($replicas, $before) if ($before) { $replicas[0].properties.Remove('containers') }; $replicas }
+    $result = Invoke-Live 'MEAS-004' @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }
+    Assert ($result.Summary.failedStep -ceq 'InventoryBefore' -and $result.Summary.failureReason -ceq 'Inventory' -and
+        $result.Summary.failureDiagnostic.reason -ceq 'ContainerCount' -and
+        -not ($script:Calls | Where-Object { $_ -like 'containerapp job start --name vlite-meas-t26-drv*' })) 'Settling replica before the driver must stop the run'
+    Assert-Cleaned $result 'MEAS-004-scale-before-settling'
+
     # ---- Live MEAS-005 orchestration with observers and offline analysis. ----
     Reset-Mock 'MEAS-005'
     $clockReferenceUrl = 'https://time.example.internal/clock'

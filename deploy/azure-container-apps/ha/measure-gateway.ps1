@@ -1029,14 +1029,24 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
         }
         return $execution
     }
-    function Read-Inventory([string]$Name) {
-        $inventory = [ordered]@{}; $ready = $true
+    function Read-Inventory([string]$Name, [switch]$Sampling) {
+        # -Sampling (during-run observation only): ARM marks replica containers and restart counts optional, so a
+        # replica still provisioning or terminating (no container, or no restart count yet) is counted as settling
+        # and never ready. Identity, container identity and malformed counts still fail; fixed inventories stay strict.
+        $inventory = [ordered]@{}; $settling = [ordered]@{}; $ready = $true
+        function Stop-Inventory([string]$Reason, [string]$Message) {
+            # Static codes only, in the shared failureDiagnostic shape; replica names and ARM text are never recorded.
+            $summary.failureDiagnostic = [ordered]@{ category = 'Inventory'; reason = $Reason; jobExitCode = $null
+                consoleEvidence = 'NotQueried'; logAnalyticsEvidence = 'NotQueried'; logAnalyticsAttempts = 0 }
+            throw (New-VLiteMeasFailure 'Inventory' $Message)
+        }
         foreach ($role in @($Config.Apps.Keys | Sort-Object -CaseSensitive)) {
             $listed = InvokeGatewayStep $Name $role
-            if ($listed -isnot [array]) { throw (New-VLiteMeasFailure 'Inventory' 'Replica inventory is not a list.') }
+            if ($listed -isnot [array]) { Stop-Inventory 'NotList' 'Replica inventory is not a list.' }
             $app = $Config.Apps[$role]
             $prefix = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/containerApps/$app/revisions/"
             $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            $settling[$role] = 0
             $replicas = @(foreach ($replica in $listed) {
                 $replicaName = [string]$replica.name
                 $identity = [regex]::Match([string]$replica.id,
@@ -1044,22 +1054,29 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
                     [Text.RegularExpressions.RegexOptions]::IgnoreCase)
                 if ($replicaName -cnotmatch '\A[a-z0-9][a-z0-9-]{0,252}\z' -or
                     -not $identity.Success -or -not $seen.Add($replicaName)) {
-                    throw (New-VLiteMeasFailure 'Inventory' 'Replica inventory contains a missing, duplicate or foreign identity.')
+                    Stop-Inventory 'Identity' 'Replica inventory contains a missing, duplicate or foreign identity.'
                 }
                 $revision = $identity.Groups['revision'].Value
                 $restarts = 0L
-                if (@($replica.properties.containers).Count -ne 1) {
-                    throw (New-VLiteMeasFailure 'Inventory' 'Replica inventory lacks its single measurement container.')
+                $containers = @(if ($null -ne $replica.properties.containers) { $replica.properties.containers })
+                $pending = $Sampling -and ($containers.Count -eq 0 -or
+                    ($containers.Count -eq 1 -and $null -ne $containers[0] -and $null -eq $containers[0].restartCount))
+                if (-not $pending -and $containers.Count -ne 1) {
+                    Stop-Inventory 'ContainerCount' 'Replica inventory lacks its single measurement container.'
                 }
-                foreach ($container in @($replica.properties.containers)) {
-                    if ([string]$container.name -cne $role -or
-                        ($container.restartCount -isnot [int] -and $container.restartCount -isnot [long]) -or
+                foreach ($container in $containers) {
+                    if ($null -eq $container -or [string]$container.name -cne $role) {
+                        Stop-Inventory 'ContainerIdentity' 'Replica inventory lacks its container identity.'
+                    }
+                    if ($pending) { continue }
+                    if (($container.restartCount -isnot [int] -and $container.restartCount -isnot [long]) -or
                         $container.restartCount -lt 0 -or $container.restartCount -gt [int]::MaxValue) {
-                        throw (New-VLiteMeasFailure 'Inventory' 'Replica inventory lacks its container identity or restart count.')
+                        Stop-Inventory 'RestartCount' 'Replica inventory lacks a valid restart count.'
                     }
                     $restarts += [long]$container.restartCount
                     if ($container.ready -ne $true -or [string]$container.runningState -cne 'Running') { $ready = $false }
                 }
+                if ($pending) { $settling[$role]++; $ready = $false; $restarts = $null }
                 [ordered]@{ app = $app; revision = $revision; name = $replicaName; container = $role
                     created = [string]$replica.properties.createdTime; restarts = $restarts }
             })
@@ -1068,7 +1085,7 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
             if ($replicas.Count -lt $expected -or $replicas.Count -gt $ceiling) { $ready = $false }
             $inventory[$role] = @($replicas | Sort-Object -Property { $_['name'] } -CaseSensitive)
         }
-        return @{ Inventory = $inventory; Ready = $ready }
+        return @{ Inventory = $inventory; Ready = $ready; Settling = $settling }
     }
     function Add-Incomplete([string]$Reason) { if (-not $summary.incompleteReasons.Contains($Reason)) { $summary.incompleteReasons.Add($Reason) } }
     try {
@@ -1218,10 +1235,14 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
             # Observation only: samples while the driver runs, never a scale-out or replica-seconds claim.
             $onRunning = {
                 $sampledAt = Get-VLiteMeasUnixMs
-                $state = Read-Inventory 'InventoryDuring'
-                $counts = [ordered]@{}
-                foreach ($role in $state.Inventory.Keys) { $counts[$role] = @($state.Inventory[$role]).Count }
-                $replicaSamples.Add([ordered]@{ at_unix_ms = $sampledAt; ready = [bool]$state.Ready; counts = $counts })
+                $state = Read-Inventory 'InventoryDuring' -Sampling
+                $counts = [ordered]@{}; $settlingCounts = [ordered]@{}
+                foreach ($role in $state.Inventory.Keys) {
+                    $counts[$role] = @($state.Inventory[$role]).Count
+                    $settlingCounts[$role] = [int]$state.Settling[$role]
+                }
+                $replicaSamples.Add([ordered]@{ at_unix_ms = $sampledAt; ready = [bool]$state.Ready; counts = $counts
+                    settling = $settlingCounts })
             }
         }
         $status = Wait-VLiteMeasExecution (Expand 'PollDriver' '' @{ '<execution>' = $execution }) $onRunning
