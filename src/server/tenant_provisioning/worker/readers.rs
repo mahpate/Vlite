@@ -382,7 +382,9 @@ pub(super) fn run(
     let claimed = |error| claimed(ops, intent, attempt, error);
     // Recorded before any effect: no reservation, route or ARM call
     // precedes it (ha-reader-materialization-journal).
-    materialization.record(ops).map_err(claimed)?;
+    materialization
+        .record(ops, driver.fence())
+        .map_err(claimed)?;
     driver
         .reserve_readers_checked(objects, Some(&endpoint), &checked, now)
         .map_err(claimed)?;
@@ -2826,6 +2828,56 @@ mod tests {
 
     fn one(attempted: &Attempt) -> (Outcome, Option<&str>) {
         (attempted.outcome, attempted.error.as_ref().map(|e| e.code))
+    }
+
+    /// F3.4: attempt A superseded after its claim and before its
+    /// materialization record writes neither object; create-only
+    /// idempotency is not ownership, so the record is admitted only for
+    /// the fence generation A's claim returned.
+    #[test]
+    fn a_claim_superseded_before_its_materialization_records_nothing() {
+        use crate::server::tenant_provisioning::ActuatorStopped;
+        let (w, arm, reader) = setup();
+        let objects = materialization(&w, &reader);
+        let (calls, control) = (arm.calls(), w.memory.raw(CONTROL));
+        let log = Log::default();
+        let evidence = reader.evidence(observer(&arm, &log));
+        let (memory, id) = (w.memory.clone(), reader.id.clone());
+        // At the first journal read after A's claim landed, B takes over
+        // with A proven stopped at A's generation.
+        pause_at(
+            &w.memory,
+            Op::Get,
+            &format!("{}/journal.json", reader.id),
+            move || {
+                let ops = Operations::new(memory.clone(), PREFIX);
+                let journal = ops.journal(&id).unwrap();
+                if journal.attempt.as_deref() != Some(ATTEMPT) {
+                    return true;
+                }
+                let stopped = ActuatorStopped::proven_for_test(ATTEMPT, journal.fence);
+                ops.claim(&id, "attempt-b", Some(&stopped)).unwrap();
+                false
+            },
+        );
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        assert_eq!(recorded(&w, &objects), vec![None, None]);
+        assert_eq!(one(&done), (Outcome::Failed, Some("actuator_fence_stale")));
+        assert_eq!((arm.calls(), w.memory.raw(CONTROL)), (calls, control));
+        let journal = w.ops.journal(&reader.id).unwrap();
+        assert_eq!(
+            (journal.attempt.as_deref(), journal.fence),
+            (Some("attempt-b"), 2)
+        );
+        assert!(journal.steps.is_empty());
+        assert!(log.borrow().is_empty());
     }
 
     #[test]

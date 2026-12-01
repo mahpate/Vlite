@@ -616,9 +616,12 @@ impl Materialization {
     /// the read-back. Once a write was attempted and not refused outright,
     /// an object absent or unreadable on read-back is indeterminate (it may
     /// hold this attempt's record), never a known failure; only the same
-    /// attempt retries it.
-    pub(super) fn record(&self, ops: &Operations) -> Result<(), ApiError> {
+    /// attempt retries it. Each write is admitted only while `fence` still
+    /// holds the operation ([`Operations::holds`]): a superseded attempt
+    /// records nothing more, refused `actuator_fence_stale`.
+    pub(super) fn record(&self, ops: &Operations, fence: &Fence) -> Result<(), ApiError> {
         for (name, bytes) in self.objects() {
+            ops.holds(&self.operation, fence)?;
             match ops.store.put(&name, bytes, Cond::Create) {
                 Ok(_) => continue,
                 Err(StoreError::Conflict | StoreError::Unknown(_)) => {}

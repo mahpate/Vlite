@@ -1934,6 +1934,11 @@ impl<'a> Driver<'a> {
         })
     }
 
+    /// The fence this attempt claimed the operation at.
+    pub(super) fn fence(&self) -> &Fence {
+        &self.fence
+    }
+
     fn op(&self) -> &str {
         &self.intent.operation_id
     }

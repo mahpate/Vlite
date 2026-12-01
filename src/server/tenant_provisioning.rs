@@ -1063,6 +1063,21 @@ impl Operations {
         })
     }
 
+    /// The operation is open and still held by `fence`: refused
+    /// `actuator_fence_stale` once another attempt took it over. A read,
+    /// not a conditional write: it admits a write that follows it, so it
+    /// fences only create-only effects that a superseded attempt could not
+    /// change afterwards (its owner may still race it between the check and
+    /// the write); journal mutations stay fenced by their own compare-and-
+    /// swap ([`Self::record_fenced`]).
+    pub(super) fn holds(&self, operation_id: &str, fence: &Fence) -> Result<(), ApiError> {
+        let journal = self.journal(operation_id)?;
+        if journal.closed {
+            return Err(ended());
+        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))
+    }
+
     /// Records `action` before dispatch (ITEM-003), checking ownership by
     /// attempt only. Actuators use [`Self::record_fenced`].
     pub(super) fn record(
