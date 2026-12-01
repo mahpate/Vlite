@@ -193,6 +193,15 @@ impl OfflineAdapter for RecordingAdapter {
             .map_err(|_| Error::MissingProof)
     }
 
+    fn retire_authority(&mut self, target: &TargetBinding) -> Result<(), Error> {
+        self.check_target(target)?;
+        match self.store().barrier() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Error::MissingProof),
+            Err(_) => Err(Error::Indeterminate),
+        }
+    }
+
     fn compare_exchange(
         &mut self,
         target: &TargetBinding,
@@ -1232,4 +1241,90 @@ fn phase_two_absent_or_unreadable_reservation_claim_refuses() {
     );
     assert_eq!(world.status().phase, OperationPhase::Reconciling);
     assert_eq!(world.count(), 0);
+}
+
+/// Review F1: a successor generation publishes its claim through `reserve`
+/// after this dispatcher's last claim re-read, just before its authority CAS.
+/// The older CAS must lose; a later reconcile noticing the claim is too late.
+#[test]
+fn phase_two_a_newer_reservation_retires_an_already_checked_authority_cas() {
+    let world = World::new();
+    world.pending();
+    let mut intent = world.accepted.intent.intent.clone();
+    intent.target.lifecycle_generation = 8u64.into();
+    let successor = world.journal.accept("operator", "key-b", &intent).unwrap();
+    let successor_id = successor.intent.operation_id.clone();
+    let mut adapter = world.adapter();
+    adapter.target = intent.target.clone();
+    adapter.reservation = Reservation {
+        operation_id: successor_id.clone(),
+        owner: "attempt-b".into(),
+        tenant: "tenant-a".into(),
+        generation: 9,
+        target: intent.target,
+    };
+    let memory = world.memory.clone();
+    world
+        .memory
+        .hook(Op::Put, "authority/authority.json", move || {
+            let journal = OperationJournal::new(memory, "control/").unwrap();
+            let reserved = Driver::recording(&journal, adapter)
+                .reserve(&successor, "attempt-b")
+                .unwrap();
+            assert_eq!(reserved.phase, OperationPhase::Reserved);
+        });
+    assert!(world.driver().dispatch(world.id(), OWNER, 5).is_err());
+    assert_eq!(world.count(), 1);
+    assert_eq!(
+        world.adapter().store().read().unwrap().record,
+        world.initial
+    );
+    assert!(world.status().terminal.is_none());
+    assert_eq!(
+        world
+            .journal
+            .status(&successor_id)
+            .unwrap()
+            .unwrap()
+            .status
+            .phase,
+        OperationPhase::Reserved
+    );
+}
+
+/// A claim takes effect only once the authority barrier retired every
+/// version an older generation could have read; until then reserve refuses.
+#[test]
+fn phase_two_reservation_refuses_until_authority_versions_are_retired() {
+    for (fault, error) in [
+        (Fault::Before, Some(Error::Indeterminate)),
+        (Fault::Refuse, Some(Error::Indeterminate)),
+        (Fault::After, None),
+    ] {
+        let world = World::new();
+        let before = world.adapter().store().read().unwrap();
+        world.memory.fault(Op::Put, "authority.json", fault, 0, 1);
+        let first = world.driver().reserve(&world.accepted, OWNER);
+        if let Some(error) = error {
+            assert_eq!(first, Err(error));
+            assert_eq!(world.status().phase, OperationPhase::Accepted);
+            assert!(world.memory.raw(&claim_name(&world, 8)).is_some());
+            let retried = world.driver().reserve(&world.accepted, OWNER).unwrap();
+            assert_eq!(retried.phase, OperationPhase::Reserved);
+        } else {
+            assert_eq!(first.unwrap().phase, OperationPhase::Reserved);
+        }
+        let after = world.adapter().store().read().unwrap();
+        assert_eq!(after.record, before.record);
+        assert_ne!(after.etag, before.etag);
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    world.memory.remove("authority/authority.json");
+    assert_eq!(
+        world.driver().reserve(&world.accepted, OWNER),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
 }

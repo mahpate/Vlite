@@ -20,6 +20,17 @@
 //! coordination store, and every later step re-reads it. Absent, unreadable,
 //! superseded, foreign or malformed claims refuse; the claim is a fence token
 //! for this journal only, not proof that the old writer is excluded.
+//!
+//! Review F1 linearization: a claim is a separate object, so it cannot by
+//! itself retire an authority ETag an older generation already checked.
+//! `reserve` therefore takes effect only after an authority barrier (same
+//! bytes, new ETag, conditioned on the version read) completes. An older CAS
+//! on a pre-barrier ETag then loses with `Conflict`; a CAS that won earlier is
+//! ordered before the newer reservation, whose report reads the post-barrier
+//! authority, and the older driver's reconcile refuses instead of sealing. If
+//! the barrier is missing or unproven, `reserve` refuses and the journal stays
+//! `Accepted`; a retry settles the existing claim on exact bytes and repeats
+//! the barrier.
 
 use std::collections::BTreeSet;
 
@@ -180,8 +191,9 @@ struct Safety {
     max_age_ms: u64,
 }
 
-/// Read-only observations except the one exact authority CAS. There is no ARM
-/// mutation, claim/reclaim, replacement start, or old-writer activation method.
+/// Read-only observations except the one exact authority CAS and the
+/// content-preserving authority barrier. There is no ARM mutation,
+/// claim/reclaim, replacement start, or old-writer activation method.
 trait OfflineAdapter {
     fn reservation(
         &mut self,
@@ -192,6 +204,11 @@ trait OfflineAdapter {
     fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error>;
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>;
     fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error>;
+    /// Rewrites the exact authority record unchanged under a new ETag,
+    /// conditioned on the version read, so every authority version readable
+    /// before the call loses a later CAS. Missing record: `MissingProof`; an
+    /// unproven or failed rewrite: `Indeterminate`.
+    fn retire_authority(&mut self, target: &TargetBinding) -> Result<(), Error>;
     fn compare_exchange(
         &mut self,
         target: &TargetBinding,
@@ -510,8 +527,13 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         });
         self.adapter.check_guard(&next.intent.intent.target)?;
         validate_record(&next, &next.intent.operation_id)?;
-        let execution = next.execution.as_ref().ok_or(Error::Invalid)?;
-        self.claim(&execution.reservation)?;
+        let reservation = next
+            .execution
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .reservation
+            .clone();
+        self.claim(&reservation)?;
         Ok(self.persist(&current, next)?.record.status)
     }
 
@@ -542,7 +564,14 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     }
 
     /// Create-only write. An existing object settles only on exact bytes.
-    fn claim(&self, reservation: &Reservation) -> Result<(), Error> {
+    /// The claim takes effect only once the authority barrier then retires
+    /// every authority version an older generation could have read.
+    fn claim(&mut self, reservation: &Reservation) -> Result<(), Error> {
+        self.publish_claim(reservation)?;
+        self.adapter.retire_authority(&reservation.target)
+    }
+
+    fn publish_claim(&self, reservation: &Reservation) -> Result<(), Error> {
         self.check_superseded(reservation)?;
         let name = reservation_name(&self.journal.prefix, reservation)?;
         let bytes = serde_json::to_vec(&ReservationRecord {
