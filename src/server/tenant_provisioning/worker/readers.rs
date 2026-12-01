@@ -153,13 +153,14 @@ fn blocked(error: ApiError) -> (Outcome, ApiError) {
 
 /// The gates every reader attempt shares, before any evidence is read.
 /// Returns whether this attempt already holds the claim (see
-/// [`unclaimed`]).
+/// [`unclaimed`]) and the fence it would hold once it claims: evidence
+/// bound to any other generation is refused before the claim.
 fn startable(
     objects: &Objects,
     ops: &Operations,
     loaded: &Loaded,
     attempt: &str,
-) -> Result<bool, (Outcome, ApiError)> {
+) -> Result<(bool, Fence), (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let Payload::SetReaders { fleet, .. } = &intent.payload else {
         return Err(blocked(conflict(
@@ -201,7 +202,13 @@ fn startable(
             "the worker runs only a present reader fleet; a removal is not composed here",
         )));
     }
-    Ok(journal.attempt.as_deref() == Some(attempt))
+    Ok((
+        journal.attempt.as_deref() == Some(attempt),
+        Fence {
+            attempt: attempt.to_owned(),
+            epoch: journal.claim_epoch(attempt),
+        },
+    ))
 }
 
 /// One attempt on the named reader change `operation` with the caller's
@@ -257,7 +264,7 @@ pub(super) fn run(
     now: u64,
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
-    let held = startable(objects, ops, loaded, attempt)?;
+    let (held, fence) = startable(objects, ops, loaded, attempt)?;
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
     let resolved = reader_inputs::resolve(
         loaded,
@@ -271,7 +278,7 @@ pub(super) fn run(
     })?;
     if let Some(scope) = &evidence.scope {
         scope
-            .check_reader(objects, intent, attempt, &reader, &resolved)
+            .check_reader(objects, intent, &fence, &reader, &resolved)
             .map_err(blocked)?;
     }
     let materialization = reader_inputs::Materialization::of(ops, &intent.operation_id, &resolved);
@@ -289,7 +296,7 @@ pub(super) fn run(
         error.message = format!("{}; {}", error.message, unclaimed(held));
         blocked(error)
     })?;
-    scope.check(intent, attempt).map_err(blocked)?;
+    scope.check(intent, &fence).map_err(blocked)?;
     let app = resolved.reader.resource;
     // Only its presence is checked here: the driver calls it after the
     // change, never before.
@@ -979,6 +986,63 @@ mod tests {
         );
         refused(&done, Outcome::Blocked, "reader_evidence_unproven");
         assert_eq!(state(&w, &reader.id), before);
+        assert_eq!(arm.calls(), calls);
+        assert!(adapted.borrow().is_empty());
+    }
+
+    /// F3.3: a scope collected before attempt A's first claim (generation
+    /// 1) is not A's once B took over (2) and A took back (3), though the
+    /// attempt name, the route and the scope's lease are all unchanged and
+    /// the scope was never consumed.
+    #[test]
+    fn collected_pin_scope_is_bound_to_the_claim_generation_it_preceded() {
+        use crate::server::tenant_provisioning::ActuatorStopped;
+        use aca::evidence::Completeness;
+        let (w, arm, reader) = setup();
+        let completeness = Rc::new(std::cell::Cell::new(Completeness::Partial));
+        let evidence = collected(&w, &reader, &arm, completeness.clone());
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        refused(&done, Outcome::Failed, "reader_evidence_unproven");
+        assert_eq!(w.ops.fence_now(&reader.id, ATTEMPT).epoch, 1);
+        let stopped = ActuatorStopped::proven_for_test(ATTEMPT, 1);
+        assert_eq!(
+            w.ops
+                .claim(&reader.id, "attempt-b", Some(&stopped))
+                .unwrap()
+                .epoch,
+            2
+        );
+        let stopped = ActuatorStopped::proven_for_test("attempt-b", 2);
+        assert_eq!(
+            w.ops
+                .claim(&reader.id, ATTEMPT, Some(&stopped))
+                .unwrap()
+                .epoch,
+            3
+        );
+        completeness.set(Completeness::Complete);
+        let before = state(&w, &reader.id);
+        let route = route_reader(&w, &reader.tenant);
+        let calls = arm.calls();
+        let adapted = Adapted::default();
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &adapted,
+        );
+        refused(&done, Outcome::Blocked, "reader_evidence_unproven");
+        assert_eq!(state(&w, &reader.id), before);
+        assert_eq!(route_reader(&w, &reader.tenant), route);
         assert_eq!(arm.calls(), calls);
         assert!(adapted.borrow().is_empty());
     }

@@ -30,6 +30,11 @@ pub(in crate::server::tenant_provisioning) struct Binding {
     operation: String,
     request_digest: String,
     attempt: String,
+    /// The fence generation `attempt` holds once it claims from the journal
+    /// read when the binding was built ([`Journal::claim_epoch`]). Evidence
+    /// is that claim's alone: after another owner takes over and `attempt`
+    /// takes back, the attempt name matches but this generation does not.
+    fence: u64,
     create_operation: String,
     create_request_digest: String,
     target_generation: u64,
@@ -83,13 +88,17 @@ impl Binding {
             Some(&stored.archive),
             stored.approval.as_ref(),
         )?;
-        Self::from_resolved(objects, intent, attempt, &stored, &resolved)
+        let fence = Fence {
+            attempt: attempt.to_owned(),
+            epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
+        };
+        Self::from_resolved(objects, intent, &fence, &stored, &resolved)
     }
 
     fn from_resolved(
         objects: &Objects,
         intent: &Intent,
-        attempt: &str,
+        fence: &Fence,
         stored: &archive_target::Reader,
         resolved: &reader_inputs::Resolved,
     ) -> Result<Self, ApiError> {
@@ -110,7 +119,8 @@ impl Binding {
         else {
             return Err(unproven());
         };
-        if attempt.is_empty()
+        if fence.attempt.is_empty()
+            || fence.epoch == 0
             || tenant_id != &intent.tenant_id
             || resolved.tenant_id != intent.tenant_id
             || archive.tenant_id != intent.tenant_id
@@ -125,7 +135,8 @@ impl Binding {
             tenant: intent.tenant_id.clone(),
             operation: intent.operation_id.clone(),
             request_digest: intent.request_digest.clone(),
-            attempt: attempt.to_owned(),
+            attempt: fence.attempt.clone(),
+            fence: fence.epoch,
             create_operation: stored.create_operation.clone(),
             create_request_digest: stored.create_request_digest.clone(),
             target_generation: stored.target_generation,
@@ -141,11 +152,12 @@ impl Binding {
         })
     }
 
-    fn check(&self, intent: &Intent, attempt: &str) -> Result<(), ApiError> {
+    fn check(&self, intent: &Intent, fence: &Fence) -> Result<(), ApiError> {
         if self.tenant != intent.tenant_id
             || self.operation != intent.operation_id
             || self.request_digest != intent.request_digest
-            || self.attempt != attempt
+            || self.attempt != fence.attempt
+            || self.fence != fence.epoch
         {
             return Err(unproven());
         }
@@ -552,12 +564,12 @@ impl PinScope {
         &self,
         objects: &Objects,
         intent: &Intent,
-        attempt: &str,
+        fence: &Fence,
         stored: &archive_target::Reader,
         resolved: &reader_inputs::Resolved,
     ) -> Result<(), ApiError> {
         if self.collected.is_some() {
-            let binding = Binding::from_resolved(objects, intent, attempt, stored, resolved)?;
+            let binding = Binding::from_resolved(objects, intent, fence, stored, resolved)?;
             self.check_binding(&binding)?;
         }
         Ok(())
@@ -579,11 +591,11 @@ impl PinScope {
     pub(in crate::server::tenant_provisioning) fn check(
         &self,
         intent: &Intent,
-        attempt: &str,
+        fence: &Fence,
     ) -> Result<(), ApiError> {
         if let Some(proof) = &self.collected {
             proof.lease.check()?;
-            proof.binding.check(intent, attempt)?;
+            proof.binding.check(intent, fence)?;
         }
         Ok(())
     }
@@ -628,11 +640,11 @@ impl FleetObservation {
         &self,
         scope: &PinScope,
         intent: &Intent,
-        attempt: &str,
+        fence: &Fence,
     ) -> Result<(), ApiError> {
         match (&self.collected, &scope.collected) {
             (Some(fleet), Some(scope)) => {
-                fleet.binding.check(intent, attempt)?;
+                fleet.binding.check(intent, fence)?;
                 if fleet.binding != scope.binding
                     || fleet.permission_subject != scope.subject
                     || fleet.consumed.replace(true)

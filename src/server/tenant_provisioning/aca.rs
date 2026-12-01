@@ -3158,7 +3158,7 @@ impl Driver<'_> {
                     return Err(routing_unqualified());
                 }
                 let scope = scope.ok_or_else(pin_scope_unproven)?;
-                scope.check(self.intent, &self.fence.attempt)?;
+                scope.check(self.intent, &self.fence)?;
                 scope.check_route(
                     snapshot
                         .record_for(&self.intent.tenant_id)
@@ -3237,7 +3237,7 @@ impl Driver<'_> {
                     }
                 };
                 if let Some(observed) = observed {
-                    observed.check(scope, self.intent, &self.fence.attempt)?;
+                    observed.check(scope, self.intent, &self.fence)?;
                 }
                 self.eligible(
                     objects,
@@ -3259,7 +3259,7 @@ impl Driver<'_> {
                     (plan.endpoint.as_deref(), Some(&proof)),
                     now,
                     || {
-                        scope.check(self.intent, &self.fence.attempt)?;
+                        scope.check(self.intent, &self.fence)?;
                         if let Some(observed) = observed {
                             observed.current()?;
                         }
@@ -3628,7 +3628,7 @@ impl Driver<'_> {
             ));
         }
         let scope = scope.ok_or_else(pin_scope_unproven)?;
-        scope.check(self.intent, &self.fence.attempt)?;
+        scope.check(self.intent, &self.fence)?;
         scope.check_route(
             snapshot
                 .record_for(&self.intent.tenant_id)

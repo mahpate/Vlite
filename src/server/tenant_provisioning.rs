@@ -347,6 +347,19 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+impl Journal {
+    /// The fence generation `attempt` holds once it claims from this
+    /// journal: the current one if it already owns it, else one above
+    /// (whether the claim is free or a proven takeover).
+    pub(super) fn claim_epoch(&self, attempt: &str) -> u64 {
+        if self.attempt.as_deref() == Some(attempt) {
+            self.fence
+        } else {
+            self.fence + 1
+        }
+    }
+}
+
 /// The owner and fence generation an actuator claimed an operation at.
 /// Fenced journal mutations present it; once another attempt takes over,
 /// it is stale and every one of them is refused `actuator_fence_stale`.
@@ -1033,7 +1046,7 @@ impl Operations {
             epoch,
         };
         self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
-            Some(owner) if owner == attempt => Ok((None, fence(journal.fence))),
+            Some(owner) if owner == attempt => Ok((None, fence(journal.claim_epoch(attempt)))),
             Some(owner)
                 if prior
                     .is_none_or(|proof| proof.attempt != owner || proof.fence != journal.fence) =>
@@ -1041,7 +1054,7 @@ impl Operations {
                 Err(fence_unproven())
             }
             _ => {
-                let epoch = journal.fence + 1;
+                let epoch = journal.claim_epoch(attempt);
                 let mut next = journal.clone();
                 next.attempt = Some(attempt.to_owned());
                 next.fence = epoch;

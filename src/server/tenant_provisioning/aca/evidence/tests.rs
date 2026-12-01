@@ -94,6 +94,7 @@ pub(super) fn binding() -> Binding {
         operation: "1".repeat(32),
         request_digest: "2".repeat(64),
         attempt: "attempt-1".into(),
+        fence: 1,
         create_operation: "6".repeat(32),
         create_request_digest: "7".repeat(64),
         target_generation: 1,
@@ -431,6 +432,7 @@ fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
         |b| b.operation = "4".repeat(32),
         |b| b.request_digest = "5".repeat(64),
         |b| b.attempt = "attempt-2".into(),
+        |b| b.fence += 1,
         |b| b.target_generation += 1,
         |b| b.create_operation = "8".repeat(32),
         |b| b.create_request_digest = "9".repeat(64),
@@ -446,16 +448,38 @@ fn proofs_are_bound_not_substitutable_and_observations_are_single_use() {
         edit(&mut other);
         assert!(scope.check_binding(&other).is_err());
     }
+    let fence = |attempt: &str, epoch| Fence {
+        attempt: attempt.into(),
+        epoch,
+    };
     let fleet = observe(&scope).unwrap();
-    assert!(fleet.check(&scope, &intent(), "attempt-2").is_err());
-    assert!(scope.check(&intent(), "attempt-2").is_err());
-    fleet.check(&scope, &intent(), "attempt-1").unwrap();
-    assert!(fleet.check(&scope, &intent(), "attempt-1").is_err());
+    assert!(
+        fleet
+            .check(&scope, &intent(), &fence("attempt-2", 1))
+            .is_err()
+    );
+    assert!(scope.check(&intent(), &fence("attempt-2", 1)).is_err());
+    // The same attempt name at a later claim generation (it lost the
+    // claim and took it back) is not the claim the evidence preceded.
+    assert!(
+        fleet
+            .check(&scope, &intent(), &fence("attempt-1", 3))
+            .is_err()
+    );
+    assert!(scope.check(&intent(), &fence("attempt-1", 3)).is_err());
+    fleet
+        .check(&scope, &intent(), &fence("attempt-1", 1))
+        .unwrap();
+    assert!(
+        fleet
+            .check(&scope, &intent(), &fence("attempt-1", 1))
+            .is_err()
+    );
     assert!(scope.check_pin_recovery().is_err());
     assert!(
         observe(&scope)
             .unwrap()
-            .check(&PinScope::for_test(), &intent(), "attempt-1")
+            .check(&PinScope::for_test(), &intent(), &fence("attempt-1", 1))
             .is_err()
     );
     assert!(
