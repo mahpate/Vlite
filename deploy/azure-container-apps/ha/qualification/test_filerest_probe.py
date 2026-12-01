@@ -95,6 +95,9 @@ class FakeFileREST(BaseHTTPRequestHandler):
                     self.reply(201)
                 return
             if query.get("comp") == ["rename"]:
+                if server.deny_rename:
+                    self.reply(403, error="AuthorizationPermissionMismatch")
+                    return
                 source_url = urlsplit(headers.get("x-ms-file-rename-source", ""))
                 source = unquote(source_url.path)
                 if (source_url.scheme != "https"
@@ -152,6 +155,7 @@ class HarnessTests(unittest.TestCase):
         self.server.corrupt_reconciliation = False
         self.server.leak_partial = False
         self.server.allow_replace = False
+        self.server.deny_rename = False
         self.server.drop_ack = False
         self.server.drop_without_commit = False
         self.server.missing_error = "ResourceNotFound"
@@ -238,7 +242,42 @@ class HarnessTests(unittest.TestCase):
         with patch.object(self.client, "rename", side_effect=probe.TransportFailure(500)):
             with self.assertRaisesRegex(probe.ProbeFailure, "unexpected_http_status"):
                 self.harness.probe_f()
-        self.assertFalse(any(call[0] == "GET" for call in self.server.calls))
+        self.assertEqual([call[1] for call in self.server.calls if call[0] == "GET"],
+                         ["/testshare/" + self.harness.path("f.stage")] * 2)
+
+    def test_owner_denial_is_evidence_not_a_collision_or_a_retry(self):
+        self.server.deny_rename = True
+        with self.assertRaisesRegex(probe.ProbeFailure, "unexpected_http_status"):
+            self.harness.run()
+        record = self.records[-1]
+        self.assertEqual((record["probe"], record["outcome"]), ("b", "failed"))
+        request, = record["requests"]
+        self.assertEqual((request["query"], request["status"], request["service_error"],
+                          request["api_version"]),
+                         ("comp=rename", 403, "AuthorizationPermissionMismatch", probe.VERSION))
+
+    def test_corrupt_contender_is_not_renamed_after_range_acks(self):
+        self.client.create_directory(self.harness.root)
+        self.server.corrupt_reads = True
+        with self.assertRaisesRegex(probe.ProbeFailure, "content_mismatch"):
+            self.harness.probe_d()
+        self.assertFalse(any(call[2].get("comp") == ["rename"] for call in self.server.calls))
+
+    def test_replace_capable_operations_never_target_final_names(self):
+        final = self.harness.path("b.final")
+        with self.assertRaisesRegex(probe.ProbeFailure, "stage_path_required"):
+            self.client.create(final, 1)
+        with self.assertRaisesRegex(probe.ProbeFailure, "stage_path_required"):
+            self.client.upload_range(final, 0, b"x")
+        self.assertEqual(self.server.calls, [])
+
+    def test_create_preserves_an_occupied_staging_name(self):
+        self.client.create_directory(self.harness.root)
+        stage = self.harness.path("taken.stage")
+        self.harness.stage(stage, b"existing bytes")
+        with self.assertRaisesRegex(probe.ProbeFailure, "unexpected_http_status"):
+            self.client.create(stage, 1)
+        self.assertEqual(self.client.get(stage), b"existing bytes")
 
     def test_unexpected_status_stops_without_retry(self):
         for status in (202, 302, 401, 403, 429, 500):
@@ -311,7 +350,7 @@ class HarnessTests(unittest.TestCase):
         self.server.missing_error = "ParentNotFound"
         with self.assertRaisesRegex(probe.ProbeFailure, "unexpected_service_error"):
             self.harness.run()
-        self.assertEqual(self.records[-1]["probe"], "b")
+        self.assertEqual(self.records[-1]["probe"], "a")
 
     def test_paths_and_rename_sources_cannot_escape_prefix(self):
         for path in ("outside", "qualification-other/file", "qualification",

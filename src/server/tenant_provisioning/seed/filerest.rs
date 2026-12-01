@@ -1,5 +1,6 @@
 //! Offline FileREST installation protocol. No production transport is installed:
 //! claim admission is not a storage fence, and a FileREST read is not an SMB mount check.
+//! A receipt reconciles content, not the identity of the winner or proof of no overwrite.
 use super::*;
 use reqwest::blocking::Request;
 use reqwest::{Method, Url};
@@ -169,7 +170,7 @@ pub(in super::super) fn install(
         key.as_ref(),
         Some((MAX_BYTES, unverified)),
     )?;
-    if receipt.seed() != recorded {
+    if receipt.seed() != recorded || bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
         return Err(unverified());
     }
     let current = || {
@@ -198,6 +199,23 @@ pub(in super::super) fn install(
         ),
         destructive: false,
     };
+    let stage_action = Action {
+        resource: stage.clone(),
+        operation: "stage_seed_filerest_v1".into(),
+        ..action.clone()
+    };
+    let occupied = || {
+        conflict(
+            "seed_install_conflict",
+            "a file already occupies the install path; preserve it without replacing or adopting it",
+        )
+    };
+    let unauthorized = || {
+        conflict(
+            "seed_rename_unauthorized",
+            "FileREST rename authorization is not established; no retry or credential fallback",
+        )
+    };
     let read = |url: &str| {
         current()?;
         let reply = files
@@ -207,70 +225,114 @@ pub(in super::super) fn install(
             200 if reply.bytes == bytes => Ok(true),
             200 => Err(conflict(
                 "seed_install_conflict",
-                "the remote file differs from the verified seed and was not changed",
+                "the remote file differs from the verified seed; no corrective write is allowed",
             )),
             404 if reply.error_code.as_deref() == Some("ResourceNotFound") => Ok(false),
             _ => Err(unknown()),
         }
     };
-    let put = |url: &str, headers: &[(&str, &str)], body: &[u8], expected| {
+    let put = |url: &str, headers: &[(&str, &str)], body: &[u8]| {
         let mut r = request(Method::PUT, url, headers)?;
         *r.body_mut() = Some(body.to_vec().into());
         current()?;
-        if files.send(r, MAX_BYTES).map_err(|_| unknown())?.status != expected {
-            return Err(unknown());
-        }
-        Ok(())
+        files.send(r, MAX_BYTES).map_err(|_| unknown())
     };
     current()?;
-    let decision = ops.record(operation, attempt, &action)?;
-    let sequence = match decision {
-        Decision::Dispatch(seq) => {
-            if !read(&target)? {
-                // Create File alone can truncate. A fresh directory (201 only)
-                // reserves the staging namespace; never reopen it on replay.
-                put(&format!("{dir}?restype=directory"), &[], &[], 201)?;
-                put(
-                    &stage,
-                    &[
-                        ("x-ms-type", "file"),
-                        ("x-ms-content-length", &bytes.len().to_string()),
-                        ("x-ms-file-permission", "inherit"),
-                        ("x-ms-file-attributes", "None"),
-                        ("x-ms-file-creation-time", "now"),
-                        ("x-ms-file-last-write-time", "now"),
-                    ],
-                    &[],
-                    201,
-                )?;
-                // The seed receipt's MAX_BYTES bound is below FileREST's 4 MiB range limit.
-                put(
-                    &format!("{stage}?comp=range"),
-                    &[
-                        ("x-ms-write", "update"),
-                        ("x-ms-range", &format!("bytes=0-{}", bytes.len() - 1)),
-                    ],
-                    &bytes,
-                    201,
-                )?;
-                if !read(&stage)? {
-                    return Err(unknown());
-                }
-                put(
-                    &format!("{target}?comp=rename"),
-                    &[
-                        ("x-ms-file-rename-source", &stage),
-                        ("x-ms-file-rename-replace-if-exists", "false"),
-                    ],
-                    &[],
-                    200,
-                )?;
-            }
-            seq
+    let journal = ops.journal(operation)?;
+    let rename = journal.steps.iter().find(|step| step.action == action);
+    let sequence = if let Some(step) = rename {
+        // Also refuses legacy single-step installs: no record that the stage was verified.
+        if !journal.steps.iter().any(|s| {
+            s.action == stage_action && s.sequence < step.sequence
+                && matches!(&s.outcome, StepOutcome::Settled { observed } if observed == &receipt.database_digest)
+        }) {
+            return Err(unknown());
         }
-        Decision::Reconcile(seq) | Decision::Settled(seq) => seq,
+        if let StepOutcome::Settled { observed } = &step.outcome {
+            match observed.as_str() {
+                "rename_unauthorized" => return Err(unauthorized()),
+                "destination_exists" => return Err(occupied()),
+                digest if digest == receipt.database_digest => (),
+                _ => return Err(unknown()),
+            }
+        }
+        step.sequence
+    } else {
+        // Only this fresh dispatch may progress from stage verification to rename.
+        let Decision::Dispatch(seq) = ops.record(operation, attempt, &stage_action)? else {
+            return Err(unknown());
+        };
+        if read(&target)? {
+            return Err(occupied());
+        }
+        let stage_put = |url: &str, headers: &[(&str, &str)], body: &[u8]| match put(
+            url, headers, body,
+        )?
+        .status
+        {
+            201 => Ok(()),
+            _ => Err(unknown()),
+        };
+        // Create File replaces. Use it only inside a newly acknowledged directory;
+        // exclusive access to that namespace is unqualified, not inferred from a 201.
+        stage_put(&format!("{dir}?restype=directory"), &[], &[])?;
+        if read(&stage)? {
+            return Err(occupied());
+        }
+        stage_put(
+            &stage,
+            &[
+                ("x-ms-type", "file"),
+                ("x-ms-content-length", &bytes.len().to_string()),
+                ("x-ms-file-permission", "inherit"),
+                ("x-ms-file-attributes", "None"),
+                ("x-ms-file-creation-time", "now"),
+                ("x-ms-file-last-write-time", "now"),
+            ],
+            &[],
+        )?;
+        // Put Range updates visible bytes in place. Neither allocation nor a 201
+        // proves a complete image; GET the entire stage before reserving a rename.
+        stage_put(
+            &format!("{stage}?comp=range"),
+            &[
+                ("x-ms-write", "update"),
+                ("x-ms-range", &format!("bytes=0-{}", bytes.len() - 1)),
+            ],
+            &bytes,
+        )?;
+        if !read(&stage)? {
+            return Err(unknown());
+        }
+        current()?;
+        ops.settle(operation, attempt, seq, &receipt.database_digest)?;
+        let Decision::Dispatch(seq) = ops.record(operation, attempt, &action)? else {
+            return Err(unknown());
+        };
+        let reply = put(
+            &format!("{target}?comp=rename"),
+            &[
+                ("x-ms-file-rename-source", &stage),
+                ("x-ms-file-rename-replace-if-exists", "false"),
+            ],
+            &[],
+        )?;
+        match (reply.status, reply.error_code.as_deref()) {
+            (200, _) => (),
+            // Backup intent is not proof of permission (Rename documents an owner restriction).
+            (401 | 403, _) => {
+                ops.settle(operation, attempt, seq, "rename_unauthorized")?;
+                return Err(unauthorized());
+            }
+            (409, Some("ResourceAlreadyExists")) => {
+                ops.settle(operation, attempt, seq, "destination_exists")?;
+                return Err(occupied());
+            }
+            _ => return Err(unknown()),
+        }
+        seq
     };
-    if !read(&target)? {
+    if !read(&target)? || read(&stage)? {
         return Err(unknown());
     }
     current()?;

@@ -16,6 +16,8 @@ validates the storage account hostname.
 Probe f simulates losing an acknowledgement at the application boundary; it
 also reconciles an actual transport failure, without retrying the rename.
 These bounded observations do not prove absence of all possible interleavings.
+Rename's documented owner restriction is unresolved for share-scoped OAuth.
+Neither backup intent nor a passing REST observation qualifies an SMB handoff.
 """
 
 import argparse
@@ -166,6 +168,7 @@ class Client:
         evidence = {
             "method": method, "path": path, "query": query,
             "client_request_id": client_id, "request_id": None, "status": None,
+            "api_version": VERSION, "service_error": None,
         }
         connection = self._connection_factory(self.target.host, timeout=30)
         try:
@@ -176,9 +179,10 @@ class Client:
             server_id = response.getheader("x-ms-request-id", "")
             if re.fullmatch(r"[0-9a-fA-F-]{36}", server_id):
                 evidence["request_id"] = server_id
-            result = Response(response.status, response.read(),
-                              response.getheader("x-ms-error-code", ""))
-            return result
+            code = response.getheader("x-ms-error-code", "")
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,127}", code):
+                evidence["service_error"] = code
+            return Response(response.status, response.read(), code)
         except (OSError, http.client.HTTPException):
             evidence["transport_error"] = True
             raise TransportFailure(evidence["status"]) from None
@@ -198,6 +202,9 @@ class Client:
         self.expect(self.request("PUT", path, query="restype=directory"), 201)
 
     def create(self, path, size):
+        require(path.endswith(".stage"), "stage_path_required")
+        # Refuse visible occupants; this GET is not an exclusive-create condition.
+        self.absent(path)
         self.expect(self.request("PUT", path, headers={
             "x-ms-type": "file",
             "x-ms-content-length": str(size),
@@ -209,15 +216,11 @@ class Client:
 
     def upload_range(self, path, offset, data):
         require(0 < len(data) <= MAX_RANGE and offset >= 0, "invalid_range")
+        require(path.endswith(".stage"), "stage_path_required")
         self.expect(self.request("PUT", path, query="comp=range", headers={
             "x-ms-write": "update",
             "x-ms-range": "bytes={}-{}".format(offset, offset + len(data) - 1),
         }, body=data), 201)
-
-    def stage(self, path, data):
-        self.create(path, len(data))
-        for offset in range(0, len(data), MAX_RANGE):
-            self.upload_range(path, offset, data[offset:offset + MAX_RANGE])
 
     def get(self, path):
         return self.expect(self.request("GET", path), 200)
@@ -255,10 +258,15 @@ class Harness:
                 "content_mismatch")
         return sha256(observed)
 
+    def stage(self, path, data):
+        self.client.create(path, len(data))
+        for offset in range(0, len(data), MAX_RANGE):
+            self.client.upload_range(path, offset, data[offset:offset + MAX_RANGE])
+        return self.verify(path, data)
+
     def probe_a(self):
         self.client.create_directory(self.root)
-        self.client.stage(self.path("a.stage"), self.data)
-        return {"sha256": self.verify(self.path("a.stage"), self.data),
+        return {"sha256": self.stage(self.path("a.stage"), self.data),
                 "bytes": len(self.data), "range_limit": MAX_RANGE}
 
     def probe_b(self):
@@ -269,7 +277,7 @@ class Harness:
 
     def probe_c(self):
         source = self.path("c.stage")
-        self.client.stage(source, b"must-not-replace-destination")
+        self.stage(source, b"must-not-replace-destination")
         before = self.verify(self.path("b.final"), self.data)
         self.client.expect(self.client.rename(source, self.path("b.final")),
                            409, "ResourceAlreadyExists")
@@ -283,7 +291,7 @@ class Harness:
         contents = [b"first-contender", b"second-contender"]
         destination = self.path("d.final")
         for source, data in zip(sources, contents):
-            self.client.stage(source, data)
+            self.stage(source, data)
         barrier = threading.Barrier(2)
 
         def contender(source):
@@ -318,7 +326,7 @@ class Harness:
     def probe_f(self):
         source, final = self.path("f.stage"), self.path("f.final")
         data = b"exact-path-unknown-outcome-reconciliation"
-        self.client.stage(source, data)
+        self.stage(source, data)
         mode = "simulated_lost_application_acknowledgement"
         try:
             response = self.client.rename(source, final)

@@ -74,14 +74,23 @@ fn lost_rename_ack_reconciles_exact_target_without_a_second_write() {
             let step = w.ops.journal(w.op()).unwrap().steps.pop().unwrap();
             assert_eq!(
                 step.action.resource,
-                format!("https://seedaccount.file.core.windows.net{final_path}")
+                format!(
+                    "https://seedaccount.file.core.windows.net{}",
+                    match step.action.operation.as_str() {
+                        "stage_seed_filerest_v1" => &stage,
+                        "install_seed_filerest_v1" => final_path,
+                        op => panic!("unexpected action {op}"),
+                    }
+                )
             );
             if r.method() == reqwest::Method::GET {
                 assert!(query.is_none());
-                if path == stage || (path == final_path && published.get()) {
+                assert!(path == stage || path == final_path);
+                if (path == stage && !published.get() && writes.borrow().len() >= 3)
+                    || (path == final_path && published.get())
+                {
                     return Ok(reply(200, bytes.clone()));
                 }
-                assert_eq!(path, final_path);
                 return Ok(reply(404, vec![]));
             }
             assert_eq!(r.method(), reqwest::Method::PUT);
@@ -149,6 +158,94 @@ fn lost_rename_ack_reconciles_exact_target_without_a_second_write() {
                 (stage, Some("comp=range".into())),
                 (final_path.into(), Some("comp=rename".into()))
             ]
+        );
+    }
+}
+
+#[test]
+fn mutation_acks_and_matching_competitors_cannot_substitute_for_observing_the_move() {
+    let conflict = "seed_install_conflict";
+    let unknown = "seed_install_unconfirmed";
+    let denied = "seed_rename_unauthorized";
+    for (fault, first, resumed) in [
+        ("occupied", conflict, unknown),
+        ("occupied_stage", conflict, unknown),
+        ("partial_stage", conflict, unknown),
+        ("forbidden", denied, denied),
+        ("collision", conflict, conflict),
+        ("wrong_final", conflict, conflict),
+        ("source_remains", unknown, unknown),
+        ("source_404_parent", unknown, unknown),
+    ] {
+        let (w, _) = setup(profile());
+        let bytes = std::fs::read(files(w.dir.path(), w.op()).0).unwrap();
+        let rename = Cell::new(false);
+        let allocated = Cell::new(false);
+        let replay = Cell::new(false);
+        let service = Recording(|r: Request| {
+            let stage = r.url().path().ends_with("/seed.vlite");
+            let target = r.url().path() == "/tenant-data/vectors.vlite";
+            if r.method() == reqwest::Method::GET {
+                assert!(stage || target);
+                let present = if target {
+                    fault == "occupied" || rename.get() || replay.get()
+                } else {
+                    fault == "occupied_stage"
+                        || allocated.get()
+                            && (!rename.get() && !replay.get() || fault == "source_remains")
+                };
+                if !present {
+                    if stage && rename.get() && fault == "source_404_parent" {
+                        return Ok(Reply {
+                            error_code: Some("ParentNotFound".into()),
+                            ..reply(404, vec![])
+                        });
+                    }
+                    return Ok(reply(404, vec![]));
+                }
+                // Same length, not the verified image: allocation or a partial range
+                // (or a foreign final) must not pass even after a successful PUT.
+                let mut observed = bytes.clone();
+                if stage && fault == "partial_stage" || target && fault == "wrong_final" {
+                    *observed.last_mut().unwrap() ^= 1;
+                }
+                return Ok(reply(200, observed));
+            }
+            assert!(!replay.get(), "mutating replay after {fault}");
+            match r.url().query() {
+                Some("restype=directory") => assert!(!stage && !target),
+                None => assert!(stage && fault != "occupied_stage" && !allocated.replace(true)),
+                Some("comp=range") => assert!(stage && allocated.get()),
+                Some("comp=rename") => {
+                    assert!(target && !rename.replace(true));
+                    assert_eq!(r.headers()["x-ms-file-rename-replace-if-exists"], "false");
+                    return Ok(match fault {
+                        "forbidden" => reply(403, vec![]),
+                        "collision" => Reply {
+                            error_code: Some("ResourceAlreadyExists".into()),
+                            ..reply(409, vec![])
+                        },
+                        _ => reply(200, vec![]),
+                    });
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            Ok(reply(201, vec![]))
+        });
+        assert_eq!(
+            run(&w, ATTEMPT, &service).unwrap_err().code,
+            first,
+            "{fault}"
+        );
+        assert_eq!(
+            rename.get(),
+            !matches!(fault, "occupied" | "occupied_stage" | "partial_stage")
+        );
+        replay.set(true);
+        assert_eq!(
+            run(&w, ATTEMPT, &service).unwrap_err().code,
+            resumed,
+            "{fault}"
         );
     }
 }
