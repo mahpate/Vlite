@@ -783,6 +783,13 @@ fn phase_two_generation_overflow_and_missing_reservation_proof_refuse() {
     assert!(driver.reserve(&world.accepted, OWNER).is_err());
     assert_eq!(world.status().phase, OperationPhase::Accepted);
     assert_eq!(world.count(), 0);
+    assert!(
+        !world
+            .memory
+            .names()
+            .iter()
+            .any(|name| name.contains("failover-reservations"))
+    );
 }
 
 #[test]
@@ -953,5 +960,220 @@ fn phase_two_epoch_overflow_refuses_without_a_candidate_or_dispatch() {
         Err(Error::Invalid)
     );
     assert_eq!(world.status().phase, OperationPhase::Acknowledged);
+    assert_eq!(world.count(), 0);
+}
+
+fn claim_name(world: &World, generation: u64) -> String {
+    let mut reservation = world.adapter().reservation;
+    reservation.generation = generation;
+    reservation_name("control/", &reservation).unwrap()
+}
+
+fn claim_bytes(reservation: &Reservation) -> Vec<u8> {
+    serde_json::to_vec(&ReservationRecord {
+        schema: RESERVATION_SCHEMA.into(),
+        reservation: reservation.clone(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn phase_two_reservation_is_a_create_only_claim_in_the_coordination_store() {
+    let world = World::new();
+    world.ready();
+    let name = claim_name(&world, 8);
+    assert!(name.starts_with("control/failover-reservations/"));
+    assert!(name.ends_with("/00000000000000000008.json"));
+    assert_eq!(
+        world.memory.raw(&name).unwrap(),
+        claim_bytes(&world.adapter().reservation)
+    );
+
+    let world = World::new();
+    let mut foreign = world.adapter().reservation;
+    foreign.operation_id = "other-operation".into();
+    foreign.owner = "attempt-b".into();
+    let name = claim_name(&world, 8);
+    world.memory.set_raw(&name, &claim_bytes(&foreign));
+    assert_eq!(
+        world.driver().reserve(&world.accepted, OWNER),
+        Err(Error::Conflict)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
+    assert_eq!(world.memory.raw(&name).unwrap(), claim_bytes(&foreign));
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_reservation_claim_replay_is_idempotent_only_for_identical_bytes() {
+    let world = World::new();
+    world
+        .memory
+        .fault(Op::Put, "failover-reservations", Fault::After, 0, 1);
+    assert_eq!(
+        world
+            .driver()
+            .reserve(&world.accepted, OWNER)
+            .unwrap()
+            .phase,
+        OperationPhase::Reserved
+    );
+
+    let world = World::new();
+    world
+        .memory
+        .fault(Op::Put, "failover-reservations", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().reserve(&world.accepted, OWNER),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
+
+    let world = World::new();
+    world
+        .memory
+        .fault(Op::Put, "failover-reservations", Fault::Refuse, 0, 1);
+    assert_eq!(
+        world.driver().reserve(&world.accepted, OWNER),
+        Err(Error::Journal(OperationError::Unavailable))
+    );
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
+}
+
+#[test]
+fn phase_two_superseded_or_tampered_generation_refuses_every_step() {
+    let world = World::new();
+    world.pending();
+    let newer = claim_name(&world, 9);
+    let mut successor = world.adapter().reservation;
+    successor.generation = 9;
+    successor.owner = "attempt-b".into();
+    world.memory.set_raw(&newer, &claim_bytes(&successor));
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(world.status().phase, OperationPhase::TransferPending);
+    assert_eq!(world.count(), 0);
+
+    let world = World::new();
+    world.driver().reserve(&world.accepted, OWNER).unwrap();
+    let mut tampered = world.adapter().reservation;
+    tampered.generation = 7;
+    world
+        .memory
+        .set_raw(&claim_name(&world, 8), &claim_bytes(&tampered));
+    assert_eq!(
+        world.driver().publish_report(world.id(), OWNER, 2),
+        Err(Error::Generation)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reserved);
+
+    let world = World::new();
+    let newer = claim_name(&world, 9);
+    world.memory.set_raw(&newer, b"{}");
+    assert_eq!(
+        world.driver().reserve(&world.accepted, OWNER),
+        Err(Error::Stale)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Accepted);
+    assert!(world.memory.raw(&claim_name(&world, 8)).is_none());
+
+    let world = World::new();
+    world.driver().reserve(&world.accepted, OWNER).unwrap();
+    let directory = claim_name(&world, 8).replace("00000000000000000008.json", "");
+    world
+        .memory
+        .set_raw(&format!("{directory}unexpected.json"), b"{}");
+    assert_eq!(
+        world.driver().publish_report(world.id(), OWNER, 2),
+        Err(Error::Invalid)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reserved);
+}
+
+#[test]
+fn phase_two_reservation_binding_mismatch_refuses_report_and_dispatch() {
+    for tamper in [
+        |r: &mut Reservation| r.owner = "attempt-b".into(),
+        |r: &mut Reservation| r.tenant = "tenant-b".into(),
+        |r: &mut Reservation| r.operation_id = "other-operation".into(),
+        |r: &mut Reservation| r.target.app_resource_id.push('x'),
+    ] {
+        let world = World::new();
+        world.pending();
+        let mut foreign = world.adapter().reservation;
+        tamper(&mut foreign);
+        world
+            .memory
+            .set_raw(&claim_name(&world, 8), &claim_bytes(&foreign));
+        assert_eq!(
+            world.driver().dispatch(world.id(), OWNER, 5),
+            Err(Error::Binding)
+        );
+        assert_eq!(world.status().phase, OperationPhase::TransferPending);
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    world.pending();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&world.memory.raw(&claim_name(&world, 8)).unwrap()).unwrap();
+    record["schema"] = "vlite.failover-reservation/0".into();
+    world.memory.set_raw(
+        &claim_name(&world, 8),
+        &serde_json::to_vec(&record).unwrap(),
+    );
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Invalid)
+    );
+    assert_eq!(world.count(), 0);
+}
+
+#[test]
+fn phase_two_absent_or_unreadable_reservation_claim_refuses() {
+    let world = World::new();
+    world.pending();
+    world.memory.remove(&claim_name(&world, 8));
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.status().phase, OperationPhase::TransferPending);
+    assert_eq!(world.count(), 0);
+
+    for (op, fault, error) in [
+        (Op::Get, Fault::Before, Error::Indeterminate),
+        (
+            Op::Get,
+            Fault::Refuse,
+            Error::Journal(OperationError::Unavailable),
+        ),
+        (Op::List, Fault::Before, Error::Indeterminate),
+        (
+            Op::List,
+            Fault::Refuse,
+            Error::Journal(OperationError::Unavailable),
+        ),
+    ] {
+        let world = World::new();
+        world.pending();
+        world.memory.fault(op, "failover-reservations", fault, 0, 1);
+        assert_eq!(world.driver().dispatch(world.id(), OWNER, 5), Err(error));
+        assert_eq!(world.status().phase, OperationPhase::TransferPending);
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Get, "failover-reservations", Fault::Before, 1, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
     assert_eq!(world.count(), 0);
 }

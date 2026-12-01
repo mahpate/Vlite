@@ -14,6 +14,12 @@
 //! seam is private and its only implementation/driver constructor are test-only.
 //! There is no production actuator, host, permission source or lifecycle adapter.
 //! Production guards, CLI, routes and qualification gates are unchanged.
+//!
+//! OD-002 option A (2): `reserve` also writes a create-only reservation claim
+//! (`failover-reservations/<target scope>/<generation>.json`) in the same Blob
+//! coordination store, and every later step re-reads it. Absent, unreadable,
+//! superseded, foreign or malformed claims refuse; the claim is a fence token
+//! for this journal only, not proof that the old writer is excluded.
 
 use std::collections::BTreeSet;
 
@@ -45,6 +51,40 @@ struct Reservation {
     tenant: String,
     generation: u64,
     target: TargetBinding,
+}
+
+const RESERVATION_SCHEMA: &str = "vlite.failover-reservation/1";
+const RESERVATION_SUFFIX: &str = ".json";
+
+/// Create-only claim beside the journal. Its name embeds the fence generation,
+/// so a successor generation in the same target directory supersedes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReservationRecord {
+    schema: String,
+    reservation: Reservation,
+}
+
+fn reservation_directory(prefix: &str, reservation: &Reservation) -> Result<String, Error> {
+    let target = &reservation.target;
+    let scope = digest(&(
+        "vlite.failover-reservation-scope/1",
+        &target.installation_id,
+        &target.scope_id,
+        &target.lineage,
+        &target.target_id,
+        &target.authority_store_id,
+        &target.authority_prefix,
+    ))?;
+    Ok(format!("{prefix}failover-reservations/{scope}/"))
+}
+
+fn reservation_name(prefix: &str, reservation: &Reservation) -> Result<String, Error> {
+    Ok(format!(
+        "{}{:020}{RESERVATION_SUFFIX}",
+        reservation_directory(prefix, reservation)?,
+        reservation.generation
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,11 +509,101 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             terminal_digest: None,
         });
         self.adapter.check_guard(&next.intent.intent.target)?;
+        validate_record(&next, &next.intent.operation_id)?;
+        let execution = next.execution.as_ref().ok_or(Error::Invalid)?;
+        self.claim(&execution.reservation)?;
         Ok(self.persist(&current, next)?.record.status)
+    }
+
+    /// Fails closed unless every claim in the target directory parses and
+    /// none is newer than `reservation`.
+    fn check_superseded(&self, reservation: &Reservation) -> Result<(), Error> {
+        let directory = reservation_directory(&self.journal.prefix, reservation)?;
+        let names = self
+            .journal
+            .store
+            .list(&directory)
+            .map_err(|error| match error {
+                StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
+                _ => Error::Journal(OperationError::Unavailable),
+            })?;
+        for name in names {
+            let generation = name
+                .strip_prefix(&directory)
+                .and_then(|rest| rest.strip_suffix(RESERVATION_SUFFIX))
+                .filter(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .ok_or(Error::Invalid)?;
+            if generation > reservation.generation {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
+
+    /// Create-only write. An existing object settles only on exact bytes.
+    fn claim(&self, reservation: &Reservation) -> Result<(), Error> {
+        self.check_superseded(reservation)?;
+        let name = reservation_name(&self.journal.prefix, reservation)?;
+        let bytes = serde_json::to_vec(&ReservationRecord {
+            schema: RESERVATION_SCHEMA.into(),
+            reservation: reservation.clone(),
+        })
+        .map_err(|_| Error::Invalid)?;
+        match self.journal.store.put(&name, &bytes, Cond::Create) {
+            Ok(etag) if !etag.is_empty() => Ok(()),
+            Err(StoreError::Conflict | StoreError::Unknown(_)) => {
+                let blob = self
+                    .journal
+                    .store
+                    .get(&name, super::MAX_RECORD_BYTES)
+                    .map_err(|error| match error {
+                        StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
+                        _ => Error::Journal(OperationError::Unavailable),
+                    })?;
+                if blob.bytes == bytes {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            Ok(_) | Err(StoreError::NotFound | StoreError::Failed(_) | StoreError::TooLarge) => {
+                Err(Error::Journal(OperationError::Unavailable))
+            }
+        }
+    }
+
+    /// Every report/prepare/dispatch/reconcile step re-reads the claim. The
+    /// authenticated binding must equal it, at a generation nothing supersedes.
+    fn check_claim(&self, expected: &Reservation) -> Result<(), Error> {
+        self.check_superseded(expected)?;
+        let name = reservation_name(&self.journal.prefix, expected)?;
+        let blob = self
+            .journal
+            .store
+            .get(&name, super::MAX_RECORD_BYTES)
+            .map_err(|error| match error {
+                StoreError::NotFound => Error::MissingProof,
+                StoreError::Unknown(_) => Error::Indeterminate,
+                _ => Error::Journal(OperationError::Unavailable),
+            })?;
+        let record: ReservationRecord =
+            serde_json::from_slice(&blob.bytes).map_err(|_| Error::Invalid)?;
+        if record.schema != RESERVATION_SCHEMA {
+            return Err(Error::Invalid);
+        }
+        if record.reservation.generation != expected.generation {
+            return Err(Error::Generation);
+        }
+        if record.reservation != *expected {
+            return Err(Error::Binding);
+        }
+        Ok(())
     }
 
     fn check_safety(&mut self, execution: &Execution) -> Result<String, Error> {
         let expected = &execution.reservation;
+        self.check_claim(expected)?;
         let safety = self.adapter.safety(expected)?;
         if safety.binding != expected.target
             || safety.reservation != *expected
