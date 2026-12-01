@@ -32,6 +32,20 @@ function Test-VLiteMeasGatewayParameters([hashtable]$Config, [hashtable]$Options
     }
     if (-not $Config.GatewayProfile) { $Config.GatewayProfile = 'pilot' }
     if ($Config.GatewayProfile -cnotin @('pilot', 'full')) { throw 'GatewayProfile must be pilot or full.' }
+    if ($Options.ContainsKey('GatewayTrial') -or $Options.ContainsKey('GatewayScaleThreshold')) {
+        if ($meas005) { throw 'GatewayTrial and GatewayScaleThreshold are not supported for the selected measurement.' }
+    }
+    if (-not $Options.ContainsKey('GatewayTrial')) { $Config.GatewayTrial = 'fixed-two' }
+    if ($Config.GatewayTrial -cnotin @('fixed-two', 'scale')) { throw 'GatewayTrial must be fixed-two or scale.' }
+    if ($Config.GatewayTrial -ceq 'scale') {
+        # Only these HTTP concurrency thresholds are allowed; the trial records samples, never a scale-out claim.
+        if ([string]$Config.GatewayScaleThreshold -cnotin @('10', '25', '50', '100')) {
+            throw 'GatewayScaleThreshold must be 10, 25, 50 or 100 for the scale trial.'
+        }
+        $Config.GatewayScaleThreshold = [long]$Config.GatewayScaleThreshold
+    } elseif ($Options.ContainsKey('GatewayScaleThreshold')) {
+        throw 'GatewayScaleThreshold requires GatewayTrial scale.'
+    } else { $Config.GatewayScaleThreshold = $null }
     if ($Options.ContainsKey('GatewayPollMs')) {
         if (-not $meas005) { throw 'GatewayPollMs is not supported for the selected measurement.' }
         $poll = 0L
@@ -107,8 +121,8 @@ function Get-VLiteMeasGatewaySettings([hashtable]$Config) {
         Load = $load
         PollIntervalMs = $Config.GatewayPollMs
         Revocations = if ($controlPilot) { 1 } else { 10 }
-        # The fixed-two trial pins the gateway runtime maximum to its two fixed replicas.
-        RuntimeMaxReplicas = 2
+        # The fixed-two trial pins the gateway runtime maximum to its two fixed replicas; the scale trial allows four.
+        RuntimeMaxReplicas = if ($Config.GatewayTrial -ceq 'scale') { 4 } else { 2 }
         ObservationDeadlineMs = $deadline
         Mutations = $mutations
         DriverBoundMs = $mutations * ($deadline + $Config.GatewayPollMs + 138000L)
@@ -189,8 +203,9 @@ function Get-VLiteMeasGatewaySecrets([hashtable]$Config, [string]$Role, [string]
                     expected_body_file = '/measurement/bootstrap/load.expected.json'
                     gateway_url = $Values.GatewayUrl; direct_url = $Values.WriterUrl }
                 foreach ($key in $settings.Load.Keys) { $native[$key] = $settings.Load[$key] }
-                $native.requested = [ordered]@{ gateway_cpu = '1'; gateway_memory = '2Gi'; runtime_max_replicas = '2'
-                    routing = 'writer_only'; trial = 'fixed-two' }
+                $native.requested = [ordered]@{ gateway_cpu = '1'; gateway_memory = '2Gi'
+                    runtime_max_replicas = "$($settings.RuntimeMaxReplicas)"; routing = 'writer_only'; trial = $Config.GatewayTrial }
+                if ($Config.GatewayTrial -ceq 'scale') { $native.requested.http_concurrency = "$($Config.GatewayScaleThreshold)" }
             }
         }
         default {
@@ -248,6 +263,11 @@ function New-VLiteMeasGatewayManifest([hashtable]$Config, [string]$Role, [string
         $configuration.activeRevisionsMode = 'Single'
         $configuration.ingress = [ordered]@{ external = $false; targetPort = 8080; transport = 'http'; allowInsecure = $false }
         $template.scale = [ordered]@{ minReplicas = $replicas; maxReplicas = $replicas }
+        if ($Role -ceq 'gateway' -and $Config.GatewayTrial -ceq 'scale') {
+            $template.scale.maxReplicas = 4
+            $template.scale.rules = @([ordered]@{ name = 'http-concurrency'
+                    http = [ordered]@{ metadata = [ordered]@{ concurrentRequests = "$($Config.GatewayScaleThreshold)" } } })
+        }
     } else {
         $configuration.triggerType = 'Manual'
         $configuration.replicaTimeout = $script:VLiteMeasJobTimeoutSecs
@@ -411,6 +431,11 @@ function New-VLiteMeasGatewayPlan([hashtable]$Config) {
     Add 'StartDriver' @('containerapp', 'job', 'start', '--name', $Config.DriverJob, '--resource-group', $rg)
     Add 'PollDriver' @('containerapp', 'job', 'execution', 'show', '--name', $Config.DriverJob, '--resource-group', $rg,
         '--job-execution-name', '<execution>')
+    if ($Config.GatewayTrial -ceq 'scale') {
+        foreach ($role in $Config.Apps.Keys) {
+            Add 'InventoryDuring' @('containerapp', 'replica', 'list', '--name', $Config.Apps[$role], '--resource-group', $rg) $role
+        }
+    }
     Logs 'Driver' $Config.DriverJob 'driver'
     foreach ($role in $Config.Apps.Keys) {
         Add 'InventoryAfter' @('containerapp', 'replica', 'list', '--name', $Config.Apps[$role], '--resource-group', $rg) $role
@@ -1039,7 +1064,8 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
                     created = [string]$replica.properties.createdTime; restarts = $restarts }
             })
             $expected = if ($role -ceq 'gateway') { 2 } else { 1 }
-            if ($replicas.Count -ne $expected) { $ready = $false }
+            $ceiling = if ($role -ceq 'gateway' -and $Config.GatewayTrial -ceq 'scale') { 4 } else { $expected }
+            if ($replicas.Count -lt $expected -or $replicas.Count -gt $ceiling) { $ready = $false }
             $inventory[$role] = @($replicas | Sort-Object -Property { $_['name'] } -CaseSensitive)
         }
         return @{ Inventory = $inventory; Ready = $ready }
@@ -1186,8 +1212,26 @@ function Invoke-VLiteMeasGateway([hashtable]$Config) {
         $execution = Start-Job 'StartDriver' $Config.DriverJob
         $summary.driverExecution = $execution
         $stage = 'PollDriver'
-        $status = Wait-VLiteMeasExecution (Expand 'PollDriver' '' @{ '<execution>' = $execution })
+        $onRunning = $null
+        if ($Config.GatewayTrial -ceq 'scale') {
+            $replicaSamples = [Collections.Generic.List[object]]::new()
+            # Observation only: samples while the driver runs, never a scale-out or replica-seconds claim.
+            $onRunning = {
+                $sampledAt = Get-VLiteMeasUnixMs
+                $state = Read-Inventory 'InventoryDuring'
+                $counts = [ordered]@{}
+                foreach ($role in $state.Inventory.Keys) { $counts[$role] = @($state.Inventory[$role]).Count }
+                $replicaSamples.Add([ordered]@{ at_unix_ms = $sampledAt; ready = [bool]$state.Ready; counts = $counts })
+            }
+        }
+        $status = Wait-VLiteMeasExecution (Expand 'PollDriver' '' @{ '<execution>' = $execution }) $onRunning
         $summary.driverStatus = $status
+        if ($Config.GatewayTrial -ceq 'scale') {
+            $replicaDocument = [ordered]@{ schema = 'vlite-meas004-replicas/1'; qualification = 'proposal_evidence_only'
+                trial = 'scale'; http_concurrency = $Config.GatewayScaleThreshold; runtime_max_replicas = $settings.RuntimeMaxReplicas
+                scale_out = 'unknown'; replica_seconds = $null; samples = $replicaSamples.ToArray() }
+            Save-Evidence 'MEAS-004-replicas.json' ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteMeasJson $replicaDocument))) 'replicas'
+        }
         $stage = 'ReadDriver'
         $driverEvidence = Read-JobEvidence 'Driver' $execution
         $bytes = $driverEvidence.Bytes

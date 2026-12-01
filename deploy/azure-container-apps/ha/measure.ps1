@@ -27,6 +27,8 @@ param(
     [string]$GatewayPollMs,
     [string]$ClockReferenceUrl,
     [string]$TargetResourceGroup,
+    [string]$GatewayTrial,
+    [string]$GatewayScaleThreshold,
     [switch]$AllowDirty,
     [switch]$KeepOnFailure,
     [switch]$Plan
@@ -59,7 +61,7 @@ function Test-VLiteMeasParameters([hashtable]$Options) {
         Samples = ''; Repetitions = ''; IntervalMs = ''
         OutDir = ''; Image = ''; SourceRevision = ''; AllowDirty = $false; KeepOnFailure = $false
         FixtureServer = ''; ControlProgram = ''; GatewayProfile = ''; GatewayPollMs = ''; ClockReferenceUrl = ''
-        TargetResourceGroup = ''; Plan = $false; DirtyPaths = ''
+        TargetResourceGroup = ''; GatewayTrial = ''; GatewayScaleThreshold = ''; Plan = $false; DirtyPaths = ''
     }
     foreach ($key in $Options.Keys) {
         if (-not $config.ContainsKey($key)) { throw "Unknown measurement option: $key" }
@@ -79,7 +81,8 @@ function Test-VLiteMeasParameters([hashtable]$Options) {
     $meas006 = $config.Measurements[0] -ceq 'MEAS-006'
     $gateway = $config.Measurements[0] -cin @('MEAS-004', 'MEAS-005')
     if (-not $gateway) {
-        foreach ($name in 'FixtureServer', 'ControlProgram', 'GatewayProfile', 'GatewayPollMs', 'ClockReferenceUrl', 'TargetResourceGroup') {
+        foreach ($name in 'FixtureServer', 'ControlProgram', 'GatewayProfile', 'GatewayPollMs', 'ClockReferenceUrl', 'TargetResourceGroup',
+            'GatewayTrial', 'GatewayScaleThreshold') {
             if ($Options.ContainsKey($name)) { throw "$name is not supported for the selected measurement." }
         }
     }
@@ -397,7 +400,7 @@ function Invoke-VLiteMeasAz {
     catch { throw 'Azure CLI returned invalid JSON; diagnostics withheld.' }
 }
 
-function Wait-VLiteMeasExecution([string[]]$Arguments) {
+function Wait-VLiteMeasExecution([string[]]$Arguments, [scriptblock]$OnRunning = $null) {
     $deadline = [DateTime]::UtcNow.AddSeconds(4200)
     do {
         $execution = Invoke-VLiteMeasAz $Arguments
@@ -407,6 +410,7 @@ function Wait-VLiteMeasExecution([string[]]$Arguments) {
         if ($status -notin @('Running', 'Processing', 'Pending', 'Unknown')) {
             throw 'Unrecognized job execution status.'
         }
+        if ($OnRunning) { & $OnRunning }
         Start-Sleep -Seconds 10
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'Timed out waiting for job execution.'

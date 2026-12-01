@@ -318,6 +318,16 @@ forwards and verifies the poll, replica cap and revocation count before
 export; gateway and both backend polls must match the mutator. MEAS-004
 retains its existing 1,000 ms poll and ten revocations.
 
+MEAS-004 also accepts an opt-in `-GatewayTrial scale -GatewayScaleThreshold
+<10|25|50|100>`. It renders the gateway with min 2/max 4 replicas and one HTTP
+concurrency rule, plans runtime `max_replicas` 4, labels the driver `scale`, and
+lists every app's replicas at each 10-second driver poll into
+`MEAS-004-replicas.json`. The default (or `-GatewayTrial fixed-two`) plan is
+unchanged. The mode is tested offline only; it has no live run, it keeps
+`scale_out` unknown and `replica_seconds` null, and the pilot profile's four
+in-flight requests cannot trigger any allowed threshold. See
+[`measure-gateway-contract.md`](measure-gateway-contract.md).
+
 The MEAS-005-only `-ClockReferenceUrl` accepts an absolute HTTP(S) URL with
 path `/clock`, without credentials, query or fragment. When set, it forwards
 the optional `clock_reference` poll configuration to every observer replica.

@@ -333,15 +333,29 @@ read before the run. Tenant aggregate quota is explicitly not exported.
 
 For scale pilots, the required configuration is a separately declared HTTP concurrency
 threshold (proposed sweep 10/25/50/100), fixed min 2/max 4 and matching runtime
-`max_replicas:4`, with the same driver. This is a requirement, not a shipped mode:
-`measure-gateway.ps1` currently renders min=max 2 with no HTTP scale rule, labels the
-driver `fixed-two`, and expects exactly two gateways in its before/after inventories.
+`max_replicas:4`, with the same driver. `measure.ps1 -Measurements MEAS-004
+-GatewayTrial scale -GatewayScaleThreshold <10|25|50|100>` is an opt-in, offline-tested
+mode that renders exactly that: the gateway app gets min 2/max 4 and one
+`http-concurrency` rule with that `concurrentRequests` value (the writer stays 1/1),
+the fixture plan and bootstrap carry runtime `max_replicas:4`, and the driver labels
+add `trial:"scale"`, `runtime_max_replicas:"4"` and `http_concurrency:"<n>"`. Other
+thresholds, a threshold without the scale trial and either option for MEAS-005 or
+non-gateway measurements are refused. Without the options, or with
+`-GatewayTrial fixed-two`, the plan is unchanged: min=max 2, no rule, label
+`fixed-two`, exactly two gateways expected.
 `measure-gateway-fixture.py` takes the runtime maximum from the plan (`max_replicas`,
-exactly 2 or 4), writes it into bootstrap and refuses a gateway config that differs;
-the harness currently always plans 2. A scale mode must
-change those coupled contracts and collect independently timestamped replica
-inventories/readiness throughout the trial, outside this tool. `scale_out` stays **unknown**,
-`replica_seconds` null: the driver neither invents a replica header nor infers
+exactly 2 or 4), writes it into bootstrap and refuses a gateway config that differs.
+While a scale-trial driver runs, the harness lists every app's replicas at each
+10-second poll and saves `MEAS-004-replicas.json` (schema `vlite-meas004-replicas/1`,
+kind `replicas`): per sample the operator's Unix-ms time, the inventory readiness
+flag and per-role replica counts. A foreign or duplicate replica identity fails
+the run. Before/after inventories accept 2..4 gateways as ready; a changed set
+still adds `InventoryChanged`. These are operator-side ARM listings, not
+independently timestamped platform evidence, and the mode has no live run yet.
+The pilot profile's at most 4 in-flight requests cannot exceed any allowed
+threshold, so only a full-profile scale trial can exercise the rule.
+`scale_out` stays **unknown** and
+`replica_seconds` null in both the load and replica evidence: the driver neither invents a replica header nor infers
 all replicas/capacity from ingress samples. Do not label non-triggered or
 backend/driver-saturated profiles scale successes. The fixed-two overhead trial
 uses runtime/platform max 2, not 4.

@@ -150,6 +150,9 @@ function Reset-Mock([string]$Measurement, [string[]]$Dirty = @()) {
     $script:Tamper = $null
     $script:SummaryLines = $null
     $script:JobStatus = @{ 'vlite-meas-t26-pub' = 'Succeeded'; 'vlite-meas-t26-drv' = 'Succeeded' }
+    # Driver statuses consumed in order before JobStatus applies; DuringGatewayCount applies while any remain.
+    $script:JobStatusSequence = [Collections.Generic.List[string]]::new()
+    $script:DuringGatewayCount = 0
     $script:Fixture = $null
     $script:AfterReplicaSuffix = 'x'
     $script:SourceRevision = $revision
@@ -265,7 +268,14 @@ function Invoke-VLiteMeasAz {
             return @{ id = "x/$name" }
         }
         '^containerapp job start' { return @{ name = "$(Value '--name')-abc12" } }
-        '^containerapp job execution show' { return @{ properties = @{ status = $script:JobStatus[(Value '--name')] } } }
+        '^containerapp job execution show' {
+            $job = Value '--name'
+            if ($job -ceq 'vlite-meas-t26-drv' -and $script:JobStatusSequence.Count) {
+                $next = $script:JobStatusSequence[0]; $script:JobStatusSequence.RemoveAt(0)
+                return @{ properties = @{ status = $next } }
+            }
+            return @{ properties = @{ status = $script:JobStatus[$job] } }
+        }
         '^containerapp job logs show' {
             if ($script:ConsoleDownPublish -and (Value '--name') -ceq 'vlite-meas-t26-pub') { throw 'console unavailable for completed execution' }
             if ((Value '--name') -ceq 'vlite-meas-t26-pub') { return $script:PublishLog }
@@ -275,6 +285,9 @@ function Invoke-VLiteMeasAz {
             $app = Value '--name'
             $count = if ($app -like '*-gw') { 2 } else { 1 }
             $before = @($script:Calls | Where-Object { $_ -like 'containerapp job start --name vlite-meas-t26-drv*' }).Count -eq 0
+            if (-not $before -and $app -like '*-gw' -and $script:DuringGatewayCount -and $script:JobStatusSequence.Count) {
+                $count = $script:DuringGatewayCount
+            }
             $suffix = if ($before) { 'x' } else { $script:AfterReplicaSuffix }
             $replicas = Get-Replicas $app $count $suffix
             if ($script:TamperInventory) { $replicas = @(& $script:TamperInventory $replicas $before) }
@@ -430,6 +443,43 @@ try {
                 -not $observe.Contains('database_file') -and -not $observe.Contains('clock_reference')) 'Gateway observer config differs'
         }
     }
+    # ---- Opt-in scale trial plan: offline shape only, never evidence of scale-out. ----
+    $trialOptions = @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'plan-trial'); Plan = $true; Measurements = @('MEAS-004') }
+    $defaultJson = ConvertTo-Json @(Invoke-VLiteMeas -Options $trialOptions.Clone() 6>$null) -Depth 40
+    $fixedJson = ConvertTo-Json @(Invoke-VLiteMeas -Options ($trialOptions.Clone() + @{ GatewayTrial = 'fixed-two' }) 6>$null) -Depth 40
+    Assert ($defaultJson -ceq $fixedJson) 'Explicit fixed-two must equal the default plan'
+    Assert (-not $defaultJson.Contains('http_concurrency') -and -not $defaultJson.Contains('InventoryDuring') -and
+        -not $defaultJson.Contains('http-concurrency')) 'Default plan has no scale trial'
+    $scaleSteps = @(Invoke-VLiteMeas -Options ($trialOptions.Clone() + @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }) 6>$null)
+    $scaleFixture = ($scaleSteps | Where-Object Step -ceq 'PrepareFixture').Manifest
+    Assert ($scaleFixture.max_replicas -is [int] -and $scaleFixture.max_replicas -eq 4) 'Scale fixture plan carries runtime max 4'
+    $scaleApps = @($scaleSteps | Where-Object Step -ceq 'CreateApp')
+    Assert ($scaleApps.Count -eq 2) 'Scale trial creates the writer and gateway only'
+    foreach ($create in $scaleApps) {
+        $scale = $create.Manifest.properties.template.scale
+        if ($create.Role -ceq 'gateway') {
+            $rules = @($scale.rules)
+            Assert ($scale.minReplicas -eq 2 -and $scale.maxReplicas -eq 4 -and $rules.Count -eq 1 -and
+                $rules[0].name -ceq 'http-concurrency' -and $rules[0].http.metadata.concurrentRequests -ceq '10' -and
+                @($rules[0].http.metadata.Keys).Count -eq 1) 'Scale gateway uses 2..4 replicas and one HTTP concurrency rule'
+        } else {
+            Assert ($scale.minReplicas -eq 1 -and $scale.maxReplicas -eq 1 -and -not $scale.Contains('rules')) 'Scale trial keeps the writer fixed'
+        }
+    }
+    $scaleNative = (($scaleSteps | Where-Object Step -ceq 'CreateDriverJob').Manifest.properties.configuration.secrets |
+        Where-Object name -ceq 'cfg-native').value | ConvertFrom-Json -AsHashtable
+    Assert ($scaleNative.requested.trial -ceq 'scale' -and $scaleNative.requested.runtime_max_replicas -ceq '4' -and
+        $scaleNative.requested.http_concurrency -ceq '10' -and $scaleNative.requested.routing -ceq 'writer_only' -and
+        @($scaleNative.requested.Keys).Count -eq 6) 'Scale labels differ'
+    $order = [Collections.Generic.List[string]]::new(); foreach ($step in $scaleSteps) { $order.Add($step.Step) }
+    Assert (@($scaleSteps | Where-Object Step -ceq 'InventoryDuring').Count -eq 2 -and
+        $order.IndexOf('InventoryDuring') -gt $order.IndexOf('PollDriver') -and
+        $order.LastIndexOf('InventoryDuring') -lt $order.IndexOf('InventoryAfter')) 'Scale plan samples inventory while the driver runs'
+    foreach ($threshold in '25', '50', '100') {
+        $steps = @(Invoke-VLiteMeas -Options ($trialOptions.Clone() + @{ GatewayTrial = 'scale'; GatewayScaleThreshold = $threshold }) 6>$null)
+        $gw = ($steps | Where-Object { $_.Step -ceq 'CreateApp' -and $_.Role -ceq 'gateway' }).Manifest.properties.template.scale
+        Assert ($gw.rules[0].http.metadata.concurrentRequests -ceq $threshold) "Scale threshold $threshold differs"
+    }
     $full = @(Invoke-VLiteMeas -Options @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'plan-full'); Plan = $true
         Measurements = @('MEAS-004'); GatewayProfile = 'full' } 6>$null)
     $native = (($full | Where-Object Step -ceq 'CreateDriverJob').Manifest.properties.configuration.secrets | Where-Object name -ceq 'cfg-native').value | ConvertFrom-Json -AsHashtable
@@ -511,7 +561,19 @@ try {
         @{ Measurements = @('MEAS-002'); TargetResourceGroup = 'vlite-ha-test-20261126' },
         @{ Measurements = @('MEAS-004'); TargetResourceGroup = 'other-rg' },
         @{ Measurements = @('MEAS-004'); TargetResourceGroup = 'VLITE-HA-TEST-20261126' },
-        @{ Measurements = @('MEAS-004'); TargetResourceGroup = '' }
+        @{ Measurements = @('MEAS-004'); TargetResourceGroup = '' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'bogus' }, @{ Measurements = @('MEAS-004'); GatewayTrial = '' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'Scale'; GatewayScaleThreshold = '10' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'scale' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'scale'; GatewayScaleThreshold = '30' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'scale'; GatewayScaleThreshold = '1.5' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'scale'; GatewayScaleThreshold = '010' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'scale'; GatewayScaleThreshold = '' },
+        @{ Measurements = @('MEAS-004'); GatewayTrial = 'fixed-two'; GatewayScaleThreshold = '10' },
+        @{ Measurements = @('MEAS-004'); GatewayScaleThreshold = '10' },
+        @{ Measurements = @('MEAS-005'); GatewayTrial = 'scale'; GatewayScaleThreshold = '10' },
+        @{ Measurements = @('MEAS-005'); GatewayTrial = 'fixed-two' }, @{ Measurements = @('MEAS-005'); GatewayScaleThreshold = '10' },
+        @{ Measurements = @('MEAS-007'); GatewayTrial = 'scale' }, @{ Measurements = @('MEAS-002'); GatewayScaleThreshold = '10' }
     )) {
         $candidate = $opts.Clone(); foreach ($key in $bad.Keys) { $candidate[$key] = $bad[$key] }
         $failed = $false
@@ -864,6 +926,46 @@ try {
     Assert (-not $result.SummaryText.Contains('client-') -and -not $result.SummaryText.Contains($subscription) -and
         -not $result.SummaryText.Contains('workspace-55aa')) 'Summary leaks private identifiers'
     Assert (-not (Get-ChildItem -LiteralPath $result.Out -Recurse -File | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains('SECRET-') })) 'OutDir contains fixture material'
+    Assert (-not (Test-Path (Join-Path $result.Out 'MEAS-004-replicas.json')) -and
+        -not ($result.Summary.evidence | Where-Object kind -ceq 'replicas')) 'Fixed-two trial records no replica samples'
+
+    # ---- Live opt-in scale trial: replica samples are recorded; scale-out is never claimed. ----
+    Reset-Mock 'MEAS-004'
+    $script:JobStatusSequence.AddRange([string[]]@('Running', 'Running'))
+    $script:DuringGatewayCount = 3
+    $result = Invoke-Live 'MEAS-004' @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }
+    Assert (-not $result.Error) "Scale trial run failed: $($result.Error)"
+    Assert ($result.Summary.status -ceq 'Succeeded' -and $result.Summary.qualification -ceq 'proposal_evidence_only' -and
+        -not $result.SummaryText.Contains('scale_out')) 'Scale trial summary makes no scale claim'
+    $replicaFile = Join-Path $result.Out 'MEAS-004-replicas.json'
+    Assert (Test-Path -LiteralPath $replicaFile) 'Replica samples saved'
+    $replicaEvidence = [IO.File]::ReadAllText($replicaFile) | ConvertFrom-Json -AsHashtable
+    Assert ($replicaEvidence.schema -ceq 'vlite-meas004-replicas/1' -and $replicaEvidence.qualification -ceq 'proposal_evidence_only' -and
+        $replicaEvidence.trial -ceq 'scale' -and $replicaEvidence.http_concurrency -eq 10 -and $replicaEvidence.runtime_max_replicas -eq 4 -and
+        $replicaEvidence.scale_out -ceq 'unknown' -and $replicaEvidence.Contains('replica_seconds') -and
+        $null -eq $replicaEvidence.replica_seconds) 'Replica evidence makes no scale-out claim'
+    $sampled = @($replicaEvidence.samples)
+    Assert ($sampled.Count -eq 2 -and $sampled[0].counts.gateway -eq 3 -and $sampled[1].counts.gateway -eq 2 -and
+        $sampled[0].counts.writer -eq 1 -and $sampled[0].ready -is [bool] -and
+        $sampled[0].at_unix_ms -lt $sampled[1].at_unix_ms) 'Replica samples follow the running driver'
+    $listed = @($result.Summary.evidence | Where-Object kind -ceq 'replicas')
+    Assert ($listed.Count -eq 1 -and $listed[0].file -ceq 'MEAS-004-replicas.json') 'Replica evidence is listed'
+    Assert ($script:Manifests['vlite-meas-t26-gw'].properties.template.scale.maxReplicas -eq 4 -and
+        $script:Manifests['vlite-meas-t26-wr'].properties.template.scale.maxReplicas -eq 1 -and
+        $script:FixturePlan.max_replicas -eq 4) 'Live scale manifests and fixture plan'
+    Assert (Test-Path (Join-Path $result.Out 'MEAS-004-load.json')) 'Scale trial keeps load evidence'
+    Assert-Cleaned $result 'MEAS-004-scale'
+
+    # A duplicate replica identity sampled while the scale driver runs fails the run and still cleans up.
+    Reset-Mock 'MEAS-004'
+    $script:JobStatusSequence.Add('Running')
+    $script:TamperInventory = { param($replicas, $before) if (-not $before -and $script:JobStatusSequence.Count -eq 0 -and
+            @($script:Calls | Where-Object { $_ -like 'containerapp job execution show --name vlite-meas-t26-drv*' }).Count -eq 1) {
+            $replicas[0]; $replicas[0] } else { $replicas } }
+    $result = Invoke-Live 'MEAS-004' @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '25' }
+    Assert ($result.Summary.status -ceq 'Failed' -and $result.Summary.failureReason -ceq 'Inventory' -and
+        -not (Test-Path (Join-Path $result.Out 'MEAS-004-replicas.json'))) 'Mid-run duplicate replica identity must fail the scale trial'
+    Assert-Cleaned $result 'MEAS-004-scale-duplicate'
 
     # ---- Live MEAS-005 orchestration with observers and offline analysis. ----
     Reset-Mock 'MEAS-005'
