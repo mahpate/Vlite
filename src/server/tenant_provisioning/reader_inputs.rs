@@ -175,6 +175,7 @@ pub(super) struct Resolved {
     pub(super) audience: String,
     pub(super) min_replicas: u32,
     pub(super) max_replicas: u32,
+    pub(super) staleness_bound_ms: u64,
     /// The platform secret the reader's `VLITE_AUTH_TOKEN` references.
     pub(super) token_secret_ref: String,
     pub(super) files: Vec<ProjectedFile>,
@@ -373,7 +374,7 @@ pub(super) fn resolve(
     let body = &bodies[&doc.reader_app_id];
     let process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
-    let (files, client_id) = files(&doc, &process, archive, bound)?;
+    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -435,6 +436,7 @@ pub(super) fn resolve(
         audience: doc.audience,
         min_replicas: scaling.min_replicas,
         max_replicas: scaling.max_replicas,
+        staleness_bound_ms,
         token_secret_ref: process.token_secret_ref,
         files,
         delivery,
@@ -1246,7 +1248,7 @@ fn files(
     process: &Process,
     archive: &Archive,
     bound: &ProjectionTarget,
-) -> Result<(Vec<ProjectedFile>, String), ApiError> {
+) -> Result<(Vec<ProjectedFile>, String, u64), ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
             "the reader profile declares too many files",
@@ -1411,7 +1413,7 @@ fn files(
             })
         })
         .collect::<Result<_, _>>()
-        .map(|files| (files, client_id))
+        .map(|files| (files, client_id, apply.staleness_bound_ms))
 }
 
 struct Files<'a> {
