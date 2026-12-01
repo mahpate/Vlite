@@ -1051,12 +1051,17 @@ fn blob_journal_ownership_alone_cannot_take_over_an_actuator() {
         w.ops.claim(&id, "worker-b", None).unwrap_err().code,
         "actuator_fence_unproven"
     );
-    let wrong = ActuatorStopped::proven_for_test("worker-z");
-    assert_eq!(
-        w.ops.claim(&id, "worker-b", Some(&wrong)).unwrap_err().code,
-        "actuator_fence_unproven"
-    );
-    let stopped = ActuatorStopped::proven_for_test("worker-a");
+    for wrong in [
+        ActuatorStopped::proven_for_test("worker-z", 1),
+        ActuatorStopped::proven_for_test("worker-a", 0),
+        ActuatorStopped::proven_for_test("worker-a", 2),
+    ] {
+        assert_eq!(
+            w.ops.claim(&id, "worker-b", Some(&wrong)).unwrap_err().code,
+            "actuator_fence_unproven"
+        );
+    }
+    let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
     w.ops.claim(&id, "worker-b", Some(&stopped)).unwrap();
     // The unknown prior action still blocks conflicting and destructive work.
     for blocked in [action("update_app", false), action("delete_app", true)] {
@@ -1084,6 +1089,208 @@ fn blob_journal_ownership_alone_cannot_take_over_an_actuator() {
             .record(&id, "worker-b", &action("delete_app", true))
             .unwrap(),
         Decision::Dispatch(2)
+    );
+}
+
+fn fence(attempt: &str, epoch: u64) -> Fence {
+    Fence {
+        attempt: attempt.to_owned(),
+        epoch,
+    }
+}
+
+#[test]
+fn the_first_claim_holds_fence_generation_one_and_persists_it() {
+    let w = world();
+    let id = accepted_id(&w);
+    assert_eq!(
+        w.ops.claim(&id, "worker-a", None).unwrap(),
+        fence("worker-a", 1)
+    );
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let before = w.memory.raw(&name).unwrap();
+    // Re-claiming by the owner keeps its generation and writes nothing.
+    assert_eq!(
+        w.ops.claim(&id, "worker-a", None).unwrap(),
+        fence("worker-a", 1)
+    );
+    assert_eq!(w.memory.raw(&name).unwrap(), before);
+    let raw: Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(raw["fence"], json!(1));
+}
+
+#[test]
+fn a_superseded_fence_generation_cannot_mutate_the_journal() {
+    let w = world();
+    let id = accepted_id(&w);
+    let old = w.ops.claim(&id, "worker-a", None).unwrap();
+    let create = action("create_app", false);
+    assert_eq!(
+        w.ops.record_fenced(&id, &old, &create).unwrap(),
+        Decision::Dispatch(1)
+    );
+    let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
+    let new = w.ops.claim(&id, "worker-b", Some(&stopped)).unwrap();
+    assert_eq!(new, fence("worker-b", 2));
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let taken = w.memory.raw(&name).unwrap();
+    // Neither the old owner's identity nor its unexpired token matters: the
+    // store's generation check refuses each of its mutations.
+    for stale in [old.clone(), fence("worker-b", 1), fence("worker-b", 3)] {
+        assert_eq!(
+            w.ops.record_fenced(&id, &stale, &create).unwrap_err().code,
+            "actuator_fence_stale"
+        );
+        assert_eq!(
+            w.ops
+                .observe_fenced(&id, &stale, 1, "arm-op-late")
+                .unwrap_err()
+                .code,
+            "actuator_fence_stale"
+        );
+        assert_eq!(
+            w.ops
+                .settle_fenced(&id, &stale, 1, "revision-late")
+                .unwrap_err()
+                .code,
+            "actuator_fence_stale"
+        );
+    }
+    assert_eq!(w.memory.raw(&name).unwrap(), taken);
+    // The current generation alone does not admit another identity.
+    assert_eq!(
+        w.ops
+            .record_fenced(&id, &fence("worker-a", 2), &create)
+            .unwrap_err()
+            .code,
+        "actuator_not_owner"
+    );
+    assert_eq!(
+        w.ops.record_fenced(&id, &new, &create).unwrap(),
+        Decision::Reconcile(1)
+    );
+    w.ops.observe_fenced(&id, &new, 1, "arm-op-1").unwrap();
+    w.ops.settle_fenced(&id, &new, 1, "revision-0001").unwrap();
+}
+
+#[test]
+fn a_returning_owner_cannot_reuse_its_superseded_fence() {
+    let w = world();
+    let id = accepted_id(&w);
+    let first = w.ops.claim(&id, "worker-a", None).unwrap();
+    let b = w
+        .ops
+        .claim(
+            &id,
+            "worker-b",
+            Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+        )
+        .unwrap();
+    let again = w
+        .ops
+        .claim(
+            &id,
+            "worker-a",
+            Some(&ActuatorStopped::proven_for_test("worker-b", 2)),
+        )
+        .unwrap();
+    assert_eq!((b.epoch, again.epoch), (2, 3));
+    // worker-a owns the journal again, but its first generation is stale.
+    assert_eq!(
+        w.ops
+            .record_fenced(&id, &first, &action("create_app", false))
+            .unwrap_err()
+            .code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(
+        w.ops
+            .record_fenced(&id, &again, &action("create_app", false))
+            .unwrap(),
+        Decision::Dispatch(1)
+    );
+}
+
+#[test]
+fn platform_signals_and_elapsed_time_are_never_a_fence() {
+    use std::time::Duration;
+    let w = world();
+    let id = accepted_id(&w);
+    let owner = w.ops.claim(&id, "worker-a", None).unwrap();
+    // Live ACA A/B evidence: a write admitted ~31 s after stop, a token
+    // valid 845 s+ after its identity was deleted, RBAC revocation
+    // non-monotonic over 304-444 s. None of it, alone or together, fences.
+    let all = [
+        NonFenceEvidence::StoppedStatus,
+        NonFenceEvidence::ExecutionDeleted,
+        NonFenceEvidence::PodDeleted,
+        NonFenceEvidence::IdentityDeleted,
+        NonFenceEvidence::RoleDeleted,
+        NonFenceEvidence::Elapsed(Duration::from_secs(31)),
+        NonFenceEvidence::Elapsed(Duration::from_secs(845)),
+        NonFenceEvidence::Elapsed(Duration::from_secs(444)),
+        NonFenceEvidence::Elapsed(Duration::MAX),
+    ];
+    let mut sets: Vec<&[NonFenceEvidence]> = all.iter().map(std::slice::from_ref).collect();
+    sets.push(&all);
+    sets.push(&[]);
+    for evidence in sets {
+        let refused = ActuatorStopped::from_evidence(&owner, evidence);
+        assert_eq!(
+            refused.err().unwrap().code,
+            "actuator_fence_unproven",
+            "{evidence:?}"
+        );
+    }
+    assert_eq!(
+        w.ops.claim(&id, "worker-b", None).unwrap_err().code,
+        "actuator_fence_unproven"
+    );
+    assert_eq!(w.ops.journal(&id).unwrap().fence, 1);
+}
+
+#[test]
+fn a_journal_written_before_the_fence_reads_as_generation_zero() {
+    let w = world();
+    let id = accepted_id(&w);
+    w.ops.claim(&id, "worker-a", None).unwrap();
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let mut legacy: Value = serde_json::from_slice(&w.memory.raw(&name).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("fence");
+    w.memory
+        .set_raw(&name, &serde_json::to_vec(&legacy).unwrap());
+    assert_eq!(w.ops.journal(&id).unwrap().fence, 0);
+    assert_eq!(
+        w.ops.claim(&id, "worker-a", None).unwrap(),
+        fence("worker-a", 0)
+    );
+    assert_eq!(
+        w.ops
+            .claim(
+                &id,
+                "worker-b",
+                Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+            )
+            .unwrap_err()
+            .code,
+        "actuator_fence_unproven"
+    );
+    assert_eq!(
+        w.ops
+            .claim(
+                &id,
+                "worker-b",
+                Some(&ActuatorStopped::proven_for_test("worker-a", 0)),
+            )
+            .unwrap(),
+        fence("worker-b", 1)
+    );
+    assert_eq!(
+        w.ops
+            .record_fenced(&id, &fence("worker-a", 0), &action("create_app", false))
+            .unwrap_err()
+            .code,
+        "actuator_fence_stale"
     );
 }
 
@@ -1798,6 +2005,23 @@ mod epic_004 {
     }
 
     #[test]
+    fn a_driver_holding_a_superseded_fence_generation_dispatches_nothing() {
+        let w = world();
+        let arm = arm_with_env();
+        let intent = reserved(&w);
+        let old = driver(&w, &arm, &intent);
+        let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
+        Driver::new(&w.ops, &arm, &intent, "worker-b", Some(&stopped), 3).unwrap();
+        // The former actuator kept running past its stop: its driver,
+        // identity and token are all still live, but the store refuses its
+        // generation before any ARM mutation.
+        let refused = old.provision(&w.objects, &app_only()).unwrap_err();
+        assert_eq!(refused.code, "actuator_fence_stale");
+        assert!(arm.calls().is_empty());
+        assert!(steps(&w, &intent).is_empty());
+    }
+
+    #[test]
     fn owned_resources_are_created_once_and_settled_from_exact_readback() {
         let w = world();
         let arm = arm_with_env();
@@ -1849,7 +2073,7 @@ mod epic_004 {
             Some("arm-op-slow")
         );
         // Even a proven takeover resumes by polling, not by a new PUT.
-        let stopped = ActuatorStopped::proven_for_test("worker-a");
+        let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
         let resumed = Driver::new(&w.ops, &arm, &intent, "worker-b", Some(&stopped), 3).unwrap();
         arm.effect(&arm.calls()[0]);
         resumed.provision(&w.objects, &app_only()).unwrap();
@@ -8297,7 +8521,7 @@ mod epic_004 {
                 let ended = cli_cancel(&w, id, "cancel-b").unwrap_err();
                 assert_eq!(ended.code, "operation_terminal");
                 // Its actuator retried, then restarted: never a slot or an effect.
-                let stopped = ActuatorStopped::proven_for_test("worker-a");
+                let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
                 for (attempt, prior) in [("worker-a", None), ("worker-b", Some(&stopped))] {
                     let d = Driver::new(&w.ops, &arm, &a, attempt, prior, 3).unwrap();
                     let refused = reserve_as(&w, &d, &a).unwrap_err();

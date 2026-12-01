@@ -13,10 +13,17 @@
 //! ITEM-003: a journal records each external action before dispatch as
 //! `uncertain` and settles it only from an observed result. Winning the
 //! journal CAS is not proof that a former actuator stopped: taking over an
-//! attempt needs an `ActuatorStopped` proof, which no production code can
-//! produce yet (OD-002), so takeover fails closed. A terminal record is
-//! sealed before the slot is released, and only after every recorded side
-//! effect is settled.
+//! attempt needs an `ActuatorStopped` proof naming the owner's current
+//! fence generation, which no production code can produce yet (OD-002), so
+//! takeover fails closed. Platform stop, deletion or elapsed time is never
+//! such a proof ([`NonFenceEvidence`]). Each change of owner raises the
+//! journal's fence generation; the actuator's fenced record, observe and
+//! settle calls name the generation it claimed, so after a takeover the
+//! journal CAS refuses every one of them (`actuator_fence_stale`) whatever
+//! the former actuator's identity or token lifetime. The fence guards this
+//! journal only: a former actuator's direct ARM requests are not fenced by
+//! it. A terminal record is sealed before the slot is released, and only
+//! after every recorded side effect is settled.
 //!
 //! EPIC-002 (`admin`): the administrator routes and the `tenant-deployment`
 //! CLI over this contract. No cloud action is dispatched (OD-002).
@@ -323,10 +330,30 @@ pub(super) struct Journal {
     pub(super) generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attempt: Option<String>,
+    /// The resource-side fence generation: every change of owner raises it
+    /// by exactly one (the first claim holds 1). A fenced mutation naming
+    /// an earlier generation is refused by this journal's CAS, whatever the
+    /// caller's identity or token lifetime. A journal written before the
+    /// fence existed reads as 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) fence: u64,
     pub(super) steps: Vec<Step>,
     /// Set by the sealing CAS once no step is uncertain; no further action
     /// may be recorded (so none can be dispatched) after it.
     pub(super) closed: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The owner and fence generation an actuator claimed an operation at.
+/// Fenced journal mutations present it; once another attempt takes over,
+/// it is stale and every one of them is refused `actuator_fence_stale`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Fence {
+    pub(super) attempt: String,
+    pub(super) epoch: u64,
 }
 
 /// What the actuator may do with an action it is about to dispatch.
@@ -341,19 +368,50 @@ pub(super) enum Decision {
     Settled(u64),
 }
 
-/// Proof that a former actuator cannot admit another ARM mutation and that
-/// every mutation it already admitted is terminal and reconciled (OD-002).
-/// Only tests construct this combined proof today, so production takeover
-/// fails closed.
+/// Proof that the former actuator `attempt`, holding fence generation
+/// `fence`, cannot admit another ARM mutation and that every mutation it
+/// already admitted is terminal and reconciled (OD-002). A takeover must
+/// name the current owner and its exact fence generation. Only tests
+/// construct this combined proof today, so production takeover fails
+/// closed; no [`NonFenceEvidence`] is ever accepted as one.
 pub(super) struct ActuatorStopped {
     attempt: String,
+    fence: u64,
+}
+
+/// Platform signals that live ACA experiments showed do not fence a
+/// former actuator (design PRD, option A fence): a write was admitted
+/// about 31 s after its app was stopped, a deleted identity's token stayed
+/// valid 845 s or more, and RBAC revocation took effect non-monotonically
+/// after 304-444 s. No combination of them, and no elapsed time, is proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NonFenceEvidence {
+    StoppedStatus,
+    ExecutionDeleted,
+    PodDeleted,
+    IdentityDeleted,
+    RoleDeleted,
+    Elapsed(std::time::Duration),
+}
+
+impl ActuatorStopped {
+    /// Always refuses `actuator_fence_unproven`: a takeover is fenced by
+    /// the journal's generation, never by platform state or elapsed time.
+    pub(super) fn from_evidence(
+        _owner: &Fence,
+        _evidence: &[NonFenceEvidence],
+    ) -> Result<Self, ApiError> {
+        Err(fence_unproven())
+    }
 }
 
 #[cfg(test)]
 impl ActuatorStopped {
-    pub(super) fn proven_for_test(attempt: &str) -> Self {
+    /// `attempt` proven stopped while holding fence generation `fence`.
+    pub(super) fn proven_for_test(attempt: &str, fence: u64) -> Self {
         Self {
             attempt: attempt.to_owned(),
+            fence,
         }
     }
 }
@@ -478,6 +536,33 @@ fn not_owner() -> ApiError {
         "actuator_not_owner",
         "another actuator attempt owns this operation",
     )
+}
+
+fn fence_unproven() -> ApiError {
+    conflict(
+        "actuator_fence_unproven",
+        "the current actuator attempt is not proven stopped",
+    )
+}
+
+fn fence_stale() -> ApiError {
+    conflict(
+        "actuator_fence_stale",
+        "the actuator's fence generation was superseded",
+    )
+}
+
+/// The journal is owned by `attempt` and, for a fenced caller, still at
+/// its fence generation `epoch`. A superseded generation is refused first,
+/// whoever owns the journal now.
+fn owned(journal: &Journal, attempt: &str, epoch: Option<u64>) -> Result<(), ApiError> {
+    if epoch.is_some_and(|epoch| epoch != journal.fence) {
+        return Err(fence_stale());
+    }
+    if journal.attempt.as_deref() != Some(attempt) {
+        return Err(not_owner());
+    }
+    Ok(())
 }
 
 fn step_conflict() -> ApiError {
@@ -870,6 +955,7 @@ impl Operations {
                     operation_id: operation_id.to_owned(),
                     generation: 0,
                     attempt: None,
+                    fence: 0,
                     steps: Vec::new(),
                     closed: false,
                 },
@@ -916,36 +1002,69 @@ impl Operations {
         ))
     }
 
-    /// Claims the operation for actuator `attempt`. A first claim is free;
-    /// replacing another attempt needs proof that it stopped.
+    /// Claims the operation for actuator `attempt` and returns the fence it
+    /// holds. A first claim is free; replacing another attempt needs proof
+    /// that it stopped at the journal's current fence generation. Every
+    /// change of owner raises the generation, which fences the former
+    /// owner's later journal mutations whatever its identity or token.
     pub(super) fn claim(
         &self,
         operation_id: &str,
         attempt: &str,
         prior: Option<&ActuatorStopped>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Fence, ApiError> {
         if !text(attempt) || attempt.len() > 128 {
             return Err(invalid("actuator attempt is invalid"));
         }
+        let fence = |epoch| Fence {
+            attempt: attempt.to_owned(),
+            epoch,
+        };
         self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
-            Some(owner) if owner == attempt => Ok((None, ())),
-            Some(owner) if prior.is_none_or(|proof| proof.attempt != owner) => Err(conflict(
-                "actuator_fence_unproven",
-                "the current actuator attempt is not proven stopped",
-            )),
+            Some(owner) if owner == attempt => Ok((None, fence(journal.fence))),
+            Some(owner)
+                if prior
+                    .is_none_or(|proof| proof.attempt != owner || proof.fence != journal.fence) =>
+            {
+                Err(fence_unproven())
+            }
             _ => {
+                let epoch = journal.fence + 1;
                 let mut next = journal.clone();
                 next.attempt = Some(attempt.to_owned());
-                Ok((Some(next), ()))
+                next.fence = epoch;
+                Ok((Some(next), fence(epoch)))
             }
         })
     }
 
-    /// Records `action` before dispatch (ITEM-003).
+    /// Records `action` before dispatch (ITEM-003), checking ownership by
+    /// attempt only. Actuators use [`Self::record_fenced`].
     pub(super) fn record(
         &self,
         operation_id: &str,
         attempt: &str,
+        action: &Action,
+    ) -> Result<Decision, ApiError> {
+        self.record_at(operation_id, attempt, None, action)
+    }
+
+    /// [`Self::record`] refused `actuator_fence_stale` once `fence` was
+    /// superseded.
+    pub(super) fn record_fenced(
+        &self,
+        operation_id: &str,
+        fence: &Fence,
+        action: &Action,
+    ) -> Result<Decision, ApiError> {
+        self.record_at(operation_id, &fence.attempt, Some(fence.epoch), action)
+    }
+
+    fn record_at(
+        &self,
+        operation_id: &str,
+        attempt: &str,
+        epoch: Option<u64>,
         action: &Action,
     ) -> Result<Decision, ApiError> {
         if !text(&action.resource)
@@ -958,9 +1077,7 @@ impl Operations {
             if journal.closed {
                 return Err(ended());
             }
-            if journal.attempt.as_deref() != Some(attempt) {
-                return Err(not_owner());
-            }
+            owned(journal, attempt, epoch)?;
             if let Some(step) = journal
                 .steps
                 .iter()
@@ -1000,13 +1117,40 @@ impl Operations {
         sequence: u64,
         arm_operation: &str,
     ) -> Result<(), ApiError> {
+        self.observe_at(operation_id, attempt, None, sequence, arm_operation)
+    }
+
+    /// [`Self::observe`] refused `actuator_fence_stale` once `fence` was
+    /// superseded.
+    pub(super) fn observe_fenced(
+        &self,
+        operation_id: &str,
+        fence: &Fence,
+        sequence: u64,
+        arm_operation: &str,
+    ) -> Result<(), ApiError> {
+        self.observe_at(
+            operation_id,
+            &fence.attempt,
+            Some(fence.epoch),
+            sequence,
+            arm_operation,
+        )
+    }
+
+    fn observe_at(
+        &self,
+        operation_id: &str,
+        attempt: &str,
+        epoch: Option<u64>,
+        sequence: u64,
+        arm_operation: &str,
+    ) -> Result<(), ApiError> {
         if !text(arm_operation) {
             return Err(invalid("cloud operation ID is invalid"));
         }
         self.update_journal(operation_id, |journal| {
-            if journal.attempt.as_deref() != Some(attempt) {
-                return Err(not_owner());
-            }
+            owned(journal, attempt, epoch)?;
             let index = journal
                 .steps
                 .iter()
@@ -1036,13 +1180,40 @@ impl Operations {
         sequence: u64,
         observed: &str,
     ) -> Result<(), ApiError> {
+        self.settle_at(operation_id, attempt, None, sequence, observed)
+    }
+
+    /// [`Self::settle`] refused `actuator_fence_stale` once `fence` was
+    /// superseded.
+    pub(super) fn settle_fenced(
+        &self,
+        operation_id: &str,
+        fence: &Fence,
+        sequence: u64,
+        observed: &str,
+    ) -> Result<(), ApiError> {
+        self.settle_at(
+            operation_id,
+            &fence.attempt,
+            Some(fence.epoch),
+            sequence,
+            observed,
+        )
+    }
+
+    fn settle_at(
+        &self,
+        operation_id: &str,
+        attempt: &str,
+        epoch: Option<u64>,
+        sequence: u64,
+        observed: &str,
+    ) -> Result<(), ApiError> {
         if !text(observed) {
             return Err(invalid("observed result is invalid"));
         }
         self.update_journal(operation_id, |journal| {
-            if journal.attempt.as_deref() != Some(attempt) {
-                return Err(not_owner());
-            }
+            owned(journal, attempt, epoch)?;
             let index = journal
                 .steps
                 .iter()

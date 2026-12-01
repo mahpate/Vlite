@@ -8,7 +8,9 @@
 //! actuator stopped; OD-006: no qualification, quota or budget proof). Every effect goes
 //! through one [`Driver`], which claims the operation first: without an
 //! `ActuatorStopped` proof a second attempt is refused before the port is
-//! called.
+//! called. The driver holds the fence generation it claimed and every
+//! journal mutation names it, so once another attempt takes over, this
+//! driver's next record (and so dispatch) is refused `actuator_fence_stale`.
 //!
 //! - ITEM-009: an operation-owned resource is created with a create-only
 //!   PUT (the port contract: `If-None-Match: *`), recorded before dispatch,
@@ -1903,13 +1905,17 @@ pub(super) struct Driver<'a> {
     ops: &'a Operations,
     arm: &'a dyn Arm,
     intent: &'a Intent,
-    attempt: String,
+    /// The owner and fence generation this attempt claimed: every journal
+    /// mutation names it, so a superseded driver is refused before it can
+    /// record (and so dispatch) anything.
+    fence: Fence,
     polls: usize,
 }
 
 impl<'a> Driver<'a> {
     /// Claims the operation for `attempt` before anything can reach the
-    /// port: taking over another attempt needs its `ActuatorStopped` proof.
+    /// port: taking over another attempt needs its `ActuatorStopped` proof
+    /// at the journal's current fence generation.
     pub(super) fn new(
         ops: &'a Operations,
         arm: &'a dyn Arm,
@@ -1918,12 +1924,12 @@ impl<'a> Driver<'a> {
         prior: Option<&ActuatorStopped>,
         polls: usize,
     ) -> Result<Self, ApiError> {
-        ops.claim(&intent.operation_id, attempt, prior)?;
+        let fence = ops.claim(&intent.operation_id, attempt, prior)?;
         Ok(Self {
             ops,
             arm,
             intent,
-            attempt: attempt.to_owned(),
+            fence,
             polls,
         })
     }
@@ -1988,7 +1994,7 @@ impl<'a> Driver<'a> {
 
     fn settle(&self, sequence: u64, observed: &str) -> Result<(), ApiError> {
         self.ops
-            .settle(self.op(), &self.attempt, sequence, observed)
+            .settle_fenced(self.op(), &self.fence, sequence, observed)
     }
 
     /// The latest step for `action` in the journal.
@@ -2024,12 +2030,12 @@ impl<'a> Driver<'a> {
     /// cloud operation ID; a resume polls that ID instead. Returns the step
     /// and the operation's outcome, for the caller's readback.
     fn dispatch(&self, action: &Action, call: Call) -> Result<Dispatched, ApiError> {
-        match self.ops.record(self.op(), &self.attempt, action)? {
+        match self.ops.record_fenced(self.op(), &self.fence, action)? {
             Decision::Settled(_) => Ok(Dispatched::Settled),
             Decision::Dispatch(sequence) => match self.arm.begin(&call) {
                 Ok(operation) => {
                     self.ops
-                        .observe(self.op(), &self.attempt, sequence, &operation)?;
+                        .observe_fenced(self.op(), &self.fence, sequence, &operation)?;
                     Ok(Dispatched::Pending(sequence, self.wait(Some(&operation))))
                 }
                 // The port guarantees a refused call took no effect, so
@@ -2126,7 +2132,7 @@ impl<'a> Driver<'a> {
                 "a pre-existing prerequisite does not match the profile",
             ));
         }
-        match self.ops.record(self.op(), &self.attempt, &action)? {
+        match self.ops.record_fenced(self.op(), &self.fence, &action)? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, "verified"),
             Decision::Settled(_) => Ok(()),
         }
@@ -2345,7 +2351,7 @@ impl<'a> Driver<'a> {
                 // this action before the absence was read. A reconciled
                 // step was recorded (and may be running) meanwhile: it
                 // needs its own terminal poll below.
-                None => match self.ops.record(self.op(), &self.attempt, &action)? {
+                None => match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                     Decision::Dispatch(n) => return self.settle(n, "absent"),
                     Decision::Reconcile(_) | Decision::Settled(_) => {}
                 },
@@ -2363,7 +2369,7 @@ impl<'a> Driver<'a> {
                     if !proven(Some(&found)) {
                         return Err(fence_unproven(&verb));
                     }
-                    match self.ops.record(self.op(), &self.attempt, &action)? {
+                    match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                         Decision::Dispatch(n) => return self.settle(n, done),
                         Decision::Reconcile(_) | Decision::Settled(_) => {}
                     }
@@ -2437,7 +2443,7 @@ impl<'a> Driver<'a> {
             })
         ) {
             let plan = self.verify_receipt(objects, expected_receipt)?;
-            match self.ops.record(self.op(), &self.attempt, &action)? {
+            match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                 Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, &plan)?,
                 Decision::Settled(_) => {}
             }
@@ -2596,7 +2602,7 @@ impl<'a> Driver<'a> {
                 outcome: StepOutcome::Settled { observed },
                 ..
             }) => return held(&observed),
-            _ => match self.ops.record(self.op(), &self.attempt, &action)? {
+            _ => match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                 Decision::Dispatch(n) | Decision::Reconcile(n) => n,
                 Decision::Settled(_) => {
                     return match self.step(&action)?.map(|step| step.outcome) {
@@ -2625,7 +2631,7 @@ impl<'a> Driver<'a> {
                 // A different binding (another executor's, or the fence)
                 // refuses `step_conflict`; a retry then reads it.
                 self.ops
-                    .observe(self.op(), &self.attempt, sequence, &bound)?;
+                    .observe_fenced(self.op(), &self.fence, sequence, &bound)?;
                 bound
             }
         };
@@ -2657,7 +2663,7 @@ impl<'a> Driver<'a> {
         };
         if hold.arm_operation.is_none() {
             self.ops
-                .observe(self.op(), &self.attempt, hold.sequence, GUARD_FENCED)?;
+                .observe_fenced(self.op(), &self.fence, hold.sequence, GUARD_FENCED)?;
             hold = self.step(&action)?.ok_or_else(state_invalid)?;
         }
         let tenant = &self.intent.tenant_id;
@@ -2682,7 +2688,7 @@ impl<'a> Driver<'a> {
         {
             return Ok(());
         }
-        match self.ops.record(self.op(), &self.attempt, &action)? {
+        match self.ops.record_fenced(self.op(), &self.fence, &action)? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, "released"),
             Decision::Settled(_) => Ok(()),
         }
@@ -3019,7 +3025,7 @@ impl Driver<'_> {
             if checked.is_some_and(|checked| checked != planned) {
                 return Err(reader_anchor_changed());
             }
-            match self.ops.record(self.op(), &self.attempt, &action)? {
+            match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                 Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, &planned)?,
                 Decision::Settled(_) => {}
             }
@@ -3152,7 +3158,7 @@ impl Driver<'_> {
                     return Err(routing_unqualified());
                 }
                 let scope = scope.ok_or_else(pin_scope_unproven)?;
-                scope.check(self.intent, &self.attempt)?;
+                scope.check(self.intent, &self.fence.attempt)?;
                 scope.check_route(
                     snapshot
                         .record_for(&self.intent.tenant_id)
@@ -3231,7 +3237,7 @@ impl Driver<'_> {
                     }
                 };
                 if let Some(observed) = observed {
-                    observed.check(scope, self.intent, &self.attempt)?;
+                    observed.check(scope, self.intent, &self.fence.attempt)?;
                 }
                 self.eligible(
                     objects,
@@ -3253,7 +3259,7 @@ impl Driver<'_> {
                     (plan.endpoint.as_deref(), Some(&proof)),
                     now,
                     || {
-                        scope.check(self.intent, &self.attempt)?;
+                        scope.check(self.intent, &self.fence.attempt)?;
                         if let Some(observed) = observed {
                             observed.current()?;
                         }
@@ -3590,7 +3596,7 @@ impl Driver<'_> {
                 action
             }
         };
-        match self.ops.record(self.op(), &self.attempt, &action)? {
+        match self.ops.record_fenced(self.op(), &self.fence, &action)? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self.settle(n, "eligible"),
             Decision::Settled(_) => Ok(()),
         }
@@ -3622,7 +3628,7 @@ impl Driver<'_> {
             ));
         }
         let scope = scope.ok_or_else(pin_scope_unproven)?;
-        scope.check(self.intent, &self.attempt)?;
+        scope.check(self.intent, &self.fence.attempt)?;
         scope.check_route(
             snapshot
                 .record_for(&self.intent.tenant_id)
@@ -3688,7 +3694,7 @@ impl Driver<'_> {
         let mut released = 0;
         for resource in candidates {
             let action = self.action(&resource, RELEASE_PIN, &stopped.replica, true);
-            match self.ops.record(self.op(), &self.attempt, &action)? {
+            match self.ops.record_fenced(self.op(), &self.fence, &action)? {
                 Decision::Dispatch(n) | Decision::Reconcile(n) => {
                     release(&resource, n)?;
                     released += 1;

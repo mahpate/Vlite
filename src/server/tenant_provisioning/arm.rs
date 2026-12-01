@@ -2470,7 +2470,7 @@ mod tests {
             );
             fixture.assert_open(sequence, None, ATTEMPT);
         }
-        let proof = ActuatorStopped::proven_for_test(ATTEMPT);
+        let proof = ActuatorStopped::proven_for_test(ATTEMPT, 1);
         assert_eq!(
             fixture
                 .run(&arm, "worker-b", Some(&proof))
