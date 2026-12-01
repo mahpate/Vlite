@@ -843,12 +843,17 @@ impl<A: OfflineAdapter> Driver<'_, A> {
 
     /// Read-only authority recovery. Never dispatch, claim, release custody,
     /// cancel or infer success from an unchanged/foreign/missing authority.
+    /// Every call, including one that finds a sealed `TransferPrepared`
+    /// record, first re-reads the exact reservation claim (review F2): an
+    /// absent, superseded, corrupt or unreadable claim refuses instead of
+    /// returning historical success as current authority.
     fn reconcile(&mut self, id: &str, owner: &str) -> Result<Status, Error> {
         let current = self.load(id)?;
         let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
         if execution.reservation.owner != owner {
             return Err(Error::Ownership);
         }
+        self.check_claim(&execution.reservation)?;
         if current.record.status.phase == OperationPhase::TransferPrepared {
             return Ok(current.record.status);
         }

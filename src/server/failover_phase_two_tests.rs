@@ -1328,3 +1328,119 @@ fn phase_two_reservation_refuses_until_authority_versions_are_retired() {
     );
     assert_eq!(world.status().phase, OperationPhase::Accepted);
 }
+
+/// Review F2: every reconcile re-reads the claim right after the owner check,
+/// including a sealed `TransferPrepared` result. Historical success is never
+/// returned as current authority once the claim is absent, superseded,
+/// corrupt or unreadable; the retained journal is left untouched.
+#[test]
+fn phase_two_terminal_reconcile_rechecks_the_reservation_claim() {
+    let superseded = |world: &World| {
+        let mut successor = world.adapter().reservation;
+        successor.generation = 9;
+        successor.owner = "attempt-b".into();
+        world
+            .memory
+            .set_raw(&claim_name(world, 9), &claim_bytes(&successor));
+    };
+    let cases: [(fn(&World), Error); 6] = [
+        (|w| w.memory.remove(&claim_name(w, 8)), Error::MissingProof),
+        (superseded, Error::Stale),
+        (
+            |w| w.memory.set_raw(&claim_name(w, 8), b"{}"),
+            Error::Invalid,
+        ),
+        (
+            |w| {
+                w.memory
+                    .fault(Op::List, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Refuse, 0, 1)
+            },
+            Error::Journal(OperationError::Unavailable),
+        ),
+    ];
+    for (tamper, error) in cases {
+        let world = World::new();
+        world.pending();
+        let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+        assert_eq!(done.phase, OperationPhase::TransferPrepared);
+        let name = world.journal.object_name(world.id()).unwrap();
+        let sealed = world.memory.raw(&name).unwrap();
+        tamper(&world);
+        assert_eq!(world.driver().reconcile(world.id(), OWNER), Err(error));
+        assert_eq!(world.memory.raw(&name).unwrap(), sealed);
+        assert_eq!(world.status(), done);
+        assert_eq!(world.count(), 1);
+    }
+}
+
+/// Review F2, nonterminal: a missing or superseded claim takes precedence over
+/// the unchanged, foreign or unreadable authority outcomes of `Reconciling`.
+#[test]
+fn phase_two_reconciling_checks_the_claim_before_reading_authority() {
+    for authority in ["unchanged", "foreign", "missing", "candidate"] {
+        for (superseded, error) in [(false, Error::MissingProof), (true, Error::Stale)] {
+            let world = World::new();
+            world.pending();
+            world
+                .memory
+                .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+            assert_eq!(
+                world.driver().dispatch(world.id(), OWNER, 5),
+                Err(Error::Indeterminate)
+            );
+            let retained = world.driver().load(world.id()).unwrap();
+            match authority {
+                "foreign" => {
+                    let mut foreign = world.initial.clone();
+                    foreign.revision = "f".repeat(32);
+                    world.memory.set_raw(
+                        "authority/authority.json",
+                        &serde_json::to_vec(&foreign).unwrap(),
+                    );
+                }
+                "missing" => world.memory.remove("authority/authority.json"),
+                "candidate" => {
+                    let candidate = retained.record.execution.unwrap().candidate.unwrap();
+                    world.memory.set_raw(
+                        "authority/authority.json",
+                        &serde_json::to_vec(&candidate).unwrap(),
+                    );
+                }
+                _ => {}
+            }
+            if superseded {
+                let mut successor = world.adapter().reservation;
+                successor.generation = 9;
+                successor.owner = "attempt-b".into();
+                world
+                    .memory
+                    .set_raw(&claim_name(&world, 9), &claim_bytes(&successor));
+            } else {
+                world.memory.remove(&claim_name(&world, 8));
+            }
+            assert_eq!(
+                world.driver().reconcile(world.id(), OWNER),
+                Err(error.clone())
+            );
+            let status = world.status();
+            assert_eq!(status.phase, OperationPhase::Reconciling);
+            assert!(status.indeterminate);
+            assert!(status.terminal.is_none());
+            assert_eq!(world.count(), 1);
+        }
+    }
+}
