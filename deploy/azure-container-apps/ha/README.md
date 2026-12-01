@@ -98,7 +98,7 @@ Supply approval switches explicitly, not as JSON strings.
 | Approval | `EnableHa`, `AllowUnqualifiedWriterStorage`; optional `EnableReaders`, `InitializeTenant`. `Rotate` is accepted only to refuse automatic rotation. |
 | Target | Required `SubscriptionId`, `ResourceGroup`, `Location`, `DeploymentId`, `Environment`, `SubnetId`, `GatewayName`, `WriterName`, `StorageAccount`, `ShareName`, `WriterStorageName`; `ReaderName` when readers enabled. Use short opaque lowercase identifiers; ACA names 3..32 characters, no consecutive/trailing hyphens. The orchestration currently limits share/binding names to 3..32 too. |
 | Release | Required digest-pinned `Image` (`...@sha256:<64 hex>`); `WorkloadProfileName=Consumption`. No default image. Digest syntax alone is not capability evidence. |
-| Identity/targets | Required `GatewayIdentityId`, `WriterIdentityId`, `ControlTarget`, `ArchiveTarget`; `ReaderIdentityId` when enabled. Targets contain exactly `account`, `container`, `coordination_container`, `prefix`, `auth=managed_identity`, `client_id`. |
+| Identity/targets | Required `GatewayIdentityId`, `WriterIdentityId`, `ControlTarget`, `ArchiveTarget`, `ArchiveAuthority`; `ReaderIdentityId` when enabled. Targets contain exactly `account`, `container`, `coordination_container`, `prefix`, `auth=managed_identity`, `client_id`. |
 | Key material | Positive `SecretGeneration`, lowercase `ActiveKid` (1..64 ASCII letters/digits/underscore/hyphen), exact `WriterAudience`; `ReaderAudience` when enabled. First initialization needs private offline `gateway-keygen` files via `SigningKeySourceFile`, `PublicKeyBundleSourceFile`. No implicit key generation. |
 | Scaling | Required `GatewayMinReplicas` >=2, mandatory `GatewayMaxReplicas` >=min and <=1000, positive `GatewayHttpConcurrency`. Gateway config `max_replicas` must match scale max. Writer is fixed min=max=1 with no scale rules. |
 | Resources | Required `GatewayCpu`, `GatewayMemory`, `WriterCpu`, `WriterMemory`; `ReaderCpu`, `ReaderMemory` when enabled. CPU 0.25..2 in 0.25 increments; explicit RAM is twice CPU in `Gi`. This validates supported pairs, not measured headroom. |
@@ -118,6 +118,14 @@ named script parameters. Trust builders receive role-specific `Audience`.
 The optional Config-only `ReadRouting` must be `writer_only`;
 `ReaderSharedKeyFile` is refused. No authority/epoch/lineage or capability
 attestation parameter is invented where an operational protocol is missing.
+
+`ArchiveAuthority` is a hashtable containing `ServerPath`, `TargetFile`,
+`Object`, `AdminDir`, and optionally `SharedKeyFile`. It locates the existing
+`vlite-server` control-store read; do not add `OperationId`, `TenantId`, or
+`DeploymentId`. The deployment resolves its own ID through the create-time
+store link and requires `ArchiveTarget` and the writer identity to match that
+record before rollout checks. This lookup does not bypass the qualification
+gate or apply a secret-materialization plan.
 
 `IsolatedReaderPins` is an optional Boolean in `-Config` or an explicit
 `-IsolatedReaderPins` switch. It requires `EnableReaders` and adds

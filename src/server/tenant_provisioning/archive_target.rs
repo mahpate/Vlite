@@ -267,11 +267,11 @@ fn identities(profile: &aca::Profile, target: &ArchiveTarget) -> Result<(), ApiE
     Ok(())
 }
 
-/// Refuses a new create (`operation_id`) naming a deployment already linked
-/// to another operation, before anything is retained: one deployment hosts
-/// one tenant's writer, and a replayed or rebinding create cannot take it
-/// over. A create that loses a concurrent race is refused by [`bind`] and
-/// every consumer then mismatches it.
+/// Preflights a new create (`operation_id`) naming a deployment already
+/// linked to another operation: one deployment hosts one tenant's writer,
+/// and a replayed or rebinding create cannot take it over. The intent is
+/// persisted before the create-only link, so a concurrent loser can remain
+/// stored but unbound; [`bind`] refuses it and every consumer fails closed.
 pub(super) fn check_link(
     ops: &Operations,
     payload: &Payload,
