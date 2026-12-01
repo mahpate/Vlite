@@ -1,0 +1,235 @@
+use super::*;
+use reqwest::blocking::Request;
+use seed::filerest::{Reply, Transport, install};
+use std::cell::{Cell, RefCell};
+
+fn profile() -> Value {
+    let mut p: Value = serde_json::from_slice(&declared(ENVIRONMENT, &[STORAGE], &[])).unwrap();
+    p["resources"][1]["body"]["properties"]["azureFile"]["accountName"] = json!("seedaccount");
+    let t = &mut p["resources"][0]["body"]["properties"]["template"];
+    t["volumes"] = json!([{"name":"data","storageType":"AzureFile","storageName":"tenant-a-data"}]);
+    let c = &mut t["containers"][0];
+    c["volumeMounts"] = json!([{"volumeName":"data","mountPath":"/data"}]);
+    c["command"] = json!(["/usr/local/bin/vlite-server"]);
+    c["args"] = json!(["/data/vectors.vlite", "--serve-mode", "writer"]);
+    p
+}
+
+fn setup(p: Value) -> (World, SeedReceipt) {
+    seeded_in(world_in(
+        true,
+        &serde_json::to_vec(&p).unwrap(),
+        &[WRITER, STORAGE],
+    ))
+}
+
+struct Recording<F>(F);
+impl<F: Fn(Request) -> Result<Reply, ApiError>> Transport for Recording<F> {
+    fn send(&self, r: Request, limit: u64) -> Result<Reply, ApiError> {
+        assert_eq!(limit, MAX_BYTES);
+        assert_eq!(r.headers()["x-ms-file-request-intent"], "backup");
+        assert_eq!(
+            r.url().host_str(),
+            Some("seedaccount.file.core.windows.net")
+        );
+        assert_eq!(r.url().scheme(), "https");
+        (self.0)(r)
+    }
+}
+
+fn reply(status: u16, bytes: Vec<u8>) -> Reply {
+    Reply {
+        status,
+        bytes,
+        error_code: (status == 404).then(|| "ResourceNotFound".to_owned()),
+    }
+}
+
+fn run(w: &World, attempt: &str, files: &dyn Transport) -> Result<SeedReceipt, ApiError> {
+    let ops = Operations::new(w.memory.clone(), "provisioning");
+    install(
+        &ops,
+        &w.objects,
+        w.op(),
+        attempt,
+        w.dir.path(),
+        &key_source::right(),
+        files,
+    )
+}
+
+#[test]
+fn lost_rename_ack_reconciles_exact_target_without_a_second_write() {
+    for ack_lost in [true, false] {
+        let (w, receipt) = setup(profile());
+        let bytes = std::fs::read(files(w.dir.path(), w.op()).0).unwrap();
+        let dir = format!("/tenant-data/vlite-stage-{}", w.op());
+        let stage = format!("{dir}/seed.vlite");
+        let final_path = "/tenant-data/vectors.vlite";
+        let published = Cell::new(false);
+        let writes = RefCell::new(Vec::new());
+        let service = Recording(|r: Request| {
+            let path = r.url().path();
+            let query = r.url().query();
+            let step = w.ops.journal(w.op()).unwrap().steps.pop().unwrap();
+            assert_eq!(
+                step.action.resource,
+                format!("https://seedaccount.file.core.windows.net{final_path}")
+            );
+            if r.method() == reqwest::Method::GET {
+                assert!(query.is_none());
+                if path == stage || (path == final_path && published.get()) {
+                    return Ok(reply(200, bytes.clone()));
+                }
+                assert_eq!(path, final_path);
+                return Ok(reply(404, vec![]));
+            }
+            assert_eq!(r.method(), reqwest::Method::PUT);
+            assert_eq!(step.outcome, StepOutcome::Uncertain {});
+            writes
+                .borrow_mut()
+                .push((path.to_owned(), query.map(str::to_owned)));
+            match query {
+                Some("restype=directory") => assert_eq!(path, dir),
+                None => {
+                    assert_eq!(path, stage);
+                    assert_eq!(
+                        r.headers()["x-ms-content-length"].to_str().unwrap(),
+                        bytes.len().to_string()
+                    );
+                }
+                Some("comp=range") => {
+                    assert_eq!(path, stage);
+                    assert_eq!(
+                        r.headers()["x-ms-range"].to_str().unwrap(),
+                        format!("bytes=0-{}", bytes.len() - 1)
+                    );
+                    assert_eq!(r.body().unwrap().as_bytes().unwrap(), bytes);
+                }
+                Some("comp=rename") => {
+                    assert_eq!(path, final_path);
+                    assert_eq!(
+                        r.headers()["x-ms-file-rename-source"].to_str().unwrap(),
+                        format!("https://seedaccount.file.core.windows.net{stage}")
+                    );
+                    assert_eq!(r.headers()["x-ms-file-rename-replace-if-exists"], "false");
+                    assert!(!published.replace(true));
+                    if ack_lost {
+                        return Err(invalid("lost acknowledgement"));
+                    }
+                    return Ok(reply(200, vec![]));
+                }
+                other => panic!("unexpected query {other:?}"),
+            }
+            Ok(reply(201, vec![]))
+        });
+        if ack_lost {
+            assert_eq!(
+                run(&w, ATTEMPT, &service).unwrap_err().code,
+                "seed_install_unconfirmed"
+            );
+            assert_eq!(
+                w.ops.journal(w.op()).unwrap().steps.last().unwrap().outcome,
+                StepOutcome::Uncertain {}
+            );
+            published.set(false);
+            assert_eq!(
+                run(&w, ATTEMPT, &service).unwrap_err().code,
+                "seed_install_unconfirmed"
+            );
+            published.set(true);
+        }
+        assert_eq!(run(&w, ATTEMPT, &service).unwrap(), receipt);
+        assert_eq!(run(&w, ATTEMPT, &service).unwrap(), receipt);
+        assert_eq!(
+            *writes.borrow(),
+            vec![
+                (dir, Some("restype=directory".into())),
+                (stage.clone(), None),
+                (stage, Some("comp=range".into())),
+                (final_path.into(), Some("comp=rename".into()))
+            ]
+        );
+    }
+}
+
+#[test]
+fn partial_or_foreign_stage_is_never_reopened_and_cancellation_stops_before_upload() {
+    for cancel in [false, true] {
+        let (w, _) = setup(profile());
+        let puts = Cell::new(0);
+        let service = Recording(|r: Request| {
+            if r.method() == reqwest::Method::GET {
+                assert_eq!(r.url().path(), "/tenant-data/vectors.vlite");
+                return Ok(reply(404, vec![]));
+            }
+            assert_eq!(puts.replace(1), 0);
+            assert_eq!(r.url().query(), Some("restype=directory"));
+            if cancel {
+                request_cancel(&w.ops, &w.objects, &w.intent, NOW).unwrap();
+            }
+            Ok(reply(if cancel { 201 } else { 409 }, vec![]))
+        });
+        let expected = if cancel {
+            "operation_not_provisionable"
+        } else {
+            "seed_install_unconfirmed"
+        };
+        assert_eq!(run(&w, ATTEMPT, &service).unwrap_err().code, expected);
+        assert_eq!(run(&w, ATTEMPT, &service).unwrap_err().code, expected);
+        assert_eq!(puts.get(), 1);
+        assert_eq!(
+            w.ops.journal(w.op()).unwrap().steps.last().unwrap().outcome,
+            StepOutcome::Uncertain {}
+        );
+    }
+}
+
+#[test]
+fn existing_foreign_final_and_misbound_profiles_cannot_dispatch() {
+    let (w, _) = setup(profile());
+    let foreign = Recording(|r: Request| {
+        assert_eq!(r.method(), reqwest::Method::GET);
+        assert_eq!(r.url().path(), "/tenant-data/vectors.vlite");
+        Ok(reply(200, b"different database".to_vec()))
+    });
+    assert_eq!(
+        run(&w, "not-the-owner", &foreign).unwrap_err().code,
+        "actuator_not_owner"
+    );
+    assert_eq!(
+        run(&w, ATTEMPT, &foreign).unwrap_err().code,
+        "seed_install_conflict"
+    );
+    let changes: &[fn(&mut Value)] = &[
+        |p| p["resources"][0]["body"]["properties"]["template"]["initContainers"] = json!([]),
+        |p| p["resources"][1]["body"]["properties"]["azureFile"]["accessMode"] = json!("ReadOnly"),
+        |p| p["resources"][1]["body"]["properties"]["azureFile"]["shareName"] = json!("../another"),
+        |p| p["resources"][1]["body"]["properties"]["azureFile"]["accountName"] = Value::Null,
+        |p| {
+            p["resources"][0]["body"]["properties"]["template"]["containers"][0]["volumeMounts"]
+                [0]["subPath"] = json!("unrelated")
+        },
+        |p| {
+            p["resources"][0]["body"]["properties"]["template"]["volumes"][0]["storageName"] =
+                json!("other")
+        },
+        |p| {
+            p["resources"][0]["body"]["properties"]["template"]["containers"][0]["args"][0] =
+                json!("/other/vectors.vlite")
+        },
+    ];
+    for change in changes {
+        let mut p = profile();
+        change(&mut p);
+        let (w, _) = setup(p);
+        let journal = w.ops.journal(w.op()).unwrap();
+        assert_eq!(
+            run(&w, ATTEMPT, &Recording(|_| panic!("sent before binding")))
+                .unwrap_err()
+                .code,
+            "seed_share_unbound"
+        );
+        assert_eq!(w.ops.journal(w.op()).unwrap(), journal);
+    }
+}

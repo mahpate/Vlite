@@ -41,6 +41,8 @@ use crate::{CreateOptions, Database, EncryptionKey, FormatVersion, MAX_DIMENSION
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
+pub(super) mod filerest;
+
 pub(super) const RECEIPT_SCHEMA: &str = "vlite.tenant-seed-receipt/1";
 /// Separates configuration digests from content digests.
 const CONFIG_DOMAIN: &[u8] = b"vlite.tenant-seed-config.v1\n";
@@ -980,20 +982,22 @@ pub(super) fn download_create_from(
 /// This checks configuration only: it proves neither that the platform
 /// binds them nor that the writer mounts that storage (OD-002).
 fn configured(loaded: &Loaded, requested: &Destination) -> Result<Destination, ApiError> {
-    use super::resource_id::{Type, parse, singleton};
     let profile = aca::Profile::resolve(loaded)?;
-    let bodies = profile.bodies();
-    let Payload::Create { resources, .. } = &loaded.intent.payload else {
-        return Err(unverified());
-    };
-    let accepted: BTreeSet<_> = resources.iter().map(|id| id.to_ascii_lowercase()).collect();
-    let planned: BTreeSet<_> = bodies.keys().map(|id| id.to_ascii_lowercase()).collect();
-    if accepted.len() != resources.len() || accepted != planned {
+    let destination = configured_destination(&profile)?;
+    if !requested.writer.eq_ignore_ascii_case(&destination.writer)
+        || !requested.storage.eq_ignore_ascii_case(&destination.storage)
+    {
         return Err(conflict(
-            "profile_resource_mismatch",
-            "the writer profile does not match the accepted resource inventory",
+            "seed_destination_mismatch",
+            "the seed destination is not the writer and storage the accepted create configures",
         ));
     }
+    Ok(destination)
+}
+
+fn configured_destination(profile: &aca::Profile) -> Result<Destination, ApiError> {
+    use super::resource_id::{Type, parse, singleton};
+    let bodies = profile.bodies();
     let unconfigured = || {
         conflict(
             "seed_destination_unconfigured",
@@ -1020,14 +1024,6 @@ fn configured(loaded: &Loaded, requested: &Destination) -> Result<Destination, A
     match (environment, storage_environment) {
         (Some(declared), Some(holder)) if declared.eq_ignore_ascii_case(holder) => {}
         _ => return Err(unconfigured()),
-    }
-    if !requested.writer.eq_ignore_ascii_case(writer)
-        || !requested.storage.eq_ignore_ascii_case(storage)
-    {
-        return Err(conflict(
-            "seed_destination_mismatch",
-            "the seed destination is not the writer and storage the accepted create configures",
-        ));
     }
     Destination::new(writer, storage)
 }

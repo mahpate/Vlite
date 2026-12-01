@@ -1168,6 +1168,8 @@ mod create {
     /// Staging is not installation or readiness, and the destination is
     /// only named, not proven bound (OD-002). The key is caller-supplied.
     mod publication {
+        mod filerest;
+
         use super::*;
         use crate::server::cloud_backup::fake::{Fault, Op};
         use crate::server::control_state::Route;
