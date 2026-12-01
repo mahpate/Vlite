@@ -384,8 +384,20 @@ These properties are proven by offline stateful-mock tests in
 `measure-gateway.test.ps1` (success, every refusal, early-failure cleanup, failed
 environment, foreign leftover, sticky resource and fixture-cleanup failure).
 Twelve deliberate source mutations of the preflight, environment and cleanup code
-(seven against `62c835ba`, five against `ceef4d2c`) each made the suite fail. The
-mode has not yet run against Azure, so it is not live-qualified.
+(seven against `62c835ba`, five against `ceef4d2c`) each made the suite fail.
+
+One live pilot, `m4eg01` (MEAS-004, profile `pilot`, clean `c8166e81`), ran in this
+mode on 2026-12-01 from 17:47:14Z to 18:34:52Z. It ended `status: Succeeded`,
+`measurementStatus: Collected` and `cleanupStatus: Restored`, with no failed step
+or cleanup step. The harness's own wait confirmed that no run resource, run grant
+or managed group remained. An independent read-only check afterwards found exactly
+the seven original resources, no `ME_` group, nothing tagged
+`vliteMeasurement=m4eg01` and no role assignment at or under the group's scope.
+The synchronous delete of the run environment alone took about 24 minutes, so a
+run needs roughly 50 minutes end to end. This is one successful run of the
+ownership and cleanup path, not production qualification: unknown-create
+reconciliation, sticky resources and foreign leftovers are still covered only by
+the mock tests, and the load result is `proposal_evidence_only` (see `measure.md`).
 
 ## 3. MEAS-005 process observers
 

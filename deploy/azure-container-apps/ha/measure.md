@@ -238,7 +238,7 @@ refused for MEAS-006.
 **This is proposal evidence for fencing overhead, not an SLO, a stale-ack
 window, or HA qualification.**
 
-## MEAS-004/005 gateway orchestration (pilot failed; no measurement evidence)
+## MEAS-004/005 gateway orchestration (MEAS-004 proposal evidence only; MEAS-005 not run)
 
 `-Measurements MEAS-004` or `MEAS-005` dispatches to `measure-gateway.ps1`.
 `-Plan` works on any host. It prints every step with placeholders
@@ -543,6 +543,46 @@ the original summary/postflight failure rather than rewriting it.
 The bounded read-only monitor confirmed the exact group absent at
 `2026-11-24T12:57:02.7974840Z` without another delete. Collection and cleanup
 for this attempt are complete; the load and qualification limitations remain.
+
+Existing-group pilot `m4eg01` (2026-12-01, 17:47:14Z to 18:34:52Z) was the
+first live run of `-TargetResourceGroup vlite-ha-test-20261126`. It ran from
+clean `c8166e81a16344a354716828d8377ddbf59a4df8` with profile `pilot` and a
+matching release server (sha256
+`33d4fed82c09e1dd456c0c26369974856d8d40c2eaf64bb97a93e0bcbc2aba8d`). Run
+resources were tagged `vliteMeasurement=m4eg01`,
+`vliteMeasurementOwner=ha-harness` and an expiry one day out. The summary
+recorded:
+
+- `status: Succeeded`, `measurementStatus: Collected`, `incompleteReasons: []`,
+  and no failed step, failure reason or diagnostic.
+- Fixture `a2d46b6a8f4826f0803971db4b70b424a57de0f36d608ad872260bab6292ec38`,
+  removed after distribution. Publish execution `vlite-meas-m4eg01-pub-tbsplcg`
+  and driver execution `vlite-meas-m4eg01-drv-nidmjco` both succeeded.
+- Identical before/after inventories: two gateway replicas of revision
+  `vlite-meas-m4eg01-gw--gfr0l2e` and one writer replica of
+  `vlite-meas-m4eg01-wr--7gbuods`, all with zero restarts.
+- `MEAS-004-load.json` (sha256
+  `ac1969be1c6adaaf00fa32be7d07045e36212ceddd0ff413d5f20d9dfdc45afe`): one ABBA
+  pass at 5 RPS with 1 s windows, 20 of 20 requests HTTP 200, no semantic
+  mismatch, no late or capacity skip. Difference of window means 6.02 ms,
+  p50 5.54 ms and p95 11.19 ms, over two paired windows.
+- `cleanupStatus: Restored`. Grants, apps and jobs were deleted within about
+  two minutes; the environment delete alone took about 24 minutes, followed by
+  the workspace, registry, storage and identities. The whole run took about
+  48 minutes.
+
+An independent read-only check from a separate Azure CLI then found exactly
+the seven original resources, no `ME_` group, no resource or group tagged
+`vliteMeasurement=m4eg01`, and no role assignment at or under the group scope.
+This is the first live MEAS-004 run whose own cleanup reached a verified
+state; `m4log72` and `m4fix24b` both stopped at `WaitDeleted`.
+
+The pilot's load is tiny by design and is `proposal_evidence_only`. Paired
+window deltas are not a per-request overhead distribution, `scale_out` is
+unknown and `replica_seconds` is null, and fixed-two runs do not satisfy the
+scale requirement. The result shows that the existing-group ownership and
+cleanup path worked once against Azure. It does not qualify serving, SLOs,
+scale-out, clocks or any gate.
 
 **No MEAS-005 evidence exists. Neither the pilot, either full-profile collection
 nor the local generator check qualifies serving, SLOs or gates.**
