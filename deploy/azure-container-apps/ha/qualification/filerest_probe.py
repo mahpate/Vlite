@@ -11,6 +11,8 @@ Example (plan only):
       --confirm-target ACCOUNT/SHARE
 
 Add --live to execute, with VLITE_FILEREST_TOKEN set in the environment.
+For a private endpoint without changing VNet DNS, pass --connect-ip; TLS still
+validates the storage account hostname.
 Probe f simulates losing an acknowledgement at the application boundary; it
 also reconciles an actual transport failure, without retrying the rename.
 These bounded observations do not prove absence of all possible interleavings.
@@ -22,9 +24,12 @@ from dataclasses import dataclass
 from email.utils import formatdate
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import threading
 from urllib.parse import quote
 import uuid
@@ -40,6 +45,19 @@ PROBES = (
     ("e", "observe final absent while stage is incomplete and abandoned"),
     ("f", "simulate lost acknowledgement; reconcile exact-path GET and SHA-256"),
 )
+PRIVATE_IPV4_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+)))
+
+
+def private_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as error:
+        raise argparse.ArgumentTypeError("must be a private IPv4 address") from error
+    if not any(address in network for network in PRIVATE_IPV4_NETWORKS):
+        raise argparse.ArgumentTypeError("must be a private IPv4 address")
+    return str(address)
 
 
 class ProbeFailure(Exception):
@@ -50,6 +68,17 @@ class TransportFailure(ProbeFailure):
     def __init__(self, status):
         super().__init__("transport_outcome_unknown")
         self.status = status
+
+
+class DirectAddressHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, address, timeout):
+        self.address = private_ipv4(address)
+        self._tls_context = ssl.create_default_context()
+        super().__init__(host, timeout=timeout, context=self._tls_context)
+
+    def connect(self):
+        self.sock = socket.create_connection((self.address, self.port), self.timeout)
+        self.sock = self._tls_context.wrap_socket(self.sock, server_hostname=self.host)
 
 
 def require(condition, code):
@@ -100,7 +129,7 @@ class Response:
 
 
 class Client:
-    def __init__(self, target, connection_factory=None):
+    def __init__(self, target, connection_factory=None, connect_ip=None):
         self.target = target
         token = os.environ.get("VLITE_FILEREST_TOKEN", "")
         require(
@@ -108,7 +137,15 @@ class Client:
             "missing_or_invalid_VLITE_FILEREST_TOKEN",
         )
         self._token = token
-        self._connection_factory = connection_factory or http.client.HTTPSConnection
+        if connection_factory is not None:
+            self._connection_factory = connection_factory
+        elif connect_ip is not None:
+            address = private_ipv4(connect_ip)
+            self._connection_factory = lambda host, timeout: DirectAddressHTTPSConnection(
+                host, address, timeout
+            )
+        else:
+            self._connection_factory = http.client.HTTPSConnection
         self.requests = []
         self._lock = threading.Lock()
 
@@ -318,6 +355,8 @@ def main(argv=None):
     parser.add_argument("--share", required=True)
     parser.add_argument("--prefix", required=True, help="existing directory inside the share")
     parser.add_argument("--confirm-target", required=True, help="must equal ACCOUNT/SHARE")
+    parser.add_argument("--connect-ip", type=private_ipv4,
+                        help="private endpoint IPv4; TLS still validates the account hostname")
     parser.add_argument("--live", action="store_true", help="execute instead of printing a plan")
     args = parser.parse_args(argv)
 
@@ -334,7 +373,7 @@ def main(argv=None):
                   "prerequisite": "share and prefix directory already exist",
                   "probes": [{"probe": name, "plan": plan} for name, plan in PROBES]})
             return 0
-        Harness(Client(target), emit).run()
+        Harness(Client(target, connect_ip=args.connect_ip), emit).run()
         return 0
     except ProbeFailure as error:
         emit({"outcome": "failed", "error": str(error)})

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import threading
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,23 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 import filerest_probe as probe
+
+
+class DirectAddressConnectionTests(unittest.TestCase):
+    def test_https_uses_private_address_and_account_hostname_for_tls(self):
+        host = "testaccount.file.core.windows.net"
+        raw_socket = object()
+        tls_socket = object()
+        connection = probe.DirectAddressHTTPSConnection(host, "10.245.1.4", timeout=30)
+        self.assertTrue(connection._tls_context.check_hostname)
+        self.assertEqual(connection._tls_context.verify_mode, ssl.CERT_REQUIRED)
+        with patch.object(probe.socket, "create_connection", return_value=raw_socket) as connect, \
+                patch.object(connection._tls_context, "wrap_socket",
+                             return_value=tls_socket) as wrap:
+            connection.connect()
+        connect.assert_called_once_with(("10.245.1.4", 443), 30)
+        wrap.assert_called_once_with(raw_socket, server_hostname=host)
+        self.assertIs(connection.sock, tls_socket)
 
 
 class FakeFileREST(BaseHTTPRequestHandler):
@@ -270,6 +288,19 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual([record["probe"] for record in records], list("abcdef"))
         self.assertNotIn("local-test-token", output.getvalue())
 
+    def test_live_cli_passes_private_endpoint_address_to_client(self):
+        output = io.StringIO()
+        args = ["--account", "testaccount", "--share", "testshare",
+                "--prefix", "qualification", "--confirm-target", "testaccount/testshare",
+                "--connect-ip", "10.245.1.4", "--live"]
+        with patch.object(probe, "Client", return_value=self.client) as client, \
+                redirect_stdout(output):
+            self.assertEqual(probe.main(args), 0)
+        client.assert_called_once_with(
+            probe.Target("testaccount", "testshare", "qualification"),
+            connect_ip="10.245.1.4",
+        )
+
     def test_wrong_conflict_error_is_not_a_passing_refusal(self):
         self.server.conflict_error = "SharingViolation"
         with self.assertRaisesRegex(probe.ProbeFailure, "unexpected_service_error"):
@@ -353,6 +384,14 @@ class CLITests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 with self.assertRaises(probe.ProbeFailure):
                     probe.Target(account, share, prefix)
+
+    def test_connect_ip_requires_private_ipv4(self):
+        for address in ("not-an-ip", "8.8.8.8", "127.0.0.1", "fe80::1"):
+            with self.subTest(address=address), \
+                    redirect_stdout(io.StringIO()), patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as error:
+                    probe.main(self.ARGS + ["--connect-ip", address])
+            self.assertEqual(error.exception.code, 2)
 
     def test_all_target_arguments_are_required(self):
         for flag in ("--account", "--share", "--prefix", "--confirm-target"):
