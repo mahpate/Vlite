@@ -652,7 +652,8 @@ pub(super) mod create {
     fn a_create_is_seeded_from_its_profile_and_its_receipt_journaled() {
         let dir = private_dir();
         let (ops, op) = claimed(&profile(Some(plain(3))), EMPTY);
-        let made = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap();
+        let made =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None).unwrap();
         assert_eq!(made.operation_id, op);
         assert_eq!(made.configuration_digest, config(3).digest());
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), Some(made.seed()));
@@ -661,7 +662,8 @@ pub(super) mod create {
         let (database, _) = files(dir.path(), &op);
         let bytes = std::fs::read(&database).unwrap();
         let journal = ops.journal(&op).unwrap();
-        let again = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap();
+        let again =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None).unwrap();
         assert_eq!(again, made);
         assert_eq!(std::fs::read(&database).unwrap(), bytes);
         assert_eq!(ops.journal(&op).unwrap(), journal);
@@ -671,12 +673,27 @@ pub(super) mod create {
     fn an_encrypted_create_needs_the_supplied_key() {
         let dir = private_dir();
         let (ops, op) = claimed(&profile(Some(referenced(SECRET))), EMPTY);
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "seed_key_unavailable");
         assert!(entries(dir.path()).is_empty());
-        let made = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), Some(&key(7))).unwrap();
+        let made = seed::seed_create(
+            &ops,
+            &op,
+            &ops.fence_now(&op, ATTEMPT),
+            dir.path(),
+            Some(&key(7)),
+        )
+        .unwrap();
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), Some(made.seed()));
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), Some(&key(8))).unwrap_err();
+        let error = seed::seed_create(
+            &ops,
+            &op,
+            &ops.fence_now(&op, ATTEMPT),
+            dir.path(),
+            Some(&key(8)),
+        )
+        .unwrap_err();
         assert_eq!(error.code, "seed_artifact_unverified");
     }
 
@@ -685,20 +702,68 @@ pub(super) mod create {
         let dir = private_dir();
         // Unclaimed, then claimed by another attempt.
         let (ops, op) = accepted(&profile(Some(plain(3))), EMPTY);
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "actuator_not_owner");
         ops.claim(&op, "worker-b", None).unwrap();
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "actuator_not_owner");
         assert!(entries(dir.path()).is_empty());
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), None);
 
         // An unsupported profile.
         let (ops, op) = claimed(&profile(None), EMPTY);
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "seed_configuration_unsupported");
         assert!(entries(dir.path()).is_empty());
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), None);
+    }
+
+    #[test]
+    fn a_superseded_fence_cannot_seed_or_record_a_seed_even_for_the_same_attempt() {
+        // F3.2: A/1 is taken over by B/2 and A reclaims at A/3. The old A/1
+        // fence carries the current attempt name but a superseded
+        // generation, so it must be refused as stale rather than admitted
+        // by an attempt-only ownership check.
+        let dir = private_dir();
+        let (ops, op) = accepted(&profile(Some(plain(3))), EMPTY);
+        let stale = ops.claim(&op, ATTEMPT, None).unwrap();
+        let b = ops
+            .claim(
+                &op,
+                "worker-b",
+                Some(&ActuatorStopped::proven_for_test(ATTEMPT, stale.epoch)),
+            )
+            .unwrap();
+        let current = ops
+            .claim(
+                &op,
+                ATTEMPT,
+                Some(&ActuatorStopped::proven_for_test(&b.attempt, b.epoch)),
+            )
+            .unwrap();
+        assert_eq!(stale.attempt, current.attempt);
+        assert!(stale.epoch < current.epoch);
+        let before = ops.journal(&op).unwrap();
+
+        let error = seed::seed_create(&ops, &op, &stale, dir.path(), None).unwrap_err();
+        assert_eq!(error.code, "actuator_fence_stale");
+        assert!(entries(dir.path()).is_empty());
+
+        let elsewhere = private_dir();
+        let seed = seed::seed(elsewhere.path(), &op, &config(3), None)
+            .unwrap()
+            .seed();
+        let error = ops.record_seed(&op, &stale, &seed).unwrap_err();
+        assert_eq!(error.code, "actuator_fence_stale");
+        assert_eq!(ops.journal(&op).unwrap(), before);
+        assert_eq!(recorded_seed(&before), None);
+
+        // The current fence still seeds.
+        let made = seed::seed_create(&ops, &op, &current, dir.path(), None).unwrap();
+        assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), Some(made.seed()));
     }
 
     #[test]
@@ -709,7 +774,8 @@ pub(super) mod create {
         let (ops, op) = claimed(&profile(Some(plain(3))), EMPTY);
         let receipt = seed::seed(dir.path(), &op, &config(3), None).unwrap();
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), None);
-        let made = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap();
+        let made =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None).unwrap();
         assert_eq!(made, receipt);
         assert_eq!(
             recorded_seed(&ops.journal(&op).unwrap()),
@@ -728,7 +794,9 @@ pub(super) mod create {
         std::fs::remove_file(&receipt).unwrap();
         let bytes = std::fs::read(&database).unwrap();
         for _ in 0..2 {
-            let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+            let error =
+                seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+                    .unwrap_err();
             assert_eq!(error.code, "seed_artifact_unverified");
             assert_eq!(std::fs::read(&database).unwrap(), bytes);
             assert!(!receipt.exists());
@@ -749,18 +817,27 @@ pub(super) mod create {
         std::fs::remove_file(&receipt).unwrap();
         let orphan = std::fs::read(&database).unwrap();
         let fresh = private_dir();
-        let made = seed::seed_create(&ops, &op, ATTEMPT, fresh.path(), None).unwrap();
+        let made =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), fresh.path(), None).unwrap();
         assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), Some(made.seed()));
         assert_ne!(made.database_digest, sha256_hex(&orphan));
         let journal = ops.journal(&op).unwrap();
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "seed_artifact_unverified");
         assert_eq!(std::fs::read(&database).unwrap(), orphan);
         assert!(!receipt.exists());
         assert_eq!(ops.journal(&op).unwrap(), journal);
         // Another claimant cannot use fresh staging either.
         let other = private_dir();
-        let error = seed::seed_create(&ops, &op, "other-attempt", other.path(), None).unwrap_err();
+        let error = seed::seed_create(
+            &ops,
+            &op,
+            &ops.fence_now(&op, "other-attempt"),
+            other.path(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.code, "actuator_not_owner");
         assert!(entries(other.path()).is_empty());
     }
@@ -769,7 +846,8 @@ pub(super) mod create {
     fn a_journaled_seed_is_never_reseeded() {
         let dir = private_dir();
         let (ops, op) = claimed(&profile(Some(plain(3))), EMPTY);
-        let made = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap();
+        let made =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None).unwrap();
         let journal = ops.journal(&op).unwrap();
 
         // Lost artifacts, or another staging directory, are refused
@@ -779,7 +857,8 @@ pub(super) mod create {
         std::fs::remove_file(&receipt).unwrap();
         let elsewhere = private_dir();
         for staging in [dir.path(), elsewhere.path()] {
-            let error = seed::seed_create(&ops, &op, ATTEMPT, staging, None).unwrap_err();
+            let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), staging, None)
+                .unwrap_err();
             assert_eq!(error.code, "seed_artifact_unverified");
             assert!(entries(staging).is_empty());
         }
@@ -795,7 +874,8 @@ pub(super) mod create {
         let lost = sha256_hex(b"a seed whose artifacts are lost");
         ops.record(&op, ATTEMPT, &seed_action(&lost)).unwrap();
         let journal = ops.journal(&op).unwrap();
-        let error = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "seed_artifact_unverified");
         assert!(entries(dir.path()).is_empty());
         assert_eq!(ops.journal(&op).unwrap(), journal);
@@ -806,7 +886,8 @@ pub(super) mod create {
         let receipt = seed::seed(dir.path(), &op, &config(3), None).unwrap();
         ops.record(&op, ATTEMPT, &seed_action(&receipt.database_digest))
             .unwrap();
-        let made = seed::seed_create(&ops, &op, ATTEMPT, dir.path(), None).unwrap();
+        let made =
+            seed::seed_create(&ops, &op, &ops.fence_now(&op, ATTEMPT), dir.path(), None).unwrap();
         assert_eq!(made, receipt);
         assert_eq!(
             recorded_seed(&ops.journal(&op).unwrap()),
@@ -875,7 +956,7 @@ pub(super) mod create {
             source: &dyn SeedKeySource,
         ) -> Result<seed::SeedReceipt, ApiError> {
             let (_, objects) = super::publication::control_of(&ops.load(op).unwrap().intent, true);
-            seed::seed_create_from(ops, &objects, op, attempt, dir, source)
+            seed::seed_create_from(ops, &objects, op, &ops.fence_now(op, attempt), dir, source)
         }
 
         /// Refused with `code`, leaving `dir` empty and the journal
@@ -922,8 +1003,15 @@ pub(super) mod create {
                 request_cancel(&ops, &objects, &intent, 1_700_000_000_000).unwrap();
             });
             let dir = private_dir();
-            let error = seed::seed_create_from(&ops, &objects, &op, ATTEMPT, dir.path(), &right())
-                .unwrap_err();
+            let error = seed::seed_create_from(
+                &ops,
+                &objects,
+                &op,
+                &ops.fence_now(&op, ATTEMPT),
+                dir.path(),
+                &right(),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "seed_create_indeterminate");
             let (database, receipt) = files(dir.path(), &op);
             let artifacts = (
@@ -931,8 +1019,15 @@ pub(super) mod create {
                 std::fs::read(&receipt).unwrap(),
             );
             assert!(recorded_seed(&ops.journal(&op).unwrap()).is_some());
-            let error = seed::seed_create_from(&ops, &objects, &op, ATTEMPT, dir.path(), &right())
-                .unwrap_err();
+            let error = seed::seed_create_from(
+                &ops,
+                &objects,
+                &op,
+                &ops.fence_now(&op, ATTEMPT),
+                dir.path(),
+                &right(),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "operation_not_provisionable");
             assert_eq!(
                 artifacts,
@@ -954,16 +1049,30 @@ pub(super) mod create {
                 control.fault(Op::Get, "control/state.json", Fault::Before, 0, 1);
             });
             let dir = private_dir();
-            let error = seed::seed_create_from(&ops, &objects, &op, ATTEMPT, dir.path(), &right())
-                .unwrap_err();
+            let error = seed::seed_create_from(
+                &ops,
+                &objects,
+                &op,
+                &ops.fence_now(&op, ATTEMPT),
+                dir.path(),
+                &right(),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "seed_create_indeterminate");
             let (database, receipt) = files(dir.path(), &op);
             let artifacts = (
                 std::fs::read(&database).unwrap(),
                 std::fs::read(&receipt).unwrap(),
             );
-            let made =
-                seed::seed_create_from(&ops, &objects, &op, ATTEMPT, dir.path(), &right()).unwrap();
+            let made = seed::seed_create_from(
+                &ops,
+                &objects,
+                &op,
+                &ops.fence_now(&op, ATTEMPT),
+                dir.path(),
+                &right(),
+            )
+            .unwrap();
             assert_eq!(recorded_seed(&ops.journal(&op).unwrap()), Some(made.seed()));
             assert_eq!(
                 artifacts,
@@ -996,8 +1105,15 @@ pub(super) mod create {
                 });
             });
             let dir = private_dir();
-            let error = seed::seed_create_from(&ops, &objects, &op, ATTEMPT, dir.path(), &right())
-                .unwrap_err();
+            let error = seed::seed_create_from(
+                &ops,
+                &objects,
+                &op,
+                &ops.fence_now(&op, ATTEMPT),
+                dir.path(),
+                &right(),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "seed_create_indeterminate");
             let (database, receipt) = files(dir.path(), &op);
             assert!(database.is_file());
@@ -1293,7 +1409,8 @@ pub(super) mod create {
 
         fn seeded_in(w: World) -> (World, SeedReceipt) {
             w.ops.claim(w.op(), ATTEMPT, None).unwrap();
-            let made = seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), None).unwrap();
+            let made =
+                seed::seed_create(&w.ops, w.op(), &w.fence(ATTEMPT), w.dir.path(), None).unwrap();
             (w, made)
         }
 
@@ -1304,6 +1421,21 @@ pub(super) mod create {
         impl World {
             fn op(&self) -> &str {
                 &self.intent.operation_id
+            }
+
+            /// `attempt`'s fence at the journal's current generation, read
+            /// from the stored bytes so it neither consumes nor trips a
+            /// store fault or hook injected for the composition under test.
+            /// An absent journal is unclaimed: fence 0, as `journal` reads it.
+            fn fence(&self, attempt: &str) -> Fence {
+                let name = format!("provisioning/operations/{}/journal.json", self.op());
+                let epoch = self.memory.raw(&name).map_or(0, |bytes| {
+                    serde_json::from_slice::<Journal>(&bytes).unwrap().fence
+                });
+                Fence {
+                    attempt: attempt.into(),
+                    epoch,
+                }
             }
 
             fn publish_from(&self, attempt: &str, dir: &Path) -> Result<HandoffManifest, ApiError> {
@@ -1321,7 +1453,7 @@ pub(super) mod create {
                     &self.objects,
                     &self.handoff,
                     self.op(),
-                    attempt,
+                    &self.fence(attempt),
                     dir,
                     None,
                     destination,
@@ -1430,7 +1562,7 @@ pub(super) mod create {
             // No reservation.
             let w = world_with(false);
             w.ops.claim(w.op(), ATTEMPT, None).unwrap();
-            seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), None).unwrap();
+            seed::seed_create(&w.ops, w.op(), &w.fence(ATTEMPT), w.dir.path(), None).unwrap();
             w.refused(ATTEMPT, w.dir.path(), "operation_not_provisionable");
 
             // Cancellation requested.
@@ -1455,7 +1587,10 @@ pub(super) mod create {
                 &w.objects,
                 &w.handoff,
                 "ffffffffffffffffffffffffffffffff",
-                ATTEMPT,
+                &Fence {
+                    attempt: ATTEMPT.into(),
+                    epoch: 1,
+                },
                 w.dir.path(),
                 None,
                 &destination(),
@@ -1754,7 +1889,14 @@ pub(super) mod create {
                     dir: &Path,
                     key: Option<&EncryptionKey>,
                 ) -> Result<SeedReceipt, ApiError> {
-                    seed::recover_receipt(&self.ops, &self.objects, self.op(), attempt, dir, key)
+                    seed::recover_receipt(
+                        &self.ops,
+                        &self.objects,
+                        self.op(),
+                        &self.fence(attempt),
+                        dir,
+                        key,
+                    )
                 }
 
                 /// Refused with `code`, changing no local file, the journal
@@ -1812,7 +1954,8 @@ pub(super) mod create {
                 assert_eq!(contents(w.dir.path()), files);
                 // The existing journaled paths accept the rebuilt receipt.
                 assert_eq!(
-                    seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), None).unwrap(),
+                    seed::seed_create(&w.ops, w.op(), &w.fence(ATTEMPT), w.dir.path(), None)
+                        .unwrap(),
                     made
                 );
                 assert_eq!(w.publish().unwrap().receipt, made);
@@ -1838,7 +1981,7 @@ pub(super) mod create {
                 // No reservation.
                 let w = world_with(false);
                 w.ops.claim(w.op(), ATTEMPT, None).unwrap();
-                seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), None).unwrap();
+                seed::seed_create(&w.ops, w.op(), &w.fence(ATTEMPT), w.dir.path(), None).unwrap();
                 std::fs::remove_file(files(w.dir.path(), w.op()).1).unwrap();
                 w.unrecovered(ATTEMPT, w.dir.path(), None, "operation_not_provisionable");
             }
@@ -1863,7 +2006,8 @@ pub(super) mod create {
                 // does not provide (only the unjournaled crash above may be
                 // reseeded, in fresh staging).
                 let error =
-                    seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), None).unwrap_err();
+                    seed::seed_create(&w.ops, w.op(), &w.fence(ATTEMPT), w.dir.path(), None)
+                        .unwrap_err();
                 assert_eq!(error.code, "seed_artifact_unverified");
             }
 
@@ -1966,8 +2110,14 @@ pub(super) mod create {
                 let w = world_in(true, &profile, &[WRITER, STORAGE]);
                 w.ops.claim(w.op(), ATTEMPT, None).unwrap();
                 let (right, wrong) = (key(7), key(8));
-                let made =
-                    seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), Some(&right)).unwrap();
+                let made = seed::seed_create(
+                    &w.ops,
+                    w.op(),
+                    &w.fence(ATTEMPT),
+                    w.dir.path(),
+                    Some(&right),
+                )
+                .unwrap();
                 let (_, receipt) = files(w.dir.path(), w.op());
                 let body = std::fs::read(&receipt).unwrap();
                 std::fs::remove_file(&receipt).unwrap();
@@ -2077,7 +2227,7 @@ pub(super) mod create {
                             &self.objects,
                             &self.handoff,
                             self.op(),
-                            attempt,
+                            &self.fence(attempt),
                             self.dir.path(),
                             source,
                             destination,
@@ -2093,7 +2243,7 @@ pub(super) mod create {
                             &self.ops,
                             &self.objects,
                             self.op(),
-                            attempt,
+                            &self.fence(attempt),
                             self.dir.path(),
                             source,
                         )
@@ -2108,7 +2258,7 @@ pub(super) mod create {
                             &self.ops,
                             &self.objects,
                             self.op(),
-                            attempt,
+                            &self.fence(attempt),
                             self.dir.path(),
                             source,
                         )
@@ -2265,8 +2415,14 @@ pub(super) mod create {
                     edit_journal(&w, |journal| journal["closed"] = Value::Bool(true));
                     both(&w, "operation_terminal");
                     let w = sealed_world(false);
-                    seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), Some(&key(7)))
-                        .unwrap();
+                    seed::seed_create(
+                        &w.ops,
+                        w.op(),
+                        &w.fence(ATTEMPT),
+                        w.dir.path(),
+                        Some(&key(7)),
+                    )
+                    .unwrap();
                     both(&w, "operation_not_provisionable");
                     // Another destination.
                     let (w, _) = sealed_seeded();
@@ -2458,7 +2614,7 @@ pub(super) mod create {
                                 &self.objects,
                                 &self.handoff,
                                 self.op(),
-                                attempt,
+                                &self.fence(attempt),
                                 staging,
                                 source,
                                 destination,
@@ -2580,8 +2736,14 @@ pub(super) mod create {
                                 .unwrap()
                         };
                         let w = sealed_world(false);
-                        seed::seed_create(&w.ops, w.op(), ATTEMPT, w.dir.path(), Some(&key(7)))
-                            .unwrap();
+                        seed::seed_create(
+                            &w.ops,
+                            w.op(),
+                            &w.fence(ATTEMPT),
+                            w.dir.path(),
+                            Some(&key(7)),
+                        )
+                        .unwrap();
                         publish(&w);
                         w.unfetched(ATTEMPT, &destination(), &source, cancelled);
                         let w = sealed_world(true);
@@ -2837,7 +2999,7 @@ pub(super) mod create {
                                     &self.w.ops,
                                     &self.w.objects,
                                     self.w.op(),
-                                    attempt,
+                                    &self.w.fence(attempt),
                                     self.staging.path(),
                                     source,
                                     target,
@@ -3299,7 +3461,7 @@ pub(super) mod create {
                             &w.ops,
                             &w.objects,
                             w.op(),
-                            ATTEMPT,
+                            &w.fence(ATTEMPT),
                             staging.path(),
                             &right(),
                             &target_dir.path().join("writer.vlite"),

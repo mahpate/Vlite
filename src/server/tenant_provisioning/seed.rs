@@ -438,10 +438,12 @@ fn verified(
     Ok((receipt, bytes))
 }
 
-/// Offline composition: seeds create `operation_id`, claimed by `attempt`,
+/// Offline composition: seeds create `operation_id`, claimed under `fence`,
 /// from its retained writer profile's seed configuration and journals the
 /// receipt's seed through [`Operations::record_seed`]. Ownership and the
-/// configuration are checked before any file is created. Once the journal
+/// configuration are checked before any file is created: a fence
+/// superseded by a later claim, even one by the same attempt name, is
+/// refused `actuator_fence_stale` here and in every composition below. Once the journal
 /// holds a seed step (settled or of unknown outcome), only its own verified
 /// artifact is accepted: nothing is seeded again. A crash after the receipt
 /// is durable is journaled on rerun; one before it leaves a database
@@ -450,7 +452,7 @@ fn verified(
 pub(super) fn seed_create(
     ops: &Operations,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     key: Option<&EncryptionKey>,
 ) -> Result<SeedReceipt, ApiError> {
@@ -459,9 +461,7 @@ pub(super) fn seed_create(
     if journal.closed {
         return Err(ended());
     }
-    if journal.attempt.as_deref() != Some(attempt) {
-        return Err(not_owner());
-    }
+    owned(&journal, &fence.attempt, Some(fence.epoch))?;
     let journaled = journal
         .steps
         .iter()
@@ -479,7 +479,7 @@ pub(super) fn seed_create(
         }
         None => seed(dir, operation_id, &config, key)?,
     };
-    ops.record_seed(operation_id, attempt, &receipt.seed())?;
+    ops.record_seed(operation_id, fence, &receipt.seed())?;
     Ok(receipt)
 }
 
@@ -506,7 +506,7 @@ fn key_unavailable(status: StatusCode, message: &'static str) -> ApiError {
 /// [`seed_create`] with its key taken from `source` instead of a raw
 /// caller key. The secret version is the one the retained create's seed
 /// configuration references (and its intent retains exactly once). The
-/// retained configuration, `attempt`'s claim of the open operation and its
+/// retained configuration, `fence`'s claim of the open operation and its
 /// uncancelled, unreceipted reservation of an unrouted tenant are checked
 /// before `source` is asked (`operation_not_provisionable` otherwise, even
 /// to replay an existing seed); an unencrypted configuration never asks
@@ -526,7 +526,7 @@ pub(super) fn seed_create_from(
     ops: &Operations,
     objects: &Objects,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     source: &dyn SeedKeySource,
 ) -> Result<SeedReceipt, ApiError> {
@@ -537,9 +537,7 @@ pub(super) fn seed_create_from(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         let (snapshot, _) = objects.read()?;
         if !matches!(
             holds(&snapshot, &loaded.intent),
@@ -560,7 +558,7 @@ pub(super) fn seed_create_from(
     admitted()?;
     let resolved = resolve_key(&config, source)?;
     admitted()?;
-    let receipt = seed_create(ops, operation_id, attempt, dir, resolved.as_ref())?;
+    let receipt = seed_create(ops, operation_id, fence, dir, resolved.as_ref())?;
     match admitted() {
         Ok(journal) if recorded_seed(&journal) == Some(receipt.seed()) => Ok(receipt),
         _ => Err(ApiError::new(
@@ -607,7 +605,7 @@ enum KeyFrom<'a> {
 }
 
 /// Journal-gated staging: publishes create `operation_id`'s seed in `dir`
-/// through `handoff` for `destination`, only while `attempt` holds the
+/// through `handoff` for `destination`, only while `fence` holds the
 /// open operation's claim, it holds an uncancelled reservation of an
 /// unrouted tenant, and the local artifact is exactly the journaled seed.
 /// The configuration and destination come from the accepted record: the
@@ -627,7 +625,7 @@ pub(super) fn publish_create(
     objects: &Objects,
     handoff: &Handoff,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     key: Option<&EncryptionKey>,
     destination: &Destination,
@@ -637,7 +635,7 @@ pub(super) fn publish_create(
         objects,
         handoff,
         operation_id,
-        attempt,
+        fence,
         dir,
         KeyFrom::Supplied(key),
         destination,
@@ -657,7 +655,7 @@ pub(super) fn publish_create_from(
     objects: &Objects,
     handoff: &Handoff,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     source: &dyn SeedKeySource,
     destination: &Destination,
@@ -667,7 +665,7 @@ pub(super) fn publish_create_from(
         objects,
         handoff,
         operation_id,
-        attempt,
+        fence,
         dir,
         KeyFrom::Source(source),
         destination,
@@ -680,7 +678,7 @@ fn publish(
     objects: &Objects,
     handoff: &Handoff,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     key: KeyFrom<'_>,
     destination: &Destination,
@@ -691,9 +689,7 @@ fn publish(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         Ok(candidate_seed(ops, objects, &loaded.intent)?.0)
     };
     let recorded = admitted()?;
@@ -729,7 +725,7 @@ fn publish(
 }
 
 /// Rebuilds the lost local receipt of create `operation_id`'s journaled
-/// seed in `dir`, only while `attempt` holds the open operation's claim
+/// seed in `dir`, only while `fence` holds the open operation's claim
 /// and an uncancelled reservation of an unrouted tenant, the journal holds
 /// exactly one seed step and it is settled, and the operation's regular
 /// database file (within the handoff's bound) still has exactly the
@@ -751,7 +747,7 @@ pub(super) fn recover_receipt(
     ops: &Operations,
     objects: &Objects,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     key: Option<&EncryptionKey>,
 ) -> Result<SeedReceipt, ApiError> {
@@ -759,7 +755,7 @@ pub(super) fn recover_receipt(
         ops,
         objects,
         operation_id,
-        attempt,
+        fence,
         dir,
         KeyFrom::Supplied(key),
     )
@@ -777,7 +773,7 @@ pub(super) fn recover_receipt_from(
     ops: &Operations,
     objects: &Objects,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     source: &dyn SeedKeySource,
 ) -> Result<SeedReceipt, ApiError> {
@@ -785,7 +781,7 @@ pub(super) fn recover_receipt_from(
         ops,
         objects,
         operation_id,
-        attempt,
+        fence,
         dir,
         KeyFrom::Source(source),
     )
@@ -795,7 +791,7 @@ fn recover(
     ops: &Operations,
     objects: &Objects,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     dir: &Path,
     key: KeyFrom<'_>,
 ) -> Result<SeedReceipt, ApiError> {
@@ -805,9 +801,7 @@ fn recover(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         let seed = candidate_seed(ops, objects, &loaded.intent)?.0;
         let mut steps = journal
             .steps
@@ -899,7 +893,7 @@ fn recover(
 /// Downloads create `operation_id`'s published handoff into `staging`
 /// through [`Handoff::download`]'s own body, with the configuration
 /// and destination from the accepted record and the key from `source`
-/// (see [`seed_create_from`]). Only while `attempt` holds the open
+/// (see [`seed_create_from`]). Only while `fence` holds the open
 /// operation's claim and an uncancelled reservation of an unrouted tenant
 /// whose journal records a settled seed, and only when the published
 /// manifest binds that configuration, names that destination and holds
@@ -925,7 +919,7 @@ pub(super) fn download_create_from(
     objects: &Objects,
     handoff: &Handoff,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     staging: &Path,
     source: &dyn SeedKeySource,
     destination: &Destination,
@@ -936,9 +930,7 @@ pub(super) fn download_create_from(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         Ok(candidate_seed(ops, objects, &loaded.intent)?.0)
     };
     let recorded = admitted()?;
@@ -1919,7 +1911,7 @@ fn place(dir: &Path, partial: &Path, target: &Path, bytes: &[u8]) -> Result<Plac
 /// Installs create `operation_id`'s journaled seed from `staging` (where
 /// [`download_create_from`] fetched it, or any directory holding its
 /// receipt and database) at `target`, create-only, with the key from
-/// `source` (see [`seed_create_from`]). Only while `attempt` holds the open
+/// `source` (see [`seed_create_from`]). Only while `fence` holds the open
 /// operation's claim and an uncancelled reservation of an unrouted tenant
 /// whose journal records a settled seed; the target path is checked before
 /// `source` is asked (never for an unencrypted configuration), and the
@@ -1949,7 +1941,7 @@ pub(super) fn install_create_from(
     ops: &Operations,
     objects: &Objects,
     operation_id: &str,
-    attempt: &str,
+    fence: &Fence,
     staging: &Path,
     source: &dyn SeedKeySource,
     target: &Path,
@@ -1960,9 +1952,7 @@ pub(super) fn install_create_from(
         if journal.closed {
             return Err(ended());
         }
-        if journal.attempt.as_deref() != Some(attempt) {
-            return Err(not_owner());
-        }
+        owned(&journal, &fence.attempt, Some(fence.epoch))?;
         Ok(candidate_seed(ops, objects, &loaded.intent)?.0)
     };
     let recorded = admitted()?;

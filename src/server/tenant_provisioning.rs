@@ -416,6 +416,18 @@ impl ActuatorStopped {
     }
 }
 
+#[cfg(test)]
+impl Operations {
+    /// `attempt`'s fence at the journal's current generation: the one its
+    /// owner holds, or a non-owner's at the same generation.
+    pub(super) fn fence_now(&self, operation_id: &str, attempt: &str) -> Fence {
+        Fence {
+            attempt: attempt.to_owned(),
+            epoch: self.journal(operation_id).unwrap().fence,
+        }
+    }
+}
+
 // ------------------------------------------------------------- terminal
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1769,12 +1781,13 @@ fn proof_refused() -> ApiError {
 }
 
 impl Operations {
-    /// ITEM-010: records the seed the operation produced. A different seed
+    /// ITEM-010: records the seed the operation produced, under `fence`
+    /// (`actuator_fence_stale` once it is superseded). A different seed
     /// for the same operation is refused: lineage is never re-keyed.
     pub(super) fn record_seed(
         &self,
         operation_id: &str,
-        attempt: &str,
+        fence: &Fence,
         seed: &Seed,
     ) -> Result<(), ApiError> {
         if seed.lineage == 0 || !is_hex(&seed.digest, 64) {
@@ -1792,9 +1805,9 @@ impl Operations {
                 "a different seed is already recorded for this operation",
             ));
         }
-        match self.record(operation_id, attempt, &seed_action(&seed.digest))? {
+        match self.record_fenced(operation_id, fence, &seed_action(&seed.digest))? {
             Decision::Dispatch(n) | Decision::Reconcile(n) => self
-                .settle(operation_id, attempt, n, &seed_observed(seed))
+                .settle_fenced(operation_id, fence, n, &seed_observed(seed))
                 .map_err(|error| match error.code {
                     "step_conflict" => conflict(
                         "seed_mismatch",

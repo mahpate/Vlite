@@ -2454,7 +2454,8 @@ mod tests {
                 lineage: LINEAGE,
                 digest: sha256_hex(b"seed"),
             };
-            ops.record_seed(id, "worker-a", &seed).unwrap();
+            ops.record_seed(id, &ops.fence_now(id, "worker-a"), &seed)
+                .unwrap();
             self.status(id).await
         }
 
@@ -2998,8 +2999,14 @@ mod tests {
         std::fs::remove_file(&receipt).unwrap();
         let bytes = std::fs::read(&database).unwrap();
         for _ in 0..2 {
-            let error =
-                seed::seed_create(&ops, &lost_id, "worker-a", lost_dir.path(), None).unwrap_err();
+            let error = seed::seed_create(
+                &ops,
+                &lost_id,
+                &ops.fence_now(&lost_id, "worker-a"),
+                lost_dir.path(),
+                None,
+            )
+            .unwrap_err();
             assert_eq!(error.code, "seed_artifact_unverified");
             assert_eq!(std::fs::read(&database).unwrap(), bytes);
             assert!(!receipt.exists());
@@ -3035,12 +3042,15 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "seed_unrecorded");
-        let journaled = seed::seed_create(&ops, &id, "worker-a", dir.path(), None).unwrap();
+        let journaled =
+            seed::seed_create(&ops, &id, &ops.fence_now(&id, "worker-a"), dir.path(), None)
+                .unwrap();
         assert_eq!(journaled, made);
         assert_eq!(recorded_seed(&ops.journal(&id).unwrap()), Some(made.seed()));
         let journal = ops.journal(&id).unwrap();
         assert_eq!(
-            seed::seed_create(&ops, &id, "worker-a", dir.path(), None).unwrap(),
+            seed::seed_create(&ops, &id, &ops.fence_now(&id, "worker-a"), dir.path(), None)
+                .unwrap(),
             made
         );
         assert_eq!(ops.journal(&id).unwrap(), journal);
@@ -3096,7 +3106,8 @@ mod tests {
                 .code,
             "seed_artifact_unverified"
         );
-        let error = seed::seed_create(&ops, &id, "worker-a", dir.path(), None).unwrap_err();
+        let error = seed::seed_create(&ops, &id, &ops.fence_now(&id, "worker-a"), dir.path(), None)
+            .unwrap_err();
         assert_eq!(error.code, "seed_artifact_unverified");
         assert_eq!(std::fs::read(&database).unwrap(), changed);
         assert_eq!(ops.journal(&id).unwrap(), journal);
@@ -3620,7 +3631,10 @@ mod tests {
             lineage: LINEAGE,
             digest: sha256_hex(b"seed"),
         };
-        deployments.ops.record_seed(&id, "worker-a", &seed).unwrap();
+        deployments
+            .ops
+            .record_seed(&id, &deployments.ops.fence_now(&id, "worker-a"), &seed)
+            .unwrap();
         let operation = status(&deployments, &id).unwrap();
         let before = memory.names();
         for verb in ["issue-credentials", "replace-credentials"] {

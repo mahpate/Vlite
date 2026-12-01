@@ -175,7 +175,9 @@ impl World {
             lineage: LINEAGE,
             digest: sha(b"seed"),
         };
-        self.ops.record_seed(self.op(), "worker-a", &seed).unwrap();
+        self.ops
+            .record_seed(self.op(), &self.ops.fence_now(self.op(), "worker-a"), &seed)
+            .unwrap();
     }
 
     fn publish(&self) -> Result<String, ApiError> {

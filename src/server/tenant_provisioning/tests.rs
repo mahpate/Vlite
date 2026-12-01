@@ -2947,8 +2947,12 @@ mod epic_004 {
         let id = &intent.operation_id;
         w.ops.claim(id, "worker-a", None).unwrap();
         assert!(recorded_seed(&w.ops.journal(id).unwrap()).is_none());
-        w.ops.record_seed(id, "worker-a", &seed()).unwrap();
-        w.ops.record_seed(id, "worker-a", &seed()).unwrap();
+        w.ops
+            .record_seed(id, &w.ops.fence_now(id, "worker-a"), &seed())
+            .unwrap();
+        w.ops
+            .record_seed(id, &w.ops.fence_now(id, "worker-a"), &seed())
+            .unwrap();
         assert_eq!(recorded_seed(&w.ops.journal(id).unwrap()), Some(seed()));
         for other in [
             Seed {
@@ -2961,7 +2965,10 @@ mod epic_004 {
             },
         ] {
             assert_eq!(
-                w.ops.record_seed(id, "worker-a", &other).unwrap_err().code,
+                w.ops
+                    .record_seed(id, &w.ops.fence_now(id, "worker-a"), &other)
+                    .unwrap_err()
+                    .code,
                 "seed_mismatch"
             );
         }
@@ -2970,7 +2977,10 @@ mod epic_004 {
             ..seed()
         };
         assert_eq!(
-            w.ops.record_seed(id, "worker-a", &zero).unwrap_err().status,
+            w.ops
+                .record_seed(id, &w.ops.fence_now(id, "worker-a"), &zero)
+                .unwrap_err()
+                .status,
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
@@ -3000,7 +3010,9 @@ mod epic_004 {
         let intent = reserved(w);
         let id = &intent.operation_id;
         w.ops.claim(id, "worker-a", None).unwrap();
-        w.ops.record_seed(id, "worker-a", &seed()).unwrap();
+        w.ops
+            .record_seed(id, &w.ops.fence_now(id, "worker-a"), &seed())
+            .unwrap();
         intent
     }
 
@@ -3017,7 +3029,11 @@ mod epic_004 {
         );
         assert!(guards.current().unwrap().is_none());
         w.ops
-            .record_seed(&intent.operation_id, "worker-a", &seed())
+            .record_seed(
+                &intent.operation_id,
+                &w.ops.fence_now(&intent.operation_id, "worker-a"),
+                &seed(),
+            )
             .unwrap();
         let observed = establish(&w, &store, &intent).unwrap();
         assert_eq!(observed.record.lineage, format!("{LINEAGE:016x}"));
