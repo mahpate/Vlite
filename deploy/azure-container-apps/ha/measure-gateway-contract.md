@@ -331,14 +331,28 @@ GET class, not a representative search mix.
 collection-scope kind, short envelope lifetime and gateway runtime replica maximum
 read before the run. Tenant aggregate quota is explicitly not exported.
 
-For scale pilots, the harness configures the separately declared HTTP concurrency
+For scale pilots, the required configuration is a separately declared HTTP concurrency
 threshold (proposed sweep 10/25/50/100), fixed min 2/max 4 and matching runtime
-`max_replicas:4`, with the same driver. It must collect independently timestamped
-replica inventories/readiness outside this tool. `scale_out` stays **unknown**,
+`max_replicas:4`, with the same driver. This is a requirement, not a shipped mode:
+`measure-gateway.ps1` currently renders min=max 2 with no HTTP scale rule, labels the
+driver `fixed-two`, and expects exactly two gateways in its before/after inventories;
+`measure-gateway-fixture.py` generates and verifies runtime max 2. A scale mode must
+change those coupled contracts and collect independently timestamped replica
+inventories/readiness throughout the trial, outside this tool. `scale_out` stays **unknown**,
 `replica_seconds` null: the driver neither invents a replica header nor infers
 all replicas/capacity from ingress samples. Do not label non-triggered or
 backend/driver-saturated profiles scale successes. The fixed-two overhead trial
 uses runtime/platform max 2, not 4.
+
+**Resource ownership prerequisite.** `measure.ps1` always selects a new
+`vlite-ha-meas-<id>` resource group. The live gateway orchestrator refuses an
+existing group and deletes the whole created group in `finally`. It cannot safely
+run under an authorization limited to an existing resource group. Do not override
+the generated name or bypass the existence check: that would expose unrelated
+resources to group deletion. Supporting that scope requires an explicit existing-RG,
+create-only mode with an exact-ID ownership ledger, reconciliation of unknown create
+outcomes, per-resource cleanup and tests proving that preexisting resources and the
+group itself cannot be modified or deleted. That mode is not implemented.
 
 ## 3. MEAS-005 process observers
 
@@ -655,18 +669,23 @@ incomplete. Static reason codes, sorted and deduplicated:
 - `observer_clock_jump_exceeds_allowance`: the observer clock jump is missing,
   or above 10 ms.
 
-**Live-run gap.** No exchange channel is implemented yet. The ACA driver is a
+**Live-run gap.** The diagnostic replica-initiated polling channel above exists,
+but no live acquisition/ingestion path supplies the required pre/post calibration
+brackets and independent run-wide continuity evidence. The ACA driver is a
 Manual job with no exec path, and the gateway/backends are load balanced. The
 harness therefore still records `ClockCalibrationUnavailable` unconditionally
 and supplies null calibration, so MEAS-005 timing remains `clock_unknown`. A
 future live run must take timestamps through a per-replica channel and record
 them as the evidence above, and must also supply a measured run-wide
-continuity envelope (for example dense interior exchanges or another
-independent bound); the endpoint pair alone never qualifies. Candidates are a Blob-coordinated request/reply
+continuity envelope backed by an independent clock/platform guarantee covering
+motion between samples; neither endpoint pairs nor dense interior samples alone
+bound an unobserved excursion. Candidate timestamp transports are a Blob-coordinated request/reply
 with the coordinator as the common reference, or an exec-bracketed
 `clock_sample` where the sample start/end give `t1`/`t2` and the harness exec
-bracket gives `t0`/`t3`. Until an approved live throwaway run captures real
-exchanges and the bounds are reviewed against the SLO, **MEAS-005 remains
+bracket gives `t0`/`t3`. A transport does not establish that independent guarantee.
+Until a live throwaway run captures real exchanges, the continuity evidence covers
+the exact process lifetimes, and the combined uncertainty is reviewed against
+the SLO, **MEAS-005 remains
 unqualified**. Offline synthetic tests show only that the math recovers known
 offsets within a supplied (hypothetical) envelope, and that identical endpoints
 with an unconstrained interior excursion are rejected.
