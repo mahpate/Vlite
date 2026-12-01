@@ -529,6 +529,77 @@ try {
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-005'); FixtureServer = '/a/b' }) } 'ControlProgram is required'
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004'); FixtureServer = '/a/b'
                 TargetResourceGroup = 'vlite-ha-test-20261126' }) } 'not yet implemented'
+
+    # ---- Existing-group preflight: baseline snapshot and collision refusals (offline, mocked). ----
+    $rgBase = "/subscriptions/$subscription/resourceGroups/vlite-ha-test-20261126/providers"
+    $originals = @("$rgBase/Microsoft.App/containerApps/vlite-ha-test-20261126",
+        "$rgBase/Microsoft.App/managedEnvironments/vlite-ha-test-env-20261126",
+        "$rgBase/Microsoft.App/managedEnvironments/vlite-ha-qual-env-20261128",
+        "$rgBase/Microsoft.Network/virtualNetworks/vlitehaqualvnet1128",
+        "$rgBase/Microsoft.Network/networkSecurityGroups/NRMS-b6nepfafdkujkvlitehaqualvnet1128",
+        "$rgBase/Microsoft.Network/networkSecurityGroups/NRMS-zflor2ukn6vm4vlitehaqualvnet1128-aca-infra",
+        "$rgBase/Microsoft.OperationalInsights/workspaces/workspace-vlitehatest202611267IQS")
+    $preArgs = @{ CheckGroup = @('group', 'exists', '--name', 'vlite-ha-test-20261126')
+        ListResources = @('resource', 'list', '--resource-group', 'vlite-ha-test-20261126')
+        ListAssignments = @('role', 'assignment', 'list', '--all')
+        CheckManagedGroup = @('group', 'exists', '--name', $existing.ManagedGroup) }
+    function Invoke-VLiteMeasAz {
+        param([string[]]$Arguments, [switch]$Raw)
+        $line = $Arguments -join ' '
+        $script:PreCalls.Add($line)
+        if ($line -ceq 'group exists --name vlite-ha-test-20261126') { return $script:Pre.Group }
+        if ($line -clike 'group exists --name ME_*') { return $script:Pre.Managed }
+        if ($line -clike 'resource list *') { return ,$script:Pre.Resources }
+        if ($line -clike 'role assignment list *') { return ,$script:Pre.Assignments }
+        throw "Unexpected preflight call: $line"
+    }
+    function Reset-Pre {
+        $script:PreCalls = [Collections.Generic.List[string]]::new()
+        $script:Pre = @{ Group = $true; Managed = $false
+            Resources = @($originals | ForEach-Object { @{ id = $_; name = $_.Split('/')[-1] } })
+            Assignments = @(@{ id = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/0f0f" }) }
+    }
+    function Assert-PreRefusal([string]$Pattern, [scriptblock]$Setup) {
+        Reset-Pre; & $Setup
+        Assert-Throws { Read-VLiteMeasGatewayBaseline $existing $subscription $preArgs } $Pattern
+    }
+
+    Assert ($existing.ManagedGroup -ceq 'ME_vlite-meas-t26-env_vlite-ha-test-20261126_westus2') 'Managed group name is derived from the run environment'
+    $runIds = @(Get-VLiteMeasGatewayRunResourceIds $existing $subscription)
+    Assert ($runIds.Count -eq 12 -and @($runIds | Select-Object -Unique).Count -eq 12) "MEAS-004 run owns 12 distinct resources: $($runIds.Count)"
+    Assert (-not ($runIds | Where-Object { -not $_.StartsWith("$rgBase/", [StringComparison]::Ordinal) -or $_ -cnotmatch '/vlite-?meas-?t26' })) 'Run IDs are run-named and inside the authorized group'
+    Assert (-not ($runIds | Where-Object { $_ -in $originals })) 'Run IDs never name an original resource'
+    Assert ($runIds[0] -clike '*/containerApps/*' -and $runIds[-1] -clike '*/registries/vlitemeast26') 'Run IDs are ordered dependants first'
+    $meas005 = Test-VLiteMeasParameters ($opts.Clone() + @{ Measurements = @('MEAS-005'); TargetResourceGroup = 'vlite-ha-test-20261126' })
+    Assert (@(Get-VLiteMeasGatewayRunResourceIds $meas005 $subscription | Where-Object { $_ -clike '*/containerApps/vlite-meas-t26-rd' }).Count -eq 1) 'MEAS-005 run IDs include the reader app'
+
+    Reset-Pre
+    $baseline = Read-VLiteMeasGatewayBaseline $existing $subscription $preArgs
+    Assert (($script:PreCalls -join '|') -ceq ('group exists --name vlite-ha-test-20261126|resource list --resource-group vlite-ha-test-20261126|' +
+        'role assignment list --all|group exists --name ME_vlite-meas-t26-env_vlite-ha-test-20261126_westus2')) "Preflight call order: $($script:PreCalls -join '|')"
+    Assert ((@($baseline.Keys | Sort-Object) -join ',') -ceq 'Assignments,Resources') 'Baseline carries only resource and assignment IDs'
+    Assert ($baseline.Resources.Count -eq 7 -and $baseline.Assignments.Count -eq 1) 'Baseline snapshots all listed IDs'
+    Assert ($baseline.Resources.Contains($originals[0].ToUpperInvariant())) 'Baseline ID comparison is case-insensitive'
+    Reset-Pre; $script:Pre.Assignments = @()
+    Assert ((Read-VLiteMeasGatewayBaseline $existing $subscription $preArgs).Assignments.Count -eq 0) 'An empty assignment baseline is accepted'
+
+    Assert-PreRefusal 'absent; refusing to create it' { $script:Pre.Group = $false }
+    Assert ($script:PreCalls.Count -eq 1) 'Absent group stops before listing'
+    Assert-PreRefusal 'did not return a boolean' { $script:Pre.Group = 'true' }
+    Assert-PreRefusal 'resource listing is not a list' { $script:Pre.Resources = @{ id = $originals[0] } }
+    Assert-PreRefusal 'resource listing is not a list' { $script:Pre.Resources = $null }
+    Assert-PreRefusal 'role assignment listing is not a list' { $script:Pre.Assignments = 'none' }
+    Assert-PreRefusal 'resource listing has a missing' { $script:Pre.Resources += @{ name = 'unnamed' } }
+    Assert-PreRefusal 'resource listing has a missing' { $script:Pre.Resources += @{ id = 'relative/id' } }
+    Assert-PreRefusal 'resource listing has a missing' { $script:Pre.Resources += @{ id = $originals[3].ToUpperInvariant() } }
+    Assert-PreRefusal 'role assignment listing has a missing' { $script:Pre.Assignments += 'flat-string' }
+    foreach ($runId in $runIds) {
+        Assert-PreRefusal 'already exists in the shared group; refusing to adopt' { $script:Pre.Resources += @{ id = $runId.ToUpperInvariant() } }
+        Assert (-not ($script:PreCalls | Where-Object { $_ -clike 'group exists --name ME_*' })) "Collision on $runId stops before the managed-group check"
+    }
+    Assert-PreRefusal 'managed infrastructure group already exists' { $script:Pre.Managed = $true }
+    Assert-PreRefusal 'did not return a boolean' { $script:Pre.Managed = $null }
+    Assert (-not (Get-Command Read-VLiteMeasGatewayBaseline).Parameters.ContainsKey('Plan')) 'Preflight has no mutating mode'
     Set-Item function:Invoke-VLiteMeasAz $saved
     Set-Item function:Invoke-VLiteMeasLocal $savedLocal
 

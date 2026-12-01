@@ -448,6 +448,51 @@ function New-VLiteMeasGatewayEnvironmentBody([hashtable]$Config, [string]$Custom
     }
 }
 
+# Every ARM resource an existing-group run may create, in deletion order (dependants first).
+function Get-VLiteMeasGatewayRunResourceIds([hashtable]$Config, [string]$Subscription) {
+    $base = "/subscriptions/$Subscription/resourceGroups/$($Config.ResourceGroup)/providers"
+    $ids = [Collections.Generic.List[string]]::new()
+    foreach ($app in $Config.Apps.Values) { $ids.Add("$base/Microsoft.App/containerApps/$app") }
+    foreach ($job in $Config.PublishJob, $Config.DriverJob) { $ids.Add("$base/Microsoft.App/jobs/$job") }
+    $ids.Add("$base/Microsoft.App/managedEnvironments/$($Config.Environment)")
+    $ids.Add("$base/Microsoft.OperationalInsights/workspaces/$($Config.Workspace)")
+    $ids.Add("$base/Microsoft.Storage/storageAccounts/$($Config.StorageAccount)")
+    foreach ($role in $script:VLiteMeasGatewayRoles) {
+        $ids.Add("$base/Microsoft.ManagedIdentity/userAssignedIdentities/$($Config.Identities[$role])")
+    }
+    $ids.Add("$base/Microsoft.ContainerRegistry/registries/$($Config.Registry)")
+    return $ids.ToArray()
+}
+
+function Read-VLiteMeasGatewayIdSet($Listed, [string]$Kind) {
+    if ($Listed -isnot [array]) { throw "Existing-group $Kind listing is not a list; refusing an unverifiable baseline." }
+    $set = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $Listed) {
+        if ($item -isnot [Collections.IDictionary] -or $item.id -isnot [string] -or $item.id -cnotmatch '\A/[^/\s]' -or
+            -not $set.Add($item.id)) {
+            throw "Existing-group $Kind listing has a missing, malformed or duplicate ID; refusing an unverifiable baseline."
+        }
+    }
+    return ,$set
+}
+
+# Existing-group preflight. The shared group must already exist, and none of this run's resources or its
+# managed infrastructure group may exist yet: cleanup may then delete only what this run provably added.
+function Read-VLiteMeasGatewayBaseline([hashtable]$Config, [string]$Subscription, [hashtable]$Arguments) {
+    $exists = Invoke-VLiteMeasAz $Arguments.CheckGroup
+    if ($exists -isnot [bool]) { throw 'Group existence check did not return a boolean.' }
+    if (-not $exists) { throw 'The authorized existing resource group is absent; refusing to create it.' }
+    $resources = Read-VLiteMeasGatewayIdSet (Invoke-VLiteMeasAz $Arguments.ListResources) 'resource'
+    $assignments = Read-VLiteMeasGatewayIdSet (Invoke-VLiteMeasAz $Arguments.ListAssignments) 'role assignment'
+    foreach ($id in Get-VLiteMeasGatewayRunResourceIds $Config $Subscription) {
+        if ($resources.Contains($id)) { throw 'A run-owned resource name already exists in the shared group; refusing to adopt or delete it.' }
+    }
+    $managed = Invoke-VLiteMeasAz $Arguments.CheckManagedGroup
+    if ($managed -isnot [bool]) { throw 'Group existence check did not return a boolean.' }
+    if ($managed) { throw 'The run environment managed infrastructure group already exists; refusing to adopt it.' }
+    return @{ Resources = $resources; Assignments = $assignments }
+}
+
 # ---- Mockable host boundaries (tests replace these; none run in -Plan). ----
 
 function Get-VLiteMeasUnixMs { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
