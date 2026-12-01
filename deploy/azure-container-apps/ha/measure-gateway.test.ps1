@@ -462,18 +462,29 @@ try {
         @{ Measurements = @('MEAS-002'); GatewayPollMs = '100' }, @{ Measurements = @('MEAS-007'); GatewayPollMs = '100' },
         @{ Measurements = @('MEAS-005'); GatewayPollMs = '' }, @{ Measurements = @('MEAS-005'); GatewayPollMs = '0' },
         @{ Measurements = @('MEAS-005'); GatewayPollMs = '5001' }, @{ Measurements = @('MEAS-005'); GatewayPollMs = '1.5' },
-        @{ Measurements = @('MEAS-005'); GatewayPollMs = 'true' }
+        @{ Measurements = @('MEAS-005'); GatewayPollMs = 'true' },
+        @{ Measurements = @('MEAS-002'); TargetResourceGroup = 'vlite-ha-test-20261126' },
+        @{ Measurements = @('MEAS-004'); TargetResourceGroup = 'other-rg' },
+        @{ Measurements = @('MEAS-004'); TargetResourceGroup = 'VLITE-HA-TEST-20261126' },
+        @{ Measurements = @('MEAS-004'); TargetResourceGroup = '' }
     )) {
         $candidate = $opts.Clone(); foreach ($key in $bad.Keys) { $candidate[$key] = $bad[$key] }
         $failed = $false
         try { $null = Test-VLiteMeasParameters $candidate } catch { $failed = $true }
         Assert $failed "Expected refusal for $($bad | ConvertTo-Json -Compress)"
     }
+    $planned = Test-VLiteMeasParameters ($opts.Clone() + @{ Measurements = @('MEAS-004') })
+    Assert ($planned.ExistingGroup -eq $false -and $planned.ResourceGroup -ceq 'vlite-ha-meas-t26') 'Default mode owns a new group'
+    $existing = Test-VLiteMeasParameters ($opts.Clone() + @{ Measurements = @('MEAS-004'); TargetResourceGroup = 'vlite-ha-test-20261126' })
+    Assert ($existing.ExistingGroup -eq $true -and $existing.ResourceGroup -ceq 'vlite-ha-test-20261126' -and
+        $existing.Workspace -ceq 'vlite-meas-t26-law') 'Existing-group mode targets only the authorized group'
     $live = @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'opts'); SubscriptionId = $subscription }
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004'); FixtureServer = '/a/b' }) } 'Linux/WSL'
     $script:VLiteMeasIsLinux = $true
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004') }) } 'FixtureServer is required'
     Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-005'); FixtureServer = '/a/b' }) } 'ControlProgram is required'
+    Assert-Throws { Test-VLiteMeasParameters ($live + @{ Measurements = @('MEAS-004'); FixtureServer = '/a/b'
+                TargetResourceGroup = 'vlite-ha-test-20261126' }) } 'not yet implemented'
     Set-Item function:Invoke-VLiteMeasAz $saved
     Set-Item function:Invoke-VLiteMeasLocal $savedLocal
 

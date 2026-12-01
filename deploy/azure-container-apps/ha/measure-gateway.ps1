@@ -7,6 +7,7 @@
 # receives only its own verified private projection from that bootstrap.
 
 $script:VLiteMeasIsLinux = [bool]$IsLinux
+$script:VLiteMeasExistingGroup = 'vlite-ha-test-20261126'
 $script:VLiteMeasGatewayRoles = @('driver', 'gateway', 'writer', 'reader')
 $script:VLiteMeasGatewayEntry = '/usr/local/bin/measure-gateway-entrypoint.py'
 $script:VLiteMeasGatewayBaseFiles = @{
@@ -73,9 +74,20 @@ function Test-VLiteMeasGatewayParameters([hashtable]$Config, [hashtable]$Options
     $Config.DriverJob = "vlite-meas-$id-drv"
     $Config.Identities = [ordered]@{}
     foreach ($role in $script:VLiteMeasGatewayRoles) { $Config.Identities[$role] = "vlite-meas-$id-$role-id" }
-    foreach ($name in @($Config.Apps.Values) + @($Config.PublishJob, $Config.DriverJob) + @($Config.Identities.Values)) {
-        Assert-VLiteMeasName $name
+    $names = @($Config.Apps.Values) + @($Config.PublishJob, $Config.DriverJob) + @($Config.Identities.Values)
+    $Config.ExistingGroup = $false
+    if ($Options.ContainsKey('TargetResourceGroup')) {
+        # Only the dedicated, pre-authorized HA test group may host run-owned resources; it is never created or deleted.
+        if ($Config.TargetResourceGroup -cne $script:VLiteMeasExistingGroup) {
+            throw "TargetResourceGroup must be exactly $($script:VLiteMeasExistingGroup)."
+        }
+        $Config.ResourceGroup = $Config.TargetResourceGroup
+        $Config.ExistingGroup = $true
+        $Config.Workspace = "vlite-meas-$id-law"
+        $names += $Config.Workspace
+        if (-not $Config.Plan) { throw 'Existing-group live mode is not yet implemented; refusing.' }
     }
+    foreach ($name in $names) { Assert-VLiteMeasName $name }
 }
 
 function Get-VLiteMeasGatewaySettings([hashtable]$Config) {
