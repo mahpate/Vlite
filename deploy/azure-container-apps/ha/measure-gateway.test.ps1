@@ -444,6 +444,50 @@ try {
             $native.poll_interval_ms -eq $poll -and $native.observation_deadline_ms -eq 30000 -and
             $native.mutations -eq 20) "Sweep $poll does not share effective settings"
     }
+    foreach ($measurement in 'MEAS-004', 'MEAS-005') {
+        $steps = @(Invoke-VLiteMeas -Options @{ Id = 't26'; SourceRevision = $revision; Plan = $true
+            OutDir = (Join-Path $scratch "existing-$measurement"); Measurements = @($measurement)
+            TargetResourceGroup = 'vlite-ha-test-20261126' } 6>$null)
+        $order = ($steps | ForEach-Object { $_.Step }) | Select-Object -Unique
+        $expected = @('CheckGroup', 'CheckRegistryName', 'CheckStorageName', 'ListResources', 'ListAssignments', 'CheckManagedGroup',
+            'CreateRegistry', 'BuildMeasureImage', 'ShowMeasureImage', 'CreateIdentity', 'GrantPull', 'CreateStorage',
+            'CreateControlContainer', 'GrantControl', 'CreateWorkspace', 'WorkspaceKeys', 'CreateEnvironmentRest', 'ShowEnvironment',
+            'PrepareFixture', 'BuildFixtureImage', 'ShowFixtureImage', 'CreatePublishJob', 'StartPublish', 'PollPublish', 'ReadPublish',
+            'QueryPublish', 'CreateApp', 'CreateDriverJob', 'CleanupFixture', 'InventoryBefore', 'StartDriver', 'PollDriver',
+            'ReadDriver', 'QueryDriver', 'InventoryAfter')
+        if ($measurement -ceq 'MEAS-005') { $expected += @('CheckDriverClock', 'ReadObserver', 'QueryObserver', 'Analyze') }
+        $expected += @('DeleteAssignment', 'DeleteResource', 'DeleteWorkspace')
+        Assert (($order -join ',') -ceq ($expected -join ',')) "Existing $measurement plan order differs: $($order -join ',')"
+        $flat = @($steps | Where-Object Tool -ceq 'az' | ForEach-Object { $_.Arguments -join ' ' })
+        Assert (-not ($flat | Where-Object { $_ -like 'group create*' -or $_ -like 'group delete*' -or $_ -like 'containerapp env create*' })) 'Existing mode never creates or deletes a group, nor lets the CLI auto-create a workspace'
+        Assert (-not ($flat | Where-Object { $_ -match 'vlite-ha-meas-t26|workspace-vlitehatest|vlite-ha-qual-env|vlite-ha-test-env|vlitehaqualvnet' })) 'Existing mode names only run-owned resources'
+        $tagged = 'vliteMeasurement=t26', 'vliteMeasurementOwner=ha-harness'
+        foreach ($create in $steps | Where-Object { $_.Step -cin 'CreateRegistry', 'CreateIdentity', 'CreateStorage', 'CreateWorkspace' }) {
+            $at = [array]::IndexOf($create.Arguments, '--tags')
+            Assert ($at -gt 0 -and $create.Arguments[$at + 1] -ceq $tagged[0] -and $create.Arguments[$at + 2] -ceq $tagged[1] -and
+                $create.Arguments[$at + 3] -cmatch '\AvliteMeasurementExpires=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z') "$($create.Step) lacks run tags"
+            Assert ($create.Arguments[-2] -ceq '--subscription') "$($create.Step) lacks subscription"
+        }
+        $expiries = @($steps | ForEach-Object { $_.Arguments } | Where-Object { $_ -like 'vliteMeasurementExpires=*' } | Select-Object -Unique)
+        Assert ($expiries.Count -eq 1) 'Every create shares one expiry'
+        foreach ($create in $steps | Where-Object { $_.Step -cin 'CreateApp', 'CreatePublishJob', 'CreateDriverJob', 'CreateEnvironmentRest' }) {
+            $map = $create.Manifest.tags
+            Assert ($map.vliteMeasurement -ceq 't26' -and $map.vliteMeasurementOwner -ceq 'ha-harness' -and
+                "vliteMeasurementExpires=$($map.vliteMeasurementExpires)" -ceq $expiries[0]) "$($create.Step) manifest lacks run tags"
+        }
+        $env = $steps | Where-Object Step -ceq 'CreateEnvironmentRest'
+        Assert (($env.Arguments[0..3] -join ' ') -ceq 'rest --method put --uri' -and
+            $env.Arguments[4] -ceq 'https://management.azure.com/subscriptions/<subscription>/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/managedEnvironments/vlite-meas-t26-env?api-version=2024-03-01' -and
+            $env.Arguments[6] -ceq '@<env-body>') 'Environment is created by an exact ARM PUT from a private body file'
+        $logs = $env.Manifest.properties.appLogsConfiguration.logAnalyticsConfiguration
+        Assert ($logs.customerId -ceq '<workspace-id>' -and $logs.sharedKey -ceq '<withheld>' -and
+            $env.Manifest.properties.workloadProfiles[0].workloadProfileType -ceq 'Consumption') 'Planned environment body withholds the workspace key'
+        Assert ((($steps | Where-Object Step -ceq 'CheckManagedGroup').Arguments[0..3] -join ' ') -ceq
+            'group exists --name ME_vlite-meas-t26-env_vlite-ha-test-20261126_westus2') 'Managed infrastructure group is checked'
+        Assert (((($steps | Where-Object Step -ceq 'DeleteWorkspace').Arguments)[0..9] -join ' ') -ceq
+            'monitor log-analytics workspace delete --resource-group vlite-ha-test-20261126 --workspace-name vlite-meas-t26-law --force --yes') 'Workspace delete is exact and unrecoverable'
+        foreach ($step in $steps | Where-Object Tool -ceq 'az') { Assert ($step.Arguments[-2] -ceq '--subscription') "$($step.Step) lacks subscription" }
+    }
 
     # ---- Option refusals. ----
     $opts = @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'opts'); Plan = $true }

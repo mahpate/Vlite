@@ -388,7 +388,9 @@ function Invoke-VLiteMeasAz {
     if ($LASTEXITCODE -ne 0) { throw 'Azure CLI measurement command failed; diagnostics withheld.' }
     if ($Raw) { return $output }
     if (-not $output) {
-        if (($Arguments[0..1] -join ' ') -in @('group delete', 'acr build', 'acr import')) { return }
+        if (($Arguments[0..1] -join ' ') -in @('group delete', 'acr build', 'acr import', 'resource delete') -or
+            ($Arguments[0..2] -join ' ') -ceq 'role assignment delete' -or
+            ($Arguments[0..3] -join ' ') -ceq 'monitor log-analytics workspace delete') { return }
         throw 'Azure CLI returned no JSON; refusing an unverifiable result.'
     }
     try { return ,(($output -join "`n") | ConvertFrom-Json -AsHashtable -NoEnumerate) }

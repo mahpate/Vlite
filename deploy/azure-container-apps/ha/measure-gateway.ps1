@@ -84,6 +84,9 @@ function Test-VLiteMeasGatewayParameters([hashtable]$Config, [hashtable]$Options
         $Config.ResourceGroup = $Config.TargetResourceGroup
         $Config.ExistingGroup = $true
         $Config.Workspace = "vlite-meas-$id-law"
+        $Config.ManagedGroup = "ME_$($Config.Environment)_$($Config.ResourceGroup)_$($Config.Location)"
+        # One expiry for every run-owned create, including manifests rendered again during the live run.
+        $Config.Expires = [DateTime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
         $names += $Config.Workspace
         if (-not $Config.Plan) { throw 'Existing-group live mode is not yet implemented; refusing.' }
     }
@@ -250,12 +253,24 @@ function New-VLiteMeasGatewayManifest([hashtable]$Config, [string]$Role, [string
         $configuration.replicaRetryLimit = 0
         $configuration.manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
     }
-    return [ordered]@{
+    $manifest = [ordered]@{
         location = $Config.Location
         identity = [ordered]@{ type = 'UserAssigned'; userAssignedIdentities = [ordered]@{ $identity = @{} } }
         properties = [ordered]@{ environmentId = $Values.EnvironmentId; workloadProfileName = 'Consumption'
             configuration = $configuration; template = $template }
     }
+    if ($Config.ExistingGroup) { $manifest.tags = Get-VLiteMeasGatewayTagMap $Config }
+    return $manifest
+}
+
+# Existing-group cleanup deletes only planned, run-tagged resources, so every create carries these tags.
+function Get-VLiteMeasGatewayTagMap([hashtable]$Config) {
+    return [ordered]@{ vliteMeasurement = $Config.Id; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Config.Expires }
+}
+
+function Get-VLiteMeasGatewayTags([hashtable]$Config) {
+    $map = Get-VLiteMeasGatewayTagMap $Config
+    return @('--tags') + @($map.Keys | ForEach-Object { "$_=$($map[$_])" })
 }
 
 function Get-VLiteMeasGatewayValues([hashtable]$Config, [string]$Subscription, [string]$Domain) {
@@ -297,6 +312,8 @@ function New-VLiteMeasGatewayPlan([hashtable]$Config) {
     $registryId = "$base/providers/Microsoft.ContainerRegistry/registries/$($Config.Registry)"
     $storageId = "$base/providers/Microsoft.Storage/storageAccounts/$($Config.StorageAccount)"
     $expires = [DateTime]::UtcNow.AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $existing = [bool]$Config.ExistingGroup
+    $tags = @(if ($existing) { Get-VLiteMeasGatewayTags $Config })
     $meas005 = $Config.Measurements[0] -ceq 'MEAS-005'
     $here = Join-Path $script:VLiteMeasRepository 'deploy/azure-container-apps/ha'
     $fixtureScript = Join-Path $here 'measure-gateway-fixture.py'
@@ -317,25 +334,32 @@ function New-VLiteMeasGatewayPlan([hashtable]$Config) {
     Add 'CheckGroup' @('group', 'exists', '--name', $rg)
     Add 'CheckRegistryName' @('acr', 'check-name', '--name', $Config.Registry)
     Add 'CheckStorageName' @('storage', 'account', 'check-name', '--name', $Config.StorageAccount)
-    Add 'CreateGroup' @('group', 'create', '--name', $rg, '--location', $Config.Location, '--tags',
-        "vliteMeasurement=$($Config.Id)", 'vliteMeasurementOwner=ha-harness', "vliteMeasurementExpires=$expires")
-    Add 'CreateRegistry' @('acr', 'create', '--name', $Config.Registry, '--resource-group', $rg, '--sku', 'Basic',
-        '--admin-enabled', 'false')
+    if ($existing) {
+        # The shared group is never created or deleted; this baseline bounds what cleanup may remove.
+        Add 'ListResources' @('resource', 'list', '--resource-group', $rg)
+        Add 'ListAssignments' @('role', 'assignment', 'list', '--all')
+        Add 'CheckManagedGroup' @('group', 'exists', '--name', $Config.ManagedGroup)
+    } else {
+        Add 'CreateGroup' @('group', 'create', '--name', $rg, '--location', $Config.Location, '--tags',
+            "vliteMeasurement=$($Config.Id)", 'vliteMeasurementOwner=ha-harness', "vliteMeasurementExpires=$expires")
+    }
+    Add 'CreateRegistry' (@('acr', 'create', '--name', $Config.Registry, '--resource-group', $rg, '--sku', 'Basic',
+        '--admin-enabled', 'false') + $tags)
     Add 'BuildMeasureImage' @('acr', 'run', '--registry', $Config.Registry, '--timeout', '7200', '--no-logs',
         '--file', 'deploy/azure-container-apps/ha/gateway-build.yaml', '--set', "revision=$($Config.SourceRevision)",
         $script:VLiteMeasRepository)
     Add 'ShowMeasureImage' @('acr', 'repository', 'show', '--name', $Config.Registry, '--image',
         "gateway-measure:$($Config.SourceRevision)")
     foreach ($role in $script:VLiteMeasGatewayRoles) {
-        Add 'CreateIdentity' @('identity', 'create', '--name', $Config.Identities[$role], '--resource-group', $rg) $role
+        Add 'CreateIdentity' (@('identity', 'create', '--name', $Config.Identities[$role], '--resource-group', $rg) + $tags) $role
     }
     foreach ($role in $script:VLiteMeasGatewayRoles) {
         Add 'GrantPull' @('role', 'assignment', 'create', '--assignee-object-id', "<principal-id:$role>",
             '--assignee-principal-type', 'ServicePrincipal', '--role', 'AcrPull', '--scope', $registryId) $role
     }
-    Add 'CreateStorage' @('storage', 'account', 'create', '--name', $Config.StorageAccount, '--resource-group', $rg,
+    Add 'CreateStorage' (@('storage', 'account', 'create', '--name', $Config.StorageAccount, '--resource-group', $rg,
         '--location', $Config.Location, '--sku', 'Standard_LRS', '--kind', 'StorageV2', '--allow-shared-key-access', 'false',
-        '--allow-blob-public-access', 'false', '--min-tls-version', 'TLS1_2', '--https-only', 'true')
+        '--allow-blob-public-access', 'false', '--min-tls-version', 'TLS1_2', '--https-only', 'true') + $tags)
     foreach ($container in 'control-data', 'control-coordination') {
         Add 'CreateControlContainer' @('storage', 'container-rm', 'create', '--storage-account', $Config.StorageAccount,
             '--resource-group', $rg, '--name', $container) $container
@@ -346,8 +370,20 @@ function New-VLiteMeasGatewayPlan([hashtable]$Config) {
         Add 'GrantControl' @('role', 'assignment', 'create', '--assignee-object-id', "<principal-id:$role>",
             '--assignee-principal-type', 'ServicePrincipal', '--role', $access, '--scope', $storageId) $role
     }
-    Add 'CreateEnvironment' @('containerapp', 'env', 'create', '--name', $Config.Environment, '--resource-group', $rg,
-        '--location', $Config.Location, '--enable-workload-profiles', 'true')
+    if ($existing) {
+        # A CLI-created environment would auto-create an untagged workspace and pass the key on argv.
+        Add 'CreateWorkspace' (@('monitor', 'log-analytics', 'workspace', 'create', '--resource-group', $rg,
+            '--workspace-name', $Config.Workspace, '--location', $Config.Location) + $tags)
+        Add 'WorkspaceKeys' @('monitor', 'log-analytics', 'workspace', 'get-shared-keys', '--resource-group', $rg,
+            '--workspace-name', $Config.Workspace)
+        Add 'CreateEnvironmentRest' @('rest', '--method', 'put', '--uri',
+            "https://management.azure.com$($values.EnvironmentId)?api-version=2024-03-01", '--body', '@<env-body>') '' 'az' `
+            (New-VLiteMeasGatewayEnvironmentBody $Config '<workspace-id>' '<withheld>')
+        Add 'ShowEnvironment' @('containerapp', 'env', 'show', '--name', $Config.Environment, '--resource-group', $rg)
+    } else {
+        Add 'CreateEnvironment' @('containerapp', 'env', 'create', '--name', $Config.Environment, '--resource-group', $rg,
+            '--location', $Config.Location, '--enable-workload-profiles', 'true')
+    }
     Add 'PrepareFixture' @($fixtureScript, 'prepare', '--plan', '<fixture-plan>') '' 'python3' `
         (New-VLiteMeasFixturePlan $Config '<default-domain>' '<measure-digest>')
     Add 'BuildFixtureImage' @('acr', 'build', '--registry', $Config.Registry, '--platform', 'linux/amd64', '--no-logs',
@@ -387,9 +423,29 @@ function New-VLiteMeasGatewayPlan([hashtable]$Config) {
             '--timespan', 'PT4H')
         Add 'Analyze' @((Join-Path $here 'measure-gateway-entrypoint.py'), '--config', '<analyze-config>') '' 'python3'
     }
-    Add 'DeleteGroup' @('group', 'delete', '--name', $rg, '--yes', '--no-wait')
-    Add 'WaitDeleted' @('group', 'exists', '--name', $rg)
+    if ($existing) {
+        # Cleanup reuses ListResources, ListAssignments and CheckManagedGroup to prove the baseline is restored.
+        Add 'DeleteAssignment' @('role', 'assignment', 'delete', '--ids', '<assignment-id>')
+        Add 'DeleteResource' @('resource', 'delete', '--ids', '<resource-id>')
+        Add 'DeleteWorkspace' @('monitor', 'log-analytics', 'workspace', 'delete', '--resource-group', $rg,
+            '--workspace-name', $Config.Workspace, '--force', '--yes')
+    } else {
+        Add 'DeleteGroup' @('group', 'delete', '--name', $rg, '--yes', '--no-wait')
+        Add 'WaitDeleted' @('group', 'exists', '--name', $rg)
+    }
     return $steps.ToArray()
+}
+
+function New-VLiteMeasGatewayEnvironmentBody([hashtable]$Config, [string]$CustomerId, [string]$SharedKey) {
+    return [ordered]@{
+        location = $Config.Location
+        tags = Get-VLiteMeasGatewayTagMap $Config
+        properties = [ordered]@{
+            appLogsConfiguration = [ordered]@{ destination = 'log-analytics'
+                logAnalyticsConfiguration = [ordered]@{ customerId = $CustomerId; sharedKey = $SharedKey } }
+            workloadProfiles = @([ordered]@{ name = 'Consumption'; workloadProfileType = 'Consumption' })
+        }
+    }
 }
 
 # ---- Mockable host boundaries (tests replace these; none run in -Plan). ----

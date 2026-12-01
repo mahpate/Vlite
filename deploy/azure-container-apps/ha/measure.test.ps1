@@ -40,6 +40,19 @@ function New-TestLog([string]$Json = '{"sample":true,"text":"resource evidence"}
 }
 
 try {
+    # The real wrapper accepts empty output only from fire-and-forget deletes and builds.
+    function az { $global:LASTEXITCODE = 0 }
+    foreach ($quiet in @(@('group', 'delete', '--name', 'g'), @('resource', 'delete', '--ids', 'r'),
+            @('role', 'assignment', 'delete', '--ids', 'a'), @('monitor', 'log-analytics', 'workspace', 'delete', '--yes'))) {
+        Assert ($null -eq (Invoke-VLiteMeasAz $quiet)) "$($quiet -join ' ') must accept empty output"
+    }
+    foreach ($loud in @(@('resource', 'list'), @('role', 'assignment', 'list'), @('monitor', 'log-analytics', 'workspace', 'create'),
+            @('monitor', 'log-analytics', 'workspace', 'get-shared-keys'), @('rest', '--method', 'put'))) {
+        Assert-Throws { Invoke-VLiteMeasAz $loud } 'no JSON'
+    }
+    function az { $global:LASTEXITCODE = 1; 'secret diagnostics' }
+    Assert-Throws { Invoke-VLiteMeasAz @('resource', 'delete', '--ids', 'r') } 'diagnostics withheld'
+
     function Invoke-VLiteMeasAz { throw 'Azure must not be called in Plan' }
     function az { throw 'az must not be called in Plan' }
     function git { throw 'git must not be called in Plan with SourceRevision' }
