@@ -109,6 +109,8 @@ $writerState = $state.Clone(); $writerState.material = @{
 $archiveRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-secret-proj-' + [Guid]::NewGuid().ToString('N'))
 try {
     $archive = New-TestArchiveAuthority $archiveRoot
+    $writerState.archiveAuthority = ConvertTo-VLiteHaArchiveAuthority $archive.Authority 'test-ha'
+    $writerState.archiveBinding = (Get-VLiteHaStoreArchiveBinding $writerState.archiveAuthority).record
     $writerPlan = New-VLiteHaSecretMaterializationPlan -State $writerState -Role Writer -ArchiveAuthority $archive.Authority
 } finally {
     Remove-Item -LiteralPath $archiveRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -325,7 +325,7 @@ function Get-VLiteHaDeploymentArchiveBinding([hashtable]$Config, $WriterIdentity
             throw 'secret_materialization_archive_projection_mismatch: the store-bound reader control projection is outside the approved storage account or shares the control-plane store containers; contents are withheld.'
         }
     }
-    @{ binding = $binding; record = $store.record; target = $target }
+    @{ binding = $binding; record = $store.record; target = $target; locator = $locator }
 }
 
 # A store-bound location (the archive, or its reader control projection) under one app identity's
@@ -338,15 +338,6 @@ function New-VLiteHaBoundArchiveTarget($Binding, [string]$ClientId) {
     $target.auth = 'managed_identity'
     $target.client_id = $ClientId
     $target
-}
-
-function Assert-VLiteHaArchiveProvenance($Recorded, $Current) {
-    $drift = 'secret_materialization_archive_drift: the store archive binding differs from the one this deployment state was derived from (or the state lacks it); rebinding is refused.'
-    if ($Recorded -isnot [Collections.IDictionary]) { throw $drift }
-    foreach ($key in @('deploymentId', 'tenantId', 'operationId', 'requestDigest', 'generation', 'bindingSha256')) {
-        if ("$($Recorded[$key])" -cne "$($Current[$key])") { throw $drift }
-    }
-    if (@($Recorded.Keys).Count -ne 6) { throw $drift }
 }
 
 function Assert-VLiteHaOwned($Resource, [hashtable]$Config, [string]$Role) {
@@ -630,6 +621,10 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                 throw 'Original deployment binding/generation differs; migration and automatic rotation are unsupported.'
             }
             Assert-VLiteHaArchiveProvenance $state.ArchiveBinding $archiveBinding.record
+            Assert-VLiteHaArchiveLocator $state.ArchiveAuthority $archiveBinding.locator
+            if ($Config.EnableReaders -and $state.ReaderClientId -cne $identities.reader.clientId) {
+                throw 'secret_materialization_archive_identity_mismatch: the recorded reader identity is missing or changed.'
+            }
             if ($Config.InitializeTenant) { throw 'Initialization was already attempted; never retry empty-database creation.' }
             if (-not (Test-Path -LiteralPath $generationPath)) {
                 throw 'Original generation material is missing; refusing to regenerate or rotate secrets.'
@@ -702,6 +697,8 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                 StorageAccount = $Config.StorageAccount; ShareName = $Config.ShareName
                 WriterStorageName = $Config.WriterStorageName
                 ArchiveBinding = $archiveBinding.record
+                ArchiveAuthority = $archiveBinding.locator
+                ReaderClientId = if ($Config.EnableReaders) { $identities.reader.clientId }
                 InitializationAttempted = $true
             }
         }

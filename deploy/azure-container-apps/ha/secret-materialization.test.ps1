@@ -93,6 +93,9 @@ function New-FixtureGenerationSecrets([hashtable]$Config, [int]$Generation, [str
         $backendConfig.Audience = $cfg["${role}Audience"]
         $files["$role-trust-$g"] = New-VLiteHaTrustConfig -Config $backendConfig
         $target = $cfg.ControlTarget.Clone(); $target.client_id = $clientIds[$role]
+        if ($role -ceq 'reader') {
+            $target = New-VLiteHaBoundArchiveTarget $archive.Binding.control_projection $clientIds.reader
+        }
         $files["$role-control-target-$g"] = $target
         $target = $cfg.ArchiveTarget.Clone(); $target.client_id = $clientIds[$role]
         $files["$role-archive-target-$g"] = $target
@@ -117,6 +120,7 @@ function New-FixtureState([string]$Root, [hashtable]$Config, [int]$Generation, [
         WriterName = $Config.WriterName; GatewayName = $Config.GatewayName; ReaderName = $Config.ReaderName
         StorageAccount = $Config.StorageAccount; ShareName = $Config.ShareName
         WriterStorageName = $Config.WriterStorageName; InitializationAttempted = $true
+        ReaderClientId = $clientIds.reader; ArchiveAuthority = $locator; ArchiveBinding = $originalRecord
     }
     @{ Directory = $dir; Secrets = $secrets }
 }
@@ -124,10 +128,12 @@ function New-FixtureState([string]$Root, [hashtable]$Config, [int]$Generation, [
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("vlite-secret-mat-" + [Guid]::NewGuid().ToString('N'))
 $seed = 'seed-' + [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N')
 try {
+    $archive = New-TestArchiveAuthority $tempRoot
+    $locator = ConvertTo-VLiteHaArchiveAuthority $archive.Authority 'test-ha'
+    $originalRecord = (Get-VLiteHaStoreArchiveBinding $locator).record
     $fixture = New-FixtureState $tempRoot $config 7 $seed
     $dir = $fixture.Directory
     $state = Read-VLiteHaGenerationState -StateDirectory $dir -DeploymentId 'test-ha' -Generation 7
-    $archive = New-TestArchiveAuthority $tempRoot
     $writerArgs = @{ ArchiveAuthority = $archive.Authority }
 
     # --- Source of truth: exact bytes of durable private generation state are digested.
@@ -145,7 +151,7 @@ try {
     }
     $plans = @{}
     foreach ($role in @('Gateway', 'Writer', 'Reader')) {
-        $roleArgs = if ($role -eq 'Writer') { $writerArgs } else { @{} }
+        $roleArgs = if ($role -ne 'Gateway') { $writerArgs } else { @{} }
         $plan = New-VLiteHaSecretMaterializationPlan -State $state -Role $role @roleArgs
         $plans[$role] = $plan
         $lower = $role.ToLowerInvariant()
@@ -196,15 +202,16 @@ try {
         $null -eq $writerPlan.binding.archiveAuthority.sharedKeyFile) 'Writer plan must bind the authority locator to its own deployment.'
     $expectedCall = "tenant-deployment archive-target --deployment test-ha --target-file /run/vlite/control-target.json --object control.json --admin-dir $($archive.Authority.AdminDir)"
     Assert (@(Get-TestArchiveCalls $archive)[0] -ceq $expectedCall) "Store read argv differs: $(@(Get-TestArchiveCalls $archive)[0])"
-    Assert (-not $plans.Gateway.binding.Contains('archive') -and -not $plans.Reader.binding.Contains('archive')) 'Only the writer binds an archive.'
+    Assert (-not $plans.Gateway.binding.Contains('archive') -and $plans.Reader.binding.archive.bindingSha256 -ceq $recorded.bindingSha256) 'Both backends must bind the same archive; the gateway binds none.'
     $shared = @{} + $archive.Authority; $shared.SharedKeyFile = '/run/vlite/shared-key'
-    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' -ArchiveAuthority $shared | Out-Null
+    $sharedState = $state.Clone()
+    $sharedState.archiveAuthority = ConvertTo-VLiteHaArchiveAuthority $shared 'test-ha'
+    New-VLiteHaSecretMaterializationPlan -State $sharedState -Role 'Writer' -ArchiveAuthority $shared | Out-Null
     Assert (@(Get-TestArchiveCalls $archive)[-1] -ceq "$expectedCall --shared-key-file /run/vlite/shared-key") 'Shared-key flag must be forwarded.'
 
     # Missing provenance or an unusable authority fails closed before any plan exists.
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' } 'secret_materialization_archive_unverified'
     foreach ($edit in @(
-        @{ ServerPath = 'vlite-server' }, @{ ServerPath = (Join-Path $archive.Dir 'missing.ps1') },
         @{ OperationId = ('b' * 32) }, @{ TenantId = ('a' * 32) }, @{ DeploymentId = 'test-ha' },
         @{ TargetFile = '' }, @{ Extra = 'x' }
     )) {
@@ -212,7 +219,22 @@ try {
         Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' -ArchiveAuthority $bad } 'secret_materialization_archive_unverified'
     }
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway' -ArchiveAuthority $archive.Authority } 'secret_materialization_role_refused'
-    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' -ArchiveAuthority $archive.Authority } 'secret_materialization_role_refused'
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' } 'secret_materialization_archive_unverified'
+    $foreign = New-TestArchiveAuthority $tempRoot
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role Reader -ArchiveAuthority $foreign.Authority } 'secret_materialization_archive_drift'
+    Assert (@(Get-TestArchiveCalls $foreign).Count -eq 0) 'No mismatched executable may be invoked.'
+    foreach ($source in @('reader-control-target-g7', 'reader-archive-target-g7')) {
+        $wrong = $state.Clone(); $wrong.material = $state.material.Clone()
+        $s = $wrong.material[$source] | ConvertFrom-Json -AsHashtable
+        $s.client_id = 'other-reader'
+        $wrong.material[$source] = $s | ConvertTo-Json -Compress
+        Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $wrong -Role Reader @writerArgs } 'secret_materialization_archive_identity_mismatch'
+    }
+    $wrong = $state.Clone(); $wrong.material = $state.material.Clone()
+    $wrong.material['reader-control-target-g7'] = $wrong.material['reader-archive-target-g7']
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $wrong -Role Reader @writerArgs } 'secret_materialization_archive_projection_mismatch'
+    $wrong = $state.Clone(); $wrong.Remove('readerClientId')
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $wrong -Role Reader @writerArgs } 'secret_materialization_archive_identity_mismatch'
     # The deployment is the private state's own, never a caller's: an invalid one refuses.
     foreach ($id in @('', '-x', 'x.', 'a/b', ('a' * 65))) {
         $other = @{} + $state; $other.deploymentId = $id
@@ -252,9 +274,12 @@ try {
     # A writer does not consume the projection: a create that bound none still resolves for writers,
     # and an unbound coordination container is explicit null.
     Set-ArchiveEdit { param($b) $b.control_projection = $null }
-    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs | Out-Null
+    $other = $state.Clone(); $other.archiveBinding = (Get-VLiteHaStoreArchiveBinding $locator).record
+    New-VLiteHaSecretMaterializationPlan -State $other -Role 'Writer' @writerArgs | Out-Null
+    Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $other -Role Reader @writerArgs } 'secret_materialization_archive_projection_unbound'
     Set-ArchiveEdit { param($b) $b.control_projection.coordination_container = $null }
-    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs | Out-Null
+    $other.archiveBinding = (Get-VLiteHaStoreArchiveBinding $locator).record
+    New-VLiteHaSecretMaterializationPlan -State $other -Role 'Writer' @writerArgs | Out-Null
     Set-Content -LiteralPath (Join-Path $archive.Dir 'response.json') -Value 'not json'
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
 
@@ -266,7 +291,8 @@ try {
     Set-ArchiveEdit { param($b) $b.writer_identities[0].client_id = 'other-writer-client' }
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_identity_mismatch'
     Set-ArchiveEdit { param($b) $b.writer_identities = @($b.writer_identities[0], [ordered]@{ client_id = 'second-writer'; resource_id = 'r' }) }
-    New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs | Out-Null
+    $other.archiveBinding = (Get-VLiteHaStoreArchiveBinding $locator).record
+    New-VLiteHaSecretMaterializationPlan -State $other -Role 'Writer' @writerArgs | Out-Null
     Set-TestArchiveResponse $archive $archive.Binding
     foreach ($edit in @(
         { param($t) $t.endpoint = 'https://example.invalid' }, { param($t) $t.auth = 'shared_key' },
@@ -283,6 +309,7 @@ try {
     $archiveState = New-FixtureState (Join-Path $tempRoot 'archive') $config 7 $seed
     $archiveRead = Read-VLiteHaGenerationState -StateDirectory $archiveState.Directory -DeploymentId 'test-ha' -Generation 7
     $boundPlan = New-VLiteHaSecretMaterializationPlan -State $archiveRead -Role 'Writer' @writerArgs
+    $boundReader = New-VLiteHaSecretMaterializationPlan -State $archiveRead -Role Reader @writerArgs
     $before = @(Get-TestArchiveCalls $archive).Count
     foreach ($edit in @(
         { param($b) $b.tenant_id = 'e' * 32 }, { param($b) $b.generation = 2 }, { param($b) $b.operation_id = 'd' * 32 },
@@ -290,11 +317,14 @@ try {
     )) {
         Set-ArchiveEdit $edit
         Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $boundPlan } 'secret_materialization_archive_drift'
+        Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $boundReader } 'secret_materialization_archive_drift'
     }
     Set-ArchiveEdit { param($b) $b.prefix = 'test/other/' }
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $boundPlan } 'secret_materialization_archive_mismatch'
     Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value 'fail'
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $boundPlan } 'secret_materialization_archive_unverified'
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $boundReader } 'secret_materialization_archive_unverified'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $archiveState.Directory 'materialization-g7-reader.json'))) 'No reader intent may be written after drift or store failure.'
     Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value 'ok'
     Assert (-not (Test-Path -LiteralPath (Join-Path $archiveState.Directory 'materialization-g7-writer.json'))) 'A drifted archive binding must not journal an intent.'
     Set-TestArchiveResponse $archive $archive.Binding
@@ -349,17 +379,17 @@ try {
     $forged = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway'
     $forged.entries[0].sha256 = 'f' * 64
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forged } 'secret_materialization_plan_digest_mismatch'
-    $drifted = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $drifted = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' @writerArgs
     $drifted.binding.generationSha256 = '0' * 64
     $drifted.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $drifted
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $drifted } 'secret_materialization_state_drift'
     Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-reader.json'))) 'Drifted plan must not journal an intent.'
-    $forgedBinding = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $forgedBinding = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' @writerArgs
     $forgedBinding.binding.appName = 'other-reader'
     $forgedBinding.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $forgedBinding
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forgedBinding } 'secret_materialization_binding_mismatch'
     Assert (-not (Test-Path -LiteralPath (Join-Path $dir 'materialization-g7-reader.json'))) 'A rebound app must not journal an intent.'
-    $forgedEnvironment = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader'
+    $forgedEnvironment = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' @writerArgs
     $forgedEnvironment.binding.environmentId = "$environmentId/other"
     $forgedEnvironment.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $forgedEnvironment
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $forgedEnvironment } 'secret_materialization_binding_mismatch'
@@ -605,7 +635,7 @@ try {
     Assert-NoValues $outcome 'Refused outcome'
 
     foreach ($role in @('Writer', 'Reader')) {
-        $roleArgs = if ($role -eq 'Writer') { $writerArgs } else { @{} }
+        $roleArgs = $writerArgs
         $rolePlan = New-VLiteHaSecretMaterializationPlan -State $applyState -Role $role @roleArgs
         Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $rolePlan | Out-Null
         $roleSecrets = @{}

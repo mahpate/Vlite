@@ -142,6 +142,16 @@ Writers and the gateway keep `ControlTarget`, and a writer-only deployment
 does not require a projection. State recorded before the store reported a
 projection is refused as drift.
 
+The private deployment record also pins the store locator and, for deployments
+with readers, the client ID returned by the reader identity lookup. Both
+backend materialization plans require `ArchiveAuthority`; a gateway plan
+rejects it. Before writing an intent, resolving it, building an application
+body or collecting a projection report, the backend re-reads the original
+store and checks its record against private deployment state. A reader must
+match **both** the archive and the control projection under the pinned reader
+identity. A changed locator or older state missing the binding is refused;
+do not reconstruct it from generation secrets. This check grants no access.
+
 `IsolatedReaderPins` is an optional Boolean in `-Config` or an explicit
 `-IsolatedReaderPins` switch. It requires `EnableReaders` and adds
 `isolated_pins: true` to the immutable reader config secret. Omission preserves

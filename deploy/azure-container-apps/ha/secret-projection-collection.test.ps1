@@ -35,9 +35,9 @@ $material = @{
     'writer-trust-g7' = 'test-only-trust-' + [Guid]::NewGuid().ToString('N')
     'writer-archive-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-data","coordination_container":"test-coordination","prefix":"test-only-archive-' + $archivePrefix + '"}'
     'writer-archive-policy-g7' = 'test-only-policy-' + [Guid]::NewGuid().ToString('N')
-    'reader-control-target-g7' = 'test-only-rcontrol-' + [Guid]::NewGuid().ToString('N')
+    'reader-control-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-reader-client","container":"test-reader-control","coordination_container":"test-reader-control-coordination","prefix":"test/tenant/"}'
     'reader-trust-g7' = 'test-only-rtrust-' + [Guid]::NewGuid().ToString('N')
-    'reader-archive-target-g7' = 'test-only-rarchive-' + [Guid]::NewGuid().ToString('N')
+    'reader-archive-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-reader-client","container":"test-data","coordination_container":"test-coordination","prefix":"test-only-archive-' + $archivePrefix + '"}'
     'reader-config-g7' = 'test-only-rconfig-' + [Guid]::NewGuid().ToString('N')
     'gw-seed-g7' = 'test-only-seed-' + [Guid]::NewGuid().ToString('N')
     'control-target-g7' = 'test-only-gcontrol-' + [Guid]::NewGuid().ToString('N')
@@ -48,10 +48,6 @@ $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-projection-collect-' + 
 $stateDir = Join-Path $tempRoot (Join-Path 'azure-ha' (Join-Path $subscription (Join-Path $group 'test-ha')))
 [IO.Directory]::CreateDirectory($stateDir) | Out-Null
 [IO.File]::WriteAllText((Join-Path $stateDir 'generation-g7.json'), ($material | ConvertTo-Json -Compress))
-[IO.File]::WriteAllText((Join-Path $stateDir 'deployment.json'), (@{
-    Generation = 7; EnvironmentId = $environmentId
-    GatewayName = 'test-gateway'; WriterName = 'test-writer'; ReaderName = 'test-reader'
-} | ConvertTo-Json -Compress))
 
 function Assert-NoMaterial([string]$Text) {
     foreach ($value in $material.Values) {
@@ -60,13 +56,19 @@ function Assert-NoMaterial([string]$Text) {
 }
 
 try {
-    $state = Read-VLiteHaGenerationState -StateDirectory $stateDir -DeploymentId 'test-ha' -Generation 7
     $archive = New-TestArchiveAuthority $tempRoot
     $archive.Binding.prefix = "test-only-archive-$archivePrefix"
     Set-TestArchiveResponse $archive $archive.Binding
+    $locator = ConvertTo-VLiteHaArchiveAuthority $archive.Authority 'test-ha'
+    [IO.File]::WriteAllText((Join-Path $stateDir 'deployment.json'), (@{
+        Generation = 7; EnvironmentId = $environmentId
+        GatewayName = 'test-gateway'; WriterName = 'test-writer'; ReaderName = 'test-reader'
+        ReaderClientId = 'test-reader-client'; ArchiveAuthority = $locator; ArchiveBinding = (Get-VLiteHaStoreArchiveBinding $locator).record
+    } | ConvertTo-Json -Compress))
+    $state = Read-VLiteHaGenerationState -StateDirectory $stateDir -DeploymentId 'test-ha' -Generation 7
     $writerArgs = @{ ArchiveAuthority = $archive.Authority }
     $plan = New-VLiteHaSecretMaterializationPlan -State $state -Role Writer @writerArgs
-    $readerPlan = New-VLiteHaSecretMaterializationPlan -State $state -Role Reader
+    $readerPlan = New-VLiteHaSecretMaterializationPlan -State $state -Role Reader @writerArgs
     $gatewayPlan = New-VLiteHaSecretMaterializationPlan -State $state -Role Gateway
     $expected = Get-VLiteHaSecretProjectionDigest $plan
 

@@ -9,13 +9,12 @@
 # below and its Assert-VLiteHaQualification gate is unchanged. "NamesPresent" is never verification: there is no
 # runtime projection-digest proof, so content verification stays blocked. The create-only applier
 # for an observed-absent app lives in secret-application.ps1; an existing app is never written.
-# The writer plan additionally requires the store-bound archive authority: its archive-target secret
+# Each backend plan additionally requires the store-bound archive authority: its archive-target secret
 # must equal the per-tenant+generation binding of the create linked to this DeploymentId, re-read from
 # the control-plane operation store through `vlite-server tenant-deployment archive-target --deployment`
 # on every consumer. deploy.ps1 resolves the same binding (Get-VLiteHaStoreArchiveBinding) to derive
 # the writer and reader archive-target secrets and checks each (Assert-VLiteHaWriterArchiveSecret,
-# Assert-VLiteHaReaderArchiveSecret); it calls nothing else here. The reader plan does not yet bind
-# the archive authority.
+# Assert-VLiteHaReaderArchiveSecret). The reader's control target is the same record's projection.
 
 $script:VLiteHaMaterializationSchema = 'vlite.ha-secret-materialization/1'
 $script:VLiteHaSecretNameMax = 20  # ACA secret-name bound (aca::SECRET_NAME_MAX).
@@ -121,6 +120,9 @@ function Read-VLiteHaGenerationState {
         generation = $Generation
         environmentId = $deployment.EnvironmentId
         appNames = @{ gateway = $deployment.GatewayName; writer = $deployment.WriterName; reader = $readerName }
+        archiveAuthority = $deployment.ArchiveAuthority
+        archiveBinding = $deployment.ArchiveBinding
+        readerClientId = $deployment.ReaderClientId
         generationSha256 = Get-VLiteHaSha256Hex $generationBytes
         deploymentSha256 = Get-VLiteHaSha256Hex $deploymentBytes
         material = $material
@@ -156,7 +158,7 @@ function Get-VLiteHaMaterializationRole([string]$Role) {
 # names a tenant or operation: the store resolves them from the deployment-to-tenant link its accepted
 # create recorded, and the DeploymentId is the private state's own (never an operator input here).
 function ConvertTo-VLiteHaArchiveAuthority($Authority, $DeploymentId) {
-    $refuse = 'secret_materialization_archive_unverified: the writer plan requires the store-bound archive authority (ServerPath, TargetFile, Object, AdminDir[, SharedKeyFile]).'
+    $refuse = 'secret_materialization_archive_unverified: backend plans require the store-bound archive authority (ServerPath, TargetFile, Object, AdminDir[, SharedKeyFile]).'
     if ($Authority -isnot [Collections.IDictionary]) { throw $refuse }
     $allowed = @('AdminDir', 'Object', 'ServerPath', 'SharedKeyFile', 'TargetFile')
     foreach ($key in @($Authority.Keys)) { if ($allowed -cnotcontains "$key") { throw $refuse } }
@@ -282,16 +284,51 @@ function Assert-VLiteHaWriterArchiveSecret($Binding, $Value) {
 # which is never a bound writer identity.
 function Assert-VLiteHaReaderArchiveSecret($Binding, $Value, [string]$ReaderClientId) {
     $secret = Assert-VLiteHaArchiveSecretLocation $Binding $Value 'secret_materialization_archive_mismatch: the reader archive-target secret does not name the store-bound archive target; contents are withheld.'
-    if ([string]::IsNullOrEmpty($ReaderClientId) -or $secret.client_id -isnot [string] -or
+    if ([string]::IsNullOrWhiteSpace($ReaderClientId) -or $secret.client_id -isnot [string] -or
         $secret.client_id -cne $ReaderClientId -or
         @($Binding.writer_identities | Where-Object { $_.client_id -ceq $ReaderClientId }).Count) {
         throw 'secret_materialization_archive_identity_mismatch: the reader archive-target secret names an identity other than the reader identity, or a bound writer identity.'
     }
 }
 
-function Get-VLiteHaWriterArchiveRecord($Locator, $Material, [int]$Generation) {
-    $store = Get-VLiteHaStoreArchiveBinding $Locator
-    Assert-VLiteHaWriterArchiveSecret $store.binding $Material["writer-archive-target-g$Generation"]
+function Assert-VLiteHaArchiveProvenance($Recorded, $Current) {
+    $drift = 'secret_materialization_archive_drift: the deployment archive binding is missing or differs from the store; rebinding is refused.'
+    if ($Recorded -isnot [Collections.IDictionary] -or $Recorded.Count -ne 6 -or
+        ($Recorded.generation -isnot [int] -and $Recorded.generation -isnot [long]) -or
+        $Recorded.generation -ne $Current.generation) { throw $drift }
+    foreach ($key in @('deploymentId', 'tenantId', 'operationId', 'requestDigest', 'bindingSha256')) {
+        if ($Recorded[$key] -isnot [string] -or $Recorded[$key] -cne $Current[$key]) { throw $drift }
+    }
+}
+
+function Assert-VLiteHaArchiveLocator($Recorded, $Locator) {
+    $drift = 'secret_materialization_archive_drift: the store locator differs from private deployment state.'
+    if ($Recorded -isnot [Collections.IDictionary] -or $Locator -isnot [Collections.IDictionary] -or
+        $Recorded.Count -ne 6 -or $Locator.Count -ne 6) { throw $drift }
+    foreach ($key in @('serverPath', 'targetFile', 'object', 'adminDir', 'sharedKeyFile', 'deploymentId')) {
+        if (-not $Recorded.Contains($key) -or -not $Locator.Contains($key) -or
+            -not [object]::Equals($Recorded[$key], $Locator[$key])) { throw $drift }
+    }
+}
+
+function Get-VLiteHaBackendArchiveRecord($State, $Role, $Locator) {
+    # A plan digest is not authority to execute a different binary or select a different store.
+    Assert-VLiteHaArchiveLocator $State.archiveAuthority $Locator
+    $store = Get-VLiteHaStoreArchiveBinding $State.archiveAuthority
+    $g = "g$($State.generation)"
+    if ($Role -ceq 'writer') {
+        Assert-VLiteHaWriterArchiveSecret $store.binding $State.material["writer-archive-target-$g"]
+    } else {
+        if ($null -eq $store.binding.control_projection) {
+            throw 'secret_materialization_archive_projection_unbound: the create bound no reader control projection.'
+        }
+        Assert-VLiteHaReaderArchiveSecret $store.binding $State.material["reader-archive-target-$g"] $State.readerClientId
+        $control = Assert-VLiteHaArchiveSecretLocation $store.binding.control_projection $State.material["reader-control-target-$g"] 'secret_materialization_archive_projection_mismatch: the reader control target differs from the store projection.'
+        if ($control.client_id -isnot [string] -or $control.client_id -cne $State.readerClientId) {
+            throw 'secret_materialization_archive_identity_mismatch: the control projection must use the recorded reader identity.'
+        }
+    }
+    Assert-VLiteHaArchiveProvenance $State.archiveBinding $store.record
     $store.record
 }
 
@@ -299,8 +336,8 @@ function New-VLiteHaSecretMaterializationPlan {
     param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Role, $ArchiveAuthority)
     $role = Get-VLiteHaMaterializationRole $Role
     $generation = [int]$State.generation
-    if ($role -cne 'writer' -and $null -ne $ArchiveAuthority) {
-        throw 'secret_materialization_role_refused: only the writer plan binds the store-bound archive authority.'
+    if ($role -ceq 'gateway' -and $null -ne $ArchiveAuthority) {
+        throw 'secret_materialization_role_refused: the gateway does not bind the archive authority.'
     }
     $appName = $State.appNames[$role]
     if ($appName -isnot [string] -or [string]::IsNullOrWhiteSpace($appName)) {
@@ -325,9 +362,9 @@ function New-VLiteHaSecretMaterializationPlan {
         }
         [ordered]@{ secretName = $name; source = $source; path = $projection[2]; sha256 = Get-VLiteHaSha256Hex $bytes }
     }
-    if ($role -ceq 'writer') {
+    if ($role -cne 'gateway') {
         $locator = ConvertTo-VLiteHaArchiveAuthority $ArchiveAuthority $State.deploymentId
-        $archive = Get-VLiteHaWriterArchiveRecord $locator $State.material $generation
+        $archive = Get-VLiteHaBackendArchiveRecord $State $role $locator
     }
     $plan = [ordered]@{
         schema = $script:VLiteHaMaterializationSchema
@@ -343,7 +380,7 @@ function New-VLiteHaSecretMaterializationPlan {
         entries = @($entries | Sort-Object -Property { $_.secretName } -CaseSensitive)
         planSha256 = $null
     }
-    if ($role -ceq 'writer') {
+    if ($role -cne 'gateway') {
         $plan.binding.archiveAuthority = $locator
         $plan.binding.archive = $archive
     }
@@ -372,9 +409,9 @@ function Assert-VLiteHaSecretMaterializationPlan($Plan) {
         throw 'secret_materialization_plan_invalid: entries differ from the role projection contract.'
     }
     $hasArchive = $Plan.binding.Contains('archiveAuthority') -or $Plan.binding.Contains('archive')
-    if (($role -ceq 'writer') -ne $hasArchive -or
+    if (($role -cne 'gateway') -ne $hasArchive -or
         ($hasArchive -and ($null -eq $Plan.binding.archiveAuthority -or $null -eq $Plan.binding.archive))) {
-        throw 'secret_materialization_plan_invalid: only and every writer plan binds the store-bound archive authority.'
+        throw 'secret_materialization_plan_invalid: every backend plan, and no gateway plan, must bind the archive authority.'
     }
     $role
 }
@@ -399,23 +436,13 @@ function Assert-VLiteHaMaterializationStateCurrent([string]$StateDirectory, $Pla
             throw 'secret_materialization_state_drift: a planned secret digest no longer matches private generation state.'
         }
     }
-    if ($role -ceq 'writer') {
+    if ($role -cne 'gateway') {
         # Re-read the store binding on every consumer (restart/retry) and refuse any drift from the plan.
         if ($Plan.binding.archiveAuthority.deploymentId -cne $Plan.binding.deploymentId) {
             throw 'secret_materialization_archive_drift: the store-bound archive binding no longer matches the plan.'
         }
-        $locator = ConvertTo-VLiteHaArchiveAuthority @{
-            ServerPath = $Plan.binding.archiveAuthority.serverPath
-            TargetFile = $Plan.binding.archiveAuthority.targetFile; Object = $Plan.binding.archiveAuthority.object
-            AdminDir = $Plan.binding.archiveAuthority.adminDir; SharedKeyFile = $Plan.binding.archiveAuthority.sharedKeyFile
-        } $Plan.binding.deploymentId
-        $current = Get-VLiteHaWriterArchiveRecord $locator $state.material ([int]$Plan.binding.generation)
-        $recorded = $Plan.binding.archive
-        foreach ($key in @('deploymentId', 'tenantId', 'operationId', 'requestDigest', 'generation', 'bindingSha256')) {
-            if ("$($current[$key])" -cne "$($recorded[$key])") {
-                throw 'secret_materialization_archive_drift: the store-bound archive binding no longer matches the plan.'
-            }
-        }
+        $current = Get-VLiteHaBackendArchiveRecord $state $role $Plan.binding.archiveAuthority
+        Assert-VLiteHaArchiveProvenance $Plan.binding.archive $current
     }
 }
 
