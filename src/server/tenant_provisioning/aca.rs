@@ -352,6 +352,7 @@ impl Profile {
         profile.validate_inventory(resources)?;
         if profile.seed_configuration.is_some() {
             profile.seed_config(loaded)?;
+            profile.seed_launch()?;
         }
         Ok(profile)
     }
@@ -385,6 +386,7 @@ impl Profile {
         profile.validate_inventory(resources)?;
         if profile.seed_configuration.is_some() {
             profile.seed_config_from(secret_versions, initialization_bytes)?;
+            profile.seed_launch()?;
         }
         Ok(())
     }
@@ -594,7 +596,163 @@ impl Profile {
             .get(initialization)
             .filter(|bytes| sha256_hex(bytes) == *initialization)
             .ok_or_else(input_unavailable)?;
-        self.seed_config_from(secret_versions, manifest)
+        let config = self.seed_config_from(secret_versions, manifest)?;
+        self.seed_key_binding(&loaded.intent)?;
+        Ok(config)
+    }
+
+    /// Intent binding only: this neither resolves a key nor proves its origin,
+    /// existence, immutability or ACL. The app namespace is also intent-bound.
+    fn seed_key_binding(&self, intent: &Intent) -> Result<(), ApiError> {
+        if let Some(SeedConfiguration {
+            encryption: SeedEncryption::SecretReference { secret_ref },
+            ..
+        }) = &self.seed_configuration
+            && *secret_ref != seed_key_reference(intent)?
+        {
+            return Err(seed::unsupported(
+                "seed key reference is not bound to this create operation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn seed_launch(&self) -> Result<(), ApiError> {
+        let Some(SeedConfiguration {
+            encryption: SeedEncryption::SecretReference { secret_ref },
+            ..
+        }) = &self.seed_configuration
+        else {
+            return Ok(());
+        };
+        let mut owned = self
+            .resources
+            .iter()
+            .filter(|d| d.ownership == Ownership::Owned);
+        let writer = match (owned.next(), owned.next()) {
+            (Some(writer), None) if writer.app => writer,
+            _ => return Err(invalid("a seeded profile owns exactly one writer app")),
+        };
+        let body = &self.bodies[&writer.resource];
+        let template = at(body, &["properties", "template"])?.ok_or_else(seed_launch_invalid)?;
+        if at(template, &["initContainers"])?.is_some() {
+            return Err(seed_launch_invalid());
+        }
+        let containers = at(template, &["containers"])?
+            .and_then(Value::as_array)
+            .filter(|items| items.len() == 1)
+            .ok_or_else(seed_launch_invalid)?;
+        let container = &containers[0];
+        if at(container, &["name"])?.and_then(Value::as_str) != Some("vlite") {
+            return Err(seed_launch_invalid());
+        }
+        if let Some(mounts) = at(container, &["volumeMounts"])? {
+            let mounts = mounts.as_array().ok_or_else(seed_launch_invalid)?;
+            let mut paths = std::collections::BTreeSet::new();
+            for mount in mounts {
+                let path = at(mount, &["mountPath"])?
+                    .and_then(Value::as_str)
+                    .ok_or_else(seed_launch_invalid)?;
+                if mount.as_object().map(|m| m.len()) != Some(2)
+                    || !matches!(path, "/data" | "/run/vlite")
+                    || !paths.insert(path)
+                    || at(mount, &["volumeName"])?
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(seed_launch_invalid());
+                }
+            }
+        }
+        let image = at(container, &["image"])?
+            .and_then(Value::as_str)
+            .ok_or_else(seed_launch_invalid)?;
+        if !image.split_once("@sha256:").is_some_and(|(repo, hash)| {
+            !repo.is_empty()
+                && !repo.chars().any(|c| c.is_whitespace() || c.is_control())
+                && is_hex(hash, 64)
+        }) || at(container, &["command"])?
+            != Some(&serde_json::json!(["/usr/local/bin/vlite-server"]))
+        {
+            return Err(seed_launch_invalid());
+        }
+        // An exhaustive argv grammar excludes create flags, key-file overrides,
+        // shell evaluation and image-default CMD, not just a literal flag scan.
+        if at(container, &["args"])?
+            != Some(&serde_json::json!([
+                "/data/vectors.vlite",
+                "--serve-mode",
+                "writer",
+                "--bind",
+                "0.0.0.0:8080",
+                "--allow-remote",
+                "--gateway-trust-file",
+                "/run/vlite/trust.json",
+                "--durability",
+                "full",
+                "--authority-target-file",
+                "/run/vlite/archive-target.json",
+                "--archive-policy-file",
+                "/run/vlite/archive-policy.json"
+            ]))
+        {
+            return Err(seed_launch_invalid());
+        }
+        let env = match at(container, &["env"])? {
+            None => &[][..],
+            Some(Value::Array(entries)) => entries,
+            Some(_) => return Err(seed_launch_invalid()),
+        };
+        let mut names = std::collections::BTreeSet::new();
+        let mut key = None;
+        for entry in env {
+            let name = at(entry, &["name"])?
+                .and_then(Value::as_str)
+                .ok_or_else(seed_launch_invalid)?;
+            if !names.insert(name.to_ascii_lowercase()) {
+                return Err(seed_launch_invalid());
+            }
+            match name {
+                "VLITE_ENCRYPTION_KEY_HEX" => {
+                    if entry.as_object().map(|e| e.len()) != Some(2) {
+                        return Err(seed_launch_invalid());
+                    }
+                    key = Some(
+                        at(entry, &["secretRef"])?
+                            .and_then(Value::as_str)
+                            .ok_or_else(seed_launch_invalid)?,
+                    );
+                }
+                "RUST_LOG" | "VLITE_SLOW_QUERY_MS" => {
+                    if entry.as_object().map(|e| e.len()) != Some(2)
+                        || at(entry, &["value"])?.and_then(Value::as_str).is_none()
+                    {
+                        return Err(seed_launch_invalid());
+                    }
+                }
+                "VLITE_AUTH_TOKEN" => {
+                    if entry.as_object().map(|e| e.len()) != Some(2)
+                        || !at(entry, &["secretRef"])?
+                            .and_then(Value::as_str)
+                            .is_some_and(secret_name)
+                    {
+                        return Err(seed_launch_invalid());
+                    }
+                }
+                _ => return Err(seed_launch_invalid()),
+            }
+        }
+        if key != Some(seed_key_name(secret_ref)?) {
+            return Err(seed_launch_invalid());
+        }
+        // A credential must not reuse the database key reference.
+        if env.iter().any(|e| {
+            e.get("name").and_then(Value::as_str) != Some("VLITE_ENCRYPTION_KEY_HEX")
+                && e.get("secretRef").and_then(Value::as_str) == key
+        }) {
+            return Err(seed_launch_invalid());
+        }
+        Ok(())
     }
 
     fn seed_config_from(
@@ -683,6 +841,38 @@ fn input_unavailable() -> ApiError {
 
 pub(super) fn seed_config(loaded: &Loaded) -> Result<seed::SeedConfig, ApiError> {
     Profile::resolve(loaded)?.seed_config(loaded)
+}
+
+/// Generation one of a dedicated app-scoped secret. The operation ID is known
+/// before submission and the immutable create intent binds it to its tenant.
+/// The shortened name respects the existing conservative ACA name bound; it
+/// is not a global exclusivity index or evidence about materialized contents.
+pub(super) fn seed_key_reference(intent: &Intent) -> Result<String, ApiError> {
+    if intent.kind() != Kind::Create
+        || !is_hex(&intent.operation_id, 32)
+        || !is_hex(&intent.tenant_id, 32)
+    {
+        return Err(seed::unsupported(
+            "seed key binding requires a valid create intent",
+        ));
+    }
+    let digest = sha256_hex(format!("vlite.seed-key/1\0{}", intent.operation_id).as_bytes());
+    Ok(format!("s{}-g1@{}", &digest[..16], intent.operation_id))
+}
+
+fn seed_key_name(reference: &str) -> Result<&str, ApiError> {
+    let (name, operation) = reference.split_once('@').ok_or_else(seed_launch_invalid)?;
+    let digest = sha256_hex(format!("vlite.seed-key/1\0{operation}").as_bytes());
+    if !is_hex(operation, 32) || name != format!("s{}-g1", &digest[..16]) {
+        return Err(seed_launch_invalid());
+    }
+    Ok(name)
+}
+
+fn seed_launch_invalid() -> ApiError {
+    invalid(
+        "a seeded writer requires the pinned explicit server launch and its sole bound key input",
+    )
 }
 
 fn reader_invalid(message: &'static str) -> ApiError {
@@ -1397,6 +1587,7 @@ pub(super) fn preflight(
     if !profile.valid() {
         return Err(invalid("deployment profile is invalid"));
     }
+    profile.seed_launch()?;
     if qualification.is_none() {
         return Err(conflict(
             "qualification_missing",
@@ -1844,6 +2035,20 @@ impl<'a> Driver<'a> {
     ) -> Result<(), ApiError> {
         if self.intent.kind() != Kind::Create {
             return Err(invalid("only a create operation provisions resources"));
+        }
+        preflighted.profile.seed_launch()?;
+        preflighted.profile.seed_key_binding(self.intent)?;
+        if matches!(
+            preflighted.profile.seed_configuration,
+            Some(SeedConfiguration {
+                encryption: SeedEncryption::SecretReference { .. },
+                ..
+            })
+        ) {
+            return Err(conflict(
+                "seed_key_provenance_unproven",
+                "the writer key's materialization and authenticated provenance are not proven",
+            ));
         }
         for desired in &preflighted.profile.resources {
             let (snapshot, _) = objects.read()?;

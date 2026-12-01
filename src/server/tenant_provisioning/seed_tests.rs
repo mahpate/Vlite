@@ -322,7 +322,7 @@ mod create {
     const ADMIN: &str = "admin-aaaaaaaa";
     const IDEMPOTENCY: &str = "onboard-contoso-2026-11-26";
     const ATTEMPT: &str = "worker-a";
-    const SECRET: &str = "tenant-db-key@4";
+    const SECRET: &str = "s6b27b8e07e00998d-g1@1a5d88ba727ee0dd2cce48dcdaced405";
     const WRITER: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/tenant-a-writer";
 
     fn profile(seed_configuration: Option<Value>) -> Vec<u8> {
@@ -340,8 +340,38 @@ mod create {
         }]});
         if let Some(configuration) = seed_configuration {
             document["seed_configuration"] = configuration;
+            launch(&mut document);
         }
         serde_json::to_vec(&document).unwrap()
+    }
+
+    fn launch(document: &mut Value) {
+        let Some(reference) = document["seed_configuration"]["encryption"]["secretRef"]
+            .as_str()
+            .map(|r| r.split('@').next().unwrap().to_owned())
+        else {
+            return;
+        };
+        let container =
+            &mut document["resources"][0]["body"]["properties"]["template"]["containers"][0];
+        container["command"] = json!(["/usr/local/bin/vlite-server"]);
+        container["args"] = json!([
+            "/data/vectors.vlite",
+            "--serve-mode",
+            "writer",
+            "--bind",
+            "0.0.0.0:8080",
+            "--allow-remote",
+            "--gateway-trust-file",
+            "/run/vlite/trust.json",
+            "--durability",
+            "full",
+            "--authority-target-file",
+            "/run/vlite/archive-target.json",
+            "--archive-policy-file",
+            "/run/vlite/archive-policy.json"
+        ]);
+        container["env"] = json!([{"name":"VLITE_ENCRYPTION_KEY_HEX", "secretRef":reference}]);
     }
 
     fn plain(dimensions: usize) -> Value {
@@ -426,6 +456,154 @@ mod create {
         let expected =
             SeedConfig::new(3, Encryption::SecretReference(SECRET.into()), EMPTY).unwrap();
         assert_eq!(config.digest(), expected.digest());
+    }
+
+    #[test]
+    fn a_seeded_launch_rejects_alternate_execution_and_key_sources_at_admission() {
+        let valid: Value = serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        let container = "/resources/0/body/properties/template/containers/0";
+        let template = "/resources/0/body/properties/template";
+        let original = valid.pointer(container).unwrap();
+        let cases = [
+            (format!("{container}/command"), Value::Null),
+            (format!("{container}/command"), json!(["/bin/sh", "-c"])),
+            (format!("{container}/args"), Value::Null),
+            (
+                format!("{container}/args"),
+                json!(["/data/vectors.vlite", "--create-if-missing", "3"]),
+            ),
+            (
+                format!("{container}/args"),
+                json!(["/data/vectors.vlite", "--encryption-key-file", "/run/key"]),
+            ),
+            (
+                format!("{container}/image"),
+                json!("example.azurecr.io/vlite:latest"),
+            ),
+            (format!("{container}/name"), json!("sidecar")),
+            (
+                format!("{template}/containers"),
+                json!([original, original]),
+            ),
+            (format!("{container}/env"), json!([])),
+            (
+                format!("{container}/env"),
+                json!([{"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":"other-key-g1"}]),
+            ),
+            (
+                format!("{container}/env"),
+                json!([
+                    {"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":SECRET.split('@').next().unwrap()},
+                    {"name":"VLITE_ENCRYPTION_KEY","secretRef":"other-key-g1"}
+                ]),
+            ),
+            (
+                format!("{container}/env"),
+                json!([
+                    {"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":SECRET.split('@').next().unwrap()},
+                    {"name":"vlite_encryption_key_hex","secretRef":"other-key-g1"}
+                ]),
+            ),
+            (
+                format!("{container}/env"),
+                json!([
+                    {"name":"VLITE_ENCRYPTION_KEY_HEX","secretRef":SECRET.split('@').next().unwrap()},
+                    {"name":"VLITE_AUTH_TOKEN","secretRef":SECRET.split('@').next().unwrap()}
+                ]),
+            ),
+        ];
+        let mut denied = Vec::new();
+        for (path, replacement) in cases {
+            let mut document = valid.clone();
+            *document.pointer_mut(&path).unwrap() = replacement;
+            denied.push(document);
+        }
+        for (field, value) in [
+            ("initContainers", json!([])),
+            ("InitContainers", json!([original])),
+        ] {
+            let mut document = valid.clone();
+            document.pointer_mut(template).unwrap()[field] = value;
+            denied.push(document);
+        }
+        let mut document = valid.clone();
+        document.pointer_mut(container).unwrap()["volumeMounts"] =
+            json!([{"volumeName":"shadow","mountPath":"/usr/local/bin"}]);
+        denied.push(document);
+        let mut document = valid.clone();
+        document
+            .pointer_mut(container)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("args");
+        denied.push(document);
+        let mut document = valid.clone();
+        document
+            .pointer_mut(container)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("command");
+        denied.push(document);
+        for document in denied {
+            let memory = Arc::new(Memory::default());
+            let bytes = serde_json::to_vec(&document).unwrap();
+            let ops = Operations::new(memory.clone(), "provisioning");
+            let payload = Payload::Create {
+                name: "contoso".into(),
+                max_vectors: None,
+                writer_profile: sha256_hex(&bytes),
+                initialization: sha256_hex(EMPTY),
+                resources: vec![WRITER.into()],
+                secret_versions: vec![SECRET.into()],
+                archive_target: None,
+            };
+            let error = ops
+                .accept(ADMIN, IDEMPOTENCY, &payload, &[bytes, EMPTY.to_vec()], 0)
+                .unwrap_err();
+            assert_eq!(error.code, "operation_request_invalid");
+            assert!(
+                memory
+                    .raw(&format!(
+                        "provisioning/operations/{}/intent.json",
+                        Operations::operation_id(ADMIN, IDEMPOTENCY)
+                    ))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_rebinds_the_exact_key_version_to_the_authoritative_create() {
+        let bytes = profile(Some(referenced(SECRET)));
+        let (ops, op) = accepted(&bytes, EMPTY);
+        let loaded = ops.load(&op).unwrap();
+        assert_eq!(aca::seed_key_reference(&loaded.intent).unwrap(), SECRET);
+        SeedConfig::from_loaded(&loaded).unwrap();
+
+        // Even a well-formed retained profile cannot lend its reference to
+        // another create. Refuse before consuming key material or local effects.
+        let mut rebound = loaded;
+        rebound.intent.operation_id = "fedcba9876543210fedcba9876543210".into();
+        assert_eq!(
+            SeedConfig::from_loaded(&rebound).unwrap_err().code,
+            "seed_configuration_unsupported"
+        );
+
+        let mut drifted = ops.load(&op).unwrap();
+        let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+        document["resources"][0]["body"]["properties"]["template"]["initContainers"] = json!([]);
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let Payload::Create { writer_profile, .. } = &mut drifted.intent.payload else {
+            unreachable!()
+        };
+        *writer_profile = sha256_hex(&bytes);
+        drifted.contents.insert(writer_profile.clone(), bytes);
+        assert_eq!(
+            SeedConfig::from_loaded(&drifted).unwrap_err().code,
+            "operation_request_invalid"
+        );
     }
 
     #[test]
@@ -706,6 +884,34 @@ mod create {
             assert_eq!(error.code, code, "{}", error.message);
             assert!(entries(dir.path()).is_empty());
             assert_eq!(ops.journal(op).unwrap(), journal);
+        }
+
+        #[test]
+        fn another_operation_cannot_resolve_or_replay_the_bound_key() {
+            let (ops, op) = accepted(&profile(Some(referenced(SECRET))), EMPTY);
+            let original = ops.load(&op).unwrap();
+            let rebound = ops
+                .accept(
+                    ADMIN,
+                    "another-create",
+                    &original.intent.payload,
+                    &original.contents.values().cloned().collect::<Vec<_>>(),
+                    1_700_000_000_000,
+                )
+                .unwrap()
+                .intent;
+            ops.claim(&rebound.operation_id, ATTEMPT, None).unwrap();
+            let source = right();
+            for _ in 0..2 {
+                refused(
+                    &ops,
+                    &rebound.operation_id,
+                    ATTEMPT,
+                    &source,
+                    "seed_configuration_unsupported",
+                );
+                assert!(asked(&source).is_empty());
+            }
         }
 
         #[test]
@@ -1760,6 +1966,7 @@ mod create {
                 let mut document: Value =
                     serde_json::from_slice(&declared(ENVIRONMENT, &[STORAGE], &[])).unwrap();
                 document["seed_configuration"] = referenced(SECRET);
+                launch(&mut document);
                 let profile = serde_json::to_vec(&document).unwrap();
                 let w = world_in(true, &profile, &[WRITER, STORAGE]);
                 w.ops.claim(w.op(), ATTEMPT, None).unwrap();
@@ -1835,6 +2042,7 @@ mod create {
                     let mut document: Value =
                         serde_json::from_slice(&declared(ENVIRONMENT, &[STORAGE], &[])).unwrap();
                     document["seed_configuration"] = referenced(SECRET);
+                    launch(&mut document);
                     let profile = serde_json::to_vec(&document).unwrap();
                     let w = world_in(reserve, &profile, &[WRITER, STORAGE]);
                     w.ops.claim(w.op(), ATTEMPT, None).unwrap();
