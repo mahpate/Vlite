@@ -1271,7 +1271,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | <status|archive-target> --operation <id> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | archive-target --deployment <id> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1296,10 +1296,10 @@ pub(super) enum Command {
     Status {
         operation: String,
     },
-    /// A create's store-bound writer archive target
+    /// The writer archive target of the create linked to an HA deployment
     /// ([`super::archive_target::writer_secret`]); read-only, unaudited.
     ArchiveTarget {
-        operation: String,
+        deployment: String,
     },
     Act {
         operation: String,
@@ -1464,16 +1464,9 @@ pub(super) fn run(
             Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))
         }
         Command::Status { operation } => Ok(json!({"operation": status(deployments, &operation)?})),
-        Command::ArchiveTarget { operation } => {
-            // Also keeps a caller-chosen ID out of object names.
-            if !is_hex(&operation, 32) {
-                return Err(not_found());
-            }
-            let loaded = deployments.ops.load(&operation)?;
-            Ok(json!({
-                "archive_target": super::archive_target::writer_secret(&deployments.ops, &loaded)?
-            }))
-        }
+        Command::ArchiveTarget { deployment } => Ok(json!({
+            "archive_target": super::archive_target::writer_secret(&deployments.ops, &deployment)?
+        })),
         Command::Act {
             operation,
             verb,
@@ -1542,7 +1535,8 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     match kind {
         Some(Kind::Create) => allowed.push("--request-file"),
         Some(_) => allowed.extend(["--request-file", "--tenant"]),
-        None if verb == "status" || verb == "archive-target" => allowed.push("--operation"),
+        None if verb == "status" => allowed.push("--operation"),
+        None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "work" => allowed.extend(["--operation", "--aca-job"]),
         None => allowed.extend(["--operation", "--request-file"]),
     }
@@ -1585,7 +1579,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
             operation: utf8("--operation", required("--operation")?)?,
         },
         None if verb == "archive-target" => Command::ArchiveTarget {
-            operation: utf8("--operation", required("--operation")?)?,
+            deployment: utf8("--deployment", required("--deployment")?)?,
         },
         None if verb == "work" => Command::Work {
             operation: values
@@ -4110,11 +4104,13 @@ mod tests {
         assert_eq!(error.code, "operation_request_invalid");
     }
 
-    /// The HA writer-secret consumer: `archive-target` re-reads a create's
-    /// store-bound target, writes no audit entry and refuses an unknown,
-    /// malformed or unbound operation.
+    /// The HA writer-secret consumer: `archive-target --deployment` resolves
+    /// the create linked to that deployment at acceptance, writes no audit
+    /// entry, refuses an unlinked, malformed or rebound deployment and never
+    /// takes a caller-supplied operation.
     #[test]
-    fn cli_archive_target_reads_the_store_bound_create_target() {
+    fn cli_archive_target_resolves_the_store_linked_deployment() {
+        use super::super::archive_target::tests::{DEPLOYMENT, linked, target};
         let directory = tempfile::tempdir().unwrap();
         let store = tenants::Store::load(directory.path()).unwrap();
         let credentials = credentials::Store::load(directory.path()).unwrap();
@@ -4124,72 +4120,85 @@ mod tests {
             .unwrap();
         let deployments = Deployments::new(memory.clone(), CONTROL, PREFIX);
         let log = audit::Log::open(directory.path()).unwrap();
-        let submit = |key: &str, name: &str, target: bool| {
+        let submit = |key: &str, name: &str, target: Option<_>| {
             let mut request = create_request(key, name);
-            if target {
-                request["request"]["archive_target"] =
-                    serde_json::to_value(super::super::archive_target::tests::target(1)).unwrap();
+            if let Some(target) = target {
+                request["request"]["archive_target"] = serde_json::to_value(target).unwrap();
             }
             let command = Command::Submit {
                 kind: Kind::Create,
                 tenant: None,
                 request: request.to_string().into_bytes(),
             };
-            let created = run(&deployments, &store, Some(&log), command, NOW).unwrap();
-            created["operation"]["operation_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            run(&deployments, &store, Some(&log), command, NOW).map(|created| {
+                created["operation"]["operation_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
         };
-        let bound = submit("bound-key", "contoso", true);
-        let legacy = submit("legacy-key", "fabrikam", false);
-        let read = |deployments: &Deployments, operation: &str| {
+        let bound = submit("bound-key", "contoso", Some(linked(1))).unwrap();
+        submit("legacy-key", "fabrikam", None).unwrap();
+        submit("unlinked-key", "northwind", Some(target(1))).unwrap();
+        // Another tenant's create naming the same deployment is refused.
+        let error = submit("replay-key", "tailspin", Some(linked(1))).unwrap_err();
+        assert_eq!(error.code, "deployment_link_conflict");
+        let read = |deployments: &Deployments, deployment: &str| {
             run(
                 deployments,
                 &store,
                 None,
                 Command::ArchiveTarget {
-                    operation: operation.into(),
+                    deployment: deployment.into(),
                 },
                 NOW,
             )
         };
         let audited = std::fs::read(directory.path().join("audit.log")).ok();
         // A restarted control plane over the same store re-reads it.
-        let restarted = Deployments::new(memory, CONTROL, PREFIX);
-        let view = read(&restarted, &bound).unwrap();
+        let restarted = Deployments::new(memory.clone(), CONTROL, PREFIX);
+        let view = read(&restarted, DEPLOYMENT).unwrap();
         let target = &view["archive_target"];
+        assert_eq!(target["deployment_id"], DEPLOYMENT);
         assert_eq!(target["operation_id"], bound.as_str());
         assert_eq!(target["generation"], 1);
         assert_eq!(target["account"], "contosoarchive");
         assert!(is_hex(target["tenant_id"].as_str().unwrap(), 32));
-        assert_eq!(read(&deployments, &bound).unwrap(), view);
+        assert_eq!(read(&deployments, DEPLOYMENT).unwrap(), view);
         assert_eq!(
             std::fs::read(directory.path().join("audit.log")).ok(),
             audited
         );
-        assert_eq!(
-            read(&deployments, &legacy).unwrap_err().code,
-            "archive_target_unbound"
-        );
-        for missing in ["0".repeat(32), "../x".into(), String::new()] {
+        for unlinked in ["other-ha", "../x", "", bound.as_str()] {
             assert_eq!(
-                read(&deployments, &missing).unwrap_err().code,
-                "operation_not_found"
+                read(&deployments, unlinked).unwrap_err().code,
+                "deployment_link_unbound"
             );
         }
+        // A link tampered to name another operation is never resolved.
+        let link = format!("{PREFIX}/deployment-links/{DEPLOYMENT}.json");
+        let mut value: Value = serde_json::from_slice(&memory.raw(&link).unwrap()).unwrap();
+        value["operation_id"] = json!("0".repeat(32));
+        memory.delete(&link).unwrap();
+        memory
+            .put(&link, &serde_json::to_vec(&value).unwrap(), Cond::Create)
+            .unwrap();
+        assert_eq!(
+            read(&restarted, DEPLOYMENT).unwrap_err().code,
+            "deployment_link_mismatch"
+        );
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
         for refused in [
             &["archive-target", "--request-file", "x"][..],
             &["archive-target", "--tenant", "t"],
             &["archive-target", "--aca-job", JOB],
-            &["archive-target", "--operation"],
+            &["archive-target", "--operation", &bound],
+            &["archive-target", "--deployment"],
         ] {
             let error = tenant_deployment_command(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
     }
-
     #[test]
     fn cli_refuses_literal_arguments_and_unknown_verbs() {
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();

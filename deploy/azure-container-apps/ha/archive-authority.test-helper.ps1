@@ -13,7 +13,7 @@ Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'response.json')
 '@
     Set-Content -LiteralPath (Join-Path $stubDir 'mode.txt') -Value 'ok'
     $binding = [ordered]@{
-        tenant_id = 'a' * 32; operation_id = 'b' * 32; request_digest = 'c' * 64; generation = 1
+        deployment_id = 'test-ha'; tenant_id = 'a' * 32; operation_id = 'b' * 32; request_digest = 'c' * 64; generation = 1
         account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
         prefix = 'test/tenant/'
         writer_identities = @([ordered]@{ client_id = 'test-writer-client'; resource_id = '/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-writer' })
@@ -22,7 +22,7 @@ Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'response.json')
         Dir = $stubDir
         Binding = $binding
         Authority = @{
-            ServerPath = $stub; OperationId = 'b' * 32; TargetFile = '/run/vlite/control-target.json'
+            ServerPath = $stub; TargetFile = '/run/vlite/control-target.json'
             Object = 'control.json'; AdminDir = (Join-Path $stubDir 'admin')
         }
     }

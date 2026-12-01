@@ -664,6 +664,7 @@ impl Operations {
                 supplied[initialization].as_slice(),
             )?;
             archive_target::check_submission(payload, supplied[writer_profile].as_slice())?;
+            archive_target::check_link(self, payload, &operation_id)?;
         }
         for (digest, content) in &supplied {
             let content_name = self.content_name(digest);

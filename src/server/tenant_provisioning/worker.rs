@@ -767,6 +767,9 @@ mod tests {
 
         fn submit_with_resources(&self, key: &str, name: &str, resources: &[String]) -> String {
             let profile = profile(name);
+            // Each tenant's create links its own HA deployment.
+            let mut target = archive_target::tests::linked(1);
+            target.deployment_id = Some(format!("{name}-ha"));
             let request = json!({
                 "idempotency_key": key,
                 "request": {
@@ -777,7 +780,7 @@ mod tests {
                     "initialization": sha256_hex(INIT.as_bytes()),
                     "resources": resources,
                     "secret_versions": ["archive-sas@3"],
-                    "archive_target": archive_target::tests::target(1),
+                    "archive_target": target,
                 },
                 "contents": [profile, INIT],
             });
@@ -1119,6 +1122,44 @@ mod tests {
         // The exact record restored, the same create proceeds.
         let _ = w.memory.delete(&name);
         w.memory.put(&name, &bound, Cond::Create).unwrap();
+        let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.outcome, Outcome::Provisioned);
+    }
+
+    #[test]
+    fn the_create_time_deployment_link_gates_the_writer_before_any_proof() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let name = format!("{PREFIX}/deployment-links/contoso-ha.json");
+        let linked = w.memory.raw(&name).unwrap();
+        let arm = FakeArm::default();
+        let built = Cell::new(0);
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            built.set(built.get() + 1);
+            Ok(Box::new(arm.clone()))
+        };
+        let mut rebound: Value = serde_json::from_slice(&linked).unwrap();
+        rebound["operation_id"] = json!("0".repeat(32));
+        let rebound = serde_json::to_vec(&rebound).unwrap();
+        for (stored, code) in [
+            (None, "deployment_link_unbound"),
+            (Some(&rebound), "deployment_link_mismatch"),
+        ] {
+            w.memory.delete(&name).unwrap();
+            if let Some(bytes) = stored {
+                w.memory.put(&name, bytes, Cond::Create).unwrap();
+            }
+            let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
+                .unwrap()
+                .unwrap();
+            refused(&done, Outcome::Blocked, code);
+        }
+        assert_eq!((built.get(), arm.calls()), (0, 0));
+        assert!(w.journal_object(&id).is_none());
+        w.memory.delete(&name).unwrap();
+        w.memory.put(&name, &linked, Cond::Create).unwrap();
         let done = work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1")
             .unwrap()
             .unwrap();

@@ -189,12 +189,12 @@ try {
     $writerPlan = $plans.Writer
     $responseText = [IO.File]::ReadAllText((Join-Path $archive.Dir 'response.json'))
     $recorded = $writerPlan.binding.archive
-    Assert ($recorded.tenantId -ceq ('a' * 32) -and $recorded.operationId -ceq ('b' * 32) -and
+    Assert ($recorded.deploymentId -ceq 'test-ha' -and $recorded.tenantId -ceq ('a' * 32) -and $recorded.operationId -ceq ('b' * 32) -and
         $recorded.requestDigest -ceq ('c' * 64) -and $recorded.generation -eq 1 -and
         $recorded.bindingSha256 -ceq (Get-Sha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($responseText)))) 'Writer plan must record the store binding.'
-    Assert ($writerPlan.binding.archiveAuthority.operationId -ceq ('b' * 32) -and
-        $null -eq $writerPlan.binding.archiveAuthority.sharedKeyFile) 'Writer plan must bind the authority locator.'
-    $expectedCall = "tenant-deployment archive-target --operation $('b' * 32) --target-file /run/vlite/control-target.json --object control.json --admin-dir $($archive.Authority.AdminDir)"
+    Assert ($writerPlan.binding.archiveAuthority.deploymentId -ceq 'test-ha' -and -not $writerPlan.binding.archiveAuthority.Contains('operationId') -and
+        $null -eq $writerPlan.binding.archiveAuthority.sharedKeyFile) 'Writer plan must bind the authority locator to its own deployment.'
+    $expectedCall = "tenant-deployment archive-target --deployment test-ha --target-file /run/vlite/control-target.json --object control.json --admin-dir $($archive.Authority.AdminDir)"
     Assert (@(Get-TestArchiveCalls $archive)[0] -ceq $expectedCall) "Store read argv differs: $(@(Get-TestArchiveCalls $archive)[0])"
     Assert (-not $plans.Gateway.binding.Contains('archive') -and -not $plans.Reader.binding.Contains('archive')) 'Only the writer binds an archive.'
     $shared = @{} + $archive.Authority; $shared.SharedKeyFile = '/run/vlite/shared-key'
@@ -205,18 +205,24 @@ try {
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' } 'secret_materialization_archive_unverified'
     foreach ($edit in @(
         @{ ServerPath = 'vlite-server' }, @{ ServerPath = (Join-Path $archive.Dir 'missing.ps1') },
-        @{ OperationId = ('B' * 32) }, @{ OperationId = '../x' }, @{ TargetFile = '' }, @{ Extra = 'x' }
+        @{ OperationId = ('b' * 32) }, @{ TenantId = ('a' * 32) }, @{ DeploymentId = 'test-ha' },
+        @{ TargetFile = '' }, @{ Extra = 'x' }
     )) {
         $bad = @{} + $archive.Authority; foreach ($k in $edit.Keys) { $bad[$k] = $edit[$k] }
         Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' -ArchiveAuthority $bad } 'secret_materialization_archive_unverified'
     }
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway' -ArchiveAuthority $archive.Authority } 'secret_materialization_role_refused'
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Reader' -ArchiveAuthority $archive.Authority } 'secret_materialization_role_refused'
+    # The deployment is the private state's own, never a caller's: an invalid one refuses.
+    foreach ($id in @('', '-x', 'x.', 'a/b', ('a' * 65))) {
+        $other = @{} + $state; $other.deploymentId = $id
+        Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $other -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
+    }
     Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value 'fail'
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $state -Role 'Writer' @writerArgs } 'secret_materialization_archive_unverified'
     Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value 'ok'
 
-    # A foreign operation, malformed or widened response is refused.
+    # A foreign deployment or operation, malformed or widened response is refused.
     function Set-ArchiveEdit([scriptblock]$Edit) {
         $binding = [ordered]@{} + $archive.Binding
         $binding.writer_identities = @($archive.Binding.writer_identities | ForEach-Object { [ordered]@{} + $_ })
@@ -224,7 +230,8 @@ try {
         Set-TestArchiveResponse $archive $binding
     }
     foreach ($edit in @(
-        { param($b) $b.operation_id = 'd' * 32 }, { param($b) $b.tenant_id = 'T' * 32 },
+        { param($b) $b.deployment_id = 'other-ha' }, { param($b) $b.Remove('deployment_id') },
+        { param($b) $b.operation_id = 'D' * 32 }, { param($b) $b.tenant_id = 'T' * 32 },
         { param($b) $b.request_digest = 'c' * 63 }, { param($b) $b.generation = '1' },
         { param($b) $b.writer_identities = @() }, { param($b) $b.endpoint = 'https://example.invalid' },
         { param($b) $b.Remove('prefix') }
@@ -262,7 +269,7 @@ try {
     $boundPlan = New-VLiteHaSecretMaterializationPlan -State $archiveRead -Role 'Writer' @writerArgs
     $before = @(Get-TestArchiveCalls $archive).Count
     foreach ($edit in @(
-        { param($b) $b.tenant_id = 'e' * 32 }, { param($b) $b.generation = 2 },
+        { param($b) $b.tenant_id = 'e' * 32 }, { param($b) $b.generation = 2 }, { param($b) $b.operation_id = 'd' * 32 },
         { param($b) $b.request_digest = 'f' * 64 }, { param($b) $b.writer_identities[0].resource_id = 'rebound' }
     )) {
         Set-ArchiveEdit $edit
@@ -621,7 +628,8 @@ try {
     Assert (-not ($applicationCode -match 'listSecrets|Invoke-RestMethod|Invoke-WebRequest|HttpClient|get-access-token|If-None-Match')) 'Secret application must have no live transport or unproven write precondition.'
     Assert (-not (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')).Contains('secret-application')) 'deploy.ps1 must not wire the secret application.'
     $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
-    Assert (-not $deploySource.Contains('secret-materialization')) 'deploy.ps1 must not wire the materialization contract.'
+    # deploy.ps1 consumes only the store-bound archive authority; plans, intents and resolution stay unwired.
+    Assert ($deploySource -match 'Get-VLiteHaStoreArchiveBinding' -and $deploySource -notmatch 'New-VLiteHaSecretMaterializationPlan|Write-VLiteHaSecretMaterializationIntent|Resolve-VLiteHaSecretMaterialization|Read-VLiteHaGenerationState') 'deploy.ps1 must wire only the store-bound archive authority.'
     Assert-Throws { Assert-VLiteHaQualification $config } 'HA deployment is blocked'
     $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'secret-materialization.ps1')
     Assert (-not ($source -match '(?m)^[^#]*\baz\b\s')) 'Materialization contract must not invoke Azure CLI.'

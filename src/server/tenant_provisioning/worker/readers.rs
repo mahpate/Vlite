@@ -872,6 +872,59 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_change_refuses_a_lost_tampered_or_rebound_deployment_link() {
+        let (w, arm, reader) = setup();
+        let (calls, before) = (arm.calls(), state(&w, &reader.id));
+        // The tenant's create linked its HA deployment at acceptance.
+        let name = format!("{PREFIX}/deployment-links/contoso-ha.json");
+        let linked = w.memory.raw(&name).unwrap();
+        let link: Value = serde_json::from_slice(&linked).unwrap();
+        assert_eq!(link["tenant_id"], reader.tenant.as_str());
+        let edited = |edit: fn(&mut Value)| {
+            let mut value = link.clone();
+            edit(&mut value);
+            serde_json::to_vec(&value).unwrap()
+        };
+        let adapted = Adapted::default();
+        let log = Log::default();
+        let evidence = reader.evidence(observer(&arm, &log));
+        let other = edited(|v| v["tenant_id"] = json!("f".repeat(32)));
+        let rebound = edited(|v| v["operation_id"] = json!("0".repeat(32)));
+        let digest = edited(|v| v["request_digest"] = json!("0".repeat(64)));
+        let schema = edited(|v| v["schema"] = json!("other/1"));
+        for (stored, code) in [
+            (None, "deployment_link_unbound"),
+            (Some(&other), "deployment_link_mismatch"),
+            (Some(&rebound), "deployment_link_mismatch"),
+            (Some(&digest), "deployment_link_mismatch"),
+            (Some(&schema), "operation_state_invalid"),
+        ] {
+            w.memory.delete(&name).unwrap();
+            if let Some(bytes) = stored {
+                w.memory.put(&name, bytes, Cond::Create).unwrap();
+            }
+            let done = w.attempt(&full(), &arm, Some(&reader.id));
+            refused(&done, Outcome::Blocked, code);
+            let done = attempt(
+                &w,
+                (&full(), &evidence),
+                &arm,
+                &reader.id,
+                ATTEMPT,
+                &adapted,
+            );
+            refused(&done, Outcome::Blocked, code);
+        }
+        assert!(adapted.borrow().is_empty());
+        assert!(log.borrow().is_empty());
+        assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
+        // The exact link restored, production reaches its evidence gate.
+        w.memory.delete(&name).unwrap();
+        w.memory.put(&name, &linked, Cond::Create).unwrap();
+        let done = w.attempt(&full(), &arm, Some(&reader.id));
+        refused(&done, Outcome::Blocked, "reader_evidence_unavailable");
+    }
+    #[test]
     fn missing_evidence_refuses_before_the_claim_the_adapter_and_arm() {
         let (w, arm, reader) = setup();
         let (calls, before) = (arm.calls(), state(&w, &reader.id));

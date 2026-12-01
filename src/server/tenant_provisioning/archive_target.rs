@@ -41,6 +41,8 @@ use reader_inputs::{Archive, Identity};
 const SCHEMA: &str = "vlite.archive-target-binding/1";
 const MAX_GENERATION: u64 = 1_000_000;
 const MAX_WRITER_IDENTITIES: usize = 16;
+const LINK_SCHEMA: &str = "vlite.deployment-tenant-link/1";
+const MAX_DEPLOYMENT_ID: usize = 64;
 
 /// The tenant's writer archive as named at create time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +57,23 @@ pub(in crate::server) struct ArchiveTarget {
     pub(super) prefix: String,
     /// Every writer-side user-assigned identity that can write the archive.
     pub(super) writer_identities: Vec<Identity>,
+    /// The HA deployment (deploy.ps1 `DeploymentId`) that hosts this
+    /// tenant's writer, linked create-only to the tenant at acceptance
+    /// ([`bind`]). Absent: no deployment may resolve this tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deployment_id: Option<String>,
+}
+
+/// deploy.ps1's `DeploymentId` grammar (a private state path component),
+/// bounded; it is also the deployment link's object name.
+fn deployment_id_valid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=MAX_DEPLOYMENT_ID).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !id.ends_with('.')
 }
 
 impl ArchiveTarget {
@@ -83,6 +102,10 @@ impl ArchiveTarget {
             && identities.iter().all(Identity::valid)
             && distinct
             && target.validate().is_ok()
+            && self
+                .deployment_id
+                .as_deref()
+                .is_none_or(deployment_id_valid)
     }
 }
 
@@ -98,6 +121,61 @@ struct Record {
 
 fn name(ops: &Operations, tenant: &str, generation: u64) -> String {
     format!("{}g{generation}.json", root(ops, tenant))
+}
+
+/// The create-only deployment-to-tenant link: which accepted create (and
+/// so which tenant, request digest and target generation) a deployment's
+/// writer archive is bound to. Written by [`bind`] after the archive record.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    schema: String,
+    deployment_id: String,
+    tenant_id: String,
+    operation_id: String,
+    request_digest: String,
+    generation: u64,
+}
+
+fn link_name(ops: &Operations, deployment: &str) -> String {
+    format!("{}/deployment-links/{deployment}.json", ops.prefix)
+}
+
+/// The create intent's deployment and the exact link bytes it binds.
+fn expected_link(intent: &Intent) -> Option<(&str, Vec<u8>)> {
+    let (target, _) = expected(intent)?;
+    let deployment = target.deployment_id.as_deref()?;
+    let link = Link {
+        schema: LINK_SCHEMA.to_owned(),
+        deployment_id: deployment.to_owned(),
+        tenant_id: intent.tenant_id.clone(),
+        operation_id: intent.operation_id.clone(),
+        request_digest: intent.request_digest.clone(),
+        generation: target.generation,
+    };
+    let bytes = serde_json::to_vec(&link).expect("a plain record serializes");
+    Some((deployment, bytes))
+}
+
+fn link_unbound() -> ApiError {
+    conflict(
+        "deployment_link_unbound",
+        "no accepted create links this deployment to a tenant; nothing is resolved",
+    )
+}
+
+fn link_mismatch() -> ApiError {
+    conflict(
+        "deployment_link_mismatch",
+        "the deployment link does not match the create intent it names",
+    )
+}
+
+fn link_conflict() -> ApiError {
+    conflict(
+        "deployment_link_conflict",
+        "this deployment is already linked to another tenant's create",
+    )
 }
 
 fn root(ops: &Operations, tenant: &str) -> String {
@@ -189,6 +267,64 @@ fn identities(profile: &aca::Profile, target: &ArchiveTarget) -> Result<(), ApiE
     Ok(())
 }
 
+/// Refuses a new create (`operation_id`) naming a deployment already linked
+/// to another operation, before anything is retained: one deployment hosts
+/// one tenant's writer, and a replayed or rebinding create cannot take it
+/// over. A create that loses a concurrent race is refused by [`bind`] and
+/// every consumer then mismatches it.
+pub(super) fn check_link(
+    ops: &Operations,
+    payload: &Payload,
+    operation_id: &str,
+) -> Result<(), ApiError> {
+    let Payload::Create {
+        archive_target:
+            Some(ArchiveTarget {
+                deployment_id: Some(deployment),
+                ..
+            }),
+        ..
+    } = payload
+    else {
+        return Ok(());
+    };
+    match ops.get(&link_name(ops, deployment))? {
+        None => Ok(()),
+        Some((stored, _)) => match Operations::parse::<Link>(&stored) {
+            Ok(link) if link.operation_id == operation_id => Ok(()),
+            _ => Err(link_conflict()),
+        },
+    }
+}
+
+/// The strictly parsed link stored at `deployment`, if any.
+fn stored_link(ops: &Operations, deployment: &str) -> Result<Option<(Link, Vec<u8>)>, ApiError> {
+    let Some((stored, _)) = ops.get(&link_name(ops, deployment))? else {
+        return Ok(None);
+    };
+    let link: Link = Operations::parse(&stored)?;
+    if link.schema != LINK_SCHEMA
+        || !is_hex(&link.tenant_id, 32)
+        || !is_hex(&link.operation_id, 32)
+        || !is_hex(&link.request_digest, 64)
+    {
+        return Err(state_invalid());
+    }
+    Ok(Some((link, stored)))
+}
+
+/// A create naming a deployment is linked by exactly its expected bytes.
+fn verify_link(ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+    let Some((deployment, bytes)) = expected_link(intent) else {
+        return Ok(());
+    };
+    let (_, stored) = stored_link(ops, deployment)?.ok_or_else(link_unbound)?;
+    if stored != bytes {
+        return Err(link_mismatch());
+    }
+    Ok(())
+}
+
 /// Writes (or exactly re-reads) the binding of a create `intent` that names
 /// a target; does nothing for any other intent.
 pub(super) fn bind(ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
@@ -196,15 +332,31 @@ pub(super) fn bind(ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
         return Ok(());
     };
     let name = name(ops, &intent.tenant_id, target.generation);
+    if !ops.create(&name, &bytes)? {
+        let (stored, _) = ops.get(&name)?.ok_or_else(indeterminate)?;
+        if stored != bytes {
+            return Err(conflict(
+                "archive_target_conflict",
+                "a different archive target is already bound to this tenant and generation",
+            ));
+        }
+    }
+    bind_link(ops, intent)
+}
+
+/// Creates (or exactly re-reads) the deployment link of a create naming a
+/// deployment; a link to anything else is never overwritten.
+fn bind_link(ops: &Operations, intent: &Intent) -> Result<(), ApiError> {
+    let Some((deployment, bytes)) = expected_link(intent) else {
+        return Ok(());
+    };
+    let name = link_name(ops, deployment);
     if ops.create(&name, &bytes)? {
         return Ok(());
     }
     let (stored, _) = ops.get(&name)?.ok_or_else(indeterminate)?;
     if stored != bytes {
-        return Err(conflict(
-            "archive_target_conflict",
-            "a different archive target is already bound to this tenant and generation",
-        ));
+        return Err(link_conflict());
     }
     Ok(())
 }
@@ -229,6 +381,7 @@ fn verify(ops: &Operations, intent: &Intent) -> Result<Archive, ApiError> {
             "a newer archive target generation is bound to this tenant",
         ));
     }
+    verify_link(ops, intent)?;
     Ok(Archive {
         tenant_id: intent.tenant_id.clone(),
         account: target.account.clone(),
@@ -278,20 +431,40 @@ pub(super) fn writer(
 }
 
 /// The writer-secret consumer (`vlite-server tenant-deployment
-/// archive-target --operation <id>`): a create's own binding, re-read from
-/// the authenticated operation store and checked exactly as [`writer`]
-/// checks it against the create's retained writer profile, rendered as the
-/// facts an HA writer archive-target secret must carry. Any other kind, a
-/// create without a target, a lost, tampered or stale record, or a profile
-/// identity outside the binding refuses; it reads and writes nothing else.
-pub(super) fn writer_secret(ops: &Operations, loaded: &Loaded) -> Result<Value, ApiError> {
-    if loaded.intent.kind() != Kind::Create {
-        return Err(unbound());
+/// archive-target --deployment <id>`): the create linked to `deployment` at
+/// acceptance, its link and binding re-read from the authenticated
+/// operation store and checked exactly as [`writer`] checks them against
+/// the create's retained writer profile, rendered as the facts an HA writer
+/// archive-target secret must carry. The caller names only the deployment;
+/// the tenant and operation are the store's. An unlinked or malformed
+/// deployment, a lost, tampered or rebound link, a create without a target,
+/// a lost, tampered or stale record, or a profile identity outside the
+/// binding refuses; it reads and writes nothing else.
+pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value, ApiError> {
+    // Also keeps a caller-chosen ID out of object names.
+    if !deployment_id_valid(deployment) {
+        return Err(link_unbound());
+    }
+    let (link, stored) = stored_link(ops, deployment)?.ok_or_else(link_unbound)?;
+    if link.deployment_id != deployment {
+        return Err(link_mismatch());
+    }
+    let loaded = match ops.load(&link.operation_id) {
+        Ok(loaded) => loaded,
+        Err(error) if error.code == "operation_not_found" => return Err(link_mismatch()),
+        Err(error) => return Err(error),
+    };
+    let linked = expected_link(&loaded.intent)
+        .is_some_and(|(id, bytes)| id == deployment && bytes == stored);
+    if loaded.intent.kind() != Kind::Create || loaded.intent.tenant_id != link.tenant_id || !linked
+    {
+        return Err(link_mismatch());
     }
     let (target, _) = expected(&loaded.intent).ok_or_else(unbound)?;
-    let profile = aca::Profile::resolve(loaded)?;
-    let archive = writer(ops, loaded, &profile)?;
+    let profile = aca::Profile::resolve(&loaded)?;
+    let archive = writer(ops, &loaded, &profile)?;
     Ok(json!({
+        "deployment_id": deployment,
         "tenant_id": archive.tenant_id,
         "operation_id": loaded.intent.operation_id,
         "request_digest": loaded.intent.request_digest,
@@ -303,7 +476,6 @@ pub(super) fn writer_secret(ops: &Operations, loaded: &Loaded) -> Result<Value, 
         "writer_identities": archive.writer_identities,
     }))
 }
-
 /// The reader consumer: the tenant's newest binding, re-derived from the
 /// create intent it names.
 pub(super) fn for_tenant(ops: &Operations, tenant: &str) -> Result<Archive, ApiError> {
@@ -345,6 +517,17 @@ pub(super) mod tests {
                 resource_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.ManagedIdentity/userAssignedIdentities/contoso-writer".into(),
                 client_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
             }],
+            deployment_id: None,
+        }
+    }
+
+    pub(in crate::server::tenant_provisioning) const DEPLOYMENT: &str = "contoso-ha";
+
+    /// [`target`] linked to the HA deployment [`DEPLOYMENT`].
+    pub(in crate::server::tenant_provisioning) fn linked(generation: u64) -> ArchiveTarget {
+        ArchiveTarget {
+            deployment_id: Some(DEPLOYMENT.into()),
+            ..target(generation)
         }
     }
 
@@ -448,7 +631,7 @@ pub(super) mod tests {
         let memory = Arc::new(Memory::default());
         let ops = Operations::new(memory.clone(), PREFIX);
         let bytes = profile_bytes(Some(WRITER_MI));
-        let intent = accept(&ops, &bytes, Some(target(1))).unwrap();
+        let intent = accept(&ops, &bytes, Some(linked(1))).unwrap();
         (memory, ops, intent, aca::Profile::parse(&bytes).unwrap())
     }
 
@@ -492,7 +675,7 @@ pub(super) mod tests {
         // A restarted control plane over the same store: the duplicate
         // retry re-reads the exact record instead of writing another.
         let restarted = Operations::new(memory.clone(), PREFIX);
-        let again = accept(&restarted, &profile_bytes(Some(WRITER_MI)), Some(target(1))).unwrap();
+        let again = accept(&restarted, &profile_bytes(Some(WRITER_MI)), Some(linked(1))).unwrap();
         assert_eq!(again.operation_id, intent.operation_id);
         let loaded = restarted.load(&intent.operation_id).unwrap();
         let archive = writer(&restarted, &loaded, &profile).unwrap();
@@ -514,7 +697,7 @@ pub(super) mod tests {
             for_tenant(&ops, &intent.tenant_id).unwrap_err().code,
             "archive_target_unbound"
         );
-        accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(target(1))).unwrap();
+        accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(linked(1))).unwrap();
         assert!(writer(&ops, &ops.load(&intent.operation_id).unwrap(), &profile).is_ok());
     }
 
@@ -524,7 +707,7 @@ pub(super) mod tests {
         tamper(&memory, &ops, &intent, 1, |v| {
             v["target"]["account"] = json!("otherarchive")
         });
-        let retry = accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(target(1))).unwrap_err();
+        let retry = accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(linked(1))).unwrap_err();
         assert_eq!(
             (retry.status, retry.code),
             (StatusCode::CONFLICT, "archive_target_conflict")
@@ -609,20 +792,94 @@ pub(super) mod tests {
         accept(&ops, &profile_bytes(None), Some(target(1))).unwrap();
     }
 
-    fn secret_code(ops: &Operations, intent: &Intent) -> String {
-        let loaded = ops.load(&intent.operation_id).unwrap();
-        writer_secret(ops, &loaded).unwrap_err().code.to_string()
+    fn secret_code(ops: &Operations, deployment: &str) -> String {
+        writer_secret(ops, deployment).unwrap_err().code.to_string()
+    }
+
+    fn link(ops: &Operations) -> String {
+        link_name(ops, DEPLOYMENT)
+    }
+
+    /// Replaces the stored link of [`DEPLOYMENT`] with `edit` of `intent`'s
+    /// expected one (no create-only path can do this: tamper).
+    fn tamper_link(
+        memory: &Memory,
+        ops: &Operations,
+        intent: &Intent,
+        edit: impl FnOnce(&mut Value),
+    ) {
+        let mut value: Value = serde_json::from_slice(&expected_link(intent).unwrap().1).unwrap();
+        edit(&mut value);
+        let name = link(ops);
+        let _ = memory.delete(&name);
+        memory
+            .put(&name, &serde_json::to_vec(&value).unwrap(), Cond::Create)
+            .unwrap();
+    }
+
+    /// Every consumer's refusal code for `intent`'s tenant and deployment.
+    fn codes(ops: &Operations, intent: &Intent, profile: &aca::Profile) -> [String; 3] {
+        [
+            writer_code(ops, intent, profile),
+            for_tenant(ops, &intent.tenant_id)
+                .unwrap_err()
+                .code
+                .to_string(),
+            secret_code(ops, DEPLOYMENT),
+        ]
+    }
+
+    /// Accepts a second tenant's create (another key and name).
+    fn accept_other(ops: &Operations, target: ArchiveTarget) -> Result<Intent, ApiError> {
+        let profile = profile_bytes(Some(WRITER_MI));
+        let mut payload = payload(&profile, Some(target));
+        if let Payload::Create { name, .. } = &mut payload {
+            *name = "fabrikam".into();
+        }
+        ops.accept(
+            "admin",
+            "onboard-fabrikam",
+            &payload,
+            &[profile, INIT.to_vec()],
+            1_700_000_000_000,
+        )
+        .map(|accepted| accepted.intent)
     }
 
     #[test]
-    fn the_writer_secret_view_is_the_bound_record_reread_after_a_restart() {
+    fn acceptance_links_the_deployment_exactly_and_a_restart_rereads_it() {
+        let (memory, ops, intent, _) = bound();
+        let (stored, _) = ops.get(&link(&ops)).unwrap().unwrap();
+        assert_eq!(stored, expected_link(&intent).unwrap().1);
+        let value: Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "schema": LINK_SCHEMA,
+                "deployment_id": DEPLOYMENT,
+                "tenant_id": intent.tenant_id,
+                "operation_id": intent.operation_id,
+                "request_digest": intent.request_digest,
+                "generation": 1,
+            })
+        );
+        // A restarted control plane replaying the same create re-reads the
+        // exact link instead of writing another.
+        let restarted = Operations::new(memory.clone(), PREFIX);
+        let again = accept(&restarted, &profile_bytes(Some(WRITER_MI)), Some(linked(1))).unwrap();
+        assert_eq!(again.operation_id, intent.operation_id);
+        assert_eq!(restarted.get(&link(&restarted)).unwrap().unwrap().0, stored);
+    }
+
+    #[test]
+    fn the_writer_secret_view_resolves_by_deployment_after_a_restart() {
         let (memory, _, intent, _) = bound();
         let restarted = Operations::new(memory.clone(), PREFIX);
-        let loaded = restarted.load(&intent.operation_id).unwrap();
-        let view = writer_secret(&restarted, &loaded).unwrap();
+        let view = writer_secret(&restarted, DEPLOYMENT).unwrap();
         assert_eq!(
             view,
             json!({
+                "deployment_id": DEPLOYMENT,
                 "tenant_id": intent.tenant_id,
                 "operation_id": intent.operation_id,
                 "request_digest": intent.request_digest,
@@ -639,15 +896,128 @@ pub(super) mod tests {
         );
         // Reading writes nothing.
         let before = memory.list("").unwrap();
-        writer_secret(&restarted, &loaded).unwrap();
+        writer_secret(&restarted, DEPLOYMENT).unwrap();
         assert_eq!(memory.list("").unwrap(), before);
+    }
+
+    #[test]
+    fn a_deployment_linked_to_one_create_refuses_another_before_anything_is_retained() {
+        let (memory, ops, intent, _) = bound();
+        let before: Vec<_> = memory
+            .list("")
+            .unwrap()
+            .into_iter()
+            .map(|name| (memory.raw(&name), name))
+            .collect();
+        let error = accept_other(&ops, linked(1)).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "deployment_link_conflict")
+        );
+        let after: Vec<_> = memory
+            .list("")
+            .unwrap()
+            .into_iter()
+            .map(|name| (memory.raw(&name), name))
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(
+            writer_secret(&ops, DEPLOYMENT).unwrap()["operation_id"],
+            intent.operation_id.as_str()
+        );
+        // Another deployment links the second tenant independently.
+        let mut other = linked(1);
+        other.deployment_id = Some("fabrikam-ha".into());
+        let fabrikam = accept_other(&ops, other).unwrap();
+        assert_eq!(
+            writer_secret(&ops, "fabrikam-ha").unwrap()["tenant_id"],
+            fabrikam.tenant_id.as_str()
+        );
+    }
+
+    #[test]
+    fn a_lost_link_is_unbound_for_every_consumer_until_the_retry_completes_it() {
+        let (memory, ops, intent, profile) = bound();
+        memory.delete(&link(&ops)).unwrap();
+        assert_eq!(
+            codes(&ops, &intent, &profile),
+            ["deployment_link_unbound"; 3]
+        );
+        accept(&ops, &profile_bytes(Some(WRITER_MI)), Some(linked(1))).unwrap();
+        assert!(writer_secret(&ops, DEPLOYMENT).is_ok());
+        assert!(for_tenant(&ops, &intent.tenant_id).is_ok());
+    }
+
+    #[test]
+    fn a_tampered_link_mismatches_every_consumer() {
+        let (memory, ops, intent, profile) = bound();
+        let other = "fedcba9876543210fedcba9876543210";
+        for edit in [
+            Box::new(|v: &mut Value| v["tenant_id"] = json!(other)) as Box<dyn FnOnce(&mut Value)>,
+            Box::new(|v: &mut Value| v["operation_id"] = json!("0".repeat(32))),
+            Box::new(|v: &mut Value| v["request_digest"] = json!("0".repeat(64))),
+            Box::new(|v: &mut Value| v["generation"] = json!(2)),
+            Box::new(|v: &mut Value| v["deployment_id"] = json!("other-ha")),
+        ] {
+            tamper_link(&memory, &ops, &intent, edit);
+            assert_eq!(
+                codes(&ops, &intent, &profile),
+                ["deployment_link_mismatch"; 3]
+            );
+        }
+        for edit in [
+            Box::new(|v: &mut Value| v["schema"] = json!("other/1")) as Box<dyn FnOnce(&mut Value)>,
+            Box::new(|v: &mut Value| v["extra"] = json!(true)),
+            Box::new(|v: &mut Value| v["operation_id"] = json!("not-hex")),
+        ] {
+            tamper_link(&memory, &ops, &intent, edit);
+            assert_eq!(
+                codes(&ops, &intent, &profile),
+                ["operation_state_invalid"; 3]
+            );
+        }
+        // Restoring the exact bytes restores every consumer.
+        let name = link(&ops);
+        memory.delete(&name).unwrap();
+        memory
+            .put(&name, &expected_link(&intent).unwrap().1, Cond::Create)
+            .unwrap();
+        assert!(writer_secret(&ops, DEPLOYMENT).is_ok());
+        assert!(writer(&ops, &ops.load(&intent.operation_id).unwrap(), &profile).is_ok());
+    }
+
+    #[test]
+    fn a_link_rebound_to_another_tenant_s_create_mismatches() {
+        let (memory, ops, intent, profile) = bound();
+        let mut other = linked(1);
+        other.deployment_id = Some("fabrikam-ha".into());
+        let fabrikam = accept_other(&ops, other).unwrap();
+        // The other create's own link, verbatim, under this deployment.
+        let name = link(&ops);
+        memory.delete(&name).unwrap();
+        memory
+            .put(&name, &expected_link(&fabrikam).unwrap().1, Cond::Create)
+            .unwrap();
+        assert_eq!(
+            codes(&ops, &intent, &profile),
+            ["deployment_link_mismatch"; 3]
+        );
+        // ... or with its deployment rewritten to this one.
+        tamper_link(&memory, &ops, &fabrikam, |v| {
+            v["deployment_id"] = json!(DEPLOYMENT)
+        });
+        assert_eq!(
+            codes(&ops, &intent, &profile),
+            ["deployment_link_mismatch"; 3]
+        );
+        assert!(writer_secret(&ops, "fabrikam-ha").is_ok());
     }
 
     #[test]
     fn the_writer_secret_view_refuses_a_lost_tampered_or_stale_binding() {
         let (memory, ops, intent, _) = bound();
         memory.delete(&record(&ops, &intent, 1)).unwrap();
-        assert_eq!(secret_code(&ops, &intent), "archive_target_unbound");
+        assert_eq!(secret_code(&ops, DEPLOYMENT), "archive_target_unbound");
         let other = "fedcba9876543210fedcba9876543210";
         for edit in [
             Box::new(|v: &mut Value| v["target"]["account"] = json!("otherarchive"))
@@ -657,37 +1027,66 @@ pub(super) mod tests {
                 v["target"]["writer_identities"][0]["client_id"] =
                     json!("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee")
             }),
+            Box::new(|v: &mut Value| v["target"]["deployment_id"] = json!("other-ha")),
             Box::new(|v: &mut Value| v["tenant_id"] = json!(other)),
             Box::new(|v: &mut Value| v["target"]["generation"] = json!(7)),
             Box::new(|v: &mut Value| v["request_digest"] = json!("0".repeat(64))),
         ] {
             tamper(&memory, &ops, &intent, 1, edit);
-            assert_eq!(secret_code(&ops, &intent), "archive_target_mismatch");
+            assert_eq!(secret_code(&ops, DEPLOYMENT), "archive_target_mismatch");
         }
         tamper(&memory, &ops, &intent, 1, |v| {
             v["schema"] = json!("other/1")
         });
-        assert_eq!(secret_code(&ops, &intent), "operation_state_invalid");
+        assert_eq!(secret_code(&ops, DEPLOYMENT), "operation_state_invalid");
         let name = record(&ops, &intent, 1);
         memory.delete(&name).unwrap();
         memory
             .put(&name, &expected(&intent).unwrap().1, Cond::Create)
             .unwrap();
-        assert!(writer_secret(&ops, &ops.load(&intent.operation_id).unwrap()).is_ok());
+        assert!(writer_secret(&ops, DEPLOYMENT).is_ok());
         tamper(&memory, &ops, &intent, 2, |v| {
             v["target"]["generation"] = json!(2)
         });
-        assert_eq!(secret_code(&ops, &intent), "archive_target_stale");
+        assert_eq!(secret_code(&ops, DEPLOYMENT), "archive_target_stale");
     }
 
     #[test]
-    fn the_writer_secret_view_refuses_a_create_without_a_target() {
+    fn the_writer_secret_view_refuses_an_unlinked_or_malformed_deployment() {
         let memory = Arc::new(Memory::default());
-        let ops = Operations::new(memory, PREFIX);
-        let intent = accept(&ops, &profile_bytes(None), None).unwrap();
-        assert_eq!(secret_code(&ops, &intent), "archive_target_unbound");
+        let ops = Operations::new(memory.clone(), PREFIX);
+        // A create without a target, or with a target naming no deployment,
+        // links nothing: no deployment resolves it.
+        accept(&ops, &profile_bytes(None), None).unwrap();
+        accept_other(&ops, target(1)).unwrap();
+        for deployment in [DEPLOYMENT, "", "../x", "a/b", "x.", &"a".repeat(65)] {
+            assert_eq!(secret_code(&ops, deployment), "deployment_link_unbound");
+        }
+        assert!(
+            memory
+                .list("")
+                .unwrap()
+                .iter()
+                .all(|name| !name.contains("deployment-links"))
+        );
     }
 
+    #[test]
+    fn a_deployment_outside_its_grammar_is_refused_before_anything_is_retained() {
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        for id in ["", "-x", ".x", "x.", "a/b", "a b", "../x", &"a".repeat(65)] {
+            let mut t = linked(1);
+            t.deployment_id = Some(id.into());
+            assert!(!t.valid(), "{id}");
+            let error = accept(&ops, &profile_bytes(None), Some(t)).unwrap_err();
+            assert_eq!(error.code, "operation_request_invalid", "{id}");
+        }
+        assert!(memory.list("").unwrap().is_empty());
+        let mut t = linked(1);
+        t.deployment_id = Some(format!("A{}", "b_.-9".repeat(12)));
+        assert!(t.valid());
+    }
     #[test]
     fn a_create_without_a_target_binds_nothing_and_consumers_refuse() {
         let memory = Arc::new(Memory::default());

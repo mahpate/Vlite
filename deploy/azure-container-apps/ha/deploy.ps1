@@ -22,6 +22,7 @@ param(
     [string]$ReaderIdentityId,
     [hashtable]$ControlTarget,
     [hashtable]$ArchiveTarget,
+    [hashtable]$ArchiveAuthority,
     [string]$WriterAudience,
     [string]$ReaderAudience,
     [string]$ActiveKid,
@@ -74,6 +75,9 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'templates.ps1')
+# Only the store-bound archive authority (ConvertTo-VLiteHaArchiveAuthority,
+# Get-VLiteHaStoreArchiveBinding, Assert-VLiteHaWriterArchiveSecret) is consumed from this file.
+. (Join-Path $PSScriptRoot 'secret-materialization.ps1')
 
 function Invoke-VLiteAz([string[]]$Arguments) {
     # Do not forward native diagnostics: a failed manifest request can echo secrets.
@@ -285,6 +289,42 @@ function Assert-VLiteHaDeploymentParameters([hashtable]$Config) {
         throw 'Control and tenant archive containers must be isolated; prefixes are not an RBAC boundary.'
     }
     Test-VLiteHaParameters -Config $Config | Out-Null
+    # The archive authority is a store locator only; the tenant and operation are never inputs.
+    ConvertTo-VLiteHaArchiveAuthority $Config.ArchiveAuthority $Config.DeploymentId | Out-Null
+}
+
+# The writer archive target is the per-tenant+generation binding that the accepted tenant create
+# recorded for this DeploymentId (the store's deployment-to-tenant link), re-read from the control-plane
+# store. The operator ArchiveTarget must equal it and the writer identity must be a bound writer.
+function Get-VLiteHaDeploymentArchiveBinding([hashtable]$Config, $WriterIdentity) {
+    $locator = ConvertTo-VLiteHaArchiveAuthority $Config.ArchiveAuthority $Config.DeploymentId
+    $store = Get-VLiteHaStoreArchiveBinding $locator
+    $binding = $store.binding
+    foreach ($key in @('account', 'container', 'coordination_container', 'prefix')) {
+        if ($binding[$key] -cne $Config.ArchiveTarget[$key]) {
+            throw 'secret_materialization_archive_mismatch: ArchiveTarget does not name the store-bound archive target for this deployment; contents are withheld.'
+        }
+    }
+    if (@($binding.writer_identities | Where-Object {
+        $_.client_id -ceq $WriterIdentity.clientId -and $_.resource_id -ieq $Config.WriterIdentityId
+    }).Count -ne 1) {
+        throw 'secret_materialization_archive_identity_mismatch: the writer identity is not a bound writer identity of the store archive binding.'
+    }
+    $target = @{ account = $binding.account; container = $binding.container }
+    if ($null -ne $binding.coordination_container) { $target.coordination_container = $binding.coordination_container }
+    $target.prefix = $binding.prefix
+    $target.auth = 'managed_identity'
+    $target.client_id = $WriterIdentity.clientId
+    @{ binding = $binding; record = $store.record; target = $target }
+}
+
+function Assert-VLiteHaArchiveProvenance($Recorded, $Current) {
+    $drift = 'secret_materialization_archive_drift: the store archive binding differs from the one this deployment state was derived from (or the state lacks it); rebinding is refused.'
+    if ($Recorded -isnot [Collections.IDictionary]) { throw $drift }
+    foreach ($key in @('deploymentId', 'tenantId', 'operationId', 'requestDigest', 'generation', 'bindingSha256')) {
+        if ("$($Recorded[$key])" -cne "$($Current[$key])") { throw $drift }
+    }
+    if (@($Recorded.Keys).Count -ne 6) { throw $drift }
 }
 
 function Assert-VLiteHaOwned($Resource, [hashtable]$Config, [string]$Role) {
@@ -494,6 +534,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         $Config.ArchiveTarget.client_id -ne $identities.writer.clientId) {
         throw 'Control/archive target client IDs do not match the explicitly assigned identities.'
     }
+    $archiveBinding = Get-VLiteHaDeploymentArchiveBinding $Config $identities.writer
     foreach ($container in @($Config.ControlTarget.container, $Config.ControlTarget.coordination_container,
         $Config.ArchiveTarget.container, $Config.ArchiveTarget.coordination_container) | Select-Object -Unique) {
         $found = Invoke-VLiteAz @('storage', 'container', 'show', '--account-name', $Config.StorageAccount,
@@ -561,6 +602,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                 $state.WriterStorageName -ne $Config.WriterStorageName) {
                 throw 'Original deployment binding/generation differs; migration and automatic rotation are unsupported.'
             }
+            Assert-VLiteHaArchiveProvenance $state.ArchiveBinding $archiveBinding.record
             if ($Config.InitializeTenant) { throw 'Initialization was already attempted; never retry empty-database creation.' }
             if (-not (Test-Path -LiteralPath $generationPath)) {
                 throw 'Original generation material is missing; refusing to regenerate or rotate secrets.'
@@ -593,9 +635,13 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
             $target = $Config.ControlTarget.Clone()
             $target.client_id = $identities[$role].clientId
             $files["$role-control-target-$g"] = $target
-            $target = $Config.ArchiveTarget.Clone()
-            $target.client_id = $identities[$role].clientId
-            $files["$role-archive-target-$g"] = $target
+            if ($role -eq 'writer') {
+                $files["$role-archive-target-$g"] = $archiveBinding.target
+            } else {
+                $target = $Config.ArchiveTarget.Clone()
+                $target.client_id = $identities[$role].clientId
+                $files["$role-archive-target-$g"] = $target
+            }
         }
         $writerConfig = $Config.Clone()
         $writerConfig.ArchiveTarget = $files["writer-archive-target-$g"]
@@ -619,6 +665,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         if (-not $secrets["gw-seed-$g"] -or -not $secrets["verify-$g"]) {
             throw 'Original signing seed/public bundle is missing; refusing regeneration.'
         }
+        Assert-VLiteHaWriterArchiveSecret $archiveBinding.binding $secrets["writer-archive-target-$g"]
         if (-not $hasState) {
             Write-VLiteHaPrivateJson $generationPath $secrets
             Write-VLiteHaPrivateJson $statePath @{
@@ -626,6 +673,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                 WriterName = $Config.WriterName; GatewayName = $Config.GatewayName; ReaderName = $Config.ReaderName
                 StorageAccount = $Config.StorageAccount; ShareName = $Config.ShareName
                 WriterStorageName = $Config.WriterStorageName
+                ArchiveBinding = $archiveBinding.record
                 InitializationAttempted = $true
             }
         }

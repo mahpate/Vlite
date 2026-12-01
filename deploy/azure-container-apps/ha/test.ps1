@@ -1,6 +1,7 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deploy.ps1')
+. (Join-Path $PSScriptRoot 'archive-authority.test-helper.ps1')
 
 function Assert($Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -72,6 +73,18 @@ $config.ControlTarget = @{
 $config.ArchiveTarget = @{
     account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
     prefix = 'test/tenant/'; auth = 'managed_identity'; client_id = 'test-writer-client'
+}
+# The writer archive target is resolved from the store-recorded deployment-to-tenant link through a
+# test-only stand-in for `vlite-server tenant-deployment archive-target --deployment` (no store).
+$script:archiveRoot = Join-Path ([IO.Path]::GetTempPath()) "vlite-ha-archive-$([Guid]::NewGuid().ToString('N'))"
+[IO.Directory]::CreateDirectory($script:archiveRoot) | Out-Null
+$archive = New-TestArchiveAuthority $script:archiveRoot
+$config.ArchiveAuthority = $archive.Authority
+function Set-ArchiveEdit([scriptblock]$Edit) {
+    $binding = [ordered]@{} + $archive.Binding
+    $binding.writer_identities = @($archive.Binding.writer_identities | ForEach-Object { [ordered]@{} + $_ })
+    & $Edit $binding
+    Set-TestArchiveResponse $archive $binding
 }
 
 $script:calls = [Collections.Generic.List[string]]::new()
@@ -640,6 +653,13 @@ foreach ($key in @('GatewayMaxReplicas', 'ReaderMaxReplicas', 'SafetyMarginMs', 
     'GatewayStartupBudgetSeconds', 'WriterStopBudgetMs')) {
     $refusals += @{ Key = $key; Remove = $true; Error = 'required|Required' }
 }
+# Missing or widened archive authority (a caller-named tenant/operation) refuses before Azure.
+$refusals += @{ Key = 'ArchiveAuthority'; Remove = $true; Error = 'secret_materialization_archive_unverified' }
+foreach ($extra in @('OperationId', 'TenantId', 'DeploymentId')) {
+    $widened = @{} + $archive.Authority; $widened[$extra] = 'b' * 32
+    $refusals += @{ Key = 'ArchiveAuthority'; Value = $widened; Error = 'secret_materialization_archive_unverified' }
+}
+$refusals += @{ Key = 'ArchiveAuthority'; Value = 'not-a-table'; Error = 'secret_materialization_archive_unverified' }
 foreach ($case in $refusals) {
     $candidate = $config.Clone()
     if ($case.ContainsKey('Remove')) { $candidate.Remove($case.Key) } else { $candidate[$case.Key] = $case.Value }
@@ -839,6 +859,8 @@ function Reset-Mock([switch]$FreshWriter) {
     $script:routes = @(); $script:stopChecks = @{}; $script:active = @{}
     $script:writerRevisions = [Collections.Generic.List[string]]::new()
     $script:qualificationCalls = 0; $script:postStopBlocked = $false
+    Set-TestArchiveResponse $archive $archive.Binding
+    Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value 'ok'
     Add-Az @('account', 'show') { @{ id = 'test-sub' } }
     Add-Az @('containerapp', 'env', 'show', '--subscription', 'test-sub', '--resource-group', 'test-rg', '--name', 'test-ha-env') {
         @{ id = $environmentId; location = 'test-region'; tags = @{ vliteHaDeployment = 'test-ha' }; properties = @{
@@ -998,6 +1020,30 @@ try {
     Assert-Throws { Invoke-VLiteHaDeployment $config } 'HA deployment is blocked'
     Assert-NoMutation
     Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) 'Blocked capabilities wrote local state.'
+    Assert (@(Get-TestArchiveCalls $archive)[-1] -ceq "tenant-deployment archive-target --deployment test-ha --target-file /run/vlite/control-target.json --object control.json --admin-dir $($archive.Authority.AdminDir)") 'Deploy must resolve the archive by its own DeploymentId.'
+
+    # The store-linked binding is checked before the qualification gate, any state or any mutation:
+    # an unreadable store, a foreign deployment/tenant link, a retargeted archive or an unbound
+    # writer identity refuses; nothing operator-supplied can stand in for the store record.
+    $archiveRefusals = @(
+        @{ Mode = 'fail'; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.deployment_id = 'other-ha' }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.Remove('deployment_id') }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.tenant_id = 'T' * 32 }; Error = 'secret_materialization_archive_unverified' },
+        @{ Edit = { param($b) $b.writer_identities[0].client_id = 'other-client' }; Error = 'secret_materialization_archive_identity_mismatch' },
+        @{ Edit = { param($b) $b.writer_identities[0].resource_id = '/subscriptions/test-sub/other' }; Error = 'secret_materialization_archive_identity_mismatch' }
+    )
+    foreach ($key in @('account', 'container', 'coordination_container', 'prefix')) {
+        $archiveRefusals += @{ Edit = [scriptblock]::Create("param(`$b) `$b.$key = 'other'"); Error = 'secret_materialization_archive_mismatch' }
+    }
+    foreach ($case in $archiveRefusals) {
+        Reset-Mock
+        if ($case.Mode) { Set-Content -LiteralPath (Join-Path $archive.Dir 'mode.txt') -Value $case.Mode }
+        if ($case.Edit) { Set-ArchiveEdit $case.Edit }
+        Assert-Throws { Invoke-VLiteHaDeployment $config } $case.Error
+        Assert-NoMutation
+        Assert (-not (Test-Path -LiteralPath (Get-VLiteHaStateRoot))) "Archive refusal $($case.Error) wrote local state."
+    }
     Reset-Mock
     try {
         # The qualification gate still refuses first on an unsupported runtime.
@@ -1134,6 +1180,17 @@ try {
     $private = Join-Path (Get-VLiteHaStateRoot) 'azure-ha' 'test-sub' 'test-rg' 'test-ha'
     $generationPath = Join-Path $private 'generation-g7.json'
     $statePath = Join-Path $private 'deployment.json'
+    # The writer archive-target secret is derived from the store binding and the private state
+    # records the binding it was derived from (the restart drift check below re-reads the store).
+    $writerArchive = $script:captured[0].properties.configuration.secrets |
+        Where-Object { $_.name -ceq 'archive-target-g7' } | Select-Object -ExpandProperty value
+    Assert ($writerArchive -ceq '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-data","coordination_container":"test-coordination","prefix":"test/tenant/"}') "Writer archive target is not the store binding: $writerArchive"
+    $recordedArchive = (Read-VLiteHaPrivateJson $statePath).ArchiveBinding
+    $responseText = [IO.File]::ReadAllText((Join-Path $archive.Dir 'response.json'))
+    Assert ($recordedArchive.deploymentId -ceq 'test-ha' -and $recordedArchive.tenantId -ceq ('a' * 32) -and
+        $recordedArchive.operationId -ceq ('b' * 32) -and $recordedArchive.requestDigest -ceq ('c' * 64) -and
+        $recordedArchive.generation -eq 1 -and
+        $recordedArchive.bindingSha256 -ceq (Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($responseText)))) 'Deployment state must record the store archive binding.'
     $originalMaterial = [IO.File]::ReadAllText($generationPath)
     $originalState = [IO.File]::ReadAllText($statePath)
     $ownedApps = $script:apps.Clone()
@@ -1181,7 +1238,8 @@ try {
     Assert ($lastDeactivate -lt $firstReplica) 'Replica drain began before deactivating every active revision.'
     Assert ($script:qualificationCalls -eq 2) 'Missing post-stop authority gate.'
     Assert-NoManifests
-    foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize')) {
+    foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
+        'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered')) {
         Reset-Mock; $script:apps = $ownedApps.Clone()
         $candidate = $config.Clone()
         $pattern = ''
@@ -1196,6 +1254,25 @@ try {
             'reinitialize' {
                 $candidate.InitializeTenant = $true; $candidate.Dimensions = 8; $candidate.CreateFormat = 4
                 $pattern = 'brand-new deployment'
+            }
+            # Restart: the store link is re-read and must still be the one this state was derived from.
+            'archive-rebound' { Set-ArchiveEdit { param($b) $b.operation_id = 'd' * 32 }; $pattern = 'secret_materialization_archive_drift' }
+            'archive-replaced-tenant' { Set-ArchiveEdit { param($b) $b.tenant_id = 'e' * 32 }; $pattern = 'secret_materialization_archive_drift' }
+            'archive-regenerated' { Set-ArchiveEdit { param($b) $b.generation = 2 }; $pattern = 'secret_materialization_archive_drift' }
+            'archive-retargeted' {
+                Set-ArchiveEdit { param($b) $b.prefix = 'test/other/' }
+                $candidate.ArchiveTarget = $config.ArchiveTarget.Clone(); $candidate.ArchiveTarget.prefix = 'test/other/'
+                $pattern = 'secret_materialization_archive_drift|immutable'
+            }
+            'archive-provenance-missing' {
+                $stateValue = Read-VLiteHaPrivateJson $statePath; $stateValue.Remove('ArchiveBinding')
+                Remove-Item -LiteralPath $statePath; Write-VLiteHaPrivateJson $statePath $stateValue
+                $pattern = 'secret_materialization_archive_drift'
+            }
+            'archive-provenance-tampered' {
+                $stateValue = Read-VLiteHaPrivateJson $statePath; $stateValue.ArchiveBinding.operationId = 'd' * 32
+                Remove-Item -LiteralPath $statePath; Write-VLiteHaPrivateJson $statePath $stateValue
+                $pattern = 'secret_materialization_archive_drift'
             }
         }
         try {
@@ -1215,6 +1292,7 @@ try {
             }
             Assert (-not @($script:calls | Where-Object { $_ -match 'revision activate|rollback' }).Count) 'Failure reactivated old writer.'
         } finally {
+            if ($case -like 'archive-provenance-*') { Remove-Item -LiteralPath $statePath }
             if (-not (Test-Path -LiteralPath $statePath)) { [IO.File]::WriteAllText($statePath, $originalState) }
             if (-not (Test-Path -LiteralPath $generationPath)) { [IO.File]::WriteAllText($generationPath, $originalMaterial) }
         }
@@ -1223,5 +1301,6 @@ try {
 } finally {
     ${function:Assert-VLiteHaQualification} = $realQualification
     if (Test-Path -LiteralPath $script:testRoot) { Remove-Item -LiteralPath $script:testRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $script:archiveRoot) { Remove-Item -LiteralPath $script:archiveRoot -Recurse -Force }
 }
 Write-Host 'HA native assertions and recording-mock deployment safety tests passed; no Azure access.'
