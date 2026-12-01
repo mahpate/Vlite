@@ -43,13 +43,18 @@
 //!   reader change can never starve a create. Named here, a present
 //!   `set_readers` change runs the reader composition
 //!   ([`readers::run`]) with [`readers::Evidence::none`]: after the held
-//!   and claim gates it rereads the tenant's store-bound archive record and
-//!   its control projection ([`archive_target::for_tenant`]), checks them
-//!   against the change ([`reader_inputs::resolve`]), and then refuses
-//!   `reader_approval_unavailable` before the claim: this entry point has
-//!   no approval, writer apps, pin scope or fleet observation source.
-//!   [`readers::work_readers`] composes the same gates with explicitly
-//!   supplied evidence; no production caller has any.
+//!   and claim gates it rereads the tenant's store-bound archive record,
+//!   its control projection, the verified create's writer apps and the
+//!   administrator's stored, create-only reader approval of the change's
+//!   exact pair at that deployment and generation
+//!   ([`archive_target::for_reader`]), checks them against the change
+//!   ([`reader_inputs::resolve`]; no stored approval
+//!   `reader_approval_unavailable`), and then refuses before the claim at
+//!   preflight (`qualification_missing`: no production proof exists,
+//!   OD-006) or, with every proof, `pin_scope_unproven`: this entry point
+//!   has no pin scope or fleet observation source. [`readers::work_readers`]
+//!   composes the same gates with explicitly supplied evidence; no
+//!   production caller has any.
 use super::*;
 
 mod readers;

@@ -54,8 +54,12 @@ pub(super) enum FileKind {
 }
 
 /// The controller's approval of one exact reader input pair. Each field
-/// must equal the resolved value; a hash alone is never approval.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// must equal the resolved value; a hash alone is never approval. Stored
+/// create-only by an administrator, bound to the tenant's deployment, target
+/// generation and create ([`archive_target::approve_readers`]); never read
+/// from the request or the reader inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Approval {
     pub(super) reader_profile: String,
     pub(super) scaling_rule: String,

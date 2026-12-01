@@ -40,7 +40,7 @@
 //! holds a matching target file. It grants nothing and dispatches nothing.
 use super::*;
 use crate::server::cloud_backup::{AuthMode, Target};
-use reader_inputs::{Archive, Identity, ProjectionTarget};
+use reader_inputs::{Approval, Archive, Identity, ProjectionTarget};
 
 const SCHEMA: &str = "vlite.archive-target-binding/1";
 const MAX_GENERATION: u64 = 1_000_000;
@@ -527,6 +527,19 @@ pub(super) fn writer_secret(ops: &Operations, deployment: &str) -> Result<Value,
 /// projection (`archive_target_projection_unbound`): the reader's control
 /// target is that record's projection, never derived from the archive.
 pub(super) fn for_tenant(ops: &Operations, tenant: &str) -> Result<Archive, ApiError> {
+    binding(ops, tenant).map(|binding| binding.archive)
+}
+
+/// What [`for_tenant`] verified, with the verified create it names.
+struct Binding {
+    archive: Archive,
+    deployment_id: String,
+    generation: u64,
+    /// The create the record names, re-derived and verified.
+    loaded: Loaded,
+}
+
+fn binding(ops: &Operations, tenant: &str) -> Result<Binding, ApiError> {
     let generation = newest(ops, tenant)?.ok_or_else(unbound)?;
     let (stored, _) = ops
         .get(&name(ops, tenant, generation))?
@@ -538,31 +551,256 @@ pub(super) fn for_tenant(ops: &Operations, tenant: &str) -> Result<Archive, ApiE
     if record.tenant_id != tenant || record.target.generation != generation {
         return Err(mismatch());
     }
-    let create = match ops.load(&record.operation_id) {
-        Ok(loaded) => loaded.intent,
+    let loaded = match ops.load(&record.operation_id) {
+        Ok(loaded) => loaded,
         Err(error) if error.code == "operation_not_found" => return Err(mismatch()),
         Err(error) => return Err(error),
     };
+    let create = &loaded.intent;
     if create.tenant_id != tenant || create.kind() != Kind::Create {
         return Err(mismatch());
     }
-    let archive = verify(ops, &create)?;
-    if expected_link(&create).is_none() {
+    let archive = verify(ops, create)?;
+    let Some((deployment, _)) = expected_link(create) else {
         return Err(link_unbound());
-    }
+    };
     if archive.control_projection.is_none() {
         return Err(conflict(
             "archive_target_projection_unbound",
             "the tenant's create bound no control projection; no reader resolves",
         ));
     }
-    Ok(archive)
+    Ok(Binding {
+        deployment_id: deployment.to_owned(),
+        generation,
+        archive,
+        loaded,
+    })
+}
+
+impl Binding {
+    fn operation_id(&self) -> &str {
+        &self.loaded.intent.operation_id
+    }
+
+    fn request_digest(&self) -> &str {
+        &self.loaded.intent.request_digest
+    }
+
+    /// The verified create's owned container apps, from its own retained
+    /// writer profile (never a reader request or the reader inputs).
+    fn writer_apps(&self) -> Result<Vec<String>, ApiError> {
+        Ok(aca::Profile::resolve(&self.loaded)?
+            .resources()
+            .iter()
+            .filter(|desired| desired.app && desired.ownership == aca::Ownership::Owned)
+            .map(|desired| desired.resource.clone())
+            .collect())
+    }
+}
+
+// ------------------------------------------------------- reader approval
+
+const APPROVAL_SCHEMA: &str = "vlite.reader-approval/1";
+
+/// An administrator's request to approve one exact reader input pair for
+/// the tenant a deployment is linked to. The caller names the deployment
+/// and target generation it believes it approves; both must be the
+/// store's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ApprovalRequest {
+    pub(super) deployment_id: String,
+    pub(super) generation: u64,
+    pub(super) approval: Approval,
+}
+
+/// The create-only approval record, bound to the deployment, target
+/// generation and create (operation and request digest) it was approved
+/// against.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalRecord {
+    schema: String,
+    deployment_id: String,
+    generation: u64,
+    create_operation_id: String,
+    create_request_digest: String,
+    approval: Approval,
+}
+
+/// Keyed by the tenant, generation and both approved digests (validated
+/// hex, so never a path). Outside `archive-targets/`, so no generation
+/// listing sees it.
+fn approval_name(
+    ops: &Operations,
+    tenant: &str,
+    generation: u64,
+    profile: &str,
+    scaling: &str,
+) -> String {
+    format!(
+        "{}/reader-approvals/{tenant}/g{generation}/{profile}-{scaling}.json",
+        ops.prefix
+    )
+}
+
+fn approval_mismatch() -> ApiError {
+    conflict(
+        "reader_approval_mismatch",
+        "the reader approval does not name the tenant's linked deployment, target generation and create",
+    )
+}
+
+/// The admin approval writer (`vlite-server tenant-deployment
+/// approve-readers`): binds `request`'s approval create-only to the tenant
+/// `request.deployment_id` is linked to, after rereading that link and the
+/// tenant's binding exactly as [`for_tenant`] does. The request's
+/// generation and the approval's tenant must be the store's. An identical
+/// retry is a duplicate (`false`); any other record at the same digests
+/// conflicts (`reader_approval_conflict`). It writes nothing else and
+/// grants nothing: resolution still compares every approved field, and
+/// every later gate is unchanged.
+pub(super) fn approve_readers(
+    ops: &Operations,
+    request: &ApprovalRequest,
+) -> Result<(Value, bool), ApiError> {
+    let deployment = request.deployment_id.as_str();
+    if !deployment_id_valid(deployment) {
+        return Err(link_unbound());
+    }
+    let (link, _) = stored_link(ops, deployment)?.ok_or_else(link_unbound)?;
+    if link.deployment_id != deployment {
+        return Err(link_mismatch());
+    }
+    let binding = binding(ops, &link.tenant_id)?;
+    let approval = &request.approval;
+    if binding.deployment_id != deployment
+        || binding.generation != request.generation
+        || binding.operation_id() != link.operation_id
+        || approval.tenant_id != link.tenant_id
+    {
+        return Err(approval_mismatch());
+    }
+    if !is_hex(&approval.reader_profile, 64) || !is_hex(&approval.scaling_rule, 64) {
+        return Err(invalid(
+            "a reader approval names its reader profile and scaling rule by SHA-256",
+        ));
+    }
+    let record = ApprovalRecord {
+        schema: APPROVAL_SCHEMA.to_owned(),
+        deployment_id: binding.deployment_id.clone(),
+        generation: binding.generation,
+        create_operation_id: binding.operation_id().to_owned(),
+        create_request_digest: binding.request_digest().to_owned(),
+        approval: approval.clone(),
+    };
+    let bytes = serde_json::to_vec(&record).expect("a plain record serializes");
+    let name = approval_name(
+        ops,
+        &link.tenant_id,
+        binding.generation,
+        &approval.reader_profile,
+        &approval.scaling_rule,
+    );
+    let new = ops.create(&name, &bytes)?;
+    if !new {
+        let (stored, _) = ops.get(&name)?.ok_or_else(indeterminate)?;
+        if stored != bytes {
+            return Err(conflict(
+                "reader_approval_conflict",
+                "another approval of these reader inputs is already bound",
+            ));
+        }
+    }
+    Ok((
+        json!({
+            "deployment_id": binding.deployment_id,
+            "tenant_id": link.tenant_id,
+            "generation": binding.generation,
+            "operation_id": binding.operation_id(),
+            "reader_profile": approval.reader_profile,
+            "scaling_rule": approval.scaling_rule,
+            "duplicate": !new,
+        }),
+        new,
+    ))
+}
+
+/// What the reader worker consumes from the store for one reader change.
+pub(super) struct Reader {
+    /// [`for_tenant`]'s archive.
+    pub(super) archive: Archive,
+    /// The verified create's owned container apps.
+    pub(super) writer_apps: Vec<String>,
+    /// The admin approval bound to this binding and the change's exact
+    /// digests, if any (absent: resolution refuses).
+    pub(super) approval: Option<Approval>,
+}
+
+/// The reader consumer: [`for_tenant`]'s verified binding, the writer apps
+/// of the create it names, and the admin approval of `intent`'s present
+/// fleet digests at that binding's generation, if one is stored. A stored
+/// approval must name exactly that deployment, generation, create, tenant
+/// and digests (`reader_approval_mismatch`; malformed
+/// `operation_state_invalid`); its remaining fields are compared by
+/// [`reader_inputs::resolve`]. Read-only.
+pub(super) fn for_reader(ops: &Operations, intent: &Intent) -> Result<Reader, ApiError> {
+    // The tenant's binding is checked before its profile is interpreted.
+    let binding = binding(ops, &intent.tenant_id)?;
+    let writer_apps = binding.writer_apps()?;
+    let approval = match &intent.payload {
+        Payload::SetReaders {
+            fleet:
+                Fleet::Present {
+                    reader_profile,
+                    scaling_rule,
+                    ..
+                },
+            ..
+        } if is_hex(reader_profile, 64) && is_hex(scaling_rule, 64) => {
+            let name = approval_name(
+                ops,
+                &intent.tenant_id,
+                binding.generation,
+                reader_profile,
+                scaling_rule,
+            );
+            match ops.get(&name)? {
+                None => None,
+                Some((stored, _)) => {
+                    let record: ApprovalRecord = Operations::parse(&stored)?;
+                    if record.schema != APPROVAL_SCHEMA {
+                        return Err(state_invalid());
+                    }
+                    if record.deployment_id != binding.deployment_id
+                        || record.generation != binding.generation
+                        || record.create_operation_id != binding.operation_id()
+                        || record.create_request_digest != binding.request_digest()
+                        || record.approval.tenant_id != intent.tenant_id
+                        || record.approval.reader_profile != *reader_profile
+                        || record.approval.scaling_rule != *scaling_rule
+                    {
+                        return Err(approval_mismatch());
+                    }
+                    Some(record.approval)
+                }
+            }
+        }
+        _ => None,
+    };
+    Ok(Reader {
+        archive: binding.archive,
+        writer_apps,
+        approval,
+    })
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use crate::server::cloud_backup::fake::Memory;
+    use crate::server::control_state::ReadRouting;
 
     pub(in crate::server::tenant_provisioning) fn target(generation: u64) -> ArchiveTarget {
         ArchiveTarget {
@@ -1319,6 +1557,237 @@ pub(super) mod tests {
         assert_eq!(
             (error.status, error.code),
             (StatusCode::CONFLICT, "archive_target_projection_unbound")
+        );
+    }
+
+    pub(in crate::server::tenant_provisioning) fn reader_approval(tenant: &str) -> Approval {
+        Approval {
+            reader_profile: "a".repeat(64),
+            scaling_rule: "b".repeat(64),
+            tenant_id: tenant.into(),
+            reader_app_id: APP.replace("/writer", "/reader"),
+            environment_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env".into(),
+            endpoint: "https://contoso-reader.internal.contoso.example".into(),
+            audience: "vlite-reader-contoso".into(),
+            token_secret_ref: "reader-admin-token".into(),
+            delivery: BTreeMap::from([("reader-apply-g1".into(), "c".repeat(64))]),
+            identity: Identity {
+                resource_id: WRITER_MI.replace("contoso-writer", "contoso-reader"),
+                client_id: "11111111-2222-4333-8444-555555555555".into(),
+            },
+        }
+    }
+
+    fn approval_request(intent: &Intent) -> ApprovalRequest {
+        ApprovalRequest {
+            deployment_id: DEPLOYMENT.into(),
+            generation: 1,
+            approval: reader_approval(&intent.tenant_id),
+        }
+    }
+
+    /// A `set_readers` intent of the create's tenant naming `approval`'s
+    /// digests (only its tenant and fleet are read).
+    fn readers_intent(create: &Intent, approval: &Approval) -> Intent {
+        Intent {
+            payload: Payload::SetReaders {
+                tenant_id: create.tenant_id.clone(),
+                fleet: Fleet::Present {
+                    min_replicas: 1,
+                    max_replicas: 2,
+                    reader_profile: approval.reader_profile.clone(),
+                    scaling_rule: approval.scaling_rule.clone(),
+                    read_routing: ReadRouting::WriterOnly,
+                },
+            },
+            ..create.clone()
+        }
+    }
+
+    fn approval_object(ops: &Operations, intent: &Intent) -> String {
+        approval_name(ops, &intent.tenant_id, 1, &"a".repeat(64), &"b".repeat(64))
+    }
+
+    /// Replaces the stored approval record with `edit` of the stored one.
+    fn tamper_approval(memory: &Memory, name: &str, edit: impl FnOnce(&mut Value)) {
+        let mut value: Value = serde_json::from_slice(&memory.raw(name).unwrap()).unwrap();
+        edit(&mut value);
+        memory.delete(name).unwrap();
+        memory
+            .put(name, &serde_json::to_vec(&value).unwrap(), Cond::Create)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_admin_reader_approval_is_bound_create_only_and_reread_after_a_restart() {
+        let (memory, ops, intent, _) = bound();
+        let request = approval_request(&intent);
+        let readers = readers_intent(&intent, &request.approval);
+        // Absent: the reader consumer still resolves the archive and the
+        // verified create's writer apps, with no approval.
+        let reader = for_reader(&ops, &readers).unwrap();
+        assert_eq!(reader.approval, None);
+        assert_eq!(reader.writer_apps, vec![APP.to_owned()]);
+        assert_eq!(reader.archive, for_tenant(&ops, &intent.tenant_id).unwrap());
+
+        let (view, new) = approve_readers(&ops, &request).unwrap();
+        assert!(new);
+        assert_eq!(
+            view,
+            json!({
+                "deployment_id": DEPLOYMENT,
+                "tenant_id": intent.tenant_id,
+                "generation": 1,
+                "operation_id": intent.operation_id,
+                "reader_profile": "a".repeat(64),
+                "scaling_rule": "b".repeat(64),
+                "duplicate": false,
+            })
+        );
+        let stored: Value =
+            serde_json::from_slice(&memory.raw(&approval_object(&ops, &intent)).unwrap()).unwrap();
+        assert_eq!(stored["schema"], APPROVAL_SCHEMA);
+        assert_eq!(
+            stored["create_request_digest"],
+            intent.request_digest.as_str()
+        );
+        // Its own root: the archive generation listing is unaffected.
+        assert_eq!(newest(&ops, &intent.tenant_id).unwrap(), Some(1));
+
+        let restarted = Operations::new(memory.clone(), PREFIX);
+        let reader = for_reader(&restarted, &readers).unwrap();
+        assert_eq!(reader.approval, Some(request.approval.clone()));
+        assert_eq!(reader.writer_apps, vec![APP.to_owned()]);
+        // An identical retry is a duplicate; a different one conflicts.
+        let (view, new) = approve_readers(&restarted, &request).unwrap();
+        assert!(!new);
+        assert_eq!(view["duplicate"], true);
+        let mut other = approval_request(&intent);
+        other.approval.endpoint = "https://elsewhere.internal.contoso.example".into();
+        let error = approve_readers(&restarted, &other).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "reader_approval_conflict")
+        );
+        assert_eq!(
+            for_reader(&restarted, &readers).unwrap().approval,
+            Some(request.approval.clone())
+        );
+        // Another fleet's digests have no approval.
+        let mut elsewhere = request.approval.clone();
+        elsewhere.scaling_rule = "d".repeat(64);
+        let reader = for_reader(&restarted, &readers_intent(&intent, &elsewhere)).unwrap();
+        assert_eq!(reader.approval, None);
+    }
+
+    #[test]
+    fn an_approval_must_name_the_linked_deployment_generation_and_tenant() {
+        let (memory, ops, intent, _) = bound();
+        type Edit = fn(&mut ApprovalRequest);
+        let cases: [(Edit, &str); 6] = [
+            (
+                |r| r.deployment_id = "other-ha".into(),
+                "deployment_link_unbound",
+            ),
+            (
+                |r| r.deployment_id = "../escape".into(),
+                "deployment_link_unbound",
+            ),
+            (|r| r.generation = 2, "reader_approval_mismatch"),
+            (
+                |r| r.approval.tenant_id = "fedcba9876543210fedcba9876543210".into(),
+                "reader_approval_mismatch",
+            ),
+            (
+                |r| r.approval.reader_profile = "A".repeat(64),
+                "operation_request_invalid",
+            ),
+            (
+                |r| r.approval.scaling_rule = "b".repeat(63),
+                "operation_request_invalid",
+            ),
+        ];
+        for (at, (edit, code)) in cases.iter().enumerate() {
+            let mut request = approval_request(&intent);
+            edit(&mut request);
+            let error = approve_readers(&ops, &request).unwrap_err();
+            assert_eq!(error.code, *code, "case {at}");
+        }
+        // Nothing was written by any refusal.
+        assert!(
+            memory
+                .list(&format!("{PREFIX}/reader-approvals/"))
+                .unwrap()
+                .is_empty()
+        );
+        // A create linking no deployment admits no approval.
+        let memory = Arc::new(Memory::default());
+        let ops = Operations::new(memory.clone(), PREFIX);
+        let bytes = profile_bytes(Some(WRITER_MI));
+        let unlinked = accept(&ops, &bytes, Some(target(1))).unwrap();
+        let error = approve_readers(&ops, &approval_request(&unlinked)).unwrap_err();
+        assert_eq!(error.code, "deployment_link_unbound");
+        let readers = readers_intent(&unlinked, &reader_approval(&unlinked.tenant_id));
+        assert_eq!(
+            for_reader(&ops, &readers).err().unwrap().code,
+            "deployment_link_unbound"
+        );
+    }
+
+    #[test]
+    fn a_tampered_approval_record_is_refused_by_the_reader_consumer() {
+        let (memory, ops, intent, _) = bound();
+        let request = approval_request(&intent);
+        approve_readers(&ops, &request).unwrap();
+        let readers = readers_intent(&intent, &request.approval);
+        let name = approval_object(&ops, &intent);
+        let original = memory.raw(&name).unwrap();
+        let mismatched: [fn(&mut Value); 7] = [
+            |v| v["deployment_id"] = json!("other-ha"),
+            |v| v["generation"] = json!(2),
+            |v| v["create_operation_id"] = json!("0".repeat(32)),
+            |v| v["create_request_digest"] = json!("0".repeat(64)),
+            |v| v["approval"]["tenant_id"] = json!("fedcba9876543210fedcba9876543210"),
+            |v| v["approval"]["reader_profile"] = json!("e".repeat(64)),
+            |v| v["approval"]["scaling_rule"] = json!("e".repeat(64)),
+        ];
+        for (at, edit) in mismatched.iter().enumerate() {
+            tamper_approval(&memory, &name, edit);
+            let error = for_reader(&ops, &readers).err().unwrap();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::CONFLICT, "reader_approval_mismatch"),
+                "case {at}"
+            );
+            memory.delete(&name).unwrap();
+            memory.put(&name, &original, Cond::Create).unwrap();
+        }
+        let invalid: [fn(&mut Value); 3] = [
+            |v| v["schema"] = json!("other/1"),
+            |v| v["extra"] = json!(true),
+            |v| v["approval"]["extra"] = json!(true),
+        ];
+        for (at, edit) in invalid.iter().enumerate() {
+            tamper_approval(&memory, &name, edit);
+            let error = for_reader(&ops, &readers).err().unwrap();
+            assert_eq!(error.code, "operation_state_invalid", "case {at}");
+            memory.delete(&name).unwrap();
+            memory.put(&name, &original, Cond::Create).unwrap();
+        }
+        // Content the binding does not key on passes here; reader input
+        // resolution compares every field to the resolved value.
+        tamper_approval(&memory, &name, |v| {
+            v["approval"]["endpoint"] = json!("https://elsewhere.internal.contoso.example")
+        });
+        let tampered = for_reader(&ops, &readers).unwrap().approval.unwrap();
+        assert_ne!(tampered, request.approval);
+        // A rebound archive record refuses before any approval is read.
+        tamper(&memory, &ops, &intent, 1, |v| {
+            v["target"]["account"] = json!("otherarchive")
+        });
+        assert_eq!(
+            for_reader(&ops, &readers).err().unwrap().code,
+            "archive_target_mismatch"
         );
     }
 }

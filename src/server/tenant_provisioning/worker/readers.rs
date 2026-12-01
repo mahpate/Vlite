@@ -11,22 +11,27 @@
 //!    holds it (`actuator_fence_unproven`);
 //! 2. only a present fleet is run here (`profile_unsupported`);
 //! 3. the tenant's create-time writer archive binding is reloaded and
-//!    verified ([`archive_target::for_tenant`]), then the retained reader
-//!    inputs resolve ([`reader_inputs::resolve`]) against that archive
-//!    (tenant, writer identities and bound control projection first) and
-//!    the trusted caller's [`Evidence`]: its approval and writer apps
-//!    (never request fields);
+//!    verified, with the verified create's own writer apps and the
+//!    administrator's stored reader approval of this change's exact pair
+//!    at that binding's deployment and generation
+//!    ([`archive_target::for_reader`]; a stored approval bound elsewhere
+//!    `reader_approval_mismatch`), then the retained reader inputs resolve
+//!    ([`reader_inputs::resolve`]) against them (tenant, writer identities
+//!    and bound control projection first; no stored approval
+//!    `reader_approval_unavailable`): never request fields, template
+//!    booleans or a caller's choice;
 //! 4. [`aca::preflight`] with the qualification, quota and budget proofs;
 //! 5. a pin-scope proof and a fleet observation source are present
-//!    (`pin_scope_unproven`, `fleet_observation_unavailable`): the driver
-//!    needs both before it can seal, so a change without them is not
-//!    claimed only to strand it. The source is not called here;
+//!    (`pin_scope_unproven`, `fleet_observation_unavailable`): the trusted
+//!    caller's [`Evidence`], the only inputs the store cannot supply. The
+//!    driver needs both before it can seal, so a change without them is
+//!    not claimed only to strand it. The source is not called here;
 //! 6. [`aca::readers_precheck`]: the anchor and plan checks the
 //!    reservation would refuse;
-//! 7. [`aca::reader_apps`]: the caller's writer apps are exactly the
-//!    writers the change plans against (`reader_anchor_mismatch`), and the
-//!    profile's reader app is the one reader app it plans, never a writer
-//!    (`reader_app_mismatch`), ASCII case-insensitively;
+//! 7. [`aca::reader_apps`]: the verified create's writer apps are exactly
+//!    the writers the change plans against (`reader_anchor_mismatch`), and
+//!    the profile's reader app is the one reader app it plans, never a
+//!    writer (`reader_app_mismatch`), ASCII case-insensitively;
 //! 8. [`reader_inputs::Materialization::check`]: the tenant reader's
 //!    generation binding and this change's intent are absent or exactly
 //!    these bytes (`reader_materialization_conflict`, malformed or other
@@ -77,26 +82,25 @@
 //! nothing and leaves the change claimed. Success is only a sealed
 //! `succeeded` outcome. Production ([`work`]) runs this same composition
 //! with [`Evidence::none`]: the tenant's store-bound archive record, its
-//! deployment link and its control projection are reread and checked
-//! (step 3), and then the missing approval refuses
-//! `reader_approval_unavailable` before the claim. No production caller can
-//! supply any other [`Evidence`]: the proofs it carries have only test
-//! constructors and no production observation source exists.
+//! deployment link, its control projection, the verified create's writer
+//! apps and the stored approval are reread and checked (step 3), and then
+//! it refuses before the claim at preflight (step 4; no production proof
+//! exists, OD-006) or, given every proof, at the missing pin scope
+//! (`pin_scope_unproven`). No production caller can
+//! supply any other [`Evidence`]: the pin scope has only a test
+//! constructor and no production observation source exists.
 use super::*;
 use crate::server::tenant_provisioning::archive_target;
-use crate::server::tenant_provisioning::reader_inputs::{self, Approval};
+use crate::server::tenant_provisioning::reader_inputs;
 
-/// The trusted controller's evidence for one reader change. Each part
-/// comes from the controller's own records, never from the request; any
-/// missing part refuses before the claim. The tenant's writer archive is
-/// not part of it: it is always reloaded from the tenant's create-time
-/// binding ([`archive_target::for_tenant`]), never supplied by a caller.
-/// No production source exists for the rest yet: production runs with
-/// [`Evidence::none`].
+/// The trusted caller's evidence for one reader change that the control
+/// store cannot supply: a pin-scope proof and a fleet observation source.
+/// Any missing part refuses before the claim. The rest is never a
+/// caller's: the tenant's writer archive, the verified create's writer
+/// apps and the administrator's stored reader approval are always reread
+/// from the store ([`archive_target::for_reader`]). No production source
+/// exists for either part yet: production runs with [`Evidence::none`].
 pub(in crate::server::tenant_provisioning) struct Evidence {
-    /// The tenant's writer container apps.
-    pub(in crate::server::tenant_provisioning) writer_apps: Vec<String>,
-    pub(in crate::server::tenant_provisioning) approval: Option<Approval>,
     pub(in crate::server::tenant_provisioning) scope: Option<aca::PinScope>,
     /// Acquires a fresh observation of the reader app's fleet and the
     /// writer authority (given the reader app's ID). The driver calls it
@@ -106,13 +110,12 @@ pub(in crate::server::tenant_provisioning) struct Evidence {
 }
 
 impl Evidence {
-    /// What production holds: no approval, writer apps, pin scope or
-    /// observation source. The store-bound archive is still reloaded and
-    /// checked, then the missing approval refuses before the claim.
+    /// What production holds: no pin scope or observation source. The
+    /// store-bound archive, writer apps and approval are still reread and
+    /// checked, then preflight runs and the missing pin scope refuses
+    /// before the claim.
     pub(super) fn none() -> Self {
         Self {
-            writer_apps: Vec::new(),
-            approval: None,
             scope: None,
             observe: None,
         }
@@ -218,9 +221,10 @@ pub(in crate::server::tenant_provisioning) fn work_readers(
 }
 
 /// The composition itself, shared by [`work`] (production, with
-/// [`Evidence::none`]) and [`work_readers`]: the tenant's archive is always
-/// the store-bound record [`archive_target::for_tenant`] rereads, and the
-/// retained inputs resolve against it and `evidence`.
+/// [`Evidence::none`]) and [`work_readers`]: the tenant's archive, the
+/// verified create's writer apps and the stored reader approval are always
+/// what [`archive_target::for_reader`] rereads, and the retained inputs
+/// resolve against them; `evidence` adds only the pin scope and observer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     objects: &Objects,
@@ -234,12 +238,12 @@ pub(super) fn run(
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let held = startable(objects, ops, loaded, attempt)?;
-    let archive = archive_target::for_tenant(ops, &intent.tenant_id).map_err(blocked)?;
+    let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
     let resolved = reader_inputs::resolve(
         loaded,
-        &evidence.writer_apps,
-        Some(&archive),
-        evidence.approval.as_ref(),
+        &reader.writer_apps,
+        Some(&reader.archive),
+        reader.approval.as_ref(),
     )
     .map_err(|mut error| {
         error.message = format!("{}; {}", error.message, unclaimed(held));
@@ -255,10 +259,11 @@ pub(super) fn run(
         proofs.budget.as_ref(),
     )
     .map_err(blocked)?;
-    let scope = evidence
-        .scope
-        .as_ref()
-        .ok_or_else(|| blocked(pin_scope_unproven()))?;
+    let scope = evidence.scope.as_ref().ok_or_else(|| {
+        let mut error = pin_scope_unproven();
+        error.message = format!("{}; {}", error.message, unclaimed(held));
+        blocked(error)
+    })?;
     let app = resolved.reader.resource;
     // Only its presence is checked here: the driver calls it after the
     // change, never before.
@@ -274,7 +279,7 @@ pub(super) fn run(
     })?;
     aca::readers_precheck(ops, objects, intent, Some(&endpoint)).map_err(blocked)?;
     let (checked, action) =
-        anchored(ops, objects, loaded, evidence, &app, &endpoint).map_err(blocked)?;
+        anchored(ops, objects, loaded, &reader.writer_apps, &app, &endpoint).map_err(blocked)?;
     materialization.check(ops).map_err(blocked)?;
     // Built after every input gate: the reader-secret-source refusal
     // (`ArmClient::new`) still precedes this one. It sends nothing.
@@ -372,17 +377,17 @@ enum ReaderAction {
     Update,
 }
 
-/// The caller's writer apps must be exactly the writers the change plans
-/// against (its persisted plan's, else the tenant's current anchor's;
-/// ASCII case-insensitively), and the profile's reader app the one reader
-/// app it plans, never a writer. Read-only, before the claim. Returns the
-/// exact plan checked (the reservation is bound to it and never replans)
-/// and the action that plan takes on the reader app.
+/// The verified create's writer apps must be exactly the writers the
+/// change plans against (its persisted plan's, else the tenant's current
+/// anchor's; ASCII case-insensitively), and the profile's reader app the
+/// one reader app it plans, never a writer. Read-only, before the claim.
+/// Returns the exact plan checked (the reservation is bound to it and
+/// never replans) and the action that plan takes on the reader app.
 fn anchored(
     ops: &Operations,
     objects: &Objects,
     loaded: &Loaded,
-    evidence: &Evidence,
+    writer_apps: &[String],
     app: &str,
     endpoint: &str,
 ) -> Result<(String, ReaderAction), ApiError> {
@@ -397,10 +402,10 @@ fn anchored(
             .collect::<std::collections::BTreeSet<_>>()
     };
     let planned = set(&writers);
-    if set(&evidence.writer_apps) != planned {
+    if set(writer_apps) != planned {
         return Err(conflict(
             "reader_anchor_mismatch",
-            "the caller's writer apps are not the writers the reader change plans against",
+            "the verified create's writer apps are not the writers the reader change plans against",
         ));
     }
     let app = app.to_ascii_lowercase();
@@ -428,7 +433,7 @@ mod tests {
     use crate::server::cloud_backup::fake::{Fault, Memory, Op};
     use crate::server::control_state::{ReadRouting, Route};
     use crate::server::principal_envelope;
-    use crate::server::tenant_provisioning::reader_inputs::Archive;
+    use crate::server::tenant_provisioning::reader_inputs::{Approval, Archive};
     use aca::{Arm, FleetObservation, Observed, PinScope, ReplicaStatus, Revisions, Verb};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -589,16 +594,49 @@ mod tests {
             .unwrap()
             .intent
             .operation_id;
-        Reader {
+        let reader = Reader {
             tenant: tenant.into(),
             app: app.into(),
             id,
             profile,
             scaling,
-        }
+        };
+        // The administrator's separately stored approval of exactly this
+        // pair, bound to the tenant's linked deployment and generation.
+        let request = archive_target::ApprovalRequest {
+            deployment_id: "contoso-ha".into(),
+            generation: 1,
+            approval: reader.approval(),
+        };
+        archive_target::approve_readers(&w.ops, &request).unwrap();
+        reader
     }
 
     impl Reader {
+        /// Where [`accept_with`] stored this pair's approval.
+        fn approval_object(&self) -> String {
+            format!(
+                "{PREFIX}/reader-approvals/{}/g1/{}-{}.json",
+                self.tenant,
+                sha256_hex(&self.profile),
+                sha256_hex(&self.scaling)
+            )
+        }
+
+        /// Replaces the stored approval with `edit` of it (no create-only
+        /// path can do this: tamper), returning the original bytes.
+        fn tamper_approval(&self, w: &World, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+            let name = self.approval_object();
+            let original = w.memory.raw(&name).unwrap();
+            let mut value: Value = serde_json::from_slice(&original).unwrap();
+            edit(&mut value);
+            w.memory.delete(&name).unwrap();
+            w.memory
+                .put(&name, &serde_json::to_vec(&value).unwrap(), Cond::Create)
+                .unwrap();
+            original
+        }
+
         fn approval(&self) -> Approval {
             Approval {
                 reader_profile: sha256_hex(&self.profile),
@@ -616,12 +654,11 @@ mod tests {
             }
         }
 
-        /// The trusted evidence that admits the change, observing through
-        /// `observe`.
+        /// The trusted evidence the store cannot supply (the pin scope and
+        /// a fresh observation source), observing through `observe`; the
+        /// approval and writer apps are the store's.
         fn evidence(&self, observe: Observer) -> Evidence {
             Evidence {
-                writer_apps: vec![writer("contoso")],
-                approval: Some(self.approval()),
                 scope: Some(PinScope::for_test()),
                 observe: Some(observe),
             }
@@ -817,15 +854,18 @@ mod tests {
         let (calls, before) = (arm.calls(), state(&w, &reader.id));
         // Never auto-selected, so it cannot starve a create.
         assert!(w.work(&full(), &arm, None, ATTEMPT).unwrap().is_none());
-        // Named, even with every preflight proof, production runs the same
-        // gates with only the tenant's store-bound archive: it checks that
-        // record, then has no controller approval (before any preflight).
+        // Named, production consumes the tenant's store-bound archive, the
+        // verified create's writer apps and the administrator's stored
+        // approval: the inputs resolve, and then, with no qualification
+        // proof, preflight refuses; with every preflight proof, the absent
+        // production pin scope (ITEM-008) refuses. Before the claim.
+        let done = w
+            .work(&Proofs::default(), &arm, Some(&reader.id), ATTEMPT)
+            .unwrap()
+            .unwrap();
+        refused(&done, Outcome::Blocked, "qualification_missing");
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
-        assert_eq!(
-            done.error.as_ref().unwrap().status,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        refused(&done, Outcome::Blocked, "pin_scope_unproven");
         assert!(
             done.error
                 .as_ref()
@@ -833,11 +873,36 @@ mod tests {
                 .message
                 .ends_with("; nothing was claimed")
         );
-        let done = w
-            .work(&Proofs::default(), &arm, Some(&reader.id), ATTEMPT)
+        assert_eq!(
+            (arm.calls(), state(&w, &reader.id)),
+            (calls, before.clone())
+        );
+        // A restarted control plane (fresh store clients) rereads the same
+        // approval.
+        let restarted = || {
+            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                Ok(Box::new(arm.clone()))
+            };
+            work(
+                &Objects::new(w.memory.clone(), CONTROL),
+                &Operations::new(w.memory.clone(), PREFIX),
+                &full(),
+                &adapter,
+                Some(&reader.id),
+                ATTEMPT,
+                NOW,
+            )
             .unwrap()
-            .unwrap();
+            .unwrap()
+        };
+        refused(&restarted(), Outcome::Blocked, "pin_scope_unproven");
+        // Without the stored approval, nothing else stands in for it.
+        w.memory.delete(&reader.approval_object()).unwrap();
+        let done = restarted();
         refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        let error = done.error.as_ref().unwrap();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message.ends_with("; nothing was claimed"));
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
     }
 
@@ -891,12 +956,12 @@ mod tests {
         assert!(adapted.borrow().is_empty());
         assert!(log.borrow().is_empty());
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
-        // The exact record restored, production consumes it and stops at
-        // its first absent evidence, the approval.
+        // The exact record restored, production consumes it with the stored
+        // approval and stops at its first absent evidence, the pin scope.
         w.memory.delete(&name).unwrap();
         w.memory.put(&name, &bound, Cond::Create).unwrap();
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        refused(&done, Outcome::Blocked, "pin_scope_unproven");
     }
 
     #[test]
@@ -946,12 +1011,13 @@ mod tests {
         assert!(adapted.borrow().is_empty());
         assert!(log.borrow().is_empty());
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
-        // The exact link restored, production consumes the record and stops
-        // at its first absent evidence, the approval.
+        // The exact link restored, production consumes the record with the
+        // stored approval and stops at its first absent evidence, the pin
+        // scope.
         w.memory.delete(&name).unwrap();
         w.memory.put(&name, &linked, Cond::Create).unwrap();
         let done = w.attempt(&full(), &arm, Some(&reader.id));
-        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        refused(&done, Outcome::Blocked, "pin_scope_unproven");
     }
 
     /// The reader's control target is the tenant's record-bound control
@@ -990,10 +1056,10 @@ mod tests {
                 &adapted,
             );
             refused(&done, Outcome::Blocked, "reader_projection_mismatch");
-            // Production verifies the same record, then, with no approval,
-            // never interprets the unapproved profile.
+            // Production verifies the same record with the stored approval
+            // and refuses identically.
             let done = w.attempt(&full(), &arm, Some(&reader.id));
-            refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+            refused(&done, Outcome::Blocked, "reader_projection_mismatch");
             assert!(adapted.borrow().is_empty());
             assert!(log.borrow().is_empty());
             assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
@@ -1040,17 +1106,23 @@ mod tests {
             edit(&mut evidence);
             evidence
         };
+        let adapted = Adapted::default();
+        // No stored approval: nothing the trusted caller holds stands in.
+        let stored = w.memory.raw(&reader.approval_object()).unwrap();
+        w.memory.delete(&reader.approval_object()).unwrap();
+        let done = attempt(
+            &w,
+            (&full(), &without(|_| {})),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &adapted,
+        );
+        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        w.memory
+            .put(&reader.approval_object(), &stored, Cond::Create)
+            .unwrap();
         let cases: Vec<(&str, Proofs, Evidence)> = vec![
-            (
-                "reader_approval_unavailable",
-                full(),
-                without(|e| e.approval = None),
-            ),
-            (
-                "reader_anchor_unavailable",
-                full(),
-                without(|e| e.writer_apps.clear()),
-            ),
             ("qualification_missing", Proofs::default(), without(|_| {})),
             (
                 "quota_unproven",
@@ -1075,7 +1147,6 @@ mod tests {
                 without(|e| e.observe = None),
             ),
         ];
-        let adapted = Adapted::default();
         for (code, proofs, evidence) in cases {
             let done = attempt(
                 &w,
@@ -1093,51 +1164,47 @@ mod tests {
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
     }
 
+    /// The stored approval is the only approval: one that differs from the
+    /// resolved inputs, or is bound to another tenant, generation, create
+    /// or pair, or is malformed, refuses on the production and the
+    /// full-evidence path alike, before the claim, the adapter and ARM.
     #[test]
-    fn mismatched_evidence_refuses_before_the_claim_the_adapter_and_arm() {
+    fn a_stored_approval_that_differs_refuses_before_the_claim_on_every_path() {
         let (w, arm, reader) = setup();
         let (calls, before) = (arm.calls(), state(&w, &reader.id));
         let log = Log::default();
-        let with = |edit: fn(&mut Evidence)| {
-            let mut evidence = reader.evidence(observer(&arm, &log));
-            edit(&mut evidence);
-            evidence
-        };
-        let cases = [
-            (
-                "reader_profile_unapproved",
-                with(|e| e.approval.as_mut().unwrap().endpoint = "https://other.internal".into()),
-            ),
-            (
-                "reader_profile_unapproved",
-                with(|e| e.approval.as_mut().unwrap().reader_profile = sha256_hex(b"other")),
-            ),
-            (
-                "reader_profile_unapproved",
-                with(|e| e.approval.as_mut().unwrap().token_secret_ref = "other".into()),
-            ),
-            // The reader app named as a writer: refused, never targeted.
-            (
-                "reader_app_mismatch",
-                with(|e| e.writer_apps.push(reader_app().to_ascii_uppercase())),
-            ),
-            (
-                "reader_anchor_unavailable",
-                with(|e| e.writer_apps = vec!["not-an-arm-id".into()]),
-            ),
-            // Valid writer IDs that are not the tenant's anchored writers:
-            // refused before the claim, not stranded after it.
-            (
-                "reader_anchor_mismatch",
-                with(|e| e.writer_apps = vec![named("other-writer")]),
-            ),
-            (
-                "reader_anchor_mismatch",
-                with(|e| e.writer_apps.push(named("other-writer"))),
-            ),
-        ];
+        let evidence = reader.evidence(observer(&arm, &log));
         let adapted = Adapted::default();
-        for (code, evidence) in cases {
+        type Edit = fn(&mut Value);
+        let cases: [(&str, Edit); 9] = [
+            ("reader_profile_unapproved", |v| {
+                v["approval"]["endpoint"] = json!("https://other.internal")
+            }),
+            ("reader_profile_unapproved", |v| {
+                v["approval"]["token_secret_ref"] = json!("other")
+            }),
+            ("reader_approval_mismatch", |v| {
+                v["approval"]["reader_profile"] = json!(sha256_hex(b"other"))
+            }),
+            ("reader_approval_mismatch", |v| {
+                v["approval"]["tenant_id"] = json!("f".repeat(32))
+            }),
+            ("reader_approval_mismatch", |v| v["generation"] = json!(2)),
+            ("reader_approval_mismatch", |v| {
+                v["create_operation_id"] = json!("0".repeat(32))
+            }),
+            ("reader_approval_mismatch", |v| {
+                v["deployment_id"] = json!("other-ha")
+            }),
+            ("operation_state_invalid", |v| {
+                v["schema"] = json!("other/1")
+            }),
+            ("operation_state_invalid", |v| v["extra"] = json!(true)),
+        ];
+        for (code, edit) in cases {
+            let original = reader.tamper_approval(&w, edit);
+            let done = w.attempt(&full(), &arm, Some(&reader.id));
+            refused(&done, Outcome::Blocked, code);
             let done = attempt(
                 &w,
                 (&full(), &evidence),
@@ -1147,25 +1214,22 @@ mod tests {
                 &adapted,
             );
             refused(&done, Outcome::Blocked, code);
+            w.memory.delete(&reader.approval_object()).unwrap();
+            w.memory
+                .put(&reader.approval_object(), &original, Cond::Create)
+                .unwrap();
         }
         assert!(adapted.borrow().is_empty());
         assert!(log.borrow().is_empty());
         assert_eq!((arm.calls(), state(&w, &reader.id)), (calls, before));
-    }
-
-    #[test]
-    fn writer_anchors_compare_case_insensitively() {
-        let (w, arm, reader) = setup();
-        let log = Log::default();
-        let mut evidence = reader.evidence(observer(&arm, &log));
-        evidence.writer_apps = vec![writer("contoso").to_ascii_uppercase()];
+        // Restored, the same change applies on the full-evidence path.
         let done = attempt(
             &w,
             (&full(), &evidence),
             &arm,
             &reader.id,
             ATTEMPT,
-            &Adapted::default(),
+            &adapted,
         );
         assert_eq!(
             (done.outcome, done.error.map(|e| e.code)),
@@ -1173,6 +1237,31 @@ mod tests {
         );
     }
 
+    /// The writer apps compared with the plan are the verified create's,
+    /// never the caller's: valid writer IDs that are not the tenant's
+    /// anchored writers refuse before the claim, not stranded after it.
+    #[test]
+    fn only_the_verified_create_s_writer_apps_match_the_plan() {
+        let (w, _arm, reader) = setup();
+        let stored = archive_target::for_reader(&w.ops, &w.ops.load(&reader.id).unwrap().intent)
+            .unwrap()
+            .writer_apps;
+        assert_eq!(stored, vec![writer("contoso")]);
+        let loaded = w.ops.load(&reader.id).unwrap();
+        let check = |apps: &[String]| {
+            anchored(&w.ops, &w.objects, &loaded, apps, &reader_app(), ENDPOINT).map(|_| ())
+        };
+        check(&stored).unwrap();
+        // ARM IDs compare case-insensitively.
+        check(&[writer("contoso").to_ascii_uppercase()]).unwrap();
+        for apps in [
+            vec![named("other-writer")],
+            vec![writer("contoso"), named("other-writer")],
+            vec![writer("contoso"), reader_app()],
+        ] {
+            assert_eq!(check(&apps).unwrap_err().code, "reader_anchor_mismatch");
+        }
+    }
     #[test]
     fn an_eligible_create_observes_its_fleet_only_after_the_change() {
         let (w, arm, reader) = setup();
@@ -1577,7 +1666,7 @@ mod tests {
             .work(&full(), &arm, Some(&reader.id), ATTEMPT)
             .unwrap()
             .unwrap();
-        refused(&done, Outcome::Blocked, "reader_approval_unavailable");
+        refused(&done, Outcome::Blocked, "pin_scope_unproven");
         no_new_claim(&done);
         let mut evidence = reader.evidence(observer(&arm, &log));
         evidence.observe = None;
@@ -2042,8 +2131,6 @@ mod tests {
         let arm = FakeArm::default();
         let adapted = Adapted::default();
         let evidence = Evidence {
-            writer_apps: Vec::new(),
-            approval: None,
             scope: None,
             observe: None,
         };

@@ -1271,7 +1271,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | archive-target --deployment <id> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1300,6 +1300,12 @@ pub(super) enum Command {
     /// ([`super::archive_target::writer_secret`]); read-only, unaudited.
     ArchiveTarget {
         deployment: String,
+    },
+    /// The administrator's create-only approval of one exact reader input
+    /// pair for an HA deployment's linked create and generation
+    /// ([`super::archive_target::approve_readers`]); audited when new.
+    ApproveReaders {
+        request: Vec<u8>,
     },
     Act {
         operation: String,
@@ -1468,6 +1474,26 @@ pub(super) fn run(
         Command::ArchiveTarget { deployment } => Ok(json!({
             "archive_target": super::archive_target::writer_secret(&deployments.ops, &deployment)?
         })),
+        Command::ApproveReaders { request } => {
+            let (view, new) =
+                super::archive_target::approve_readers(&deployments.ops, &parse(&request)?)?;
+            if new {
+                audit_event(
+                    log,
+                    json!({
+                        "event": "tenant_deployment_readers_approved",
+                        "actor": CLI_ACTOR,
+                        "deployment_id": view["deployment_id"],
+                        "tenant_id": view["tenant_id"],
+                        "operation_id": view["operation_id"],
+                        "generation": view["generation"],
+                        "reader_profile": view["reader_profile"],
+                        "scaling_rule": view["scaling_rule"],
+                    }),
+                );
+            }
+            Ok(json!({"reader_approval": view}))
+        }
         Command::Act {
             operation,
             verb,
@@ -1523,7 +1549,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         "readers" => Some(Kind::SetReaders),
         "migrate" => Some(Kind::Migrate),
         "retire" => Some(Kind::Retire),
-        "status" | "archive-target" | "work" => None,
+        "status" | "archive-target" | "approve-readers" | "work" => None,
         other if Verb::parse(other).is_some() => None,
         _ => return Err(usage("the verb is not recognized")),
     };
@@ -1538,6 +1564,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         Some(_) => allowed.extend(["--request-file", "--tenant"]),
         None if verb == "status" => allowed.push("--operation"),
         None if verb == "archive-target" => allowed.push("--deployment"),
+        None if verb == "approve-readers" => allowed.push("--request-file"),
         None if verb == "work" => allowed.extend(["--operation", "--aca-job"]),
         None => allowed.extend(["--operation", "--request-file"]),
     }
@@ -1581,6 +1608,9 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         },
         None if verb == "archive-target" => Command::ArchiveTarget {
             deployment: utf8("--deployment", required("--deployment")?)?,
+        },
+        None if verb == "approve-readers" => Command::ApproveReaders {
+            request: read_request(&PathBuf::from(required("--request-file")?))?,
         },
         None if verb == "work" => Command::Work {
             operation: values
@@ -4218,6 +4248,124 @@ mod tests {
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
     }
+
+    /// The reader-approval producer: `approve-readers --request-file` stores
+    /// the administrator's approval create-only against the store-linked
+    /// deployment's create and generation, audits only a new record, replays
+    /// an identical one, refuses a different one and anything unbound, and
+    /// takes no operation, tenant or deployment flag.
+    #[test]
+    fn cli_approve_readers_binds_an_admin_approval_to_the_linked_deployment() {
+        use super::super::archive_target::tests::{DEPLOYMENT, linked, reader_approval};
+        let directory = tempfile::tempdir().unwrap();
+        let store = tenants::Store::load(directory.path()).unwrap();
+        let credentials = credentials::Store::load(directory.path()).unwrap();
+        let memory = Arc::new(Memory::default());
+        Objects::new(memory.clone(), CONTROL)
+            .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
+            .unwrap();
+        let deployments = Deployments::new(memory.clone(), CONTROL, PREFIX);
+        let log = audit::Log::open(directory.path()).unwrap();
+        let mut request = create_request("bound-key", "contoso");
+        request["request"]["archive_target"] = serde_json::to_value(linked(1)).unwrap();
+        let command = Command::Submit {
+            kind: Kind::Create,
+            tenant: None,
+            request: request.to_string().into_bytes(),
+        };
+        let created = run(&deployments, &store, Some(&log), command, NOW).unwrap();
+        let bound = created["operation"]["operation_id"].as_str().unwrap();
+        let tenant = created["operation"]["tenant_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let approval = |deployment: &str, generation: u64, edit: fn(&mut Value)| {
+            let mut value = json!({
+                "deployment_id": deployment,
+                "generation": generation,
+                "approval": serde_json::to_value(reader_approval(&tenant)).unwrap(),
+            });
+            edit(&mut value);
+            value.to_string().into_bytes()
+        };
+        let approve = |deployments: &Deployments, request: Vec<u8>| {
+            run(
+                deployments,
+                &store,
+                Some(&log),
+                Command::ApproveReaders { request },
+                NOW,
+            )
+        };
+        let events = || {
+            std::fs::read_to_string(directory.path().join("audit.jsonl"))
+                .unwrap()
+                .matches("tenant_deployment_readers_approved")
+                .count()
+        };
+        let view = approve(&deployments, approval(DEPLOYMENT, 1, |_| {})).unwrap();
+        let view = &view["reader_approval"];
+        assert_eq!(view["deployment_id"], DEPLOYMENT);
+        assert_eq!(view["tenant_id"], tenant.as_str());
+        assert_eq!(view["operation_id"], bound);
+        assert_eq!(view["generation"], 1);
+        assert_eq!(view["reader_profile"], "a".repeat(64));
+        assert_eq!(view["duplicate"], false);
+        assert_eq!(events(), 1);
+        // A restarted control plane replays the identical approval without
+        // a second audit entry, and refuses a different one.
+        let restarted = Deployments::new(memory.clone(), CONTROL, PREFIX);
+        let again = approve(&restarted, approval(DEPLOYMENT, 1, |_| {})).unwrap();
+        assert_eq!(again["reader_approval"]["duplicate"], true);
+        assert_eq!(events(), 1);
+        type Edit = fn(&mut Value);
+        let cases: [(&str, &str, u64, Edit); 6] = [
+            ("reader_approval_conflict", DEPLOYMENT, 1, |v| {
+                v["approval"]["endpoint"] = json!("https://other.internal")
+            }),
+            ("deployment_link_unbound", "other-ha", 1, |_| {}),
+            ("reader_approval_mismatch", DEPLOYMENT, 2, |_| {}),
+            ("reader_approval_mismatch", DEPLOYMENT, 1, |v| {
+                v["approval"]["tenant_id"] = json!("f".repeat(32))
+            }),
+            ("operation_request_invalid", DEPLOYMENT, 1, |v| {
+                v["approval"]["reader_profile"] = json!("not-a-digest")
+            }),
+            ("operation_request_invalid", DEPLOYMENT, 1, |v| {
+                v["operation_id"] = json!("0".repeat(32))
+            }),
+        ];
+        for (code, deployment, generation, edit) in cases {
+            let error = approve(&restarted, approval(deployment, generation, edit)).unwrap_err();
+            assert_eq!(error.code, code);
+        }
+        assert_eq!(events(), 1);
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        for refused in [
+            &["approve-readers"][..],
+            &[
+                "approve-readers",
+                "--request-file",
+                "x",
+                "--operation",
+                bound,
+            ],
+            &["approve-readers", "--request-file", "x", "--tenant", "t"],
+            &[
+                "approve-readers",
+                "--request-file",
+                "x",
+                "--deployment",
+                DEPLOYMENT,
+            ],
+            &["approve-readers", "--request-file", "x", "--aca-job", JOB],
+        ] {
+            let error = tenant_deployment_command(&args(refused)).unwrap_err();
+            assert!(error.starts_with("invalid_arguments"), "{error}");
+        }
+        assert!(USAGE.contains("| approve-readers --request-file <file> |"));
+    }
+
     #[test]
     fn cli_refuses_literal_arguments_and_unknown_verbs() {
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
