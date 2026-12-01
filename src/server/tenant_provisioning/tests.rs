@@ -1712,6 +1712,57 @@ mod epic_004 {
         Driver::new(&w.ops, arm, intent, "worker-a", None, 3).unwrap()
     }
 
+    #[test]
+    fn a_bound_seed_key_name_is_not_materialization_or_provenance_proof() {
+        let w = world();
+        let intent = reserved(&w);
+        let reference = aca::seed_key_reference(&intent.operation_id).unwrap();
+        let mut document: Value = serde_json::from_slice(PROFILE).unwrap();
+        document["seed_configuration"] = json!({
+            "dimensions":3, "encryption":{"mode":"secret_reference","secretRef":reference}
+        });
+        let container =
+            &mut document["resources"][0]["body"]["properties"]["template"]["containers"][0];
+        container["command"] = json!(["/usr/local/bin/vlite-server"]);
+        container["args"] = json!([
+            "/data/vectors.vlite",
+            "--serve-mode",
+            "writer",
+            "--bind",
+            "0.0.0.0:8080",
+            "--allow-remote",
+            "--gateway-trust-file",
+            "/run/vlite/trust.json",
+            "--durability",
+            "full",
+            "--authority-target-file",
+            "/run/vlite/archive-target.json",
+            "--archive-policy-file",
+            "/run/vlite/archive-policy.json"
+        ]);
+        container["env"] = json!([{
+            "name":"VLITE_ENCRYPTION_KEY_HEX", "secretRef":reference.split('@').next().unwrap()
+        }]);
+        let profile = aca::preflight(
+            Profile::parse(&serde_json::to_vec(&document).unwrap()).unwrap(),
+            Some(&Qualification::for_test()),
+            Some(&QuotaProof::for_test(PEAK)),
+            Some(&BudgetApproval::for_test()),
+        )
+        .unwrap();
+        let arm = MockArm::default();
+        let d = driver(&w, &arm, &intent);
+        let before = w.ops.journal(&intent.operation_id).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                d.provision(&w.objects, &profile).unwrap_err().code,
+                "seed_key_provenance_unproven"
+            );
+            assert!(arm.calls().is_empty());
+            assert_eq!(w.ops.journal(&intent.operation_id).unwrap(), before);
+        }
+    }
+
     fn steps(w: &World, intent: &Intent) -> Vec<(String, String, StepOutcome)> {
         w.ops
             .journal(&intent.operation_id)

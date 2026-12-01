@@ -660,6 +660,7 @@ impl Operations {
         {
             aca::Profile::validate_submission(
                 payload,
+                &operation_id,
                 supplied[writer_profile].as_slice(),
                 supplied[initialization].as_slice(),
             )?;
