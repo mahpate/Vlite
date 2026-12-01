@@ -493,6 +493,119 @@ function Read-VLiteMeasGatewayBaseline([hashtable]$Config, [string]$Subscription
     return @{ Resources = $resources; Assignments = $assignments }
 }
 
+# Existing-group environment: a run-owned workspace and an environment created through an owner-only
+# body file so the workspace key never reaches argv. The file is removed whether or not the PUT succeeds.
+function New-VLiteMeasGatewayEnvironment([hashtable]$Config, [string]$Subscription, [string]$BodyFile, [hashtable]$StepArgs) {
+    $groupBase = "/subscriptions/$Subscription/resourceGroups/$($Config.ResourceGroup)/providers"
+    $environmentId = "$groupBase/Microsoft.App/managedEnvironments/$($Config.Environment)"
+    $workspaceId = "$groupBase/Microsoft.OperationalInsights/workspaces/$($Config.Workspace)"
+    $workspace = Invoke-VLiteMeasAz $StepArgs.CreateWorkspace
+    if ($workspace -isnot [Collections.IDictionary] -or $workspace.id -isnot [string] -or $workspace.id -ine $workspaceId -or
+        $workspace.customerId -isnot [string] -or
+        $workspace.customerId -cnotmatch '\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z' -or
+        $workspace.provisioningState -cne 'Succeeded') {
+        throw 'The run workspace is not the provisioned run-owned workspace; refusing.'
+    }
+    $keys = Invoke-VLiteMeasAz $StepArgs.WorkspaceKeys
+    if ($keys -isnot [Collections.IDictionary] -or $keys.primarySharedKey -isnot [string] -or -not $keys.primarySharedKey) {
+        throw 'The run workspace returned no primary shared key; refusing.'
+    }
+    $created = $false
+    try {
+        Set-VLiteMeasPrivate $BodyFile (ConvertTo-VLiteMeasJson (New-VLiteMeasGatewayEnvironmentBody $Config $workspace.customerId $keys.primarySharedKey))
+        $created = $true
+        $put = Invoke-VLiteMeasAz $StepArgs.CreateEnvironmentRest
+    } finally {
+        if ($created) { Remove-Item -LiteralPath $BodyFile -Force }
+    }
+    if ($put -isnot [Collections.IDictionary] -or $put.id -isnot [string] -or $put.id -ine $environmentId) {
+        throw 'The environment PUT returned a foreign resource; refusing.'
+    }
+    $deadline = (Get-VLiteMeasUnixMs) + 900000
+    while ($true) {
+        $shown = Invoke-VLiteMeasAz $StepArgs.ShowEnvironment
+        if ($shown -isnot [Collections.IDictionary] -or $shown.id -isnot [string] -or $shown.id -ine $environmentId) {
+            throw 'The environment show returned a foreign resource; refusing.'
+        }
+        if ([string]$shown.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -cne $workspace.customerId) {
+            throw 'The environment is not bound to the run workspace; refusing.'
+        }
+        $state = $shown.properties.provisioningState
+        if ($state -isnot [string] -or -not $state) { throw 'The environment returned no provisioning state; refusing.' }
+        if ($state -cin @('Failed', 'Canceled', 'UpgradeFailed', 'ScheduledForDelete')) { throw 'The run environment did not provision.' }
+        if ($state -ceq 'Succeeded') { return $shown }
+        if ((Get-VLiteMeasUnixMs) -ge $deadline) { throw 'Timed out waiting for the run environment to provision.' }
+        Start-Sleep -Seconds 10
+    }
+}
+
+function Read-VLiteMeasGatewayRunGrants($Listed, [Collections.Generic.HashSet[string]]$Principals,
+    [Collections.Generic.HashSet[string]]$Baseline) {
+    if ($Listed -isnot [array]) { throw 'Existing-group role assignment listing is not a list; refusing to match principals.' }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $grants = [Collections.Generic.List[string]]::new()
+    foreach ($item in $Listed) {
+        if ($item -isnot [Collections.IDictionary] -or $item.id -isnot [string] -or $item.id -cnotmatch '\A/[^/\s]' -or
+            $item.principalId -isnot [string] -or -not $item.principalId -or -not $seen.Add($item.id)) {
+            throw 'Existing-group role assignment listing has a grant without a verifiable ID or principal; refusing.'
+        }
+        if ($Principals.Contains($item.principalId) -and -not $Baseline.Contains($item.id)) { $grants.Add($item.id) }
+    }
+    return ,$grants
+}
+
+# Existing-group cleanup: deletes only this run's grants (non-baseline grants held by run principals) and this
+# run's named resources, never a baseline or foreign one, then waits until the group matches its baseline.
+function Remove-VLiteMeasGatewayRunResources([hashtable]$Config, [string]$Subscription, [hashtable]$Baseline,
+    [string[]]$PrincipalIds, [hashtable]$StepArgs) {
+    $principals = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($principal in @($PrincipalIds)) {
+        if ($principal -isnot [string] -or -not $principal) { throw 'A run principal ID is missing; refusing to match grants.' }
+        $null = $principals.Add($principal)
+    }
+    $runIds = @(Get-VLiteMeasGatewayRunResourceIds $Config $Subscription)
+    $runSet = [Collections.Generic.HashSet[string]]::new([string[]]$runIds, [StringComparer]::OrdinalIgnoreCase)
+    $workspaceId = $runIds | Where-Object { $_ -clike '*/Microsoft.OperationalInsights/workspaces/*' }
+    function ReadResources {
+        $listed = Read-VLiteMeasGatewayIdSet (Invoke-VLiteMeasAz $StepArgs.ListResources) 'resource'
+        foreach ($id in $Baseline.Resources) {
+            if (-not $listed.Contains($id)) { throw 'A baseline resource is missing from the shared group; refusing cleanup.' }
+        }
+        return ,$listed
+    }
+    $grants = Read-VLiteMeasGatewayRunGrants (Invoke-VLiteMeasAz $StepArgs.ListAssignments) $principals $Baseline.Assignments
+    $listed = ReadResources
+    $failed = 0
+    foreach ($grant in $grants) {
+        try { $null = Invoke-VLiteMeasAz @($StepArgs.DeleteAssignment | ForEach-Object { if ($_ -ceq '<assignment-id>') { $grant } else { $_ } }) }
+        catch { $failed++ }
+    }
+    foreach ($id in $runIds) {
+        if (-not $listed.Contains($id)) { continue }
+        $arguments = if ($id -ceq $workspaceId) { $StepArgs.DeleteWorkspace }
+        else { @($StepArgs.DeleteResource | ForEach-Object { if ($_ -ceq '<resource-id>') { $id } else { $_ } }) }
+        try { $null = Invoke-VLiteMeasAz $arguments } catch { $failed++ }
+    }
+    if ($failed) { throw "$failed run-owned grant(s) or resource(s) could not be deleted; refusing to report a restored baseline." }
+    $deadline = (Get-VLiteMeasUnixMs) + 900000
+    while ($true) {
+        $listed = ReadResources
+        $remaining = @($runIds | Where-Object { $listed.Contains($_) })
+        $grantsLeft = Read-VLiteMeasGatewayRunGrants (Invoke-VLiteMeasAz $StepArgs.ListAssignments) $principals $Baseline.Assignments
+        if (-not $remaining -and $grantsLeft.Count -eq 0) {
+            $managed = Invoke-VLiteMeasAz $StepArgs.CheckManagedGroup
+            if ($managed -isnot [bool]) { throw 'Group existence check did not return a boolean.' }
+            if (-not $managed) {
+                $foreign = @($listed | Where-Object { -not $Baseline.Resources.Contains($_) -and -not $runSet.Contains($_) })
+                if ($foreign) { throw "$($foreign.Count) resource(s) not created by this run appeared in the shared group; left in place." }
+                return
+            }
+        }
+        if ((Get-VLiteMeasUnixMs) -ge $deadline) { throw 'Timed out waiting for the shared group to return to its baseline.' }
+        Start-Sleep -Seconds 5
+    }
+}
+
 # ---- Mockable host boundaries (tests replace these; none run in -Plan). ----
 
 function Get-VLiteMeasUnixMs { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }

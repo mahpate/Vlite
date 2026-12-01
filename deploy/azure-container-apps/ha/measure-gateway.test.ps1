@@ -600,6 +600,209 @@ try {
     Assert-PreRefusal 'managed infrastructure group already exists' { $script:Pre.Managed = $true }
     Assert-PreRefusal 'did not return a boolean' { $script:Pre.Managed = $null }
     Assert (-not (Get-Command Read-VLiteMeasGatewayBaseline).Parameters.ContainsKey('Plan')) 'Preflight has no mutating mode'
+
+    # ---- Existing-group environment: tagged workspace, private body file, bounded provisioning poll. ----
+    $wsId = "$rgBase/Microsoft.OperationalInsights/workspaces/vlite-meas-t26-law"
+    $envId = "$rgBase/Microsoft.App/managedEnvironments/vlite-meas-t26-env"
+    $customer = '11111111-2222-3333-4444-555555555555'
+    $lawKey = 'SECRET-LAWKEY/abc=='
+    $bodyDir = Join-Path $scratch 'env-body'
+    $null = New-Item -ItemType Directory -Path $bodyDir
+    $bodyFile = Join-Path $bodyDir 'env-body.json'
+    $envArgs = @{ CreateWorkspace = @('monitor', 'log-analytics', 'workspace', 'create', '--workspace-name', 'vlite-meas-t26-law')
+        WorkspaceKeys = @('monitor', 'log-analytics', 'workspace', 'get-shared-keys', '--workspace-name', 'vlite-meas-t26-law')
+        CreateEnvironmentRest = @('rest', '--method', 'put', '--uri', "https://management.azure.com$envId", '--body', "@$bodyFile")
+        ShowEnvironment = @('containerapp', 'env', 'show', '--name', 'vlite-meas-t26-env') }
+    function Invoke-VLiteMeasAz {
+        param([string[]]$Arguments, [switch]$Raw)
+        $line = $Arguments -join ' '
+        $script:EnvCalls.Add($line)
+        $e = $script:Env
+        if ($line -clike 'monitor log-analytics workspace create *') { return ,$e.Workspace }
+        if ($line -clike 'monitor log-analytics workspace get-shared-keys *') { return $e.Keys }
+        if ($line -clike 'rest --method put *') {
+            $file = $Arguments[[array]::IndexOf($Arguments, '--body') + 1].Substring(1)
+            $e.BodySeen = [IO.File]::ReadAllText($file) | ConvertFrom-Json -AsHashtable
+            if (-not $IsWindows) { $e.BodyMode = [string][IO.File]::GetUnixFileMode($file) }
+            if ($e.PutFails) { throw 'Azure CLI measurement command failed; diagnostics withheld.' }
+            return $e.Put
+        }
+        if ($line -clike 'containerapp env show *') {
+            $state = if ($e.States.Count -gt 1) { $e.States[0]; $e.States.RemoveAt(0) } else { $e.States[0] }
+            return @{ id = $e.ShownId; properties = @{ provisioningState = $state; defaultDomain = 'happy.westus2.azurecontainerapps.io'
+                    appLogsConfiguration = @{ logAnalyticsConfiguration = @{ customerId = $e.ShownCustomer } } } }
+        }
+        throw "Unexpected environment call: $line"
+    }
+    function Reset-Env {
+        $script:Now = 1800000000000L
+        $script:EnvCalls = [Collections.Generic.List[string]]::new()
+        Remove-Item -LiteralPath $bodyFile -Force -ErrorAction SilentlyContinue
+        $script:Env = @{ Workspace = @{ id = $wsId; customerId = $customer; provisioningState = 'Succeeded' }
+            Keys = @{ primarySharedKey = $lawKey; secondarySharedKey = 'SECRET-SECOND' }
+            Put = @{ id = $envId; properties = @{ provisioningState = 'Waiting' } }; PutFails = $false
+            States = [Collections.Generic.List[string]]@('InitializationInProgress', 'InfrastructureSetupInProgress', 'Succeeded')
+            ShownId = $envId; ShownCustomer = $customer; BodySeen = $null; BodyMode = $null }
+    }
+    function New-Env { New-VLiteMeasGatewayEnvironment $existing $subscription $bodyFile $envArgs }
+    function Assert-EnvRefusal([string]$Pattern, [scriptblock]$Setup) {
+        Reset-Env; & $Setup
+        Assert-Throws { New-Env } $Pattern
+        Assert (-not (Test-Path -LiteralPath $bodyFile)) "Body file is removed after refusal /$Pattern/"
+        Assert (-not (($script:EnvCalls -join '|').Contains($lawKey))) 'Workspace key never reaches argv'
+    }
+
+    Reset-Env
+    $environment = New-Env
+    Assert ([string]$environment.id -ceq $envId -and $environment.properties.provisioningState -ceq 'Succeeded') 'Environment helper returns the provisioned environment'
+    Assert (($script:EnvCalls | ForEach-Object { ($_ -split ' ')[0..3] -join ' ' }) -join '|' -ceq
+        ('monitor log-analytics workspace create|monitor log-analytics workspace get-shared-keys|rest --method put --uri|' +
+        'containerapp env show --name|containerapp env show --name|containerapp env show --name')) "Environment call order: $($script:EnvCalls -join '|')"
+    Assert ($script:Env.BodySeen.properties.appLogsConfiguration.logAnalyticsConfiguration.sharedKey -ceq $lawKey -and
+        $script:Env.BodySeen.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -ceq $customer) 'PUT body carries the run workspace and key'
+    Assert ($script:Env.BodySeen.tags.vliteMeasurement -ceq 't26' -and $script:Env.BodySeen.tags.vliteMeasurementOwner -ceq 'ha-harness') 'PUT body is run-tagged'
+    Assert ($IsWindows -or $script:Env.BodyMode -ceq 'UserRead, UserWrite') "Body file is owner-only: $($script:Env.BodyMode)"
+    Assert (-not (Test-Path -LiteralPath $bodyFile)) 'Body file is removed after success'
+    Assert (-not (($script:EnvCalls -join '|').Contains($lawKey))) 'Workspace key never reaches argv'
+    Assert ($script:Now -eq 1800000020000L) "Provisioning poll sleeps between states: $script:Now"
+    Assert (-not ((ConvertTo-Json $environment -Depth 10).Contains($lawKey))) 'Returned environment does not carry the key'
+
+    Assert-EnvRefusal 'workspace' { $script:Env.Workspace = @{ id = $wsId; provisioningState = 'Succeeded' } }
+    Assert (-not ($script:EnvCalls | Where-Object { $_ -clike 'rest *' -or $_ -clike '*get-shared-keys*' })) 'Workspace refusal stops before keys and PUT'
+    Assert-EnvRefusal 'workspace' { $script:Env.Workspace.customerId = 'not-a-guid' }
+    Assert-EnvRefusal 'workspace' { $script:Env.Workspace.id = "$rgBase/Microsoft.OperationalInsights/workspaces/workspace-vlitehatest202611267IQS" }
+    Assert-EnvRefusal 'workspace' { $script:Env.Workspace.provisioningState = 'Creating' }
+    Assert-EnvRefusal 'workspace' { $script:Env.Workspace = @($script:Env.Workspace) }
+    Assert-EnvRefusal 'shared key' { $script:Env.Keys = @{ secondarySharedKey = 'SECRET-SECOND' } }
+    Assert-EnvRefusal 'shared key' { $script:Env.Keys.primarySharedKey = '' }
+    Assert (-not ($script:EnvCalls | Where-Object { $_ -clike 'rest *' })) 'Key refusal stops before PUT'
+    Assert-EnvRefusal 'command failed' { $script:Env.PutFails = $true }
+    Assert ($script:Env.BodySeen) 'Failed PUT still saw the body before removal'
+    Assert-EnvRefusal 'foreign' { $script:Env.Put.id = "$rgBase/Microsoft.App/managedEnvironments/vlite-ha-test-env-20261126" }
+    Assert (-not ($script:EnvCalls | Where-Object { $_ -clike 'containerapp env show *' })) 'Foreign PUT result stops before polling'
+    foreach ($terminal in 'Failed', 'Canceled', 'UpgradeFailed', 'ScheduledForDelete') {
+        Assert-EnvRefusal 'did not provision' { $script:Env.States = [Collections.Generic.List[string]]@('Waiting', $terminal) }
+    }
+    Assert-EnvRefusal 'provisioning state' { $script:Env.States = [Collections.Generic.List[string]]@('') }
+    Assert-EnvRefusal 'foreign' { $script:Env.ShownId = "$rgBase/Microsoft.App/managedEnvironments/other" }
+    Assert-EnvRefusal 'workspace' { $script:Env.ShownCustomer = '99999999-2222-3333-4444-555555555555' }
+    Assert-EnvRefusal 'Timed out' { $script:Env.States = [Collections.Generic.List[string]]@('InfrastructureSetupInProgress') }
+    Assert ($script:Now -ge 1800000900000L -and $script:Now -le 1800000910000L) "Provisioning poll is bounded at 900 s: $script:Now"
+    Reset-Env
+    Set-Content -LiteralPath $bodyFile -Value 'foreign'
+    Assert-Throws { New-Env } '.'
+    Assert ((Get-Content -LiteralPath $bodyFile -Raw).Trim() -ceq 'foreign') 'A preexisting body file is neither overwritten nor removed'
+    Assert (-not ($script:EnvCalls | Where-Object { $_ -clike 'rest *' })) 'Preexisting body file stops before PUT'
+    Remove-Item -LiteralPath $bodyFile -Force
+
+    # ---- Existing-group cleanup: delete only this run's grants and resources, then prove the baseline. ----
+    $grantScopes = @("$rgBase/Microsoft.ContainerRegistry/registries/vlitemeast26", "$rgBase/Microsoft.Storage/storageAccounts/vlitemeast26")
+    $principalIds = @('p-driver', 'p-gateway', 'p-writer')
+    $baselineGrant = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/0f0f"
+    $cleanArgs = @{ ListResources = $preArgs.ListResources; ListAssignments = $preArgs.ListAssignments
+        CheckManagedGroup = $preArgs.CheckManagedGroup
+        DeleteAssignment = @('role', 'assignment', 'delete', '--ids', '<assignment-id>')
+        DeleteResource = @('resource', 'delete', '--ids', '<resource-id>')
+        DeleteWorkspace = @('monitor', 'log-analytics', 'workspace', 'delete', '--workspace-name', 'vlite-meas-t26-law', '--force', '--yes') }
+    function Invoke-VLiteMeasAz {
+        param([string[]]$Arguments, [switch]$Raw)
+        $line = $Arguments -join ' '
+        $script:CleanCalls.Add($line)
+        $g = $script:Rg
+        if ($line -clike 'resource list *') {
+            if ($null -ne $g.ResourceListing) { return ,$g.ResourceListing }
+            return ,@($g.Resources | ForEach-Object { @{ id = $_ } })
+        }
+        if ($line -clike 'role assignment list *') { return ,@($g.Assignments | ForEach-Object { $_ }) }
+        if ($line -clike 'group exists --name ME_*') {
+            if ($g.ManagedPolls -gt 0) { $g.ManagedPolls--; return $true }
+            return $false
+        }
+        if ($line -clike 'role assignment delete --ids *') {
+            $id = $Arguments[4]
+            if ($g.FailDelete -contains $id) { throw 'Azure CLI measurement command failed; diagnostics withheld.' }
+            $g.Assignments = @($g.Assignments | Where-Object { $_.id -ine $id })
+            return
+        }
+        if ($line -clike 'resource delete --ids *') {
+            $id = $Arguments[3]
+            if ($g.FailDelete -contains $id) { throw 'Azure CLI measurement command failed; diagnostics withheld.' }
+            if ($g.Sticky -notcontains $id) { $g.Resources = @($g.Resources | Where-Object { $_ -ine $id }) }
+            return
+        }
+        if ($line -clike 'monitor log-analytics workspace delete *') { $g.Resources = @($g.Resources | Where-Object { $_ -ine $wsId }); return }
+        throw "Unexpected cleanup call: $line"
+    }
+    function Reset-Rg {
+        $script:Now = 1800000000000L
+        $script:CleanCalls = [Collections.Generic.List[string]]::new()
+        $grants = [Collections.Generic.List[object]]::new()
+        $grants.Add(@{ id = $baselineGrant; principalId = 'p-driver' })
+        foreach ($principal in $principalIds) {
+            foreach ($scope in $grantScopes) {
+                $grants.Add(@{ id = "$scope/providers/Microsoft.Authorization/roleAssignments/$principal-$($scope.Split('/')[-2])"; principalId = $principal })
+            }
+        }
+        $grants.Add(@{ id = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/stranger"; principalId = 'p-stranger' })
+        $script:Rg = @{ Resources = @($originals + $runIds); Assignments = $grants.ToArray(); ManagedPolls = 1
+            FailDelete = @(); Sticky = @(); ResourceListing = $null }
+        $script:CleanBaseline = @{ Resources = [Collections.Generic.HashSet[string]]::new([string[]]$originals, [StringComparer]::OrdinalIgnoreCase)
+            Assignments = [Collections.Generic.HashSet[string]]::new([string[]]@($baselineGrant), [StringComparer]::OrdinalIgnoreCase) }
+    }
+    function Remove-Run { Remove-VLiteMeasGatewayRunResources $existing $subscription $script:CleanBaseline $principalIds $cleanArgs }
+    function Get-Deletes { @($script:CleanCalls | Where-Object { $_ -clike '* delete *' }) }
+
+    Reset-Rg
+    Remove-Run
+    $deletes = Get-Deletes
+    $grantDeletes = @($deletes | Where-Object { $_ -clike 'role assignment delete *' })
+    Assert ($grantDeletes.Count -eq 6) "Cleanup deletes the run's six grants: $($grantDeletes -join '|')"
+    Assert (-not ($deletes | Where-Object { $_.Contains($baselineGrant) })) 'Cleanup never deletes a baseline grant, even one held by a run principal'
+    Assert (-not ($deletes | Where-Object { $_.Contains('stranger') })) 'Cleanup never deletes a grant held by a foreign principal'
+    Assert ([array]::IndexOf(@($deletes), $grantDeletes[-1]) -eq 5) 'Grants are deleted before resources'
+    $resourceDeletes = @($deletes | Where-Object { $_ -cnotlike 'role assignment delete *' })
+    $expectedDeletes = @($runIds | ForEach-Object { if ($_ -ceq $wsId) { $cleanArgs.DeleteWorkspace -join ' ' } else { "resource delete --ids $_" } })
+    Assert (($resourceDeletes -join '|') -ceq ($expectedDeletes -join '|')) "Run resources are deleted in dependency order: $($resourceDeletes -join '|')"
+    Assert (-not ($deletes | Where-Object { $_ -ceq "resource delete --ids $wsId" })) 'The workspace is force-deleted, never soft-deleted through ARM'
+    Assert (-not ($deletes | Where-Object { $line = $_; $originals | Where-Object { $line.Contains($_) } })) 'Cleanup never deletes an original resource'
+    Assert ((@($script:Rg.Resources) -join '|') -ceq ($originals -join '|')) 'The shared group is restored to its baseline'
+    Assert (@($script:Rg.Assignments).Count -eq 2) 'Only the baseline and foreign grants remain'
+    Assert ($script:Rg.ManagedPolls -eq 0 -and $script:Now -gt 1800000000000L) 'Cleanup waits until the managed group is gone'
+
+    Reset-Rg
+    $script:Rg.Resources = @($originals + @($runIds | Where-Object { $_ -clike '*/registries/*' -or $_ -clike '*/userAssignedIdentities/vlite-meas-t26-gw*' }))
+    $script:Rg.Assignments = @($script:Rg.Assignments | Where-Object { $_.principalId -cnotin @('p-driver', 'p-writer') -or $_.id -ceq $baselineGrant })
+    $script:Rg.ManagedPolls = 0
+    Remove-Run
+    $gatewayGrantDeletes = @($grantScopes | ForEach-Object { "role assignment delete --ids $_/providers/Microsoft.Authorization/roleAssignments/p-gateway-$($_.Split('/')[-2])" })
+    Assert ((@(Get-Deletes) -join '|') -ceq (($gatewayGrantDeletes + @($runIds | Where-Object { $_ -clike '*/userAssignedIdentities/vlite-meas-t26-gw*' -or $_ -clike '*/registries/*' } |
+                    ForEach-Object { "resource delete --ids $_" })) -join '|')) "A partial run deletes only what exists: $((Get-Deletes) -join '|')"
+    Assert ((@($script:Rg.Resources) -join '|') -ceq ($originals -join '|')) 'A partial run restores the baseline'
+
+    function Assert-CleanRefusal([string]$Pattern, [scriptblock]$Setup) {
+        Reset-Rg; & $Setup
+        Assert-Throws { Remove-Run } $Pattern
+        Assert (-not (Get-Deletes | Where-Object { $line = $_; $originals | Where-Object { $line.Contains($_) } })) "Refusal /$Pattern/ never deletes an original"
+    }
+    $foreignId = "$rgBase/Microsoft.Storage/storageAccounts/someoneelse"
+    Assert-CleanRefusal 'not created by this run' { $script:Rg.Resources += $foreignId }
+    Assert (-not (Get-Deletes | Where-Object { $_.Contains('someoneelse') })) 'A foreign resource is never deleted'
+    Assert ((@($script:Rg.Resources) -join '|') -ceq (($originals + $foreignId) -join '|')) 'Run resources are still removed beside a foreign resource'
+    Assert-CleanRefusal 'baseline resource is missing' { $script:Rg.Resources = @($script:Rg.Resources | Where-Object { $_ -cne $originals[3] }) }
+    Assert-CleanRefusal 'could not be deleted' { $script:Rg.FailDelete = @($envId) }
+    Assert ((Get-Deletes | Where-Object { $_ -clike '*/registries/vlitemeast26' }).Count -eq 1) 'One failed delete does not stop deleting the rest'
+    Assert (-not ($script:CleanCalls | Select-Object -Skip 1 | Where-Object { $_ -clike 'group exists *' })) 'A failed delete is reported without waiting'
+    Assert-CleanRefusal 'could not be deleted' { $script:Rg.FailDelete = @($script:Rg.Assignments[1].id) }
+    Assert-CleanRefusal 'Timed out' { $script:Rg.Sticky = @($runIds[0]) }
+    Assert ($script:Now -ge 1800000900000L -and $script:Now -le 1800000915000L) "Baseline poll is bounded at 900 s: $script:Now"
+    Assert-CleanRefusal 'Timed out' { $script:Rg.ManagedPolls = 1000 }
+    Assert-CleanRefusal 'resource listing is not a list' { $script:Rg.ResourceListing = @{ id = $originals[0] } }
+    Assert (-not (Get-Deletes)) 'An unverifiable listing stops before any delete'
+    Assert-CleanRefusal 'principal' { $script:Rg.Assignments = @($script:Rg.Assignments) + @(@{ id = "$($grantScopes[0])/providers/Microsoft.Authorization/roleAssignments/odd" }) }
+    Assert (-not (Get-Deletes)) 'An unverifiable grant stops before any delete'
+    Reset-Rg
+    Assert-Throws { Remove-VLiteMeasGatewayRunResources $existing $subscription $script:CleanBaseline @('p-driver', '') $cleanArgs } 'principal'
+    Assert (-not (Get-Deletes)) 'An empty principal never matches grants'
     Set-Item function:Invoke-VLiteMeasAz $saved
     Set-Item function:Invoke-VLiteMeasLocal $savedLocal
 
