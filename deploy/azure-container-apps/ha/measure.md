@@ -322,8 +322,10 @@ MEAS-004 also accepts an opt-in `-GatewayTrial scale -GatewayScaleThreshold
 <10|25|50|100>`. It renders the gateway with min 2/max 4 replicas and one HTTP
 concurrency rule, plans runtime `max_replicas` 4, labels the driver `scale`, and
 lists every app's replicas at each 10-second driver poll into
-`MEAS-004-replicas.json`. The default (or `-GatewayTrial fixed-two`) plan is
-unchanged. The mode is tested offline only; it has no live run, it keeps
+`MEAS-004-replicas.json`, counting replicas that are still provisioning or
+terminating as settling. The default (or `-GatewayTrial fixed-two`) plan is
+unchanged. Its one live run, `m4sc01`, failed without scale evidence (see
+below); the settling handling is tested offline only. The mode keeps
 `scale_out` unknown and `replica_seconds` null, and the pilot profile's four
 in-flight requests cannot trigger any allowed threshold. See
 [`measure-gateway-contract.md`](measure-gateway-contract.md).
@@ -481,8 +483,11 @@ cause has not been ruled out. When a gateway read fails, `summary.json` now also
 `failureDiagnostic` with the same static codes as MEAS-006 (`category`,
 `reason`, `jobExitCode`, `consoleEvidence`, `logAnalyticsEvidence` and
 `logAnalyticsAttempts`). It is null on success and never holds native error
-text, log lines or identifiers. These codes help an operator with diagnosis
-only and are not measurement results.
+text, log lines or identifiers. A malformed replica inventory uses the same
+shape with category `Inventory`, one reason of `NotList`, `Identity`,
+`ContainerCount`, `ContainerIdentity` or `RestartCount`, and no job or log
+evidence. These codes help an operator with diagnosis only and are not
+measurement results.
 
 The following are unverified until a live run:
 
@@ -582,7 +587,7 @@ recorded:
   48 minutes.
 
 An independent read-only check from a separate Azure CLI then found exactly
-the seven original resources, no `ME_` group, no resource or group tagged
+the seven original resources, no run-owned `ME_` group, no resource or group tagged
 `vliteMeasurement=m4eg01`, and no role assignment at or under the group scope.
 This is the first live MEAS-004 run whose own cleanup reached a verified
 state; `m4log72` and `m4fix24b` both stopped at `WaitDeleted`.
@@ -593,6 +598,38 @@ unknown and `replica_seconds` is null, and fixed-two runs do not satisfy the
 scale requirement. The result shows that the existing-group ownership and
 cleanup path worked once against Azure. It does not qualify serving, SLOs,
 scale-out, clocks or any gate.
+
+Scale pilot `m4sc01` (2026-12-01, 18:59:56Z to 20:00:53Z) was the first live
+`-GatewayTrial scale -GatewayScaleThreshold 10` run, with profile `full`, from
+clean `96f94386ee03a56067c3b7e23013a37c81d855c6` in the same existing group.
+The command exited 1. `summary.json` (sha256
+`f9c6f8a37c1ca4dd1f3c817f573f269ad1f3c76adbd380c536ace3b94287220a`) recorded:
+
+- `status: Failed`, `failedStep: PollDriver`, `failureReason: Inventory`,
+  `failureDiagnostic: null`, `evidence: []` and `driverStatus: null`.
+- Fixture `5c11ba453d4f5e9d769f5f35a75eb8a44af9aed146a79bc4c5e37d9f70a0cbb9`,
+  removed after distribution. Publish execution
+  `vlite-meas-m4sc01-pub-dif74kl` ran; the driver execution was
+  `vlite-meas-m4sc01-drv-zu5yq61`.
+- A before-inventory of two gateway replicas and one writer replica, all with
+  zero restarts. No after-inventory, load file or `MEAS-004-replicas.json`.
+- `cleanupStatus: Restored`.
+
+So a during-run replica listing failed the then-strict validation, and the
+harness stopped without writing the samples it had collected. The listing
+itself was not recorded. The most likely cause, an inference only, is a
+gateway replica that was still provisioning or terminating while the rule
+scaled: ARM marks replica containers and restart counts optional. The harness
+now counts such replicas as settling during the run (see
+[`measure-gateway-contract.md`](measure-gateway-contract.md)) and records a
+static `Inventory` reason for any other malformed listing; both are tested
+offline. Whether the rule actually scaled out is unknown.
+
+An independent read-only check after the run found exactly the seven original
+resources, only the baseline `ME_` group, no resource or group tagged
+`vliteMeasurement=m4sc01` and no role assignment at or under the group scope.
+The run shows the scale-mode cleanup path restored the group once. It produced
+no scale, load or replica evidence and qualifies nothing.
 
 **No MEAS-005 evidence exists. Neither the pilot, either full-profile collection
 nor the local generator check qualifies serving, SLOs or gates.**

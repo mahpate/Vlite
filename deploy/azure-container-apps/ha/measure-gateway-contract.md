@@ -348,10 +348,21 @@ exactly 2 or 4), writes it into bootstrap and refuses a gateway config that diff
 While a scale-trial driver runs, the harness lists every app's replicas at each
 10-second poll and saves `MEAS-004-replicas.json` (schema `vlite-meas004-replicas/1`,
 kind `replicas`): per sample the operator's Unix-ms time, the inventory readiness
-flag and per-role replica counts. A foreign or duplicate replica identity fails
-the run. Before/after inventories accept 2..4 gateways as ready; a changed set
-still adds `InventoryChanged`. These are operator-side ARM listings, not
-independently timestamped platform evidence, and the mode has no live run yet.
+flag, per-role replica counts and per-role `settling` counts. ARM marks replica
+containers and restart counts optional, so during the run a replica with no
+container yet, or whose single container has no `restartCount`, counts as
+settling: the sample is not ready and that replica's restarts are not recorded.
+Any other malformed replica, and a foreign or duplicate replica identity, fails
+the run at `PollDriver` with reason `Inventory`. `failureDiagnostic` then
+carries category `Inventory` and one static reason (`NotList`, `Identity`,
+`ContainerCount`, `ContainerIdentity` or `RestartCount`), never native text or
+replica names. Before/after inventories stay strict, so a replica still settling
+when the before-inventory is read fails the run at `InventoryBefore` instead of
+being waited for. They accept 2..4 gateways as ready; a changed set still adds
+`InventoryChanged`. These are operator-side ARM listings, not independently
+timestamped platform evidence. The only live scale run, `m4sc01` (see
+`measure.md`), failed while sampling, before the settling handling existed,
+and produced no load or replica evidence.
 The pilot profile's at most 4 in-flight requests cannot exceed any allowed
 threshold, so only a full-profile scale trial can exercise the rule.
 `scale_out` stays **unknown** and
@@ -405,7 +416,7 @@ mode on 2026-12-01 from 17:47:14Z to 18:34:52Z. It ended `status: Succeeded`,
 `measurementStatus: Collected` and `cleanupStatus: Restored`, with no failed step
 or cleanup step. The harness's own wait confirmed that no run resource, run grant
 or managed group remained. An independent read-only check afterwards found exactly
-the seven original resources, no `ME_` group, nothing tagged
+the seven original resources, no run-owned `ME_` group, nothing tagged
 `vliteMeasurement=m4eg01` and no role assignment at or under the group's scope.
 The synchronous delete of the run environment alone took about 24 minutes, so a
 run needs roughly 50 minutes end to end. This is one successful run of the
