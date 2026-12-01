@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, io::Read, path::PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -178,13 +178,13 @@ fn run(store: &AuthorityStore, request: Request) -> Result<Value, FailoverError>
     Ok(output)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct WriterObservation {
     pub sequence: u64,
     pub observed_unix_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ArchiveCrossCheck {
     pub last_checkpoint_sequence: Option<u64>,
     pub last_checkpoint_unix_ms: Option<u64>,
@@ -193,14 +193,14 @@ pub(super) struct ArchiveCrossCheck {
     pub unpublished_commits: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Loss {
     Known { commits: u64 },
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LossReport {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub report_id: String,
@@ -464,7 +464,7 @@ pub(super) mod api {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(try_from = "String", into = "String")]
-    pub(super) struct DecimalU64(u64);
+    pub(in crate::server) struct DecimalU64(pub(in crate::server::failover) u64);
 
     impl From<u64> for DecimalU64 {
         fn from(value: u64) -> Self {
@@ -497,7 +497,7 @@ pub(super) mod api {
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub(super) struct TargetBinding {
+    pub(in crate::server) struct TargetBinding {
         pub target_id: String,
         pub app_resource_id: String,
         pub environment_resource_id: String,

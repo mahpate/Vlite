@@ -66,11 +66,46 @@ trait AuthenticatedFenceReads {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WriterFenceProof {
+pub(super) struct WriterFenceProof {
     binding: FenceBinding,
     revisions: BTreeMap<String, Value>,
     observations: Vec<(String, FenceRead)>,
     evidence_digest: String,
+}
+
+impl WriterFenceProof {
+    pub(super) fn covers_resource(&self, resource_id: &str) -> bool {
+        resource_id == self.binding.app_resource_id || self.revisions.contains_key(resource_id)
+    }
+
+    /// A stopped inventory is necessary, never proof against reactivation.
+    pub(super) fn check_target(
+        &self,
+        target: &super::failover::api::TargetBinding,
+        lifecycle_generation: u64,
+        now_ms: u64,
+        max_age_ms: u64,
+    ) -> Option<&str> {
+        let binding = &self.binding;
+        if binding.app_resource_id != target.app_resource_id
+            || binding.environment_resource_id != target.environment_resource_id
+            || binding.installation_id != target.installation_id
+            || binding.scope_id != target.scope_id
+            || binding.lineage != target.lineage
+            || binding.authority_store_id != target.authority_store_id
+            || binding.authority_prefix != target.authority_prefix
+            || binding.target_id != target.target_id
+            || binding.route_receipt_digest != target.route_receipt_digest
+            || binding.lifecycle_generation != lifecycle_generation
+            || self.observations.is_empty()
+            || self.observations.iter().any(|(_, read)| {
+                read.started_ms < now_ms.saturating_sub(max_age_ms) || read.finished_ms > now_ms
+            })
+        {
+            return None;
+        }
+        Some(&self.evidence_digest)
+    }
 }
 
 /// Revision provisioning states that are not a transition in progress.
@@ -321,7 +356,7 @@ impl WriterFenceProof {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
 
     use super::*;
@@ -449,6 +484,33 @@ mod tests {
     fn single(value: Value) -> RecordedReads {
         let page = json!({"value": [value.clone()]});
         recorded(vec![page.clone()], vec![value], vec![page])
+    }
+
+    pub(in crate::server) fn stopped_fixture(
+        target: &crate::server::failover::api::TargetBinding,
+        generation: u64,
+        now_ms: u64,
+    ) -> WriterFenceProof {
+        let mut reads = single(revision("writer--one"));
+        let binding = FenceBinding {
+            app_resource_id: target.app_resource_id.clone(),
+            environment_resource_id: target.environment_resource_id.clone(),
+            installation_id: target.installation_id.clone(),
+            scope_id: target.scope_id.clone(),
+            lineage: target.lineage.clone(),
+            authority_store_id: target.authority_store_id.clone(),
+            authority_prefix: target.authority_prefix.clone(),
+            target_id: target.target_id.clone(),
+            route_receipt_digest: target.route_receipt_digest.clone(),
+            lifecycle_generation: generation,
+            ..binding()
+        };
+        // The shared recording contains the exact fixture app and environment.
+        assert_eq!(binding.app_resource_id, APP);
+        assert_eq!(binding.environment_resource_id, ENVIRONMENT);
+        reads.binding = binding.clone();
+        reads.clock = now_ms - 100;
+        WriterFenceProof::from_recorded_reads(&mut reads, &binding, now_ms, MAX_AGE).unwrap()
     }
 
     #[test]
