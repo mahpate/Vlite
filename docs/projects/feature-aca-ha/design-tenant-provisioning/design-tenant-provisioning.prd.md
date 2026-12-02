@@ -3001,6 +3001,16 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - The real control handshake waits for S2d (D2).
   - Reason: the support layer and CI lane don't depend on S2d, S3 (d) or S6. Starting them now takes them off the end of the critical path, and no gate changes.
   - The S7 child owns the S7a section of the S7 harness design. Gates remain NOT PASSED.
+- **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
+  - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
+  - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
+  - The worker's evidence is the "CR-S4-1 K2b evidence" section of the [S4 strict reader plan](dd009-s4-strict-reader.md), which arrives with batch 18.
+- **K3 accepted (2026-12-02; CR-S4-1 K3 = S6 slice D, decisions 24 and 26):** pool plan `a372787e`, result `9e7d56e2` on base `9641b24b` (K2b-finish); on HA once batch 19 lands.
+  - Scope: `src/server/reader_apply/closure.rs`, `closure_tests.rs`, the `reader_apply.rs` mod-visibility line, and the new `dd009-s6-slice-d-closure.md` (the worker's design and evidence, arriving with batch 19).
+  - Worker evidence: RED 0/8, GREEN 8/8; mutants K3-M1..M8 killed; fmt and Clippy passed; lib 3233/0/10, reader CLI 17, `api_reference` 952.
+  - API: `ParentHeld::begin`, then `finish`; `ReaderReferenceClosureReceipt::decode`/`reresolve` returns an opaque proof for `Lifecycle.reader`; a `ClosurePort` trait.
+  - Production gaps, handed to S5 slice E: the fenced journal adapter and replay, authoritative inventories and readbacks, the root-identity resolver, and lifecycle wiring. The fake-port tests don't lift decision 24(k)'s production suffix gate.
+  - Gates stay NOT PASSED.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
