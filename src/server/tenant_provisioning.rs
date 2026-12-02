@@ -330,11 +330,12 @@ pub(super) struct Journal {
     pub(super) generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attempt: Option<String>,
-    /// The resource-side fence generation: every change of owner raises it
-    /// by exactly one (the first claim holds 1). A fenced mutation naming
-    /// an earlier generation is refused by this journal's CAS, whatever the
-    /// caller's identity or token lifetime. A journal written before the
-    /// fence existed reads as 0.
+    /// The journal fence generation (not a storage or resource-side fence:
+    /// it fences journal mutations by compliant actuators only): every
+    /// change of owner raises it by exactly one (the first claim holds 1).
+    /// A fenced mutation naming an earlier generation is refused by this
+    /// journal's CAS, whatever the caller's identity or token lifetime. A
+    /// journal written before the fence existed reads as 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) fence: u64,
     pub(super) steps: Vec<Step>,

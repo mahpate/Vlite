@@ -21,6 +21,7 @@
   | `7698df86` | The G9 route-rollback row |
   | `62b75fbe` | Review CR-S5-5 to CR-S5-7 |
   | `cb3caa4e` | Decision 17: CR-S5-1 (1/2), the authority-record marker |
+  | `9677e133` | Decision 17: CR-S5-1 (2/2), the production classifier |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`) and `2332dd3e` (`6005c9df`). None of them changed a file in this write scope.
 
@@ -1276,3 +1277,8 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - The full lib: 3065 passed, 0 failed, 10 ignored.
   - `tests/server_guard_differential.rs`: 23 passed.
   - The non-test `cargo check --locked --features server --lib` builds without warnings. The `dead_code` allows on `Profile::Managed`, `ProfileUnavailable::Missing` and `ProfileUnavailable::Invalid` are gone, because production now constructs them.
+
+### CR-S5-L3: the journal fence wording
+
+- **Change.** In `tenant_provisioning.rs`, the doc comment of `Journal.fence` said "The resource-side fence generation". It now says "The journal fence generation (not a storage or resource-side fence: it fences journal mutations by compliant actuators only)", which is the frozen contract's boundary (gap report T14). The rest of the comment is unchanged.
+- **Evidence.** The change is to a comment only, so no test or mutant can observe it, and the compiled code is identical to `9677e133`, whose full lib and clippy results carry over. `cargo fmt --check` passed.
