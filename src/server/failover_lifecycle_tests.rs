@@ -9,11 +9,14 @@ use super::super::lifecycle::{
 use super::*;
 use crate::server::{
     auto_failover::{Actions, PolicyStore, Probe, Supervisor, Tick},
+    control_state::{Edit, Objects, Route, Snapshot as ControlState},
+    credentials,
     failover::{FailoverAck, NoManagedTargets, Profile, ProfileUnavailable},
     tenant_provisioning::{
         ActuatorStopped, NonFenceEvidence, Operations,
         guard::{OwnerTransfer, State},
     },
+    tenants,
 };
 
 const TENANT: &str = "0123456789abcdef0123456789abcdef";
@@ -800,16 +803,33 @@ fn dd009_a_requested_cancellation_still_settles_a_landed_transfer() {
     assert_eq!(lab.world.status().phase, OperationPhase::Reconciling);
 }
 
-/// DD-009 S5 (with G9): after T, nothing in steps 1-6 rolls back or replays
-/// it. Cancelling the transferred operation, replaying its reservation,
+/// DD-009 S5 (with G9): after T, nothing rolls back or replays it.
+/// Cancelling the transferred operation, replaying its reservation,
 /// dispatching it again and an authority CAS back to the pre-transfer
-/// version are each refused, and none changes anything: every object keeps
-/// its bytes and version, and T ran once. Steps 1-6 write no route; a
-/// route rollback to E once E+1 is published is G9's
-/// `route_epoch_regression`.
+/// version are each refused. Steps 1-6 write no route; once step 9 has
+/// published the route at E+1, restoring the pre-transfer route at E is
+/// refused too, through the admin directory edit and any other
+/// control-state update alike (G9, 409 `route_epoch_regression`). None of
+/// these changes anything: every object keeps its bytes and version, and T
+/// ran once.
 #[test]
 fn dd009_a_post_transfer_rollback_is_refused_and_changes_nothing() {
     let lab = Lab::new();
+    // The tenant's route at E, published while the old writer served it.
+    let control = Objects::new(lab.world.memory.clone(), "control/state.json");
+    let (credentials, _) = credentials::tests::issued(&[], 0);
+    let tenants = tenants::Store::for_test(vec![tenants::Tenant::for_test(TENANT, None)]);
+    let epoch = lab.world.initial.epoch;
+    let mut route = Route::dedicated_for_test(TENANT, epoch);
+    route.lineage = 0x0123_4567_89ab_cdef;
+    control
+        .create(
+            ControlState::import(&credentials, Some(&tenants))
+                .unwrap()
+                .with_directory(vec![route.clone()]),
+            1,
+        )
+        .unwrap();
     let owned = lab.own(OWNER, None).unwrap();
     let pending = lab.before(&owned, Step::Dispatch);
     let (name, old_bytes, old_version) = objects(&lab.world)
@@ -821,6 +841,11 @@ fn dd009_a_post_transfer_rollback_is_refused_and_changes_nothing() {
         .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
         .unwrap();
     assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    // Step 9 (S3, after this prefix) publishes the route at E+1.
+    route.epoch = Some(epoch + 1);
+    control
+        .update(2, |s| Ok(s.clone().with_directory(vec![route.clone()])))
+        .unwrap();
     let generation = done.operation_generation.0;
     let before = objects(&lab.world);
     let mut driver = lab.driver(&owned);
@@ -842,6 +867,31 @@ fn dd009_a_post_transfer_rollback_is_refused_and_changes_nothing() {
             .put(&name, &old_bytes, Cond::Match(&old_version)),
         Err(StoreError::Conflict)
     ));
+    route.epoch = Some(epoch);
+    for (path, rollback) in [
+        (
+            "directory edit",
+            control.apply(
+                3,
+                &Edit::Directory,
+                Some(std::slice::from_ref(&route)),
+                None,
+            ),
+        ),
+        (
+            "update",
+            control.update(3, |s| Ok(s.clone().with_directory(vec![route.clone()]))),
+        ),
+    ] {
+        let error = rollback
+            .err()
+            .unwrap_or_else(|| panic!("{path}: a route rollback to E was published"));
+        assert_eq!(
+            (error.status.as_u16(), error.code),
+            (409, "route_epoch_regression"),
+            "{path}"
+        );
+    }
     assert_eq!(objects(&lab.world), before, "a rollback changed something");
     assert_eq!(lab.world.count(), 1, "T ran again");
     assert_eq!(lab.world.status().phase, OperationPhase::TransferPrepared);
