@@ -26,6 +26,13 @@ S3 admission, successor writer-only/reader-free route, parent-held reader stage,
 independent evidence, then parent settlement. Authority rechecks are not atomic
 resource-side fencing.
 
+Coordinator decision 26 adopts the [CR-S4-1 design](dd009-s4-cr1-design.md).
+Its Q5 amends the same-baseline rule for enrollment only: a v2 target is
+claim-scoped, anchored at the first new-E head, and may enroll from later
+Published baseline sets of the same claim with a manifest naming W and E and
+sequence >= anchor. In-process follow across sets still reseeds. This is an
+adopted design, not new implementation evidence for the historical results below.
+
 Exact immutable patches inspected with `git show`, including their assertions:
 
 | Input | Commit | Changed paths |
@@ -225,7 +232,7 @@ These are explicit evidence gaps, not invented REDs or mutation kills.
 
 | CR | Exact evidence | Required disposition |
 |---|---|---|
-| CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. |
+| CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. Decision 26 adopts the [trusted dispatch and authenticated enrollment design](dd009-s4-cr1-design.md), slices K1-K3; implementation waits for the specified authentic receipts and prerequisites. |
 | CR-S4-2 | Core `strict.rs::validate` is `pub(super) fn validate(&self, file: &Path)`. Profile `generate_dd009` returns `Err(enrollment_unproven())` even with a target; strict `files` also unconditionally returns that error after digest/prefix checks. The regression explicitly expects `reader_enrollment_unproven`. | Expose/reuse a pure server-visible validator over exact projected bytes, then wire trusted validation. Valid-looking DD-009 profiles cannot currently succeed; retain refusal meanwhile. |
 | CR-S4-3 | This checkout's HEAD is base and five-path base comparison exits 0. No prerequisite code is present. | Parent must apply the exact pinned results under its code ownership, then rerun all required gates. Documentation-only ownership prevents this peer from repairing the integration substrate. |
 | CR-S4-4 | L expanded run is 9 passed/6 failed with generic pre-core config rejection; C's final CLI run contains only four tests. | Expanded core+profile+CLI startup suite has no integrated GREEN. Do not combine counts from separate trees into a success claim. |
