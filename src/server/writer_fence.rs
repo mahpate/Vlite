@@ -26,6 +26,10 @@ pub(super) mod attempt;
 
 const SAMPLE_LIMIT: usize = 256;
 
+/// DD-009 decision 12a: the one route a disposable writer admits on
+/// ownership alone (`backup_policy::routes`), matched exactly with POST.
+const ARCHIVE_TRIGGER_ROUTE: &str = "/v1/admin/cloud-backup/run";
+
 tokio::task_local! {
     static REQUEST: Request;
 }
@@ -318,12 +322,34 @@ impl WriterFence {
         path: &str,
     ) -> Result<(), ApiError> {
         if !super::read_request(method, route, path) {
-            self.admit_mutation()
+            if self.is_disposable()
+                && method == axum::http::Method::POST
+                && route == ARCHIVE_TRIGGER_ROUTE
+            {
+                self.admit_archive_trigger()
+            } else {
+                self.admit_mutation()
+            }
         } else if diagnostic(path) {
             Ok(())
         } else {
             self.admit_read()
         }
+    }
+
+    /// DD-009 decision 12a: a disposable writer's archive trigger needs
+    /// ownership only (state Serving, as `admit_mutation` admits any write
+    /// of a plain writer), never the data latch or the budget, which only
+    /// archive work restores. Admitting it confirms and advances nothing:
+    /// only a confirmed cut does (`confirm_snapshot`).
+    fn admit_archive_trigger(&self) -> Result<(), ApiError> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        if inner.gate.lock().unwrap().state != State::Serving {
+            return Err(AuthorityError::Unavailable.into());
+        }
+        Ok(())
     }
 
     /// The acknowledgement guard: the owner still serves and, for a
@@ -1271,6 +1297,129 @@ mod tests {
         );
         error(
             late,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+    }
+
+    /// DD-009 S3 (b2), coordinator decision 12a: a disposable writer admits
+    /// exactly `POST /v1/admin/cloud-backup/run` on ownership alone (state
+    /// Serving, as `admit_mutation` admits any write of a plain writer):
+    /// before its first baseline, with an unknown position and with its
+    /// budget exhausted. Admitting it confirms nothing. Another method, a
+    /// route it prefixes and the archive control routes beside it still
+    /// need the latch and the budget, and no state but Serving admits it.
+    #[test]
+    fn disposable_archive_trigger_needs_ownership_only() {
+        use axum::http::Method;
+        const RUN: &str = "/v1/admin/cloud-backup/run";
+        const SET: &str = "/v1/admin/cloud-backup/sets/{id}";
+        let trigger = |fence: &WriterFence| fence.admit(&Method::POST, RUN, RUN);
+        let others: Vec<(Method, String)> = vec![
+            (Method::PUT, RUN.into()),
+            (Method::DELETE, RUN.into()),
+            (Method::PATCH, RUN.into()),
+            (Method::POST, format!("{RUN}/now")),
+            (Method::POST, format!("{RUN}s")),
+            (Method::POST, "/v1/admin/cloud-backup/collect".into()),
+            (Method::PUT, "/v1/admin/cloud-backup".into()),
+            (Method::POST, format!("{SET}/drill")),
+            (Method::POST, format!("{SET}/restore")),
+            (Method::POST, format!("{SET}/pins")),
+            (Method::DELETE, format!("{SET}/pins/{{pin}}")),
+            (Method::POST, "/v1/admin/restores".into()),
+            (Method::PUT, "/v1/vectors/{id}".into()),
+        ];
+        let refused = |fence: &WriterFence, code: &str| {
+            for (method, route) in &others {
+                let error = fence.admit(method, route, route).unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (StatusCode::SERVICE_UNAVAILABLE, code),
+                    "{method} {route}"
+                );
+            }
+        };
+        let d = disposable_with(
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            9,
+        );
+        for _ in 0..2 {
+            trigger(&d.fence).unwrap();
+            refused(&d.fence, "writer_archive_not_ready");
+            error(
+                d.fence.admit(&Method::GET, RUN, RUN),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            assert!(!d.fence.ready());
+        }
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+            .unwrap();
+        trigger(&d.fence).unwrap();
+        refused(&d.fence, "writer_unarchived_budget_exceeded");
+        d.fence.mark_archive_unknown("head_unresolved");
+        trigger(&d.fence).unwrap();
+        refused(&d.fence, "writer_archive_position_unknown");
+        // Ownership, not the latch: an outage refuses it until a fresh check
+        // succeeds, and a fence, its drain and the stop refuse it for good.
+        unavailable(&d.memory);
+        assert!(d.fence.verify_before_commit().is_err());
+        assert_eq!(d.fence.state(), State::AuthorityUnavailable);
+        error(
+            trigger(&d.fence),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+        d.fence.verify_before_commit().unwrap();
+        trigger(&d.fence).unwrap();
+        change(&d.memory, |record| record.epoch += 1);
+        assert!(d.fence.verify_before_commit().is_err());
+        for next in [None, Some(State::Draining), Some(State::Stopped)] {
+            if let Some(next) = next {
+                d.fence.transition(next).unwrap();
+            }
+            error(
+                trigger(&d.fence),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable",
+            );
+        }
+        // Nor before the claim serves.
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        let prepared = store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        let (claim, _) = store.claim(&prepared, 1).unwrap();
+        let identity = attempt_identity(&claim, 9);
+        let starting = WriterFence::disposable(store, claim, identity, BUDGET).unwrap();
+        for next in [None, Some(State::Recovering)] {
+            if let Some(next) = next {
+                starting.transition(next).unwrap();
+            }
+            error(
+                trigger(&starting),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable",
+            );
+        }
+        // A plain writer admits it exactly as every other write.
+        let (memory, legacy) = setup();
+        trigger(&legacy).unwrap();
+        for (method, route) in &others {
+            legacy.admit(method, route, route).unwrap();
+        }
+        change(&memory, |record| record.epoch += 1);
+        assert!(legacy.verify_before_commit().is_err());
+        error(
+            trigger(&legacy),
             StatusCode::SERVICE_UNAVAILABLE,
             "writer_authority_unavailable",
         );

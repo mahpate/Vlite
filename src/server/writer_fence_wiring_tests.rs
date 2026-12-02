@@ -438,3 +438,117 @@ async fn disposable_router_serves_no_data_before_its_first_baseline() {
         assert_eq!(gets.load(Ordering::SeqCst), before + 2, "{group}");
     }
 }
+
+/// DD-009 S3 (b2), coordinator decision 12a: through the real middleware, a
+/// disposable writer admits `POST /v1/admin/cloud-backup/run` before its
+/// first baseline and with its budget exhausted (this router has no cloud
+/// runtime, so its handler answers `admin_directory_disabled`), while data,
+/// `/ready` and the archive control routes beside it stay refused and only
+/// the exact receipt opens the latch. Once a transfer fences the writer the
+/// trigger is refused before its handler.
+#[tokio::test]
+async fn disposable_router_admits_only_the_archive_trigger() {
+    use super::writer_fence::admission::{
+        Budget,
+        tests::{disposable_fence, receipt},
+    };
+    const RUN: &str = "/v1/admin/cloud-backup/run";
+    const SET: &str = "/v1/admin/cloud-backup/sets/20250101T000000Z-0123456789abcdef";
+    #[track_caller]
+    fn admitted(response: &(StatusCode, HeaderMap, Value)) {
+        assert_eq!(
+            (response.0, response.2["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("admin_directory_disabled")),
+            "{:?}",
+            response.2
+        );
+    }
+    let controls = [
+        ("POST", "/v1/admin/cloud-backup/collect".to_owned(), ""),
+        ("PUT", "/v1/admin/cloud-backup".to_owned(), "{}"),
+        ("POST", format!("{SET}/drill"), ""),
+        ("POST", format!("{SET}/restore"), ""),
+        ("POST", format!("{SET}/pins"), r#"{"reason":"r"}"#),
+        ("PUT", "/v1/vectors/1".to_owned(), r#"{"vector":[1.0]}"#),
+    ];
+    for (budget, exhausted) in [
+        (
+            Budget {
+                commits: 8,
+                bytes: 1 << 20,
+            },
+            false,
+        ),
+        (
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            true,
+        ),
+    ] {
+        let memory = Arc::new(Memory::default());
+        let (store, claim, fence) = disposable_fence(&memory, budget, 9);
+        let service = writer(fence.clone(), false);
+        let router = router(service.clone());
+        for _ in 0..2 {
+            admitted(&call(&router, "POST", RUN, "").await);
+            for (method, path, body) in &controls {
+                error(
+                    &call(&router, method, path, body).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_archive_not_ready",
+                );
+            }
+            for path in ["/v1/database", "/ready"] {
+                error(
+                    &call(&router, "GET", path, "").await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_archive_not_ready",
+                );
+            }
+        }
+        let sequence = service.database.read().unwrap().as_ref().unwrap().sequence;
+        fence.begin_ledger(sequence).unwrap();
+        let cut = fence.cut_snapshot(sequence).unwrap();
+        fence
+            .confirm_snapshot(&cut, &receipt(&store, &claim, cut.sequence(), 1))
+            .unwrap();
+        admitted(&call(&router, "POST", RUN, "").await);
+        let database = call(&router, "GET", "/v1/database", "").await;
+        assert!(database.0.is_success(), "{:?}", database.2);
+        if exhausted {
+            for (method, path, body) in &controls {
+                error(
+                    &call(&router, method, path, body).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_unarchived_budget_exceeded",
+                );
+            }
+            error(
+                &call(&router, "GET", "/ready", "").await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_unarchived_budget_exceeded",
+            );
+        } else {
+            for (method, path, body) in [
+                ("PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#),
+                ("GET", "/ready", ""),
+            ] {
+                let response = call(&router, method, path, body).await;
+                assert!(response.0.is_success(), "{path}: {:?}", response.2);
+            }
+        }
+        let current = store.read().unwrap();
+        store
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        assert!(fence.verify_before_commit().is_err());
+        assert_eq!(fence.state(), FenceState::Fenced);
+        error(
+            &call(&router, "POST", RUN, "").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+    }
+}

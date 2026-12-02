@@ -168,6 +168,12 @@ impl Policy {
             if self.retention_enabled {
                 return Err("disposable_writer needs retention_enabled false".into());
             }
+            // DD-009 decision 12b: a drill downloads a whole set into scratch
+            // on the image volume, outside S2's free-space check and S6's
+            // reservation, so a disposable writer never drills.
+            if self.drill_every > 0 {
+                return Err("disposable_writer needs drill_every 0".into());
+            }
         }
         Ok(())
     }
