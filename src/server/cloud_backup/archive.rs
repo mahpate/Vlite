@@ -1251,6 +1251,13 @@ impl Sets {
             {
                 return Err(corrupt("an archived segment does not match its checkpoint"));
             }
+            // DD-009 decision 22(d), S2d ruling: one replay frame is one
+            // archived checkpoint, downloaded and verified but not yet
+            // applied. Only a disposable writer's restore enters a site.
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            super::super::writer_fence::barrier_site::reach(
+                super::super::writer_authority::barrier::Barrier::DuringRestoreReplay,
+            );
             match &mut batch {
                 Some(open) => {
                     open.frames.extend_from_slice(&segment.frames);

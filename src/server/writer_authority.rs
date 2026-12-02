@@ -20,6 +20,9 @@ pub(in crate::server) mod barrier;
 mod disposable;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
 pub(in crate::server) mod image;
+/// DD-009 decision 22(d): a REST request's fault-barrier site.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) mod request_site;
 
 const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]";
 
@@ -207,6 +210,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
         | "writer_image_base_missing"
+        | "writer_archive_state_not_fresh"
         | "lifecycle_reserved"
         | "lifecycle_write_disabled"
         | "cloud_set_unavailable"
@@ -384,7 +388,6 @@ impl WriterAuthority {
             &download,
             "writer startup base restore",
             MAX_DATABASE_BYTES,
-            &mut || {},
         )?;
         // The engine has no WAL or lock sidecar. Drop the disposable ANN cache
         // so no cache from the superseded database can be loaded after restore.
@@ -421,10 +424,10 @@ impl WriterAuthority {
 /// Pins `base`, downloads at most `capacity` bytes of it into the empty
 /// private `download` directory, and verifies it against `record`: set,
 /// manifest, HA scope, epoch, lineage, the replayed head and the restored
-/// sequence. `before_replay` runs once, just before the archived head is
-/// replayed (DD-009 barrier `during-restore-replay`). The pin is always
-/// released; the verified file stays in `download`. Returns its path and
-/// lineage.
+/// sequence. Each archived checkpoint replayed reaches DD-009's
+/// `during-restore-replay` at the thread's archive barrier site, which only
+/// a disposable writer's restore enters. The pin is always released; the
+/// verified file stays in `download`. Returns its path and lineage.
 fn restore_base(
     sets: &Sets,
     record: &Record,
@@ -432,7 +435,6 @@ fn restore_base(
     download: &Path,
     pin_reason: &str,
     capacity: u64,
-    before_replay: &mut dyn FnMut(),
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
@@ -465,7 +467,6 @@ fn restore_base(
                 "the base set, manifest, epoch or lineage differs from the authority",
             ));
         }
-        before_replay();
         sets.restore_ha_head(&fetched, download, base)
             .map_err(restore_error)?;
         let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
@@ -603,6 +604,15 @@ impl Service {
         }
     }
 
+    /// Decision 22(e): a DD-009 disposable writer's first baseline
+    /// publication on a post-bind worker, so its router serves while the
+    /// worker runs (S7 A01). Returns at once.
+    #[doc(hidden)]
+    pub fn spawn_initial_archive_base(&self) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        tokio::spawn(async move { service.initialize_archive_base().await })
+    }
+
     /// Blocking startup enrollment, immediately after choosing writer serve mode.
     #[doc(hidden)]
     pub fn with_writer_authority(self, mut authority: WriterAuthority) -> Result<Self, String> {
@@ -646,8 +656,38 @@ pub(super) async fn recheck_for_measurement(
 async fn recheck(
     fence: WriterFence,
     interval: Duration,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    recheck_parked(fence, interval, stop, monitor_park).await
+}
+
+/// S7 hook item 4, test and fault-barrier builds only: an active control's
+/// monitor park point. Parking only delays the next recheck; a control
+/// failure stops the monitor with its error.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+fn monitor_park() -> Result<(), String> {
+    match barrier::control::active() {
+        Some(control) => control
+            .park_point(barrier::control::Task::Monitor)
+            .map_err(|error| format!("ha_control_failed: {error}")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+fn monitor_park() -> Result<(), String> {
+    Ok(())
+}
+
+/// The authority monitor: every `interval` until `stop`, `park`, then one
+/// recheck while the fence still serves or waits for its authority.
+async fn recheck_parked(
+    fence: WriterFence,
+    interval: Duration,
+    mut stop: watch::Receiver<bool>,
+    park: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+) -> Result<(), String> {
+    let park = std::sync::Arc::new(park);
     loop {
         if !matches!(fence.state(), State::Serving | State::AuthorityUnavailable) || *stop.borrow()
         {
@@ -663,7 +703,9 @@ async fn recheck(
             }
         }
         let fence = fence.clone();
+        let park = park.clone();
         tokio::task::spawn_blocking(move || {
+            park()?;
             if matches!(fence.state(), State::Serving | State::AuthorityUnavailable) {
                 let before = fence.state();
                 if let Err(error) = fence.verify_before_commit()
@@ -677,9 +719,12 @@ async fn recheck(
                     );
                 }
             }
+            Ok::<(), String>(())
         })
         .await
-        .map_err(|_| "internal_error: writer authority recheck stopped unexpectedly".to_owned())?;
+        .map_err(|_| {
+            "internal_error: writer authority recheck stopped unexpectedly".to_owned()
+        })??;
     }
 }
 
@@ -1370,5 +1415,62 @@ mod tests {
         recheck(WriterFence::disabled(), Duration::from_millis(1), stop_rx)
             .await
             .unwrap();
+    }
+
+    /// S7 hook item 4: every recheck first passes the monitor's park point,
+    /// on the blocking pool, so a parked monitor delays the authority check
+    /// itself. A failed park point ends the recheck with its error, which
+    /// the binary takes as its stop path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_monitor_park_point_precedes_each_recheck_and_its_failure_stops_it() {
+        use std::sync::{Mutex, mpsc};
+        let (memory, store) = setup();
+        let fence = claim(store, Some(LINEAGE)).unwrap();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<Result<(), String>>();
+        let released = Mutex::new(released);
+        let park = move || {
+            entered_tx.send(()).unwrap();
+            released.lock().unwrap().recv().unwrap()
+        };
+        let (read_tx, read) = mpsc::channel();
+        memory.hook(Op::Get, KEY, move || read_tx.send(()).unwrap());
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(recheck_parked(
+            fence.clone(),
+            Duration::from_millis(1),
+            stop_rx,
+            park,
+        ));
+        let wait = Duration::from_secs(10);
+        tokio::task::spawn_blocking(move || {
+            entered
+                .recv_timeout(wait)
+                .expect("the monitor reached its park point");
+            assert!(
+                read.recv_timeout(Duration::from_millis(200)).is_err(),
+                "no authority check while the monitor is parked"
+            );
+            release.send(Ok(())).unwrap();
+            read.recv_timeout(wait)
+                .expect("the check follows the park point");
+            entered
+                .recv_timeout(wait)
+                .expect("the next recheck parks again");
+            release
+                .send(Err(
+                    "ha_control_failed: timeout: control gate deadline expired".into(),
+                ))
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(wait, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.starts_with("ha_control_failed: timeout"), "{error}");
+        assert_eq!(fence.state(), State::Serving);
     }
 }
