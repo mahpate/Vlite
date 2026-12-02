@@ -2379,6 +2379,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - `a_fleet_disagreeing_with_scope_or_serving_refuses_collection`
 - **Gates unchanged.** Every gate listed for slice 1a still refuses. No production path changed, and no dependency was added.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` (2940 passed, 0 failed, 10 ignored) pass. No Azure call was made, and the `ha/` suites were not touched.
+- **Superseded in part by N1-N3 (below).** The lease in step 6, the optional revision and replica `id`/`type` fields, the unchecked replica count and the blank-only version check no longer hold. `read_fleet` now refuses in every non-test build.
 
 ### OD-002 review follow-up F1: an authority barrier makes a reservation effective (offline, 2026-12-01; agent implementation decisions)
 
@@ -2515,6 +2516,44 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - S7 offline two-process regression (4-7 days);
   - S8 live qualification in `vlite-ha-test-20261126` (Azure tests already authorized there by the user): existing resources plus run-tagged temporaries only, exact-ID cleanup, and confirmation that the group is back to its 7 originals.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, no existing-tenant migration and no encrypted reader-apply. A clean S8 run would not pass GATE-005, `actuator_fence_unproven`, ARM fencing, acknowledged-write durability, permission hardening or production approval.
+
+### OD-002 slice 1b follow-up N1-N3: `ArmFleet` reads fail closed (offline, 2026-12-02; agent implementation decisions)
+
+- **Source.** The independent check of `1cf3d2ae..819003ff` (worker-pool plan `a6ce131a`, report `reports/a6ce131a932e4861bd70f9c579c1fe04/bfbaf7abf0ad4573b6c8e3be56c69d46.md`) found three open `ArmFleet` gaps. Worker-pool task `35f8d37f` implemented the fix test-first as commit `df3f9167` on branch `copilot/peer/devboxpool/armfleet-n1-n3-fail-closed-fixes-35f8d37fcfe24e6a9d787ba7326f1a16-a1`. It changes only `src/server/tenant_provisioning/aca/evidence/providers.rs`. This session reviewed the change, ran the mutation checks below and integrated it unchanged (same blob).
+- **N1 (medium): no locally invented lease.** `read_fleet` used to return a `Complete` read with `remaining_lease = min(observer bound, binding bound) - elapsed`. Nothing at the `ArmGet` boundary attests source freshness, so a fast replay of old valid bodies received a fresh positive lease, contrary to the `evidence.rs` rule that a lease must come from the authority.
+  - Every non-test build now refuses `reader_evidence_unproven` before `check_grant` or any ARM call. No source-attested freshness input exists, and none is invented.
+  - `ArmGet` gains `#[cfg(test)] attested_remaining_lease_for_test`, defaulting to `None`. Only test code can supply it, so offline tests can still exercise the downstream parsing (like `proven_for_test`). With it, the lease is `attested.min(bound).checked_sub(elapsed)`, and an exhausted lease refuses.
+  - Per the freshness report's section 6, none of these stands in for the lease: `Date`, request or correlation IDs, `etag`, `lastModifiedAt`, creation times, a tag or template generation, or repeated equal reads. Earlier bodies are not rewrapped with the current request, and an unavailable lease is a refusal, never a `Partial` result promoted later.
+  - The section 7 options stay **UNDECIDED** (see the coordinator decisions above).
+- **N2 (medium): replica counts must match.** `revision()` now returns the observed `properties.replicas` count with the revision. Every active revision (flagged or with a nonzero count) must list exactly that many replicas; a count of 2 with one listed replica refuses.
+- **N3 (low): mandatory fields and strict values.**
+  - Revision `id` and `type` and replica `id` are mandatory. The live 1a/1b observation still has to confirm that ARM returns them; until then a live read that omits them refuses.
+  - A present app `etag` must be a nonblank string. A numeric or blank `etag` refuses rather than falling back.
+  - Only an absent `etag` falls back to `systemData.lastModifiedAt`, which must be an RFC 3339 date-time. A hand-rolled `rfc3339()` checks it, because no date crate is a dependency.
+  - Replica counts must be JSON integers representable as `u64` (`as_u64`). `-1`, `1.0`, `1.5`, `1e100` and `"1"` refuse.
+- **Tests (14 new).** The worker's failing-first output was not retained in its commit; the mutation table below is this session's evidence that each check is load-bearing.
+  - `n1_stale_replay_without_attestation_refuses`
+  - `n2_two_observed_replicas_with_one_listed_refuses`
+  - `n3_missing_revision_id_refuses`, `n3_missing_revision_type_refuses` and `n3_missing_replica_id_refuses`
+  - `n3_malformed_last_modified_fallback_refuses`, `n3_numeric_etag_does_not_fall_back` and `n3_blank_etag_does_not_fall_back`
+  - `n3_out_of_range_replica_count_refuses` and `n3_fractional_replica_count_refuses`
+  - `attested_leases_are_capped_by_both_bounds_and_elapsed_time`, `active_replica_counts_must_match_even_without_the_active_flag`, `revision_counts_accept_only_json_u64_integers` and `last_modified_fallback_requires_a_valid_rfc3339_timestamp`
+- **Mutation evidence (this session).** Each mutation was applied, the 29 `aca::evidence::providers` tests were run, and the file was restored afterwards.
+
+  | Mutation | Passed/failed | Failing tests |
+  |---|---|---|
+  | N1: lease `unwrap_or(Duration::MAX)` | 28/1 | `n1_stale_replay_without_attestation_refuses` |
+  | N2: count check disabled | 27/2 | `active_replica_counts_must_match_even_without_the_active_flag`, `n2_two_observed_replicas_with_one_listed_refuses` |
+  | N3: revision `id` optional | 28/1 | `n3_missing_revision_id_refuses` |
+  | N3: revision `type` optional | 28/1 | `n3_missing_revision_type_refuses` |
+  | N3: replica `id` optional | 28/1 | `n3_missing_replica_id_refuses` |
+  | N3: `etag` fallback restored | 26/3 | `last_modified_fallback_requires_a_valid_rfc3339_timestamp`, `n3_blank_etag_does_not_fall_back`, `n3_numeric_etag_does_not_fall_back` |
+  | N3: `rfc3339` unchecked | 28/1 | `n3_malformed_last_modified_fallback_refuses` |
+  | N3: `as_f64` count fallback | 26/3 | `any_unproven_inventory_field_refuses`, `n3_fractional_replica_count_refuses`, `revision_counts_accept_only_json_u64_integers` |
+
+- **Known limit.** `attested_leases_are_capped_by_both_bounds_and_elapsed_time` uses a 1 ns attested lease and assumes the read takes longer than 1 ns.
+- **Gates unchanged.** `ArmFleet` still has no production constructor, and `reader_evidence_unproven`, `replica_stop_unproven` and every other gate still refuse. No dependency was added.
+- **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` pass (2965 passed, 0 failed, 10 ignored). No Azure call was made, and the `ha/` suites were not touched.
 
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 

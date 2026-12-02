@@ -38,6 +38,11 @@ pub(in crate::server::tenant_provisioning) trait ArmGet {
     fn identity(&self) -> Result<Subject, ApiError>;
     /// One GET of `url`: the HTTP status and body.
     fn get(&self, url: &Url) -> Result<(u16, Vec<u8>), ApiError>;
+    /// Synthetic source freshness for offline parsing tests only.
+    #[cfg(test)]
+    fn attested_remaining_lease_for_test(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// The declared read-only observer. A declaration is not evidence:
@@ -235,7 +240,8 @@ const REVISION_TYPE: &str = "Microsoft.App/containerApps/revisions";
 /// 1b): the app, its reader identity's directory mapping, every listed
 /// revision and every replica of each active revision. A bounded-staleness
 /// observation, never a fence and never filled from `desired`: a field the
-/// read does not show exactly refuses `reader_evidence_unproven`.
+/// read does not show exactly refuses `reader_evidence_unproven`. The current
+/// transport cannot attest source freshness, so non-test fleet reads refuse.
 ///
 /// Doc-derived and unqualified (design PRD OD-002): the replica list path
 /// and shape, the managed-identity resource API version and its
@@ -254,6 +260,11 @@ impl sealed::Source for ArmFleet<'_> {}
 impl FleetReadSource for ArmFleet<'_> {
     fn read_fleet(&self, request: &Request) -> Result<Read<PlatformFleet>, ApiError> {
         let started = Instant::now();
+        #[cfg(not(test))]
+        let attested_lease: Option<Duration> = None;
+        #[cfg(test)]
+        let attested_lease = self.arm.attested_remaining_lease_for_test();
+        let attested_lease = attested_lease.ok_or_else(unproven)?;
         let binding = &request.binding;
         check_grant(&self.observer, self.arm, binding, &self.actuators)?;
         let (value, version) = self.inventory(binding)?;
@@ -261,7 +272,8 @@ impl FleetReadSource for ArmFleet<'_> {
             .observer
             .staleness_bound
             .min(Duration::from_millis(binding.staleness_bound_ms));
-        let remaining_lease = bound
+        let remaining_lease = attested_lease
+            .min(bound)
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
             .ok_or_else(unproven)?;
@@ -305,8 +317,12 @@ impl ArmFleet<'_> {
         let revisions = self.revisions(&binding.app, name, desired, &app)?;
         let mut replicas = Vec::new();
         let mut names = BTreeSet::new();
-        for revision in revisions.iter().filter(|r| r.active) {
-            for replica in self.replicas(&binding.app, &revision.name)? {
+        for (revision, count) in revisions.iter().filter(|(r, _)| r.active) {
+            let listed = self.replicas(&binding.app, &revision.name)?;
+            if u64::try_from(listed.len()).ok() != Some(*count) {
+                return Err(unproven());
+            }
+            for replica in listed {
                 if !names.insert(replica.to_ascii_lowercase()) {
                     return Err(unproven());
                 }
@@ -319,7 +335,10 @@ impl ArmFleet<'_> {
             app: binding.app.clone(),
             config_digest,
             delivery_generation: delivery.generation,
-            revisions,
+            revisions: revisions
+                .into_iter()
+                .map(|(revision, _)| revision)
+                .collect(),
             replicas,
         };
         Ok((fleet, version))
@@ -375,7 +394,7 @@ impl ArmFleet<'_> {
         name: &str,
         desired: &Value,
         found: &Value,
-    ) -> Result<Vec<Revision>, ApiError> {
+    ) -> Result<Vec<(Revision, u64)>, ApiError> {
         let url = Url::parse(&format!("{BASE}{app}/revisions?api-version={ACA_API}"))
             .map_err(|_| unproven())?;
         let prefix = format!("{name}--");
@@ -383,7 +402,7 @@ impl ArmFleet<'_> {
         let mut revisions = Vec::new();
         for item in list(self.arm, url)? {
             let revision = revision(&item, app, &prefix, desired, found).ok_or_else(unproven)?;
-            if !seen.insert(revision.name.to_ascii_lowercase()) {
+            if !seen.insert(revision.0.name.to_ascii_lowercase()) {
                 return Err(unproven());
             }
             revisions.push(revision);
@@ -405,9 +424,8 @@ impl ArmFleet<'_> {
                 .and_then(Value::as_str)
                 .ok_or_else(unproven)?;
             let id_ok = match item.get("id") {
-                None => true,
                 Some(Value::String(id)) => id.eq_ignore_ascii_case(&format!("{path}/{name}")),
-                Some(_) => false,
+                _ => false,
             };
             if !safe_name(name) || !id_ok || !seen.insert(name.to_ascii_lowercase()) {
                 return Err(unproven());
@@ -437,14 +455,79 @@ fn object(arm: &dyn ArmGet, id: &str, api: &str) -> Result<Value, ApiError> {
     Ok(found)
 }
 
-/// The app's `etag`, else its `systemData.lastModifiedAt`; nonblank.
+/// A present `etag` must be a nonblank string; only an absent `etag` allows
+/// the RFC 3339 `systemData.lastModifiedAt` fallback. Neither proves freshness.
 fn app_version(app: &Value) -> Option<String> {
-    let nonblank = |v: Option<&Value>| {
-        v.and_then(Value::as_str)
+    match app.get("etag") {
+        Some(value) => value
+            .as_str()
             .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
+            .map(str::to_owned),
+        None => app
+            .pointer("/systemData/lastModifiedAt")?
+            .as_str()
+            .filter(|s| rfc3339(s))
+            .map(str::to_owned),
+    }
+}
+
+fn rfc3339(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let number = |digits: &[u8]| {
+        digits.iter().try_fold(0_u32, |n, digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| n * 10 + u32::from(digit - b'0'))
+        })
     };
-    nonblank(app.get("etag")).or_else(|| nonblank(app.pointer("/systemData/lastModifiedAt")))
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        number(&bytes[..4]),
+        number(&bytes[5..7]),
+        number(&bytes[8..10]),
+        number(&bytes[11..13]),
+        number(&bytes[14..16]),
+        number(&bytes[17..19]),
+    ) else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > days || hour > 23 || minute > 59 || second > 60 {
+        return false;
+    }
+    let mut end = 19;
+    if bytes[end] == b'.' {
+        end += 1;
+        let start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == start {
+            return false;
+        }
+    }
+    match &bytes[end..] {
+        [b'Z' | b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            number(&[*h1, *h2]).is_some_and(|h| h <= 23)
+                && number(&[*m1, *m2]).is_some_and(|m| m <= 59)
+        }
+        _ => false,
+    }
 }
 
 fn safe_name(name: &str) -> bool {
@@ -454,8 +537,8 @@ fn safe_name(name: &str) -> bool {
 }
 
 /// The ARM adapter's revision grammar: a name `{app}--{suffix}`, an `id`
-/// (when listed) `{app id}/revisions/{name}`, a `type` (when listed)
-/// [`REVISION_TYPE`], a boolean `active`, a whole replica count and an
+/// `{app id}/revisions/{name}`, a `type` [`REVISION_TYPE`], a boolean
+/// `active`, a JSON integer replica count within u64 and an
 /// object template. Active while flagged or running replicas; its digest
 /// is the app's with this revision's template.
 fn revision(
@@ -464,7 +547,7 @@ fn revision(
     prefix: &str,
     desired: &Value,
     found: &Value,
-) -> Option<Revision> {
+) -> Option<(Revision, u64)> {
     let name = item.get("name")?.as_str()?;
     let own = name.len() > prefix.len()
         && name
@@ -474,25 +557,17 @@ fn revision(
         return None;
     }
     match item.get("id") {
-        None => {}
         Some(Value::String(listed))
             if listed.eq_ignore_ascii_case(&format!("{id}/revisions/{name}")) => {}
-        Some(_) => return None,
+        _ => return None,
     }
     match item.get("type") {
-        None => {}
         Some(Value::String(listed)) if listed.eq_ignore_ascii_case(REVISION_TYPE) => {}
-        Some(_) => return None,
+        _ => return None,
     }
     let properties = item.get("properties")?;
     let flagged = properties.get("active")?.as_bool()?;
-    let count = properties.get("replicas")?;
-    let replicas = count.as_u64().or_else(|| {
-        count
-            .as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-            .map(|n| n as u64)
-    })?;
+    let replicas = properties.get("replicas")?.as_u64()?;
     let template = properties.get("template").filter(|t| t.is_object())?;
     let mut shadow = found.clone();
     shadow
@@ -501,11 +576,14 @@ fn revision(
         .or_insert_with(|| Value::Object(serde_json::Map::new()))
         .as_object_mut()?
         .insert("template".into(), template.clone());
-    Some(Revision {
-        name: name.into(),
-        active: flagged || replicas > 0,
-        config_digest: digest::observed_digest(desired, &shadow),
-    })
+    Some((
+        Revision {
+            name: name.into(),
+            active: flagged || replicas > 0,
+            config_digest: digest::observed_digest(desired, &shadow),
+        },
+        replicas,
+    ))
 }
 
 #[cfg(test)]
@@ -530,9 +608,14 @@ mod tests {
         subject: Option<Subject>,
         pages: Vec<(String, u16, Vec<u8>)>,
         seen: RefCell<Vec<String>>,
+        attested_lease: Option<Duration>,
     }
 
     impl ArmGet for Recorded {
+        fn attested_remaining_lease_for_test(&self) -> Option<Duration> {
+            self.attested_lease
+        }
+
         fn identity(&self) -> Result<Subject, ApiError> {
             self.subject
                 .clone()
@@ -619,6 +702,7 @@ mod tests {
             subject: Some(observed()),
             pages,
             seen: RefCell::new(Vec::new()),
+            attested_lease: None,
         }
     }
 
@@ -990,7 +1074,9 @@ mod tests {
                     page(self.replicas.clone(), None),
                 ),
             ]);
-            arm(pages)
+            let mut reads = arm(pages);
+            reads.attested_lease = Some(Duration::from_secs(30));
+            reads
         }
     }
 
@@ -1075,6 +1161,163 @@ mod tests {
             Some("reader_evidence_unproven"),
             "{case}"
         );
+    }
+
+    #[test]
+    fn n1_stale_replay_without_attestation_refuses() {
+        let mut reads = Inventory::new().arm();
+        reads.attested_lease = None;
+        for _ in 0..2 {
+            unproven_read(read(&reads));
+        }
+    }
+
+    #[test]
+    fn n2_two_observed_replicas_with_one_listed_refuses() {
+        refuses("replica count mismatch", |i| {
+            i.revisions[0]["properties"]["replicas"] = json!(2);
+        });
+    }
+
+    #[test]
+    fn n3_missing_revision_id_refuses() {
+        refuses("missing revision id", |i| {
+            i.revisions[0].as_object_mut().unwrap().remove("id");
+        });
+    }
+
+    #[test]
+    fn n3_missing_revision_type_refuses() {
+        refuses("missing revision type", |i| {
+            i.revisions[0].as_object_mut().unwrap().remove("type");
+        });
+    }
+
+    #[test]
+    fn n3_missing_replica_id_refuses() {
+        refuses("missing replica id", |i| {
+            i.replicas[0].as_object_mut().unwrap().remove("id");
+        });
+    }
+
+    #[test]
+    fn n3_malformed_last_modified_fallback_refuses() {
+        refuses("malformed lastModifiedAt", |i| {
+            i.app.as_object_mut().unwrap().remove("etag");
+            i.app["systemData"] = json!({"lastModifiedAt": "yesterday"});
+        });
+    }
+
+    #[test]
+    fn n3_numeric_etag_does_not_fall_back() {
+        refuses("numeric etag", |i| {
+            i.app["etag"] = json!(17);
+            i.app["systemData"] = json!({"lastModifiedAt": "2026-12-01T12:00:00Z"});
+        });
+    }
+
+    #[test]
+    fn n3_blank_etag_does_not_fall_back() {
+        refuses("blank etag", |i| {
+            i.app["etag"] = json!(" \t");
+            i.app["systemData"] = json!({"lastModifiedAt": "2026-12-01T12:00:00Z"});
+        });
+    }
+
+    #[test]
+    fn n3_out_of_range_replica_count_refuses() {
+        refuses("out of range replicas", |i| {
+            i.revisions[0]["properties"]["replicas"] = json!(1e100);
+        });
+    }
+
+    #[test]
+    fn n3_fractional_replica_count_refuses() {
+        refuses("fractional replicas", |i| {
+            i.revisions[0]["properties"]["replicas"] = json!(1.5);
+        });
+    }
+
+    #[test]
+    fn attested_leases_are_capped_by_both_bounds_and_elapsed_time() {
+        let mut reads = Inventory::new().arm();
+        for lease in [Duration::ZERO, Duration::from_nanos(1)] {
+            reads.attested_lease = Some(lease);
+            unproven_read(read(&reads));
+        }
+        reads.attested_lease = Some(Duration::from_millis(100));
+        assert!(read(&reads).unwrap().remaining_lease <= Duration::from_millis(100));
+        reads.attested_lease = Some(Duration::from_secs(60));
+        assert!(read(&reads).unwrap().remaining_lease <= Duration::from_secs(1));
+        let mut source = fleet(&reads);
+        source.observer.staleness_bound = Duration::from_millis(200);
+        let request = Request::new(&fleet_binding()).unwrap();
+        assert!(source.read_fleet(&request).unwrap().remaining_lease <= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn active_replica_counts_must_match_even_without_the_active_flag() {
+        refuses("running replicas make revision active", |i| {
+            i.revisions[0]["properties"]["active"] = json!(false);
+            i.revisions[0]["properties"]["replicas"] = json!(2);
+        });
+        refuses("active revision reports no replicas", |i| {
+            i.revisions[0]["properties"]["replicas"] = json!(0);
+        });
+    }
+
+    #[test]
+    fn revision_counts_accept_only_json_u64_integers() {
+        for count in [json!(-1), json!(1.0), json!(1.5), json!(1e100), json!("1")] {
+            let mut item = revision_item(REVISION, true, 1);
+            item["properties"]["replicas"] = count;
+            assert!(revision(&item, APP, "contoso-reader--", &desired(), &desired()).is_none());
+        }
+        let item = revision_item(REVISION, true, u64::MAX);
+        let (_, count) = revision(&item, APP, "contoso-reader--", &desired(), &desired()).unwrap();
+        assert_eq!(count, u64::MAX);
+    }
+
+    #[test]
+    fn last_modified_fallback_requires_a_valid_rfc3339_timestamp() {
+        for timestamp in [
+            "2026-12-01T12:34:56Z",
+            "2024-02-29t23:59:59.123456789z",
+            "2026-12-01T12:34:56+05:30",
+            "2026-12-01T12:34:56.1-08:00",
+            "2000-02-29T00:00:00Z",
+        ] {
+            let mut inventory = Inventory::new();
+            inventory.app.as_object_mut().unwrap().remove("etag");
+            inventory.app["systemData"] = json!({"lastModifiedAt": timestamp});
+            assert_eq!(read(&inventory.arm()).unwrap().version, timestamp);
+        }
+        for timestamp in [
+            "",
+            "yesterday",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-00T00:00:00Z",
+            "2026-12-01T24:00:00Z",
+            "2026-12-01T12:60:00Z",
+            "2026-12-01T12:00:61Z",
+            "2026-12-01T12:00:00",
+            "2026-12-01 12:00:00Z",
+            "2026-12-01T12:00:00.Z",
+            "2026-12-01T12:00:00+24:00",
+            "2026-12-01T12:00:00+01:60",
+            "2026-12-01T12:00:00+0100",
+            "2026-12-01T12:00:00Zextra",
+            "2026-12-01T12:00:00.1",
+            "2026-12-01T12:00:00\u{00e9}",
+        ] {
+            assert!(!rfc3339(timestamp), "{timestamp}");
+        }
+        let fallback = json!({"lastModifiedAt": "2026-12-01T12:00:00Z"});
+        assert!(app_version(&json!({"etag": null, "systemData": fallback})).is_none());
     }
 
     #[test]
@@ -1213,7 +1456,10 @@ mod tests {
         );
 
         let mut replica = Inventory::new();
-        replica.replicas[0] = json!({"name": "replica-1"});
+        replica.replicas[0] = json!({
+            "id": format!("{APP}/revisions/{REVISION}/replicas/replica-1"),
+            "name": "replica-1"
+        });
         let reads = replica.arm();
         assert!(read(&reads).is_ok());
         assert_eq!(
