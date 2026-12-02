@@ -267,7 +267,8 @@ fn permissions_reject_partial_ambiguous_expired_and_replayed_receipts() {
         assert!(collect_scope(&binding(), &source).is_err());
     }
     let old = Request::new(&binding()).unwrap();
-    let edits: Vec<Box<dyn Fn(&mut Read<EffectiveAccess>)>> = vec![
+    type Edit = Box<dyn Fn(&mut Read<EffectiveAccess>)>;
+    let edits: Vec<Edit> = vec![
         Box::new(|r| r.remaining_lease = Duration::ZERO),
         Box::new(|r| r.version.clear()),
         Box::new(move |r| r.request = old.clone()),

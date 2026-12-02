@@ -1343,7 +1343,8 @@ fn phase_two_terminal_reconcile_rechecks_the_reservation_claim() {
             .memory
             .set_raw(&claim_name(world, 9), &claim_bytes(&successor));
     };
-    let cases: [(fn(&World), Error); 6] = [
+    type Tamper = fn(&World);
+    let cases: [(Tamper, Error); 6] = [
         (|w| w.memory.remove(&claim_name(w, 8)), Error::MissingProof),
         (superseded, Error::Stale),
         (
@@ -1432,10 +1433,7 @@ fn phase_two_reconciling_checks_the_claim_before_reading_authority() {
             } else {
                 world.memory.remove(&claim_name(&world, 8));
             }
-            assert_eq!(
-                world.driver().reconcile(world.id(), OWNER),
-                Err(error.clone())
-            );
+            assert_eq!(world.driver().reconcile(world.id(), OWNER), Err(error));
             let status = world.status();
             assert_eq!(status.phase, OperationPhase::Reconciling);
             assert!(status.indeterminate);

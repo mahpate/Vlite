@@ -992,10 +992,10 @@ mod tests {
         assert!(adapted.borrow().is_empty());
     }
 
-    /// F3.3: a scope collected before attempt A's first claim (generation
-    /// 1) is not A's once B took over (2) and A took back (3), though the
-    /// attempt name, the route and the scope's lease are all unchanged and
-    /// the scope was never consumed.
+    /// F3.3: a scope collected before attempt A's first claim
+    /// (generation 1) is not A's once B took over (2) and A took back
+    /// (3), though the attempt name, the route and the scope's lease are
+    /// all unchanged and the scope was never consumed.
     #[test]
     fn collected_pin_scope_is_bound_to_the_claim_generation_it_preceded() {
         use crate::server::tenant_provisioning::ActuatorStopped;
