@@ -31,9 +31,10 @@
   | `78cd0fe3` | Decision 23 slice 1: its evidence (red, mutants, validation) |
   | `34e18101` | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
   | `35c7c523` | REG-008: the served phase enum names `retired` |
-  | (this commit) | Decision 23 slice 3 (23(a)): the guard handoff and the custody grant |
+  | `69f31080` | Decision 23 slice 3 (23(a)): the guard handoff and the custody grant |
+  | (this commit) | Decision 23 slice 3: its mutant results |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`) and `a9bb9456` (`2fe62062`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1935,7 +1936,24 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - Test 4: `Refuse`, `left: Ok(())`, `right: Err(Lifecycle("lifecycle_guard_unavailable"))`.
   - Test 5: `cancellation requested: got Ok(())`.
 - **Green.** `-- server::failover server::authority server::auto_failover server::tenant_provisioning::guard`: 248 passed, 0 failed (`handoff-green.txt`).
-- **Mutants.** Pending: the batch (`mutations-d23-handoff.ps1`, 14 mutants, `-- server::failover server::tenant_provisioning::guard`) runs at this commit; its table follows in the next commit.
+- **Mutants.** 14, all killed. The batch (`mutations-d23-handoff.ps1`, results in `mutations-d23-handoff.txt`) ran at `69f31080` with `-- server::failover server::tenant_provisioning::guard` (191 tests); every file was restored byte-exact (SHA-256 checked).
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | D23H-G1 | the transfer grant also admits a write-enabled guard (`State::WriteEnabled if true`) | `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody`, `dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are`, `guard::tests::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer`, `guard::tests::only_the_holder_at_its_current_fence_may_transfer_while_it_holds` |
+  | D23H-G2 | the custody grant refuses a write-enabled guard (its arm removed) | `dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims`, `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody`, `guard::tests::dd009_custody_is_refused_if_the_guard_moves_during_its_fence_check`, `guard::tests::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` |
+  | D23H-G3 | the custody grant skips the fence check (`Operations::holds`) | `dd009_a_retained_fence_is_refused_after_a_takeover_and_back`, `dd009_the_handoff_needs_its_owner_and_no_cancellation_request`, and the two custody tests of `guard.rs` |
+  | D23H-G4 | the custody grant admits another holder's guard | `guard::tests::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` |
+  | D23H-G5 | the custody grant returns after the fence check, without reading the guard or comparing its version | `guard::tests::dd009_custody_is_refused_if_the_guard_moves_during_its_fence_check` |
+  | D23H-G6 | the custody grant skips the target check | `guard::tests::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` |
+  | D23H-L1 | `transferred` uses the transfer grant | `dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims`, `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody` |
+  | D23H-L2 | `after_transfer` uses the transfer grant | `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody` |
+  | D23H-L3 | `hand_over` skips its owner check | `dd009_the_handoff_needs_its_owner_and_no_cancellation_request` |
+  | D23H-L4 | `hand_over` enables writes first, then reads the receipt and checks the owner | `dd009_the_handoff_needs_its_owner_and_no_cancellation_request`, `dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are` |
+  | D23H-L5 | `hand_over`'s owner check settles (a requested cancellation does not refuse it) | `dd009_the_handoff_needs_its_owner_and_no_cancellation_request` |
+  | D23H-L6 | `hand_over` never enables writes | `dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims`, `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody` |
+  | D23H-L7 | `transferred` does not settle (a requested cancellation refuses reading a landed T) | `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_a_managed_transfer_settles_under_a_requested_cancellation`, `dd009_a_requested_cancellation_still_settles_a_landed_transfer` |
+  | D23H-L8 | `Managed` never uses the custody grant (`if false`) | `dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims`, `dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody` |
 - **Validation.**
   - Full lib: 3206 passed, 0 failed, 10 ignored (`handoff-fulllib.txt`).
   - `tests/server_guard_differential.rs` (`guard.rs` changed): 23 passed, 0 failed (`handoff-differential.txt`).
