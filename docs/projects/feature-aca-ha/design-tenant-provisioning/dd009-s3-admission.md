@@ -816,9 +816,9 @@
 ## (g) Quarantine-only collection: S6 slice B1 (coordinator decision 24(h) and rulings 1-4)
 
 - **Base.** `d7060fe3`: slice (d) part 2 (`8bf99950`) with HA `83e06f1b` merged. HA `63197e0f` is not merged yet: its `writer_authority/disposable.rs:319` calls the four-argument `WriterFence::disposable` that part 2 replaced, so the merge waits for batch 14 (part 2 with S2c2). Baseline `cargo test --locked --features server --lib --no-fail-fast` on `d7060fe3`: 3164 passed, 0 failed, 10 ignored.
-- **Commits.** Two, because S2d needed the constructor first:
+- **Commits.** Two code commits, because S2d needed the constructor first:
   - **Part 1, `bfffc7e5`**: `Runtime::open_attempt` and its `before-backup-state-write` hook. It was pushed ahead at the coordinator's request, because the hook's site is captured by `open_attempt` and ships in the same commit (22(d) hook routing).
-  - **Part 2, this commit on top of it**: the collector gate, the runtime refusals, the legacy goldens and the documentation.
+  - **Part 2, `260bd715`**, on top of it: the collector gate, the runtime refusals, the legacy goldens and the documentation. The next commit only adds the validation block below.
   - All of (g) was first built and mutation-tested as one local commit, `3bf2e1bc` (never pushed). Part 2 is that commit's code rebased on part 1: `git merge-file --ours`, with part 1's `open_attempt` region winning, plus the new legacy golden test. `cloud_backup.rs`, the quarantine tests, `writer_first_head.rs`, `openapi.json` and `graph_surface_parity.rs` are byte-identical to `3bf2e1bc`.
 - **Source.** Decision 24(h) (S6 slice B; pool report `1a63162b`, `dd009-s6-wiring.md` section 3 and its slice B row), the first addendum (decision 2f, handoff H-S3), and the coordinator's rulings on my four proposed calls:
   1. An unreadable or invalid authority refuses `Sets::collect` with the authority's error, before `catalog()`.
@@ -958,7 +958,20 @@
   | Pa5 | The site captured with a request id (`barrier_site(Some("state"))`) | 68 passed, 1 failed | the same test: `ha_fault_barrier_not_arrived` |
   | Pa6 | The freshness check removed | 68 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
   | Pa7 | Staging removed before the freshness check | 68 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
-G_VALIDATION
+- **Validation.**
+  - Part 1, at `bfffc7e5`:
+    - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass.
+    - `cargo check --locked --features server --lib` and `--features "server ha-fault-barriers" --lib` both finish with no warning.
+    - `cargo test --locked --features server --lib --no-fail-fast`: 3166 passed, 0 failed, 10 ignored. That is `d7060fe3`'s 3164 plus the fresh-directory and backup-state tests.
+    - `python tests/api_reference.py`: OK, 952 items, unchanged. `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py`: OK.
+  - Part 2, at `260bd715` (this section's code commit; the commit after it only adds this block):
+    - `cargo fmt --check` and the same clippy pass. Both `cargo check` builds finish with no warning.
+    - Full lib: 3174 passed, 0 failed, 10 ignored. That is part 1's 3166 plus 8 new: the four quarantine tests, the three runtime collection tests and the runtime golden.
+    - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 271 passed, 0 failed, 5 ignored.
+    - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed, 0 failed, with the approved REG-008 entries for the collect route.
+    - The three Python checks: unchanged (952 items; 69 method/actions across 58 paths; OK). The 409 is a documented response, not a new route or API item.
+  - The runtime golden is a true regression guard: on `d7060fe3` (before slice B) with only the test and its helpers added, `a_legacy_collection_keeps_its_report_status_and_audit_bytes` passes (1 passed, 3174 filtered out).
+  - `cloud_backup.rs`, the quarantine tests, `writer_first_head.rs`, `openapi.json` and `graph_surface_parity.rs` are byte-identical between `3bf2e1bc` and `260bd715` (`git diff --stat` is empty), so Mg1-Mg19 ran against the collector code that ships.
 
 ## Change requests
 
