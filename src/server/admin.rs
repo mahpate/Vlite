@@ -436,10 +436,20 @@ pub(super) fn configured_service(
                 "invalid_arguments: archive policy requires a private runtime directory",
             )
         })?;
-        if !directory.try_exists()? {
-            super::cloud_backup::create_private_subdir(directory)?;
-        }
-        let runtime = super::backup_policy::Runtime::open(directory.clone())?;
+        // S3's `open_attempt` CR: a disposable writer's runtime opens on its
+        // attempt's own backup-state, which it creates, only while that is
+        // fresh. Retained state there refuses the start and is kept.
+        let runtime = match &service.writer_attempt {
+            Some(attempt) => {
+                super::backup_policy::Runtime::open_attempt(directory.clone(), attempt)?
+            }
+            None => {
+                if !directory.try_exists()? {
+                    super::cloud_backup::create_private_subdir(directory)?;
+                }
+                super::backup_policy::Runtime::open(directory.clone())?
+            }
+        };
         control.cloud.set(Arc::new(runtime)).map_err(|_| {
             std::io::Error::other("invalid_arguments: archive runtime is already configured")
         })?;

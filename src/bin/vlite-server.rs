@@ -1056,6 +1056,11 @@ async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>, health: Option<Gr
 
 async fn run() -> Result<i32, Box<dyn Error>> {
     let mut config = config()?;
+    // DD-009 S7 hook item 2, fault-barrier builds only: with
+    // `VLITE_HA_CONTROL`, the private control channel starts first and holds
+    // the startup at its `go` gate, before any authority, listener or file.
+    #[cfg(feature = "ha-fault-barriers")]
+    tokio::task::spawn_blocking(vlite::server::start_ha_control).await??;
     #[cfg(feature = "otel")]
     let telemetry = vlite::server::telemetry::configure(config.otlp_endpoint.as_deref())?;
     #[cfg(not(feature = "otel"))]
@@ -1429,7 +1434,14 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         }
     };
     if config.archive_policy_file.is_some() {
-        service.initialize_archive_base().await;
+        if config.writer_image_root.is_some() {
+            // Decision 22(e): a disposable writer's first baseline publication
+            // runs on a detached post-bind worker, so its listener serves
+            // while the data latch is still closed.
+            drop(service.spawn_initial_archive_base());
+        } else {
+            service.initialize_archive_base().await;
+        }
     }
     if let Some(apply) = &mut apply {
         apply.start(service.clone());
@@ -1521,6 +1533,14 @@ async fn serve(
                 result = signals.recv() => (result, false),
                 () = authority_stop => (Ok(()), true),
             };
+            // DD-009 S7 hook item 4, fault-barrier builds only: an active
+            // control may park the shutdown here, before the drain begins. A
+            // control failure still stops the listeners.
+            #[cfg(feature = "ha-fault-barriers")]
+            if let Err(error) = vlite::server::park_ha_shutdown().await {
+                let _ = stop_tx.send(true);
+                return Err(std::io::Error::other(error));
+            }
             // Writer/reader: `/ready` answers 503 `draining` from here on.
             if let Some(service) = &draining {
                 service.begin_drain();
