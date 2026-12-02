@@ -24,9 +24,10 @@
   | `9677e133` | Decision 17: CR-S5-1 (2/2), the production classifier |
   | `c7b12138` | Decision 17: CR-S5-L3, the `Journal.fence` wording |
   | `32b5a959` | Decision 23 design note (no code) |
-  | (this commit) | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
+  | `20c37eff` | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
+  | (this commit) | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`) and `6808e377` (`a26961bd`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`) and `70042e58` (`eaebb98e`). None of them changed a file in this write scope.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`) and `7d6fe2eb` (`354a7bb4`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`) and `827d4d13` (`d9632aa0`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1362,11 +1363,21 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
   - `cargo test --locked --features server,mcp --test graph_surface_parity` passed 7/7.
   - The site checks on a scratch build passed: `site_links`, `release_docs`, `agent_docs`, `content_budget` and `api_route_inventory`.
-- **Validation.** Recorded at the merge with `mahpate-vlite-ha-continue` that follows this commit (see the slice table).
+- **Validation.** At the merge head `827d4d13` (this commit's parent: L5 `20c37eff`, HA `354a7bb4` and ha-docs `d9632aa0`):
+  - `cargo fmt --check` passed.
+  - `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3130 passed, 0 failed, 10 ignored.
+  - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+  - `node --test tests/admin_tools.test.cjs`, `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
 
 ## Decision 23 design note: a production managed transfer and the seeded-install bootstrap
 
-- **Status.** This is a design for coordinator decision 23, written under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval."). Nothing in it is implemented, and no gate changes until the coordinator decides. Line numbers are at `a76efb14` unless a citation says otherwise.
+- **Status.** This is the design for coordinator decision 23, written under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval."). The coordinator approved it (HA-COORD 2026-12-02, rulings (a)-(f)); the design PRD records the decision ("Decision 23", `mahpate-ha-docs` `2519cc54`). The note below stays as written at `32b5a959`. Implementation lands in later slices of this file, each with its own red-first evidence; no gate changes. Line numbers are at `a76efb14` unless a citation says otherwise.
+- **Conditions the ruling added.**
+  - Landing condition (b): the managed step-4 path never reaches HA in a batch without CR-S5-S2a (`writer_profile_mismatch`, both directions). This slice's suite includes a test that a legacy writer refuses a marked record. While S2a is not on HA, that code stays on this branch.
+  - The 23(a) addendum: for the transfer-kind slice, `tests/admin_tools.test.cjs` gets an explicit, named exemption, `CLI_ONLY_KINDS = {"transfer"}`, citing decision 23(a), with no `src/dashboard` edit and no recapture. The parity check still fails for any other unlisted kind, and fails if "transfer" is in both `DEPLOY_KINDS` and `CLI_ONLY_KINDS`. Before HA delivery, a separate final UI task (scheduled by the coordinator, not this slice) adds a plain label, removes the exemption and does a real tour recapture. No new `TerminalOutcome` and no new rendered phase.
+  - 23(e): slice E's red-first tests cover two concurrent resumers, a paused old attempt's late effect refused at the resource, an unresolved Reconciling refused, and T never re-run.
 - **Inputs.**
   - The coordinator's request (HA-COORD 2026-12-02).
   - The frozen identity and ordering contract (design PRD).
