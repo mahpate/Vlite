@@ -458,3 +458,57 @@ runner remain in session artifacts under `files/s4-follow-up/`.
 No requested command was skipped. The ten opt-in/ignored library tests, live
 Azure/Azurite and Unix-only checks were **NOT EXECUTED**. Legacy production reader
 logic is unchanged; the full library and existing 15-test CLI suites pass.
+
+## K1c: strict readers refuse memory bindings (decision 27 addendum 1)
+
+Source: pool plan `2c0fd1af`, run on 46psc. Result `dd6fb81d` on base
+`fe6f9287` (HA batch 16). The coordinator reviewed and accepted it and merged it
+locally into batch 17; it is not on HA until batch 17 lands. The evidence below
+was relayed by the coordinator. This documentation session checked the source
+lines and test names at `dd6fb81d` but did not rerun the tests or mutants.
+
+Change (five files: `src/bin/vlite-server.rs`, `src/server/reader_apply.rs`,
+`src/server/reader_apply/strict.rs`, `tests/server_reader_apply_cli.rs` and
+`docs/HA-ACA.md`):
+
+- `vlite-server.rs` `config()` refuses `reader_memory_bindings_unsupported`
+  when a memory-bindings file is set and the reader-apply config carries an
+  enrollment target (`vlite-server.rs:756-765`). The flag and
+  `VLITE_MEMORY_BINDINGS_FILE` feed one variable (`vlite-server.rs:301-302`).
+  The refusal happens at configuration validation, before any listener,
+  storage request, pin or slot.
+- `EnrollmentTarget::authenticate` keeps `reader_apply_reseed_required`, but its
+  message is now "strict enrollment receipts are unproven: <verifier code>"
+  (`strict.rs:86-91`). A head that moved during verification is therefore
+  distinguishable from forged receipts.
+- `docs/HA-ACA.md` gains the `reader_memory_bindings_unsupported` (409) runbook
+  row.
+
+Tests:
+
+| Test | Kind | Covers |
+|---|---|---|
+| `strict_reader_refuses_memory_bindings_before_any_effect` | CLI | Flag and variable; zero storage requests. |
+| `legacy_reader_with_memory_bindings_is_unchanged` | CLI | Reaches the authority read, then the marked-authority backstop (`reader_enrollment_required`). |
+| `strict_authenticate_preserves_verifier_error_code_in_message` | lib | Stale and unproven verifier codes survive in the message. |
+
+Worker evidence:
+
+- RED: 3 expected failures; the legacy case passed, as intended.
+- GREEN: lib 3221 passed, 0 failed, 10 ignored; reader CLI 19 passed.
+- Mutants, all killed:
+
+| Mutant | Fault |
+|---|---|
+| C1 | No refusal. |
+| C2 | Flag only (the variable is not refused). |
+| C3 | Refusal after enrollment. |
+| C4 | Legacy readers refused too. |
+| C5 | Verifier-code suffix dropped. |
+
+- Gates passed: `cargo fmt`, Clippy (all targets and all features) and
+  `api_reference`.
+
+Boundary: K1b's `with_reader_apply` binding-generation check remains the
+backstop. Legacy readers and writers are unchanged. CR-S4-1 still needs K2b and
+K3, and every gate stays NOT PASSED.
