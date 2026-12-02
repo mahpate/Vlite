@@ -20,6 +20,7 @@
   | `b826b422` | Review CR-S5-3 and CR-S5-4, and the F3 note |
   | `7698df86` | The G9 route-rollback row |
   | `62b75fbe` | Review CR-S5-5 to CR-S5-7 |
+  | `cb3caa4e` | Decision 17: CR-S5-1 (1/2), the authority-record marker |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`) and `2332dd3e` (`6005c9df`). None of them changed a file in this write scope.
 
@@ -1190,3 +1191,88 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   | C1-M7 | `prepare_transfer` clears it | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
   | C1-M8 | phase two's `candidate()` clears it | `phase_two_transfer_keeps_the_writer_profile` |
 - **Validation.** `cargo fmt --check` passed. `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passed (the first run flagged `result_large_err` on a test closure, now fixed). The full lib (`cargo test --locked --features server --lib --no-fail-fast`): 3057 passed, 0 failed, 10 ignored.
+
+### CR-S5-1 commit 2: the production classifier
+
+- **Change.**
+  - `failover.rs`:
+    - `AuthorityProfiles::profile` makes one `AuthorityStore::read` of the target and writes nothing. That read parses and validates the record. It answers:
+      - no marker: `Legacy`; `disposable-v1`: `Managed`;
+      - `AuthorityError::Missing`: `ProfileUnavailable::Missing`;
+      - `AuthorityError::Invalid` (unparseable, too large or failing validation, an unknown profile included): `ProfileUnavailable::Invalid`;
+      - any other error: `ProfileUnavailable::Unreadable`.
+    - `ProfileUnavailable` is an enum of those three. `admit_shortcut` maps them to `failover_profile_unavailable`, `failover_authority_missing` and `failover_authority_invalid`. It logs `failover_refused` only for a managed or unreadable target. For a missing or invalid record, `run` logs the one event `build_report` used to log, and the tick logs none, as before.
+    - `failover_command` passes `&AuthorityProfiles`. `NoManagedTargets` is now `#[cfg(test)]`, so wiring it back into either command fails the non-test build (C2-W1, C2-W2).
+    - The phase-two receipt DTO, `api::AuthorityRecord`, gains `writer_profile` with `#[serde(default, skip_serializing_if = "Option::is_none")]`, and `From<&Record>` copies it. A legacy receipt has no key, so its bytes are unchanged.
+  - `auto_failover.rs`:
+    - `auto_command` passes `Box::new(AuthorityProfiles)`.
+    - `Supervisor::tick` does not admit a missing or invalid record (`None`) and goes on to its policy check, which decides as before: `Disabled` or `Held("policy_unavailable")`. With the policy on, it resets the failure count and holds `authority_unavailable`, what its own authority read returned before. A managed or unreadable target holds as in G1. The tick reads nothing new.
+- **Behaviour changes** (both from the approved mapping; nothing else moves):
+  - A marked target is refused `failover_managed_target` before any effect (G1), now in production.
+  - A store or read failure on the authority record is `failover_profile_unavailable`. The manual commands used to answer `failover_authority_unavailable`. The tick used to hold `authority_unavailable` with the policy on and return `Disabled` with it off; it now holds `failover_profile_unavailable` either way, because admission comes before the policy read (G1's order).
+- **Why one classification read suffices.** The classifier's read is not the read a shortcut acts on (its report, probe, fence and transfer CAS read again). That is safe because a record's profile is fixed for its life:
+  - only `create_profiled` writes a profile, and creation is create-only;
+  - every authority transition keeps it (commit 1's tests, C1-M4 to C1-M8);
+  - no product code deletes `authority.json`: every non-test `ObjectStore::delete` call removes another object (reader pins, backup-set data, an invalid auto-failover policy).
+
+  So every record a shortcut later reads, fences on or swaps has the profile the classifier read. A raw store writer is outside property P: it could as well rewrite a marked record as unmarked.
+- **Tests.** Selector: `cargo test --locked --features server --lib -- dd009_ phase_two_transfer_keeps_the_writer_profile`.
+  - `failover::tests::dd009_authority_profiles_classify_from_one_read_of_the_record`. Nine rows:
+    - managed;
+    - managed after a transfer;
+    - legacy;
+    - legacy and serving;
+    - missing;
+    - unreadable (`Fault::Refuse`);
+    - an unknown read outcome (`Fault::Before`);
+    - invalid (`{}`);
+    - an unknown profile (`"disposable-v2"`).
+
+    Each row checks the answer, that the store saw exactly one call (`get`), and that the record's bytes are unchanged.
+  - `failover::tests::dd009_the_production_classifier_refuses_a_marked_target_before_any_effect`: report and execute against a marked, serving target refuse `failover_managed_target` with no put, and the record is unchanged. A legacy target still reports and transfers.
+  - `failover::tests::dd009_a_missing_or_invalid_record_keeps_its_legacy_codes` (differential): for a missing, an invalid and an unknown-profile record, report and execute give the same legacy code, with no write, through `AuthorityProfiles` as through the pre-change `NoManagedTargets`.
+  - `failover::tests::dd009_a_missing_or_invalid_record_keeps_its_one_manual_event`: both classifiers emit exactly `[warn failover_authority_missing, warn failover_authority_invalid]`. It runs in a child process (`VLITE_DD009_LEGACY_EVENT_CHILD`), because the log buffer is process-wide.
+  - `auto_failover::tests::dd009_the_production_classifier_holds_a_marked_target`: the supervisor holds `failover_managed_target` on every tick, ready or down, with no fence, promotion or write. A legacy target is still promoted.
+  - `auto_failover::tests::dd009_the_tick_keeps_its_legacy_outcomes_for_a_missing_or_invalid_record` (differential): for a missing, an invalid and an unknown-profile record, with the policy off, on and unreadable, three ticks give what `NoManagedTargets` gives: `Disabled`, `Held("authority_unavailable")` and `Held("policy_unavailable")`, with no fence, promotion or write.
+  - `auto_failover::tests::dd009_the_tick_logs_no_refusal_for_a_missing_or_invalid_record`: no `failover_refused` event. It runs in a child process (`VLITE_DD009_TICK_EVENT_CHILD`).
+  - `auto_failover::tests::dd009_a_missing_or_invalid_record_restarts_the_failure_count` (differential, threshold 2): a record that is missing or invalid for one tick and then comes back is not promoted on the failure counted before. Both classifiers give `[Suspected(1), Held("authority_unavailable"), Suspected(1)]`.
+  - `failover_phase_two::tests::phase_two_transfer_keeps_the_writer_profile`, now for a legacy and a managed record: the T receipt names the profile, and a legacy receipt serializes with no `writer_profile` key.
+- **Red.** The scaffold had the `ProfileUnavailable` enum, the admission mapping and the logging split. But `AuthorityProfiles` answered `Ok(Legacy)` without reading, both commands still passed `NoManagedTargets`, and the DTO mapped `writer_profile: None`. With the selector above: 46 passed, 4 failed.
+  - `dd009_authority_profiles_classify_from_one_read_of_the_record`: row `managed`, left `Ok(Legacy)`.
+  - `dd009_the_production_classifier_refuses_a_marked_target_before_any_effect`: ``called `Result::unwrap_err()` on an `Ok` value``. The marked target's report was produced.
+  - `dd009_the_production_classifier_holds_a_marked_target`: left `Healthy`.
+  - `phase_two_transfer_keeps_the_writer_profile`: "the receipt names the profile", left `None`.
+
+  The four legacy pins passed on the scaffold, as pins must: the two manual legacy-code and event tests, and the two tick outcome and log tests. The restart test and the legacy-receipt check were added after the fix. Each is differential against the pre-change adapter or bytes, and each is shown failing under its mutant (C2-T2, C2-M14).
+- **Green.** Selector above: 51 passed. `server::failover server::auto_failover`: 188 passed.
+- **Mutants.** Selector `server::failover server::auto_failover` (188 tests). C2-W1 and C2-W2 run the non-test build instead (`cargo check --locked --features server --lib`, `mutate.ps1 -Check`), because no test can run the commands' cloud connection. 20 of 21 are killed; C2-M15 is equivalent.
+
+  | ID | Mutation | Failing tests |
+  |---|---|---|
+  | C2-M1 | classifier: a read error is `Legacy` | the classify test |
+  | C2-M2 | classifier: `disposable-v1` is `Legacy` | the classify test and both production-classifier tests |
+  | C2-M3 | classifier: missing is `Legacy` | the classify test (the report step still refuses `failover_authority_missing`) |
+  | C2-M4 | classifier: missing is `Unreadable` | 6: the classify test, the two manual legacy tests and the three tick tests (outcomes, no log, restart) |
+  | C2-M5 | classifier: invalid is `Unreadable` | the same 6 |
+  | C2-M6 | classifier: invalid is `Legacy` | the classify test |
+  | C2-M7 | classifier: an unmarked record is `Managed` | 4: the classify test, both production-classifier tests and the restart test |
+  | C2-M8 | the classifier reads twice | the classify test (`["get"]`) |
+  | C2-M9 | admission: missing becomes `failover_profile_unavailable` | 5: the two manual legacy tests and the three tick tests |
+  | C2-M10 | admission: invalid becomes `failover_profile_unavailable` | the same 5 |
+  | C2-M11 | admission logs every refusal | the tick log test and the manual event test (two events) |
+  | C2-M12 | `run` drops the legacy event | the manual event test |
+  | C2-M13 | the receipt DTO drops the profile | `phase_two_transfer_keeps_the_writer_profile` |
+  | C2-M14 | the receipt DTO drops `skip_serializing_if` | `phase_two_transfer_keeps_the_writer_profile`: a legacy receipt gains `"writer_profile":null` |
+  | C2-M15 | the receipt DTO drops `default` | none. **Equivalent**: serde reads a missing `Option` field as `None` without `default`. The authority `Record` needs `default` only because of its `deserialize_with` (C1-M1b) |
+  | C2-T1 | tick: no deferral, so a missing record holds `failover_authority_missing` | the three tick tests |
+  | C2-T2 | tick: the deferred branch keeps the failure count | the restart test: the record that comes back is fenced and promoted |
+  | C2-T3 | tick: the deferred branch returns `Disabled` | the three tick tests |
+  | C2-T4 | tick: the deferred branch holds before the policy check | the tick outcomes test (policy off or unreadable) |
+  | C2-W1 | `failover_command` passes `&NoManagedTargets` | non-test build: ``error[E0425]: cannot find value `NoManagedTargets` in this scope`` |
+  | C2-W2 | `auto_command` passes `Box::new(super::failover::NoManagedTargets)` | non-test build: ``error[E0425]: cannot find value `NoManagedTargets` in module `super::failover` `` |
+- **Validation.**
+  - `cargo fmt --check` passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passed.
+  - The full lib: 3065 passed, 0 failed, 10 ignored.
+  - `tests/server_guard_differential.rs`: 23 passed.
+  - The non-test `cargo check --locked --features server --lib` builds without warnings. The `dead_code` allows on `Profile::Managed`, `ProfileUnavailable::Missing` and `ProfileUnavailable::Invalid` are gone, because production now constructs them.
