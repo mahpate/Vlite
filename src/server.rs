@@ -55,6 +55,7 @@ mod gateway_trust_tests;
 mod graph;
 mod group_commit;
 mod guard;
+mod image_quarantine;
 mod kv;
 #[cfg(test)]
 mod writer_fence_wiring_tests;
