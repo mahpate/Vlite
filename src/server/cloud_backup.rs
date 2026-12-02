@@ -1412,7 +1412,13 @@ impl Sets {
         };
         let published = match self.finish(&pending, Some((staging, etag)), now, authorize)? {
             Publication::Published(record) => record,
-            Publication::Pending(_) => return Err(AuthorityError::Unresolved.into()),
+            // The same answer as an unresolved head CAS, but this
+            // publication never tried its CAS: only that CAS answers
+            // `Authority(Unresolved)`, which leaves a DD-009 writer's
+            // archived position unknown (S3 (e)).
+            Publication::Pending(_) => {
+                return Err(ApiError::from(AuthorityError::Unresolved).into());
+            }
         };
         let key = self.record_key(id);
         let readback = self.meta.get(&key, META_MAX).map_err(ApiError::from)?;
