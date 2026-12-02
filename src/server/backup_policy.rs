@@ -613,6 +613,22 @@ impl Handle {
             Err(error) => error,
         }
     }
+
+    /// DD-009 S3 (e): what a failed head CAS leaves of a disposable writer's
+    /// archived position. An unresolved CAS leaves it unknown, since the
+    /// head may have landed. A CAS that lost keeps it only while the head it
+    /// lost to is still at the archived position. A no-op for other writers.
+    fn head_outcome(&self, error: &authority::AuthorityError) {
+        match error {
+            authority::AuthorityError::Unresolved => {
+                self.writer_fence.mark_archive_unknown("head_unresolved");
+            }
+            authority::AuthorityError::HeadMoved(current) => {
+                self.writer_fence.archive_head_moved(current);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -1806,13 +1822,25 @@ impl Runtime {
         }
         let archive = match handle.writer_fence.authority() {
             Some((store, claim)) => {
-                sets.resolve_ha_baseline(store)
-                    .map_err(|error| handle.ha_error(error))?
-                    .ok_or_else(missing_baseline)?;
-                OpenArchive::Ha(Box::new(
-                    sets.open_archive_ha(store, claim)
-                        .map_err(|error| handle.ha_error(error))?,
-                ))
+                let opened = sets
+                    .resolve_ha_baseline(store)
+                    .map_err(|error| handle.ha_error(error))
+                    .and_then(|resolved| resolved.ok_or_else(missing_baseline))
+                    .and_then(|_| {
+                        sets.open_archive_ha(store, claim)
+                            .map_err(|error| handle.ha_error(error))
+                    });
+                // DD-009 S3 (e): a head that names no intact archive leaves
+                // no archived position to continue, so the next archive
+                // cycle takes a new snapshot instead of failing checkpoints.
+                if let Err(error) = &opened
+                    && matches!(error.code, "cloud_set_corrupt" | "pitr_baseline_missing")
+                {
+                    handle
+                        .writer_fence
+                        .mark_archive_unknown("archive_head_unusable");
+                }
+                OpenArchive::Ha(Box::new(opened?))
             }
             None => OpenArchive::Legacy(Box::new(
                 sets.open_archive(&baseline.ok_or_else(missing_baseline)?)?,
@@ -1921,16 +1949,30 @@ impl Runtime {
                         archive, &segment, &bundle, now, &authorize, store, claim,
                     )
                 }
-                .map_err(|error| handle.ha_error(error))?;
-                // DD-009 S3: the checkpoint releases exactly its cut.
+                .map_err(|error| {
+                    if let cloud::archive::HaArchiveError::Authority(error) = &error {
+                        handle.head_outcome(error);
+                    }
+                    handle.ha_error(error)
+                })?;
+                // DD-009 S3: the checkpoint releases exactly its cut. Its head
+                // CAS is confirmed, so a receipt that cannot be applied leaves
+                // the archived position unknown (S3 (e)).
                 if let Some(cut) = &cut {
-                    handle.writer_fence.confirm_checkpoint(
-                        cut,
-                        &writer_fence::admission::CheckpointReceipt {
-                            set_id: archive.set_id.clone(),
-                            checkpoint: appended.checkpoint.clone(),
-                        },
-                    )?;
+                    handle
+                        .writer_fence
+                        .confirm_checkpoint(
+                            cut,
+                            &writer_fence::admission::CheckpointReceipt {
+                                set_id: archive.set_id.clone(),
+                                checkpoint: appended.checkpoint.clone(),
+                            },
+                        )
+                        .inspect_err(|_| {
+                            handle
+                                .writer_fence
+                                .mark_archive_unknown("receipt_unapplied");
+                        })?;
                 }
                 appended.checkpoint
             }
@@ -2200,35 +2242,51 @@ impl Runtime {
                 let _site = writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
                 sets.publish_ha(store, claim, &ha, &uploads, now, &authorize)
             }
-            .map_err(|error| handle.ha_error(error))?;
-            let (_, record, _) = sets
-                .resolve_ha_baseline(store)
-                .map_err(|error| handle.ha_error(error))?
-                .filter(|(_, record, _)| record.set_id == set_id)
-                .ok_or_else(|| {
-                    conflict(
-                        "writer_rebase_required",
-                        "the authority head moved after publication; take a new snapshot",
-                    )
-                })?;
-            // DD-009 S3: only this attempt's exact head CAS for this cut
-            // confirms the baseline, opening the data latch the first time.
-            if let Some(cut) = &cut {
-                // D-S8-1, S2 interface section 9 step 13: the first head is
-                // at the authority, its receipt not yet applied to the latch.
-                #[cfg(any(test, feature = "ha-fault-barriers"))]
-                if let Some(site) = handle.writer_fence.first_head_site() {
-                    barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
+            .map_err(|error| {
+                if let cloud::HaPublicationError::Authority(error) = &error {
+                    handle.head_outcome(error);
                 }
-                handle.writer_fence.confirm_snapshot(
-                    cut,
-                    &writer_fence::admission::SnapshotReceipt {
-                        observed: committed,
-                        set_id,
-                        database_sha256,
-                    },
-                )?;
-            }
+                handle.ha_error(error)
+            })?;
+            // DD-009 S3 (e): the head names this set now. Until its receipt
+            // is applied, the archived position is not the one the authority
+            // names, so a receipt that cannot be applied leaves it unknown.
+            let confirmed: Result<cloud::Record, ApiError> = (|| {
+                let (_, record, _) = sets
+                    .resolve_ha_baseline(store)
+                    .map_err(|error| handle.ha_error(error))?
+                    .filter(|(_, record, _)| record.set_id == set_id)
+                    .ok_or_else(|| {
+                        conflict(
+                            "writer_rebase_required",
+                            "the authority head moved after publication; take a new snapshot",
+                        )
+                    })?;
+                // DD-009 S3: only this attempt's exact head CAS for this cut
+                // confirms the baseline, opening the data latch the first time.
+                if let Some(cut) = &cut {
+                    // D-S8-1, S2 interface section 9 step 13: the first head is
+                    // at the authority, its receipt not yet applied to the latch.
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    if let Some(site) = handle.writer_fence.first_head_site() {
+                        barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
+                    }
+                    handle.writer_fence.confirm_snapshot(
+                        cut,
+                        &writer_fence::admission::SnapshotReceipt {
+                            observed: committed,
+                            set_id,
+                            database_sha256,
+                        },
+                    )?;
+                }
+                Ok(record)
+            })();
+            let record = confirmed.inspect_err(|_| {
+                handle
+                    .writer_fence
+                    .mark_archive_unknown("receipt_unapplied")
+            })?;
             return Ok((sets, record, settled));
         }
         let publication = sets.publish(&manifest, &uploads, now, &authorize)?;
@@ -4819,7 +4877,7 @@ mod tests {
             .map(|bytes| serde_json::from_slice(&bytes).unwrap())
     }
 
-    fn setup_ha() -> (Env, super::super::authority::AuthorityStore) {
+    pub(super) fn setup_ha() -> (Env, super::super::authority::AuthorityStore) {
         use super::super::{authority::AuthorityStore, writer_fence::WriterFence};
         let mut env = setup();
         let h = Handle::new(&env.service);
