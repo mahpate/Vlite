@@ -262,6 +262,14 @@
   | M-G2f | Write-enabled transfers: `State::Held => {}` replaced by `State::Held \| State::WriteEnabled => {}` | 169 passed, 1 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` |
 
 - **What this does not do.** It does not take or release the guard, claim a fence or decide who holds the global lifecycle slot (the integrator's port; see the change requests). `Operations::holds` is a check-then-write admission (F3 slice 4): an actuator superseded after the check is not revoked, so the transfer stays protected by the authority CAS on the version read before, and by the reservation and hold barriers. The composed "pause at the transfer boundary" test, with foreign manual, automatic and other-operation transfers attempted while the holder's CAS is in flight, is in the coordinator slice below.
+- **Test hardening after independent replay.** The coordinator's adversarial replay of `d4efbe87` (pool plan `cb031d66`, report `ca13e08e:reports/cb031d6664044de8ab84bb93b5386772/e5a8a24ede6b4fd0934be54aa892396b.md`) killed MX2-MX4 but found two gaps in the G2 tests. Both are closed by test-only changes to `guard.rs`, and the code is unchanged.
+
+  | Mutant | Exact mutation | Before | After |
+  |---|---|---|---|
+  | MX1 | `if current.tenant != held.tenant \|\| current.operation_id != held.operation_id {` replaced by `if current.tenant != held.tenant {` (the guard's operation binding dropped) | Killed only incidentally: the "another operation" row used `OTHER` with the holder's fence, so it failed `actuator_fence_stale` instead of `lifecycle_guard_held` (`MX1-before`, 13 passed, 1 failed in `server::tenant_provisioning::guard`) | The row now claims `OTHER`'s own fence (`ops.claim(OTHER, "worker-b", None)`), so only the operation binding refuses it. Under MX1: `another operation: got Ok(()), want Err("lifecycle_guard_held")`, 173 passed, 1 failed (`only_the_holder_at_its_current_fence_may_transfer_while_it_holds`) |
+  | MX5 | `Some((now, now_version)) if now == current && now_version == version => Ok(()),` replaced by `Some((now, _now_version)) if now == current => Ok(()),` (content compared, version dropped) | Survived | New test `an_owner_transfer_refuses_a_same_content_guard_rewrite`: the guard's exact bytes are rewritten under a new version while `holds` reads the journal. Under MX5: `left: Ok(())`, `right: Err("lifecycle_guard_conflict")`, 173 passed, 1 failed |
+
+  Green: `cargo test --locked --features server --lib -- server::tenant_provisioning::guard`, 15 passed. As the replay noted, `move_to` is idempotent and forward-only, so the same-content rewrite models any other writer of the store object; the version check stays.
 
 ## G1/T1 (shortcut part): a managed DD-009 target never takes the manual or automatic shortcut
 
@@ -386,7 +394,7 @@
   +        Box::new(NoManagedTargets),
   ```
 
-  Doc comments are omitted above; the source carries them.
+  Doc comments are omitted above; the source carries them. `Profile::Managed` also carries `#[cfg_attr(not(test), allow(dead_code))]`: until CR-S5-1 only test adapters construct it, and clippy 1.100 (`-D warnings`) otherwise rejects the non-test lib.
 - **Scaffold for the red stage.** The whole API above existed first, with `admit_shortcut` reduced to `let _ = profiles.profile(store); Ok(Admitted { store })`, the old behaviour: every target admitted.
 - **Tests.**
   - `failover::tests::dd009_manual_shortcut_refuses_a_managed_target_before_any_effect` (T1, manual). For `Ok(Managed)` and `Err(ProfileUnavailable)`, the execute verb (with a valid acknowledgement) and then the report verb each refuse with exactly their code, and a `hook_nth(0)` probe proves the command issued no store operation at all. The authority (record and ETag) is unchanged and `admit_shortcut` refuses the same way. Control: `Ok(Legacy)` through the same adapter reports, then transfers (epoch + 1, `Recovering`).

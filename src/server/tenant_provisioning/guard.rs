@@ -934,9 +934,12 @@ pub(in crate::server) mod tests {
             Err("lifecycle_reserved"),
         );
         expect("holder", check("test/", TENANT, OPERATION, &a1), Ok(()));
+        // Another operation with a fence its own journal holds: only the
+        // guard's operation binding refuses it.
+        let foreign = ops.claim(OTHER, "worker-b", None).unwrap();
         expect(
             "another operation",
-            check("test/", TENANT, OTHER, &a1),
+            check("test/", TENANT, OTHER, &foreign),
             Err("lifecycle_guard_held"),
         );
         expect(
@@ -1042,5 +1045,39 @@ pub(in crate::server) mod tests {
                 .unwrap_err();
             assert_eq!(refused.code, "lifecycle_guard_conflict", "{successor}");
         }
+    }
+
+    /// The second guard read compares the version, not only the content:
+    /// a rewrite of the same bytes under a new version while the journal
+    /// is read refuses. `move_to` never makes such a write (it is
+    /// idempotent and forward-only); this models any other store writer.
+    #[test]
+    fn an_owner_transfer_refuses_a_same_content_guard_rewrite() {
+        let (memory, _, _) = with_authority();
+        let ops = Operations::new(memory.clone(), OPS);
+        let fence = ops.claim(OPERATION, "worker-a", None).unwrap();
+        guards(&memory).hold(TENANT, OPERATION).unwrap();
+        let before = guards(&memory).version().unwrap().unwrap();
+        let bytes = memory.raw(NAME).unwrap();
+        let racer = memory.clone();
+        memory.hook(Op::Get, "ops/operations/", move || {
+            racer.set_raw(NAME, &bytes);
+        });
+        let result = guards(&memory).check_owner_transfer(
+            &ops,
+            &OwnerTransfer {
+                target: "test/",
+                tenant: TENANT,
+                operation_id: OPERATION,
+                fence: &fence,
+            },
+        );
+        let after = guards(&memory).version().unwrap().unwrap();
+        assert_eq!(after.0, before.0);
+        assert_ne!(after.1, before.1);
+        assert_eq!(
+            result.map_err(|error| error.code),
+            Err("lifecycle_guard_conflict")
+        );
     }
 }
