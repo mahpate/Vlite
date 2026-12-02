@@ -112,6 +112,9 @@ struct Config {
     /// DD-009 S2 `--writer-image-root`: set exactly when the writer profile
     /// is `disposable-v1`, which has no positional database path.
     writer_image_root: Option<PathBuf>,
+    /// The archive runtime's private directory when it is not derived from
+    /// the database path: a disposable-v1 attempt's `backup-state`.
+    archive_runtime_directory: Option<PathBuf>,
     /// `--tenant-deployments-file`: opt-in, intent-only managed tenant
     /// deployment REST routes (validated; nothing contacted yet).
     tenant_deployments: Option<TenantDeploymentsConfig>,
@@ -199,11 +202,13 @@ fn schedule() -> Result<Schedule, Box<dyn Error>> {
 
 fn options(config: &Config, database_path: Option<PathBuf>) -> ServerOptions {
     let s = &config.schedule;
-    let archive_runtime_directory = config.archive_policy_file.as_ref().and_then(|_| {
-        database_path.as_ref().map(|path| {
-            let mut directory = path.as_os_str().to_os_string();
-            directory.push(".cloud-backup");
-            PathBuf::from(directory)
+    let archive_runtime_directory = config.archive_runtime_directory.clone().or_else(|| {
+        config.archive_policy_file.as_ref().and_then(|_| {
+            database_path.as_ref().map(|path| {
+                let mut directory = path.as_os_str().to_os_string();
+                directory.push(".cloud-backup");
+                PathBuf::from(directory)
+            })
         })
     });
     ServerOptions {
@@ -875,6 +880,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
         writer_image_root,
+        archive_runtime_directory: None,
         tenant_deployments,
         secret_projection,
     };
@@ -882,10 +888,6 @@ fn config() -> Result<Config, Box<dyn Error>> {
     options(&config, None).validate()?;
     if let Some(group) = config.group_commit {
         group.validate()?;
-    }
-    // Interim (DD-009 S2b): the image startup lands with the claim wiring.
-    if config.writer_image_root.is_some() {
-        return Err("writer_image_unimplemented: --writer-profile disposable-v1 startup is not implemented in this build; nothing was created or contacted".into());
     }
     Ok(config)
 }
@@ -1073,7 +1075,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             let policy = config.archive_policy_file.clone();
             Some(
                 tokio::task::spawn_blocking(move || {
-                    let authority = WriterAuthority::connect(&target, key.as_deref())?;
+                    let mut authority = WriterAuthority::connect(&target, key.as_deref())?;
                     if let Some(policy) = policy {
                         authority.validate_archive_policy(&policy)?;
                     }
@@ -1190,8 +1192,19 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             return Err(error);
         }
         let path = config.path.clone();
+        // DD-009 S2: a disposable-v1 writer restores its base into a fresh
+        // attempt under its image root instead of a configured path.
+        let image = config.writer_image_root.clone();
+        let restored_event = if image.is_some() {
+            "writer_image_restored"
+        } else {
+            "writer_authority_base_restored"
+        };
         let prepared = tokio::task::spawn_blocking(move || {
-            let report = startup.prepare_database(&path)?;
+            let report = match &image {
+                Some(root) => Some(startup.prepare_image(root)?),
+                None => startup.prepare_database(&path)?,
+            };
             Ok::<_, String>((startup, report))
         })
         .await
@@ -1199,9 +1212,15 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         .and_then(|result| result);
         match prepared {
             Ok((startup, report)) => {
+                // The attempt's database, and its private backup-state as the
+                // archive runtime directory (decision 22a).
+                if let Some((database, backup_state)) = startup.image_paths() {
+                    config.path = database;
+                    config.archive_runtime_directory = Some(backup_state);
+                }
                 authority = Some(startup);
                 if let Some(mut report) = report {
-                    report["event"] = json!("writer_authority_base_restored");
+                    report["event"] = json!(restored_event);
                     vlite::server::log_stderr("info", "authority", report.to_string());
                 }
             }
@@ -1704,7 +1723,8 @@ async fn main() -> std::process::ExitCode {
         Err(error) => {
             vlite::server::log_stderr("error", "server", serde_json::json!({"event":"startup_or_shutdown_failure","message":error.to_string()}).to_string());
             if authority_options {
-                eprintln!("{}", json!({"error":error.to_string()}));
+                // Decision 22c: a typed refusal also names its code and status.
+                eprintln!("{}", WriterAuthority::refusal_line(&error.to_string()));
             }
             std::process::ExitCode::FAILURE
         }

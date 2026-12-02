@@ -16,6 +16,8 @@ use super::{
 };
 
 pub(in crate::server) mod barrier;
+/// DD-009 S2c: the disposable writer's startup.
+mod disposable;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
 pub(in crate::server) mod image;
 
@@ -153,6 +155,10 @@ pub struct WriterAuthority {
     target: super::cloud_backup::Target,
     sets: Sets,
     prepared: Option<Prepared>,
+    /// The validated `--archive-policy-file`, for CR-S3-1's profile binding.
+    policy: Option<super::backup_policy::Policy>,
+    /// DD-009 S2c: a disposable writer's restored attempt.
+    image: Option<disposable::PreparedImage>,
 }
 
 struct Prepared {
@@ -180,12 +186,68 @@ fn restore_error(error: ApiError) -> String {
     }
 }
 
+/// Decision 22c: the HTTP status of each typed refusal a writer authority
+/// startup ends with (each as its own constructor assigns it); `None` for
+/// any other error text.
+fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    Some(match code {
+        "invalid_arguments" | "invalid_target" | "invalid_shared_key" => StatusCode::BAD_REQUEST,
+        "writer_authority_exists"
+        | "writer_authority_conflict"
+        | "writer_authority_claimed"
+        | "writer_authority_lineage_mismatch"
+        | "writer_authority_base_unverified"
+        | "writer_authority_base_mismatch"
+        | "writer_authority_target_mismatch"
+        | "writer_fenced"
+        | "writer_profile_mismatch"
+        | "writer_image_root_unverified"
+        | "writer_image_base_missing"
+        | "lifecycle_reserved"
+        | "lifecycle_write_disabled"
+        | "cloud_set_unavailable"
+        | "cloud_pins_full"
+        | "reader_capacity_exceeded" => StatusCode::CONFLICT,
+        "writer_image_space_insufficient" | "restore_insufficient_space" => {
+            StatusCode::INSUFFICIENT_STORAGE
+        }
+        "writer_authority_missing"
+        | "writer_authority_unavailable"
+        | "writer_authority_unresolved"
+        | "lifecycle_guard_unavailable"
+        | "lifecycle_guard_invalid" => StatusCode::SERVICE_UNAVAILABLE,
+        "writer_authority_invalid" | "cloud_store_failed" => StatusCode::BAD_GATEWAY,
+        "internal_error" | "ha_control_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => return None,
+    })
+}
+
 impl WriterAuthority {
+    /// Decision 22c: the JSON line a writer authority startup prints when it
+    /// fails: the error text, and for a typed refusal its `code` and HTTP
+    /// `status`. Nothing was served: no listener binds before the claim.
     #[doc(hidden)]
-    pub fn validate_archive_policy(&self, path: &Path) -> Result<(), String> {
+    pub fn refusal_line(error: &str) -> Value {
+        let mut line = json!({ "error": error });
+        if let Some((code, _)) = error.split_once(": ")
+            && let Some(status) = refusal_status(code)
+        {
+            line["code"] = json!(code);
+            line["status"] = json!(status.as_u16());
+        }
+        line
+    }
+
+    /// Reads and checks the writer archive policy against this authority's
+    /// target, and keeps it for the profile binding (CR-S3-1).
+    #[doc(hidden)]
+    pub fn validate_archive_policy(&mut self, path: &Path) -> Result<(), String> {
         let policy = super::backup_policy::read_writer_policy(path).map_err(|e| e.to_string())?;
         super::backup_policy::check_writer_target(&policy.target, &self.target)
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        self.policy = Some(policy);
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -211,6 +273,8 @@ impl WriterAuthority {
             target,
             sets,
             prepared: None,
+            policy: None,
+            image: None,
         })
     }
 
@@ -234,12 +298,15 @@ impl WriterAuthority {
     /// Blocking startup recovery, before opening the database or claiming authority.
     #[doc(hidden)]
     pub fn prepare_database(&mut self, database: &Path) -> Result<Option<Value>, String> {
-        if self.prepared.is_some() {
+        if self.prepared.is_some() || self.image.is_some() {
             return Err(base_refusal(
                 "writer_authority_conflict",
                 "writer startup was already prepared; it cannot be retried",
             ));
         }
+        // CR-S3-1: a legacy start binds no enrollment, so a policy that
+        // carries a disposable budget is refused before the authority read.
+        super::writer_fence::admission::bind(None, self.policy.as_ref())?;
         let observed = self.store.read().map_err(|error| match error {
             AuthorityError::Invalid => mismatch("the archived base authority record is invalid"),
             error => describe(error),
@@ -304,6 +371,7 @@ impl WriterAuthority {
             &download,
             "writer startup base restore",
             MAX_DATABASE_BYTES,
+            &mut || {},
         )?;
         // The engine has no WAL or lock sidecar. Drop the disposable ANN cache
         // so no cache from the superseded database can be loaded after restore.
@@ -340,8 +408,10 @@ impl WriterAuthority {
 /// Pins `base`, downloads at most `capacity` bytes of it into the empty
 /// private `download` directory, and verifies it against `record`: set,
 /// manifest, HA scope, epoch, lineage, the replayed head and the restored
-/// sequence. The pin is always released; the verified file stays in
-/// `download`. Returns its path and lineage.
+/// sequence. `before_replay` runs once, just before the archived head is
+/// replayed (DD-009 barrier `during-restore-replay`). The pin is always
+/// released; the verified file stays in `download`. Returns its path and
+/// lineage.
 fn restore_base(
     sets: &Sets,
     record: &Record,
@@ -349,6 +419,7 @@ fn restore_base(
     download: &Path,
     pin_reason: &str,
     capacity: u64,
+    before_replay: &mut dyn FnMut(),
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
@@ -381,6 +452,7 @@ fn restore_base(
                 "the base set, manifest, epoch or lineage differs from the authority",
             ));
         }
+        before_replay();
         sets.restore_ha_head(&fetched, download, base)
             .map_err(restore_error)?;
         let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
@@ -520,7 +592,7 @@ impl Service {
 
     /// Blocking startup enrollment, immediately after choosing writer serve mode.
     #[doc(hidden)]
-    pub fn with_writer_authority(self, authority: WriterAuthority) -> Result<Self, String> {
+    pub fn with_writer_authority(self, mut authority: WriterAuthority) -> Result<Self, String> {
         if self.serve.mode != super::ServeMode::Writer {
             return Err("invalid_arguments: writer authority needs --serve-mode writer".into());
         }
@@ -530,6 +602,9 @@ impl Service {
             .map_err(|_| "internal_error: cannot inspect the startup database".to_owned())?
             .as_ref()
             .map(|database| database.sequence);
+        if let Some(image) = authority.image.take() {
+            return disposable::claim(self, authority, image, sequence);
+        }
         let fence = claim_prepared(authority.store, self.lineage, sequence, authority.prepared)?
             .with_target(authority.target);
         self.with_writer_fence(fence)
@@ -855,6 +930,8 @@ mod tests {
             )
             .unwrap(),
             prepared: None,
+            policy: None,
+            image: None,
         }
     }
 
@@ -1124,6 +1201,8 @@ mod tests {
                 )
                 .unwrap(),
                 prepared: None,
+                policy: None,
+                image: None,
             };
             let before = store.read().unwrap().record;
             let files = entries(env.dir.path());
