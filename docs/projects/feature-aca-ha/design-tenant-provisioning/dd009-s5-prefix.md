@@ -6,6 +6,22 @@
 - **Write scope.** `src/server/failover.rs`, `failover_operations.rs`, `failover_phase_two.rs`, `failover_phase_two_tests.rs`, `auto_failover.rs`, `tenant_provisioning/guard.rs`, the new `failover_lifecycle.rs` and `failover_lifecycle_tests.rs`, and this file. No integrator, S2, S3, reader or production-constructor file is edited.
 - **Method.** Each test is written first and run against the code before its fix. Where a test needs an API that did not exist, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the fix, at least one mutation that reverts each guard is applied with `mutate.ps1` (one exact, unique text replacement; the file is restored and its SHA-256 re-checked), and the failing tests are listed. Cargo decides what to rebuild from file modification times, so every swap of a scaffold, mutation or restore writes the file anew (`WriteAllBytes`, a fresh mtime). In one coordinator run a `Copy-Item` restore kept the older mtime and cargo reused the scaffold build; that run was discarded and repeated.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib -j 6 --no-fail-fast -- server::failover server::auto_failover server::tenant_provisioning::guard`. Baseline at `dd61a55e`: 162 passed, 0 failed (2980 lib tests in total).
+- **Slices** (branch `mahpate-ha-s5-prefix`, in order; each section below is one slice):
+
+  | Commit | Slice |
+  |---|---|
+  | `4c205916` | G3/T4 |
+  | `56c19c9a` | G5/T5 |
+  | `f61e382f` | G2/T3 |
+  | `61f2c6ab` | G1/T1, the shortcut part, with CR-S5-1 and CR-S5-2 |
+  | `131bd743` | G2 test hardening (MX1, MX5) |
+  | `f16d22b4` | G4/T7 |
+  | `9a3d1cbb` | The coordinator (`failover_lifecycle.rs`) for steps 1-6, with CR-S5-L1 to L6 |
+  | `b826b422` | Review CR-S5-3 and CR-S5-4, and the F3 note |
+  | `7698df86` | The G9 route-rollback row |
+  | `62b75fbe` | Review CR-S5-5 to CR-S5-7 |
+
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`) and `2332dd3e` (`6005c9df`). None of them changed a file in this write scope.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
