@@ -117,7 +117,7 @@
     lifecycle_not_reserved: "The operation does not hold this tenant's reservation. Nothing changed; check its status.",
     lifecycle_reserved: "Another operation holds this tenant right now. Wait for it to finish or cancel it, then try again.",
     lifecycle_transition_unavailable: "The tenant's current routing does not allow this change. Nothing changed.",
-    route_epoch_regression: "The server refused this change because it would lower the authority epoch of the tenant's published route or take writer authority away from it; for example, a failover moved the tenant to a newer writer while this request was running. Nothing was published by this attempt. Select Check status first, then send the request again only if it is still needed.",
+    route_epoch_regression: "The server refused this change because it would lower the authority epoch of the tenant's published route or take writer authority away from it. This is not expected from this panel. Nothing was published by this attempt. Select Check status first, then send the request again only if it is still needed; if it happens again, check the server log.",
     retirement_receipt_mismatch: "The receipt does not match the tenant's current route. Copy the receipt from the tenant's latest finished operation (Check status shows it), then submit a new retirement.",
     control_state_missing: "The control-state object named in --tenant-deployments-file does not exist yet. Initialize it first (see the HA guide).",
     control_state_unavailable: "The control-state store could not be reached. Try again shortly.",
