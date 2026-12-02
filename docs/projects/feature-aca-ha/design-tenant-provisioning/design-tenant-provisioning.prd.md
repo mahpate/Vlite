@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-26, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-27, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2725,11 +2725,11 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **6. S3 core in parallel; CR-S5-1 acceptance.**
   - The S3 core runs in child session `c53ed173`, branched from `68a4d5fc`. It exclusively owns `writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, the crate-private commit hook in `src/lib.rs`, new `src/server` files and `dd009-s3-admission.md`.
   - The attempt binding has scope, lineage, target, E, the claim writer id and a 128-bit attempt nonce. S2 maps `PreparedImage` onto it.
-  - S5 G1 (`61f2c6ab`) wires `NoManagedTargets` in production, so every target is treated as Legacy until CR-S5-1 lands. Acceptance for CR-S5-1:
-    1. The classifier reads an immutable creation-time profile record, written before the target is routable (proposed shape in `dd009-s2-interface.md`, section 2, still OPEN).
-    2. A test creates a target through the production DD-009 creation path and shows that failover report, failover execute and an `auto_failover` tick all refuse with `failover_managed_target`.
-    3. A missing or unreadable record gives `failover_profile_unavailable`.
-    4. `NoManagedTargets` leaves production (deleted or `cfg(test)`) in the same commit that makes DD-009 creation reachable.
+  - CR-S5-1 has landed (`9677e133`): production classifies from the authority record's writer-profile marker, and `NoManagedTargets` is `cfg(test)` only. Acceptance for CR-S5-1:
+    1. Decided by decision 17 option A: the classifier reads the immutable creation-time writer-profile marker in the authority record, written before the target is routable. `disposable-v1` is managed and no marker is legacy.
+    2. **OPEN until creation is reachable:** a test creates a target through the production DD-009 creation path and shows that failover report, failover execute and an `auto_failover` tick all refuse with `failover_managed_target`.
+    3. Only a store read error during profile classification gives `failover_profile_unavailable`; a missing record gives `failover_authority_missing` and an invalid one `failover_authority_invalid`.
+    4. Done in `9677e133`: `NoManagedTargets` is `cfg(test)` only, not a production fallback. The production-creation test in item 2 remains open.
   - CR-S5-2 (runbook entries for both codes) is done by this record; see "Runbook codes" below.
 - **7. Azurite-backed HA process tests in CI** (`c45a12e2`). The `ha-azurite` job (`ci.yml:654`, `ubuntu-24.04`, 40-minute timeout, in the required aggregate) installs `azurite@3.38.0` with npm under `RUNNER_TEMP` and sets `VLITE_CHAOS_SEED=424242` and `VLITE_CHAOS_ITERATIONS=1`. It makes one cargo call per test target with `--ignored --test-threads=1` and no retry. It covers 16 tests: `cloud_backup` 1, `gateway` 1, `reader_apply` 2, `writer_authority` 4 (pool report `9138a000` counted 3) and `ha_chaos` 8, measured 16/16 in about 15 minutes. Before it, no workflow ran any `tests/*_azurite.rs` test. S7's disposable-writer Azurite test joins this job when it lands.
 - **8. Deployment hints for G9.** G9/T12 (`079833ad`, merged in `1feefd83`) refuses `route_epoch_regression` on every directory write path. Its `DEPLOY_HINTS` entry (`e7e2698e`) and the dashboard tour recapture (`2ad0a345`) followed as separate commits. Lesson: any new code in `tenant_provisioning*.rs` or `control_state.rs` needs a `DEPLOY_HINTS` entry and a tour recapture in the same change.
@@ -2754,10 +2754,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (c) Fresh install (§3) and `profile.json` (§2) stay out of S2: no base gives `writer_image_base_missing`. Owner leanings, recorded and undecided: the provisioning operation publishes the verified seed as an E=1 HA set, then `prepare_transfer` moves it to E=2; `profile.json` is create-only from the DD-009 creation path, for the CR-S5-1 classifier. Section numbers refer to `dd009-s2-interface.md`.
 - **Decision 17 (2026-12-02): paused integrator CRs reassigned.**
   - The S5 child takes:
-    - CR-S5-1: a positive, fail-closed managed-target classifier. Design note first. Prefer evidence bound to the authority record, otherwise a create-only profile record.
-    - CR-S5-L1: a production LifecycleSlots adapter.
+    - CR-S5-1: a positive, fail-closed managed-target classifier. Decided: option A, the authority-record writer-profile marker; landed in `9677e133`, with the production-creation acceptance test above still open.
+    - CR-S5-L1: a production LifecycleSlots adapter. Approved calls (2026-12-02): `Deployments::slots()` replaces `ControlSlots::connect`; the `lifecycle_*` runbook rows land with the decision-23 verbs.
     - CR-S5-L3: wording.
-    - CR-S5-L5: refuse managed targets in directory replacement and admin delete.
+    - CR-S5-L5: refuse managed targets in directory replacement and admin delete. Landed (`20c37eff`): the `Snapshot.writer_profiles` twin and HTTP 409 `lifecycle_managed_tenant`.
 
     It avoids S2-owned files.
   - The pool takes:
@@ -2799,6 +2799,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
   - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
+  - (h) `after-claim-before-first-head` has two ordered placements with one site identity (scope, nonce, E):
+    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it before `go`, so their `@1` is this occurrence and no listener exists.
+    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head.
+    Occurrence counting stays "since arm". The enum is unchanged and the eleven sites stay frozen.
 - **Decision 23 (2026-12-02, production managed transfer and seeded install; source: [S5 "Decision 23 design note"](https://github.com/mahpate/Vlite/blob/32b5a959f8b1f103d6046dfdf6146b1bef966b8e/docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md#L1288) at `32b5a959` on `mahpate-ha-s5-prefix`; cited, not copied):**
   - (a) Approved: `OperationKind::Transfer` on `tenant-deployment`.
     - `transfer-report` is read-only.
@@ -2882,7 +2886,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Q1 dispatch: classify from the CR-S5-L5 control-state twin, read from `startable`'s single snapshot. Managed tenants also need agreement with the authority marker. Typed tokens: `resolve` needs `Legacy`; `resolve_dd009`/`generate_dd009` need a `VerifiedEnrollment`. There is no legacy fallback, and the reader process has a backstop. Same-commit rule. `aca/evidence.rs:85` uses the same dispatch.
   - Q2: S2c publishes `claim.json` (the exact receipt bytes) create-only at `{prefix}writer-attempts/v1/e-{E:020}/`, confirmed by exact-bytes readback. A failure quarantines before the first head. This amends S2 interface section 7 and decision 16b: it is an authority-store object, not a network route. Items I-1 to I-4, owner S2.
   - Q3: S3 (d) publishes `first-head.json` (`vlite.writer-first-head/1`, no timestamps) before the latch opens: check, then publish, then open; a failure keeps the latch closed. Items I-5 to I-7, owner S3.
-  - Q4: the binding generation is the writer's memory-binding digest (0 when there are no bindings). It must equal the route value and the reader Service's own value.
+  - Q4: the binding generation is the writer's memory-binding digest (0 when there are no bindings). It must equal the route value and the reader Service's own value. Decision 27 adopts the 0 fallback for `disposable-v1`.
   - Q5: the v2 target is claim-scoped. Its anchor is the first new-E head. Enrollment accepts later Published baseline sets of the same claim, with a manifest naming W and E and sequence >= anchor. This amends S4's same-baseline rule for enrollment only.
   - Q6: admin approval of exact bytes stays per epoch. Derived-field approval is decided separately, before any automated takeover.
   - Q7: 20(f) is amended. After CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the backstop lands with CR-S4-1.
@@ -2890,7 +2894,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Q9 residual (recorded): under the built-in role, reader principals can write the coordination container, so they could pre-create `writer-attempts` objects. That fails closed: the writer quarantines and readers refuse. No custom roles; revisit with a separate receipts container when permissions are hardened.
   - Slices:
     - K1: strict reader v2 and verifier (`reader_apply/*`, `tests/server_reader_apply_cli.rs`). Split into K1a and K1b by the addendum below; the authenticated verifier in K1b needs S2c2 and S3 (d).
-    - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d).
+    - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d). Split into K2a and K2b by addendum 2 below.
     - K3: S6 slice D reader closure (`reader_apply/closure*`). Needs S6 slice A, K1 and K2.
     - Owners: the pool. "After the receipts land" applies to K1b, K2 and K3; K1a starts now under the addendum below.
 - **Decision 26 addendum (2026-12-02, K1 split):**
@@ -2900,6 +2904,29 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - the reader backstop: a marked authority with a legacy config refuses `reader_enrollment_required` before any listing, pin or slot I/O.
   - K1b follows after S2c2 (`claim.json`) and S3 (d) (`first-head.json`) land. It adds the `verify`/`reverify` body, authentication of both objects before pins and slots, claim-scoped later-baseline acceptance (Q5), and the binding-generation check.
   - This matches [design section 5, K1](dd009-s4-cr1-design.md), where the first commit is a facade/scaffold. "Owners: the pool, after the receipts land" now applies to K1b, K2 and K3.
+- **Decision 26 addendum 2 (2026-12-02, K2 split):**
+  - K2a starts now in the pool (plan `d35db4e4`, base `63197e0f` = HA batch 12). It is the dispatch and refusal half:
+    - `ReaderClass {Legacy, Managed}`, made only by one classifier from `startable`'s single control-state snapshot, using the L5 twin `Snapshot::writer_profile` (`None` means Legacy, `DisposableV1` means Managed);
+    - one `reader_inputs::dispatch` helper, used by `worker/readers.rs` `run` and by `aca/evidence.rs` `Binding::for_reader`;
+    - a `Legacy` token required by `resolve`;
+    - Managed refuses `reader_enrollment_unproven` before `scope.check_reader`, preflight, the adapter and any claim;
+    - Legacy stays byte-for-byte unchanged (differential store-call log).
+    - Tests: `dd009_managed_change_never_reaches_ordinary_resolve_the_adapter_or_a_claim`, `dd009_legacy_reader_change_is_byte_for_byte_unchanged` and `dd009_evidence_binding_dispatches_like_the_worker`. Mutants: K2-M1, M2, M3, M4 and M10.
+  - K2b follows K1b. It covers the `enrollment::verify` call and `resolve_dd009`/`generate_dd009` taking `&VerifiedEnrollment`, the profile-disagreement and bad-authority refusals, `enrollment.json`, the remaining K2 tests and mutants M5-M9.
+  - Same-commit rule ([CR-S4-1 design section 2.2](dd009-s4-cr1-design.md)), clarified: the real twin classifier may land before DD-009 creation is reachable. No production code sets the twin yet, so every tenant still classifies Legacy, and the differential test proves that path unchanged. The prohibition stands: no interim always-Legacy adapter outside `cfg(test)`.
+  - "After the receipts land" now applies to K1b, K2b and K3.
+- **Decision 27 (2026-12-02, disposable-v1 memory bindings; the CR-S4-1 Q4 fallback):**
+  - Finding (S2, S2c2 item I-4; line numbers at S2's base): the binary claims at `vlite-server.rs:~1330` (`with_writer_authority`) and binds the listener. Only then does `configured_service` install the bindings file (`admin.rs:376-377`) and record its reload source (`admin.rs:408`). A claim-time `Bindings::binding_generation()` is therefore 0 even with a bindings file.
+  - (a) A `disposable-v1` writer start refuses `--memory-bindings-file` and `VLITE_MEMORY_BINDINGS_FILE` with a typed 22(c) refusal line.
+    - It happens at decision 24's first (policy/budget precheck) step, before root validation, the authority read, the nonce or allocation, and writes nothing.
+    - The code is S2's choice (suggested `writer_memory_bindings_unsupported`, 409). Legacy writers are unchanged.
+  - (b) `ClaimLinkage{claim_receipt_sha256, memory_binding_generation}` keeps its shape.
+    - S2 hands over the claim-time generation, which is 0 under (a). Orphan reservations keep it (`reserved.rs:215-231`).
+    - S3 writes it into `first-head.json` unchanged.
+    - Option (C), a post-bind re-read, is rejected: it isn't bound to the claim, and the reload path could move it mid-epoch.
+  - (c) Boundary: DD-009 v1 tenants are not memory tenants. This is the Q4 fallback ("0 and still checked").
+    - Lifting it needs option (A): read the bindings before the claim, install them at the claim, and give `disposable-v1` no reload source. That is a recorded follow-up outside HA delivery, with its own red-first tests.
+    - Readers get no new refusal. K1b's check that the reader Service generation equals the first-head and route value covers them.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
@@ -2912,11 +2939,11 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **Change requests.**
   - Done: CR-S5-2 (this record).
   - With the S2 session: CR-S3-1, disposable startup wiring (build the fence with the disposable profile; open the latch only after this attempt's confirmed first new-E baseline; install the admin budget; map the server errors).
-  - Reassigned by decision 17: CR-S5-1 (acceptance above), CR-S5-L1, CR-S5-L3 (the `Journal.fence` wording at `tenant_provisioning.rs:333`) and CR-S5-L5 go to the S5 child; CR-S4-2 and CR-S4-5 go to the pool. CR-S4-1 (trusted opt-in dispatch) waits for CR-S5-1; CR-S5-L4 (suffix releases only from step 7-10 receipts) waits for S2c. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
+  - Reassigned by decision 17: CR-S5-1 (landed; production-creation acceptance item 2 above remains open), CR-S5-L1, CR-S5-L3 (the `Journal.fence` wording at `tenant_provisioning.rs:333`) and CR-S5-L5 (landed) belong to the S5 child; CR-S4-2 and CR-S4-5 go to the pool. CR-S4-1 (trusted opt-in dispatch) depends on the now-landed CR-S5-1 classifier; CR-S5-L4 (suffix releases only from step 7-10 receipts) waits for S2c. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
 - **Runbook codes.**
-  - `failover_managed_target` and `failover_profile_unavailable` (`failover.rs:404-405`): `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. `admit_shortcut` (`failover.rs:259-268`) refuses before any read or write in report, execute and the tick (`auto_failover.rs:434`), and the tick returns `Held` with the code. In production every target is Legacy until CR-S5-1.
+  - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
   - `route_epoch_regression` (`control_state.rs:811`, raised from `update_guarded` and `apply`): `docs/HA-ACA.md`, control-state verify, with the dashboard hint and the OpenAPI 409. It is a directory code, not a failover code, so it is not in helper item 7.
-- **Status at `6005c9df`** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
+- **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
