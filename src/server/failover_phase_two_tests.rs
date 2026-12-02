@@ -392,27 +392,47 @@ fn phase_two_journal_round_trip_preserves_cli_report_and_exact_transfer() {
 
 /// DD-009 CR-S5-1: phase two's T keeps the writer profile, because
 /// `candidate()` clones the observed record: the transfer cannot turn a
-/// managed target into a legacy one.
+/// managed target into a legacy one. Its receipt names the profile; a
+/// legacy receipt has no profile key, as before profiles.
 #[test]
 fn phase_two_transfer_keeps_the_writer_profile() {
-    let profile = Some(crate::server::authority::WriterProfile::DisposableV1);
-    let mut world = World::new();
-    world.initial.writer_profile = profile;
-    world.memory.set_raw(
-        "authority/authority.json",
-        &serde_json::to_vec(&world.initial).unwrap(),
-    );
-    world.pending();
-    let before = world.driver().load(world.id()).unwrap();
-    let candidate = before.record.execution.unwrap().candidate.unwrap();
-    assert_eq!(candidate.writer_profile, profile);
-    let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
-    assert_eq!(done.phase, OperationPhase::TransferPrepared);
-    let landed = AuthorityStore::new(world.memory.clone(), "authority/".into())
-        .read()
-        .unwrap()
-        .record;
-    assert_eq!((landed.epoch, landed.writer_profile), (2, profile));
+    for profile in [
+        None,
+        Some(crate::server::authority::WriterProfile::DisposableV1),
+    ] {
+        let mut world = World::new();
+        world.initial.writer_profile = profile;
+        world.memory.set_raw(
+            "authority/authority.json",
+            &serde_json::to_vec(&world.initial).unwrap(),
+        );
+        world.pending();
+        let before = world.driver().load(world.id()).unwrap();
+        let candidate = before.record.execution.unwrap().candidate.unwrap();
+        assert_eq!(candidate.writer_profile, profile);
+        let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+        assert_eq!(done.phase, OperationPhase::TransferPrepared);
+        let landed = AuthorityStore::new(world.memory.clone(), "authority/".into())
+            .read()
+            .unwrap()
+            .record;
+        assert_eq!((landed.epoch, landed.writer_profile), (2, profile));
+        let Some(TerminalOutcome::TransferPrepared { record, .. }) = &done.terminal else {
+            panic!("{done:?}");
+        };
+        assert_eq!(
+            record.writer_profile, profile,
+            "the receipt names the profile"
+        );
+        assert_eq!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("writer_profile")
+                .cloned(),
+            profile.map(|_| serde_json::json!("disposable-v1")),
+            "{profile:?}"
+        );
+    }
 }
 
 #[test]
@@ -2053,6 +2073,109 @@ fn put_authority(world: &World, record: &Record) {
 fn retained_execution(world: &World) -> Execution {
     let record = world.driver().load(world.id()).unwrap().record;
     record.execution.unwrap()
+}
+
+#[test]
+fn phase_two_history_rejects_matching_revision_with_foreign_base() {
+    let world = World::new();
+    world.at(At::Reconciling);
+    let own = retained_execution(&world).candidate.unwrap();
+    assert!(own.base.is_some());
+    let mut other = own.clone();
+    other.base = None;
+    other.validate().unwrap();
+    assert_ne!(other, own);
+    assert_eq!(other.revision, own.revision);
+    put_authority(&world, &other);
+    let before = objects(&world);
+    assert_eq!(
+        world.driver().history(world.id()),
+        Ok(TransferHistory::Overtaken)
+    );
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Conflict)
+    );
+    assert_eq!(objects(&world), before, "history or reconcile wrote");
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+}
+
+#[test]
+fn phase_two_history_refuses_terminal_seal_suffix_corruption() {
+    let world = World::new();
+    world.at(At::TransferPrepared);
+    let name = world.journal.object_name(world.id()).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&world.memory.raw(&name).unwrap()).unwrap();
+    let old = record["execution"]["terminal_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(old.len(), 64);
+    let mut changed = old[..63].to_string();
+    changed.push(if old.ends_with('0') { '1' } else { '0' });
+    assert_ne!(changed, old);
+    assert_eq!(&changed[..63], &old[..63]);
+    record["execution"]["terminal_digest"] = changed.into();
+    world
+        .memory
+        .set_raw(&name, &serde_json::to_vec(&record).unwrap());
+    let before = objects(&world);
+    assert_eq!(
+        world.journal.status(world.id()),
+        Err(OperationError::Corrupt)
+    );
+    assert_eq!(
+        world.driver().history(world.id()),
+        Err(Error::Journal(OperationError::Corrupt))
+    );
+    assert_eq!(objects(&world), before, "status or history wrote");
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_reconcile_rejects_candidate_under_the_expected_etag() {
+    let world = World::new();
+    world.at(At::Reconciling);
+    let execution = retained_execution(&world);
+    let mut driver = world.driver();
+    driver.adapter.authority_override = Some(Snapshot {
+        record: execution.candidate.unwrap(),
+        etag: execution.expected.unwrap().etag,
+    });
+    let before = objects(&world);
+    assert_eq!(
+        driver.reconcile(world.id(), OWNER),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(objects(&world), before, "reconcile wrote");
+    assert_eq!(world.count(), 1);
+    let status = world.status();
+    assert_eq!(status.phase, OperationPhase::Reconciling);
+    assert!(status.indeterminate);
+    assert!(status.terminal.is_none());
+}
+
+#[test]
+fn phase_two_history_settles_each_undispatched_execution_phase() {
+    for at in [
+        At::Reserved,
+        At::ReportReady,
+        At::Acknowledged,
+        At::TransferPending,
+    ] {
+        let world = World::new();
+        world.at(at);
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().history(world.id()),
+            Ok(TransferHistory::NotDispatched),
+            "{at:?}"
+        );
+        assert_eq!(objects(&world), before, "{at:?}: history wrote");
+        assert_eq!(world.count(), 0, "{at:?}: history dispatched");
+    }
 }
 
 /// One input of the transfer candidate's revision digest (`candidate`).

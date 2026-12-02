@@ -29,7 +29,7 @@ use super::{
     authority::{AuthorityStore, Phase, Record},
     cloud_backup::{Cond, ObjectStore, StoreError, random_hex},
     failover::{
-        Admitted, FailoverAck, FailoverError, LossReport, NoManagedTargets, TargetProfiles,
+        Admitted, AuthorityProfiles, FailoverAck, FailoverError, LossReport, TargetProfiles,
         admit_shortcut, build_report, transfer,
     },
     gateway_mode::{flags, utf8},
@@ -431,8 +431,12 @@ impl<A: Actions> Supervisor<A> {
     /// unchanged immediately before the fence, and never transfers unless the
     /// policy is still on after it and the authority is unchanged throughout.
     pub fn tick(&mut self) -> Tick {
+        // CR-S5-1: a missing or invalid record is not admitted, and keeps
+        // the tick's outcome from before target profiles: the policy below
+        // decides it, as when the record was first read after the policy.
         let admitted = match admit_shortcut(&*self.profiles, &self.authority) {
-            Ok(admitted) => admitted,
+            Ok(admitted) => Some(admitted),
+            Err(FailoverError::Missing | FailoverError::Invalid) => None,
             Err(error) => {
                 self.detector.reset();
                 return Tick::Held(error.code());
@@ -449,6 +453,10 @@ impl<A: Actions> Supervisor<A> {
                 return Tick::Held("policy_unavailable");
             }
         }
+        let Some(admitted) = admitted else {
+            self.detector.reset();
+            return Tick::Held("authority_unavailable");
+        };
         let record = match self.authority.read() {
             Ok(observed) => observed.record,
             Err(_) => {
@@ -856,7 +864,7 @@ pub(super) fn auto_command(args: &[OsString]) -> Result<Value, String> {
             promote: config.promote_command,
             timeout: Duration::from_millis(config.command_timeout_ms),
         },
-        Box::new(NoManagedTargets),
+        Box::new(AuthorityProfiles),
     );
     log(
         "auto_failover_started",
@@ -1090,9 +1098,9 @@ mod tests {
 
     use super::*;
     use crate::server::{
-        authority::{Claim, HeadRef, Observed},
+        authority::{Claim, HeadRef, Observed, WriterProfile},
         cloud_backup::fake::{Fault, Memory, Op},
-        failover::{Loss, Profile, ProfileUnavailable},
+        failover::{Loss, NoManagedTargets, Profile, ProfileUnavailable},
     };
 
     const POLICY: &str = "test/auto-failover.json";
@@ -1492,7 +1500,10 @@ mod tests {
     fn dd009_auto_shortcut_refuses_a_managed_target_before_fence_or_promotion() {
         for (answer, code) in [
             (Ok(Profile::Managed), "failover_managed_target"),
-            (Err(ProfileUnavailable), "failover_profile_unavailable"),
+            (
+                Err(ProfileUnavailable::Unreadable),
+                "failover_profile_unavailable",
+            ),
         ] {
             let (memory, _, before) = setup();
             enable(&memory);
@@ -1549,7 +1560,7 @@ mod tests {
         let mut supervisor = Supervisor::new(memory.clone(), "test/".into(), 2, &fake, switch);
         seen_ready(&mut supervisor, &fake);
         assert_eq!(supervisor.tick(), Tick::Suspected(1));
-        *answer.lock().unwrap() = Err(ProfileUnavailable);
+        *answer.lock().unwrap() = Err(ProfileUnavailable::Unreadable);
         assert_eq!(
             supervisor.tick(),
             Tick::Held("failover_profile_unavailable")
@@ -1582,6 +1593,222 @@ mod tests {
         assert_eq!(supervisor.tick(), Tick::Suspected(1));
         assert_eq!((fake.fences(), fake.promotes()), (0, 0));
         assert_eq!(authority(&memory).read().unwrap(), before);
+    }
+
+    /// DD-009 CR-S5-1: with the production classifier, the supervisor holds
+    /// a marked target on every tick, whatever its writer does, and never
+    /// fences, promotes or writes; a legacy target is still promoted.
+    #[test]
+    fn dd009_the_production_classifier_holds_a_marked_target() {
+        let memory = Arc::new(Memory::default());
+        let store = authority(&memory);
+        let created = store
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        let (claim, claimed) = store.claim(&created, 42).unwrap();
+        let before = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        enable(&memory);
+        let fake = Fake::down();
+        let mut supervisor = Supervisor::new(
+            memory.clone(),
+            "test/".into(),
+            1,
+            &fake,
+            Box::new(AuthorityProfiles),
+        );
+        for healthy in [true, false, false, false] {
+            *fake.healthy.lock().unwrap() = healthy;
+            assert_eq!(supervisor.tick(), Tick::Held("failover_managed_target"));
+        }
+        assert_eq!((fake.fences(), fake.promotes()), (0, 0));
+        assert_eq!(authority(&memory).read().unwrap(), before);
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let mut supervisor = Supervisor::new(
+            memory.clone(),
+            "test/".into(),
+            1,
+            &fake,
+            Box::new(AuthorityProfiles),
+        );
+        seen_ready(&mut supervisor, &fake);
+        assert!(matches!(supervisor.tick(), Tick::Promoted { .. }));
+        let transferred = authority(&memory).read().unwrap().record;
+        assert_eq!(transferred.epoch, before.record.epoch + 1);
+    }
+
+    /// A legacy record whose profile names no known profile.
+    fn unknown_profile() -> Vec<u8> {
+        let memory = Arc::new(Memory::default());
+        authority(&memory)
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        let text = String::from_utf8(memory.raw("test/authority.json").unwrap()).unwrap();
+        format!(
+            "{},\"writer_profile\":\"disposable-v2\"}}",
+            text.strip_suffix('}').unwrap()
+        )
+        .into_bytes()
+    }
+
+    /// DD-009 CR-S5-1 (approval change 1): a missing or invalid record has
+    /// no profile, and under each policy state (disabled, enabled,
+    /// unreadable) the tick keeps exactly the outcomes it had when every
+    /// target was legacy. It never fences, promotes or writes.
+    #[test]
+    fn dd009_the_tick_keeps_its_legacy_outcomes_for_a_missing_or_invalid_record() {
+        type Run = (Vec<Tick>, usize, usize, Option<Vec<u8>>);
+        let ticks = |profiles: Box<dyn TargetProfiles>, record: Option<&[u8]>, policy: u8| -> Run {
+            let memory = Arc::new(Memory::default());
+            if let Some(record) = record {
+                memory.set_raw("test/authority.json", record);
+            }
+            if policy > 0 {
+                enable(&memory);
+            }
+            if policy > 1 {
+                memory.fault(Op::Get, POLICY, Fault::Refuse, 0, usize::MAX);
+            }
+            let fake = Fake::down();
+            let mut supervisor =
+                Supervisor::new(memory.clone(), "test/".into(), 1, &fake, profiles);
+            let mut ticks = Vec::new();
+            for healthy in [true, false, false] {
+                *fake.healthy.lock().unwrap() = healthy;
+                ticks.push(supervisor.tick());
+            }
+            (
+                ticks,
+                fake.fences(),
+                fake.promotes(),
+                memory.raw("test/authority.json"),
+            )
+        };
+        let unknown = unknown_profile();
+        for (name, record) in [
+            ("missing", None),
+            ("invalid", Some(&b"{}"[..])),
+            ("unknown profile", Some(&unknown[..])),
+        ] {
+            for (policy, expected) in [
+                (0, Tick::Disabled),
+                (1, Tick::Held("authority_unavailable")),
+                (2, Tick::Held("policy_unavailable")),
+            ] {
+                let legacy = ticks(Box::new(NoManagedTargets), record, policy);
+                let classified = ticks(Box::new(AuthorityProfiles), record, policy);
+                assert_eq!(classified, legacy, "{name}, policy {policy}");
+                assert_eq!(legacy.0, vec![expected; 3], "{name}, policy {policy}");
+                assert_eq!((legacy.1, legacy.2), (0, 0), "{name}, policy {policy}");
+                assert_eq!(legacy.3.as_deref(), record, "{name}, policy {policy}");
+            }
+        }
+    }
+
+    /// DD-009 CR-S5-1 (approval change 1): a missing or invalid record
+    /// still restarts the failure count, as the tick's own authority read
+    /// did before the classifier: a record that comes back is not promoted
+    /// on a failure counted before it went away.
+    #[test]
+    fn dd009_a_missing_or_invalid_record_restarts_the_failure_count() {
+        for broken in [None, Some(b"{}".to_vec())] {
+            let mut runs = Vec::new();
+            for profiles in [
+                Box::new(NoManagedTargets) as Box<dyn TargetProfiles>,
+                Box::new(AuthorityProfiles),
+            ] {
+                let (memory, _, before) = setup();
+                enable(&memory);
+                let fake = Fake::down();
+                let mut supervisor =
+                    Supervisor::new(memory.clone(), "test/".into(), 2, &fake, profiles);
+                seen_ready(&mut supervisor, &fake);
+                let mut ticks = vec![supervisor.tick()];
+                let bytes = memory.raw("test/authority.json").unwrap();
+                match &broken {
+                    None => memory.remove("test/authority.json"),
+                    Some(broken) => memory.set_raw("test/authority.json", broken),
+                }
+                ticks.push(supervisor.tick());
+                memory.set_raw("test/authority.json", &bytes);
+                ticks.push(supervisor.tick());
+                assert_eq!((fake.fences(), fake.promotes()), (0, 0), "{broken:?}");
+                assert_eq!(authority(&memory).read().unwrap().record, before.record);
+                runs.push(ticks);
+            }
+            assert_eq!(runs[1], runs[0], "{broken:?}");
+            assert_eq!(
+                runs[1],
+                [
+                    Tick::Suspected(1),
+                    Tick::Held("authority_unavailable"),
+                    Tick::Suspected(1)
+                ],
+                "{broken:?}"
+            );
+        }
+    }
+
+    /// DD-009 CR-S5-1 (approval change 1): the tick logs no
+    /// `failover_refused` event for a missing or invalid record, as before
+    /// the classifier. The body runs in a child process, alone, because the
+    /// log buffer is process-wide.
+    #[test]
+    fn dd009_the_tick_logs_no_refusal_for_a_missing_or_invalid_record() {
+        const CHILD: &str = "VLITE_DD009_TICK_EVENT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::auto_failover::tests::dd009_the_tick_logs_no_refusal_for_a_missing_or_invalid_record",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let (_, _, _, since) = crate::server::logs::buffer().snapshot();
+        for record in [None, Some(b"{}".to_vec())] {
+            let memory = Arc::new(Memory::default());
+            if let Some(record) = &record {
+                memory.set_raw("test/authority.json", record);
+            }
+            enable(&memory);
+            let fake = Fake::down();
+            let mut supervisor = Supervisor::new(
+                memory.clone(),
+                "test/".into(),
+                1,
+                &fake,
+                Box::new(AuthorityProfiles),
+            );
+            assert_eq!(supervisor.tick(), Tick::Held("authority_unavailable"));
+        }
+        let (entries, ..) = crate::server::logs::buffer().snapshot();
+        let refusals: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.seq > since
+                    && entry.target == "failover"
+                    && entry.fields["event"] == "failover_refused"
+            })
+            .map(|entry| entry.fields["code"].clone())
+            .collect();
+        assert_eq!(refusals, Vec::<serde_json::Value>::new());
     }
 
     #[test]
