@@ -626,6 +626,14 @@ mod linux {
         symlink(parent.path().join("nowhere"), &dangling).unwrap();
         refused(&dangling, "a dangling link");
         assert!(!parent.path().join("nowhere").exists());
+        // Decision 11: the parent must be a real directory; nothing is
+        // created through a linked one.
+        let linked_target = parent.path().join("linked-target");
+        std::fs::create_dir(&linked_target).unwrap();
+        let linked_parent = parent.path().join("linked-parent");
+        symlink(&linked_target, &linked_parent).unwrap();
+        refused(&linked_parent.join("writer-images"), "a linked parent");
+        assert_eq!(tree(&linked_target), Vec::<String>::new());
         // Owner-only, so only the directory check refuses it.
         let file = parent.path().join("file");
         std::fs::write(&file, b"x").unwrap();
@@ -745,5 +753,21 @@ fn degraded_root_off_linux_accepts_only_a_real_local_directory() {
         if std::os::windows::fs::symlink_dir(&path, &link).is_ok() {
             refused(&link, "a directory link");
         }
+        // A junction needs no privilege: as a parent it is refused, and
+        // nothing is created through it.
+        let target = parent.path().join("junction-target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = parent.path().join("junction-parent");
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .is_ok_and(|output| output.status.success());
+        assert!(made, "mklink /J failed");
+        refused(&junction.join("writer-images"), "a junction parent");
+        assert_eq!(tree(&target), Vec::<String>::new());
     }
 }

@@ -1,7 +1,8 @@
 //! DD-009 S2 root validation (interface section 5, coordinator decision 11).
 //!
 //! The root is created if absent (one `mkdir` with mode 0700, which never
-//! follows a link at the root) and then validated. Linux opens it with
+//! follows a link at the root, inside a parent that must be a real directory)
+//! and then validated. Linux opens it with
 //! `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC` and checks the opened directory: owned
 //! by this process's effective user, no group or other access, and not on
 //! SMB/CIFS or NFS. It is never changed (no chmod). Every other platform
@@ -69,19 +70,34 @@ pub(in crate::server) fn validate_root(path: &Path) -> Result<Root, String> {
 
 #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
 fn create(path: &Path) -> Result<(), String> {
-    match super::create_private_subdir(path) {
-        Ok(()) => {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            super::sync_directory(parent).map_err(|error| {
-                root_unverified(format!(
-                    "the new writer image root {} cannot be made durable: {error}",
-                    path.display()
-                ))
-            })
+    // Decision 11: the parent is checked only to be a real directory; the
+    // root's own owner-only mode is the boundary.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(root_unverified(format!(
+                "the parent of the writer image root {} is not a real directory",
+                path.display()
+            )));
         }
+        Err(error) => {
+            return Err(root_unverified(format!(
+                "the parent of the writer image root {} cannot be inspected: {error}",
+                path.display()
+            )));
+        }
+    }
+    match super::create_private_subdir(path) {
+        Ok(()) => super::sync_directory(parent).map_err(|error| {
+            root_unverified(format!(
+                "the new writer image root {} cannot be made durable: {error}",
+                path.display()
+            ))
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(root_unverified(format!(
             "the writer image root {} cannot be created: {error}",

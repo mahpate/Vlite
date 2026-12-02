@@ -59,6 +59,14 @@ Mutants (Linux unless noted; selector `server::writer_authority::image`):
 
 Every listed mutant is killed by the final tests; the three first-version survivors are recorded above with the test change that kills them.
 
+### S2a follow-up: the root's parent (decision 11 amendment)
+
+HA `6aabf3fa` (merged into this branch) amends section 5: "the parent (`/data`) is checked only to be a real directory". The first S2a relied on `mkdir`, which follows a linked parent, so `validate_root` now checks the parent with `symlink_metadata` before creating or validating the root (Linux and the degraded subset) and refuses anything but a real directory with `writer_image_root_unverified`. Nothing is created through a linked parent.
+
+- Red (tests only): Linux `root_refuses_links_files_foreign_owners_shared_modes_and_network_file_systems` panicked at `tests.rs:584` with `a linked parent: accepted` (8 passed, 1 failed); Windows `ha-fault-barriers` `degraded_root_off_linux_accepts_only_a_real_local_directory` panicked at `tests.rs:717` with `a junction parent: accepted` (7 passed, 1 failed). The Windows case uses `mklink /J`, which needs no privilege.
+- Green: Linux 9 passed, Windows `ha-fault-barriers` 8 passed, Windows default 4 passed.
+- Mutants: R11a (`symlink_metadata(parent)` -> `metadata(parent)`, following the link) and R11b (any parent accepted), on Linux and on the Windows `ha-fault-barriers` build: all four killed (`a linked parent: accepted`, `a junction parent: accepted`), each after a passing unmutated baseline.
+
 ## S2b: profile flags, help text and CR-S3-3
 
 Code: `src/bin/vlite-server.rs`; tests in `tests/server_writer_authority_cli.rs` and `tests/server_cli.rs`.
