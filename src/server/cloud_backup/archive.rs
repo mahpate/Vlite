@@ -701,8 +701,19 @@ impl Sets {
         self.upload(id, &segment_upload)?;
         self.upload(id, &bundle_upload)?;
         self.upload(id, &index_upload)?;
+        // DD-009 D-S8-1: the payload is uploaded and the head has not moved.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        crate::server::writer_fence::barrier_site::reach(
+            crate::server::writer_authority::barrier::Barrier::AfterUploadBeforeResponse,
+        );
         self.open_archive_ha_at(&archive.head)?;
         authorize()?;
+        // DD-009 D-S8-1: immediately before the conditional head write, which
+        // uses the observation captured before the uploads.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        crate::server::writer_fence::barrier_site::reach(
+            crate::server::writer_authority::barrier::Barrier::BeforeHeadCas,
+        );
         // Never retry with a successor ETag. AuthorityStore reconciles Unknown
         // only against its exact intended bytes, retaining typed CAS failures.
         authority.advance_head(claim, &observed, head)?;

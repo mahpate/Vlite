@@ -301,14 +301,24 @@ changed authority with `failover_report_stale` or `failover_conflict`.
 For `failover_indeterminate`, inspect authority before any retry; never
 blindly repeat a potentially successful transfer.
 
-Both `report` and `execute` classify the target before reading or changing
-anything. A managed DD-009 target is refused with `failover_managed_target`:
-only its lifecycle operation may transfer its authority, so do not work
-around the refusal with a manual transfer. A target whose profile cannot be
-established is refused with `failover_profile_unavailable`; nothing was read
-or changed, so restore access to the target's profile record before trying
-again. Until DD-009 creation is reachable, production classifies every
-target as legacy and neither code is expected.
+Both `report` and `execute` first classify the target from one read of its
+authority record, before they change anything. A managed DD-009 target (its
+record was created with the `disposable-v1` writer profile) is refused with
+`failover_managed_target`: only its lifecycle operation may transfer its
+authority, so do not work around the refusal with a manual transfer. Until
+DD-009 creation is reachable no record carries a profile, so this code is not
+expected. Which unavailable code you get depends on which store call failed:
+
+- `failover_profile_unavailable`: the classification read itself failed.
+  Nothing was changed; restore access to the authority store before trying
+  again.
+- `failover_authority_unavailable`: the classification read succeeded, but a
+  later read of the same record (the report's, or execute's re-read before its
+  transfer) failed, or the store refused the transfer write. Nothing was
+  transferred; inspect authority before retrying.
+- `failover_authority_missing` and `failover_authority_invalid` keep their
+  meaning: there is no record, or it does not parse or validate (an unknown
+  writer profile included).
 
 **Verify:** successful JSON contains `result.record` and `result.etag`.
 The record has an incremented epoch, a new revision, phase `recovering`,
@@ -442,12 +452,15 @@ same authority epoch and revision; a healthy probe or any authority change
 restarts the count. It acts only on a serving writer that it has itself seen
 ready in the same epoch, so a probe URL that never reached the writer cannot
 fence it; otherwise it holds with `writer_never_seen_healthy` or
-`no_serving_writer`. If the store cannot return the switch or the authority
-record, it holds with `policy_unavailable` or `authority_unavailable`.
-Before any probe or store read, each tick classifies the target: a managed
-DD-009 target holds with `failover_managed_target` and an unclassifiable one
-with `failover_profile_unavailable`. Either hold resets the count and fences
-nothing. At the threshold it:
+`no_serving_writer`. Each tick first classifies the target from one read of
+its authority record, before it reads the switch or probes: a managed DD-009
+target holds with `failover_managed_target`, and a failure of that read holds
+with `failover_profile_unavailable`, even while the switch is off. If the
+store cannot return the switch, the tick holds with `policy_unavailable`. With
+the switch on, a missing or invalid authority record, or a later failed read
+of it, holds with `authority_unavailable`; with the switch off the tick
+reports disabled. Every hold resets the count and fences nothing. At the
+threshold it:
 
 1. Reads the switch and the authority record again; if the switch is off it
    stops counting, and if authority changed it holds. Either way it fences
@@ -1229,6 +1242,22 @@ unchanged. Check status, then repeat the request only if it is still needed;
 if the refusal repeats, inspect the server log. Correct the route with a
 reviewed CAS update at an epoch no lower than the floor; never lower an
 epoch or restore an older object to get past it.
+
+A DD-009 managed tenant is one whose create marked its writer profile in the
+control state, the twin of its authority record's marker; the mark is
+permanent. `vlite-server control-state update` (directory replacement,
+reimport, revoke, suspend or resume) may only restrict such a tenant: suspend
+it, revoke its credentials or shorten their expiry. Any other change to it,
+including a reimport that deletes it, is refused with HTTP 409
+`lifecycle_managed_tenant`: nothing was published and the generation is
+unchanged. On a server started with `--tenant-deployments-file`,
+`DELETE /v1/admin/tenants/{id}` refuses such a tenant with the same code
+before it changes the admin directory, and answers 503
+`control_state_unavailable` or `control_state_invalid` while the control state
+cannot be read. On other servers the local deletion still happens, and
+publishing it is refused. Change or retire a managed tenant only through its
+lifecycle operations; never edit the control object or remove the mark to get
+past the refusal. Until DD-009 creation is reachable no tenant carries a mark.
 
 **Back out:** keep unavailable replicas out of traffic; never disable trust,
 raise staleness to hide an outage, or restore an older control object.

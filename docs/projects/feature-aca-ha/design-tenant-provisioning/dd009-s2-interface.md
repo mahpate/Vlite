@@ -1,8 +1,8 @@
 # DD-009 S2 interface freeze: disposable writer image
 
-Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). S2a and S2b (`eaabcdec`) and S2c implement sections 1 and 4 to 10; `dd009-s2-image.md` records the evidence. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 7, 8, 10 and 11), then by CR-S3-3 (section 1), CR-S5-1 (section 2), decisions 20c and 25c (section 7) and decisions 22 and 24 (sections 4, 8, 9, 10 and 11).
+Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). S2a and S2b (`eaabcdec`) and S2c implement sections 1 and 4 to 10; `dd009-s2-image.md` records the evidence. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 7, 8, 10 and 11), then by CR-S3-3 (section 1), CR-S5-1 (section 2), decisions 20c and 25c (section 7) decisions 22 and 24 (sections 4, 8, 9, 10 and 11) and decision 26 (sections 7 and 9, authority-store witnesses; the `claim.json` publication lands in S2c2).
 
-Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11 and 16 (design PRD, "Coordinator decisions 3-21, D-S8-1/2, change requests and runbook codes").
+Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11, 16 and 26 (design PRD, "Coordinator decisions 3-26, D-S8-1/2, change requests and runbook codes").
 
 ## 1. Profile discriminator
 
@@ -92,6 +92,8 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - `quarantine.json` (create_new): identity, reason code and stage reached. A quarantined attempt never serves.
 - External attempt presentation (decision 16): no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`): `read_attempt` and `read_attempts` in `writer_authority/image/reader.rs`.
 - Live presentation (decisions 20c and 25c), because ACA has no file read path: writing `receipt.json` emits the info event `writer_image_receipt`, and writing `quarantine.json` emits the warn event `writer_image_quarantined`, each one compact JSON line on stderr (target `writer_image`, also in the server log buffer). Both carry exactly `event` and the attempt record without its storage target: `installation_id`, `scope_id`, `lineage`, `epoch`, `nonce`, `revision`, `etag` (the single observation's) and `base` (`set_id`, `epoch`, `sequence`, `manifest_sha256`). `writer_image_receipt` adds exactly `writer_id_prefix` (the writer ID's first 8 characters), `claim_epoch`, `claim_revision` and `claimed_unix_ms`; `writer_image_quarantined` adds exactly `reason`, `stage` (the stage reached) and `quarantined_unix_ms`, and is emitted even when the witness could not be written. S8's collector refuses any other field. Neither event carries a key or the full writer ID.
+- Authority-store claim publication (decision 26 Q2, amending decision 16b): after the confirmed claim and before `after-claim-before-first-head`, S2c publishes the exact `receipt.json` bytes create-only as `{prefix}writer-attempts/v1/e-{E:020}/claim.json`, confirmed by exact-bytes readback. A conflict or unresolved write quarantines before the first head; the attempt never serves. This is an authority-store object, not a network route. S2 owns I-1 to I-4 in the [CR-S4-1 design, section 3.2](dd009-s4-cr1-design.md#32-interface-items-s2c-and-s3-d-must-expose), including the decoder/names, marker prerequisite and handoff of the claim digest and binding generation to S3.
+- First-head publication (decision 26 Q3): S3 (d) publishes `first-head.json` (`vlite.writer-first-head/1`, no timestamps), create-only in the same epoch namespace and confirmed by exact-bytes readback, before the latch opens: check, then publish, then open. A failure keeps the latch closed. S3 owns I-5 to I-7 in that design.
 - Barrier event identity (D-S8-1, S7): run, tenant, attempt nonce, E, occurrence.
 
 ## 8. Free-space refusal
@@ -112,11 +114,11 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 7. Barrier `after-restore-before-claim`.
 8. One-shot `claim` against the same observation.
 9. The fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving). Data, reads and `/ready` stay closed by the S3 latch until step 14. There is no Recovering hold (decision 9): `recheck()` and the commit verify accept only Serving or AuthorityUnavailable, so a fence held in Recovering could never publish its first head. The S3 latch (`confirm_snapshot` for this exact attempt) provides G8 instead of the fence state.
-10. Write `receipt.json`.
-11. Barrier `after-claim-before-first-head`.
+10. Write `receipt.json`, then publish and confirm the exact bytes as `claim.json` in the authority store (section 7, decision 26 Q2). Failure quarantines before the first head.
+11. Barrier `after-claim-before-first-head`, pre-bind after the claim receipt and `claim.json` publication in step 10 (decision 22(h)). B04, R01 and R02 arm before `go`, so their `@1` is this occurrence and no listener exists. The second occurrence with the same site identity (scope, nonce, E) is the first statement of S3 (d)'s post-bind `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`); A01 arms after bind, so its `@1` since arm is that worker occurrence and a POST run can publish the first head. Occurrence counting stays "since arm"; the enum and eleven frozen sites are unchanged.
 12. First new-E head (S3).
 13. Barrier `after-first-head-before-ready`.
-14. The S3 data-admission latch opens; archive capability stays separate.
+14. Check the first snapshot receipt, publish and confirm `first-head.json`, then open the S3 data-admission latch (section 7, decision 26 Q3); publication failure keeps it closed, and archive capability stays separate.
 15. Barrier `before-new-write-admission`.
 16. `/ready` reports ready.
 

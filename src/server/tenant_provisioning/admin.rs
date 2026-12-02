@@ -1064,6 +1064,27 @@ async fn blocking<T: Send + 'static>(
         .map_err(crate::server::internal)?
 }
 
+/// DD-009 CR-S5-L5: refuses, before any effect, a legacy change to a tenant
+/// the published control state marks as a DD-009 managed tenant (409
+/// `lifecycle_managed_tenant`), and any legacy change while that state
+/// cannot be read. Without tenant deployments there is no control state to
+/// read here, and before one is published no tenant can be marked: both
+/// allow the change, whose publication `Objects::apply` still checks.
+pub(in crate::server) async fn refuse_managed_tenant(
+    service: &Service,
+    tenant: &str,
+) -> Result<(), ApiError> {
+    let Some(deployments) = service.tenant_deployments.clone() else {
+        return Ok(());
+    };
+    let tenant = tenant.to_owned();
+    blocking(move || match deployments.objects.read_published()? {
+        Some((snapshot, _)) => snapshot.refuse_managed(&tenant),
+        None => Ok(()),
+    })
+    .await
+}
+
 fn now() -> u64 {
     crate::server::admin::now_ms() as u64
 }
@@ -1949,6 +1970,78 @@ mod tests {
             "\"operation_id\":\"{}\"",
             operation["operation_id"].as_str().unwrap()
         )));
+    }
+
+    /// DD-009 CR-S5-L5: with tenant deployments configured, the legacy
+    /// `DELETE /v1/admin/tenants/{id}` refuses a tenant the published
+    /// control state marks as a DD-009 managed tenant (409
+    /// `lifecycle_managed_tenant`) before it changes anything: the local
+    /// tenant and the audit log are unchanged. A control state that cannot
+    /// be read refuses too (503), and an unmarked tenant is still deleted.
+    #[tokio::test]
+    async fn dd009_admin_delete_refuses_a_managed_tenant_before_any_effect() {
+        let f = fixture();
+        let operation = f.create("onboard-contoso").await;
+        let tenant = operation["tenant_id"].as_str().unwrap().to_owned();
+        let id = operation["operation_id"].as_str().unwrap().to_owned();
+        f.deployments()
+            .objects
+            .update(NOW, |current| {
+                current.mark_writer_profile(
+                    &tenant,
+                    &id,
+                    crate::server::authority::WriterProfile::DisposableV1,
+                )
+            })
+            .unwrap();
+        let audit = || std::fs::read_to_string(f.directory.path().join("audit.jsonl")).unwrap();
+        let local = || tenants::Store::load(f.directory.path()).unwrap();
+        let before = audit();
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{tenant}"), None)
+            .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("lifecycle_managed_tenant")),
+            "{body}"
+        );
+        assert_eq!(local().name(&tenant).as_deref(), Some("contoso"));
+        assert_eq!(audit(), before);
+
+        f.memory.fault(Op::Get, CONTROL, Fault::Refuse, 0, 1);
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("control_state_unavailable")
+            ),
+            "{body}"
+        );
+        assert_eq!(local().name(ROUTED).as_deref(), Some("routed"));
+        assert_eq!(audit(), before);
+
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(local().name(ROUTED), None);
+    }
+
+    /// DD-009 CR-S5-L5: before the control state is published no tenant
+    /// can be marked, so the legacy deletion is unchanged.
+    #[tokio::test]
+    async fn dd009_admin_delete_without_a_published_control_state_is_unchanged() {
+        let f = fixture();
+        f.memory.remove(CONTROL);
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let local = tenants::Store::load(f.directory.path()).unwrap();
+        assert_eq!(local.name(ROUTED), None);
     }
 
     #[tokio::test]
