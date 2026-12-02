@@ -16,6 +16,7 @@
 //! The legacy `POST /v1/admin/tenants` is unchanged (OD-001).
 use super::*;
 use crate::server::admin::Role;
+use crate::server::failover::operations::phase_two::lifecycle::ControlSlots;
 use crate::server::{audit, cloud_recovery, credentials, tenants, users};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -57,6 +58,15 @@ impl Deployments {
             &format!("{prefix}{}", source.object),
             &format!("{prefix}tenant-operations"),
         ))
+    }
+
+    /// DD-009 CR-S5-L1: the production lifecycle slot port over exactly
+    /// these objects: the control state and the operation records this
+    /// surface reserves slots in and binds targets to. The decision-23
+    /// transfer verbs are its first production caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::server) fn slots(&self) -> ControlSlots<'_> {
+        ControlSlots::new(&self.objects, &self.ops)
     }
 }
 

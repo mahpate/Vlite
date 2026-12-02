@@ -8,12 +8,13 @@ use super::super::lifecycle::{
 };
 use super::*;
 use crate::server::{
+    ApiError,
     auto_failover::{Actions, PolicyStore, Probe, Supervisor, Tick},
-    control_state::{Edit, Objects, Route, Snapshot as ControlState},
+    control_state::{Edit, Objects, OperationKind, Route, Snapshot as ControlState},
     credentials,
     failover::{FailoverAck, NoManagedTargets, Profile, ProfileUnavailable},
     tenant_provisioning::{
-        ActuatorStopped, NonFenceEvidence, Operations,
+        ActuatorStopped, Binding, Deployments, NonFenceEvidence, Operations,
         guard::{OwnerTransfer, State},
     },
     tenants,
@@ -25,6 +26,9 @@ const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const ATTEMPT_B: &str = "attempt-b";
 const OPS: &str = "ops";
 const PREFIX: &str = "authority/";
+/// CR-S5-L1: the control-state object of the production slot port, beside
+/// the operation records at `OPS`, as `Deployments` holds them.
+const CONTROL: &str = "control/state.json";
 
 /// The integrator's slot port, shared so a test can move the slot while an
 /// operation runs.
@@ -40,6 +44,11 @@ impl Slots {
         if let Ok(Some(slot)) = &mut *self.0.lock().unwrap() {
             edit(slot);
         }
+    }
+
+    /// Edits the target the holder bound.
+    fn edit_target(&self, edit: impl FnOnce(&mut TargetBinding)) {
+        self.edit(|slot| edit(slot.target.as_mut().unwrap()));
     }
 
     fn get(&self) -> Result<Option<Slot>, SlotUnavailable> {
@@ -66,10 +75,13 @@ enum Step {
 }
 
 /// A managed DD-009 target: the phase-two world, the lifecycle operations
-/// journal (`ops/`) and the tenant's slot, held by `LIFECYCLE`.
+/// journal (`ops/`) and the tenant's slot, held by `LIFECYCLE`. The
+/// `deployments` over the same store serve the production slot port
+/// (`Deployments::slots`), which reads the control state at `CONTROL`.
 struct Lab {
     world: World,
     slots: Slots,
+    deployments: Deployments,
 }
 
 impl Lab {
@@ -78,13 +90,15 @@ impl Lab {
         let slot = Slot {
             tenant: TENANT.into(),
             operation_id: LIFECYCLE.into(),
-            target: world.accepted.intent.intent.target.clone(),
+            target: Some(world.accepted.intent.intent.target.clone()),
             guard_bound: None,
             cancellation_requested: false,
         };
+        let deployments = Deployments::new(world.memory.clone(), CONTROL, OPS);
         Self {
             world,
             slots: Slots(Arc::new(Mutex::new(Ok(Some(slot))))),
+            deployments,
         }
     }
 
@@ -144,13 +158,23 @@ impl Lab {
         owned: &Owned,
         configure: impl FnOnce(&mut RecordingAdapter),
     ) -> Driver<'_, Managed<RecordingAdapter, Slots>> {
+        self.driver_over(owned, self.slots.clone(), configure)
+    }
+
+    /// [`Self::driver_with`] over the slot port `slots`.
+    fn driver_over<S: LifecycleSlots>(
+        &self,
+        owned: &Owned,
+        slots: S,
+        configure: impl FnOnce(&mut RecordingAdapter),
+    ) -> Driver<'_, Managed<RecordingAdapter, S>> {
         let mut inner = self.world.adapter();
         inner.reservation.tenant = TENANT.into();
         inner.reservation.owner = owned.owner().operation_id.clone();
         configure(&mut inner);
         let managed = Managed::new(
             inner,
-            self.slots.clone(),
+            slots,
             self.operations(),
             self.world.memory.clone(),
             owned.clone(),
@@ -245,15 +269,15 @@ impl Actions for &Writer {
 /// DD-009 S5 G1/T1, coordinator part: step 1 needs the tenant's global
 /// lifecycle slot held by exactly this lifecycle operation, on exactly this
 /// target (store, prefix and lifecycle generation), with no cancellation
-/// requested. Each refusal comes before step 1 writes anything: no
-/// operation claim, guard, reservation, barrier or CAS. Past the slot, an
-/// operation journal held by another attempt (no stop proof) or a guard
-/// that moved past the slot's bound version still refuses before any
-/// phase-two effect.
+/// requested. A holder that bound no target refuses too (CR-S5-L1). Each
+/// refusal comes before step 1 writes anything: no operation claim, guard,
+/// reservation, barrier or CAS. Past the slot, an operation journal held
+/// by another attempt (no stop proof) or a guard that moved past the
+/// slot's bound version still refuses before any phase-two effect.
 #[test]
 fn dd009_lifecycle_owner_must_be_exact_before_any_effect() {
     type Setup = fn(&Lab);
-    let cases: [(&str, Setup, &str); 8] = [
+    let cases: [(&str, Setup, &str); 9] = [
         (
             "no slot",
             |lab| lab.slots.set(Ok(None)),
@@ -275,10 +299,15 @@ fn dd009_lifecycle_owner_must_be_exact_before_any_effect() {
             "lifecycle_slot_foreign",
         ),
         (
+            "no target bound",
+            |lab| lab.slots.edit(|slot| slot.target = None),
+            "lifecycle_target_mismatch",
+        ),
+        (
             "another target store",
             |lab| {
                 lab.slots
-                    .edit(|slot| slot.target.authority_store_id.push_str("-other"))
+                    .edit_target(|target| target.authority_store_id.push_str("-other"))
             },
             "lifecycle_target_mismatch",
         ),
@@ -286,7 +315,7 @@ fn dd009_lifecycle_owner_must_be_exact_before_any_effect() {
             "another target prefix",
             |lab| {
                 lab.slots
-                    .edit(|slot| slot.target.authority_prefix = "other/".into())
+                    .edit_target(|target| target.authority_prefix = "other/".into())
             },
             "lifecycle_target_mismatch",
         ),
@@ -294,7 +323,7 @@ fn dd009_lifecycle_owner_must_be_exact_before_any_effect() {
             "another lifecycle generation",
             |lab| {
                 lab.slots
-                    .edit(|slot| slot.target.lifecycle_generation = 8u64.into())
+                    .edit_target(|target| target.lifecycle_generation = 8u64.into())
             },
             "lifecycle_target_mismatch",
         ),
@@ -468,7 +497,7 @@ fn dd009_a_managed_adapter_drives_only_its_own_operation() {
         let ready = plain.publish_report(lab.id(), owner, 2).unwrap();
         let mut target = lab.world.accepted.intent.intent.target.clone();
         target.lifecycle_generation = generation.into();
-        lab.slots.edit(|slot| slot.target = target.clone());
+        lab.slots.edit(|slot| slot.target = Some(target.clone()));
         let owned = lab.own_target(OWNER, None, target).unwrap();
         let before = objects(&lab.world);
         let mut managed = lab.driver(&owned);
@@ -960,4 +989,524 @@ fn dd009_lifecycle_ownership_is_never_a_safety_proof() {
         Some(Error::Lifecycle("actuator_fence_unproven"))
     );
     assert_eq!(objects(&lab.world), before);
+}
+
+// ------------------------------------------- CR-S5-L1: the production slot port
+
+/// The request digest of every reservation these tests publish.
+fn request_digest() -> String {
+    "ab".repeat(32)
+}
+
+/// `operation`'s slot once released, as provisioning seals it.
+fn released(operation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "state": "released",
+        "operation_id": operation,
+        "terminal_digest": "4".repeat(64),
+    })
+}
+
+fn binding_name(operation: &str) -> String {
+    format!("{OPS}/operations/{operation}/binding.json")
+}
+
+/// Rewrites object `name`'s JSON: new bytes, a new version.
+fn edit_json(memory: &Memory, name: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+    let mut value: serde_json::Value = serde_json::from_slice(&memory.raw(name).unwrap()).unwrap();
+    edit(&mut value);
+    memory.set_raw(name, &serde_json::to_vec(&value).unwrap());
+}
+
+impl Lab {
+    fn target(&self) -> TargetBinding {
+        self.world.accepted.intent.intent.target.clone()
+    }
+
+    fn control(&self) -> Objects {
+        Objects::new(self.world.memory.clone(), CONTROL)
+    }
+
+    /// Publishes a control state that knows `TENANT` and has no slot.
+    fn publish_control(&self) {
+        let (credentials, _) = credentials::tests::issued(&[], 0);
+        let tenants = tenants::Store::for_test(vec![tenants::Tenant::for_test(TENANT, None)]);
+        self.control()
+            .create(
+                ControlState::import(&credentials, Some(&tenants)).unwrap(),
+                1,
+            )
+            .unwrap();
+    }
+
+    /// Publishes a control state in which `operation` holds `TENANT`'s
+    /// slot, uncancelled, at the fixture target's lifecycle generation.
+    fn reserve_slot(&self, operation: &str) {
+        self.publish_control();
+        self.control()
+            .update(2, |state| {
+                state.reserve(TENANT, operation, OperationKind::Create, &request_digest())
+            })
+            .unwrap();
+        // A tenant's first reservation is generation 1; the fixture's is 7.
+        let generation = self.target().lifecycle_generation.0;
+        self.edit_control(|state| state["lifecycle"][0]["generation"] = generation.into());
+    }
+
+    fn request_cancel(&self) {
+        self.control()
+            .update(3, |state| state.request_cancel(TENANT, LIFECYCLE, 3))
+            .unwrap();
+    }
+
+    fn edit_control(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        edit_json(&self.world.memory, CONTROL, edit);
+    }
+
+    fn edit_binding(&self, operation: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        edit_json(&self.world.memory, &binding_name(operation), edit);
+    }
+
+    /// `operation` binds `target` to its reservation of `TENANT`.
+    fn bind(&self, operation: &str, target: &TargetBinding) -> Result<Binding, ApiError> {
+        self.operations()
+            .bind_target(&self.control(), &self.guards(), TENANT, operation, target)
+    }
+
+    /// Step 1 for `attempt` of `LIFECYCLE` on the fixture's target, over
+    /// the production slot port.
+    fn own_bound(&self, attempt: &str) -> Result<Owned, Error> {
+        let owner = Owner {
+            tenant: TENANT.into(),
+            operation_id: LIFECYCLE.into(),
+            attempt: attempt.into(),
+            target: self.target(),
+        };
+        own(
+            &self.deployments.slots(),
+            &self.operations(),
+            self.world.memory.clone(),
+            owner,
+            None,
+        )
+    }
+}
+
+/// DD-009 CR-S5-L1: the production slot port reports exactly what the
+/// published control state holds, with the target its holder bound.
+/// Nothing published, no entry for the tenant and a released slot have no
+/// holder. A holder that bound no target is reported with none, and a
+/// requested cancellation is reported with the bound target kept. The
+/// binding record is create-only and stays after its slot is released; the
+/// tenant's next holder is reported unbound, not with it, and the former
+/// holder's step 1 is refused as foreign.
+#[test]
+fn dd009_control_slots_report_the_holder_and_the_target_it_bound() {
+    let lab = Lab::new();
+    let slots = lab.deployments.slots();
+    assert_eq!(slots.slot(TENANT), Ok(None), "nothing published");
+    lab.reserve_slot(LIFECYCLE);
+    assert_eq!(slots.slot(OTHER), Ok(None), "another tenant's slot");
+    let unbound = Slot {
+        tenant: TENANT.into(),
+        operation_id: LIFECYCLE.into(),
+        target: None,
+        guard_bound: None,
+        cancellation_requested: false,
+    };
+    assert_eq!(slots.slot(TENANT), Ok(Some(unbound.clone())));
+    let binding = lab.bind(LIFECYCLE, &lab.target()).unwrap();
+    assert_eq!(binding.guard_bound, None, "no guard object yet");
+    let bound = Slot {
+        target: Some(lab.target()),
+        ..unbound.clone()
+    };
+    assert_eq!(slots.slot(TENANT), Ok(Some(bound.clone())));
+    lab.request_cancel();
+    assert_eq!(
+        slots.slot(TENANT),
+        Ok(Some(Slot {
+            cancellation_requested: true,
+            ..bound
+        }))
+    );
+    lab.edit_control(|state| state["lifecycle"][0]["slot"] = released(LIFECYCLE));
+    assert_eq!(slots.slot(TENANT), Ok(None), "a released slot");
+    assert_eq!(lab.operations().binding(LIFECYCLE).unwrap(), Some(binding));
+    lab.control()
+        .update(4, |state| {
+            state.reserve(TENANT, OTHER, OperationKind::Create, &request_digest())
+        })
+        .unwrap();
+    assert_eq!(
+        slots.slot(TENANT),
+        Ok(Some(Slot {
+            operation_id: OTHER.into(),
+            ..unbound
+        }))
+    );
+    assert_eq!(
+        lab.own_bound(OWNER).err(),
+        Some(Error::Lifecycle("lifecycle_slot_foreign"))
+    );
+}
+
+/// DD-009 CR-S5-L1: any doubt about the slot is `SlotUnavailable`, never
+/// "no holder": an unreadable or corrupt control state; an unreadable or
+/// corrupt binding record, or one with an unknown field, another schema or
+/// an empty guard version; and a record that disagrees with its path or
+/// its slot (another operation, tenant, request or generation, or a target
+/// of another generation). Step 1 refuses each before anything is written.
+#[test]
+fn dd009_control_slots_refuse_every_doubt_as_unavailable() {
+    type Arm = fn(&Lab);
+    // A store fault applies to one read, so it is armed again for each.
+    let faults: [(&str, Arm); 2] = [
+        ("control state unreadable", |lab| {
+            lab.world
+                .memory
+                .fault(Op::Get, CONTROL, Fault::Refuse, 0, 1);
+        }),
+        ("binding unreadable", |lab| {
+            lab.world
+                .memory
+                .fault(Op::Get, "binding.json", Fault::Before, 0, 1);
+        }),
+    ];
+    let edits: [(&str, Arm); 10] = [
+        ("control state corrupt", |lab| {
+            lab.world.memory.set_raw(CONTROL, b"{}");
+        }),
+        ("binding corrupt", |lab| {
+            lab.world.memory.set_raw(&binding_name(LIFECYCLE), b"{}");
+        }),
+        ("binding with an unknown field", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| binding["unknown"] = 1.into());
+        }),
+        ("binding of another schema", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| {
+                binding["schema"] = "vlite.lifecycle-target-binding/2".into();
+            });
+        }),
+        ("binding of another operation", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| {
+                binding["operation_id"] = OTHER.into();
+            });
+        }),
+        ("binding of another tenant", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| binding["tenant"] = OTHER.into());
+        }),
+        ("binding of another request", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| {
+                binding["request_digest"] = "cd".repeat(32).into();
+            });
+        }),
+        ("binding of another generation", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| {
+                binding["lifecycle_generation"] = 8.into();
+                binding["target"]["lifecycle_generation"] = "8".into();
+            });
+        }),
+        ("binding of a target of another generation", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| {
+                binding["target"]["lifecycle_generation"] = "8".into();
+            });
+        }),
+        ("binding with an empty guard version", |lab| {
+            lab.edit_binding(LIFECYCLE, |binding| binding["guard_bound"] = "".into());
+        }),
+    ];
+    let cases = faults
+        .into_iter()
+        .map(|case| (case, true))
+        .chain(edits.into_iter().map(|case| (case, false)));
+    let mut wrong = Vec::new();
+    for ((case, arm), fault) in cases {
+        let lab = Lab::new();
+        lab.reserve_slot(LIFECYCLE);
+        lab.bind(LIFECYCLE, &lab.target()).unwrap();
+        if !fault {
+            arm(&lab);
+        }
+        let before = objects(&lab.world);
+        if fault {
+            arm(&lab);
+        }
+        let got = lab.own_bound(OWNER).err();
+        if fault {
+            arm(&lab);
+        }
+        let slot = lab.deployments.slots().slot(TENANT);
+        if got != Some(Error::Lifecycle("lifecycle_slot_unavailable"))
+            || slot != Err(SlotUnavailable)
+        {
+            // A wrong answer may have left a store fault armed.
+            wrong.push(format!(
+                "{case}: step 1 got {got:?}, the port read {slot:?}"
+            ));
+        } else if objects(&lab.world) != before {
+            wrong.push(format!("{case}: step 1 wrote"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// DD-009 CR-S5-L1, end to end over the production slot port. A holder
+/// that has bound no target cannot take step 1, and nothing is written.
+/// Once bound, step 1 holds the guard; a retry of the binding returns the
+/// recorded one, and a binding of another target is refused and writes
+/// nothing. Steps 2-6 then run to T, reading the control state at every
+/// acting transition. A cancellation requested there after T refuses the
+/// suffix and still settles the receipt; T runs once.
+#[test]
+fn dd009_a_holder_owns_and_transfers_only_the_target_it_bound() {
+    struct Never;
+    impl Suffix for Never {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+            panic!("the suffix ran under a cancellation request");
+        }
+    }
+    let lab = Lab::new();
+    lab.reserve_slot(LIFECYCLE);
+    let before = objects(&lab.world);
+    assert_eq!(
+        lab.own_bound(OWNER).err(),
+        Some(Error::Lifecycle("lifecycle_target_mismatch"))
+    );
+    assert_eq!(objects(&lab.world), before, "an unbound holder took step 1");
+    let binding = lab.bind(LIFECYCLE, &lab.target()).unwrap();
+    let owned = lab.own_bound(OWNER).unwrap();
+    assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
+    assert_eq!(lab.bind(LIFECYCLE, &lab.target()).unwrap(), binding);
+    let mut other = lab.target();
+    other.authority_store_id.push_str("-other");
+    let before = objects(&lab.world);
+    assert_eq!(
+        lab.bind(LIFECYCLE, &other).err().map(|error| error.code),
+        Some("lifecycle_target_mismatch")
+    );
+    assert_eq!(objects(&lab.world), before, "a refused binding wrote");
+
+    let mut driver = lab.driver_over(&owned, lab.deployments.slots(), |_| {});
+    driver.reserve(&lab.world.accepted, LIFECYCLE).unwrap();
+    let ready = driver.publish_report(lab.id(), LIFECYCLE, 2).unwrap();
+    let acknowledged = driver
+        .acknowledge(lab.id(), LIFECYCLE, acknowledgement(&ready))
+        .unwrap();
+    let pending = driver
+        .prepare(lab.id(), LIFECYCLE, acknowledged.operation_generation.0)
+        .unwrap();
+    let done = driver
+        .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+        .unwrap();
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    lab.request_cancel();
+    let receipt = driver.transferred(lab.id()).unwrap();
+    assert_eq!(receipt.record().epoch, lab.world.initial.epoch + 1);
+    assert_eq!(
+        driver.after_transfer(lab.id(), &mut Never),
+        Err(Error::Lifecycle("lifecycle_cancellation_requested"))
+    );
+    assert_eq!(lab.world.count(), 1, "T ran again");
+}
+
+/// DD-009 CR-S5-L1: only the holder of the tenant's slot binds a target:
+/// uncancelled, at the target's lifecycle generation, and only while no
+/// operation holds the target's guard (this one included: it binds before
+/// step 1). An unreadable control state, binding record or guard refuses
+/// too. No refusal writes anything.
+#[test]
+fn dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard() {
+    type Setup = fn(&Lab) -> TargetBinding;
+    let refusals: [(&str, Setup, &str); 9] = [
+        ("no control state", Lab::target, "control_state_missing"),
+        (
+            "no slot",
+            |lab| {
+                lab.publish_control();
+                lab.target()
+            },
+            "lifecycle_not_reserved",
+        ),
+        (
+            "another holder",
+            |lab| {
+                lab.reserve_slot(OTHER);
+                lab.target()
+            },
+            "lifecycle_not_reserved",
+        ),
+        (
+            "a released slot",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                lab.edit_control(|state| state["lifecycle"][0]["slot"] = released(LIFECYCLE));
+                lab.target()
+            },
+            "lifecycle_not_reserved",
+        ),
+        (
+            "cancellation requested",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                lab.request_cancel();
+                lab.target()
+            },
+            "lifecycle_cancellation_requested",
+        ),
+        (
+            "another lifecycle generation",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                let mut target = lab.target();
+                target.lifecycle_generation = 8u64.into();
+                target
+            },
+            "lifecycle_target_mismatch",
+        ),
+        (
+            "a guard another operation holds",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                lab.guards().hold(TENANT, OTHER).unwrap();
+                lab.target()
+            },
+            "lifecycle_guard_held",
+        ),
+        (
+            "a guard another operation write-enabled",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                lab.guards().hold(TENANT, OTHER).unwrap();
+                lab.guards().enable_writes(TENANT, OTHER).unwrap();
+                lab.target()
+            },
+            "lifecycle_guard_held",
+        ),
+        (
+            "a guard this operation holds",
+            |lab| {
+                lab.reserve_slot(LIFECYCLE);
+                lab.guards().hold(TENANT, LIFECYCLE).unwrap();
+                lab.target()
+            },
+            "lifecycle_guard_held",
+        ),
+    ];
+    type Arm = fn(&Lab);
+    let faults: [(&str, Arm, &str); 3] = [
+        (
+            "control state unreadable",
+            |lab| {
+                lab.world
+                    .memory
+                    .fault(Op::Get, CONTROL, Fault::Refuse, 0, 1);
+            },
+            "control_state_unavailable",
+        ),
+        (
+            "binding record unreadable",
+            |lab| {
+                lab.world
+                    .memory
+                    .fault(Op::Get, "binding.json", Fault::Refuse, 0, 1);
+            },
+            "operation_store_unavailable",
+        ),
+        (
+            "guard unreadable",
+            |lab| {
+                lab.world
+                    .memory
+                    .fault(Op::Get, "lifecycle-guard.json", Fault::Refuse, 0, 1);
+            },
+            "lifecycle_guard_unavailable",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    // A refusal with another code may have left a store fault armed, so
+    // only a refusal with the expected code is checked for writes.
+    let mut check = |case: &str, lab: &Lab, target, code, before| {
+        let got = lab.bind(LIFECYCLE, &target).err().map(|error| error.code);
+        if got != Some(code) {
+            wrong.push(format!("{case}: got {got:?}, want {code}"));
+        } else if objects(&lab.world) != before {
+            wrong.push(format!("{case}: a refused binding wrote"));
+        }
+    };
+    for (case, setup, code) in refusals {
+        let lab = Lab::new();
+        let target = setup(&lab);
+        let before = objects(&lab.world);
+        check(case, &lab, target, code, before);
+    }
+    for (case, arm, code) in faults {
+        let lab = Lab::new();
+        lab.reserve_slot(LIFECYCLE);
+        let before = objects(&lab.world);
+        arm(&lab);
+        check(case, &lab, lab.target(), code, before);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// DD-009 CR-S5-L1: a binding records the guard version it saw, and the
+/// first writer wins. A guard another operation released is bound by
+/// version: a retry returns the recorded binding, the slot port reports
+/// the version and step 1 holds over exactly it. A racing binder that
+/// lands first decides: this call returns the racer's record of the same
+/// reservation (its guard version, not this call's) and refuses one of
+/// another target, which stays.
+#[test]
+fn dd009_a_binding_records_its_guard_version_and_the_first_writer_wins() {
+    let lab = Lab::new();
+    lab.reserve_slot(LIFECYCLE);
+    lab.guards().hold(TENANT, OTHER).unwrap();
+    lab.guards().release(TENANT, OTHER).unwrap();
+    let (_, version) = lab.guards().version().unwrap().unwrap();
+    let binding = lab.bind(LIFECYCLE, &lab.target()).unwrap();
+    assert_eq!(binding.guard_bound.as_ref(), Some(&version));
+    assert_eq!(lab.bind(LIFECYCLE, &lab.target()).unwrap(), binding);
+    let slot = lab.deployments.slots().slot(TENANT).unwrap().unwrap();
+    assert_eq!(slot.guard_bound, Some(version));
+    lab.own_bound(OWNER).unwrap();
+    assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
+
+    for same in [true, false] {
+        let lab = Lab::new();
+        lab.reserve_slot(LIFECYCLE);
+        let mut racer = lab.target();
+        if !same {
+            racer.authority_store_id.push_str("-other");
+        }
+        let memory = lab.world.memory.clone();
+        let theirs = racer.clone();
+        lab.world.memory.hook(Op::Put, "binding.json", move || {
+            let guards = Guards::new(memory.clone(), PREFIX);
+            guards.hold(TENANT, OTHER).unwrap();
+            guards.release(TENANT, OTHER).unwrap();
+            Operations::new(memory.clone(), OPS)
+                .bind_target(
+                    &Objects::new(memory.clone(), CONTROL),
+                    &guards,
+                    TENANT,
+                    LIFECYCLE,
+                    &theirs,
+                )
+                .unwrap();
+        });
+        let got = lab.bind(LIFECYCLE, &lab.target());
+        let recorded = lab.operations().binding(LIFECYCLE).unwrap().unwrap();
+        let (_, version) = lab.guards().version().unwrap().unwrap();
+        assert_eq!(recorded.target, racer, "same: {same}");
+        assert_eq!(recorded.guard_bound, Some(version), "same: {same}");
+        if same {
+            assert_eq!(got.unwrap(), recorded, "this call's own guard version");
+        } else {
+            assert_eq!(
+                got.err().map(|error| error.code),
+                Some("lifecycle_target_mismatch")
+            );
+        }
+    }
 }

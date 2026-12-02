@@ -160,7 +160,7 @@ fn startable(
     ops: &Operations,
     loaded: &Loaded,
     attempt: &str,
-) -> Result<(bool, Fence), (Outcome, ApiError)> {
+) -> Result<(bool, Fence, reader_inputs::ReaderClass), (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let Payload::SetReaders { fleet, .. } = &intent.payload else {
         return Err(blocked(conflict(
@@ -208,6 +208,7 @@ fn startable(
             attempt: attempt.to_owned(),
             epoch: journal.claim_epoch(attempt),
         },
+        reader_inputs::classify(&snapshot, &intent.tenant_id),
     ))
 }
 
@@ -264,9 +265,10 @@ pub(super) fn run(
     now: u64,
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
-    let (held, fence) = startable(objects, ops, loaded, attempt)?;
+    let (held, fence, class) = startable(objects, ops, loaded, attempt)?;
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
-    let resolved = reader_inputs::resolve(
+    let resolved = reader_inputs::dispatch(
+        class,
         loaded,
         &reader.writer_apps,
         Some(&reader.archive),
@@ -564,7 +566,23 @@ mod tests {
     /// The writer provisioned by the worker, activated and released: the
     /// sealed anchor a reader change plans against.
     fn activated(w: &World, arm: &FakeArm) -> String {
-        w.submit("a", "contoso");
+        activated_with_profile(w, arm, false)
+    }
+
+    fn activated_with_profile(w: &World, arm: &FakeArm, managed: bool) -> String {
+        let id = w.submit("a", "contoso");
+        if managed {
+            let intent = w.ops.load(&id).unwrap().intent;
+            w.objects
+                .update(NOW, |snapshot| {
+                    snapshot.mark_writer_profile(
+                        &intent.tenant_id,
+                        &id,
+                        crate::server::authority::WriterProfile::DisposableV1,
+                    )
+                })
+                .unwrap();
+        }
         let done = w.attempt(&full(), arm, None);
         assert_eq!(done.outcome, Outcome::Provisioned);
         let intent = done.intent;
@@ -803,6 +821,7 @@ mod tests {
     /// The reader's pre-existing environment, exactly as profiled.
     fn environment(w: &World, arm: &FakeArm, reader: &Reader) {
         let resolved = reader_inputs::resolve(
+            reader_inputs::legacy_for_test(),
             &w.ops.load(&reader.id).unwrap(),
             &[writer("contoso")],
             Some(&archive(&reader.tenant)),
@@ -860,6 +879,221 @@ mod tests {
         let reader = accept(&w, &tenant, &reader_app(), "info");
         environment(&w, &arm, &reader);
         (w, arm, reader)
+    }
+
+    fn dd009_setup(managed: bool) -> (World, FakeArm, Reader) {
+        let w = world();
+        let arm = FakeArm::default();
+        let tenant = activated_with_profile(&w, &arm, managed);
+        let reader = accept(&w, &tenant, &reader_app(), "info");
+        environment(&w, &arm, &reader);
+        (w, arm, reader)
+    }
+
+    type StoreCalls = Vec<(Op, String, String)>;
+
+    struct RecordingStore {
+        memory: Arc<Memory>,
+        calls: std::sync::Mutex<StoreCalls>,
+    }
+
+    impl RecordingStore {
+        fn record(&self, op: Op, name: &str, arguments: String) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((op, name.into(), arguments));
+        }
+
+        fn take(&self) -> StoreCalls {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    impl crate::server::cloud_backup::ObjectStore for RecordingStore {
+        fn get(
+            &self,
+            name: &str,
+            max: u64,
+        ) -> Result<crate::server::cloud_backup::Blob, StoreError> {
+            self.record(Op::Get, name, max.to_string());
+            self.memory.get(name, max)
+        }
+
+        fn download(
+            &self,
+            name: &str,
+            out: &mut dyn std::io::Write,
+            max: u64,
+        ) -> Result<u64, StoreError> {
+            self.record(Op::Get, name, format!("download {max}"));
+            self.memory.download(name, out, max)
+        }
+
+        fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+            let condition = match &cond {
+                Cond::Create => "create",
+                Cond::Match(etag) => etag,
+            };
+            self.record(Op::Put, name, format!("{condition} {bytes:?}"));
+            self.memory.put(name, bytes, cond)
+        }
+
+        fn put_file(
+            &self,
+            name: &str,
+            path: &std::path::Path,
+            cond: Cond<'_>,
+        ) -> Result<String, StoreError> {
+            let bytes = std::fs::read(path).unwrap();
+            self.put(name, &bytes, cond)
+        }
+
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.record(Op::Delete, name, String::new());
+            self.memory.delete(name)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.record(Op::List, prefix, String::new());
+            self.memory.list(prefix)
+        }
+    }
+
+    fn recording(w: &World) -> (Arc<RecordingStore>, Objects, Operations) {
+        let store = Arc::new(RecordingStore {
+            memory: w.memory.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        (
+            store.clone(),
+            Objects::new(store.clone(), CONTROL),
+            Operations::new(store, PREFIX),
+        )
+    }
+
+    #[test]
+    fn dd009_managed_change_never_reaches_ordinary_resolve_the_adapter_or_a_claim() {
+        for missing_port in [false, true] {
+            let (w, arm, reader) = dd009_setup(true);
+            let evidence = if missing_port {
+                Evidence::none()
+            } else {
+                reader.evidence(observer(&arm, &Log::default()))
+            };
+            let before: Vec<_> = w
+                .memory
+                .names()
+                .into_iter()
+                .map(|name| (name.clone(), w.memory.raw(&name)))
+                .collect();
+            let (store, objects, ops) = recording(&w);
+            let adapted = std::cell::Cell::new(0);
+            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                adapted.set(adapted.get() + 1);
+                Ok(Box::new(arm.clone()))
+            };
+            reader_inputs::RESOLVE_CALLS.set(0);
+            let done = work_readers(
+                &objects,
+                &ops,
+                &full(),
+                &evidence,
+                &adapter,
+                &reader.id,
+                ATTEMPT,
+                NOW,
+            )
+            .unwrap();
+            refused(&done, Outcome::Blocked, "reader_enrollment_unproven");
+            assert_eq!(
+                done.error.unwrap().message,
+                "the strict enrollment verifier is not available; nothing was claimed"
+            );
+            assert_eq!(reader_inputs::RESOLVE_CALLS.get(), 0);
+            assert_eq!(adapted.get(), 0);
+            let calls = store.take();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(op, name, _)| *op == Op::Get && name == CONTROL)
+                    .count(),
+                1
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|(op, _, _)| matches!(op, Op::Get | Op::List))
+            );
+            assert_eq!(w.ops.journal(&reader.id).unwrap().attempt, None);
+            let after: Vec<_> = w
+                .memory
+                .names()
+                .into_iter()
+                .map(|name| (name.clone(), w.memory.raw(&name)))
+                .collect();
+            assert_eq!(after, before);
+        }
+    }
+
+    #[test]
+    fn dd009_legacy_reader_change_is_byte_for_byte_unchanged() {
+        let (w, arm, reader) = dd009_setup(false);
+        let arm_calls = arm.calls();
+        let (store, objects, ops) = recording(&w);
+        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            panic!("legacy production refusal must precede adapter construction")
+        };
+        for proofs in [Proofs::default(), full()] {
+            let run = || {
+                work_readers(
+                    &objects,
+                    &ops,
+                    &proofs,
+                    &Evidence::none(),
+                    &adapter,
+                    &reader.id,
+                    ATTEMPT,
+                    NOW,
+                )
+                .unwrap()
+            };
+            let baseline = reader_inputs::with_legacy_classifier(run);
+            let expected_calls = store.take();
+            let actual = run();
+            let calls = store.take();
+            assert_eq!(actual.outcome, baseline.outcome);
+            let error = actual.error.unwrap();
+            let expected = baseline.error.unwrap();
+            assert_eq!(
+                (error.status, error.code, error.message),
+                (expected.status, expected.code, expected.message)
+            );
+            assert_eq!(calls, expected_calls);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(op, name, _)| *op == Op::Get && name == CONTROL)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(arm.calls(), arm_calls);
+    }
+
+    #[test]
+    fn dd009_evidence_binding_dispatches_like_the_worker() {
+        for managed in [false, true] {
+            let (w, _, reader) = dd009_setup(managed);
+            let loaded = w.ops.load(&reader.id).unwrap();
+            aca::evidence::tests::assert_dd009_binding_dispatch(
+                &w.ops,
+                &w.objects,
+                &loaded.intent,
+                ATTEMPT,
+                managed,
+            );
+        }
     }
 
     fn collected(
@@ -1296,6 +1530,7 @@ mod tests {
             Some(archive_target::tests::projection())
         );
         let resolved = reader_inputs::resolve(
+            reader_inputs::legacy_for_test(),
             &restarted.load(&reader.id).unwrap(),
             &[writer("contoso")],
             Some(&record),
@@ -2812,6 +3047,7 @@ mod tests {
     /// exact bytes: generation binding first, then the operation intent.
     fn materialization(w: &World, reader: &Reader) -> [(String, Vec<u8>); 2] {
         let resolved = reader_inputs::resolve(
+            reader_inputs::legacy_for_test(),
             &w.ops.load(&reader.id).unwrap(),
             &[writer("contoso")],
             Some(&archive(&reader.tenant)),
