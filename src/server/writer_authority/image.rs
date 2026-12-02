@@ -121,10 +121,31 @@ fn space_insufficient(message: impl Into<String>) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
+/// The platform's own full-volume and quota error codes: `ENOSPC` and
+/// `EDQUOT` (122 on Linux, 69 on macOS), or Windows `ERROR_DISK_FULL` (112)
+/// and `ERROR_HANDLE_DISK_FULL` (39).
+#[cfg(unix)]
+const FULL_CODES: [i32; 2] = [libc::ENOSPC, libc::EDQUOT];
+#[cfg(windows)]
+const FULL_CODES: [i32; 2] = [112, 39];
+#[cfg(not(any(unix, windows)))]
+const FULL_CODES: [i32; 0] = [];
+
+/// Decision 16a and the decision-3 conditions (S2c ruling): a full volume
+/// or quota, recognized from the io::Error itself while it still exists, by
+/// its kind or its raw platform code. Anything else still refuses, under
+/// another code.
+pub(in crate::server) fn is_full(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || error
+            .raw_os_error()
+            .is_some_and(|code| FULL_CODES.contains(&code))
+}
+
 /// A local file failure: a full volume is `writer_image_space_insufficient`,
 /// anything else `writer_authority_unavailable`, as for a legacy base install.
 pub(in crate::server) fn io_refusal(action: &str, error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::StorageFull {
+    if is_full(&error) {
         space_insufficient(format!("cannot {action}: {error}"))
     } else {
         format!("writer_authority_unavailable: cannot {action}: {error}")
@@ -143,20 +164,13 @@ pub(in crate::server) fn base_missing() -> String {
 
 /// Decision 16a: a full volume during the download or the replay is
 /// `writer_image_space_insufficient`. Those steps report a local io failure
-/// only as text, so this matches the rendering of a `StorageFull` error and
-/// of the platform's own full-volume errors; any other error is returned
-/// unchanged.
+/// only as text, so, past that string boundary only, this matches the
+/// rendering of a `StorageFull` error and of the platform's own full-volume
+/// errors (`FULL_CODES`); any other error is returned unchanged.
 pub(in crate::server) fn full_volume(error: String) -> String {
-    #[cfg(unix)]
-    let codes = [libc::ENOSPC, libc::EDQUOT];
-    // ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL.
-    #[cfg(windows)]
-    let codes = [112, 39];
-    #[cfg(not(any(unix, windows)))]
-    let codes: [i32; 0] = [];
     let full = std::iter::once(std::io::Error::from(std::io::ErrorKind::StorageFull))
         .chain(
-            codes
+            FULL_CODES
                 .iter()
                 .map(|&code| std::io::Error::from_raw_os_error(code)),
         )
