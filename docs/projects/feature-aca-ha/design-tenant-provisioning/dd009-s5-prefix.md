@@ -171,3 +171,94 @@
   | M-G5d | The report ID binds the ETag: `report.report_id = format!("{:x}", Sha256::digest(format!("{}{}", report.digest()?, current.etag)));` | 115 passed, 53 failed | 53, including `a_hold_defeats_an_in_flight_transfer_and_keeps_the_report_valid`, `failover_transfer_cas_uses_the_observation_it_validated`, `failover_report_from_is_the_report_of_one_observation` and `phase_two_report_and_expected_snapshot_come_from_one_observation` |
 
 - **Verification boundary (UNVERIFIED interpretation, unchanged).** Step 5's "verified archive position" is the authority-selected position, which publication verified before committing it; this slice does not download or re-verify the archive payload before T. Restore-time verification (S2, step 7) re-checks it. Requiring an eager payload verification before T is an S2/integrator decision, not made here. No listing, local status or newest-set fallback can replace the selected position: the report takes `head.or(base)` from the observation only.
+
+## G2/T3: an owner-scoped transfer grant that never releases the guard
+
+- **Finding (gap report G2).** `Guards::check_transfer` refuses every caller while the guard is `Held` or `WriteEnabled`, including the holding operation itself. A lifecycle failover that holds its target's guard could therefore either never transfer ("hold, then call the unchanged check") or release the guard first and open a window for any other transfer.
+- **Decision.** `Guards::check_owner_transfer(&Operations, &OwnerTransfer)` admits exactly the holder, only while it holds. `OwnerTransfer { target, tenant, operation_id, fence }` names the exact target (the coordination prefix the guard lives under), the tenant and lifecycle operation holding the guard, and the full actuator `Fence` (attempt and generation). In order:
+  1. `target` must be this guard's prefix, else `lifecycle_transfer_target_mismatch`.
+  2. The guard must exist (`lifecycle_guard_not_held`) and be held by exactly that tenant and operation (another holder: `lifecycle_guard_held`; another operation's released guard: `lifecycle_guard_not_held`).
+  3. It must be `Held`: `WriteEnabled` refuses `lifecycle_transfer_write_enabled` (a T after write enable would be a later-stage re-run), and this operation's `Released` guard refuses `operation_terminal`.
+  4. `Operations::holds(operation_id, fence)` must pass: a superseded generation refuses `actuator_fence_stale`, another attempt `actuator_not_owner`, a closed journal `operation_terminal`, and a rolled-back journal `operation_journal_rolled_back` (R1).
+  5. A second guard read must return the same guard and version, else `lifecycle_guard_conflict`, so the guard was held throughout the fence check.
+
+  It only reads. The legacy `check_transfer` is unchanged and still refuses everyone while held. Like `check_transfer`, the grant is a point-in-time admission: the caller's transfer CAS stays conditioned on the authority version it read, so a hold or reservation barrier landing afterwards still makes it lose.
+- **Patch (`src/server/tenant_provisioning/guard.rs`).**
+
+  ```diff
+  +/// DD-009 S5 G2: a holder asking to transfer its own target. Every field
+  +/// must match: the exact target (the coordination prefix the guard lives
+  +/// under), the tenant and lifecycle operation holding the guard, and the
+  +/// full actuator fence (attempt and generation) that operation's journal
+  +/// holds now.
+  +pub(in crate::server) struct OwnerTransfer<'a> {
+  +    pub(in crate::server) target: &'a str,
+  +    pub(in crate::server) tenant: &'a str,
+  +    pub(in crate::server) operation_id: &'a str,
+  +    pub(in crate::server) fence: &'a Fence,
+  +}
+  @@ impl Guards
+  +    pub(in crate::server) fn check_owner_transfer(
+  +        &self,
+  +        operations: &Operations,
+  +        owner: &OwnerTransfer<'_>,
+  +    ) -> Result<(), ApiError> {
+  +        if self.name != format!("{}{OBJECT}", owner.target) {
+  +            return Err(conflict(
+  +                "lifecycle_transfer_target_mismatch",
+  +                "the transfer names another target than this lifecycle guard's",
+  +            ));
+  +        }
+  +        let held = guard(owner.tenant, owner.operation_id, State::Held)?;
+  +        let (current, version) = self.read().map_err(Refusal::error)?.ok_or_else(not_held)?;
+  +        if current.tenant != held.tenant || current.operation_id != held.operation_id {
+  +            return Err(if current.state == State::Released {
+  +                not_held()
+  +            } else {
+  +                conflict(
+  +                    "lifecycle_guard_held",
+  +                    "another operation holds this target's lifecycle guard",
+  +                )
+  +            });
+  +        }
+  +        match current.state {
+  +            State::Held => {}
+  +            State::WriteEnabled => {
+  +                return Err(conflict(
+  +                    "lifecycle_transfer_write_enabled",
+  +                    "writes are enabled on this target; its holder can no longer transfer it",
+  +                ));
+  +            }
+  +            State::Released => return Err(ended()),
+  +        }
+  +        operations.holds(owner.operation_id, owner.fence)?;
+  +        match self.read().map_err(Refusal::error)? {
+  +            Some((now, now_version)) if now == current && now_version == version => Ok(()),
+  +            _ => Err(conflict(
+  +                "lifecycle_guard_conflict",
+  +                "the lifecycle guard changed concurrently; read it and retry",
+  +            )),
+  +        }
+  +    }
+  ```
+
+  The function also carries a doc comment, and the module notes gain one paragraph stating that the holder's transfer goes only through this grant.
+- **Scaffold for the red stage.** `check_owner_transfer` first existed as `self.check_transfer().map_err(Refusal::error)` with the same signature, so the tests compiled against the old behaviour.
+- **Tests (`guard.rs`).**
+  - `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (T3). Rows: no guard (`lifecycle_guard_not_held`); after the hold, the legacy check refuses the holder too (`lifecycle_reserved`); the holder A/1 is admitted; another operation and another tenant (`lifecycle_guard_held`); another target (`lifecycle_transfer_target_mismatch`); another attempt (`actuator_not_owner`); an unclaimed generation (`actuator_fence_stale`); after A/1 -> B/2 (test-only `ActuatorStopped::proven_for_test`) the retained A/1 is stale and B/2 admitted; after B/2 -> A/3, the retained A/1 and B/2 are stale and A/3 admitted; the guard bytes and version are unchanged by all the checks; write-enabled (`lifecycle_transfer_write_enabled`) and released (`operation_terminal`) grant nothing.
+  - `an_owner_transfer_is_refused_if_the_guard_moves_during_its_fence_check`. The holder's guard is released (and, in a second case, then held by another operation) while `holds` reads the journal: `lifecycle_guard_conflict`.
+  - Selector: `cargo test --locked --features server --lib -- only_the_holder_at_its_current_fence_may_transfer_while_it_holds an_owner_transfer_is_refused_if_the_guard_moves_during_its_fence_check`.
+- **Red (scaffold).** `test result: FAILED. 0 passed; 2 failed`. Every T3 row mismatched: the holder, B/2 and A/3 were refused `lifecycle_reserved`; every foreign or stale row was refused `lifecycle_reserved` instead of its own reason; "no guard" and "released" were admitted (`Ok(())`). The re-read test got `lifecycle_reserved` instead of `lifecycle_guard_conflict`.
+- **Green.** `cargo test --locked --features server --lib -- server::tenant_provisioning server::failover server::auto_failover`: 835 passed, 0 failed.
+- **Mutations.**
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | M-G2a | Transfer by releasing: after `operations.holds(...)?;` insert `if true { return self.release(owner.tenant, owner.operation_id).map(drop); }` | 168 passed, 2 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (the holder's own check released the guard; the later `enable_writes` fails `operation_terminal`), `an_owner_transfer_is_refused_if_the_guard_moves_during_its_fence_check` |
+  | M-G2b | Attempt without generation: `operations.holds(...)?;` replaced by `if operations.journal(owner.operation_id)?.attempt.as_deref() != Some(owner.fence.attempt.as_str()) { return Err(not_owner()); }` | 169 passed, 1 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (rows: an unclaimed generation `Ok`; A/1 after B/2 `actuator_not_owner`; retained A/1 after A/3 `Ok`; B/2 after A/3 `actuator_not_owner`) |
+  | M-G2c | Legacy check bypassed for held guards: `Some((guard, _)) if guard.state == State::WriteEnabled => Err(Refusal::Reserved),` (selector widened to `server::tenant_provisioning`) | 823 passed, 12 failed | `a_hold_refuses_transfer_and_claim_until_released`, `a_bound_hold_never_acquires_a_later_version_and_its_fence_proves_it`, `a_bound_hold_retires_the_authority_and_again_when_retried`, `a_write_landing_between_the_guard_and_its_barrier_is_seen_by_the_holder`, `an_unproven_barrier_fails_the_hold_closed_until_retried`, `only_the_holder_at_its_current_fence_may_transfer_while_it_holds`, `arm::tests::a_misbound_readback_cannot_reconcile_an_old_stop_or_release_its_guard`, `failover::tests::a_hold_defeats_an_in_flight_transfer_and_keeps_the_report_valid`, `failover::tests::failover_refuses_a_target_held_by_a_lifecycle_operation`, `phase_two_existing_guard_refusals_are_not_bypassed`, `auto_failover::tests::drill_a_hold_established_before_the_fence_command_does_not_stop_it`, `auto_failover::tests::drill_a_hold_taken_during_the_fence_aborts_the_transfer` |
+  | M-G2d | Any target: `if self.name != format!("{}{OBJECT}", owner.target) {` replaced by `if false {` | 169 passed, 1 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` |
+  | M-G2e | No re-read: `Some((now, now_version)) if now == current && now_version == version => Ok(()),` replaced by `Some(_) \| None if true => Ok(()),` | 169 passed, 1 failed | `an_owner_transfer_is_refused_if_the_guard_moves_during_its_fence_check` |
+  | M-G2f | Write-enabled transfers: `State::Held => {}` replaced by `State::Held \| State::WriteEnabled => {}` | 169 passed, 1 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` |
+
+- **What this does not do.** It does not take or release the guard, claim a fence or decide who holds the global lifecycle slot (the integrator's port; see the change requests). `Operations::holds` is a check-then-write admission (F3 slice 4): an actuator superseded after the check is not revoked, so the transfer stays protected by the authority CAS on the version read before, and by the reservation and hold barriers. The composed "pause at the transfer boundary" test, with foreign manual, automatic and other-operation transfers attempted while the holder's CAS is in flight, is in the coordinator slice below.

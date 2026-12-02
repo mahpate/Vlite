@@ -30,6 +30,11 @@
 //! the writer. The holder side (`hold`, `enable_writes`, `release`) has no
 //! production caller yet: the operation worker that composes it is
 //! ITEM-010/016.
+//!
+//! DD-009 S5 G2: the holder's own transfer never releases the guard. It is
+//! admitted only by [`Guards::check_owner_transfer`], which needs the exact
+//! target, the holding operation and that operation's current actuator
+//! fence; `check_transfer` keeps refusing everyone, the holder included.
 
 use super::*;
 use crate::server::authority::AuthorityStore;
@@ -105,6 +110,18 @@ pub(in crate::server) struct Guards {
     name: String,
 }
 
+/// DD-009 S5 G2: a holder asking to transfer its own target. Every field
+/// must match: the exact target (the coordination prefix the guard lives
+/// under), the tenant and lifecycle operation holding the guard, and the
+/// full actuator fence (attempt and generation) that operation's journal
+/// holds now.
+pub(in crate::server) struct OwnerTransfer<'a> {
+    pub(in crate::server) target: &'a str,
+    pub(in crate::server) tenant: &'a str,
+    pub(in crate::server) operation_id: &'a str,
+    pub(in crate::server) fence: &'a Fence,
+}
+
 impl Guards {
     pub(in crate::server) fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
         Self {
@@ -147,6 +164,63 @@ impl Guards {
         match self.read()? {
             Some((guard, _)) if guard.state == State::Held => Err(Refusal::WriteDisabled),
             _ => Ok(()),
+        }
+    }
+
+    /// DD-009 S5 G2: the holding lifecycle operation's own transfer.
+    /// [`Self::check_transfer`] refuses every caller while the guard is
+    /// held, the holder included, so a holder that must transfer would
+    /// otherwise have to release first and open a window for any other
+    /// transfer. This admits only the holder, and only while it holds: the
+    /// guard must be held (not write-enabled, not released) by exactly
+    /// `owner`'s tenant and operation under exactly `owner.target`, and the
+    /// operation's journal must still be held by `owner.fence`, attempt and
+    /// generation ([`Operations::holds`]). It only reads, so the guard is
+    /// never released to transfer; a second read proves the guard version
+    /// did not change across the fence check. Like `check_transfer` it is a
+    /// point-in-time admission: the caller's transfer CAS stays conditioned
+    /// on the authority version it read, and a hold or reservation barrier
+    /// landing later still retires that version.
+    pub(in crate::server) fn check_owner_transfer(
+        &self,
+        operations: &Operations,
+        owner: &OwnerTransfer<'_>,
+    ) -> Result<(), ApiError> {
+        if self.name != format!("{}{OBJECT}", owner.target) {
+            return Err(conflict(
+                "lifecycle_transfer_target_mismatch",
+                "the transfer names another target than this lifecycle guard's",
+            ));
+        }
+        let held = guard(owner.tenant, owner.operation_id, State::Held)?;
+        let (current, version) = self.read().map_err(Refusal::error)?.ok_or_else(not_held)?;
+        if current.tenant != held.tenant || current.operation_id != held.operation_id {
+            return Err(if current.state == State::Released {
+                not_held()
+            } else {
+                conflict(
+                    "lifecycle_guard_held",
+                    "another operation holds this target's lifecycle guard",
+                )
+            });
+        }
+        match current.state {
+            State::Held => {}
+            State::WriteEnabled => {
+                return Err(conflict(
+                    "lifecycle_transfer_write_enabled",
+                    "writes are enabled on this target; its holder can no longer transfer it",
+                ));
+            }
+            State::Released => return Err(ended()),
+        }
+        operations.holds(owner.operation_id, owner.fence)?;
+        match self.read().map_err(Refusal::error)? {
+            Some((now, now_version)) if now == current && now_version == version => Ok(()),
+            _ => Err(conflict(
+                "lifecycle_guard_conflict",
+                "the lifecycle guard changed concurrently; read it and retry",
+            )),
         }
     }
 
@@ -806,5 +880,167 @@ pub(in crate::server) mod tests {
         let memory = Arc::new(Memory::default());
         guards(&memory).hold(TENANT, OPERATION).unwrap();
         assert_eq!(memory.raw(AUTHORITY), None);
+    }
+
+    const OPS: &str = "ops";
+
+    /// DD-009 S5 G2/T3: the holder's own transfer. The legacy check keeps
+    /// refusing every caller while the guard is held, the holder included.
+    /// The owner-scoped grant admits exactly the holding operation, under
+    /// the exact target, at the fence its journal holds now: a retained
+    /// A/1 is refused once B/2 or A/3 owns, as are another operation,
+    /// tenant, target or attempt. Checking writes nothing, so the guard is
+    /// never released to transfer, and a write-enabled or released guard
+    /// grants nothing.
+    #[test]
+    fn only_the_holder_at_its_current_fence_may_transfer_while_it_holds() {
+        let (memory, _, _) = with_authority();
+        let guards = guards(&memory);
+        let ops = Operations::new(memory.clone(), OPS);
+        let a1 = ops.claim(OPERATION, "worker-a", None).unwrap();
+        let check = |target: &str, tenant: &str, operation_id: &str, fence: &Fence| {
+            guards
+                .check_owner_transfer(
+                    &ops,
+                    &OwnerTransfer {
+                        target,
+                        tenant,
+                        operation_id,
+                        fence,
+                    },
+                )
+                .map_err(|error| error.code)
+        };
+        let fence = |attempt: &str, epoch| Fence {
+            attempt: attempt.into(),
+            epoch,
+        };
+        let mut wrong = Vec::new();
+        let mut expect = |case: &str, got: Result<(), &str>, want: Result<(), &str>| {
+            if got != want {
+                wrong.push(format!("{case}: got {got:?}, want {want:?}"));
+            }
+        };
+        expect(
+            "no guard",
+            check("test/", TENANT, OPERATION, &a1),
+            Err("lifecycle_guard_not_held"),
+        );
+        guards.hold(TENANT, OPERATION).unwrap();
+        let held = (memory.raw(NAME).unwrap(), guards.version().unwrap());
+        expect(
+            "legacy check, holder included",
+            guards.check_transfer().map_err(Refusal::code),
+            Err("lifecycle_reserved"),
+        );
+        expect("holder", check("test/", TENANT, OPERATION, &a1), Ok(()));
+        expect(
+            "another operation",
+            check("test/", TENANT, OTHER, &a1),
+            Err("lifecycle_guard_held"),
+        );
+        expect(
+            "another tenant",
+            check("test/", OTHER, OPERATION, &a1),
+            Err("lifecycle_guard_held"),
+        );
+        expect(
+            "another target",
+            check("other/", TENANT, OPERATION, &a1),
+            Err("lifecycle_transfer_target_mismatch"),
+        );
+        expect(
+            "another attempt",
+            check("test/", TENANT, OPERATION, &fence("worker-b", 1)),
+            Err("actuator_not_owner"),
+        );
+        expect(
+            "an unclaimed generation",
+            check("test/", TENANT, OPERATION, &fence("worker-a", 2)),
+            Err("actuator_fence_stale"),
+        );
+        let b2 = ops
+            .claim(
+                OPERATION,
+                "worker-b",
+                Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+            )
+            .unwrap();
+        expect(
+            "A/1 after B/2",
+            check("test/", TENANT, OPERATION, &a1),
+            Err("actuator_fence_stale"),
+        );
+        expect("B/2", check("test/", TENANT, OPERATION, &b2), Ok(()));
+        let a3 = ops
+            .claim(
+                OPERATION,
+                "worker-a",
+                Some(&ActuatorStopped::proven_for_test("worker-b", 2)),
+            )
+            .unwrap();
+        expect(
+            "retained A/1 after A/3",
+            check("test/", TENANT, OPERATION, &a1),
+            Err("actuator_fence_stale"),
+        );
+        expect(
+            "B/2 after A/3",
+            check("test/", TENANT, OPERATION, &b2),
+            Err("actuator_fence_stale"),
+        );
+        expect("A/3", check("test/", TENANT, OPERATION, &a3), Ok(()));
+        // Checking never released, re-held or rewrote the guard.
+        let unchanged = (memory.raw(NAME).unwrap(), guards.version().unwrap()) == held;
+        expect(
+            "guard unchanged by the checks",
+            if unchanged { Ok(()) } else { Err("changed") },
+            Ok(()),
+        );
+        guards.enable_writes(TENANT, OPERATION).unwrap();
+        expect(
+            "write enabled",
+            check("test/", TENANT, OPERATION, &a3),
+            Err("lifecycle_transfer_write_enabled"),
+        );
+        guards.release(TENANT, OPERATION).unwrap();
+        expect(
+            "released",
+            check("test/", TENANT, OPERATION, &a3),
+            Err("operation_terminal"),
+        );
+        assert!(wrong.is_empty(), "owner transfer grant: {wrong:#?}");
+    }
+
+    /// The grant proves the guard was held throughout its fence check: if
+    /// the holder's guard is released (and possibly held by another
+    /// operation) while the journal is read, it grants nothing.
+    #[test]
+    fn an_owner_transfer_is_refused_if_the_guard_moves_during_its_fence_check() {
+        for successor in [false, true] {
+            let (memory, _, _) = with_authority();
+            let ops = Operations::new(memory.clone(), OPS);
+            let fence = ops.claim(OPERATION, "worker-a", None).unwrap();
+            guards(&memory).hold(TENANT, OPERATION).unwrap();
+            let racer = guards(&memory);
+            memory.hook(Op::Get, "ops/operations/", move || {
+                racer.release(TENANT, OPERATION).unwrap();
+                if successor {
+                    racer.hold(TENANT, OTHER).unwrap();
+                }
+            });
+            let refused = guards(&memory)
+                .check_owner_transfer(
+                    &ops,
+                    &OwnerTransfer {
+                        target: "test/",
+                        tenant: TENANT,
+                        operation_id: OPERATION,
+                        fence: &fence,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(refused.code, "lifecycle_guard_conflict", "{successor}");
+        }
     }
 }
