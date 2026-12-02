@@ -9,7 +9,7 @@
 
 use super::super::{
     ApiError,
-    authority::Observed,
+    authority::{AuthorityError, Observed},
     backup_policy::{DisposableWriterPolicy, Policy, check_writer_target},
 };
 use super::attempt::{AttemptIdentity, AttemptNonce};
@@ -99,8 +99,20 @@ impl From<CommitRefusal> for ApiError {
                 "writer_unarchived_budget_exceeded",
                 "this writer's unarchived commits or bytes reached the configured budget; retry once the archive catches up",
             ),
+            // The same answer as a write refused before it reached the engine.
+            CommitRefusal::WriterClosed => return AuthorityError::Unavailable.into(),
         };
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
+    }
+}
+
+/// An engine error as a disposable writer answers it: a meter refusal with
+/// its own 503 code, anything else as before. CR-S3-4 asks the server's
+/// `From<Error> for ApiError` to apply the same rule.
+pub(crate) fn engine_error(error: crate::Error) -> ApiError {
+    match crate::commit_refusal(&error) {
+        Some(refusal) => refusal.into(),
+        None => error.into(),
     }
 }
 
@@ -142,6 +154,12 @@ pub(crate) struct CutToken {
 impl CutToken {
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
+    }
+
+    /// B_C at the cut: the ledger's cumulative frame bytes.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
@@ -248,6 +266,37 @@ impl Admission {
         }
         self.ledger = Some(Ledger { sequence, bytes: 0 });
         Ok(())
+    }
+
+    /// Reserves the frame at `sequence` of exactly `bytes` encoded bytes for
+    /// the engine meter, under the database owner lock before any byte of it
+    /// is appended (D-S8-2). Reaching a cap exactly is admitted and any
+    /// projected excess refused. A reservation is never refunded: an
+    /// indeterminate append keeps it and marks the position unknown. A frame
+    /// the ledger did not expect makes the position unknown.
+    pub(crate) fn reserve(&mut self, sequence: u64, bytes: u64) -> Result<(), CommitRefusal> {
+        let (commits, unarchived) = self.unarchived()?;
+        let ledger = self.ledger.ok_or(CommitRefusal::ArchivePositionUnknown)?;
+        if ledger.sequence.checked_add(1) != Some(sequence) {
+            self.mark_unknown("ledger_diverged");
+            return Err(CommitRefusal::ArchivePositionUnknown);
+        }
+        let Some(total) = ledger.bytes.checked_add(bytes) else {
+            self.mark_unknown("ledger_overflow");
+            return Err(CommitRefusal::ArchivePositionUnknown);
+        };
+        if commits >= self.budget.commits || unarchived.saturating_add(bytes) > self.budget.bytes {
+            return Err(CommitRefusal::UnarchivedBudgetExceeded);
+        }
+        self.ledger = Some(Ledger {
+            sequence,
+            bytes: total,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn position_known(&self) -> bool {
+        matches!(self.position, Position::Known { .. })
     }
 
     /// Marks the position unknown. Returns whether it was known.

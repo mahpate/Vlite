@@ -168,6 +168,12 @@ impl Policy {
             if self.retention_enabled {
                 return Err("disposable_writer needs retention_enabled false".into());
             }
+            // DD-009 decision 12b: a drill downloads a whole set into scratch
+            // on the image volume, outside S2's free-space check and S6's
+            // reservation, so a disposable writer never drills.
+            if self.drill_every > 0 {
+                return Err("disposable_writer needs drill_every 0".into());
+            }
         }
         Ok(())
     }
@@ -2156,6 +2162,7 @@ impl Runtime {
     /// is refused without counting a drill; any later failure is recorded on
     /// the set and in the status, then returned.
     pub(super) fn drill(&self, handle: &Handle, set_id: &str) -> Result<Value, ApiError> {
+        handle.refuse_disposable("cloud_backup_drill_disabled", "drill")?;
         let _active = self.enter()?;
         let (sets, _, _) = self.connect()?;
         let held = self.hold(&sets, set_id, "drill")?;
@@ -2223,6 +2230,7 @@ impl Runtime {
         set_id: &str,
         admin_dir: &FilePath,
     ) -> Result<Value, ApiError> {
+        handle.refuse_disposable("cloud_backup_restore_disabled", "restore")?;
         handle.refusal_for_policy()?;
         let _active = self.enter()?;
         let (sets, _, _) = self.connect()?;
@@ -2274,6 +2282,30 @@ impl Handle {
             Some((code, message)) => Err(conflict(code, message)),
             None => Ok(()),
         }
+    }
+
+    /// DD-009 decision 12b: a disposable writer neither drills nor restores.
+    /// Either downloads a whole set into scratch on the image volume, outside
+    /// S2's free-space check and S6's reservation; lift this only once that
+    /// scratch is off the volume or reserved.
+    fn refuse_disposable(&self, code: &'static str, operation: &str) -> Result<(), ApiError> {
+        if self.writer_fence.is_disposable() {
+            return Err(conflict(
+                code,
+                format!(
+                    "a DD-009 disposable writer does not {operation} a backup set: it would download the whole set onto its image volume; {operation} it from another server"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// DD-009 S3: a disposable writer that serves no tenant data yet (before
+    /// this attempt's first baseline) or any more (fenced, draining or
+    /// stopped), so background data work must not start. Always false for
+    /// every other writer.
+    pub(super) fn data_latched(&self) -> bool {
+        self.writer_fence.is_disposable() && self.writer_fence.admit_read().is_err()
     }
 }
 
@@ -2435,8 +2467,10 @@ async fn restore(
     }
     set_id(&id)?;
     let runtime = runtime(&s)?;
-    let dir = s.admin.directory.clone().ok_or_else(unavailable)?;
     let handle = Handle::new(&s);
+    // Before the admin directory check, which a disposable writer never has.
+    handle.refuse_disposable("cloud_backup_restore_disabled", "restore")?;
+    let dir = s.admin.directory.clone().ok_or_else(unavailable)?;
     let report = blocking(move || runtime.restore(&handle, &id, &dir)).await?;
     Ok((StatusCode::CREATED, Json(report)))
 }

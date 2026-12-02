@@ -277,3 +277,40 @@ deployment, S7 process campaign or S8 measurement/qualification campaign. Existi
 cleanup behavior is unchanged; this isolated module does not make the running service
 quarantine-only. Those integration checks cannot run meaningfully before their handoffs
 land. The repository's ignored tests are not claimed as executed.
+
+## Independent review follow-up
+
+Added four focused regressions without changing production code. N1 accepts a prepared
+base at the attempt's epoch and still refuses epoch + 1 with
+`Invalid("prepared identity or base binding")`: the source rejects only future bases,
+and S2 interface section 4 gives each epoch nonce-keyed attempts; no strictly older-base
+requirement was found in the reviewed contract. N4 first proves a one-byte digest-only
+readback mismatch with identical content and revision 1, then requires `seal` to return
+`Unknown::Persistence`, not a receipt. N5 supplies a keyed witness (retired attempt open
+but isolated, successor closed), checks `OwnerNotClosed` and ineligibility, and checks
+the exact requested key. N7 separates free reserve 11 / overhead 10 (41 required free
+bytes, 40 available) from the mirrored values, and refuses overflow in total bytes,
+required free bytes and inodes before any reservation.
+
+Candidate: base `24200a3bf43a8d0db56db1dec6763131ec5387c9` plus the uncommitted tests;
+native test-file SHA-256:
+`75E5D93BC63F3415F7A1005AAF042B2CF7CD218106BBF5F55FB9A6A6C7344B59`.
+Each mutant used its own external `git clone --shared`, detached at that base with the
+final tests overlaid, its own `CARGO_TARGET_DIR`, and `cargo clean -p vlite` before the
+single production-expression edit and the full quarantine selector. A clone detached
+at a new final commit was **NOT EXECUTED** because this task prohibits commits.
+
+| Fault | Failing test (prefix `server::image_quarantine::tests::`) | Result |
+|---|---|---|
+| N1: `binding.base_epoch > attempt.key.epoch` to `>=` | `dd009_s6_prepared_base_accepts_same_epoch_but_not_future_epoch` | Exit 101; 16 passed, 1 failed. |
+| N4: `persisted.digest != digest` to `false` | `dd009_s6_seal_refuses_digest_only_readback_mismatch` | Exit 101; 16 passed, 1 failed. |
+| N5: witness key `attempt.key` to `lifecycle.successor` | `dd009_s6_owner_witness_uses_retired_attempt_key_not_successor` | Exit 101; 16 passed, 1 failed. |
+| N7: `checked_add(sample.free_reserve)` to `checked_add(sample.overhead)` | `dd009_s6_capacity_distinguishes_free_reserve_from_overhead_and_checks_overflow` | Exit 101; 16 passed, 1 failed. |
+
+| Requested check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS, exit 0 after correcting one wrapping difference. |
+| `cargo test --locked --features server --lib -- image_quarantine` | PASS, exit 0: 17 passed, 0 failed, 3013 filtered out. This checkout has 13 existing quarantine tests, not the brief's stated 59; four were added. |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS, exit 0. |
+| Four isolated mutant runs of the quarantine command | All compiled and were killed by their respective new test, as above. |
+| `cargo test --locked --features server --lib --no-fail-fast` | PASS, exit 0: 3020 passed, 0 failed, 10 ignored, 0 filtered out. |

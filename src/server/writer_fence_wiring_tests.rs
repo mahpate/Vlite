@@ -438,3 +438,377 @@ async fn disposable_router_serves_no_data_before_its_first_baseline() {
         assert_eq!(gets.load(Ordering::SeqCst), before + 2, "{group}");
     }
 }
+
+/// DD-009 S3 (b2), coordinator decision 12a: through the real middleware, a
+/// disposable writer admits `POST /v1/admin/cloud-backup/run` before its
+/// first baseline and with its budget exhausted (this router has no cloud
+/// runtime, so its handler answers `admin_directory_disabled`), while data,
+/// `/ready` and the archive control routes beside it stay refused and only
+/// the exact receipt opens the latch. Once a transfer fences the writer the
+/// trigger is refused before its handler.
+#[tokio::test]
+async fn disposable_router_admits_only_the_archive_trigger() {
+    use super::writer_fence::admission::{
+        Budget,
+        tests::{disposable_fence, receipt},
+    };
+    const RUN: &str = "/v1/admin/cloud-backup/run";
+    const SET: &str = "/v1/admin/cloud-backup/sets/20250101T000000Z-0123456789abcdef";
+    #[track_caller]
+    fn admitted(response: &(StatusCode, HeaderMap, Value)) {
+        assert_eq!(
+            (response.0, response.2["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("admin_directory_disabled")),
+            "{:?}",
+            response.2
+        );
+    }
+    let controls = [
+        ("POST", "/v1/admin/cloud-backup/collect".to_owned(), ""),
+        ("PUT", "/v1/admin/cloud-backup".to_owned(), "{}"),
+        ("POST", format!("{SET}/drill"), ""),
+        ("POST", format!("{SET}/restore"), ""),
+        ("POST", format!("{SET}/pins"), r#"{"reason":"r"}"#),
+        ("PUT", "/v1/vectors/1".to_owned(), r#"{"vector":[1.0]}"#),
+    ];
+    for (budget, exhausted) in [
+        (
+            Budget {
+                commits: 8,
+                bytes: 1 << 20,
+            },
+            false,
+        ),
+        (
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            true,
+        ),
+    ] {
+        let memory = Arc::new(Memory::default());
+        let (store, claim, fence) = disposable_fence(&memory, budget, 9);
+        let service = writer(fence.clone(), false);
+        let router = router(service.clone());
+        for _ in 0..2 {
+            admitted(&call(&router, "POST", RUN, "").await);
+            for (method, path, body) in &controls {
+                error(
+                    &call(&router, method, path, body).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_archive_not_ready",
+                );
+            }
+            for path in ["/v1/database", "/ready"] {
+                error(
+                    &call(&router, "GET", path, "").await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_archive_not_ready",
+                );
+            }
+        }
+        let sequence = service.database.read().unwrap().as_ref().unwrap().sequence;
+        fence.begin_ledger(sequence).unwrap();
+        let cut = fence.cut_snapshot(sequence).unwrap();
+        fence
+            .confirm_snapshot(&cut, &receipt(&store, &claim, cut.sequence(), 1))
+            .unwrap();
+        admitted(&call(&router, "POST", RUN, "").await);
+        let database = call(&router, "GET", "/v1/database", "").await;
+        assert!(database.0.is_success(), "{:?}", database.2);
+        if exhausted {
+            for (method, path, body) in &controls {
+                error(
+                    &call(&router, method, path, body).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_unarchived_budget_exceeded",
+                );
+            }
+            error(
+                &call(&router, "GET", "/ready", "").await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_unarchived_budget_exceeded",
+            );
+        } else {
+            for (method, path, body) in [
+                ("PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#),
+                ("GET", "/ready", ""),
+            ] {
+                let response = call(&router, method, path, body).await;
+                assert!(response.0.is_success(), "{path}: {:?}", response.2);
+            }
+        }
+        let current = store.read().unwrap();
+        store
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        assert!(fence.verify_before_commit().is_err());
+        assert_eq!(fence.state(), FenceState::Fenced);
+        error(
+            &call(&router, "POST", RUN, "").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+    }
+}
+
+// ------------------------------------------- DD-009 S3 (c) engine meter
+
+use super::writer_fence::admission::{
+    Budget,
+    tests::{disposable_fence, receipt},
+};
+
+/// A disposable writer service, grouped or not, with the engine meter
+/// installed on its database (`WriterFence::install_meter`). Its data
+/// latch is still closed.
+struct Metered {
+    store: AuthorityStore,
+    claim: super::authority::Claim,
+    fence: WriterFence,
+    service: Service,
+    router: Router,
+}
+
+impl Metered {
+    fn new(budget: Budget, group: bool) -> Self {
+        let memory = Arc::new(Memory::default());
+        let (store, claim, fence) = disposable_fence(&memory, budget, 9);
+        let service = writer(fence.clone(), group);
+        {
+            let mut owner = service.database.write().unwrap();
+            fence.install_meter(owner.as_mut().unwrap()).unwrap();
+        }
+        let router = router(service.clone());
+        Self {
+            store,
+            claim,
+            fence,
+            service,
+            router,
+        }
+    }
+
+    fn sequence(&self) -> u64 {
+        self.service
+            .database
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .sequence
+    }
+
+    /// This attempt's exact receipt for a cut at the current sequence.
+    fn confirm(&self, set: u64) {
+        let sequence = self.sequence();
+        let cut = self.fence.cut_snapshot(sequence).unwrap();
+        self.fence
+            .confirm_snapshot(&cut, &receipt(&self.store, &self.claim, sequence, set))
+            .unwrap();
+    }
+}
+
+/// DD-009 S3 (c), D-S8-2, through the real router with the engine meter
+/// installed: the write that exhausts the budget keeps its success, the
+/// next one is refused before its handler and nothing more commits,
+/// grouped or not. Only the next confirmed cut releases the budget.
+#[tokio::test]
+async fn disposable_router_last_admitted_write_keeps_its_success() {
+    for group in [false, true] {
+        let m = Metered::new(
+            Budget {
+                commits: 1,
+                bytes: 1 << 20,
+            },
+            group,
+        );
+        m.confirm(1);
+        let c0 = m.sequence();
+        let response = call(&m.router, "PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#).await;
+        assert!(response.0.is_success(), "{group}: {:?}", response.2);
+        assert_eq!(m.sequence(), c0 + 1, "{group}");
+        for _ in 0..2 {
+            error(
+                &call(&m.router, "PUT", "/v1/vectors/2", r#"{"vector":[2.0]}"#).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_unarchived_budget_exceeded",
+            );
+        }
+        let read = call(&m.router, "GET", "/v1/vectors/1", "").await;
+        assert!(read.0.is_success(), "{group}: {:?}", read.2);
+        assert_eq!(m.sequence(), c0 + 1, "{group}");
+        m.confirm(2);
+        let response = call(&m.router, "PUT", "/v1/vectors/2", r#"{"vector":[2.0]}"#).await;
+        assert!(response.0.is_success(), "{group}: {:?}", response.2);
+        assert_eq!(m.sequence(), c0 + 2, "{group}");
+    }
+}
+
+/// DD-009 S3 (c), coordinator decision 9 condition 1, through the real
+/// router with the engine meter installed: before this attempt's first
+/// baseline every tenant-data route class is refused before its handler
+/// (vectors, batches, collections, key-value, imports, graphs, search,
+/// admin backups and restores, compaction, maintenance, webhooks and the
+/// archive set listing) and nothing commits. With the budget exhausted
+/// after the baseline every writing class is still refused while reads
+/// pass the fence. A regression guard: the (b) middleware already gates
+/// every route, and the meter is the engine backstop (`meter_tests`).
+#[tokio::test]
+async fn disposable_router_refuses_every_data_class_before_its_baseline() {
+    const WRITES: &[(&str, &str, &str)] = &[
+        ("PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#),
+        ("DELETE", "/v1/vectors/1", ""),
+        ("POST", "/v1/batches", r#"{"operations":[]}"#),
+        ("POST", "/v1/collections", r#"{"name":"c","dimensions":1}"#),
+        ("DELETE", "/v1/collections/c", ""),
+        ("POST", "/v1/collections/default/kv/batch", "{}"),
+        ("POST", "/v1/collections/default/imports", "{}"),
+        ("PUT", "/v1/imports/1/chunks/0", "{}"),
+        ("POST", "/v1/imports/1/finish", "{}"),
+        ("POST", "/v1/graphs", r#"{"name":"g"}"#),
+        ("POST", "/v1/graphs/g/batch", "{}"),
+        ("POST", "/v1/admin/backups", "{}"),
+        ("POST", "/v1/admin/backups/schedule/run", ""),
+        ("POST", "/v1/admin/restores", "{}"),
+        ("POST", "/v1/admin/restores/select", "{}"),
+        ("POST", "/v1/admin/compaction/jobs", "{}"),
+        ("PUT", "/v1/admin/maintenance/auto", "{}"),
+        ("POST", "/v1/admin/maintenance/auto/tick", ""),
+        ("POST", "/v1/index/hnsw/maintenance/tick", ""),
+        ("POST", "/v1/admin/webhooks", "{}"),
+    ];
+    const READS: &[(&str, &str, &str)] = &[
+        ("GET", "/v1/vectors/1", ""),
+        ("POST", "/v1/search", r#"{"vector":[1.0],"k":1}"#),
+        ("GET", "/v1/database", ""),
+        ("GET", "/v1/collections", ""),
+        ("GET", "/v1/collections/default/kv/entries", ""),
+        ("GET", "/v1/imports/1", ""),
+        ("GET", "/v1/graphs", ""),
+        ("GET", "/v1/admin/backups", ""),
+        ("GET", "/v1/admin/compaction", ""),
+        ("GET", "/v1/admin/maintenance/auto", ""),
+        ("GET", "/v1/admin/webhooks", ""),
+        ("GET", "/v1/admin/cloud-backup/sets", ""),
+    ];
+    const LATCH: [&str; 3] = [
+        "writer_archive_not_ready",
+        "writer_archive_position_unknown",
+        "writer_unarchived_budget_exceeded",
+    ];
+    for group in [false, true] {
+        let m = Metered::new(
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            group,
+        );
+        let c0 = m.sequence();
+        for (method, path, body) in WRITES.iter().chain(READS) {
+            error(
+                &call(&m.router, method, path, body).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+        }
+        m.confirm(1);
+        for (method, path, body) in WRITES {
+            error(
+                &call(&m.router, method, path, body).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_unarchived_budget_exceeded",
+            );
+        }
+        for (method, path, body) in READS {
+            let response = call(&m.router, method, path, body).await;
+            let code = response.2["error"]["code"].as_str();
+            assert!(
+                !code.is_some_and(|code| LATCH.contains(&code)),
+                "{method} {path}: {:?}",
+                response.2
+            );
+        }
+        assert_eq!(m.sequence(), c0, "{group}");
+    }
+}
+
+/// DD-009 S3 (c), coordinator decision 12c, through the real middleware: a
+/// disposable writer admits `GET /v1/admin/cloud-backup`, the archive status
+/// view (this router has no cloud runtime, so its handler answers
+/// `admin_directory_disabled`), before its first baseline and with its
+/// budget exhausted. The set listing, restores, data and `/ready` stay
+/// refused until the exact receipt. Once a transfer fences the writer the
+/// view is refused as any read.
+#[tokio::test]
+async fn disposable_router_admits_the_archive_status_view() {
+    const STATUS: &str = "/v1/admin/cloud-backup";
+    const SET: &str = "/v1/admin/cloud-backup/sets/20250101T000000Z-0123456789abcdef";
+    #[track_caller]
+    fn admitted(response: &(StatusCode, HeaderMap, Value)) {
+        assert_eq!(
+            (response.0, response.2["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("admin_directory_disabled")),
+            "{:?}",
+            response.2
+        );
+    }
+    let reads = [
+        format!("{STATUS}/sets"),
+        "/v1/vectors/1".to_owned(),
+        "/v1/database".to_owned(),
+        "/ready".to_owned(),
+    ];
+    let writes = [
+        ("POST", format!("{SET}/restore"), ""),
+        ("POST", "/v1/admin/restores".to_owned(), "{}"),
+        ("PUT", "/v1/vectors/1".to_owned(), r#"{"vector":[1.0]}"#),
+    ];
+    let m = Metered::new(
+        Budget {
+            commits: 0,
+            bytes: 0,
+        },
+        false,
+    );
+    for _ in 0..2 {
+        admitted(&call(&m.router, "GET", STATUS, "").await);
+        for path in &reads {
+            error(
+                &call(&m.router, "GET", path, "").await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+        }
+        for (method, path, body) in &writes {
+            error(
+                &call(&m.router, method, path, body).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+        }
+    }
+    m.confirm(1);
+    admitted(&call(&m.router, "GET", STATUS, "").await);
+    admitted(&call(&m.router, "GET", &format!("{STATUS}/sets"), "").await);
+    for (method, path, body) in &writes {
+        error(
+            &call(&m.router, method, path, body).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_unarchived_budget_exceeded",
+        );
+    }
+    let current = m.store.read().unwrap();
+    m.store
+        .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+        .unwrap();
+    assert!(m.fence.verify_before_commit().is_err());
+    assert_eq!(m.fence.state(), FenceState::Fenced);
+    error(
+        &call(&m.router, "GET", STATUS, "").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "writer_authority_unavailable",
+    );
+}

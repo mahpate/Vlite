@@ -65,7 +65,7 @@ fn disposable_budget_requires_explicit_complete_configuration() {
     // Beyond u64 range, written as raw JSON text.
     let file = dir.join("policy.json");
     let mut text = serde_json::to_string(&json!({"target": target(), "enabled": true,
-        "archive": {"enabled": true}, "disposable_writer": budget(5, 4096)}))
+        "drill_every": 0, "archive": {"enabled": true}, "disposable_writer": budget(5, 4096)}))
     .unwrap();
     text = text.replace("4096", "18446744073709551616");
     std::fs::write(&file, text).unwrap();
@@ -87,6 +87,63 @@ fn disposable_budget_requires_explicit_complete_configuration() {
     }
     // Retention stays available to every other writer policy.
     writer_policy(dir, None, json!({"retention_enabled": true})).unwrap();
+}
+
+/// DD-009 S3 (b2), coordinator decision 12b: a disposable writer never
+/// drills. A drill downloads a whole set into scratch on the image volume,
+/// outside S2's free-space check and S6's reservation, so its policy needs
+/// an explicit `drill_every` 0 (the default is 24), refused with exactly
+/// the text the S7 template renders. Every other policy keeps drilling.
+#[test]
+fn disposable_policy_needs_drill_every_zero() {
+    const REFUSAL: &str = "disposable_writer needs drill_every 0";
+    let disposable = |extra: Value| -> Policy {
+        let mut value = json!({"target": target(), "enabled": true,
+            "archive": {"enabled": true, "interval_secs": 60},
+            "disposable_writer": budget(5, 4096)});
+        for (key, item) in extra.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        serde_json::from_value(value).unwrap()
+    };
+    for (extra, why) in [
+        (json!({}), "the default"),
+        (json!({"drill_every": 1}), "1"),
+        (json!({"drill_every": 100}), "100"),
+    ] {
+        let policy = disposable(extra);
+        assert!(policy.drill_every > 0, "{why}");
+        assert_eq!(policy.validate(), Err(REFUSAL.to_owned()), "{why}");
+    }
+    disposable(json!({"drill_every": 0})).validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let error = writer_policy(
+        dir.path(),
+        Some(budget(5, 4096)),
+        json!({"drill_every": 24}),
+    )
+    .unwrap_err();
+    assert!(
+        error.starts_with("invalid_arguments: archive_policy_invalid: "),
+        "{error}"
+    );
+    let (env, _) = setup_disposable(Budget {
+        commits: 5,
+        bytes: 4096,
+    });
+    let h = Handle::new(&env.service);
+    let mut drilling = disposable_policy(5, 4096);
+    drilling.drill_every = 24;
+    let refused = env.runtime.configure(drilling, &h, BASE).unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code, refused.message.as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_input", REFUSAL)
+    );
+    assert!(env.runtime.view().unwrap()["policy"].is_null());
+    let mut legacy = disposable(json!({"drill_every": 24}));
+    legacy.disposable_writer = None;
+    legacy.validate().unwrap();
+    writer_policy(dir.path(), None, json!({"drill_every": 24})).unwrap();
 }
 
 const INSTALLATION_ID: &str = "0123456789abcdef";
@@ -175,4 +232,66 @@ fn runtime_policy_budget_matches_the_writer_profile() {
         env.runtime.view().unwrap()["policy"]["disposable_writer"],
         budget(5, 4096)
     );
+}
+
+/// DD-009 S3 (c), coordinator decision 12b: a disposable writer never
+/// drills or restores. Either would download a whole set into scratch on
+/// the image volume, outside S2's free-space check and S6's reservation, so
+/// both are refused first (no connection, pin, scratch or admin directory),
+/// at the runtime and at the route, where the admin directory check would
+/// otherwise answer first. A plain writer on the same runtime goes on to
+/// look the set up, as before.
+#[tokio::test]
+async fn disposable_writer_never_drills_or_restores() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    const SET: &str = "20250101T000000Z-0123456789abcdef";
+    const DRILL: &str = "cloud_backup_drill_disabled";
+    const RESTORE: &str = "cloud_backup_restore_disabled";
+    let (env, _) = setup_disposable(Budget {
+        commits: 5,
+        bytes: 4096,
+    });
+    let admin = tempfile::tempdir().unwrap();
+    let h = Handle::new(&env.service);
+    env.runtime
+        .configure(disposable_policy(5, 4096), &h, BASE)
+        .unwrap();
+    let refused = |result: Result<Value, ApiError>, expected: &str| {
+        let error = result.unwrap_err();
+        assert_eq!((error.status, error.code), (StatusCode::CONFLICT, expected));
+    };
+    refused(env.runtime.drill(&h, SET), DRILL);
+    refused(env.runtime.restore(&h, SET, admin.path()), RESTORE);
+    assert!(std::fs::read_dir(admin.path()).unwrap().next().is_none());
+
+    let mut service = env.service.clone();
+    let state = admin::AdminState::default();
+    let _ = state.cloud.set(env.runtime.clone());
+    service.admin = Arc::new(state);
+    let app = routes().with_state(service);
+    for (operation, expected) in [("drill", DRILL), ("restore", RESTORE)] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/admin/cloud-backup/sets/{SET}/{operation}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some(expected)),
+            "{operation}: {body}"
+        );
+    }
+
+    let mut legacy = env.service.clone();
+    legacy.writer_fence = WriterFence::disabled();
+    let h = Handle::new(&legacy);
+    assert_ne!(code(env.runtime.drill(&h, SET)), DRILL);
+    assert_ne!(code(env.runtime.restore(&h, SET, admin.path())), RESTORE);
 }
