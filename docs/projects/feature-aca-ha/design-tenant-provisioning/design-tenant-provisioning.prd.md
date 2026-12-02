@@ -2798,7 +2798,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (d) The eleven barrier-site placements are frozen as in the report's "Site placement contract" (section 2). Owners: S2d for startup, restore, claim and local I/O; S3 (d) for `before-head-cas`, `after-upload-before-response` and `after-first-head-before-ready`. A deviation requires re-freezing with the coordinator, including its expected public result.
   - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
-  - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
+  - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target). Amended by decision 29 below (S7 split): the S7a support layer and CI lane start now, and the scenario rows stay gated here.
   - (h) `after-claim-before-first-head` has two ordered placements with one site identity (scope, nonce, E):
     1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it before `go`, so their `@1` is this occurrence and no listener exists.
     2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head.
@@ -2991,6 +2991,16 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - REG-008 docs for `transfer_cli_only` on the REST cancel route;
     - runbook rows for `transfer_cli_only`, `transfer_dispatched`, `transfer_target_not_managed`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate` and `transfer_refused`, landing with S5's verbs slice (see "Runbook codes" below);
     - a recorded residual: a pre-check passed before the flag, with Reconciling persisted after the re-read, leaves the slot held. T cannot land, and 23(e) settles it.
+- **Decision 29 (2026-12-02, S7 split; amends 22(g)):**
+  - S7a starts now, based on HA `2fe62062`, in the child session "HA S7 harness" (`0eca6574`). It covers:
+    - the harness support layer (`tests/support/ha_disposable_writer/**`);
+    - the new target `tests/ha_disposable_writer_azurite.rs`, holding only harness self-tests: the endpoint gate, the owned container pair and roster, evidence retention and sanitization, the 0600 capability file, the process guard/drains/reap/watchdog, request-id tracking against a real legacy writer, and synthetic `CONTROL_READY` parsing;
+    - the CI lane from section 5 ("CI integration") of the [S7 harness design](dd009-s7-harness.md): `ha-azurite`, job 60 min, run step 45 min, features `server,ha-fault-barriers` for the new target only.
+  - The scenario rows (B01-B11, C01, R01-R03, N01, F01-F02, A01-A02) stay gated by 22(g). Each lands individually once its D0-D8 dependencies land. No placeholder or trivially passing row is ever added.
+  - The D6 assertions stay labelled incomplete until the S6 wiring lands.
+  - The real control handshake waits for S2d (D2).
+  - Reason: the support layer and CI lane don't depend on S2d, S3 (d) or S6. Starting them now takes them off the end of the critical path, and no gate changes.
+  - The S7 child owns the S7a section of the S7 harness design. Gates remain NOT PASSED.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
