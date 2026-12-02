@@ -133,6 +133,17 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
         r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured or cloud_backup_busy"},"502":{"description":"cloud_store_failed"},"503":{"description":"cloud_store_unavailable: the store did not confirm the request; retry"}"##,
         r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured, cloud_backup_busy or cloud_backup_collection_disabled (a quarantine-only archive)"},"502":{"description":"cloud_store_failed or writer_authority_invalid"},"503":{"description":"cloud_store_unavailable or writer_authority_unavailable: the store or writer authority did not confirm the request; retry"}"##,
     ),
+    // DD-009 S3 (coordinator decision 12b and slice (c); REG-008 opt-in edit
+    // approved 2026-12-02 under the user's delegation): a disposable writer
+    // refuses the drill and restore routes with their own 409 codes.
+    (
+        r##"cloud_backup_busy or cloud_set_unavailable (not published)"}"##,
+        r##"cloud_backup_busy, cloud_set_unavailable (not published) or cloud_backup_drill_disabled (a DD-009 disposable writer never drills)"}"##,
+    ),
+    (
+        r##"cloud_set_unavailable (not published) or encrypted_cloud_backup_unqualified"}"##,
+        r##"cloud_set_unavailable (not published), encrypted_cloud_backup_unqualified or cloud_backup_restore_disabled (a DD-009 disposable writer never restores)"}"##,
+    ),
 ];
 
 /// The baseline capture with every `APPROVED_OPENAPI_EDITS` entry applied.
