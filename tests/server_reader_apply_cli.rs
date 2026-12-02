@@ -645,6 +645,9 @@ fn linkage_refusal(
                 }
                 Err(error) => panic!("loopback accept failed: {error}"),
             };
+            // Windows accepts inherit the listener's nonblocking mode, and a nonblocking
+            // read_line fails WouldBlock whenever it runs ahead of the client's request.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
