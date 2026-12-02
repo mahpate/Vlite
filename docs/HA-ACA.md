@@ -297,6 +297,15 @@ changed authority with `failover_report_stale` or `failover_conflict`.
 For `failover_indeterminate`, inspect authority before any retry; never
 blindly repeat a potentially successful transfer.
 
+Both `report` and `execute` classify the target before reading or changing
+anything. A managed DD-009 target is refused with `failover_managed_target`:
+only its lifecycle operation may transfer its authority, so do not work
+around the refusal with a manual transfer. A target whose profile cannot be
+established is refused with `failover_profile_unavailable`; nothing was read
+or changed, so restore access to the target's profile record before trying
+again. Until DD-009 creation is reachable, production classifies every
+target as legacy and neither code is expected.
+
 **Verify:** successful JSON contains `result.record` and `result.etag`.
 The record has an incremented epoch, a new revision, phase `recovering`,
 no writer ID, and the previous archived head as its base. Execute itself does
@@ -430,8 +439,11 @@ restarts the count. It acts only on a serving writer that it has itself seen
 ready in the same epoch, so a probe URL that never reached the writer cannot
 fence it; otherwise it holds with `writer_never_seen_healthy` or
 `no_serving_writer`. If the store cannot return the switch or the authority
-record, it holds with `policy_unavailable` or `authority_unavailable`. At
-the threshold it:
+record, it holds with `policy_unavailable` or `authority_unavailable`.
+Before any probe or store read, each tick classifies the target: a managed
+DD-009 target holds with `failover_managed_target` and an unclassifiable one
+with `failover_profile_unavailable`. Either hold resets the count and fences
+nothing. At the threshold it:
 
 1. Reads the switch and the authority record again; if the switch is off it
    stops counting, and if authority changed it holds. Either way it fences
@@ -1202,6 +1214,17 @@ They poll and recover after confirming fresh state. Check `/ready` and its
 and a revoked/suspended denial. Returned mutation JSON reports `generation`
 and `object`. A regressed generation is refused (`control_state_regressed`),
 not accepted as recovery.
+
+Each tenant lineage that has published an authority-enabled dedicated route
+keeps its route epoch as a permanent floor. `POST /v1/admin/tenant-deployments`,
+`POST /v1/admin/tenant-deployment-operations/{operation}/{action}` and
+`vlite-server control-state update` refuse a change that would lower that
+epoch or remove writer authority from the route with HTTP 409
+`route_epoch_regression`. Nothing was published and the generation is
+unchanged. Check status, then repeat the request only if it is still needed;
+if the refusal repeats, inspect the server log. Correct the route with a
+reviewed CAS update at an epoch no lower than the floor; never lower an
+epoch or restore an older object to get past it.
 
 **Back out:** keep unavailable replicas out of traffic; never disable trust,
 raise staleness to hide an outage, or restore an older control object.
