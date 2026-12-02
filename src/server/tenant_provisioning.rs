@@ -2777,6 +2777,7 @@ mod aca;
 mod admin;
 mod archive_target;
 mod arm;
+mod binding;
 mod digest;
 pub(super) mod guard;
 pub(super) mod projection;
@@ -2787,6 +2788,8 @@ mod worker;
 
 pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
+#[cfg(test)]
+pub(in crate::server) use binding::Binding;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {
