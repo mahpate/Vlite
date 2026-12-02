@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     net::SocketAddr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ const USAGE: &str = "usage: vlite-server <database-path> [--providers-file <path
 vlite-server failover report|execute --target-file <json> [options] (run without a verb for usage; execute requires the old writer at zero replicas and the exact report acknowledgement); unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json> [options]\n\
 vlite-server authority init|show --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
-Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database)";
+Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)";
 
 /// Every option the server launch parser `config()` accepts, in parser order.
 /// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
@@ -33,6 +33,8 @@ const SERVER_FLAGS: &[&str] = &[
     "--authority-shared-key-file",
     "--authority-recheck-ms",
     "--archive-policy-file",
+    "--writer-profile",
+    "--writer-image-root",
     "--reader-apply-file",
     "--tenant-deployments-file",
     "--gateway-trust-file",
@@ -107,6 +109,9 @@ struct Config {
     authority_shared_key_file: Option<PathBuf>,
     authority_recheck: Duration,
     archive_policy_file: Option<PathBuf>,
+    /// DD-009 S2 `--writer-image-root`: set exactly when the writer profile
+    /// is `disposable-v1`, which has no positional database path.
+    writer_image_root: Option<PathBuf>,
     /// `--tenant-deployments-file`: opt-in, intent-only managed tenant
     /// deployment REST routes (validated; nothing contacted yet).
     tenant_deployments: Option<TenantDeploymentsConfig>,
@@ -245,9 +250,47 @@ fn decode_hex_key(value: &str) -> Result<[u8; 32], Box<dyn Error>> {
     Ok(key)
 }
 
+/// DD-009 S2 writer profile (`--writer-profile`, else `VLITE_WRITER_PROFILE`).
+/// `Legacy`, the default, is unchanged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterProfile {
+    Legacy,
+    DisposableV1,
+}
+
+impl WriterProfile {
+    /// Exactly `legacy` or `disposable-v1`; the refusal never echoes the value.
+    fn parse(value: &OsStr, source: &str) -> Result<Self, String> {
+        match value.to_str() {
+            Some("legacy") => Ok(Self::Legacy),
+            Some("disposable-v1") => Ok(Self::DisposableV1),
+            _ => Err(format!(
+                "invalid_arguments: {source} must be legacy or disposable-v1"
+            )),
+        }
+    }
+}
+
 fn config() -> Result<Config, Box<dyn Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let path = args.next().ok_or(USAGE)?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    // DD-009 S2: a disposable-v1 writer restores its database into each
+    // attempt and takes no positional path. That form starts with
+    // --writer-profile, or with an option while VLITE_WRITER_PROFILE is set to
+    // anything but legacy; otherwise the database path comes first, as before.
+    let path_less = args
+        .peek()
+        .and_then(|first| first.to_str())
+        .is_some_and(|first| {
+            first == "--writer-profile"
+                || (first.starts_with("--")
+                    && std::env::var_os("VLITE_WRITER_PROFILE")
+                        .is_some_and(|profile| profile != "legacy"))
+        });
+    let path = if path_less {
+        None
+    } else {
+        Some(PathBuf::from(args.next().ok_or(USAGE)?))
+    };
     let mut providers_file = std::env::var_os("VLITE_PROVIDERS_FILE").map(PathBuf::from);
     let mut seen_providers_file = false;
     let mut memory_bindings_file =
@@ -282,6 +325,8 @@ fn config() -> Result<Config, Box<dyn Error>> {
     let mut authority_shared_key_file: Option<PathBuf> = None;
     let mut authority_recheck_ms = None;
     let mut archive_policy_file: Option<PathBuf> = None;
+    let mut writer_profile: Option<WriterProfile> = None;
+    let mut writer_image_root: Option<PathBuf> = None;
     let mut tenant_deployments_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -289,7 +334,9 @@ fn config() -> Result<Config, Box<dyn Error>> {
                 name @ ("--authority-target-file"
                 | "--authority-shared-key-file"
                 | "--authority-recheck-ms"
-                | "--archive-policy-file"),
+                | "--archive-policy-file"
+                | "--writer-profile"
+                | "--writer-image-root"),
             ) => {
                 let value = args
                     .next()
@@ -297,6 +344,12 @@ fn config() -> Result<Config, Box<dyn Error>> {
                 match name {
                     "--archive-policy-file" if archive_policy_file.is_none() => {
                         archive_policy_file = Some(value.into());
+                    }
+                    "--writer-profile" if writer_profile.is_none() => {
+                        writer_profile = Some(WriterProfile::parse(&value, "--writer-profile")?);
+                    }
+                    "--writer-image-root" if writer_image_root.is_none() => {
+                        writer_image_root = Some(value.into());
                     }
                     "--authority-target-file" if authority_target_file.is_none() => {
                         authority_target_file = Some(value.into());
@@ -436,6 +489,14 @@ fn config() -> Result<Config, Box<dyn Error>> {
             _ => return Err(USAGE.into()),
         }
     }
+    // The flag wins; the environment is read only without it.
+    let writer_profile = match writer_profile {
+        Some(profile) => profile,
+        None => match std::env::var_os("VLITE_WRITER_PROFILE") {
+            None => WriterProfile::Legacy,
+            Some(value) => WriterProfile::parse(&value, "VLITE_WRITER_PROFILE")?,
+        },
+    };
     if otlp_endpoint.is_some() && !cfg!(feature = "otel") {
         return Err(
             "--otlp-endpoint / OTEL_EXPORTER_OTLP_ENDPOINT requires the otel feature".into(),
@@ -484,6 +545,48 @@ fn config() -> Result<Config, Box<dyn Error>> {
             );
         }
     }
+    // DD-009 S2 section 1. disposable-v1 requires --archive-policy-file (its
+    // unarchived budget), an authority option, so the checks above also give
+    // it --authority-target-file, --serve-mode writer, no --grpc-bind and
+    // persistent durability.
+    let path = match (writer_profile, path) {
+        (WriterProfile::Legacy, _) if writer_image_root.is_some() => {
+            return Err(
+                "invalid_arguments: --writer-image-root needs --writer-profile disposable-v1"
+                    .into(),
+            );
+        }
+        (WriterProfile::Legacy, Some(path)) => path,
+        (WriterProfile::Legacy, None) => {
+            return Err(
+                "invalid_arguments: the legacy writer profile needs <database-path> first".into(),
+            );
+        }
+        (WriterProfile::DisposableV1, Some(_)) => {
+            return Err("invalid_arguments: --writer-profile disposable-v1 takes no <database-path>: each attempt restores its own database".into());
+        }
+        (WriterProfile::DisposableV1, None) => {
+            if dimensions.is_some() || format.is_some() {
+                return Err("invalid_arguments: --writer-profile disposable-v1 cannot be used with --create-if-missing/--create-format: it restores an archived base and never creates a database".into());
+            }
+            if writer_image_root.is_none() {
+                return Err(
+                    "invalid_arguments: --writer-profile disposable-v1 requires --writer-image-root"
+                        .into(),
+                );
+            }
+            if archive_policy_file.is_none() {
+                return Err("invalid_arguments: --writer-profile disposable-v1 requires --archive-policy-file (its unarchived budget)".into());
+            }
+            // CR-S3-3: no local admin state (webhooks, compaction, local
+            // backups, admin restores, tenant deployments) on an image.
+            if std::env::var_os("VLITE_ADMIN_DIR").is_some() {
+                return Err("invalid_arguments: --writer-profile disposable-v1 cannot be used with VLITE_ADMIN_DIR: a disposable writer keeps no local admin state".into());
+            }
+            // Replaced by the attempt's database once its base is restored.
+            PathBuf::new()
+        }
+    };
     if serve_mode == ServeMode::Reader {
         // A reader opens an existing file read-only; nothing it would write
         // or schedule is accepted.
@@ -745,7 +848,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         group_commit,
         durability,
         otlp_endpoint,
-        path: path.into(),
+        path,
         dimensions,
         // New files are graph-enabled V5 unless an older format is requested.
         format: format.unwrap_or(FormatVersion::V5),
@@ -771,6 +874,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         authority_shared_key_file,
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
+        writer_image_root,
         tenant_deployments,
         secret_projection,
     };
@@ -778,6 +882,10 @@ fn config() -> Result<Config, Box<dyn Error>> {
     options(&config, None).validate()?;
     if let Some(group) = config.group_commit {
         group.validate()?;
+    }
+    // Interim (DD-009 S2b): the image startup lands with the claim wiring.
+    if config.writer_image_root.is_some() {
+        return Err("writer_image_unimplemented: --writer-profile disposable-v1 startup is not implemented in this build; nothing was created or contacted".into());
     }
     Ok(config)
 }
@@ -1585,9 +1693,12 @@ async fn main() -> std::process::ExitCode {
                     | "--authority-shared-key-file"
                     | "--authority-recheck-ms"
                     | "--archive-policy-file"
+                    | "--writer-profile"
+                    | "--writer-image-root"
             )
         )
-    });
+    }) || std::env::var_os("VLITE_WRITER_PROFILE")
+        .is_some_and(|profile| profile != "legacy");
     match run().await {
         Ok(code) => std::process::ExitCode::from(code as u8),
         Err(error) => {
