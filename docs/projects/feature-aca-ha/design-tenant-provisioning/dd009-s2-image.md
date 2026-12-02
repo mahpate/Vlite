@@ -1,8 +1,8 @@
 # DD-009 S2: disposable writer image (implementation record)
 
-Status: S2a, S2b, CR-S5-S2a/S2b, S2c and S2c2 implemented; S2d (S7 hook wiring) to follow. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b, 16, 20c, 22, 24, 25, 26 and 27 and CR-S3-1, CR-S3-3 and CR-S5-1 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
+Status: S2a, S2b, CR-S5-S2a/S2b, S2c, S2c2 and S2d implemented. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b, 16, 20c, 22, 24 (with its S6 slice B addendum), 25, 26 and 27, the S2c and S2d rulings, and CR-S3-1, CR-S3-3 and CR-S5-1 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
 
-Method: test-first. Each slice recorded its failing tests before the implementation, then green on Windows (default and `ha-fault-barriers` builds) and Linux (WSL Ubuntu 24.04, ext4 `/tmp`, uid 0). Every safety guard was mutated with single edits in copies outside the checkout (`/root/s2-mut-*`, `Q:\Temp\s2-mut-win`, `Q:\Temp\s2c-mut-*`), each edited file written anew (fresh mtime) and restored byte-for-byte with a SHA-256 check; each lane first ran an unmutated baseline that passed. S2c's mutants ran on Windows `ha-fault-barriers` builds (the flow tests run there) with build outputs on `C:`, because the WSL disk image is on the shared `Q:` drive, which ran out of space during the first S2c lanes.
+Method: test-first. Each slice recorded its failing tests before the implementation, then green on Windows (default and `ha-fault-barriers` builds) and Linux (WSL Ubuntu 24.04, ext4 `/tmp`, uid 0). Every safety guard was mutated with single edits in copies outside the checkout (`/root/s2-mut-*`, `/root/s2d-mut`, `Q:\Temp\s2-mut-win`, `Q:\Temp\s2c-mut-*`), each edited file written anew (fresh mtime) and restored byte-for-byte with a SHA-256 check; each lane first ran an unmutated baseline that passed. S2c's mutants ran on Windows `ha-fault-barriers` builds (the flow tests run there) with build outputs on `C:`, because the WSL disk image is on the shared `Q:` drive, which ran out of space during the first S2c lanes.
 
 ## S2a: root, layout, nonce, witnesses, free-space check
 
@@ -285,3 +285,115 @@ C1 to C14 ran on `610d8fef`'s code, after baselines that passed. E1, E2, the D27
 - `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 6 passed, on Windows and Linux.
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged; `set_memory_bindings` is `#[doc(hidden)]` like the other startup methods).
 - `python tests/graph_build_boundary.py` (in a detached worktree at `37084da5`): OK, 10 tests.
+
+## S2d: fault sites, control hooks, the injection seam and `open_attempt`
+
+Base: `62d6854b` (S2c2) with S3's `Runtime::open_attempt` merged (`b1ad2196`, S3 `bfffc7e5`; only `backup_policy.rs` and `backup_policy_s3_tests.rs` change). Commits:
+- `a1412b91`: S2d, with its tests and the interface amendments.
+- `01930594`: merge of HA `2fe62062` (batch 13). It changes no S2 file. It was pushed first, so the coordinator could settle the request-site split against it.
+- `55f62b7f`: the group-commit leg's own tests (the ordering test and B08 also run with group commit on).
+- `7240cc75`: merge of HA `f99c4ad3` (batch 16). Its one conflict was HA-ACA.md's sources sentence, where both sides are kept.
+- The next commit: these records, and the interface's citation of the renamed PRD section.
+
+Code: `src/server.rs`, `server/admin.rs`, `writer_authority.rs`, `writer_authority/request_site.rs` (new), `writer_authority/disposable.rs` and `disposable/tests.rs`, `writer_authority/image.rs`, `cloud_backup/inject.rs`, `cloud_backup/archive.rs`, `writer_fence.rs` (the approved hunk), `src/bin/vlite-server.rs` and `tests/ha_control_startup.rs` (new; Unix with `ha-fault-barriers`).
+
+- **Replay frames** (S2d ruling). One replay frame is one archived checkpoint. `Sets::apply_segments` reaches `during-restore-replay` once per checkpoint, after its segment is downloaded and verified and before the batch holding it is applied, at the thread's archive barrier site. Only the disposable restore enters that site (`barrier_site::enter`, on its own thread, for the restore), so legacy, reader-apply and cloud-recovery restores reach nothing. S2c's single pre-replay reach, and `restore_base`'s `before_replay` parameter, are gone.
+- **Request sites** (decision 22(d)). In test and `ha-fault-barriers` builds a disposable writer's REST request is a barrier site: the attempt site plus the request's generated ID (`<pid>-<counter>`, answered as `x-request-id`). `observe` scopes the request's task with it.
+  - `before-new-write-admission`: an authorized mutation, before `WriterFence::admit`.
+  - `after-commit-check-before-local-mutation`: after `verify_before_commit` and before the engine operation, on both legs. In `run` the site is the request task's own. On the group-commit leg (`run_mutation`) it is captured in the request's task and moved into the job, which runs on the committing thread. `request_site::commit_section` also enters the site on that thread.
+  - `before-local-flush`: the approved single exception, one cfg-gated `if` in `writer_fence.rs` `Meter::admit`. After a successful reservation it releases the gate and reaches the entered request's site, once per reserved frame. Default builds are unchanged.
+  - `after-final-authority-check-before-ack`: in `observe`, after the response's final verification and the ambiguous-write guard, for a successful mutation.
+
+  Reads, refused reservations, background work and legacy writers reach none of them. The async reaches wait on the blocking pool. The coordinator confirmed the split: S2d places all four request sites, including both legs of `after-commit-check-before-local-mutation` and `before-new-write-admission`, and S3 places none of them.
+- **Decisions 22(e) and 22(h).** A disposable writer's first baseline publication runs on a detached post-bind worker, `Service::spawn_initial_archive_base`, spawned once the data listener is bound; a legacy writer still awaits it before serving. S2c2's pre-bind placement of `after-claim-before-first-head` is unchanged. Its new test arms the site before the attempt continues and sees the claim parked, `claim.json` published and no service returned. After the release, the worker's own occurrence passes unarmed.
+- **Decision 3's conditions.** `image::is_full` recognizes a full volume from the io error while it exists: kind `StorageFull`, or a raw code in `FULL_CODES` (`ENOSPC` and `EDQUOT` on Unix, 112 and 39 on Windows). `io_refusal` uses it. `full_volume` matches text, with the same codes, only for the download and replay errors, which cross a string boundary. The test pins each code (`EDQUOT` is 122 on Linux and 69 on macOS), and an unrecognized error still refuses, as `writer_authority_unavailable`.
+- **The `inject-storage-full` seam** (decision 22(b)). The disposable restore registers its attempt nonce and staging directory before its announcement, and closes the registration when the restore ends, which removes an unspent injection. `inject::arm_attempt` arms by nonce. It refuses an unregistered attempt (`storage_full_mismatch`), an ended restore (`storage_full_late`), a phase already armed (`storage_full_conflict`) and occurrence 0 (`storage_full_invalid`). A fired injection is spent and reports its consumption through a callback, outside the seam's locks. The authenticated, one-shot, journaled control command that calls it belongs to the pool-owned `barrier/control*.rs`; its snippet went to the coordinator.
+- **S7 hook items 1, 2 and 4** (`ha-fault-barriers` builds). The binary starts the control channel (`start_ha_control`) right after reading its configuration, before any authority, listener or file, and holds at `go`. The authority monitor parks at its park point before each recheck; a control failure ends the monitor with `ha_control_failed`, which the binary takes as its stop path. The shutdown parks before the drain; a control failure still stops the listeners, and the process exits with the error.
+- **S3's `open_attempt` CR** (decision 24 addendum). `claim_steps` returns the `AttemptIdentity` its fence was built with, and the claim hands it to the service (`Service::with_writer_attempt`). `admin::configured_service` opens a disposable writer's archive runtime through `Runtime::open_attempt` on the attempt's own `backup-state`; legacy writers keep `Runtime::open`. Retained state refuses the start with `writer_archive_state_not_fresh` and is kept. The code is 409 in `refusal_status` and its cross-check test, and has an HA-ACA runbook row.
+
+Agent decisions (S2d), for confirmation:
+
+1. `writer_archive_state_not_fresh` comes after the claim, because the runtime is configured after `with_writer_authority`. As in S2c decision 1, it does not quarantine: the process exits before any listener binds, and the next start refuses `writer_authority_claimed` until failover.
+2. An attempt registers with the seam once; a second registration is a conflict, even after its restore ended. A failed registration is `internal_error`, which quarantines the attempt like any restore failure.
+3. Request sites use the server's generated request ID, never a client-supplied one; a harness arms the next counter value.
+4. Only an authorized mutation reaches `before-new-write-admission`, and only a successful mutation response reaches `after-final-authority-check-before-ack`.
+5. A failed shutdown park stops the listeners and exits nonzero with the error. A failed monitor park ends the monitor with `ha_control_failed` and leaves the fence state unchanged.
+
+Findings, for the coordinator:
+
+- A01's arming race (interface section 11, **OPEN**). The post-bind worker reaches `after-claim-before-first-head` as soon as it is spawned, so an arm after `LISTENING` can miss it. Arming `@2` before `continue` is deterministic and needs no new protocol.
+- A pool-owned control test failed once on Linux, in the red `ha-fault-barriers` run: `barrier::control_tests::parking_timeout_fails_closed_and_drop_disarms_owned_barriers` got `ERR io "Resource temporarily unavailable (os error 11)"`. On Unix a socket read timeout surfaces as `WouldBlock`. It did not recur.
+- A failing in-process request test left its barriers armed, and the parked blocking thread then held the tokio runtime's drop forever. The flow tests now disarm their arms on drop (`Disarming`), and the mutation harness bounds each run and kills its process tree.
+
+Red, against compiling scaffolds:
+
+- The 15 new lib tests (Windows `ha-fault-barriers`, selected by name): `4 passed; 11 failed`. The four that held guard behaviour the scaffold already had, and each is pinned by a killed mutant:
+  - the full-volume code test, which held on Windows because std already maps 112 and 39 to `StorageFull`, and failed on Linux, where `EDQUOT` has another kind (F3, F1L);
+  - the request-site scope test (R9);
+  - the 22(h) test (H1);
+  - the only-disposable replay test (P3).
+- The two group-commit tests came after the group leg, which landed untested in `a1412b91`. Their red is the coordinator's group mutants G1 to G3.
+- The `open_attempt` pair (Windows `ha-fault-barriers`, written once S3's API landed): `0 passed; 2 failed`. The retained-state start succeeded (`unwrap_err` on `Ok`), since the scaffold still opened the legacy runtime, and the fresh-state test found no claimed attempt on the service.
+- Linux, filters `server::writer_authority::`, `server::cloud_backup::inject` and `server::archive_barrier`: default `81 passed; 14 failed` and `ha-fault-barriers` `80 passed; 15 failed` (the extra failure was the pool-owned flake above). `ha_control_startup`: `0 passed; 3 failed`.
+
+Green, at the merged head `7240cc75`:
+
+- Windows `ha-fault-barriers`, the same filters: `95 passed; 0 failed`. The Windows default subset runs inside the full lib below.
+- Linux default and `ha-fault-barriers`, the same filters: `97 passed; 0 failed` each. On Linux the flow tests compile in both builds, so the counts match.
+- `tests/ha_control_startup.rs` (Linux): `3 passed; 0 failed`.
+- The counts differ by the same platform-only tests as in S2c2: four on Linux and two off Linux. S2d adds 19 tests on each platform: 17 in `a1412b91` and the two group-commit tests.
+- Earlier points: at `01930594` (before the group tests), Windows 93 and Linux 95 each. Before that merge, the S2d working tree passed the same subsets (Windows `ha-fault-barriers` 93, default 63), and each main mutant lane's unmutated baseline passed on `a1412b91`'s tree.
+
+Mutants (Windows `ha-fault-barriers` with the same filters, or Linux where noted), killed unless stated:
+
+| ID | Single edit |
+|---|---|
+| R1 | `before-new-write-admission` is never reached |
+| R2 | `after-commit-check-before-local-mutation` is reached before the pre-commit verification on the direct leg (B08 then answers 503, not 502) |
+| R3 | `after-final-authority-check-before-ack` is reached before the final verification (B02 then answers 502) |
+| R4 | the commit section enters no site, so nothing reaches `before-local-flush` |
+| R5 | coordinator mutant: `before-local-flush` is reached before the reservation, so a refused frame reaches it |
+| R6 | a refused frame reaches `before-local-flush` |
+| R7 | the request's task carries no site into `run` |
+| R8 | the request barriers use the attempt site, not the request ID |
+| R9 | the commit guard never restores its thread's previous site |
+| G1 | the group-commit job enters no site |
+| G2 | coordinator mutant: the group job's site comes before its `verify_before_commit` |
+| G3 | coordinator mutant: the site is not moved into the group job; `current()` is read on the committing thread |
+| P1 | `during-restore-replay` is never reached |
+| P2 | it is reached once per applied batch, not per checkpoint |
+| P3 | the restore's site outlives the restore on its thread |
+| P4 | S2c's single pre-replay reach is restored |
+| M1 | the monitor never parks |
+| M2 | the monitor parks after its check |
+| M3 | a control failure does not stop the monitor |
+| F1 | only the `StorageFull` kind is full: **survived on Windows, equivalent there**, since std already maps 112 and 39 to `StorageFull`. As F1L on Linux, where `EDQUOT` has another kind, it is killed |
+| F2 | Windows 39 is not full (the text test) |
+| F3 (Linux) | `EDQUOT` is not full |
+| J1 | an ended restore still accepts an injection |
+| J2 | the restore never registers |
+| J3 | a fired injection stays armed |
+| J4 | an unspent injection outlives its restore |
+| J5 | the restore's end never closes its registration |
+| J6 | the restore registers only after its announcement: **survived**. In-process tests run with no control, so the announcement does not wait at a continue gate. Activating the process-global control in lib tests would gate every concurrent restore. S7 F01, which arms at the continue gate, covers it |
+| O1 | a disposable runtime is opened by the legacy `open` |
+| O2 | the claim does not hand its identity to the runtime |
+| O3 | `writer_archive_state_not_fresh` has no status in `refusal_status` |
+| E1 | the post-bind worker publishes nothing |
+| E2 (Linux, binary tests) | the binary awaits a disposable writer's first baseline before binding: **survived**. No in-repo test starts a disposable binary end to end, since that needs a coordination store; S7 A01 covers it, as for S2c's B2 |
+| H1 | the pre-bind placement of `after-claim-before-first-head` is removed |
+| S1 (Linux) | the binary never starts the control |
+| S2 (Linux) | the shutdown never parks |
+
+The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The follow-up lanes (G1 to G3, R9, O3 and J6) ran on the merged head `7240cc75`'s tree, with the group tests. Each lane first ran an unmutated baseline that passed, and no mutant hung past the harness's bound. On Linux, F3, S1 and S2 ran on the S2d tree before its last two edits: the test-only `Disarming` guard and the final form of the `Meter::admit` hunk. Their mutated lines and killing tests are unchanged at `a1412b91`. E2 and F1L ran on `01930594`.
+
+## Validation (S2d, merged head `7240cc75` with HA `f99c4ad3`)
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV, with CI's feature set): clean.
+- `cargo test --locked --features server --lib --no-fail-fast`: Windows 3226 passed, 0 failed, 10 ignored; Linux 3284 passed, 0 failed, 10 ignored.
+- `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 6 passed, on Windows and Linux. `tests/ha_control_startup.rs` 3 passed on Linux; it is Unix-only, and CI's Linux and macOS all-features runs include it.
+- `python tests/api_reference.py`: OK, 952 public API items (unchanged; the binary's control hooks and `spawn_initial_archive_base` are `#[doc(hidden)]`).
+- `python tests/graph_build_boundary.py` (in a detached worktree at `7240cc75`): OK, 10 tests. `ha-fault-barriers` stays test-only (D-S8-1).
+- The same checks passed at `01930594`, with HA `2fe62062`: Windows full lib 3209 and Linux 3265, CLI 30 and 6, `graph_build_boundary` 10 in a detached worktree.
