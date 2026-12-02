@@ -1311,6 +1311,37 @@ and [restore security procedure](DOCKER-OPERATIONS.md#run-check-and-restore).
 the isolated output after inspection. Never overwrite the old database to
 test recovery or reuse old credentials on the new lineage.
 
+## Writer and reader refusal codes
+
+The HTTP column gives the `ApiError` status, not a promise of an HTTP response:
+reader startup failures exit before serving, and managed-reader input resolution
+remains an offline contract. These entries do not qualify DD-009 or enable its
+blocked dispatch. Writer archive admission applies to disposable writers only.
+
+| Code | HTTP | Meaning | Operator action |
+|------|------|---------|-----------------|
+| `writer_archive_not_ready` | 503 | This writer attempt's first archive baseline is not confirmed; data admission stays closed. | Restore archive access and wait for this attempt's confirmed baseline. An ownership recheck alone cannot open admission. |
+| `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
+| `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
+| `writer_fenced` | 409 | This writer no longer holds the authority. This is also a log event name, but the authority error has this status. | Stop using the stale writer, inspect current authority and follow the guarded failover procedure. Do not retry with the old claim. |
+| `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
+| `reader_anchor_unavailable` | 409 | The tenant's writer apps are missing or not valid Container App resource IDs, so the reader app cannot be shown distinct. | Establish verified writer-app anchors before resolving the reader; do not assume the reader app is distinct. |
+| `reader_approval_unavailable` | 503 | No controller approval of the retained reader inputs is available. | Keep the operation blocked until trusted controller approval for those inputs exists. |
+| `reader_archive_unavailable` | 503 | The tenant's writer archive is unknown, so reader storage targets cannot be bound. | Establish the tenant's verified writer archive binding; do not substitute a target from the reader profile. |
+| `reader_delivery_unapproved` | 409 | Declared secret-projection digests differ from the controller's approval. | Use the exact approved projections; obtain fresh controller approval for changed bytes. |
+| `reader_identity_unanchored` | 409 | Writer identities are missing or invalid as user-assigned identities, so reader identity separation cannot be established. | Establish verified writer identity resource IDs and client IDs before checking reader separation; never assume distinctness. |
+| `reader_materialization_conflict` | 409 | A well-formed recorded materialization binds the generation or operation differently. | Inspect the existing operation/generation binding. Do not overwrite or adopt the conflicting record for a retry. |
+| `reader_materialization_invalid` | 503 | A recorded materialization is invalid. | Preserve the record and escalate coordination-state recovery; do not delete and recreate it to force a retry. |
+| `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
+
+Statuses and meanings come from `src/server/archive_admission.rs`,
+`src/server/authority.rs`, `src/server/reader_apply/strict.rs` (using
+`follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
+(using `tenant_provisioning.rs::conflict`), with the
+[S3 admission](projects/feature-aca-ha/design-tenant-provisioning/dd009-s3-admission.md)
+and [S4 strict-reader](projects/feature-aca-ha/design-tenant-provisioning/dd009-s4-strict-reader.md)
+slice records. A log event or field alone is not an HTTP error code.
+
 ## What is not provided
 
 - Qualified (GATE-005) automatic failover, or an ACA-qualified,

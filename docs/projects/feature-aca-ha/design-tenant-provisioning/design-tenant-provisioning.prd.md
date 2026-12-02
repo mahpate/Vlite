@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-16, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-17, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2752,6 +2752,18 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (a) An io `StorageFull` during download or replay maps to `writer_image_space_insufficient` (507) plus `quarantine.json`.
   - (b) External attempt presentation: no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`).
   - (c) Fresh install (§3) and `profile.json` (§2) stay out of S2: no base gives `writer_image_base_missing`. Owner leanings, recorded and undecided: the provisioning operation publishes the verified seed as an E=1 HA set, then `prepare_transfer` moves it to E=2; `profile.json` is create-only from the DD-009 creation path, for the CR-S5-1 classifier. Section numbers refer to `dd009-s2-interface.md`.
+- **Decision 17 (2026-12-02): paused integrator CRs reassigned.**
+  - The S5 child takes:
+    - CR-S5-1: a positive, fail-closed managed-target classifier. Design note first. Prefer evidence bound to the authority record, otherwise a create-only profile record.
+    - CR-S5-L1: a production LifecycleSlots adapter.
+    - CR-S5-L3: wording.
+    - CR-S5-L5: refuse managed targets in directory replacement and admin delete.
+
+    It avoids S2-owned files.
+  - The pool takes:
+    - CR-S4-2: a pure validator over projected enrollment bytes. The generate_dd009/files refusal reader_enrollment_unproven stays until trusted dispatch exists.
+    - CR-S4-5: the missing T1-T9 interleavings.
+  - CR-S4-1 waits for the CR-S5-1 classifier. CR-S5-L4 waits for S2c.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
@@ -2764,7 +2776,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **Change requests.**
   - Done: CR-S5-2 (this record).
   - With the S2 session: CR-S3-1, disposable startup wiring (build the fence with the disposable profile; open the latch only after this attempt's confirmed first new-E baseline; install the admin budget; map the server errors).
-  - Paused pending reassignment: CR-S5-1 (acceptance above); CR-S5-L1; CR-S5-L3, the `Journal.fence` wording at `tenant_provisioning.rs:333`; CR-S5-L4, the suffix releases only from step 7-10 receipts; CR-S5-L5, directory replacement and admin delete refuse managed targets; CR-S4-1, trusted opt-in dispatch; CR-S4-2, a shared pure `EnrollmentTarget` validator. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
+  - Reassigned by decision 17: CR-S5-1 (acceptance above), CR-S5-L1, CR-S5-L3 (the `Journal.fence` wording at `tenant_provisioning.rs:333`) and CR-S5-L5 go to the S5 child; CR-S4-2 and CR-S4-5 go to the pool. CR-S4-1 (trusted opt-in dispatch) waits for CR-S5-1; CR-S5-L4 (suffix releases only from step 7-10 receipts) waits for S2c. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
 - **Runbook codes.**
   - `failover_managed_target` and `failover_profile_unavailable` (`failover.rs:404-405`): `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. `admit_shortcut` (`failover.rs:259-268`) refuses before any read or write in report, execute and the tick (`auto_failover.rs:434`), and the tick returns `Held` with the code. In production every target is Legacy until CR-S5-1.
   - `route_epoch_regression` (`control_state.rs:811`, raised from `update_guarded` and `apply`): `docs/HA-ACA.md`, control-state verify, with the dashboard hint and the OpenAPI 409. It is a directory code, not a failover code, so it is not in helper item 7.

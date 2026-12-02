@@ -385,6 +385,11 @@ impl Ops {
     }
 
     fn scheduled_tick(&self) {
+        // DD-009 S3: a disposable writer's maintenance waits for this
+        // attempt's first baseline, as every data path does.
+        if self.data_latched() {
+            return;
+        }
         let Ok(_permit) = self.workers.clone().try_acquire_owned() else {
             if let Ok(mut inner) = self.inner.lock() {
                 inner.auto_state.skipped_busy += 1;
@@ -394,6 +399,19 @@ impl Ops {
         if let Err(error) = self.with_database(|db| Ok(self.auto_tick(db))) {
             self.auto_failed(&error);
         }
+    }
+
+    /// Whether the cloud handle's DD-009 disposable writer serves no tenant
+    /// data (`Handle::data_latched`); always false for every other writer.
+    fn data_latched(&self) -> bool {
+        let handle = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cloud
+            .as_ref()
+            .map(|(_, handle)| handle.clone());
+        handle.is_some_and(|handle| handle.data_latched())
     }
 
     fn auto_failed(&self, error: &ApiError) {
@@ -1376,5 +1394,82 @@ mod retry_tests {
         assert_eq!(result["retry_attempts"], 1);
         assert!(result["retry_after_ms"].as_u64().unwrap() > 0);
         assert!(database.read().unwrap().as_ref().unwrap().rebuild.is_none());
+    }
+}
+
+#[cfg(test)]
+mod s3_tests {
+    use super::super::Service;
+    use super::super::authority::AuthorityStore;
+    use super::super::backup_policy::{Handle, Runtime};
+    use super::super::cloud_backup::fake::Memory;
+    use super::super::writer_fence::admission::{
+        Budget,
+        tests::{disposable_fence, receipt},
+    };
+    use super::super::writer_fence::{State, WriterFence};
+    use crate::{CreateOptions, Database};
+    use std::sync::Arc;
+
+    /// Completed and busy-skipped automatic maintenance ticks.
+    fn ticks(service: &Service) -> (u64, u64) {
+        let inner = service.ops.inner.lock().unwrap();
+        (inner.auto_state.ticks, inner.auto_state.skipped_busy)
+    }
+
+    /// DD-009 S3 (c), coordinator decision 9 condition 1: a disposable
+    /// writer's scheduled maintenance never starts before this attempt's
+    /// first baseline (no worker permit, no owner lock, no tick) and runs
+    /// once the baseline is confirmed. A plain writer ticks as before.
+    #[test]
+    fn disposable_auto_maintenance_never_starts_before_the_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(Runtime::open(directory.path().join("cloud-backup")).unwrap());
+        let memory = Arc::new(Memory::default());
+        let budget = Budget {
+            commits: 4,
+            bytes: 1 << 20,
+        };
+        let (store, claim, fence) = disposable_fence(&memory, budget, 9);
+        let database = Database::create_in_memory(1, CreateOptions::default()).unwrap();
+        let mut service = Service::new(database);
+        service.writer_fence = fence.clone();
+        service
+            .ops
+            .configure_cloud(runtime.clone(), Handle::new(&service));
+        for _ in 0..2 {
+            service.ops.scheduled_tick();
+            assert_eq!(ticks(&service), (0, 0));
+        }
+        let sequence = service.database.read().unwrap().as_ref().unwrap().sequence;
+        fence.begin_ledger(sequence).unwrap();
+        let cut = fence.cut_snapshot(sequence).unwrap();
+        fence
+            .confirm_snapshot(&cut, &receipt(&store, &claim, sequence, 1))
+            .unwrap();
+        service.ops.scheduled_tick();
+        assert_eq!(ticks(&service), (1, 0));
+
+        // A plain writer ticks as before, whatever its fence's state.
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory, "test/".into());
+        let prepared = store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        let (claim, _) = store.claim(&prepared, 1).unwrap();
+        let fenced = WriterFence::new(store, claim);
+        for next in [State::Recovering, State::Serving, State::Fenced] {
+            fenced.transition(next).unwrap();
+        }
+        for fence in [WriterFence::disabled(), fenced] {
+            let database = Database::create_in_memory(1, CreateOptions::default()).unwrap();
+            let mut legacy = Service::new(database);
+            legacy.writer_fence = fence;
+            legacy
+                .ops
+                .configure_cloud(runtime.clone(), Handle::new(&legacy));
+            legacy.ops.scheduled_tick();
+            assert_eq!(ticks(&legacy), (1, 0));
+        }
     }
 }
