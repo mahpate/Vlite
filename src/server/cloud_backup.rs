@@ -1361,6 +1361,11 @@ impl Sets {
             authorize()?;
             self.upload(id, upload)?;
         }
+        // DD-009 D-S8-1: the payload is uploaded and nothing is published.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        super::writer_fence::barrier_site::reach(
+            super::writer_authority::barrier::Barrier::AfterUploadBeforeResponse,
+        );
         authorize()?;
         let key = self.manifest_key(id);
         create_verified(&*self.data, &key, &manifest_bytes)?;
@@ -1382,6 +1387,12 @@ impl Sets {
             return Err(publication_lost().into());
         }
         authorize()?;
+        // DD-009 D-S8-1: immediately before the conditional head write, which
+        // uses the observation captured before the uploads.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        super::writer_fence::barrier_site::reach(
+            super::writer_authority::barrier::Barrier::BeforeHeadCas,
+        );
         // Never retry with a newer observation, even for this same writer.
         authority
             .advance_head(
