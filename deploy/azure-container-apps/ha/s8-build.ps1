@@ -3,7 +3,7 @@
 DD-009 S8 candidate builds (coordinator decision 21 slice E, D3 ruling 1 of 2026-12-02).
 
 The harness proves where its vlite-server comes from itself, with no product change:
-- it checks out candidateSha in a detached worktree (HEAD verified, tree clean);
+- it checks out candidateSha in a detached, byte-exact worktree (HEAD verified, tree clean);
 - it runs the pinned `cargo build` there into a fresh, run-owned target directory
   (--target-dir is CARGO_TARGET_DIR's command-line form, so the recorded command is complete);
 - it copies exactly that binary into the external manifest directory, where tools.vliteServer
@@ -86,6 +86,40 @@ function Assert-VLiteS8CandidateWorktree([string]$Path, [string]$CandidateSha, [
     if ($status) { throw 'the candidate worktree is not clean' }
 }
 
+# A byte-exact checkout: candidateSha's committed bytes whatever the operator's line-ending settings
+# (.gitattributes still applies), so a Windows driver uploads no CRLF into the Linux image build.
+$script:VLiteS8CheckoutConfig = @('-c', 'core.autocrlf=false', '-c', 'core.eol=lf')
+
+function Get-VLiteS8CandidateBuildDirectory([string]$RunId, [string]$BuildRoot, [string[]]$Outside) {
+    $buildDir = Join-Path ([IO.Path]::GetFullPath($BuildRoot)) ("vlite-s8-build-$RunId-" + [guid]::NewGuid().ToString('N'))
+    foreach ($root in $Outside) {
+        if (Test-VLiteS8PathWithin $buildDir $root) { throw 'the build directory must be outside the checkout and the manifest directory' }
+    }
+    return $buildDir
+}
+
+function Add-VLiteS8CandidateWorktree([string]$Repository, [string]$Worktree, [string]$CandidateSha, [scriptblock]$Runner) {
+    $null = Invoke-VLiteS8BuildStep $Runner 'git' (@('-C', $Repository) + $script:VLiteS8CheckoutConfig +
+        @('worktree', 'add', '--detach', $Worktree, $CandidateSha)) $Repository @() 'git worktree add'
+}
+
+function Get-VLiteS8CandidateCleanupProblem([string]$Repository, [string]$Worktree, [string]$BuildDir, [bool]$Added,
+    [scriptblock]$Runner, [scriptblock]$Remove) {
+    # Removes the worktree and its build directory; returns what could not be removed, or nothing.
+    $cleanup = [Collections.Generic.List[string]]::new()
+    if ($Added) {
+        try { $null = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Repository, 'worktree', 'remove', '--force', $Worktree) $Repository @() 'git worktree remove' }
+        catch { $cleanup.Add($_.Exception.Message) }
+    }
+    try { $null = & $Remove $BuildDir } catch { $cleanup.Add($_.Exception.Message) }
+    try { $null = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Repository, 'worktree', 'prune') $Repository @() 'git worktree prune' }
+    catch { $cleanup.Add($_.Exception.Message) }
+    if ([IO.Directory]::Exists($BuildDir) -or $cleanup.Count) {
+        if ($cleanup.Count -eq 0) { $cleanup.Add('it still exists') }
+        return "the build directory or its worktree was not removed; the run refuses: $($cleanup -join '; ')"
+    }
+}
+
 function Write-VLiteS8NewFile([string]$Path, [byte[]]$Bytes) {
     # A build never replaces an output.
     $stream = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -111,10 +145,7 @@ function Invoke-VLiteS8ToolBuild {
     $relative = "vlite-server-build-$CandidateSha"
     $outputDir = Join-Path $outputRoot $relative
     if ([IO.Directory]::Exists($outputDir) -or [IO.File]::Exists($outputDir)) { throw 'the tool output directory already exists; a build never replaces one' }
-    $buildDir = Join-Path ([IO.Path]::GetFullPath($BuildRoot)) ("vlite-s8-build-$RunId-" + [guid]::NewGuid().ToString('N'))
-    foreach ($root in @($Repository, $outputRoot)) {
-        if (Test-VLiteS8PathWithin $buildDir $root) { throw 'the build directory must be outside the checkout and the manifest directory' }
-    }
+    $buildDir = Get-VLiteS8CandidateBuildDirectory $RunId $BuildRoot @($Repository, $outputRoot)
     $worktree = Join-Path $buildDir 'worktree'
     $targetDir = Join-Path $buildDir 'target'
     $binary = 'vlite-server'
@@ -126,8 +157,7 @@ function Invoke-VLiteS8ToolBuild {
     $refusal = $null
     try {
         $started = [DateTimeOffset]::UtcNow.ToString('o')
-        $null = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Repository, 'worktree', 'add', '--detach', $worktree, $CandidateSha) `
-            $Repository @() 'git worktree add'
+        Add-VLiteS8CandidateWorktree $Repository $worktree $CandidateSha $Runner
         $added = $true
         Assert-VLiteS8CandidateWorktree $worktree $CandidateSha $Runner
         $rustc = Invoke-VLiteS8BuildStep $Runner 'rustc' @('-V') $worktree $unset 'rustc -V'
@@ -163,20 +193,11 @@ function Invoke-VLiteS8ToolBuild {
         # directory that appeared meanwhile), and whatever cannot be removed refuses the run too,
         # keeping the first refusal's reason.
         $problems = [Collections.Generic.List[string]]::new()
-        $cleanup = [Collections.Generic.List[string]]::new()
-        if ($added) {
-            try { $null = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Repository, 'worktree', 'remove', '--force', $worktree) $Repository @() 'git worktree remove' }
-            catch { $cleanup.Add($_.Exception.Message) }
-        }
-        try { & $Remove $buildDir } catch { $cleanup.Add($_.Exception.Message) }
-        try { $null = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Repository, 'worktree', 'prune') $Repository @() 'git worktree prune' }
-        catch { $cleanup.Add($_.Exception.Message) }
-        if ([IO.Directory]::Exists($buildDir) -or $cleanup.Count) {
-            $problems.Add("the build directory or its worktree was not removed; the run refuses: $($cleanup -join '; ')")
-        }
+        $problem = Get-VLiteS8CandidateCleanupProblem $Repository $worktree $buildDir $added $Runner $Remove
+        if ($problem) { $problems.Add($problem) }
         if ($ownsOutput -and ($refusal -or $problems.Count)) {
             $reason = 'it still exists'
-            try { & $Remove $outputDir } catch { $reason = $_.Exception.Message }
+            try { $null = & $Remove $outputDir } catch { $reason = $_.Exception.Message }
             if ([IO.Directory]::Exists($outputDir)) { $problems.Add("the refused build's output was not removed; the run refuses: $reason") }
         }
         if ($problems.Count) {

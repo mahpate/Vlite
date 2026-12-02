@@ -1,0 +1,186 @@
+#Requires -Version 5.1
+<#
+DD-009 S8 image phase 1 (decision 20(d); coordinator decision 21 slice E, D3 rulings of 2026-12-02).
+
+Phase 1 runs from its own external s8-image-inputs manifest, before the deployment manifest exists:
+- it captures the decision-20(e) baseline under the phase-1 plan, whose only resource is the
+  run-owned ACR, and never replaces it;
+- it creates that ACR by exact ID through the ledgered create path (Basic SKU, no admin user;
+  pulls use each role's own AcrPull identity in phase 2);
+- it runs `az acr build` of the production Dockerfile target (api, default build arguments,
+  linux/amd64) from a byte-exact worktree of candidateSha, and reads the digest back;
+- it writes the image receipt (vlite.s8-image-receipt/2). Phase 2 pins the digest and binds the
+  phase-1 plan, registry markers and baseline by hash: it never takes its own baseline (the run
+  ACR is tagged by then), it admits this one only by the receipt's hash.
+Every Azure-facing step goes through the injectable transport and runner, so the suites run it
+offline. The CLI refuses Image until the coordinator's go; a failure after the ACR create leaves
+it to exact-ID cleanup under the phase-1 plan, ledger and baseline.
+#>
+
+$script:VLiteS8ImageInputFields = @('schema', 'version', 'createdAt', 'runId', 'candidateSha', 'harnessSha', 'infrastructure')
+$script:VLiteS8ImageReceiptSchema = 'vlite.s8-image-receipt/2'
+# The production build stage runs the full test suite by default (VLITE_IMAGE_TESTS=1).
+$script:VLiteS8ImageBuildTimeout = '14400'
+
+function Test-VLiteS8ImageInputs($Inputs, [Collections.IDictionary]$LocalState) {
+    $reasons = [Collections.Generic.List[string]]::new()
+    try {
+        $fields = [string[]]@($script:VLiteS8ImageInputFields)
+        [Array]::Sort($fields, [StringComparer]::Ordinal)
+        if ($Inputs -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Inputs) -cne ($fields -join ',')) {
+            throw "s8-image-inputs must hold exactly $($fields -join ',')"
+        }
+        if ($Inputs.schema -cne 's8-image-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 1) {
+            throw 'unknown s8-image-inputs schema/version (version 1 required)'
+        }
+        $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
+        $now = [DateTimeOffset]::UtcNow
+        if (($now - $created).TotalSeconds -gt 3600 -or ($created - $now).TotalSeconds -gt 300) {
+            throw 's8-image-inputs createdAt stale/future (one hour age, five minute skew)'
+        }
+        foreach ($field in 'candidateSha', 'harnessSha') {
+            if ($Inputs[$field] -isnot [string] -or $Inputs[$field] -cnotmatch '\A[0-9a-f]{40}\z') { throw "$field must be a full lowercase Git SHA" }
+        }
+        if ($Inputs.runId -isnot [string] -or $Inputs.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw 'runId must be 12 lowercase hex characters' }
+        if ($null -eq $LocalState) { $LocalState = Get-VLiteS8LocalState }
+        if ($LocalState.dirty -isnot [bool] -or $LocalState.dirty) { throw 'dirty/unverified campaign checkout' }
+        if ($LocalState.head -cne $Inputs.candidateSha) { throw 'candidateSha does not match local HEAD' }
+        $null = Invoke-VLiteS8Git @('merge-base', '--is-ancestor', $Inputs.harnessSha, $Inputs.candidateSha)
+        $null = New-VLiteS8ImagePlan $Inputs
+    } catch { $reasons.Add($_.Exception.Message) }
+    return @{ Valid = ($reasons.Count -eq 0); Reasons = @($reasons.ToArray()) }
+}
+
+function New-VLiteS8ImagePlan($Inputs) {
+    # The phase-1 plan owns exactly the run ACR: no grant, no import, nothing else to create.
+    $infrastructure = $Inputs.infrastructure
+    if ($infrastructure -isnot [Collections.IDictionary] -or
+        (Get-VLiteS8SortedKeys $infrastructure) -cne 'environmentId,managedGroupId,originals,resourceGroup,subscriptionId') {
+        throw 'infrastructure must hold exactly subscriptionId, resourceGroup, originals, managedGroupId and environmentId'
+    }
+    if ($infrastructure.subscriptionId -cne $script:VLiteS8Subscription -or $infrastructure.resourceGroup -cne $script:VLiteS8Group) {
+        throw 'plan subscription/RG mismatch'
+    }
+    Assert-VLiteS8Originals $infrastructure.originals $infrastructure.managedGroupId
+    if ($infrastructure.environmentId -cne $script:VLiteS8EnvironmentId) {
+        throw 'plan environment must be the reused qual environment (decision 20i)'
+    }
+    $ids = Get-VLiteS8RunIds $Inputs.runId
+    $resources = Get-VLiteS8PlanResources $Inputs.runId
+    $registry = @($resources | Where-Object { $_.id -ceq $ids.registry })
+    Assert-VLiteS8PlanShape $registry @() $infrastructure.originals
+    $planHash = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs)))
+    return @{ phase = 'image'; runId = $Inputs.runId; planSha256 = $planHash; subscriptionId = $script:VLiteS8Subscription
+        resourceGroup = $script:VLiteS8Group; location = $script:VLiteS8Location; originals = $infrastructure.originals
+        managedGroupId = $infrastructure.managedGroupId; environmentId = $infrastructure.environmentId
+        resources = $registry; grants = @(); imports = @{}
+        image = @{ registryId = $ids.registry; loginServer = $ids.loginServer; registryName = $registry[0].name
+            repository = $script:VLiteS8ImageRepository; tag = $Inputs.candidateSha; candidateSha = $Inputs.candidateSha
+            dockerfile = 'Dockerfile'; target = $script:VLiteS8DockerTarget; platform = 'linux/amd64' }
+        expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
+}
+
+function Get-VLiteS8ImageBuildArguments($Plan, [string]$Context) {
+    # Decision 20(b): the production Dockerfile target, default build arguments, linux/amd64.
+    return @('acr', 'build', '--registry', $Plan.image.registryName, '--resource-group', $script:VLiteS8Group,
+        '--subscription', $script:VLiteS8Subscription, '--image', "$($Plan.image.repository):$($Plan.image.tag)",
+        '--file', $Plan.image.dockerfile, '--target', $Plan.image.target, '--platform', $Plan.image.platform,
+        '--timeout', $script:VLiteS8ImageBuildTimeout, '--no-logs', '--output', 'json', $Context)
+}
+
+function Get-VLiteS8ImageShowArguments($Plan) {
+    return @('acr', 'repository', 'show', '--name', $Plan.image.registryName, '--image', "$($Plan.image.repository):$($Plan.image.tag)",
+        '--subscription', $script:VLiteS8Subscription, '--output', 'json')
+}
+
+function ConvertFrom-VLiteS8AzOutput([string]$Text, [string]$Label) {
+    try { $value = ConvertFrom-VLiteS8Json $Text } catch { throw "$Label returned no JSON object" }
+    if ($value -isnot [Collections.IDictionary]) { throw "$Label returned no JSON object" }
+    return $value
+}
+
+function Invoke-VLiteS8ImageBuild {
+    # The image from a byte-exact worktree of candidateSha. Returns the ACR run ID, the digest read
+    # back from the registry and the build time; the worktree is removed whatever happens.
+    param($Plan, [string]$Repository = $script:VLiteS8Repo, [string]$BuildRoot = [IO.Path]::GetTempPath(),
+        [scriptblock]$Runner = $script:VLiteS8BuildRunner, [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) })
+    $buildDir = Get-VLiteS8CandidateBuildDirectory $Plan.runId $BuildRoot @($Repository)
+    $worktree = Join-Path $buildDir 'worktree'
+    $candidate = $Plan.image.candidateSha
+    $null = [IO.Directory]::CreateDirectory($buildDir)
+    $added = $false
+    $refusal = $null
+    try {
+        Add-VLiteS8CandidateWorktree $Repository $worktree $candidate $Runner
+        $added = $true
+        Assert-VLiteS8CandidateWorktree $worktree $candidate $Runner
+        $run = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageBuildArguments $Plan $worktree) `
+            $worktree @() 'az acr build') 'az acr build'
+        if ($run.runId -isnot [string] -or $run.runId -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or $run.status -cne 'Succeeded') {
+            throw "az acr build did not succeed (run $($run.runId), status $($run.status)); the run refuses"
+        }
+        $shown = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageShowArguments $Plan) `
+            $Repository @() 'az acr repository show') 'az acr repository show'
+        if ($shown.digest -isnot [string] -or $shown.digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+            throw 'the registry returned no image digest; the run refuses'
+        }
+        # The run's own output image must be the one the registry shows: nothing else was pushed.
+        # az 2.94.0 prints the polled Run flat (azure.mgmt.containerregistrytasks Run through
+        # azure-cli's todict): runId, status and outputImages[{registry, repository, tag, digest}].
+        $images = @($run.outputImages)
+        if ($run.outputImages -isnot [array] -or $images.Count -ne 1 -or $images[0] -isnot [Collections.IDictionary] -or
+            $images[0].registry -cne $Plan.image.loginServer -or
+            $images[0].repository -cne $Plan.image.repository -or
+            $images[0].tag -cne $Plan.image.tag -or $images[0].digest -cne $shown.digest) {
+            throw 'the build run did not push exactly the shown image; the run refuses'
+        }
+        $result = [ordered]@{ buildRunId = $run.runId; digest = $shown.digest; builtAt = [DateTimeOffset]::UtcNow.ToString('o') }
+    } catch {
+        $refusal = $_.Exception.Message
+        throw
+    } finally {
+        $problem = Get-VLiteS8CandidateCleanupProblem $Repository $worktree $buildDir $added $Runner $Remove
+        if ($problem) {
+            if ($refusal) { $problem = "$refusal; $problem" }
+            throw $problem
+        }
+    }
+    return $result
+}
+
+function New-VLiteS8ImageReceipt($Plan, $Intent, $Build, [string]$BaselineSha256) {
+    return [ordered]@{ schema = $script:VLiteS8ImageReceiptSchema; runId = $Plan.runId; candidateSha = $Plan.image.candidateSha
+        registryId = $Plan.image.registryId; loginServer = $Plan.image.loginServer; repository = $Plan.image.repository
+        tag = $Plan.image.tag; digest = $Build.digest; platform = $Plan.image.platform; dockerfile = $Plan.image.dockerfile
+        target = $Plan.image.target; buildArgs = @(); buildRunId = $Build.buildRunId; builtAt = $Build.builtAt
+        phase1PlanSha256 = $Plan.planSha256; registryOperationId = $Intent.operationId
+        registryBodySha256 = $Intent.desiredBodySha256; registryTags = $Intent.tagsExpected; baselineSha256 = $BaselineSha256 }
+}
+
+function Invoke-VLiteS8ImagePhase {
+    # Phase 1, offline-testable: the transport and runner are injected. Returns the plan, ledger,
+    # baseline hash and receipt; the CLI refuses Image until the coordinator's go.
+    param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
+        [string]$BaselinePath, [string]$ReceiptPath, [string]$Repository = $script:VLiteS8Repo,
+        [string]$BuildRoot = [IO.Path]::GetTempPath(), [scriptblock]$Runner = $script:VLiteS8BuildRunner,
+        [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) })
+    $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
+    if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
+    $plan = New-VLiteS8ImagePlan $Inputs
+    $outputs = @{}
+    foreach ($pair in @(@('ledger', $LedgerPath), @('baseline', $BaselinePath), @('image receipt', $ReceiptPath))) {
+        $outputs[$pair[0]] = Assert-VLiteS8ExternalPath $pair[1] $pair[0]
+        if (Test-Path -LiteralPath $outputs[$pair[0]]) { throw "the $($pair[0]) file already exists; phase 1 never replaces one" }
+    }
+    # The run's one baseline, before its first create (decision 20e).
+    $baselineSha256 = Save-VLiteS8Baseline $outputs.baseline $plan (Read-VLiteS8Baseline $plan $Transport)
+    $ledger = [Collections.Generic.List[object]]::new()
+    $intent = Invoke-VLiteS8Create $plan $ledger $plan.resources[0] $Transport (New-VLiteS8LedgerWriter $outputs.ledger)
+    $build = Invoke-VLiteS8ImageBuild $plan $Repository $BuildRoot $Runner $Remove
+    $receipt = New-VLiteS8ImageReceipt $plan $intent $build $baselineSha256
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $receipt) + "`n")
+    Write-VLiteS8NewFile $outputs['image receipt'] $bytes
+    return @{ plan = $plan; ledger = $ledger; baselineSha256 = $baselineSha256; receipt = $receipt
+        receiptSha256 = (Get-VLiteS8Sha256 $bytes)
+        reference = "$($plan.image.loginServer)/$($plan.image.repository)@$($build.digest)" }
+}

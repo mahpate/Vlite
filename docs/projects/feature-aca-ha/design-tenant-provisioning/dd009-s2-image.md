@@ -321,7 +321,7 @@ Agent decisions (S2d), for confirmation:
 
 Findings, for the coordinator:
 
-- A01's arming race (interface section 11, **OPEN**). The post-bind worker reaches `after-claim-before-first-head` as soon as it is spawned, so an arm after `LISTENING` can miss it. Arming `@2` before `continue` is deterministic and needs no new protocol.
+- A01's arming race, ruled (a) by the coordinator (interface section 11). The post-bind worker reaches `after-claim-before-first-head` as soon as it is spawned, so an arm after `LISTENING` could miss it. A01 therefore arms `@2` before `continue`; there is no worker gate.
 - A pool-owned control test failed once on Linux, in the red `ha-fault-barriers` run: `barrier::control_tests::parking_timeout_fails_closed_and_drop_disarms_owned_barriers` got `ERR io "Resource temporarily unavailable (os error 11)"`. On Unix a socket read timeout surfaces as `WouldBlock`. It did not recur.
 - A failing in-process request test left its barriers armed, and the parked blocking thread then held the tokio runtime's drop forever. The flow tests now disarm their arms on drop (`Disarming`), and the mutation harness bounds each run and kills its process tree.
 
@@ -397,3 +397,149 @@ The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The f
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged; the binary's control hooks and `spawn_initial_archive_base` are `#[doc(hidden)]`).
 - `python tests/graph_build_boundary.py` (in a detached worktree at `7240cc75`): OK, 10 tests. `ha-fault-barriers` stays test-only (D-S8-1).
 - The same checks passed at `01930594`, with HA `2fe62062`: Windows full lib 3209 and Linux 3265, CLI 30 and 6, `graph_build_boundary` 10 in a detached worktree.
+
+## D7 control command (owner-applied snippet)
+
+Coordinator, 2026-12-02: there is no live owner of `barrier/control*.rs`, so a pool worker applies this snippet as its brief; S2 does not implement it. The text below is S2d's snippet verbatim, with only its heading levels changed to fit this record. The coordinator folds in S2d's finding on the Linux `os error 11` flake in `control_tests`.
+
+Decision 22(b), built on the S2 seam `crate::server::cloud_backup::inject` (S2d commit, see the report). The seam already:
+- registers the attempt's restore (nonce, staging directory) **before** `announce_attempt`, so the command can be sent at the continue gate (F01), and closes it when the restore ends (an unspent injection is removed; later ones are late);
+- `inject::arm_attempt(attempt, phase, occurrence, consumed)` refuses `storage_full_mismatch` (no registered restore of that nonce), `storage_full_late` (restore ended), `storage_full_conflict` (phase already armed) and `storage_full_invalid` (occurrence 0); it affects only writes under that attempt's own staging directory and fails exactly one with a real `io::ErrorKind::StorageFull` through the normal mapping (507 + quarantine at `intent`);
+- calls `consumed` once, outside its own locks, on the restore thread.
+
+Everything below is `#[cfg(feature = "ha-fault-barriers")]`, so an ordinary build (including the crate's own default test build) does not know the op, and `graph_build_boundary`'s release exclusion (D-S8-1) is unchanged.
+
+### control.rs
+
+```rust
+// Command enum: a new variant.
+    /// DD-009 decision 22(b): one real `StorageFull` on this attempt's own
+    /// restore payload writes, in fault-barrier builds only.
+    #[cfg(feature = "ha-fault-barriers")]
+    InjectStorageFull {
+        site: WireSite,
+        phase: StorageFullPhase,
+        occurrence: u64,
+    },
+
+#[cfg(feature = "ha-fault-barriers")]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StorageFullPhase {
+    DownloadWrite,
+    ReplayWrite,
+}
+
+// State: one injection per run.
+    #[cfg(feature = "ha-fault-barriers")]
+    injected: bool,
+
+// Shared::execute: a new arm.
+            #[cfg(feature = "ha-fault-barriers")]
+            Command::InjectStorageFull {
+                site,
+                phase,
+                occurrence,
+            } => {
+                use crate::server::cloud_backup::inject;
+                let site = self.site(site)?;
+                if site.request.is_some() {
+                    return Err(Error::new(
+                        "site_invalid",
+                        "an injection names the attempt site, without a request",
+                    ));
+                }
+                let (name, phase) = match phase {
+                    StorageFullPhase::DownloadWrite => ("download-write", inject::Phase::DownloadWrite),
+                    StorageFullPhase::ReplayWrite => ("replay-write", inject::Phase::ReplayWrite),
+                };
+                let detail = json!({"phase": name, "occurrence": occurrence});
+                {
+                    let mut state = self.state.lock().expect("control state poisoned");
+                    if state.injected {
+                        return Err(Error::new("conflict", "inject-storage-full is one-shot"));
+                    }
+                    let journal = Arc::downgrade(self);
+                    let consumed = detail.clone();
+                    inject::arm_attempt(
+                        &site.attempt,
+                        phase,
+                        *occurrence,
+                        Box::new(move || {
+                            if let Some(shared) = journal.upgrade() {
+                                shared.journal("storage_full_consumed", Some(id), Value::Null, consumed);
+                            }
+                        }),
+                    )
+                    .map_err(|error| {
+                        let code = match error.split_once(": ").map(|(code, _)| code) {
+                            Some("storage_full_mismatch") => "storage_full_mismatch",
+                            Some("storage_full_late") => "storage_full_late",
+                            Some("storage_full_conflict") => "storage_full_conflict",
+                            Some("storage_full_invalid") => "storage_full_invalid",
+                            _ => "storage_full_refused",
+                        };
+                        Error::new(code, error)
+                    })?;
+                    state.injected = true;
+                }
+                // `journal` takes the state lock: journal after releasing it.
+                self.journal("storage_full_armed", Some(id), Value::Null, detail);
+            }
+```
+
+Notes:
+- Authentication is the existing request path (token, run), and `self.site` already refuses a site this server did not announce (`attempt_mismatch`) or before `go`.
+- Lock order: control state, then the seam's locks. The seam never calls back while holding its locks, and the restore thread never holds the control state, so the consumption journal cannot deadlock.
+- The command cannot touch authority, paths, nonce, receipts or fence state: the seam only fails one payload write under that attempt's staging directory.
+- A refused arm leaves `injected` false (the one shot is spent only by an accepted injection); say so if you prefer the opposite.
+
+### control_tests.rs
+
+```rust
+/// D-S8-1 / decision 22(b): an ordinary build does not know the op.
+#[cfg(not(feature = "ha-fault-barriers"))]
+#[test]
+fn ordinary_builds_do_not_know_inject_storage_full() {
+    let (control, site) = fixture();
+    activate(&control, &site);
+    let error = request(
+        &control,
+        json!({"op":"inject-storage-full","site":wire(&site),
+            "phase":"replay-write","occurrence":1}),
+    )
+    .unwrap_err();
+    assert!(error.contains("unknown variant"), "{error}");
+}
+
+/// Decision 22(b): attempt-scoped, one-shot, refusing mismatched, late,
+/// invalid and duplicate injections; the armed write fails once with a real
+/// StorageFull and the consumption is reported.
+#[cfg(feature = "ha-fault-barriers")]
+#[test]
+fn inject_storage_full_is_one_shot_and_attempt_scoped() {
+    use crate::server::cloud_backup::inject::{self, Phase};
+    let (control, site) = fixture();
+    activate(&control, &site);
+    let op = |phase: &str, occurrence: u64| {
+        json!({"op":"inject-storage-full","site":wire(&site),"phase":phase,"occurrence":occurrence})
+    };
+    // Not registered yet: mismatch.
+    assert!(request(&control, op("replay-write", 1)).unwrap_err().contains("storage_full_mismatch"));
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("download");
+    inject::register(&site.attempt, &staged).unwrap();
+    assert!(request(&control, op("replay-write", 0)).unwrap_err().contains("storage_full_invalid"));
+    request(&control, op("replay-write", 1)).unwrap();
+    assert!(request(&control, op("download-write", 1)).unwrap_err().contains("conflict"), "one-shot");
+    let full = inject::write(&staged.join("database.vlite"), Phase::ReplayWrite).unwrap_err();
+    assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+    inject::write(&staged.join("database.vlite"), Phase::ReplayWrite).unwrap();
+    assert_eq!(inject::close(&site.attempt), 0);
+    // A request-scoped site and an unannounced attempt are refused as well
+    // (site_invalid, attempt_mismatch). A late arm after close needs a fresh
+    // control (the op is one-shot); the seam's own test pins storage_full_late.
+}
+```
+
+The fixture's attempt nonce must be unique among the crate's tests: the seam's registry is process-global and an attempt registers once.
