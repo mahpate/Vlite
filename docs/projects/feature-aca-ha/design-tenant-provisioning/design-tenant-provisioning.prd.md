@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-27, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-28, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2823,7 +2823,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (c) Approved: bootstrap B1.
     - The seed comes first. `authority seed-publish` (one-shot, non-serving, bound to the seed receipt) creates the marked record from the seed's lineage, passes `check_write_enable`, makes one claim, publishes the E=1 head and writes a receipt.
     - A bootstrap transfer then moves it to E=2, and a disposable-v1 writer restores and claims.
-    - A headless transfer, after a claim with no head, seals and releases at T.
+    - A headless transfer, after a claim with no head, seals and releases at T. Decision 28 below records how it completes (`TerminalOutcome::Transferred`).
     - B2 (init with a base), B0 and B3 are rejected.
     - The amendments to 20(a) and 20(h) are recorded in those clauses above.
   - (d) Approved: never-activated targets use `route_receipt_digest = SHA-256("vlite.not-activated/1\n" || seed receipt digest)`.
@@ -2871,7 +2871,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (l) Safety over availability: Pending persists with the slot held, and success is never sealed on an unknown read.
   - (m) Slices:
     - A (core + records): pool now, plan `aa7beda5`.
-    - B (cleanup boundary): the S3 child, as slice (g) after (d).
+    - B (cleanup boundary): the S3 child, as slice (g) after (d). Split into B1 and B2 by the decision 24 addendum below.
     - C (S2c inventory/process/capacity bridge): the S2 session, after S2c.
     - D (reader closure): the pool, after A, together with CR-S4-1.
     - E (S5 production suffix, Pending journal, sealing): the S5 child, after decision 23 and L1.
@@ -2927,6 +2927,28 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (c) Boundary: DD-009 v1 tenants are not memory tenants. This is the Q4 fallback ("0 and still checked").
     - Lifting it needs option (A): read the bindings before the claim, install them at the claim, and give `disposable-v1` no reload source. That is a recorded follow-up outside HA delivery, with its own red-first tests.
     - Readers get no new refusal. K1b's check that the reader Service generation equals the first-head and route value covers them.
+- **Decision 28 (2026-12-02, headless transfer completion; source: S5's L1 finding, S5 head `c310caac`):**
+  - Finding: a headless transfer of a managed tenant that was never activated (no route) cannot seal with an existing `TerminalOutcome`:
+    - `Succeeded` needs a slot control-state receipt describing a published route (`control_state.rs` ~1773 and ~1116-1124);
+    - `Cancelled` is barred past T by decision 13;
+    - `Retired` is Retire-only;
+    - not releasing deadlocks B1 recovery (decision 23(c)).
+  - Ruling: one new variant, `TerminalOutcome::Transferred{transfer_receipt}`.
+    - (a) `release_lifecycle` admits it only for an uncancelled Transfer slot of an unrouted tenant with no slot control-state receipt. `transfer_receipt` equals the SHA-256 of the exact sealed `TransferPrepared` bytes for the slot's operation and lifecycle generation, re-read at release.
+    - (b) Admin maps it to the existing phase "succeeded". There is no new rendered phase, dashboard edit, tour recapture, or OpenAPI/REG-008 change.
+    - (c) Older binaries refuse the record (fail closed). Compatibility note: every control-state reader is upgraded before any managed lifecycle record exists, the same as `writer_profiles`.
+    - (d) Its red-first tests and six mutants are listed in S5's doc ([S5 prefix plan](dd009-s5-prefix.md), owned by S5 on `mahpate-ha-s5-prefix`; the pushed head `c310caac` does not list them yet).
+    - (e) Activated transfers (slice E) seal `Succeeded{receipt}` with the E+1 route receipt. Decision 13 is unchanged.
+  - This amends the earlier "no new `TerminalOutcome`" (the 23(a) addendum in S5's doc, line 1482 at `c310caac`); "no new rendered phase" stands.
+  - Rejected: a route-less receipt in the slot, because it breaks the receipt-means-published-route invariant.
+- **Decision 24 addendum (2026-12-02, S6 slice B ruling; S3 (g)):** slice B lands in two parts.
+  - B1 (now): the collection guards and the explicit disposable refusal, per the slice scheduling paragraph of the [S6 wiring plan](dd009-s6-wiring.md) (line 227).
+    - An unreadable or invalid authority refuses `Sets::collect` before `catalog()`. This is a legacy-visible change: the old partial janitor pass on an unreadable authority is gone.
+    - A missing or unmarked authority lists `{prefix}writer-attempts/` (one result). Any object there (managed history) refuses 409 `cloud_backup_collection_disabled`, and a List error refuses. This implements the plan's no-downgrade rule (line 240).
+    - Legacy outputs and effects stay golden-identical.
+    - Residual, under the plan's trust boundary (line 125): an authority deleted or replaced before the first `claim.json` exists.
+  - B2 (after S2's slice C capacity API, before S6 slice E): the retained attempt-owned snapshot spool, the upload/work-registry hooks, the metadata-only plan/fetch permits, and their mutants.
+  - Also: S3's new `Runtime::open_attempt` must build the disposable runtime. That is a CR for S2d.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
@@ -2943,6 +2965,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **Runbook codes.**
   - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
   - `route_epoch_regression` (`control_state.rs:811`, raised from `update_guarded` and `apply`): `docs/HA-ACA.md`, control-state verify, with the dashboard hint and the OpenAPI 409. It is a directory code, not a failover code, so it is not in helper item 7.
+  - `cloud_backup_collection_disabled` (409; lands with S6 slice B1, the S3 child; not yet in code or `docs/HA-ACA.md`): collection on a missing or unmarked authority refuses when `{prefix}writer-attempts/` holds any object (managed history), and a List error there also refuses. Legacy-visible change with B1: an unreadable or invalid authority refuses `Sets::collect` before `catalog()`, so the old partial janitor pass no longer runs. See the decision 24 addendum.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 
