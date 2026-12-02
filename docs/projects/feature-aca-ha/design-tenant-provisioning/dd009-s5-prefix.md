@@ -423,6 +423,102 @@
 
 - **What this does not do.** It classifies nothing in production: until CR-S5-1, `NoManagedTargets` admits every target exactly as before. It does not cover the other legacy mutation paths in PRD §3.3 item 7 (directory replacement, admin deletion); those are integrator-owned. A managed target's failover goes only through the lifecycle coordinator (below), which uses the phase-two driver and the G2 owner grant, never `transfer`.
 
+## G4/T7: an old transfer is settled as history, never erased or re-granted
+
+- **Finding (gap report G4).** F2 makes `reconcile` re-read the reservation claim first, so a superseded operation gets `Stale` before its authority is read. That is right for current permission, but it left no way to settle what the old operation's T did. The frozen contract requires one: "An old operation whose authority CAS won before step 3 is ordered before the new reservation and is reconciled, never erased."
+- **Decision.** A read-only `Driver::history(id) -> Result<TransferHistory, Error>`. It checks no claim, owner or proof and writes nothing, so it still answers for a superseded operation. It returns the new `TransferHistory`, never a `Status`, so nothing it returns is a dispatch, start or admission ticket, and `reconcile` is unchanged (still `Stale` for superseded work). The classification:
+  - `NotDispatched`: the journal never reached `Reconciling` (`Accepted`, `Reserved`, `ReportReady`, `Acknowledged`, `TransferPending`, `Cancelled`). Dispatch persists `Reconciling` before its CAS, so this operation never issued T.
+  - `Landed`: a sealed `TransferPrepared` receipt, or, in `Reconciling`, the authority record equals this operation's exact candidate under an ETag other than the expected one. The candidate's revision digests the operation, reservation, expected ETag and report, so no other operation writes that record.
+  - `Lost`: in `Reconciling`, the authority is still at E, but not under the expected ETag. The CAS's version is retired and E only rises, so T did not land and never can.
+  - `Overtaken`: in `Reconciling`, the authority has moved past E without being the candidate (a later transfer, or a writer claim on top of this T). T can no longer land, but whether it landed first cannot be read from the current authority.
+  - Refusals: an unchanged authority (expected record and ETag) stays `Indeterminate`, because a CAS in flight could still land; a different installation, scope or lineage is `Binding`; an empty ETag, a same-ETag record mismatch or an epoch below E is `Invalid`; read errors propagate.
+- **Patch (`src/server/failover_phase_two.rs`; doc comments abbreviated).**
+
+  ```diff
+  +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  +enum TransferHistory {
+  +    NotDispatched,
+  +    Landed,
+  +    Lost,
+  +    Overtaken,
+  +}
+  @@ impl<A: OfflineAdapter> Driver<'_, A>
+  +    fn history(&mut self, id: &str) -> Result<TransferHistory, Error> {
+  +        let current = self.load(id)?;
+  +        let Some(execution) = current.record.execution.as_ref() else {
+  +            return match current.record.status.phase {
+  +                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
+  +                _ => Err(Error::Invalid),
+  +            };
+  +        };
+  +        match current.record.status.phase {
+  +            OperationPhase::TransferPrepared => return Ok(TransferHistory::Landed),
+  +            OperationPhase::Reconciling => {}
+  +            OperationPhase::Reserved
+  +            | OperationPhase::ReportReady
+  +            | OperationPhase::Acknowledged
+  +            | OperationPhase::TransferPending
+  +            | OperationPhase::Cancelled => return Ok(TransferHistory::NotDispatched),
+  +            _ => return Err(Error::Invalid),
+  +        }
+  +        let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+  +        let candidate = execution.candidate.as_ref().ok_or(Error::Invalid)?;
+  +        let observed = self
+  +            .adapter
+  +            .authority(&current.record.intent.intent.target)?;
+  +        let (now, before) = (&observed.record, &expected.record);
+  +        if now.installation_id != before.installation_id
+  +            || now.scope_id != before.scope_id
+  +            || now.lineage != before.lineage
+  +        {
+  +            return Err(Error::Binding);
+  +        }
+  +        if observed.etag.is_empty() {
+  +            return Err(Error::Invalid);
+  +        }
+  +        if observed.etag == expected.etag {
+  +            // Not retired: a CAS in flight on this version could still land.
+  +            return Err(if observed == *expected {
+  +                Error::Indeterminate
+  +            } else {
+  +                Error::Invalid
+  +            });
+  +        }
+  +        if now == candidate {
+  +            return Ok(TransferHistory::Landed);
+  +        }
+  +        match now.epoch.cmp(&before.epoch) {
+  +            std::cmp::Ordering::Equal => Ok(TransferHistory::Lost),
+  +            std::cmp::Ordering::Greater => Ok(TransferHistory::Overtaken),
+  +            std::cmp::Ordering::Less => Err(Error::Invalid),
+  +        }
+  +    }
+  ```
+
+  The module notes gain one sentence: either way the older T is settled read-only by `history`, which writes nothing and mints no ticket.
+- **Scaffold for the red stage.** `history` first existed with the same signature and body `Err(Error::Stale)`: before G4 the only settlement path was `reconcile`, which refuses a superseded operation.
+- **Tests (`failover_phase_two_tests.rs`).** New helpers: `successor` (the same target one lifecycle generation later: reservation generation 9, owner `attempt-b`), `objects` (every object with its bytes and version) and `settled_as_history` (`history` returns the expected value; `reconcile` stays `Stale`; neither writes nor dispatches).
+  - `phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer` (T7). Side 1: the newer claim and barrier land just before the old CAS, which loses. The old dispatch returns `Stale` after exactly one CAS attempt, the journal stays `Reconciling`, the history is `Lost`, and the authority record is the initial one. Side 2, sealed and unsealed (the old reconcile loses its exclusion proof after the CAS landed): the old CAS lands first, then the newer reservation and its report. The history is `Landed`, the newer report's expected record is the old candidate (E + 1, `Recovering`, the old head frozen as `archived`), and there was one CAS in total: no rollback and no redispatch.
+  - `phase_two_history_never_guesses_an_old_transfer`. A superseded `TransferPending` operation, and a cancelled one, settle `NotDispatched` with no write and no CAS. An uncertain CAS whose version is not retired stays `Indeterminate`; once a newer barrier retires it, it is `Lost`. A landed T that a writer then claimed is `Overtaken`.
+  - Selector: `cargo test --locked --features server --lib -- phase_two_barrier_orders_both_sides phase_two_history_never_guesses`.
+- **Red (scaffold).** `test result: FAILED. 0 passed; 2 failed`. T7: `left: Err(Stale)`, `right: Ok(Lost)` at side 1's settlement, after its setup assertions passed (dispatch `Stale`, one CAS, journal `Reconciling`). The other test: `left: Err(Stale)`, `right: Ok(NotDispatched)`.
+- **Green.** Mutation selector: 176 passed, 0 failed.
+- **Mutations** (mutation selector, 176 tests).
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | M-G4s | The red scaffold: `if true { return Err(Error::Stale); }` at the top of `history` | 174 passed, 2 failed | `phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer`, `phase_two_history_never_guesses_an_old_transfer` |
+  | M-G4a | `history` gated on the current claim: `self.check_claim(&execution.reservation)?;` before its phase match | 174 passed, 2 failed | both |
+  | M-G4b | An unretired version settles `Lost`: the `Indeterminate`/`Invalid` return replaced by `return Ok(TransferHistory::Lost);` | 175 passed, 1 failed | `phase_two_history_never_guesses_an_old_transfer` |
+  | M-G4c | Overtaken counts as landed: `Greater => Ok(TransferHistory::Landed)` | 175 passed, 1 failed | `phase_two_history_never_guesses_an_old_transfer` |
+  | M-G4d | Landing inferred from the epoch: `if now.epoch == candidate.epoch {` | 175 passed, 1 failed | `phase_two_history_never_guesses_an_old_transfer` |
+  | M-G4e | `history` writes: `self.adapter.retire_authority(..)?;` before returning `Landed` | First run: 176 passed, 0 failed (survived: `objects` compared bytes only, and a barrier rewrites the same bytes). `objects` now records each object's version too. Re-run: 175 passed, 1 failed | `phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer` ("history or reconcile wrote") |
+  | M-G4f | A journaled dispatch counts as landed: `TransferPrepared \| Reconciling => return Ok(TransferHistory::Landed)` | 174 passed, 2 failed | both |
+  | M-G4g | `TransferPending` dropped from `NotDispatched` (falls to `Invalid`) | 175 passed, 1 failed | `phase_two_history_never_guesses_an_old_transfer` |
+  | M-G4h | F2 weakened: `reconcile` no longer re-reads the claim | 171 passed, 5 failed | both new tests, `phase_two_every_acting_transition_rechecks_the_reservation_claim`, `phase_two_reconciling_checks_the_claim_before_reading_authority`, `phase_two_terminal_reconcile_rechecks_the_reservation_claim` |
+
+- **What this does not do.** `history` seals nothing, so a superseded `Reconciling` journal stays `Reconciling`; the settlement is the returned value. `Overtaken` stays ambiguous by design. A later operation's own journal (its expected record equal to the old candidate, as in side 2) is evidence the lifecycle can combine, but `history` reads one journal and the current authority only. No production caller exists; the lifecycle coordinator below uses it for superseded operations.
+
 ## Change requests for the integrator
 
 These need files outside this slice's write scope, so they are proposed rather than made.

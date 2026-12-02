@@ -1765,3 +1765,191 @@ fn phase_two_caller_diagnostics_never_enter_the_report() {
     );
     assert_eq!(world.memory.raw(&name).unwrap(), journal);
 }
+
+/// A successor failover of the same target one lifecycle generation later:
+/// reservation generation 9, owner `attempt-b`.
+fn successor(world: &World) -> (AcceptedOperation, RecordingAdapter) {
+    let mut intent = world.accepted.intent.intent.clone();
+    intent.target.lifecycle_generation = 8u64.into();
+    let accepted = world.journal.accept("operator", "key-b", &intent).unwrap();
+    let mut adapter = world.adapter();
+    adapter.target = intent.target.clone();
+    adapter.reservation = Reservation {
+        operation_id: accepted.intent.operation_id.clone(),
+        owner: "attempt-b".into(),
+        tenant: "tenant-a".into(),
+        generation: 9,
+        target: intent.target,
+    };
+    (accepted, adapter)
+}
+
+/// Every object in the store with its version, to prove a read wrote
+/// nothing: a barrier rewrites the same bytes and changes only the version.
+fn objects(world: &World) -> Vec<(String, Vec<u8>, String)> {
+    let names = world.memory.names();
+    names
+        .into_iter()
+        .map(|name| {
+            let blob = world.memory.get(&name, u64::MAX).unwrap();
+            (name, blob.bytes, blob.etag)
+        })
+        .collect()
+}
+
+/// The old operation is superseded: its history settles read-only and the
+/// current-permission path keeps refusing. Neither writes anything or
+/// issues another CAS.
+fn settled_as_history(world: &World, history: Result<TransferHistory, Error>) {
+    let before = objects(world);
+    let dispatches = world.count();
+    assert_eq!(world.driver().history(world.id()), history);
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Stale)
+    );
+    assert_eq!(objects(world), before, "history or reconcile wrote");
+    assert_eq!(world.count(), dispatches, "history or reconcile dispatched");
+}
+
+/// DD-009 S5 G4/T7: a newer reservation's barrier orders an old transfer T
+/// on one side or the other, and the old operation's T is settled as
+/// history either way: never erased, sealed, dispatched again or returned
+/// as a current grant (`reconcile` stays `Stale`, F2). The newer report
+/// reads whatever the authority is after the barrier.
+#[test]
+fn phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer() {
+    // Side 1: the newer claim and barrier land after the old dispatch's
+    // checks, just before its CAS, which then loses.
+    let world = World::new();
+    world.pending();
+    let (newer, adapter) = successor(&world);
+    let memory = world.memory.clone();
+    let accepted = newer.clone();
+    world
+        .memory
+        .hook(Op::Put, "authority/authority.json", move || {
+            let journal = OperationJournal::new(memory, "control/").unwrap();
+            Driver::recording(&journal, adapter)
+                .reserve(&accepted, "attempt-b")
+                .unwrap();
+        });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    settled_as_history(&world, Ok(TransferHistory::Lost));
+    assert_eq!(
+        world.adapter().store().read().unwrap().record,
+        world.initial
+    );
+
+    // Side 2: the old CAS lands first, then the newer reservation. Sealed
+    // and unsealed (the old reconcile lost its exclusion proof) alike.
+    for sealed in [true, false] {
+        let world = World::new();
+        world.pending();
+        let mut old = world.adapter();
+        if !sealed {
+            old.lose_proof_at = Some(3);
+        }
+        let dispatched = Driver::recording(&world.journal, old).dispatch(world.id(), OWNER, 5);
+        assert_eq!(
+            dispatched.map(|status| status.phase),
+            if sealed {
+                Ok(OperationPhase::TransferPrepared)
+            } else {
+                Err(Error::MissingProof)
+            }
+        );
+        let retained = world.driver().load(world.id()).unwrap().record;
+        let candidate = retained.execution.unwrap().candidate.unwrap();
+        assert_eq!(world.adapter().store().read().unwrap().record, candidate);
+        let (newer, adapter) = successor(&world);
+        let mut driver = Driver::recording(&world.journal, adapter);
+        driver.reserve(&newer, "attempt-b").unwrap();
+        driver
+            .publish_report(&newer.intent.operation_id, "attempt-b", 2)
+            .unwrap();
+        settled_as_history(&world, Ok(TransferHistory::Landed));
+        // The newer report reads E+1 with the old head frozen as its base;
+        // nothing was rolled back.
+        let execution = driver
+            .load(&newer.intent.operation_id)
+            .unwrap()
+            .record
+            .execution
+            .unwrap();
+        let expected = execution.expected.unwrap();
+        assert_eq!(expected.record, candidate, "sealed: {sealed}");
+        let report = execution.report.unwrap();
+        assert_eq!(report.epoch, world.initial.epoch + 1);
+        assert_eq!(report.phase, Phase::Recovering);
+        assert_eq!(report.archived, world.initial.head);
+        assert_eq!(world.count(), 1);
+    }
+}
+
+/// DD-009 S5 G4: the other histories. An operation that never dispatched
+/// (still `TransferPending`, or cancelled) settles `NotDispatched`. An
+/// uncertain CAS whose version is not yet retired stays `Indeterminate`
+/// until a barrier makes it `Lost`. A landed T that the authority then moved
+/// past is `Overtaken`, never `Landed` or `Lost`.
+#[test]
+fn phase_two_history_never_guesses_an_old_transfer() {
+    let supersede = |world: &World| {
+        let (newer, adapter) = successor(world);
+        Driver::recording(&world.journal, adapter)
+            .reserve(&newer, "attempt-b")
+            .unwrap();
+    };
+    for cancelled in [false, true] {
+        let world = World::new();
+        let pending = world.pending();
+        if cancelled {
+            world
+                .driver()
+                .cancel(world.id(), OWNER, pending.operation_generation.0)
+                .unwrap();
+        }
+        supersede(&world);
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().history(world.id()),
+            Ok(TransferHistory::NotDispatched)
+        );
+        assert_eq!(objects(&world), before);
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(
+        world.driver().history(world.id()),
+        Err(Error::Indeterminate)
+    );
+    supersede(&world);
+    settled_as_history(&world, Ok(TransferHistory::Lost));
+
+    let world = World::new();
+    world.pending();
+    let mut old = world.adapter();
+    old.lose_proof_at = Some(3);
+    Driver::recording(&world.journal, old)
+        .dispatch(world.id(), OWNER, 5)
+        .unwrap_err();
+    supersede(&world);
+    let store = world.adapter().store();
+    let landed = store.read().unwrap();
+    store.claim(&landed, NOW).unwrap();
+    settled_as_history(&world, Ok(TransferHistory::Overtaken));
+}
