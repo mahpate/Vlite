@@ -17,7 +17,7 @@ use crate::server::{
     failover::{FailoverAck, NoManagedTargets, Profile, ProfileUnavailable},
     tenant_provisioning::{
         ActuatorStopped, Binding, Deployments, NonFenceEvidence, Operations,
-        guard::{OwnerTransfer, State},
+        guard::{OwnerTransfer, Refusal, State},
     },
     tenants,
 };
@@ -1995,4 +1995,205 @@ fn dd009_the_production_adapter_maps_each_store_outcome() {
     memory.fault(Op::Put, "authority.json", Fault::After, 0, 1);
     assert_eq!(adapter.compare_exchange(&target, &retired, &good), Ok(()));
     assert_eq!(adapter.authority(&target).unwrap().record, good);
+}
+
+/// A managed target's operation driven over the production adapter to a
+/// sealed T: the lab, the operation's step-1 ownership, its driver, and
+/// the sealed status.
+fn transferred_lab() -> (Lab, Owned, Status) {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let done = {
+        let mut driver = lab.production(&owned);
+        let pending = drive(&lab, &mut driver, Step::Dispatch);
+        driver
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .unwrap()
+    };
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    (lab, owned, done)
+}
+
+/// DD-009 decision 23(a): the guard handoff ends the entry point. Before
+/// it, no writer may claim (the guard is `Held`). It moves the guard to
+/// `WriteEnabled` by this operation, so the successor's claim at E+1
+/// passes, while every other transfer still refuses and so does this
+/// operation's own transfer grant: T never runs again. The slot, the
+/// reservation and custody of the guard stay held. Through the custody
+/// grant the receipt still reads back, a retried handoff writes nothing,
+/// and the suffix is reached.
+#[test]
+fn dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody() {
+    struct Counted(usize);
+    impl Suffix for Counted {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let (lab, owned, done) = transferred_lab();
+    let landed = authority(&lab);
+    assert_eq!(
+        lab.guards().check_write_enable(),
+        Err(Refusal::WriteDisabled),
+        "a claim before the handoff"
+    );
+    let mut driver = lab.production(&owned);
+    let receipt = driver.hand_over(lab.id()).unwrap();
+    assert_eq!(receipt.record(), &landed.record);
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, LIFECYCLE.into())));
+    assert_eq!(lab.guards().check_write_enable(), Ok(()), "the successor");
+    assert_eq!(lab.guards().check_transfer(), Err(Refusal::Reserved));
+    assert_eq!(
+        lab.guards()
+            .check_owner_transfer(
+                &lab.operations(),
+                &OwnerTransfer {
+                    target: PREFIX,
+                    tenant: TENANT,
+                    operation_id: LIFECYCLE,
+                    fence: owned.fence(),
+                },
+            )
+            .map_err(|error| error.code),
+        Err("lifecycle_transfer_write_enabled"),
+        "this operation's own transfer"
+    );
+    assert_eq!(lab.slots.get().unwrap().unwrap().operation_id, LIFECYCLE);
+    assert!(!lab.unreserved());
+    let version = lab.guards().version().unwrap();
+    assert_eq!(driver.transferred(lab.id()).unwrap(), receipt);
+    assert_eq!(driver.hand_over(lab.id()).unwrap(), receipt);
+    assert_eq!(lab.guards().version().unwrap(), version, "a retry wrote");
+    let mut suffix = Counted(0);
+    driver.after_transfer(lab.id(), &mut suffix).unwrap();
+    assert_eq!(suffix.0, 1);
+    assert_eq!(
+        driver.dispatch(lab.id(), LIFECYCLE, done.operation_generation.0),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(authority(&lab), landed, "one T");
+}
+
+/// DD-009 decision 23(a): a handoff that fails leaves the guard `Held`, so
+/// no writer claims (fail closed), and a retry hands over. A write whose
+/// outcome is unknown but landed is reported, and the retry finds it.
+#[test]
+fn dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims() {
+    for (fault, code, landed) in [
+        (Fault::Refuse, "lifecycle_guard_unavailable", false),
+        (Fault::Before, "lifecycle_guard_indeterminate", false),
+        (Fault::After, "lifecycle_guard_indeterminate", true),
+    ] {
+        let (lab, owned, _) = transferred_lab();
+        let mut driver = lab.production(&owned);
+        lab.world
+            .memory
+            .fault(Op::Put, "lifecycle-guard.json", fault, 0, 1);
+        assert_eq!(
+            driver.hand_over(lab.id()).map(drop),
+            Err(Error::Lifecycle(code)),
+            "{fault:?}"
+        );
+        let state = if landed {
+            State::WriteEnabled
+        } else {
+            State::Held
+        };
+        assert_eq!(lab.guard(), Some((state, LIFECYCLE.into())), "{fault:?}");
+        assert_eq!(
+            lab.guards().check_write_enable().is_ok(),
+            landed,
+            "{fault:?}"
+        );
+        driver.hand_over(lab.id()).unwrap();
+        assert_eq!(
+            lab.guard(),
+            Some((State::WriteEnabled, LIFECYCLE.into())),
+            "{fault:?}"
+        );
+    }
+}
+
+/// DD-009 decision 23(a): the handoff is new work. It needs the lifecycle
+/// owner (the slot, the fence and the guard) and no requested
+/// cancellation. A refusal writes nothing, so the guard stays as it was.
+#[test]
+fn dd009_the_handoff_needs_its_owner_and_no_cancellation_request() {
+    type Tamper = fn(&Lab);
+    let tampers: [(&str, Tamper, &str); 4] = [
+        (
+            "slot released",
+            |lab| lab.slots.set(Ok(None)),
+            "lifecycle_slot_not_held",
+        ),
+        (
+            "cancellation requested",
+            |lab| lab.slots.edit(|slot| slot.cancellation_requested = true),
+            "lifecycle_cancellation_requested",
+        ),
+        (
+            "taken over by another attempt",
+            |lab| {
+                let stopped = ActuatorStopped::proven_for_test(OWNER, 1);
+                lab.operations()
+                    .claim(LIFECYCLE, ATTEMPT_B, Some(&stopped))
+                    .unwrap();
+            },
+            "actuator_fence_stale",
+        ),
+        (
+            "guard released",
+            |lab| {
+                lab.guards().release(TENANT, LIFECYCLE).unwrap();
+            },
+            "operation_terminal",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, tamper, code) in tampers {
+        let (lab, owned, _) = transferred_lab();
+        tamper(&lab);
+        let before = objects(&lab.world);
+        let got = lab.production(&owned).hand_over(lab.id()).map(drop);
+        if got != Err(Error::Lifecycle(code)) {
+            wrong.push(format!("{case}: got {got:?}"));
+        }
+        if objects(&lab.world) != before {
+            wrong.push(format!("{case}: a refused handoff wrote"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// DD-009 decision 23(a): writes are never enabled before T, and T never
+/// runs once they are. A handoff before T finds no sealed receipt and
+/// writes nothing. A guard write-enabled before T (by its holder, out of
+/// order) makes the dispatch refuse before anything is journaled, and
+/// nothing lands.
+#[test]
+fn dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are() {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let mut driver = lab.production(&owned);
+    let pending = drive(&lab, &mut driver, Step::Dispatch);
+    let before = objects(&lab.world);
+    assert_eq!(
+        driver.hand_over(lab.id()).map(drop),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(objects(&lab.world), before, "a handoff before T wrote");
+    assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
+    lab.guards().enable_writes(TENANT, LIFECYCLE).unwrap();
+    let unchanged = authority(&lab);
+    assert_eq!(
+        driver
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .map(|status| status.phase),
+        Err(Error::Lifecycle("lifecycle_transfer_write_enabled"))
+    );
+    assert_eq!(authority(&lab), unchanged, "T landed");
+    assert_eq!(lab.world.status(), pending, "the dispatch was journaled");
 }

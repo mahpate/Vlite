@@ -30,7 +30,8 @@
   | `220ac92d` | Decision 23 slice 1 (23(a)): the `transfer` operation kind |
   | `78cd0fe3` | Decision 23 slice 1: its evidence (red, mutants, validation) |
   | `34e18101` | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
-  | (this commit) | REG-008: the served phase enum names `retired` |
+  | `35c7c523` | REG-008: the served phase enum names `retired` |
+  | (this commit) | Decision 23 slice 3 (23(a)): the guard handoff and the custody grant |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
@@ -1863,7 +1864,28 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - Test 4: `another store`, `left: Err(Indeterminate)`, `right: Err(Binding)` (the scaffold read the other target and consumed the armed fault).
   - Test 5: `left: Ok(Reservation { .., tenant: "", .. })`, `right: Err(Ownership)`.
 - **Green.** `-- server::failover server::authority server::auto_failover`: 223 passed, 0 failed (`d23-adapter-green.txt`); 227 with the pins (`d23-adapter-pins.txt`).
-- **Mutants.** Pending: the batch (`mutations-d23-adapter.ps1`, 32 mutants, `-- server::failover server::authority`) runs at this commit; its table follows in the next commit.
+- **Mutants.** 32, all killed. The batch (`mutations-d23-adapter.ps1`) ran at `34e18101` with `-- server::failover server::authority` (192 tests); every file was restored byte-exact (SHA-256 checked).
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | TE1 | `transfer_exact` skips the successor check | `transfer_exact_writes_only_the_exact_successor`, `dd009_the_production_adapter_maps_each_store_outcome` |
+  | TE2-TE9 | the successor takes the candidate's E, base, writer, claim time, installation, scope, lineage or profile (one each) | `transfer_exact_writes_only_the_exact_successor` (TE2 also `dd009_the_production_adapter_maps_each_store_outcome`) |
+  | TE10 | an unknown write outcome that read back other bytes counts as landed | the same two |
+  | AA1, AA2 | the adapter's target check drops the store ID, or the prefix | `dd009_the_production_adapter_acts_only_on_its_store_and_prefix` |
+  | AA3-AA5 | the read, the barrier or the CAS skips the target check | the same |
+  | AA6 | the adapter alone reserves | `dd009_the_production_adapter_alone_never_reserves_owns_or_guards` |
+  | AA7, AA8 | the adapter alone passes the guard check, or the owner check | the same |
+  | AA9-AA13 | a missing record read as `Indeterminate`; an invalid one as `Indeterminate`; a barrier of a missing record as done; a lost CAS as `Indeterminate`; a non-successor CAS as `Indeterminate` | `dd009_the_production_adapter_maps_each_store_outcome` |
+  | P1 | `ManagedEvidence` minted without the marker | 10 tests, among them `dd009_only_a_managed_observation_takes_the_managed_step_four`, `dd009_lifecycle_ownership_is_never_a_safety_proof` and `phase_two_requires_each_independent_proof_before_report_or_dispatch` |
+  | P2 | `ManagedEvidence` minted without `report_matches` | `dd009_a_marker_of_another_identity_is_no_managed_evidence` |
+  | P3 | `check_safety` passes no observation (the legacy step 4 for every later step) | `dd009_a_managed_target_transfers_on_its_marker_without_any_arm_proof`, `dd009_a_managed_transfer_settles_under_a_requested_cancellation`, `dd009_only_a_managed_observation_takes_the_managed_step_four`, `dd009_the_managed_step_four_rechecks_the_lifecycle_owner` |
+  | P4 | `publish_report` passes no observation | the same four |
+  | P5 | the managed step 4 skips the lifecycle owner | `dd009_a_managed_transfer_settles_under_a_requested_cancellation`, `dd009_the_managed_step_four_rechecks_the_lifecycle_owner` |
+  | P6 | the managed step 4 never settles (a requested cancellation refuses sealing a landed T) | `dd009_a_managed_transfer_settles_under_a_requested_cancellation` |
+  | P7 | the managed step 4 always settles (a requested cancellation never refuses new work) | `dd009_a_managed_transfer_settles_under_a_requested_cancellation`, `dd009_the_managed_step_four_rechecks_the_lifecycle_owner` |
+  | P8 | `reserve` skips the barrier | `dd009_a_managed_target_transfers_on_its_marker_without_any_arm_proof` and four phase-two barrier tests |
+  | P9 | dispatch runs again after `TransferPrepared` | `dd009_a_managed_target_transfers_on_its_marker_without_any_arm_proof`, `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` |
+  | PO1 | `Profile::of` reads a marked record as legacy | 6 tests, among them `dd009_the_production_classifier_refuses_a_marked_target_before_any_effect` |
 - **Validation.**
   - Full lib: 3199 passed, 0 failed, 10 ignored (`d23-adapter-fulllib.txt`).
   - CR-S5-S2a in both directions, with `--features server,ha-fault-barriers` (the disposable test is in `mod flow`, which compiles on Linux or with that feature): 2 passed (`d23-adapter-s2a.txt`).
@@ -1889,3 +1911,34 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   | PH-S1 | `shown` renders a retired tenant as `succeeded` | `the_served_operation_phases_are_exactly_those_rendered` (the enum then names a phase nothing renders) |
 
 - **Validation.** Full lib: 3200 passed, 0 failed, 10 ignored (`phases-fulllib.txt`). Clippy 1.100: clean (`phases-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py`, `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py`, `tests/dashboard_tours.py site` and `node --test tests/admin_tools.test.cjs`: pass. The node suite scrapes the phase `match` from `admin.rs` to check that the panel's `DEPLOY_PHASES` lists exactly the rendered phases; its pattern now finds that `match` in `shown` (it found it in `render` before), and it still reads the same seven phases.
+
+### Slice 3 (23(a)): the guard handoff and the custody grant
+
+- **Change.**
+  - `tenant_provisioning/guard.rs`: `Guards::check_owner_after_transfer`, the holder's custody grant after its T. It is the transfer grant (`check_owner_transfer`: the exact target, the holding tenant and operation, the fence the operation's journal holds now, and the guard version unchanged across the fence check), except that it also admits the holder's write-enabled guard. Both grants now share one body, `check_owner(.., after_transfer)`; the transfer grant's behaviour is unchanged and still refuses a write-enabled guard (`lifecycle_transfer_write_enabled`).
+  - `failover_lifecycle.rs`:
+    - `Managed::check_after_transfer(settling)`: the live slot, then the custody grant. `Managed::check` keeps the transfer grant, and every step up to and including T keeps using it, so T never runs once writes are enabled.
+    - `transferred` and `after_transfer` use the custody grant, so they still answer after the handoff. `transferred` still settles (a requested cancellation does not refuse it); `after_transfer` is still new work.
+    - `Driver::hand_over(id)`, the last step of the entry point: `transferred` (the receipt read back), then the owner checked again with no cancellation requested (the handoff is new work), then `Guards::enable_writes` (`Held` to `WriteEnabled` by this operation). It returns the receipt. The slot, the reservation and custody stay held and nothing is released. A retry finds the guard write-enabled by this operation and writes nothing.
+  - Like every check, the handoff is point-in-time: a takeover or cancellation request that lands after its last check does not stop its `enable_writes`. After a sealed T, enabling writes is the step any attempt of this operation takes next, so a late write equals the current attempt's (the 23(e) condition (iii)).
+- **Tests.** Written first, against scaffolds (the custody grant was the transfer grant, and `hand_over` only read the receipt).
+  1. `guard::tests::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer`: no guard, held, write-enabled (custody admits it, the transfer grant and the legacy check refuse it, a writer claim passes), another operation, tenant, target or attempt, an unclaimed generation, a retained fence after a takeover, the guard unchanged by the checks, released, and another operation's write-enabled guard.
+  2. `guard::tests::dd009_custody_is_refused_if_the_guard_moves_during_its_fence_check`: held or write-enabled, a release, a release then a successor's hold, or a same-bytes rewrite during the fence check is `lifecycle_guard_conflict`.
+  3. `lifecycle_tests::dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody`: no claim before the handoff; after it the guard is `WriteEnabled` by this operation, a claim passes, `check_transfer` and this operation's own transfer grant refuse, the slot and the reservation stay held, the receipt reads back, a retry writes nothing, the suffix is reached, and T runs once.
+  4. `dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims`: a refused or unknown guard write that did not land leaves the guard `Held` and a claim refused; an unknown write that landed is reported; each retry hands over.
+  5. `dd009_the_handoff_needs_its_owner_and_no_cancellation_request`: the slot released, a cancellation requested, a takeover or the guard released refuse with the lifecycle code and write nothing.
+  6. `dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are`, a pin: a handoff before T is `Indeterminate` and writes nothing; a guard write-enabled before T makes the dispatch refuse `lifecycle_transfer_write_enabled` before anything is journaled, and nothing lands.
+- **Red** (`handoff-red.txt`): 1 passed (the pin), 5 failed.
+  - Test 1: `write enabled: got Err("lifecycle_transfer_write_enabled"), want Ok(())`, and the rows after it the same way.
+  - Test 2: `true release`, `left: "lifecycle_transfer_write_enabled"`, `right: "lifecycle_guard_conflict"`.
+  - Test 3: `left: Some((Held, ..))`, `right: Some((WriteEnabled, ..))`.
+  - Test 4: `Refuse`, `left: Ok(())`, `right: Err(Lifecycle("lifecycle_guard_unavailable"))`.
+  - Test 5: `cancellation requested: got Ok(())`.
+- **Green.** `-- server::failover server::authority server::auto_failover server::tenant_provisioning::guard`: 248 passed, 0 failed (`handoff-green.txt`).
+- **Mutants.** Pending: the batch (`mutations-d23-handoff.ps1`, 14 mutants, `-- server::failover server::tenant_provisioning::guard`) runs at this commit; its table follows in the next commit.
+- **Validation.**
+  - Full lib: 3206 passed, 0 failed, 10 ignored (`handoff-fulllib.txt`).
+  - `tests/server_guard_differential.rs` (`guard.rs` changed): 23 passed, 0 failed (`handoff-differential.txt`).
+  - Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`handoff-clippy.txt`). `cargo fmt --check`: clean.
+- **What this does not do.** Nothing in production calls `hand_over` yet: the verbs slice adds the entry point that runs steps 1-6, then the handoff. Slice E's suffix (steps 7-10) and the seal-then-release are unchanged.
+- **Open question for the verbs slice.** A cancellation requested after T refuses the handoff and the suffix, because both are new work, and decision 13 bars sealing `Cancelled` past T, so such a tenant would keep its slot held. The verbs slice's transfer cancel addresses it: it refuses before it requests anything once the operation's phase-two journal shows a dispatch, and only then sets the flag and reads that journal again (the linearizable check).
