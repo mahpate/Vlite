@@ -510,5 +510,6 @@ Worker evidence:
   `api_reference`.
 
 Boundary: K1b's `with_reader_apply` binding-generation check remains the
-backstop. Legacy readers and writers are unchanged. CR-S4-1 still needs K2b and
+backstop. Legacy readers and writers are unchanged. CR-S4-1's K2b is accepted
+(on HA with batch 18); HA batch 19 brings the accepted
 K3, and every gate stays NOT PASSED.
