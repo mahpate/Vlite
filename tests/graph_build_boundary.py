@@ -16,7 +16,7 @@ HARNESS = '#[path = "../../../src/property_graph/engine/mod.rs"]'
 SHIPPED_GRAPH_FEATURES = {"mcp-proxy"}
 # Test-only fault points and relaxed test profiles. They are never pinned into
 # artifacts, and no shipped or default feature may enable one.
-TEST_ONLY_FEATURES = {"compaction-test-hooks"}
+TEST_ONLY_FEATURES = {"compaction-test-hooks", "ha-fault-barriers"}
 # Artifact-producing `cargo build --release --bins` commands in each file.
 ARTIFACT_BUILDS = {"Dockerfile": 1, ".github/workflows/release.yml": 2}
 # Artifact-producing vlite-ffi builds (C library, wheels, Node packages) per file.
