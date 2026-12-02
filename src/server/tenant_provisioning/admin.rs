@@ -504,6 +504,8 @@ struct Standing {
     activated: bool,
     withdrawn: bool,
     release_pending: bool,
+    /// The tenant has a published route.
+    routed: bool,
     /// DD-009 decision 23(a): a transfer's own standing; `None` for every
     /// other kind.
     transfer: Option<TransferStanding>,
@@ -521,19 +523,29 @@ enum TransferStanding {
     Claimed,
     /// T was dispatched and its outcome is not settled.
     Dispatched,
-    /// T landed and is sealed.
+    /// T landed, is sealed, and the operation journal records it; T moved
+    /// a record with a head, so the transfer keeps its slot for its suffix
+    /// (decision 23(f)).
     Landed,
+    /// As `Landed`, but T was headless (the record it moved had no head):
+    /// for an unrouted tenant, `work` ends the transfer (decision 28).
+    LandedHeadless,
+    /// T landed and is sealed, but the attempt that sent it ended before
+    /// recording it in the operation journal (DD-009 decision 28).
+    Unrecorded,
     /// Its records could not be read.
     Unknown,
 }
 
 impl TransferStanding {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Unbound,
         Self::Ready,
         Self::Claimed,
         Self::Dispatched,
         Self::Landed,
+        Self::LandedHeadless,
+        Self::Unrecorded,
         Self::Unknown,
     ];
 
@@ -546,7 +558,13 @@ impl TransferStanding {
         }
         let read = || -> Result<Self, ApiError> {
             Ok(match transfer::stage(ops, intent)? {
-                Stage::Landed { .. } => Self::Landed,
+                Stage::Landed {
+                    receipt, headless, ..
+                } => match (transfer::journaled(intent, journal, &receipt)?, headless) {
+                    (false, _) => Self::Unrecorded,
+                    (true, true) => Self::LandedHeadless,
+                    (true, false) => Self::Landed,
+                },
                 Stage::Dispatched => Self::Dispatched,
                 Stage::Absent | Stage::NotDispatched if journal.attempt.is_some() => Self::Claimed,
                 Stage::Absent | Stage::NotDispatched => match ops.binding(&intent.operation_id)? {
@@ -574,6 +592,15 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
             "retired",
             "none: the route is removed, the apps are stopped and all data is retained",
         ),
+        // DD-009 decision 28: a headless transfer that ended at T.
+        Some(TerminalOutcome::Transferred { .. }) if s.reserved => (
+            "succeeded",
+            "T landed and the transfer is sealed, but its reservation is not released yet: run tenant-deployment work --operation <operation_id> --authority-target-file <file> again to release it (T is not sent again)",
+        ),
+        Some(TerminalOutcome::Transferred { .. }) => (
+            "succeeded",
+            "none: the operation ended; the writer authority moved to its next epoch and the successor writer may claim it",
+        ),
         None if s.activated => (
             "activated",
             "retire the tenant to undo; delivery and release handlers are not available yet",
@@ -581,7 +608,12 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
         None if s.cancelling
             && matches!(
                 s.transfer,
-                Some(TransferStanding::Dispatched | TransferStanding::Landed)
+                Some(
+                    TransferStanding::Dispatched
+                        | TransferStanding::Landed
+                        | TransferStanding::LandedHeadless
+                        | TransferStanding::Unrecorded
+                )
             ) =>
         {
             (
@@ -613,9 +645,26 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
             "reserved",
             "T was dispatched and its outcome is not settled: do not cancel; the transfer stays reserved until it is settled",
         ),
-        None if s.reserved && s.transfer == Some(TransferStanding::Landed) => (
+        None if s.reserved && s.transfer == Some(TransferStanding::LandedHeadless) && !s.routed => {
+            (
+                "reserved",
+                "T landed: run tenant-deployment work --operation <operation_id> --authority-target-file <file> again to end the transfer (seal it and release the reservation); T is not sent again",
+            )
+        }
+        None if s.reserved
+            && matches!(
+                s.transfer,
+                Some(TransferStanding::Landed | TransferStanding::LandedHeadless)
+            ) =>
+        {
+            (
+                "reserved",
+                "T landed: the authority is at the next epoch and the successor writer may claim once writes are enabled; the transfer stays reserved until its remaining steps complete",
+            )
+        }
+        None if s.reserved && s.transfer == Some(TransferStanding::Unrecorded) => (
             "reserved",
-            "T landed: the authority is at the next epoch and the successor writer may claim once writes are enabled; the transfer stays reserved until its remaining steps complete",
+            "T landed, but the work attempt that sent it ended before recording it in this operation's journal, so no work attempt can end the transfer yet: it stays reserved; do not cancel it",
         ),
         None if s.reserved && s.transfer == Some(TransferStanding::Unknown) => (
             "reserved",
@@ -680,6 +729,7 @@ fn render(
             activated,
             withdrawn,
             release_pending,
+            routed: snapshot.record_for(&intent.tenant_id).is_some(),
             transfer,
         },
     );
@@ -1676,8 +1726,16 @@ fn work_with(
         let intent = deployments.ops.load(id).map_err(decorate)?.intent;
         match (intent.kind() == Kind::Transfer, authority) {
             (true, Some(authority)) => {
-                return work_transfer(deployments, log, &intent, authority, attempt, &recovered)
-                    .map_err(decorate);
+                return work_transfer(
+                    deployments,
+                    log,
+                    &intent,
+                    authority,
+                    attempt,
+                    &recovered,
+                    now,
+                )
+                .map_err(decorate);
             }
             (true, None) => return Err(decorate(transfer::cli_only())),
             (false, Some(_)) => return Err(decorate(not_a_transfer())),
@@ -1744,13 +1802,30 @@ fn not_a_transfer() -> ApiError {
     invalid("--authority-target-file applies only to the work of one transfer (--operation)")
 }
 
+/// What one `work` of a transfer left behind once T landed: its phase-two
+/// operation, T's epoch and receipt, whether the operation journal records
+/// T, and whether the transfer ended (DD-009 decision 28).
+struct LandedT {
+    phase_two_id: String,
+    epoch: u64,
+    receipt: String,
+    journaled: bool,
+    ended: bool,
+}
+
 /// DD-009 decision 23(a): `work` on a transfer. One invocation runs the
 /// lifecycle entry point as actuator `attempt` ([`transfer::work`]: steps
 /// 1-6 to T, then the guard handoff), then journals T with its receipt
-/// ([`transfer::record`]; T stands even if that write fails, and
-/// `journal_recorded` says so). The outcome names where T stands after the
-/// attempt, read from the transfer's phase two, and is audited:
-/// `transferred` (T landed and is sealed), `blocked` (T was never
+/// ([`transfer::record`]). Decision 28: a headless transfer (T moved a
+/// record with no head) of a never-routed tenant then ends
+/// ([`transfer::end`]: seals `Transferred`, releases the guard, then the
+/// slot); any other transfer keeps its slot for the suffix (slice E). A
+/// headless transfer whose T landed and is journaled but whose end was
+/// interrupted is ended first, by any attempt, with no claim and no T
+/// ([`transfer::finishable`]). T stands whatever fails after it; anything
+/// left undone keeps the slot held and refuses. The outcome names where T
+/// stands after the attempt, read from the transfer's phase two, and is
+/// audited: `transferred` (T landed and is sealed), `blocked` (T was never
 /// dispatched) or `unknown` (dispatched and unsettled, or unreadable). A
 /// refusal names the operation, the attempt and that outcome.
 fn work_transfer(
@@ -1760,27 +1835,53 @@ fn work_transfer(
     authority: &transfer::Authority,
     attempt: &str,
     recovered: &[Value],
+    now: u64,
 ) -> Result<Value, ApiError> {
     let id = &intent.operation_id;
-    let result = transfer::work(
-        deployments.slots(),
-        &deployments.ops,
-        authority,
-        intent,
-        attempt,
-    );
-    let outcome = match &result {
-        Ok(_) => "transferred",
-        Err(_) => match transfer::stage(&deployments.ops, intent) {
+    let (ops, objects) = (&deployments.ops, &deployments.objects);
+    let mut landed: Option<LandedT> = None;
+    let mut steps = || -> Result<(), ApiError> {
+        match transfer::finishable(ops, objects, intent)? {
+            Some(found) => {
+                landed = Some(LandedT {
+                    phase_two_id: found.phase_two_id().to_owned(),
+                    epoch: found.epoch(),
+                    receipt: found.receipt().to_owned(),
+                    journaled: true,
+                    ended: false,
+                });
+            }
+            None => {
+                let done = transfer::work(deployments.slots(), ops, authority, intent, attempt)?;
+                let t = landed.insert(LandedT {
+                    phase_two_id: done.phase_two_id.clone(),
+                    epoch: done.epoch,
+                    receipt: done.receipt.clone(),
+                    journaled: false,
+                    ended: false,
+                });
+                transfer::record(ops, intent, &done)?;
+                t.journaled = true;
+                if transfer::finishable(ops, objects, intent)?.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        transfer::end(ops, objects, authority, intent, now)?;
+        if let Some(t) = landed.as_mut() {
+            t.ended = true;
+        }
+        Ok(())
+    };
+    let result = steps();
+    let outcome = match &landed {
+        Some(_) => "transferred",
+        None => match transfer::stage(ops, intent) {
             Ok(Stage::Absent | Stage::NotDispatched) => "blocked",
             Ok(Stage::Landed { .. }) => "transferred",
             Ok(Stage::Dispatched) | Err(_) => "unknown",
         },
     };
-    let journaled = result
-        .as_ref()
-        .ok()
-        .map(|done| transfer::record(&deployments.ops, intent, authority, done).is_ok());
     let mut event = json!({
         "event": "tenant_deployment_attempt",
         "actor": CLI_ACTOR,
@@ -1788,46 +1889,55 @@ fn work_transfer(
         "attempt": attempt,
         "outcome": outcome,
     });
-    match &result {
-        Ok(done) => {
-            event["epoch"] = json!(done.epoch);
-            event["receipt_digest"] = json!(done.receipt);
-            event["journal_recorded"] = json!(journaled);
-        }
-        Err(error) => event["code"] = json!(error.code),
+    if let Some(t) = &landed {
+        event["epoch"] = json!(t.epoch);
+        event["receipt_digest"] = json!(t.receipt);
+        event["journal_recorded"] = json!(t.journaled);
+        event["ended"] = json!(t.ended);
+    }
+    if let Err(error) = &result {
+        event["code"] = json!(error.code);
     }
     let recorded = audit_event(log, event);
-    match result {
-        Ok(done) => Ok(json!({
+    match (result, landed) {
+        (Ok(()), Some(t)) => Ok(json!({
             "outcome": outcome,
             "operation_id": id,
             "attempt": attempt,
             "audit_recorded": recorded,
             "transfer": {
-                "phase_two_operation_id": done.phase_two_id,
-                "epoch": done.epoch,
-                "receipt_digest": done.receipt,
-                "journal_recorded": journaled,
+                "phase_two_operation_id": t.phase_two_id,
+                "epoch": t.epoch,
+                "receipt_digest": t.receipt,
+                "journal_recorded": t.journaled,
+                "ended": t.ended,
             },
             // A failed readback must not mask the recorded outcome.
             "operation": view(deployments, intent).ok(),
             "releases_recovered": recovered,
         })),
-        Err(mut error) => {
+        (Ok(()), None) => Err(state_invalid()),
+        (Err(mut error), landed) => {
             let unrecorded = if recorded {
                 ""
             } else {
                 "; the audit event was not recorded"
             };
+            let after = match landed {
+                Some(t) if !t.journaled => {
+                    "; T landed but is not recorded in this operation's journal, so the transfer stays reserved"
+                }
+                Some(_) => "; T landed and is recorded, but the transfer did not end",
+                None => "",
+            };
             error.message = format!(
-                "{}; operation {id}, attempt {attempt}, outcome {outcome}{unrecorded}",
+                "{}{after}; operation {id}, attempt {attempt}, outcome {outcome}{unrecorded}",
                 error.message
             );
             Err(error)
         }
     }
 }
-
 /// Runs one command against open stores (blocking); the CLI's testable core.
 pub(super) fn run(
     deployments: &Deployments,
@@ -2853,7 +2963,7 @@ mod tests {
     /// enum. `shown` is enumerated over every input: no terminal outcome
     /// and one of each (`listed` is exhaustive, so a new outcome does not
     /// compile until it is listed here), with every combination of the
-    /// standing's seven flags, for no transfer and each transfer standing.
+    /// standing's eight flags, for no transfer and each transfer standing.
     #[test]
     fn the_served_operation_phases_are_exactly_those_rendered() {
         let receipt = crate::server::control_state::Receipt {
@@ -2870,11 +2980,15 @@ mod tests {
             Some(TerminalOutcome::Succeeded { receipt }),
             Some(TerminalOutcome::Cancelled),
             Some(TerminalOutcome::Retired),
+            Some(TerminalOutcome::Transferred {
+                transfer_receipt: "e".repeat(64),
+            }),
         ];
         let listed = |outcome: &TerminalOutcome| match outcome {
             TerminalOutcome::Succeeded { .. }
             | TerminalOutcome::Cancelled
-            | TerminalOutcome::Retired => {}
+            | TerminalOutcome::Retired
+            | TerminalOutcome::Transferred { .. } => {}
         };
         outcomes.iter().flatten().for_each(listed);
         let transfers = std::iter::once(None).chain(TransferStanding::ALL.map(Some));
@@ -2882,18 +2996,21 @@ mod tests {
         for transfer in transfers {
             for outcome in &outcomes {
                 for bits in 0..1u8 << 7 {
-                    let flag = |n: u8| bits & (1 << n) != 0;
-                    let standing = Standing {
-                        create: flag(0),
-                        pins_sets: flag(1),
-                        reserved: flag(2),
-                        cancelling: flag(3),
-                        activated: flag(4),
-                        withdrawn: flag(5),
-                        release_pending: flag(6),
-                        transfer,
-                    };
-                    rendered.insert(shown(outcome.as_ref(), standing).0);
+                    for routed in [false, true] {
+                        let flag = |n: u8| bits & (1 << n) != 0;
+                        let standing = Standing {
+                            create: flag(0),
+                            pins_sets: flag(1),
+                            reserved: flag(2),
+                            cancelling: flag(3),
+                            activated: flag(4),
+                            withdrawn: flag(5),
+                            release_pending: flag(6),
+                            routed,
+                            transfer,
+                        };
+                        rendered.insert(shown(outcome.as_ref(), standing).0);
+                    }
                 }
             }
         }

@@ -506,6 +506,17 @@ pub(super) enum TerminalOutcome {
     /// EPIC-004 ITEM-011: a `retire` operation removed the route and
     /// stopped the tenant's apps. Data is always retained.
     Retired,
+    /// DD-009 decision 28: a headless transfer (T moved a record with no
+    /// head) of a never-routed tenant ended once T landed.
+    /// `transfer_receipt` is the SHA-256 of the exact sealed
+    /// `TransferPrepared` bytes of its phase two, read fresh when the
+    /// outcome is sealed and read again when the slot is released. Older
+    /// binaries refuse this record (an unknown variant), which fails
+    /// closed: every control-state reader must be upgraded before any
+    /// managed lifecycle record exists.
+    Transferred {
+        transfer_receipt: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1483,6 +1494,21 @@ impl Operations {
                 {
                     TerminalOutcome::Retired
                 }
+                // DD-009 decision 28: a headless transfer (T moved a record
+                // with no head) of an unrouted tenant ends once T landed,
+                // read from its phase two now (`transfer::landed`). A
+                // routed tenant's transfer, or one with a head, keeps its
+                // slot for the suffix (slice E, decision 23(f)).
+                None if *kind == Kind::Transfer
+                    && snapshot.record_for(&intent.tenant_id).is_none() =>
+                {
+                    match transfer::landed(self, intent)? {
+                        Some(landed) if landed.headless() => TerminalOutcome::Transferred {
+                            transfer_receipt: landed.receipt().to_owned(),
+                        },
+                        _ => return Err(not_terminal()),
+                    }
+                }
                 None => return Err(not_terminal()),
             },
             // EPIC-005: withdrawn before it ever reserved; it never acted.
@@ -1543,6 +1569,9 @@ impl Operations {
 
     /// Seals the terminal record, then releases the lifecycle slot. A
     /// withdrawn operation (EPIC-005) holds none: the slot stays as it is.
+    /// DD-009 decision 28: a `Transferred` release reads T again on every
+    /// compare-and-swap attempt ([`transfer::landed`]), never from the
+    /// seal, and the slot must match it (`release_lifecycle`).
     pub(super) fn release(
         &self,
         objects: &Objects,
@@ -1563,7 +1592,13 @@ impl Operations {
             objects,
             now,
             |snapshot| released(snapshot, &sealed),
-            |current| current.release_lifecycle(&sealed, now),
+            |current| {
+                let landed = match sealed.outcome() {
+                    TerminalOutcome::Transferred { .. } => transfer::landed(self, intent)?,
+                    _ => None,
+                };
+                current.release_lifecycle(&sealed, landed.as_ref(), now)
+            },
         )?;
         Ok(sealed)
     }
@@ -2842,6 +2877,7 @@ pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use transfer::TransferLanded;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {

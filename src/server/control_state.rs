@@ -26,6 +26,7 @@
 // `vlite-server control-state publish|update`.
 use super::authority::WriterProfile;
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
+use super::failover::api::DecimalU64;
 use super::*;
 use serde::Serialize;
 use std::io::Read as _;
@@ -1790,9 +1791,17 @@ impl Snapshot {
     /// ITEM-010: releasing a cancelled operation revokes any candidate it
     /// published that is still live (a state written before cancellation
     /// revoked them), so the released slot leaves none behind.
+    /// DD-009 decision 28(a): a `Transferred` outcome releases only an
+    /// uncancelled transfer's slot of an unrouted tenant that holds no
+    /// receipt, and only with `landed`, the caller's own read of T for this
+    /// release (`TransferLanded`, which only that read makes): the same
+    /// operation, the slot's lifecycle generation, and the transfer receipt
+    /// the terminal sealed. Anything else refuses
+    /// `operation_terminal_conflict`.
     pub(super) fn release_lifecycle(
         &self,
         sealed: &tenant_provisioning::Sealed,
+        landed: Option<&tenant_provisioning::TransferLanded>,
         now: u64,
     ) -> Result<Self, ApiError> {
         let index = self.slot_index(sealed.tenant_id(), sealed.operation_id())?;
@@ -1817,6 +1826,18 @@ impl Snapshot {
                     && !*cancellation_requested
                     && receipt.is_none()
                     && self.record_for(sealed.tenant_id()).is_none()
+            }
+            tenant_provisioning::TerminalOutcome::Transferred { transfer_receipt } => {
+                *kind == OperationKind::Transfer
+                    && !*cancellation_requested
+                    && receipt.is_none()
+                    && self.record_for(sealed.tenant_id()).is_none()
+                    && landed.is_some_and(|landed| {
+                        landed.operation_id() == sealed.operation_id()
+                            && landed.lifecycle_generation()
+                                == DecimalU64::from(self.lifecycle[index].generation)
+                            && landed.receipt() == transfer_receipt
+                    })
             }
         };
         if !matches {

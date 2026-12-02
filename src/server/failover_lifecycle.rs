@@ -755,7 +755,7 @@ pub(in crate::server) fn transfer(run: TransferRun<'_>) -> Result<Transferred, A
         .map_err(refusal)?;
     }
     let receipt = driver.hand_over(&id).map_err(refusal)?;
-    let (_, digest) = sealed(&journal, &id).map_err(refusal)?;
+    let (_, digest, _) = sealed(&journal, &id).map_err(refusal)?;
     Ok(Transferred {
         phase_two_id: id,
         receipt: digest,
@@ -784,9 +784,11 @@ fn acknowledged(
 }
 
 /// Phase-two operation `id`'s sealed `TransferPrepared` record, read back:
-/// T's epoch and the SHA-256 of the record's exact bytes (decision 28's
-/// transfer receipt). Any other record is `Invalid`.
-fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String), Error> {
+/// T's epoch, the SHA-256 of the record's exact bytes (decision 28's
+/// transfer receipt), and whether T was headless: the record it moved, the
+/// one its compare-and-swap was conditioned on, had no head (decision
+/// 23(c)). Any other record is `Invalid`.
+fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String, bool), Error> {
     let name = journal.object_name(id)?;
     let blob = journal
         .store
@@ -797,13 +799,24 @@ fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String), Error> 
         })?;
     let record = decode_record(&blob.bytes)?;
     validate_record(&record, id)?;
-    let epoch = match (&record.status.terminal, &record.execution) {
-        (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => {
-            execution.candidate.as_ref().ok_or(Error::Invalid)?.epoch
-        }
+    let (epoch, headless) = match (&record.status.terminal, &record.execution) {
+        (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => (
+            execution.candidate.as_ref().ok_or(Error::Invalid)?.epoch,
+            execution
+                .expected
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .record
+                .head
+                .is_none(),
+        ),
         _ => return Err(Error::Invalid),
     };
-    Ok((epoch, format!("{:x}", Sha256::digest(&blob.bytes))))
+    Ok((
+        epoch,
+        format!("{:x}", Sha256::digest(&blob.bytes)),
+        headless,
+    ))
 }
 
 /// DD-009 decision 23(a): where a lifecycle transfer's phase two stands,
@@ -816,9 +829,14 @@ pub(in crate::server) enum Stage {
     NotDispatched,
     /// T was dispatched (`Reconciling`) and its outcome is not settled.
     Dispatched,
-    /// T landed and is sealed: the epoch it moved to and the transfer
-    /// receipt (the SHA-256 of the sealed record's exact bytes).
-    Landed { epoch: u64, receipt: String },
+    /// T landed and is sealed: the epoch it moved to, the transfer receipt
+    /// (the SHA-256 of the sealed record's exact bytes), and whether T was
+    /// headless (the record it moved had no head: decision 23(c)).
+    Landed {
+        epoch: u64,
+        receipt: String,
+        headless: bool,
+    },
 }
 
 impl Stage {
@@ -902,8 +920,12 @@ pub(in crate::server) fn stage(
     match reader.history(&id) {
         Ok(TransferHistory::NotDispatched) => Ok(Stage::NotDispatched),
         Ok(TransferHistory::Landed) => {
-            let (epoch, receipt) = sealed(&journal, &id).map_err(refusal)?;
-            Ok(Stage::Landed { epoch, receipt })
+            let (epoch, receipt, headless) = sealed(&journal, &id).map_err(refusal)?;
+            Ok(Stage::Landed {
+                epoch,
+                receipt,
+                headless,
+            })
         }
         // `Unread` answers no authority read, which only the history of a
         // dispatched (`Reconciling`) operation makes.
@@ -936,7 +958,7 @@ pub(in crate::server) fn view(
         .map(|accepted| accepted.status);
     let stage = stage(store, prefix, principal, operation_id, target)?;
     let (epoch, receipt) = match &stage {
-        Stage::Landed { epoch, receipt } => (Some(*epoch), Some(receipt.clone())),
+        Stage::Landed { epoch, receipt, .. } => (Some(*epoch), Some(receipt.clone())),
         _ => (None, None),
     };
     Ok(serde_json::json!({

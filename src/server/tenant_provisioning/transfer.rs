@@ -15,7 +15,13 @@
 //!   compare-and-swap (the decision-23 addendum), and [`bind`] records the
 //!   target (CR-S5-L1). The authority is never written.
 //! - `work --operation <id>` runs [`work`]: the lifecycle entry point, steps
-//!   1-6 to T, then the guard handoff.
+//!   1-6 to T, then the guard handoff. T is journaled ([`record`]). A
+//!   headless transfer (T moved a record with no head) of a never-routed
+//!   tenant then ends in the same invocation (decision 28, [`end`]): it
+//!   seals `Transferred`, releases the guard and then the slot. A later
+//!   `work` by any attempt finishes an end that a failure interrupted
+//!   ([`finishable`]), with no claim and no T. Any other transfer keeps its
+//!   slot for its suffix (slice E, decision 23(f)).
 //! - [`cancel`]: a transfer is cancelled only while its phase two never
 //!   dispatched T ([`check_cancellable`], which the seal runs too), and its
 //!   target's guard is fenced before the seal, so the old writer may claim
@@ -347,21 +353,32 @@ pub(super) fn work(
     })
 }
 
+/// The operation-journal action that records T of the transfer `intent`:
+/// its target's authority (`authority:<store id>/<prefix>`, the one
+/// [`Authority::names`] admits) and its phase-two operation `phase_two`.
+fn t_action(intent: &Intent, phase_two: &str) -> Result<Action, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    Ok(Action {
+        resource: format!(
+            "authority:{}/{}",
+            target.authority_store_id, target.authority_prefix
+        ),
+        operation: "transfer".to_owned(),
+        request_digest: phase_two.to_owned(),
+        destructive: true,
+    })
+}
+
 /// Records T in the transfer's operation journal, settled with its receipt
 /// digest: one step of the attempt that claimed it, fenced, naming the
-/// authority and the phase-two operation. A retry finds it settled.
+/// authority and the phase-two operation ([`t_action`]). A retry finds it
+/// settled.
 pub(super) fn record(
     ops: &Operations,
     intent: &Intent,
-    authority: &Authority,
     transferred: &Transferred,
 ) -> Result<(), ApiError> {
-    let action = Action {
-        resource: format!("authority:{}/{}", authority.store_id, authority.prefix),
-        operation: "transfer".to_owned(),
-        request_digest: transferred.phase_two_id.clone(),
-        destructive: true,
-    };
+    let action = t_action(intent, &transferred.phase_two_id)?;
     let sequence = match ops.record_fenced(&intent.operation_id, &transferred.fence, &action)? {
         Decision::Dispatch(sequence) | Decision::Reconcile(sequence) => sequence,
         Decision::Settled(_) => return Ok(()),
@@ -403,6 +420,169 @@ pub(super) fn view(ops: &Operations, intent: &Intent) -> Result<Option<Value>, A
         target,
     )
     .map(Some)
+}
+
+/// DD-009 decision 28: T of a transfer, landed and sealed, as one read of
+/// its phase two found it ([`landed`]): the lifecycle operation, the
+/// lifecycle generation its target binds, its phase-two operation, the
+/// epoch T moved to, the transfer receipt (the SHA-256 of the exact sealed
+/// `TransferPrepared` bytes) and whether T was headless (the record it
+/// moved had no head, decision 23(c)). Only that read makes one, and it is
+/// neither stored nor deserialized, so the seal and the release each act
+/// on a read of their own.
+#[derive(Debug)]
+pub(in crate::server) struct TransferLanded {
+    operation_id: String,
+    lifecycle_generation: DecimalU64,
+    phase_two_id: String,
+    epoch: u64,
+    receipt: String,
+    headless: bool,
+}
+
+impl TransferLanded {
+    pub(in crate::server) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    pub(in crate::server) fn lifecycle_generation(&self) -> DecimalU64 {
+        self.lifecycle_generation
+    }
+
+    pub(in crate::server) fn receipt(&self) -> &str {
+        &self.receipt
+    }
+
+    pub(super) fn phase_two_id(&self) -> &str {
+        &self.phase_two_id
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// T moved a record with no head: a headless transfer, which ends at T
+    /// when its tenant is unrouted (decision 23(c)). A transfer with a
+    /// head keeps its slot until its suffix completes (decision 23(f)).
+    pub(super) fn headless(&self) -> bool {
+        self.headless
+    }
+}
+
+/// DD-009 decision 28: reads the transfer `intent`'s phase two now
+/// ([`stage`]): `Some` once T landed and is sealed; `None` while no
+/// phase-two operation exists, T was never dispatched, or it was
+/// dispatched and is not settled. A history that cannot be settled
+/// refuses.
+pub(super) fn landed(
+    ops: &Operations,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    let Stage::Landed {
+        epoch,
+        receipt,
+        headless,
+    } = stage(ops, intent)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(TransferLanded {
+        operation_id: intent.operation_id.clone(),
+        lifecycle_generation: target.lifecycle_generation,
+        phase_two_id: lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?,
+        epoch,
+        receipt,
+        headless,
+    }))
+}
+
+/// Whether `journal`, the transfer `intent`'s operation journal, records
+/// its T settled with `receipt`: the step [`record`] writes.
+pub(super) fn journaled(
+    intent: &Intent,
+    journal: &Journal,
+    receipt: &str,
+) -> Result<bool, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    let phase_two = lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?;
+    let action = t_action(intent, &phase_two)?;
+    let settled = StepOutcome::Settled {
+        observed: receipt.to_owned(),
+    };
+    Ok(journal
+        .steps
+        .iter()
+        .any(|step| step.action == action && step.outcome == settled))
+}
+
+/// DD-009 decision 28: T of the transfer `intent` when `work` may end the
+/// transfer with no claim and no T ([`end`]): the tenant is unrouted, the
+/// operation holds its slot for this uncancelled transfer with no receipt,
+/// its phase two shows T landed (read now) and headless, and its operation
+/// journal records T settled with that receipt. `None` otherwise: before
+/// T; a routed tenant's transfer or one with a head (its slot stays held
+/// for the suffix, slice E: decision 23(f)); an ended or cancelled one; or
+/// one whose T is not journaled (the attempt that sent T failed before
+/// recording it; only that attempt can record it, so the slot stays held
+/// until decision 23(e)'s resume settles it).
+pub(super) fn finishable(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
+    let (snapshot, _) = objects.read()?;
+    let held = matches!(
+        holds(&snapshot, intent),
+        Some(Slot::Reserved {
+            kind: Kind::Transfer,
+            cancellation_requested: false,
+            receipt: None,
+            ..
+        })
+    );
+    if !held || snapshot.record_for(&intent.tenant_id).is_some() {
+        return Ok(None);
+    }
+    let Some(landed) = landed(ops, intent)?.filter(TransferLanded::headless) else {
+        return Ok(None);
+    };
+    let journal = ops.journal(&intent.operation_id)?;
+    Ok(journaled(intent, &journal, landed.receipt())?.then_some(landed))
+}
+
+/// DD-009 decision 28: ends the headless transfer `intent` once its T
+/// landed, in this order, each step idempotent: seals `Transferred` (the
+/// seal reads T again and requires it headless and the tenant unrouted),
+/// ends custody by releasing this operation's guard on the target (`WriteEnabled` to
+/// `Released`: the next transfer's `bind_target` admits only an absent or
+/// released guard, while `check_write_enable` refuses only `Held`, so the
+/// successor keeps writing), and only then releases the slot (the release
+/// reads T once more). The guard is released by tenant and operation: a
+/// guard another operation holds is never touched, its release refuses
+/// (`lifecycle_guard_held`) and the slot stays held. `authority` must be
+/// the target's.
+pub(super) fn end(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    now: u64,
+) -> Result<Sealed, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let (snapshot, _) = objects.read()?;
+    let sealed = ops.seal(intent, &snapshot, now)?;
+    if !matches!(sealed.outcome(), TerminalOutcome::Transferred { .. }) {
+        return Err(conflict(
+            "operation_terminal_conflict",
+            "a different terminal record is already sealed",
+        ));
+    }
+    authority
+        .guards()
+        .release(&intent.tenant_id, &intent.operation_id)?;
+    ops.release(objects, intent, now)
 }
 
 /// DD-009 decision 23(a): a transfer seals `Cancelled` only while its phase
