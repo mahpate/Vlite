@@ -1,8 +1,8 @@
 # DD-009 S2 interface freeze: disposable writer image
 
-Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers.
+Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet at `6005c9df`. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 8 and 11).
 
-Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4) and the coordinator's pre-review of this freeze.
+Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11 and 16 (design PRD, "Coordinator decisions 3-16, D-S8-1/2, change requests and runbook codes").
 
 ## 1. Profile discriminator
 
@@ -53,11 +53,16 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - The intent is written and fsynced before the attempt directory is created, giving S6 a closed roster: an attempt directory without an intent is foreign; a crash before the intent implies no claim.
 - The root is not a `TempDir`, is not under `.vlite-cloud-restore-` (so the restore-staging janitor never sees it), and survives `Drop`.
 - One-shot: an attempt directory is never reopened, rediscovered, resumed or re-claimed. Every process start allocates a new nonce.
-- On ACA the root is `/data/writer-images` on the `vlite-data` EmptyDir (S7 template work).
+- On ACA the root is `/data/writer-images` on the `vlite-data` EmptyDir (S7 template work). The template mounts `vlite-data` at `/data` and passes that subdirectory as `--writer-image-root`, never the mount point itself (decision 11).
 
 ## 5. Root validation
 
 - Linux (production): the root is opened with `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC`, must be owned by `geteuid()`, must satisfy `mode & 0o077 == 0`, and must not be on SMB/CIFS/NFS (`statfs` magic). Failure: `writer_image_root_unverified`, before any intent.
+- Root creation (decision 11). ACA EmptyDir mount points are typically world-writable or root-owned, so a root that is the mount point itself would always fail the check above.
+  - If the root is absent, S2 creates it: `mkdir` of the final component with mode 0700, without following symlinks, then opens it with `O_NOFOLLOW|O_DIRECTORY` and runs the same validation.
+  - An existing root with the wrong owner or mode is refused with `writer_image_root_unverified`. It is never repaired with `chmod` or `chown`.
+  - The parent (`/data`) is checked only to be a real directory. The root's own owner-only mode is the boundary.
+  - Required tests: an absent root is created with mode 0700 and accepted; an existing 0755 root is refused; a root with a foreign owner is refused; a symlinked root is refused.
 - Other platforms, default and release builds: always `writer_image_root_unverified`.
 - Other platforms, only with the test-only feature `ha-fault-barriers` (listed in `TEST_ONLY_FEATURES`, never in release or published images): a degraded checkable subset, logged at warn level on every start: the root is a real directory per `symlink_metadata`, not a symlink or reparse point, not a UNC or network path, and created fresh by the test. A test proves the default build still refuses.
 
@@ -88,7 +93,7 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - Checked after the attempt directory exists and before any payload download, against `restore_space_needed(database, bundle)` from the manifest sizes. Failure: `writer_image_space_insufficient` (507), and the attempt is quarantined.
 - Unmeasurable free space fails closed on `disposable-v1` (legacy keeps its skip).
 - The injector is compiled only under `any(test, feature = "ha-fault-barriers")`, because S7 drives the real binary where `cfg(test)` is off.
-- Real ENOSPC during restore: **OPEN** (INCOMPLETE in S7).
+- Real ENOSPC during restore: settled by coordinator decision 16, which went directly to the S2 session (`0abc5f6b`). Its text is recorded with the S2 implementation, not here; until then consumers must not assume a behaviour beyond the refusal above.
 
 ## 9. Startup ordering
 
@@ -100,7 +105,7 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 6. Restore and verify the exact base into the attempt (barrier `during-restore-replay`).
 7. Barrier `after-restore-before-claim`.
 8. One-shot `claim` against the same observation.
-9. Fence moves Starting to Claiming to Recovering; never Serving at the claim (G8).
+9. The fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving). Data, reads and `/ready` stay closed by the S3 latch until step 14. There is no Recovering hold (decision 9): `recheck()` and the commit verify accept only Serving or AuthorityUnavailable, so a fence held in Recovering could never publish its first head. The S3 latch (`confirm_snapshot` for this exact attempt) provides G8 instead of the fence state.
 10. Write `receipt.json`.
 11. Barrier `after-claim-before-first-head`.
 12. First new-E head (S3).
@@ -127,8 +132,8 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 
 ## 11. OPEN
 
-- How an externally started writer presents its attempt identity and one-shot result to the controller (typed offline seam only; gate closed).
 - Fresh-install receipt linkage (section 3).
 - `profile.json` semantics beyond the proposal (section 2).
-- Real ENOSPC behaviour (section 8).
 - Naming of the measured-capacity input for the S7 template.
+
+Settled by coordinator decision 16 in the S2 session, and recorded there: how an externally started writer presents its attempt identity and one-shot result to the controller, and real ENOSPC behaviour (section 8).
