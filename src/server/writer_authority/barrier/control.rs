@@ -268,6 +268,38 @@ struct Shared {
 }
 
 impl Shared {
+    fn fail_run(&self) {
+        let armed = {
+            let mut state = self.state.lock().expect("control state poisoned");
+            if state.failed {
+                return;
+            }
+            state.failed = true;
+            std::mem::take(&mut state.armed)
+        };
+        self.changed.notify_all();
+        let count = armed.len();
+        for (barrier, site) in armed {
+            disarm(&self.config.run, barrier, &site);
+        }
+        self.journal(
+            "owned_barriers_disarmed",
+            None,
+            Value::Null,
+            json!({"count":count}),
+        );
+    }
+
+    fn listener_error(&self, error: std::io::Error) {
+        self.journal(
+            "listener_error",
+            None,
+            Value::Null,
+            json!(error.to_string()),
+        );
+        self.fail_run();
+    }
+
     fn journal(&self, event: &str, id: Option<u64>, command: Value, detail: Value) {
         let state = self.state.lock().expect("control state poisoned");
         let site = state.attempt.as_ref().map(WireSite::from);
@@ -522,8 +554,7 @@ impl Shared {
                 return match rx.recv_timeout(self.config.timeout) {
                     Ok(result) => result,
                     Err(error) => {
-                        self.state.lock().expect("control state poisoned").failed = true;
-                        self.changed.notify_all();
+                        self.fail_run();
                         Err(Error::new(
                             "transfer_unresolved",
                             format!("bounded wait ended; CAS may still apply: {error}"),
@@ -816,14 +847,7 @@ impl Control {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(error) => {
-                            worker.journal(
-                                "listener_error",
-                                None,
-                                Value::Null,
-                                json!(error.to_string()),
-                            );
-                            worker.state.lock().expect("control state poisoned").failed = true;
-                            worker.changed.notify_all();
+                            worker.listener_error(error);
                             break;
                         }
                     }
@@ -846,26 +870,13 @@ impl Control {
         self.address
     }
 
+    #[cfg(test)]
+    pub(super) fn listener_error(&self, error: std::io::Error) {
+        self.shared.listener_error(error);
+    }
+
     fn fail(&self) {
-        let armed = {
-            let mut state = self.shared.state.lock().expect("control state poisoned");
-            if state.failed {
-                return;
-            }
-            state.failed = true;
-            std::mem::take(&mut state.armed)
-        };
-        self.shared.changed.notify_all();
-        let count = armed.len();
-        for (barrier, site) in armed {
-            disarm(&self.shared.config.run, barrier, &site);
-        }
-        self.shared.journal(
-            "owned_barriers_disarmed",
-            None,
-            Value::Null,
-            json!({"count":count}),
-        );
+        self.shared.fail_run();
     }
 
     pub(in crate::server) fn wait_go(&self, timeout: Duration) -> Result<(), Error> {

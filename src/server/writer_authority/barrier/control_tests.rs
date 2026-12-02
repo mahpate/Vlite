@@ -403,6 +403,183 @@ fn archive_signal_is_consumed_once_and_task_parking_only_delays() {
 }
 
 #[test]
+fn transfer_timeout_disarms_owned_barriers_without_drop() {
+    if assert_failure_path_journal(
+        "transfer_timeout_disarms_owned_barriers_without_drop",
+        "transfer",
+    ) {
+        return;
+    }
+    let (control, site) = short_timeout_fixture();
+    let memory = Arc::new(Memory::default());
+    let store = Arc::new(AuthorityStore::new(memory.clone(), "hook-disarm/".into()));
+    let observed = store
+        .create("installation", "scope", "0123456789abcdef")
+        .unwrap();
+    control.attach_authority(&site, store).unwrap();
+    let (resume, paused) = mpsc::sync_channel(1);
+    let (entered, blocked) = mpsc::sync_channel(1);
+    memory.hook(Op::Put, "authority.json", move || {
+        entered.send(()).unwrap();
+        paused.recv_timeout(WAIT * 3).unwrap();
+    });
+    assert_failure_path_disarms(
+        &control,
+        &site,
+        || {
+            let error = request(
+                &control,
+                json!({"op":"prepare-transfer","site":wire(&site),
+                    "expected_epoch":1,"expected_revision":observed.record.revision,
+                    "expected_etag":observed.etag}),
+            )
+            .unwrap_err();
+            blocked.recv_timeout(WAIT).unwrap();
+            assert!(error.starts_with("ERR transfer_unresolved "), "{error}");
+        },
+        || resume.send(()).unwrap(),
+    );
+}
+
+#[test]
+fn listener_error_disarms_owned_barriers_without_drop() {
+    if assert_failure_path_journal(
+        "listener_error_disarms_owned_barriers_without_drop",
+        "listener",
+    ) {
+        return;
+    }
+    let (control, site) = short_timeout_fixture();
+    assert_failure_path_disarms(
+        &control,
+        &site,
+        || control.listener_error(std::io::Error::other("injected accept failure")),
+        || {},
+    );
+}
+
+fn short_timeout_fixture() -> (Arc<Control>, Site) {
+    let control = Arc::new(
+        Control::bind(Config {
+            run: "hook-tests".into(),
+            token: [0xab; 32],
+            timeout: Duration::from_millis(250),
+        })
+        .unwrap(),
+    );
+    let site = Site {
+        tenant: "scope".into(),
+        attempt: new_attempt_nonce().unwrap(),
+        epoch: 1,
+        request: None,
+    };
+    request(&control, json!({"op":"go"})).unwrap();
+    std::thread::scope(|scope| {
+        let announced = scope.spawn(|| control.announce_attempt(&site));
+        request(&control, json!({"op":"wait-attempt","timeout_ms":250})).unwrap();
+        request(&control, json!({"op":"continue","site":wire(&site)})).unwrap();
+        announced.join().unwrap().unwrap();
+    });
+    (control, site)
+}
+
+fn assert_failure_path_disarms(
+    control: &Control,
+    site: &Site,
+    fail: impl FnOnce(),
+    cleanup: impl FnOnce(),
+) {
+    let barrier = Barrier::BeforeBackupStateWrite;
+    request(
+        control,
+        json!({"op":"arm","site":wire(site),"barrier":barrier.name(),"occurrence":1}),
+    )
+    .unwrap();
+    let (tx, resumed) = mpsc::channel();
+    let writer = std::thread::spawn({
+        let site = site.clone();
+        move || {
+            reach(barrier, &site);
+            tx.send(()).unwrap();
+        }
+    });
+    request(
+        control,
+        json!({"op":"wait-arrival","site":wire(site),"barrier":barrier.name(),"timeout_ms":250}),
+    )
+    .unwrap();
+    assert!(resumed.try_recv().is_err());
+    fail();
+    let returned = resumed.recv_timeout(WAIT);
+    // A late transfer must not be needed to wake the writer.
+    cleanup();
+    // Clean up on RED before asserting, without dropping the control.
+    super::disarm("hook-tests", barrier, site);
+    writer.join().unwrap();
+    assert!(returned.is_ok(), "failure left its writer parked");
+    for command in [
+        json!({"op":"arm","site":wire(site),"barrier":barrier.name(),"occurrence":1}),
+        json!({"op":"release","site":wire(site),"barrier":barrier.name(),"timeout_ms":250}),
+        json!({"op":"disarm","site":wire(site),"barrier":barrier.name()}),
+    ] {
+        let error = request(control, command).unwrap_err();
+        assert!(error.starts_with("ERR not_started "), "{error}");
+    }
+    assert!(control.park_point(Task::Monitor).is_err());
+}
+
+fn assert_failure_path_journal(test: &str, path: &str) -> bool {
+    if std::env::var_os("VLITE_CONTROL_DISARM_PATH_TEST_CHILD").is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("server::writer_authority::barrier::control_tests::{test}"),
+            "--nocapture",
+        ])
+        .env("VLITE_CONTROL_DISARM_PATH_TEST_CHILD", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let events: Vec<Value> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["schema"] == "vlite.ha-control/1")
+        .collect();
+    let disarmed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["event"] == "owned_barriers_disarmed")
+        .collect();
+    assert_eq!(disarmed.len(), 1, "{stderr}");
+    let (disarm_index, event) = disarmed[0];
+    assert_eq!(event["run"], "hook-tests");
+    assert_eq!(event["detail"], json!({"count":1}));
+    let index = |name, code| {
+        events
+            .iter()
+            .position(|event| event["event"] == name && event["detail"]["code"] == code)
+            .unwrap_or_else(|| panic!("missing {name}/{code}: {stderr}"))
+    };
+    if path == "listener" {
+        assert!(index("listener_error", Value::Null) < disarm_index);
+        let listener = &events[index("listener_error", Value::Null)];
+        assert_eq!(listener["detail"], "injected accept failure");
+    } else {
+        assert!(index("transfer_intent", Value::Null) < index("transfer_observed", Value::Null));
+        assert!(index("transfer_observed", Value::Null) < disarm_index);
+        assert!(disarm_index < index("command_completed", json!("transfer_unresolved")));
+        assert!(
+            index("command_completed", json!("transfer_unresolved"))
+                < index("request_error", json!("transfer_unresolved"))
+        );
+    }
+    true
+}
+
+#[test]
 fn failure_disarms_owned_barriers_once_without_drop_and_preserves_foreign_run() {
     if std::env::var_os("VLITE_CONTROL_FAILURE_TEST_CHILD").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
