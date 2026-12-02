@@ -2799,6 +2799,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
   - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
+  - (h) `after-claim-before-first-head` has two ordered placements with one site identity (scope, nonce, E):
+    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it before `go`, so their `@1` is this occurrence and no listener exists.
+    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head.
+    Occurrence counting stays "since arm". The enum is unchanged and the eleven sites stay frozen.
 - **Decision 23 (2026-12-02, production managed transfer and seeded install; source: [S5 "Decision 23 design note"](https://github.com/mahpate/Vlite/blob/32b5a959f8b1f103d6046dfdf6146b1bef966b8e/docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md#L1288) at `32b5a959` on `mahpate-ha-s5-prefix`; cited, not copied):**
   - (a) Approved: `OperationKind::Transfer` on `tenant-deployment`.
     - `transfer-report` is read-only.
