@@ -550,3 +550,83 @@ runner remain in session artifacts under `files/s4-follow-up/`.
 No requested command was skipped. The ten opt-in/ignored library tests, live
 Azure/Azurite and Unix-only checks were **NOT EXECUTED**. Legacy production reader
 logic is unchanged; the full library and existing 15-test CLI suites pass.
+
+## CR-S4-1 K2b evidence (2026-12-02; base fe6f9287)
+
+**Implementation present; Rust qualification BLOCKED.** The historical GREEN
+results above are not results for this change. Only the six K2b-owned paths
+changed; `enrollment.rs` changes export test fixtures only.
+
+Managed worker dispatch and offline evidence binding share one helper. It uses
+the route binding generation from the classifier's existing snapshot, verifies
+the exact retained archive-target bytes through the injected `Sets`, then
+resolves with the non-deserializable `VerifiedEnrollment`. Missing ports remain
+`reader_enrollment_unproven`; unmarked/bad authorities retain the shared
+verifier's errors. There is no Managed-to-Legacy fallback.
+
+Resolution compares the entire derived target after validating its archive
+bytes, then continues through trust, public keys, control target, unused-file
+and delivery checks. Generation accepts only the verified capability and
+requires the generated archive-target digest to match it, including refusals
+for another locator, identity or byte encoding. The worker reverifies directly
+before claiming. Because the shared capability is epoch-stable, the controller
+also checks the original authority revision/ETag against a fresh observation;
+all reverification failures are `reader_enrollment_stale` before a new claim.
+
+After claiming, `Operations::holds` admits the create-only
+`reader-materializations/{tenant}/{app}/g{N}/enrollment.json` write before
+generation materialization, reservation or ARM effects. Its schema is
+`vlite.reader-enrollment-binding/1`, with `operation_id` and the complete
+`binding()` fields: E/W, both named object digests/ETags, authority revision/ETag
+and target digest. Exact readback reconciles a lost acknowledgement or an
+identical replay; conflicting or unconfirmed writes refuse. Legacy dispatch
+adds no coordination I/O or enrollment object.
+
+Five requested regression tests were added, using the real claim/first-head
+fixture encoders. They cover forged non-digest target fields, every later file
+check, authority errors without fallback, same-byte ETag changes before the
+claim, create-only replay/lost acknowledgement, a superseded fence, and absence
+of enrollment records on a successful Legacy run. The existing forged table
+still checks refusal, now against an authentic but different capability.
+
+**Observed RED/GREEN counts: 0/0; no Rust test binary ran.** The initial baseline
+and RED attempts, a reduced/debug-free compressed build, a metadata-only check,
+and the final library gate failed while building dependencies with disk-full
+errors (Windows error 112). Clippy likewise failed linking a dependency
+(`LNK1108: cannot write file`). Only this checkout's failed build output was
+removed; no shared files, dependencies or caches were removed.
+
+| Mutation | Intended regression coverage | Executed result |
+|---|---|---|
+| K2-M1: twin becomes Legacy | Existing Managed dispatch spy | NOT EXECUTED |
+| K2-M2: Managed fallback to resolve | Existing Managed dispatch spy | NOT EXECUTED |
+| K2-M3: adapter before classification | Existing adapter count assertion | NOT EXECUTED |
+| K2-M4: second classifier snapshot | Existing control-store read count | NOT EXECUTED |
+| K2-M5: early `files()` success | New later-file-check test | NOT EXECUTED |
+| K2-M6: digest-only equality | New derived-target-only forged-field table | NOT EXECUTED |
+| K2-M7: omit reverify | New stale-before-claim test | NOT EXECUTED |
+| K2-M8: Legacy enrollment record | New successful Legacy absence assertion | NOT EXECUTED |
+| K2-M9: accept unmarked authority | New profile-disagreement test | NOT EXECUTED |
+| K2-M10: evidence uses ordinary resolve | Existing binding-dispatch test plus new Managed positive control | NOT EXECUTED |
+
+No mutation is claimed killed; the build blocker prevented the requested
+K2a reruns and K2b mutation executions.
+
+| Gate | This change's result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | BLOCKED in dependency build |
+| `cargo test --locked --features server --lib --no-fail-fast` | BLOCKED in dependency build |
+| `python tests/api_reference.py` | PASS: all 952 public API items |
+| `git diff --check` | PASS |
+
+Cargo ran with `CARGO_NET_OFFLINE=true`; no dependency changes, installation,
+network/Azure access, commit, push or branch switch occurred. Production still
+uses `Evidence::none()`. A production provider must independently authenticate
+and open a read-capable `Sets` for the store-bound archive account, archive and
+coordination containers, and prefix, never a profile-selected credential or
+locator. It must support authority, immutable receipts, Published records and
+HA-manifest reads, pass that port to `Binding::for_reader`, and retain it through
+`Evidence::collect`. Existing authenticated pin-scope and fleet-observation
+providers and their qualification are still required; this injection point
+does not supply or qualify them.
