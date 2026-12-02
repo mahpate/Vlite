@@ -97,6 +97,22 @@ pub(super) struct Policy {
     /// leaves the policy document and its capture hash unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchivePolicy>,
+    /// DD-009 S3: the unarchived budget of an opt-in disposable writer.
+    /// Absent for every other writer, and an absent field leaves the policy
+    /// document and its capture hash unchanged. The budget alone never makes
+    /// a writer disposable: startup also needs S2's enrollment evidence
+    /// (`writer_fence::admission::bind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposable_writer: Option<DisposableWriterPolicy>,
+}
+
+/// Both caps are required JSON integers with no default (S8 measures the
+/// values); an explicit zero admits no unarchived commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisposableWriterPolicy {
+    pub max_unarchived_commits: u64,
+    pub max_unarchived_bytes: u64,
 }
 
 fn default_archive_interval() -> u64 {
@@ -142,6 +158,16 @@ impl Policy {
             && !(60..=86_400).contains(&archive.interval_secs)
         {
             return Err("archive.interval_secs must be 60-86400".into());
+        }
+        if self.disposable_writer.is_some() {
+            if self.archive_interval_ms().is_none() {
+                return Err("disposable_writer needs enabled and archive.enabled".into());
+            }
+            // DD-009 decision 2f: a disposable writer's collection is
+            // quarantine only, so retention never deletes its sets.
+            if self.retention_enabled {
+                return Err("disposable_writer needs retention_enabled false".into());
+            }
         }
         Ok(())
     }
@@ -2441,6 +2467,10 @@ async fn unpin(
         blocking(move || runtime.unpin(&handle, &id, &pin, force)).await?,
     ))
 }
+
+#[cfg(test)]
+#[path = "backup_policy_s3_tests.rs"]
+mod s3_tests;
 
 #[cfg(test)]
 mod tests {

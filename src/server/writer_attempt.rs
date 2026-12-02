@@ -1,0 +1,85 @@
+//! DD-009 S2 -> S3 handoff: the identity of one writer startup attempt, as
+//! the S3 archive admission consumes it.
+//!
+//! S2 (`writer_authority.rs`) maps its prepared image and claim onto this
+//! type; S3 never synthesizes a field. E is the epoch of the validated
+//! authority observation the claim was made against, never the journal
+//! fence or generation, control-state generation A or a local counter, and
+//! the attempt nonce is S2's fresh 128-bit startup nonce. See the "DD-009
+//! frozen identity and ordering contract" in the provisioning PRD.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use super::super::{
+    authority::Claim,
+    cloud_backup::{Target, lower_hex},
+};
+
+/// S2's opaque 128-bit startup attempt nonce. All zeroes is never a nonce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttemptNonce([u8; 16]);
+
+impl AttemptNonce {
+    pub(crate) fn new(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn hex(&self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+impl std::fmt::Debug for AttemptNonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AttemptNonce({})", self.hex())
+    }
+}
+
+/// One startup attempt of a DD-009 disposable writer. Every field is
+/// required, and `check` refuses an identity that is malformed or does not
+/// name the claim it is installed with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptIdentity {
+    /// Installation and tenant scope, as in the authority record.
+    pub installation_id: String,
+    pub scope_id: String,
+    /// The authority lineage: 16 lowercase hexadecimal characters.
+    pub lineage: String,
+    /// The authority target the claim was made on.
+    pub target: Target,
+    /// E: the epoch of the validated authority observation.
+    pub epoch: u64,
+    /// The claim's writer ID: 32 lowercase hexadecimal characters.
+    pub writer_id: String,
+    pub attempt: AttemptNonce,
+}
+
+impl AttemptIdentity {
+    /// Refuses a malformed identity, or one that does not name `claim`: the
+    /// claim's epoch is E and its writer ID is the attempt's writer.
+    pub(crate) fn check(&self, claim: &Claim) -> Result<(), String> {
+        let id = |id: &str| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        let hex = |value: &str, len: usize| value.len() == len && lower_hex(value.as_bytes());
+        if !id(&self.installation_id)
+            || !id(&self.scope_id)
+            || !hex(&self.lineage, 16)
+            || !hex(&self.writer_id, 32)
+            || self.epoch == 0
+            || self.attempt.0 == [0; 16]
+            || self.target.validate().is_err()
+        {
+            return Err("internal_error: the DD-009 writer attempt identity is malformed".into());
+        }
+        if claim.epoch != self.epoch || claim.writer_id != self.writer_id {
+            return Err(
+                "internal_error: the DD-009 writer attempt identity does not name this claim"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
