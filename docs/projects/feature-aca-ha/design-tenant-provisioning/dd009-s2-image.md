@@ -284,3 +284,4 @@ C1 to C14 ran on `610d8fef`'s code, after baselines that passed. E1, E2, the D27
 - `cargo test --locked --features server --lib --no-fail-fast`: Windows 3193 passed, 0 failed, 10 ignored; Linux 3238 passed, 0 failed, 10 ignored.
 - `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 6 passed, on Windows and Linux.
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged; `set_memory_bindings` is `#[doc(hidden)]` like the other startup methods).
+- `python tests/graph_build_boundary.py` (in a detached worktree at `37084da5`): OK, 10 tests.
