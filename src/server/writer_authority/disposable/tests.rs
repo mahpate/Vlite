@@ -2265,4 +2265,107 @@ mod flow {
         );
         let _ = service.close().await;
     }
+
+    /// A claimed disposable writer on `byte`'s attempt, with its database
+    /// and backup-state paths, prepared and enrolled off the runtime.
+    async fn claimed(fixture: &Fixture, byte: u8) -> (Service, PathBuf, PathBuf) {
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        tokio::task::spawn_blocking(move || {
+            image::queue_nonce([byte; 16]);
+            authority.prepare_image(&root).unwrap();
+            let (database, backup_state) = authority.image_paths().unwrap();
+            (enroll(authority).unwrap(), database, backup_state)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Review F1 (decision 22c): the binary configures a disposable writer's
+    /// router before it binds. A refusal while configuring, here retained
+    /// backup-state, returns without running the bind step, so no listener
+    /// is bound, and the retained bytes are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_disposable_configuration_never_reaches_its_bind() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe8).await;
+        let retained = backup_state.join("staging").join("database.vlite");
+        std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        std::fs::write(&retained, b"a retained download").unwrap();
+        let options = archive_options(&fixture, &database, &backup_state);
+        let binds = Arc::new(AtomicUsize::new(0));
+        let counted = binds.clone();
+        let error =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        refused(&error, "writer_archive_state_not_fresh");
+        assert_eq!(
+            binds.load(Ordering::SeqCst),
+            0,
+            "a refused start bound a listener"
+        );
+        assert_eq!(std::fs::read(&retained).unwrap(), b"a retained download");
+        assert_eq!(tree(&backup_state), ["staging", "staging/database.vlite"]);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: on a fresh attempt the bind step runs once, only after the
+    /// configuration opened the attempt's archive runtime (its backup-state
+    /// is then populated), and its value comes back with the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disposable_start_binds_only_after_its_runtime_is_open() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe9).await;
+        assert!(!backup_state.exists());
+        let options = archive_options(&fixture, &database, &backup_state);
+        let observed = backup_state.clone();
+        let (router, at_bind) =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                Ok(tree(&observed))
+            })
+            .await
+            .unwrap();
+        for name in ["installation-id", "staging", "state.json"] {
+            assert!(
+                at_bind.iter().any(|path| path == name),
+                "bound before the runtime opened: {at_bind:?}"
+            );
+        }
+        let (status, _, body) = call(&router, "GET", "/v1/admin/cloud-backup", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], true, "{body}");
+        drop(router);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: a bind that fails after the router is configured closes
+    /// the configured service before the error returns: its scheduler is
+    /// stopped and its database closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_bind_after_configuration_closes_the_service() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xea).await;
+        let options = archive_options(&fixture, &database, &backup_state);
+        let error = crate::server::configure_then_bind(service.clone(), options, || async {
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "the data address is in use",
+            ))
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+        assert!(service.ops.stopped(), "the scheduler still runs");
+        assert!(
+            service.database.read().unwrap().is_none(),
+            "the database is still open"
+        );
+    }
 }
