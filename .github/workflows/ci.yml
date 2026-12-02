@@ -542,6 +542,57 @@ jobs:
       - name: Validate managed auth Secret and optional TLS mount
         run: helm template vectors deploy/helm/vlite --set auth.token=abcdefghijklmnopqrstuvwxyz012345 --set tls.existingSecret=vlite-tls
 
+  # The offline suites of the HA deployment scripts: every deploy/azure-container-apps/ha/*.test.ps1 plus
+  # ha/test.ps1 under pwsh, and the two S8 disposable-writer suites under Windows PowerShell 5.1 as well,
+  # which they also support. They mock Azure, ACR and Docker and need only git, so nothing is built and
+  # Azure is never reached. Each suite runs in its own process even after another one fails; the step
+  # prints a per-suite table and fails at the end. No suite is excluded: all of them run offline.
+  # archive-authority.test-helper.ps1 is a helper, not a suite, and the .py files there are not run here.
+  ha-powershell:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run every HA PowerShell suite, then fail if any failed
+        shell: pwsh
+        run: |
+          # A failing suite must not stop the others: read each exit code instead of throwing on it.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ha = Join-Path $PWD 'deploy/azure-container-apps/ha'
+          $suites = @(Get-ChildItem -LiteralPath $ha -File | Where-Object Name -CLike '*.test.ps1' | Sort-Object Name | ForEach-Object FullName)
+          if (-not $suites) { throw "No *.test.ps1 suite found in $ha" }
+          $runs = @(foreach ($suite in $suites + (Join-Path $ha 'test.ps1')) { [pscustomobject]@{ Shell = 'pwsh'; Suite = $suite } })
+          $runs += foreach ($name in 'qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1') {
+            [pscustomobject]@{ Shell = 'powershell.exe'; Suite = Join-Path $ha $name }
+          }
+          $results = foreach ($run in $runs) {
+            $label = "$(Split-Path -Leaf $run.Suite) [$($run.Shell)]"
+            Write-Host "::group::$label"
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            & $run.Shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $run.Suite | Out-Host
+            $code = $LASTEXITCODE
+            Write-Host '::endgroup::'
+            if ($code -ne 0) { Write-Host "::error title=HA PowerShell suite failed::$label exited with $code" }
+            [pscustomobject]@{
+              Suite = Split-Path -Leaf $run.Suite; Shell = $run.Shell
+              Result = if ($code -eq 0) { 'pass' } else { "FAIL (exit $code)" }
+              Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+            }
+          }
+          $table = @('| Suite | Shell | Result | Seconds |', '|---|---|---|---:|')
+          $table += foreach ($result in $results) { "| $($result.Suite) | $($result.Shell) | $($result.Result) | $($result.Seconds) |" }
+          Write-Host ($table -join "`n")
+          if ($env:GITHUB_STEP_SUMMARY) { $table | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 }
+          $failed = @($results | Where-Object Result -ne 'pass')
+          if ($failed.Count -gt 0) {
+            Write-Host "::error::$($failed.Count) of $($results.Count) HA PowerShell suite runs failed: $(($failed | ForEach-Object { "$($_.Suite) [$($_.Shell)]" }) -join ', ')"
+            exit 1
+          }
+          Write-Host "All $($results.Count) HA PowerShell suite runs passed."
+          exit 0
+
   wasm:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -592,7 +643,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check
