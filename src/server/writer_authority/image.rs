@@ -46,16 +46,44 @@ mod witness;
 pub(in crate::server) mod reader;
 
 pub(in crate::server) use root::{Root, validate_root};
-pub(in crate::server) use witness::{AttemptRecord, BaseRef, Restored};
-use witness::{Image, Intent, Quarantine, Receipt, Stage};
+pub(in crate::server) use witness::{AttemptRecord, BaseRef, Receipt, Restored};
+use witness::{Image, Intent, Quarantine, Stage};
 
 const INTENTS: &str = "intents";
 pub(in crate::server) const IMAGE_FILE: &str = "image.json";
 pub(in crate::server) const RECEIPT_FILE: &str = "receipt.json";
 pub(in crate::server) const QUARANTINE_FILE: &str = "quarantine.json";
 pub(in crate::server) const DATABASE_FILE: &str = "database.vlite";
+/// Decision 26: an attempt's claim receipt published in the authority store.
+pub(in crate::server) const CLAIM_FILE: &str = "claim.json";
 const DOWNLOAD: &str = "download";
 const BACKUP_STATE: &str = "backup-state";
+
+/// Decision 26 I-2: the name of `leaf` among epoch `epoch`'s attempt objects
+/// in the authority store under `prefix`, outside `sets/` and `reader-pins/`
+/// so that collection never sees it.
+pub(in crate::server) fn coordination_name(prefix: &str, epoch: u64, leaf: &str) -> String {
+    format!("{prefix}writer-attempts/v1/{}/{leaf}", epoch_name(epoch))
+}
+
+/// Decision 26 I-2: decodes a published claim receipt strictly (unknown
+/// fields and invalid values refuse).
+pub(in crate::server) fn decode_claim_receipt(bytes: &[u8]) -> Result<Receipt, String> {
+    witness::decode(bytes)
+}
+
+/// Decision 26 I-1: a restored attempt's claim receipt, encoded once.
+/// `receipt.json` and the published `claim.json` hold exactly these bytes.
+pub(in crate::server) struct ClaimReceipt {
+    receipt: Receipt,
+    bytes: Vec<u8>,
+}
+
+impl ClaimReceipt {
+    pub(in crate::server) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 /// Draws of the random source before an all-zero one is refused.
 const NONCE_DRAWS: usize = 8;
 
@@ -433,19 +461,18 @@ impl Attempt {
         self.write_image()
     }
 
-    /// Section 9 step 10, after a confirmed claim: `receipt.json`
-    /// (create_new) and its info event `writer_image_receipt`, then
-    /// `image.json` at stage `claimed`. Only a restored attempt records its
-    /// own epoch's claim, once.
-    pub(in crate::server) fn claimed(&mut self, claim: &Claim, now_ms: u64) -> Result<(), String> {
+    /// The receipt of a confirmed claim of this restored attempt at its own
+    /// epoch, encoded once (decision 26 I-1) and written by [`Self::claimed`].
+    pub(in crate::server) fn receipt(
+        &self,
+        claim: &Claim,
+        now_ms: u64,
+    ) -> Result<ClaimReceipt, String> {
         if self.image.stage != Stage::Restored || claim.epoch != self.image.attempt.epoch {
             return Err(internal(
                 "only a restored attempt records its own epoch's claim, once",
             ));
         }
-        // The authority already names this attempt's writer: a failure from
-        // here is quarantined at stage `claimed`.
-        self.image.stage = Stage::Claimed;
         let receipt = Receipt {
             schema: witness::RECEIPT_SCHEMA.into(),
             attempt: self.image.attempt.clone(),
@@ -454,8 +481,26 @@ impl Attempt {
             claim_revision: claim.revision.clone(),
             claimed_unix_ms: now_ms,
         };
-        write_new(&self.dir, RECEIPT_FILE, &witness::encode(&receipt)?)
+        let bytes = witness::encode(&receipt)?;
+        Ok(ClaimReceipt { receipt, bytes })
+    }
+
+    /// Section 9 step 10, after a confirmed claim: `receipt.json`
+    /// (create_new, exactly the receipt's bytes) and its info event
+    /// `writer_image_receipt`, then `image.json` at stage `claimed`. Only a
+    /// restored attempt records its own receipt, once.
+    pub(in crate::server) fn claimed(&mut self, receipt: &ClaimReceipt) -> Result<(), String> {
+        if self.image.stage != Stage::Restored || receipt.receipt.attempt != self.image.attempt {
+            return Err(internal(
+                "only a restored attempt records its own claim, once",
+            ));
+        }
+        // The authority already names this attempt's writer: a failure from
+        // here is quarantined at stage `claimed`.
+        self.image.stage = Stage::Claimed;
+        write_new(&self.dir, RECEIPT_FILE, &receipt.bytes)
             .map_err(|error| io_refusal("write receipt.json", error))?;
+        let receipt = &receipt.receipt;
         let mut event = self.event("writer_image_receipt");
         event["writer_id_prefix"] = json!(receipt.writer_id.chars().take(8).collect::<String>());
         event["claim_epoch"] = json!(receipt.claim_epoch);

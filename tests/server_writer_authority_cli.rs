@@ -512,3 +512,94 @@ fn writer_profile_is_validated_before_any_side_effect() {
         "nothing was created"
     );
 }
+
+/// Decision 27: DD-009 v1 tenants are not memory tenants. A disposable-v1
+/// start with a memory-bindings file, from `--memory-bindings-file` or
+/// `VLITE_MEMORY_BINDINGS_FILE` (the profile from the flag or the
+/// environment), refuses with its typed 409 before the image root is
+/// created, the authority store is contacted or any listener binds; the
+/// bindings file is never read.
+#[test]
+fn disposable_writers_refuse_memory_bindings_before_any_side_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    let (root, target, policy, key, bindings) = (
+        path("writer-images"),
+        path("target.json"),
+        path("policy.json"),
+        path("emulator.key"),
+        path("bindings.json"),
+    );
+    // Never contacted: every case stops before the authority is read.
+    let target_value = serde_json::json!({
+        "account":"devstoreaccount1", "container":"data",
+        "coordination_container":"coordination", "prefix":"writer/",
+        "endpoint":"http://127.0.0.1:10010/devstoreaccount1", "auth":"emulator_shared_key"
+    });
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(
+        &key,
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+    )
+    .unwrap();
+    let disposable_policy = serde_json::json!({
+        "target": target_value, "enabled": true, "drill_every": 0,
+        "archive": {"enabled": true},
+        "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576},
+    });
+    std::fs::write(&policy, disposable_policy.to_string()).unwrap();
+    std::fs::write(&bindings, "do-not-echo-this-secret").unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap().to_string();
+    let rest = [
+        "--writer-image-root",
+        root.as_str(),
+        "--serve-mode",
+        "writer",
+        "--insecure-local",
+        "--authority-target-file",
+        target.as_str(),
+        "--archive-policy-file",
+        policy.as_str(),
+        "--authority-shared-key-file",
+        key.as_str(),
+        "--bind",
+        bind.as_str(),
+    ];
+    let complete = [&["--writer-profile", "disposable-v1"][..], &rest].concat();
+    let flag = [
+        &complete[..],
+        &["--memory-bindings-file", bindings.as_str()],
+    ]
+    .concat();
+    let profile = ("VLITE_WRITER_PROFILE", "disposable-v1");
+    let file = ("VLITE_MEMORY_BINDINGS_FILE", bindings.as_str());
+    for (args, env) in [
+        (&flag[..], &[][..]),
+        (&complete[..], &[file][..]),
+        (&rest[..], &[profile, file][..]),
+    ] {
+        let line = startup_line(args, env);
+        assert_eq!(
+            line["code"], "writer_memory_bindings_unsupported",
+            "{args:?} {env:?}: {line}"
+        );
+        assert_eq!(line["status"], 409, "{line}");
+    }
+    drop(held);
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "bindings.json",
+            "emulator.key",
+            "policy.json",
+            "target.json"
+        ],
+        "nothing was created"
+    );
+}

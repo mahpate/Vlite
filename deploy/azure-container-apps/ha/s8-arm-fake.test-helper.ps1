@@ -116,6 +116,13 @@ function Get-VLiteS8FakeArmDocument($Item, [string]$State) {
     } elseif ($Item.type -cnotin @('Microsoft.Authorization/roleAssignments', 'Microsoft.Storage/storageAccounts/blobServices/containers')) {
         $doc.properties.provisioningState = $(if ($State) { $State } else { $Item.outcome })
     }
+    # Like ACA, responses name an app's or job's secrets but never return their values.
+    if ($Item.type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs') -and
+        $doc.properties.configuration -is [Collections.IDictionary]) {
+        foreach ($secret in @($doc.properties.configuration.secrets)) {
+            if ($secret -is [Collections.IDictionary]) { $secret.Remove('value') }
+        }
+    }
     return $doc
 }
 

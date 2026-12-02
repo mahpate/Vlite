@@ -2926,7 +2926,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Option (C), a post-bind re-read, is rejected: it isn't bound to the claim, and the reload path could move it mid-epoch.
   - (c) Boundary: DD-009 v1 tenants are not memory tenants. This is the Q4 fallback ("0 and still checked").
     - Lifting it needs option (A): read the bindings before the claim, install them at the claim, and give `disposable-v1` no reload source. That is a recorded follow-up outside HA delivery, with its own red-first tests.
-    - Readers get no new refusal. K1b's check that the reader Service generation equals the first-head and route value covers them.
+    - Readers get no new refusal. K1b's check that the reader Service generation equals the first-head and route value covers them. Amended for strict readers by decision 27 addendum 1 below.
 - **Decision 28 (2026-12-02, headless transfer completion; source: S5's L1 finding, S5 head `c310caac`):**
   - Finding: a headless transfer of a managed tenant that was never activated (no route) cannot seal with an existing `TerminalOutcome`:
     - `Succeeded` needs a slot control-state receipt describing a published route (`control_state.rs` ~1773 and ~1116-1124);
@@ -2949,6 +2949,22 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Residual, under the plan's trust boundary (line 125): an authority deleted or replaced before the first `claim.json` exists.
   - B2 (after S2's slice C capacity API, before S6 slice E): the retained attempt-owned snapshot spool, the upload/work-registry hooks, the metadata-only plan/fetch permits, and their mutants.
   - Also: S3's new `Runtime::open_attempt` must build the disposable runtime. That is a CR for S2d.
+- **Decision 27 addendum 1 (2026-12-02, readers; coordinator, from the K1b review; lines at `fe6f9287`):**
+  - Finding: the reader binary calls `with_reader_apply` (`src/bin/vlite-server.rs:1376`) before `configured_admin_router` reaches `admin::configured_service`, which installs the bindings file (`admin.rs:376-377`). K1b's Service binding-generation check (`reader_apply.rs:268-275`, `with_reader_apply`) therefore compares against the pre-binding Service. A runtime reload needs a configured file (`server/memory/reload.rs:43-45`).
+  - Ruling: a reader whose reader-apply config carries a strict enrollment target (`vlite.reader-enrollment/2`) refuses a configured memory-bindings file, from `--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`, with `reader_memory_bindings_unsupported`.
+    - The refusal happens during configuration validation, before any listener, authority read, pin or slot.
+    - Legacy readers and writers are unchanged. K1b's `with_reader_apply` check remains the backstop.
+  - Also: reader refusals from `EnrollmentTarget::authenticate` keep `reader_apply_reseed_required` but append the verifier's code, so a head that moved during verification is distinguishable from forged receipts.
+  - Implementer: pool K1c (plan `2c0fd1af`, base `fe6f9287`); mutants C1-C5. K1c doesn't edit the S4 docs and can run in parallel with K2b. Its evidence, relayed by the coordinator, goes into a K1c section of the [S4 strict reader plan](dd009-s4-strict-reader.md) (pending).
+- **K1b accepted (2026-12-02):** pool plan `b0118529`, commit `c303e66d`, base `6f7c5da9`; merged into HA batch 16 at `fe6f9287`.
+  - Scope: all within the K1 row. `verify`/`reverify` follow [CR-S4-1 design section 3.3](dd009-s4-cr1-design.md).
+  - Both objects are authenticated (`follower.rs:330`) before any pin release, pin or slot removal (`follower.rs:393-425`).
+  - Q5 widens re-enrollment only. A running follower still requires a reseed when the head moves to a new set (`check_extension`, then "a newer published set needs a re-seed").
+  - Worker evidence: RED 2; GREEN lib 3206 and CLI 17; mutants K1-M1, M2, M3, M4, M7, M9, M10 and M11 all killed.
+- **K2b dispatched (2026-12-02):** pool plan `14c7a286`, base `fe6f9287`, per decision 26 addendum 2.
+  - Coordination port: an optional `cloud_backup::Sets` on `Evidence`; production `Evidence::none()` keeps refusing `reader_enrollment_unproven`.
+  - `Expect.route_binding_generation` is the tenant route's `binding_generation` from `startable`'s snapshot.
+  - Mutants K2-M5 to M9.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
@@ -2966,6 +2982,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
   - `route_epoch_regression` (`control_state.rs:811`, raised from `update_guarded` and `apply`): `docs/HA-ACA.md`, control-state verify, with the dashboard hint and the OpenAPI 409. It is a directory code, not a failover code, so it is not in helper item 7.
   - `cloud_backup_collection_disabled` (409; lands with S6 slice B1, the S3 child; not yet in code or `docs/HA-ACA.md`): collection on a missing or unmarked authority refuses when `{prefix}writer-attempts/` holds any object (managed history), and a List error there also refuses. Legacy-visible change with B1: an unreadable or invalid authority refuses `Sets::collect` before `catalog()`, so the old partial janitor pass no longer runs. See the decision 24 addendum.
+  - `reader_memory_bindings_unsupported` (lands with K1c; not yet in code or `docs/HA-ACA.md`): a reader with a strict enrollment target refuses a configured memory-bindings file during configuration validation. See decision 27 addendum 1.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 

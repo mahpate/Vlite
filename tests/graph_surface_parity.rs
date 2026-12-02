@@ -140,6 +140,18 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
         r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire"]}"##,
         r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire","transfer"]}"##,
     ),
+    // DD-009 S6 slice B (coordinator decision 24(h); REG-008 opt-in edit
+    // approved 2026-12-02 under the user's delegation): the collect route is
+    // quarantine-only for managed targets and now answers the writer
+    // authority's error instead of a partial pass.
+    (
+        "Audited (cloud_backup_collected).",
+        "Audited (cloud_backup_collected). Quarantine-only under DD-009: never runs for a disposable writer, nor on a target whose writer authority names a writer profile or that holds managed writer history (writer-attempts/). The target is classified before its catalog is read; such a target, or an unreadable or invalid writer authority, refuses and nothing changes.",
+    ),
+    (
+        r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured or cloud_backup_busy"},"502":{"description":"cloud_store_failed"},"503":{"description":"cloud_store_unavailable: the store did not confirm the request; retry"}"##,
+        r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured, cloud_backup_busy or cloud_backup_collection_disabled (a quarantine-only archive)"},"502":{"description":"cloud_store_failed or writer_authority_invalid"},"503":{"description":"cloud_store_unavailable or writer_authority_unavailable: the store or writer authority did not confirm the request; retry"}"##,
+    ),
     // REG-008 (coordinator, 2026-12-02, under the user's delegation): the
     // status view renders `retired` for a retired tenant (EPIC-004
     // ITEM-011), so the served phase enum names it. The admin test

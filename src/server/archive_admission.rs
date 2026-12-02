@@ -13,7 +13,8 @@ use super::super::{
     backup_policy::{DisposableWriterPolicy, Policy, check_writer_target},
     cloud_backup::archive::Checkpoint,
 };
-use super::attempt::{AttemptIdentity, AttemptNonce};
+use super::attempt::{AttemptIdentity, AttemptNonce, ClaimLinkage};
+use super::first_head::{FirstHead, SCHEMA as FIRST_HEAD_SCHEMA, Unpublished};
 use crate::CommitRefusal;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -193,27 +194,56 @@ pub(crate) struct CheckpointReceipt {
     pub checkpoint: Checkpoint,
 }
 
+/// CR-S4-1b (I-6): where this attempt's first-head receipt stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FirstHeadState {
+    /// No baseline receipt has been accepted yet.
+    Unbuilt,
+    /// The bytes the first accepted baseline receipt fixed, not yet
+    /// confirmed at the store. Every retry publishes exactly these.
+    Pending(Vec<u8>),
+    /// Confirmed at the store by an exact-bytes readback.
+    Published,
+    /// Other bytes hold the name, so the latch never opens.
+    Conflict,
+}
+
+impl FirstHeadState {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Unbuilt => "unbuilt",
+            Self::Pending(_) => "pending",
+            Self::Published => "published",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
 /// The data latch, archived position and commit ledger of one disposable
 /// writer attempt. Pure state: the writer fence holds it under its gate
 /// mutex and adds the ownership checks.
 pub(crate) struct Admission {
     identity: AttemptIdentity,
+    linkage: ClaimLinkage,
     budget: Budget,
     baseline: bool,
     position: Position,
     ledger: Option<Ledger>,
     generation: u64,
+    first_head: FirstHeadState,
 }
 
 impl Admission {
-    pub(crate) fn new(identity: AttemptIdentity, budget: Budget) -> Self {
+    pub(crate) fn new(identity: AttemptIdentity, linkage: ClaimLinkage, budget: Budget) -> Self {
         Self {
             identity,
+            linkage,
             budget,
             baseline: false,
             position: Position::Unknown("first_baseline_pending"),
             ledger: None,
             generation: 0,
+            first_head: FirstHeadState::Unbuilt,
         }
     }
 
@@ -331,11 +361,15 @@ impl Admission {
 
     /// Cuts the ledger for a snapshot of a database whose sequence was read
     /// under the same lock. A database that committed outside the ledger
-    /// makes the position unknown.
+    /// makes the position unknown. After a first-head conflict no cut is
+    /// taken: the latch can never open, so nothing more is uploaded.
     pub(crate) fn cut_snapshot(
         &mut self,
         database_sequence: u64,
     ) -> Result<CutToken, CommitRefusal> {
+        if self.first_head == FirstHeadState::Conflict {
+            return Err(CommitRefusal::ArchivePositionUnknown);
+        }
         let Some(ledger) = self.ledger else {
             return Err(CommitRefusal::ArchivePositionUnknown);
         };
@@ -459,15 +493,15 @@ impl Admission {
         Ok(())
     }
 
-    /// Confirms a published snapshot as the archived position, opening the
-    /// data latch the first time. Refuses anything that is not exactly this
-    /// attempt's baseline head for this cut; an inconsistent receipt also
-    /// makes the position unknown. Returns whether the latch opened.
-    pub(crate) fn confirm_snapshot(
+    /// The exact-receipt rule both confirmation steps share: `cut` is this
+    /// attempt's current cut, and `receipt` exactly this attempt's baseline
+    /// head for it, not behind the archived position. A receipt that names
+    /// another head also makes the position unknown.
+    fn accept_snapshot(
         &mut self,
         cut: &CutToken,
         receipt: &SnapshotReceipt,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<(), &'static str> {
         self.check_cut(cut)?;
         let identity = &self.identity;
         let record = &receipt.observed.record;
@@ -494,6 +528,96 @@ impl Admission {
         {
             return Err("receipt_regressed");
         }
+        Ok(())
+    }
+
+    /// CR-S4-1b (I-6), step 1 of a snapshot confirmation: checks `cut` and
+    /// `receipt` exactly as [`Self::confirm_snapshot`] will, opening and
+    /// advancing nothing, and returns the first-head receipt bytes still to
+    /// publish. `None` once they are published or the latch is open. The
+    /// first receipt accepted here fixes the bytes, so a retry publishes
+    /// the same bytes whichever later baseline it confirms.
+    pub(crate) fn check_snapshot(
+        &mut self,
+        cut: &CutToken,
+        receipt: &SnapshotReceipt,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        self.accept_snapshot(cut, receipt)?;
+        if self.baseline {
+            return Ok(None);
+        }
+        match &self.first_head {
+            FirstHeadState::Unbuilt => {
+                let bytes = self.first_head_bytes(receipt)?;
+                self.first_head = FirstHeadState::Pending(bytes.clone());
+                Ok(Some(bytes))
+            }
+            FirstHeadState::Pending(bytes) => Ok(Some(bytes.clone())),
+            FirstHeadState::Published => Ok(None),
+            FirstHeadState::Conflict => Err("first_head_conflict"),
+        }
+    }
+
+    /// I-6, step 2's outcome for `bytes`: only the exact pending bytes,
+    /// confirmed at the store, publish the receipt. A conflict is final and
+    /// makes the position unknown.
+    pub(crate) fn first_head_published(&mut self, bytes: &[u8], outcome: Result<(), Unpublished>) {
+        let FirstHeadState::Pending(pending) = &self.first_head else {
+            return;
+        };
+        match outcome {
+            Ok(()) if pending.as_slice() == bytes => self.first_head = FirstHeadState::Published,
+            Err(Unpublished::Conflict) => {
+                self.first_head = FirstHeadState::Conflict;
+                self.mark_unknown("first_head_conflict");
+            }
+            _ => {}
+        }
+    }
+
+    /// This attempt's first-head receipt for its first accepted baseline
+    /// `receipt` (I-5). Its head must be at the claim's frozen base when the
+    /// claim has one: no frame precedes the first baseline, so the first cut
+    /// is at C0, the restored base (I-7).
+    fn first_head_bytes(&self, receipt: &SnapshotReceipt) -> Result<Vec<u8>, &'static str> {
+        let record = &receipt.observed.record;
+        let head = record.head.clone().ok_or("receipt_mismatch")?;
+        if record
+            .base
+            .as_ref()
+            .is_some_and(|base| base.sequence != head.sequence)
+        {
+            return Err("first_head_not_at_base");
+        }
+        FirstHead {
+            schema: FIRST_HEAD_SCHEMA.into(),
+            epoch: self.identity.epoch,
+            writer_id: self.identity.writer_id.clone(),
+            attempt_nonce: self.identity.attempt.hex(),
+            claim_receipt_sha256: self.linkage.claim_receipt_sha256.clone(),
+            head,
+            head_revision: record.revision.clone(),
+            head_etag: receipt.observed.etag.clone(),
+            memory_binding_generation: self.linkage.memory_binding_generation,
+        }
+        .encode()
+    }
+
+    /// I-6, step 3: confirms a published snapshot as the archived position,
+    /// opening the data latch the first time, which needs this attempt's
+    /// first-head receipt published. Refuses anything that is not exactly
+    /// this attempt's baseline head for this cut, and an inconsistent
+    /// receipt also makes the position unknown. Returns whether the latch
+    /// opened.
+    pub(crate) fn confirm_snapshot(
+        &mut self,
+        cut: &CutToken,
+        receipt: &SnapshotReceipt,
+    ) -> Result<bool, &'static str> {
+        self.accept_snapshot(cut, receipt)?;
+        if !self.baseline && self.first_head != FirstHeadState::Published {
+            return Err("first_head_unpublished");
+        }
         self.position = Position::Known {
             sequence: cut.sequence,
             bytes: cut.bytes,
@@ -518,6 +642,7 @@ impl Admission {
             "baseline_confirmed": self.baseline,
             "archived_sequence": position,
             "unknown_reason": unknown,
+            "first_head": self.first_head.label(),
         })
     }
 }
@@ -551,6 +676,17 @@ pub(in crate::server) mod tests {
         }
     }
 
+    /// The claim facts S2 would hand over beside the identity (CR-S4-1a
+    /// I-4): a claim receipt digest and a memory-binding generation. The
+    /// generation is 0, the real value: a disposable writer refuses any
+    /// memory-bindings file at startup (coordinator decision 27).
+    pub(in crate::server) fn claim_linkage() -> ClaimLinkage {
+        ClaimLinkage {
+            claim_receipt_sha256: "5c".repeat(32),
+            memory_binding_generation: 0,
+        }
+    }
+
     /// A serving DD-009 disposable fence over `memory`, claimed like the
     /// legacy fence fixtures, for the startup attempt `[nonce; 16]`.
     pub(in crate::server) fn disposable_fence(
@@ -567,6 +703,7 @@ pub(in crate::server) mod tests {
             AuthorityStore::new(memory.clone(), "test/".into()),
             claim.clone(),
             attempt_identity(&claim, nonce),
+            claim_linkage(),
             budget,
         )
         .unwrap();
@@ -727,5 +864,135 @@ pub(in crate::server) mod tests {
         for (why, identity, claim) in cases {
             assert!(identity.check(&claim).is_err(), "{why}");
         }
+    }
+
+    /// A claim on a fresh authority over its own store, for the pure tests.
+    fn fresh_claim() -> (Arc<Memory>, AuthorityStore, Claim) {
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        let prepared = store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        let (claim, _) = store.claim(&prepared, 1).unwrap();
+        (memory, store, claim)
+    }
+
+    /// DD-009 CR-S4-1a (I-4): S3 refuses a malformed claim linkage, which
+    /// the first-head receipt would bind, before any fence exists.
+    #[test]
+    fn claim_linkage_must_be_well_formed() {
+        claim_linkage().check().unwrap();
+        let mut largest = claim_linkage();
+        largest.memory_binding_generation = (1 << 53) - 1;
+        largest.check().unwrap();
+        type Change = fn(&mut ClaimLinkage);
+        let cases: [(&str, Change); 4] = [
+            ("short digest", |l| l.claim_receipt_sha256.truncate(63)),
+            ("uppercase digest", |l| {
+                l.claim_receipt_sha256 = "5C".repeat(32)
+            }),
+            ("empty digest", |l| l.claim_receipt_sha256.clear()),
+            ("generation above 2^53 - 1", |l| {
+                l.memory_binding_generation = 1 << 53
+            }),
+        ];
+        let (memory, _, claim) = fresh_claim();
+        for (why, change) in cases {
+            let mut linkage = claim_linkage();
+            change(&mut linkage);
+            assert!(linkage.check().is_err(), "{why}");
+            let fence = WriterFence::disposable(
+                AuthorityStore::new(memory.clone(), "test/".into()),
+                claim.clone(),
+                attempt_identity(&claim, 9),
+                linkage,
+                Budget {
+                    commits: 1,
+                    bytes: 1,
+                },
+            );
+            assert!(fence.is_err(), "{why}");
+        }
+    }
+
+    /// DD-009 CR-S4-1b (I-6), the pure state: the first baseline opens the
+    /// latch only once its first-head receipt is published. The first
+    /// accepted receipt fixes the bytes and every retry gets them back. A
+    /// refused or unresolved write, or other bytes confirmed, publish
+    /// nothing. A conflict is final. Later baselines publish nothing.
+    #[test]
+    fn a_first_baseline_opens_only_after_its_receipt_is_published() {
+        let (_, store, claim) = fresh_claim();
+        let fresh = || {
+            let budget = Budget {
+                commits: 5,
+                bytes: 1 << 20,
+            };
+            let mut admission =
+                Admission::new(attempt_identity(&claim, 9), claim_linkage(), budget);
+            admission.begin_ledger(4).unwrap();
+            admission
+        };
+        let mut admission = fresh();
+        let cut = admission.cut_snapshot(4).unwrap();
+        let first = receipt(&store, &claim, 4, 1);
+        assert_eq!(
+            admission.confirm_snapshot(&cut, &first),
+            Err("first_head_unpublished")
+        );
+        assert_eq!(admission.admit_reads(), Err(CommitRefusal::ArchiveNotReady));
+        let bytes = admission
+            .check_snapshot(&cut, &first)
+            .unwrap()
+            .expect("the first baseline has a receipt to publish");
+        let written = super::super::first_head::decode_first_head(&bytes).unwrap();
+        assert_eq!(Some(written.head), first.observed.record.head.clone());
+        assert_eq!(written.head_etag, first.observed.etag);
+        let cut = admission.cut_snapshot(4).unwrap();
+        let second = receipt(&store, &claim, 4, 2);
+        assert_eq!(
+            admission.check_snapshot(&cut, &second),
+            Ok(Some(bytes.clone()))
+        );
+        for outcome in [Err(Unpublished::Failed), Err(Unpublished::Unresolved)] {
+            admission.first_head_published(&bytes, outcome);
+            assert_eq!(
+                admission.confirm_snapshot(&cut, &second),
+                Err("first_head_unpublished"),
+                "{outcome:?}"
+            );
+        }
+        let mut other = bytes.clone();
+        other.push(b' ');
+        admission.first_head_published(&other, Ok(()));
+        assert_eq!(
+            admission.confirm_snapshot(&cut, &second),
+            Err("first_head_unpublished")
+        );
+        assert_eq!(
+            admission.check_snapshot(&cut, &second),
+            Ok(Some(bytes.clone()))
+        );
+        admission.first_head_published(&bytes, Ok(()));
+        assert_eq!(admission.check_snapshot(&cut, &second), Ok(None));
+        assert_eq!(admission.confirm_snapshot(&cut, &second), Ok(true));
+        admission.admit_reads().unwrap();
+        let cut = admission.cut_snapshot(4).unwrap();
+        let third = receipt(&store, &claim, 4, 3);
+        assert_eq!(admission.check_snapshot(&cut, &third), Ok(None));
+        assert_eq!(admission.confirm_snapshot(&cut, &third), Ok(false));
+
+        let mut admission = fresh();
+        let cut = admission.cut_snapshot(4).unwrap();
+        let fourth = receipt(&store, &claim, 4, 4);
+        let bytes = admission.check_snapshot(&cut, &fourth).unwrap().unwrap();
+        admission.first_head_published(&bytes, Err(Unpublished::Conflict));
+        assert!(!admission.position_known());
+        assert_eq!(
+            admission.cut_snapshot(4),
+            Err(CommitRefusal::ArchivePositionUnknown)
+        );
+        assert!(admission.confirm_snapshot(&cut, &fourth).is_err());
+        assert_eq!(admission.admit_reads(), Err(CommitRefusal::ArchiveNotReady));
     }
 }
