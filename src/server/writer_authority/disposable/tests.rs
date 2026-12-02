@@ -27,8 +27,11 @@ use crate::server::{
 };
 
 /// The S7 harness's own control client, for the gate tests that drive a
-/// started control channel over the wire.
+/// started control channel over the wire. `barrier::control_tests` loads the
+/// same file as its own private module, which is intended: each test module
+/// keeps its copy private.
 #[cfg(all(unix, any(target_os = "linux", feature = "ha-fault-barriers")))]
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../../tests/support/ha_control/mod.rs"]
 mod client;
 
