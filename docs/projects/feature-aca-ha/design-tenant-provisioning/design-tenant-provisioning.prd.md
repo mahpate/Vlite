@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-17, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-21, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2764,6 +2764,17 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - CR-S4-2: a pure validator over projected enrollment bytes. The generate_dd009/files refusal reader_enrollment_unproven stays until trusted dispatch exists.
     - CR-S4-5: the missing T1-T9 interleavings.
   - CR-S4-1 waits for the CR-S5-1 classifier. CR-S5-L4 waits for S2c.
+- **Decision 20 (2026-12-02, S8 live-campaign readiness; source: readiness report `dd009-s8-readiness.md`, commit `69ad042a`):**
+  - (a) S8-03 is a seeded install. A legacy writer publishes the E=1 HA base, `prepare_transfer` moves it to E=2, and a disposable-v1 writer restores and claims. A true fresh install stays the refusal `writer_image_base_missing` (boundary, decision 16c).
+  - (b) S8 live runs only the production build. Per D-S8-1, no `ha-fault-barriers` build is deployed anywhere, including run-owned registries. Barrier-precise interleavings are covered by the S7 two-process Azurite harness. S8 live covers platform faults: revision restart, replica deletion, EmptyDir loss, scale 0↔1, transfer to E+1 while the old writer runs, misconfiguration refusals, and exact cleanup. There is no relay and no in-replica supervisor.
+  - (c) The live witness read path is structured logs: `writer_image_receipt` (info) and `writer_image_quarantined` (warn), carrying the offline-reader fields, the `writer_id` 8-char prefix only, and no keys. There is no network route.
+  - (d) Two-phase build: a run-tagged ACR and `az acr build` of the production target produce the image digest. Inputs, including the digest, are validated before deployment. Cleanup deletes the ACR by exact ID.
+  - (e) The inventory baseline is the 7 resources of `vlite-ha-test-20261126` by exact ID, 0 `vliteMeasurement`-tagged, the single ME_ group `ME_vlite-ha-qual-env-20261128_vlite-ha-test-20261126_westus2`, and 0 role assignments at or below the RG. Inherited management-group grants are out of scope.
+  - (f) S8 excludes strict-reader enrollment until CR-S4-1 lands. Any reader uses the legacy profile. Pin writes use the built-in Storage Blob Data Contributor at run-owned container scope; no custom roles.
+  - (g) Zero unarchived budgets are valid (D-S8-2).
+  - (h) The writer profile comes from the authority-record marker (CR-S5-1), set by `authority init --writer-profile disposable-v1`. No `profile.json`.
+  - (i) S8 reuses an existing managed environment and creates none. Run-owned resources (container apps, ACR, storage account and role assignments on them) are run-tagged and deleted by exact ID.
+- **Decision 21** assigns completion of the offline-testable S8 harness to the HA CI green session. The live run needs a separate coordinator go.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);

@@ -672,6 +672,14 @@ impl Service {
     /// state, group commit, snapshot reads, TLS identities and encryption key.
     /// Router state (tokens, sessions) is shared separately by the runtime.
     fn successor(&self, database: Database) -> std::io::Result<Self> {
+        // DD-009 S3: a disposable writer's commit meter is bound to the
+        // database it was installed on, so a new generation would commit
+        // frames its ledger never sees.
+        if self.writer_fence.is_disposable() {
+            return Err(std::io::Error::other(
+                "a DD-009 disposable writer cannot start a successor generation",
+            ));
+        }
         let mut next = Self::try_new_with_key(database, self.encryption_key.clone())?;
         next.providers = self.providers.clone();
         next.tls = self.tls.clone();
@@ -2324,7 +2332,12 @@ impl From<Error> for ApiError {
             Error::NotKvCollection => {
                 Self::new(StatusCode::CONFLICT, "not_kv_collection", error.to_string())
             }
-            error => internal(error),
+            // DD-009 S3: a disposable writer's commit meter refused the frame
+            // before appending anything; legacy databases have no meter.
+            error => match crate::commit_refusal(&error) {
+                Some(refusal) => refusal.into(),
+                None => internal(error),
+            },
         }
     }
 }

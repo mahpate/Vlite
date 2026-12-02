@@ -2,7 +2,7 @@
 
 Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet at `6005c9df`. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 7, 8, 10 and 11).
 
-Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11 and 16 (design PRD, "Coordinator decisions 3-17, D-S8-1/2, change requests and runbook codes").
+Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11 and 16 (design PRD, "Coordinator decisions 3-21, D-S8-1/2, change requests and runbook codes").
 
 ## 1. Profile discriminator
 
@@ -16,6 +16,8 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
   - REST only (`--grpc-bind` refused);
   - `--writer-image-root <dir>` (flag only; there is no environment variable).
 - `disposable-v1` refuses the positional database path and `--create-if-missing`. The database path is derived from the attempt (section 4). `--writer-image-root` without `disposable-v1` is refused.
+- CR-S3-3 (coordinator, 2026-12-02): `disposable-v1` also requires `--archive-policy-file` (the policy carries its `disposable_writer` budget) and refuses `VLITE_ADMIN_DIR`, both with `invalid_arguments` before anything is created or contacted. Webhooks, compaction, local backups, admin restores and tenant deployments rely on a disposable writer having no admin directory. `tests/server_cli.rs` pins both refusals.
+- Agent decision (S2b): the path-less form is selected when the first argument is `--writer-profile`, or when `VLITE_WRITER_PROFILE` is set to anything but `legacy` and the first argument is an option. Every other invocation names the database first, as before, so `legacy` and unset are unchanged; a database literally named `--writer-profile` needs a `./` prefix. `--writer-profile` and `--writer-image-root` are given once; a repeat is refused with `invalid_arguments`, and neither value is echoed.
 - Both flags are added to `SERVER_FLAGS`, so `vlite-server --help` and `tests/server_cli.rs` list them.
 - Help text, appended to the existing "Writer authority:" usage line: `[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`. S7 matches help text exactly, so any later change to this string is an interface change.
 

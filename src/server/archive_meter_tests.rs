@@ -4,7 +4,7 @@
 //! the append, so no transport, background path or concurrency can commit
 //! past the latch or the budget.
 use super::admission::tests::{disposable_fence, receipt};
-use super::admission::{Budget, CutToken, engine_error};
+use super::admission::{Budget, CutToken};
 use super::{State, WriterFence};
 use crate::server::ApiError;
 use crate::server::authority::{AuthorityStore, Claim, Record};
@@ -380,7 +380,7 @@ async fn disposable_group_and_queued_writes_cannot_oversubscribe() {
                 let service = service.clone();
                 tokio::spawn(async move {
                     service
-                        .run_mutation(1024, move |db| put(db, id).map_err(engine_error))
+                        .run_mutation(1024, move |db| put(db, id).map_err(ApiError::from))
                         .await
                 })
             })
