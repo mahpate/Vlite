@@ -996,6 +996,11 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "/v1/memory/{id}/facts/correct",
         "evidence collections are the binding's own and resolved from the binding; tests/server_memory_*.rs own these routes",
     ),
+    (
+        "POST",
+        "/v1/admin/tenant-deployment-operations/{id}/{id}",
+        "only the DD-002 delivery grant names graphs (grant.graphs of issue-credentials and replace-credentials): grant patterns checked for shape only by credentials::candidate_grant through graph_binding, exactly like POST /v1/admin/users, which the matrix covers; no graph is looked up, resolved or opened",
+    ),
 ];
 
 /// Routes the router serves that `openapi.json` does not document yet; none
