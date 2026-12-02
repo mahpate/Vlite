@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use super::{
     ApiError,
-    authority::{AuthorityError, AuthorityStore, Claim},
+    authority::{AuthorityError, AuthorityStore, Claim, Observed},
     gateway, log_stderr,
 };
 
@@ -23,6 +23,10 @@ pub(super) mod admission;
 /// DD-009 S2 -> S3 handoff: one startup attempt's identity.
 #[path = "writer_attempt.rs"]
 pub(super) mod attempt;
+/// DD-009 D-S8-1: the barrier site of the archive work on a thread.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+#[path = "archive_barrier.rs"]
+pub(super) mod barrier_site;
 /// DD-009 S3 (c): the engine commit meter against a real database.
 #[cfg(test)]
 #[path = "archive_meter_tests.rs"]
@@ -283,7 +287,7 @@ impl WriterFence {
         let Some(inner) = self.inner.as_ref().filter(|inner| inner.budget.is_some()) else {
             return Err(super::internal(admission::NOT_DISPOSABLE));
         };
-        let outcome = self.verify_then(false, |gate| {
+        let outcome = self.verify_then(false, |gate, _| {
             let Some(admission) = gate.admission.as_mut() else {
                 return Err("not_disposable");
             };
@@ -310,6 +314,80 @@ impl WriterFence {
                 inner.archive_event("writer_archive_position_unknown", admission);
             }
         });
+    }
+
+    /// A disposable writer without a known archived position (before its
+    /// first baseline, or after an unknown mark) archives only by a new
+    /// snapshot, never a checkpoint. False for every other writer.
+    pub(super) fn needs_snapshot(&self) -> bool {
+        self.with_admission(|_, admission| !admission.position_known())
+            .unwrap_or(false)
+    }
+
+    /// DD-009 D-S8-1: the barrier site of a disposable writer whose first
+    /// baseline is not confirmed yet. `None` once it is, and for every other
+    /// writer, which reaches no first-head barrier.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn first_head_site(&self) -> Option<super::writer_authority::barrier::Site> {
+        self.with_admission(|_, admission| admission.first_head_site())
+            .flatten()
+    }
+
+    /// DD-009 D-S8-1: a disposable writer's barrier site, which its archive
+    /// publications enter (`barrier_site::enter`); `None` for every other
+    /// writer, which reaches no S3 barrier.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn barrier_site(&self) -> Option<super::writer_authority::barrier::Site> {
+        self.with_admission(|_, admission| admission.barrier_site())
+    }
+
+    /// Cuts the ledger for a checkpoint `segment` exported from the
+    /// database whose sequence was read under the same lock as the export.
+    pub(super) fn cut_checkpoint(
+        &self,
+        sequence: u64,
+        segment: &crate::LogSegment,
+    ) -> Result<admission::CutToken, ApiError> {
+        self.with_admission(|inner, admission| {
+            let known = admission.position_known();
+            let cut = admission.cut_checkpoint(sequence, segment);
+            if known && !admission.position_known() {
+                inner.archive_event("writer_archive_position_unknown", admission);
+            }
+            cut.map_err(ApiError::from)
+        })
+        .unwrap_or_else(|| Err(super::internal(admission::NOT_DISPOSABLE)))
+    }
+
+    /// Confirms this attempt's appended checkpoint for `cut`, advancing the
+    /// archived position to exactly the cut. Revalidates ownership and
+    /// checks the receipt against the authority head that check read; a
+    /// fence, drain or uncertain commit since the check began, or any
+    /// receipt that is not exactly this cut's checkpoint at the head, is
+    /// refused.
+    pub(super) fn confirm_checkpoint(
+        &self,
+        cut: &admission::CutToken,
+        receipt: &admission::CheckpointReceipt,
+    ) -> Result<(), ApiError> {
+        let Some(inner) = self.inner.as_ref().filter(|inner| inner.budget.is_some()) else {
+            return Err(super::internal(admission::NOT_DISPOSABLE));
+        };
+        let outcome = self.verify_then(false, |gate, observed| {
+            let Some(admission) = gate.admission.as_mut() else {
+                return Err("not_disposable");
+            };
+            let confirmed = admission.confirm_checkpoint(cut, receipt, observed);
+            if confirmed.is_err() {
+                inner.archive_event("writer_archive_receipt_refused", admission);
+            }
+            confirmed
+        });
+        match outcome {
+            Err(()) => Err(AuthorityError::Unavailable.into()),
+            Ok(Err(reason)) => Err(admission::position_unknown(reason)),
+            Ok(Ok(())) => Ok(()),
+        }
     }
 
     pub(super) fn state(&self) -> State {
@@ -530,16 +608,17 @@ impl WriterFence {
         if self.inner.is_none() {
             return Ok(());
         }
-        self.verify_then(after_commit, |_| ())
+        self.verify_then(after_commit, |_, _| ())
     }
 
     /// Verifies ownership and, only when the check is still current (no
     /// failure, fence or drain since it began), applies `apply` in the same
-    /// critical section that accepts the check.
+    /// critical section that accepts the check, with the authority record
+    /// the check read.
     fn verify_then<T>(
         &self,
         after_commit: bool,
-        apply: impl FnOnce(&mut Gate) -> T,
+        apply: impl FnOnce(&mut Gate, &Observed) -> T,
     ) -> Result<T, ()> {
         let Some(inner) = &self.inner else {
             return Err(());
@@ -563,13 +642,13 @@ impl WriterFence {
         gate.samples.push_back(elapsed);
         gate.max = gate.max.max(elapsed);
         match result {
-            Ok(_) => {
+            Ok(observed) => {
                 if gate.generation == generation
                     && !gate.uncertain
                     && matches!(gate.state, State::Serving | State::AuthorityUnavailable)
                 {
                     gate.state = State::Serving;
-                    return Ok(apply(&mut gate));
+                    return Ok(apply(&mut gate, &observed));
                 }
                 if after_commit {
                     inner.unavailable(&mut gate, true);
@@ -1642,5 +1721,243 @@ mod tests {
             "writer_archive_position_unknown",
         );
         assert_eq!(d.fence.cut_snapshot(5).unwrap().bytes(), u64::MAX);
+    }
+
+    /// DD-009 S3 (d), design 3.3: a checkpoint cut must continue exactly
+    /// the archived position, cover the whole unarchived tail and carry
+    /// exactly the frame bytes the meter reserved since; anything else
+    /// makes the position unknown. Its receipt advances the position to
+    /// exactly the cut, and only while the authority head is that
+    /// checkpoint; any other receipt is refused and makes the position
+    /// unknown. A snapshot cut, or one older than an unknown mark,
+    /// confirms no checkpoint.
+    #[test]
+    fn disposable_checkpoint_advances_only_to_its_exact_cut() {
+        use super::super::authority::HeadRef;
+        use super::super::cloud_backup::{archive::Checkpoint, new_set_id};
+        use super::admission::CheckpointReceipt;
+        use crate::{CommitMeter, CommitRefusal, LogSegment};
+        // A confirmed baseline at 4, then frames 5 and 6 of 100 and 50 bytes.
+        let fresh = || {
+            let d = disposable_with(
+                Budget {
+                    commits: 3,
+                    bytes: u64::MAX,
+                },
+                9,
+            );
+            let meter = Meter(d.fence.clone());
+            d.fence.begin_ledger(4).unwrap();
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            let receipt = baseline(&d, &cut, 1);
+            d.fence.confirm_snapshot(&cut, &receipt).unwrap();
+            meter.admit(5, 100).unwrap();
+            meter.admit(6, 50).unwrap();
+            (d, meter, receipt.set_id)
+        };
+        let segment = |base: u64, last: u64, head: u64, frames: usize| LogSegment {
+            lineage: 1,
+            header: Vec::new(),
+            base_sequence: base,
+            last_sequence: last,
+            head_sequence: head,
+            frames: vec![0; frames],
+        };
+        let unknown = |d: &Disposable| {
+            error(
+                d.fence.admit_mutation(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_position_unknown",
+            );
+        };
+        for (why, database, cut) in [
+            ("archive_diverged", 6, segment(5, 6, 6, 50)),
+            ("ledger_diverged", 6, segment(4, 6, 6, 149)),
+            ("ledger_diverged", 6, segment(4, 6, 6, 151)),
+            ("segment_truncated", 6, segment(4, 5, 6, 100)),
+            ("ledger_diverged", 7, segment(4, 7, 7, 150)),
+        ] {
+            let (d, _, _) = fresh();
+            let refused = d.fence.cut_checkpoint(database, &cut);
+            assert!(refused.is_err(), "{why}");
+            unknown(&d);
+            let reason = d
+                .fence
+                .with_admission(|_, admission| admission.log_fields()["unknown_reason"].clone());
+            assert_eq!(reason, Some(json!(why)));
+        }
+        let checkpoint = |sequence: u64, base: u64| Checkpoint {
+            sequence,
+            base_sequence: base,
+            segment_sha256: "d".repeat(64),
+            segment_bytes: 1,
+            bundle_sha256: "e".repeat(64),
+            bundle_bytes: 1,
+            chain_sha256: "f".repeat(64),
+            captured_unix_ms: 1,
+        };
+        // What the checkpoint's head CAS leaves at the authority.
+        let advance = |d: &Disposable, set_id: &str, change: &dyn Fn(&mut HeadRef)| {
+            let mut head = HeadRef {
+                epoch: d.claim.epoch,
+                set_id: set_id.into(),
+                manifest_sha256: "a".repeat(64),
+                index_sha256: Some("b".repeat(64)),
+                sequence: 6,
+                chain_sha256: "f".repeat(64),
+            };
+            change(&mut head);
+            let current = d.store.read().unwrap();
+            d.store.advance_head(&d.claim, &current, head).unwrap();
+        };
+        type Change = fn(&mut CheckpointReceipt);
+        let receipts: [(&str, Change); 4] = [
+            ("receipt set", |r| {
+                r.set_id = new_set_id(1_700_000_000_999).unwrap()
+            }),
+            ("receipt chain", |r| {
+                r.checkpoint.chain_sha256 = "0".repeat(64)
+            }),
+            ("receipt sequence", |r| r.checkpoint.sequence = 5),
+            ("receipt base", |r| r.checkpoint.base_sequence = 5),
+        ];
+        type HeadChange = fn(&mut HeadRef);
+        let heads: [(&str, HeadChange); 4] = [
+            ("head set", |h| {
+                h.set_id = new_set_id(1_700_000_000_999).unwrap()
+            }),
+            ("head chain", |h| h.chain_sha256 = "0".repeat(64)),
+            ("head sequence", |h| h.sequence = 7),
+            ("snapshot head", |h| h.index_sha256 = None),
+        ];
+        let cases =
+            receipts
+                .into_iter()
+                .map(|(why, change)| (why, change, (|_: &mut HeadRef| {}) as HeadChange))
+                .chain(heads.into_iter().map(|(why, change)| {
+                    (why, (|_: &mut CheckpointReceipt| {}) as Change, change)
+                }));
+        for (why, receipt_change, head_change) in cases {
+            let (d, _, set_id) = fresh();
+            let cut = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+            let mut receipt = CheckpointReceipt {
+                set_id: set_id.clone(),
+                checkpoint: checkpoint(6, 4),
+            };
+            receipt_change(&mut receipt);
+            advance(&d, &set_id, &head_change);
+            assert!(d.fence.confirm_checkpoint(&cut, &receipt).is_err(), "{why}");
+            unknown(&d);
+        }
+        // The authority record must still be this attempt's.
+        type RecordChange = fn(&mut Record);
+        let records: [(&str, RecordChange); 3] = [
+            ("installation", |r| r.installation_id = "other".into()),
+            ("scope", |r| r.scope_id = "other".into()),
+            ("lineage", |r| r.lineage = "fedcba9876543210".into()),
+        ];
+        for (why, change_record) in records {
+            let (d, _, set_id) = fresh();
+            let cut = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+            advance(&d, &set_id, &|_: &mut HeadRef| {});
+            change(&d.memory, change_record);
+            let receipt = CheckpointReceipt {
+                set_id,
+                checkpoint: checkpoint(6, 4),
+            };
+            assert!(d.fence.confirm_checkpoint(&cut, &receipt).is_err(), "{why}");
+            unknown(&d);
+        }
+        // A cut whose base the position has left since (a newer baseline)
+        // confirms nothing, and the new position stays known.
+        let (d, _, set_id) = fresh();
+        let cut = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+        let snapshot = d.fence.cut_snapshot(6).unwrap();
+        d.fence
+            .confirm_snapshot(&snapshot, &baseline(&d, &snapshot, 2))
+            .unwrap();
+        let receipt = CheckpointReceipt {
+            set_id,
+            checkpoint: checkpoint(6, 4),
+        };
+        assert!(d.fence.confirm_checkpoint(&cut, &receipt).is_err());
+        d.fence.admit_mutation().unwrap();
+        // A snapshot cut is not a checkpoint cut, and a cut older than an
+        // unknown mark stays stale after a new baseline.
+        let (d, _, set_id) = fresh();
+        let receipt = CheckpointReceipt {
+            set_id: set_id.clone(),
+            checkpoint: checkpoint(6, 4),
+        };
+        advance(&d, &set_id, &|_: &mut HeadRef| {});
+        let snapshot = d.fence.cut_snapshot(6).unwrap();
+        assert!(d.fence.confirm_checkpoint(&snapshot, &receipt).is_err());
+        let stale = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+        d.fence.mark_archive_unknown("test_unknown");
+        assert!(d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).is_err());
+        let cut = d.fence.cut_snapshot(6).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 2))
+            .unwrap();
+        assert!(d.fence.confirm_checkpoint(&stale, &receipt).is_err());
+        d.fence.admit_mutation().unwrap();
+        // A checkpoint cut another attempt minted for the same tail, under
+        // the same claim, never confirms this attempt's checkpoint; only the
+        // identity check can refuse it, and the position stays known.
+        let (d, _, set_id) = fresh();
+        let other = {
+            let fence = WriterFence::disposable(
+                AuthorityStore::new(d.memory.clone(), "test/".into()),
+                d.claim.clone(),
+                attempt_identity(&d.claim, 8),
+                Budget {
+                    commits: 3,
+                    bytes: u64::MAX,
+                },
+            )
+            .unwrap();
+            fence.transition(State::Recovering).unwrap();
+            fence.transition(State::Serving).unwrap();
+            fence.begin_ledger(4).unwrap();
+            let cut = fence.cut_snapshot(4).unwrap();
+            fence
+                .confirm_snapshot(&cut, &baseline(&d, &cut, 30))
+                .unwrap();
+            let meter = Meter(fence.clone());
+            meter.admit(5, 100).unwrap();
+            meter.admit(6, 50).unwrap();
+            fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap()
+        };
+        advance(&d, &set_id, &|_: &mut HeadRef| {});
+        let receipt = CheckpointReceipt {
+            set_id,
+            checkpoint: checkpoint(6, 4),
+        };
+        assert!(d.fence.confirm_checkpoint(&other, &receipt).is_err());
+        d.fence.admit_mutation().unwrap();
+        let cut = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+        d.fence.confirm_checkpoint(&cut, &receipt).unwrap();
+        // The exact receipt moves the position to the cut, never further: a
+        // frame reserved after the cut stays charged.
+        let (d, meter, set_id) = fresh();
+        let cut = d.fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap();
+        assert_eq!((cut.sequence(), cut.bytes()), (6, 150));
+        meter.admit(7, 10).unwrap();
+        advance(&d, &set_id, &|_: &mut HeadRef| {});
+        d.fence
+            .confirm_checkpoint(
+                &cut,
+                &CheckpointReceipt {
+                    set_id,
+                    checkpoint: checkpoint(6, 4),
+                },
+            )
+            .unwrap();
+        meter.admit(8, 1).unwrap();
+        meter.admit(9, 1).unwrap();
+        assert_eq!(
+            meter.admit(10, 1),
+            Err(CommitRefusal::UnarchivedBudgetExceeded)
+        );
     }
 }

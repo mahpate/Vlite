@@ -111,7 +111,7 @@ backend has no admin path); files without a v4 lineage are refused.
 Stop that server before starting the authority-enabled writer.
 
 ```text
-vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>]
+vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]
 ```
 
 ```powershell
@@ -128,6 +128,10 @@ IDs use 1-128 ASCII letters, digits, `.`, `_` or `-`. Initialization creates
 the authority once (`writer_authority_exists` otherwise); show never mutates
 it. Both print schema, installation/scope IDs, lineage, epoch, revision,
 phase, `writer_present`, base and head as JSON, never the full writer ID.
+`--writer-profile` (default `legacy`) records the writer profile the target
+is created for, permanently. A `disposable-v1` target also prints
+`"writer_profile": "disposable-v1"`, and a legacy writer refuses it with
+HTTP 409 `writer_profile_mismatch` before restoring or claiming anything.
 For Azurite add `--shared-key-file <path>` to authority commands and
 `--authority-shared-key-file <path>` to server startup. Authority options
 have no environment-variable or ambient backup-key fallback.

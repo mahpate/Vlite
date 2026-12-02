@@ -46,6 +46,9 @@ pub struct EnrollmentTarget {
     pub claim_revision: String,
     pub startup_attempt_nonce: String,
     pub receipt_sha256: String,
+    pub receipt_etag: String,
+    pub first_head_sha256: String,
+    pub first_head_etag: String,
     /// Audit context, not a required revision for future same-claim progress.
     pub source_revision: String,
     pub source_etag: String,
@@ -61,7 +64,7 @@ fn refused(detail: &str) -> ApiError {
 }
 
 impl EnrollmentTarget {
-    pub const SCHEMA: &str = "vlite.reader-enrollment/1";
+    pub const SCHEMA: &str = "vlite.reader-enrollment/2";
 
     pub(in crate::server::reader_apply) fn validate(&self, file: &Path) -> Result<(), ApiError> {
         self.validate_identity()?;
@@ -97,7 +100,16 @@ impl EnrollmentTarget {
     }
 
     fn validate_identity(&self) -> Result<(), ApiError> {
+        if self.schema != Self::SCHEMA {
+            return Err(error(
+                "reader_apply_invalid",
+                "unsupported strict enrollment target",
+            ));
+        }
         let hex = |value: &str, len| value.len() == len && cloud::lower_hex(value.as_bytes());
+        let etag = |value: &str| {
+            !value.is_empty() && value.len() <= 1024 && !value.bytes().any(|b| b.is_ascii_control())
+        };
         let id = |value: &str| {
             (1..=128).contains(&value.len())
                 && value
@@ -105,20 +117,20 @@ impl EnrollmentTarget {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         };
         let head = &self.selected_head;
-        if self.schema != Self::SCHEMA
-            || !cloud::is_sha256(&self.archive_target_sha256)
+        if !cloud::is_sha256(&self.archive_target_sha256)
             || !id(&self.installation_id)
             || !id(&self.scope_id)
             || !hex(&self.lineage, 16)
             || self.epoch == 0
             || !hex(&self.writer_id, 32)
             || !hex(&self.claim_revision, 32)
-            || !hex(&self.startup_attempt_nonce, 64)
+            || !hex(&self.startup_attempt_nonce, 32)
             || !cloud::is_sha256(&self.receipt_sha256)
+            || !etag(&self.receipt_etag)
+            || !cloud::is_sha256(&self.first_head_sha256)
+            || !etag(&self.first_head_etag)
             || !hex(&self.source_revision, 32)
-            || self.source_etag.is_empty()
-            || self.source_etag.len() > 1024
-            || self.source_etag.bytes().any(|b| b.is_ascii_control())
+            || !etag(&self.source_etag)
             || !cloud::valid_set_id(&self.baseline_set_id)
             || !cloud::is_sha256(&self.baseline_manifest_sha256)
             || head.epoch != self.epoch

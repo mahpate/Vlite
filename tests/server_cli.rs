@@ -2488,3 +2488,58 @@ fn help_server_flags_match_the_launch_parser_exactly() {
     }
     assert!(!path.exists());
 }
+
+/// CR-S5-S2b: the `authority` usage lists exactly the flags its parser
+/// accepts and marks the init-only ones, `--writer-profile` among them:
+/// `init` accepts every listed flag, and `show` refuses exactly the
+/// init-only ones as not its options.
+#[test]
+fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
+    let error = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let line: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        line["error"].as_str().unwrap().to_owned()
+    };
+    let flags = |text: &str| {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|word| word.starts_with("--"))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let usage = error(&["authority"]);
+    let usage = usage.split("; usage: ").nth(1).expect("usage").to_owned();
+    assert!(
+        usage.ends_with("[init only: --writer-profile legacy|disposable-v1]"),
+        "{usage}"
+    );
+    let listed = flags(&usage);
+    assert_eq!(
+        listed.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "--installation-id",
+            "--lineage",
+            "--scope-id",
+            "--shared-key-file",
+            "--target-file",
+            "--writer-profile",
+        ]
+    );
+    let (_, init_part) = usage.split_once("[init only").unwrap();
+    let init_only = flags(init_part);
+    for flag in &listed {
+        let init = error(&["authority", "init", flag.as_str(), "x"]);
+        assert!(!init.contains("is not an option"), "{flag}: {init}");
+        let show = error(&["authority", "show", flag.as_str(), "x"]);
+        assert_eq!(
+            show.contains("argument 1 is not an option of this command"),
+            init_only.contains(flag),
+            "{flag}: {show}"
+        );
+    }
+}

@@ -11,6 +11,7 @@ use super::super::{
     ApiError,
     authority::{AuthorityError, Observed},
     backup_policy::{DisposableWriterPolicy, Policy, check_writer_target},
+    cloud_backup::archive::Checkpoint,
 };
 use super::attempt::{AttemptIdentity, AttemptNonce};
 use crate::CommitRefusal;
@@ -141,6 +142,9 @@ pub(crate) struct CutToken {
     /// The unknown-position generation when the cut was taken: a cut older
     /// than the last unknown mark never clears it.
     generation: u64,
+    /// For a checkpoint segment, the archived position it continues; `None`
+    /// for a snapshot.
+    continues: Option<u64>,
 }
 
 impl CutToken {
@@ -179,6 +183,16 @@ pub(crate) struct SnapshotReceipt {
     pub database_sha256: String,
 }
 
+/// The checkpoint `Sets::append_checkpoint_ha` appended for a cut, and the
+/// set whose archive it extends. It returns only after its head CAS
+/// succeeded or was read back exactly; the head is checked against the
+/// authority record read when ownership is revalidated.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointReceipt {
+    pub set_id: String,
+    pub checkpoint: Checkpoint,
+}
+
 /// The data latch, archived position and commit ledger of one disposable
 /// writer attempt. Pure state: the writer fence holds it under its gate
 /// mutex and adds the ownership checks.
@@ -209,6 +223,22 @@ impl Admission {
 
     pub(crate) fn baseline_confirmed(&self) -> bool {
         self.baseline
+    }
+
+    /// DD-009 D-S8-1: this attempt's barrier site.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(in crate::server) fn barrier_site(&self) -> super::super::writer_authority::barrier::Site {
+        self.identity.barrier_site(None)
+    }
+
+    /// DD-009 D-S8-1: this attempt's barrier site while its first baseline
+    /// is unconfirmed, the runtime's first-head path (S2 interface section
+    /// 9, steps 11-13); `None` once the latch has opened.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(in crate::server) fn first_head_site(
+        &self,
+    ) -> Option<super::super::writer_authority::barrier::Site> {
+        (!self.baseline).then(|| self.barrier_site())
     }
 
     /// Reads wait only for the first baseline: an incomplete installation
@@ -320,7 +350,99 @@ impl Admission {
             sequence: ledger.sequence,
             bytes: ledger.bytes,
             generation: self.generation,
+            continues: None,
         })
+    }
+
+    /// Cuts the ledger for a checkpoint `segment` exported from a database
+    /// whose sequence was read under the same lock as the export. The
+    /// segment must continue exactly the archived position H, reach the
+    /// database's sequence C (a truncated segment can never be one HA
+    /// checkpoint) and carry exactly the frame bytes the meter reserved
+    /// since H. Anything else makes the position unknown, so the next
+    /// archive cycle takes a new snapshot.
+    pub(crate) fn cut_checkpoint(
+        &mut self,
+        database_sequence: u64,
+        segment: &crate::LogSegment,
+    ) -> Result<CutToken, CommitRefusal> {
+        let (Position::Known { sequence, bytes }, Some(ledger)) = (self.position, self.ledger)
+        else {
+            return Err(CommitRefusal::ArchivePositionUnknown);
+        };
+        let reason = if segment.base_sequence != sequence {
+            Some("archive_diverged")
+        } else if segment.last_sequence != segment.head_sequence {
+            Some("segment_truncated")
+        } else if ledger.sequence != database_sequence
+            || bytes.checked_add(segment.frames.len() as u64) != Some(ledger.bytes)
+        {
+            // Frames have positive length, so only the whole tail after H
+            // carries exactly the reserved bytes.
+            Some("ledger_diverged")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.mark_unknown(reason);
+            return Err(CommitRefusal::ArchivePositionUnknown);
+        }
+        Ok(CutToken {
+            attempt: self.identity.attempt,
+            epoch: self.identity.epoch,
+            writer_id: self.identity.writer_id.clone(),
+            sequence: ledger.sequence,
+            bytes: ledger.bytes,
+            generation: self.generation,
+            continues: Some(sequence),
+        })
+    }
+
+    /// Advances the archived position to exactly a checkpoint `cut` once
+    /// its checkpoint is appended. `current` is the authority record read
+    /// when ownership was revalidated: its head must be exactly this
+    /// checkpoint of this writer's archive. A snapshot cut, a foreign or
+    /// stale cut, or a position moved since the cut, confirms nothing; any
+    /// other mismatch also makes the position unknown.
+    pub(crate) fn confirm_checkpoint(
+        &mut self,
+        cut: &CutToken,
+        receipt: &CheckpointReceipt,
+        current: &Observed,
+    ) -> Result<(), &'static str> {
+        self.check_cut(cut)?;
+        let Some(base) = cut.continues else {
+            return Err("foreign_cut");
+        };
+        if !matches!(self.position, Position::Known { sequence, .. } if sequence == base) {
+            return Err("stale_cut");
+        }
+        let identity = &self.identity;
+        let record = &current.record;
+        let checkpoint = &receipt.checkpoint;
+        let named = record.epoch == identity.epoch
+            && record.writer_id.as_deref() == Some(identity.writer_id.as_str())
+            && record.installation_id == identity.installation_id
+            && record.scope_id == identity.scope_id
+            && record.lineage == identity.lineage;
+        let exact = checkpoint.base_sequence == base
+            && checkpoint.sequence == cut.sequence
+            && record.head.as_ref().is_some_and(|head| {
+                head.epoch == identity.epoch
+                    && head.index_sha256.is_some()
+                    && head.set_id == receipt.set_id
+                    && head.sequence == cut.sequence
+                    && head.chain_sha256 == checkpoint.chain_sha256
+            });
+        if !named || !exact {
+            self.mark_unknown("receipt_mismatch");
+            return Err("receipt_mismatch");
+        }
+        self.position = Position::Known {
+            sequence: cut.sequence,
+            bytes: cut.bytes,
+        };
+        Ok(())
     }
 
     fn check_cut(&self, cut: &CutToken) -> Result<(), &'static str> {

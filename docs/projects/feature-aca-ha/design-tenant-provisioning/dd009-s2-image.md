@@ -1,8 +1,8 @@
 # DD-009 S2: disposable writer image (implementation record)
 
-Status: S2a and S2b implemented; S2c (restore and one-shot claim wiring) and S2d (S7 hook wiring) to follow. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b and 16 and CR-S3-1 and CR-S3-3 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
+Status: S2a, S2b, CR-S5-S2a/S2b and S2c implemented; S2c2 (decision 26: the published claim receipt and its linkage) and S2d (S7 hook wiring) to follow. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b, 16, 20c, 22, 24 and 25 and CR-S3-1, CR-S3-3 and CR-S5-1 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
 
-Method: test-first. Each slice recorded its failing tests before the implementation, then green on Windows (default and `ha-fault-barriers` builds) and Linux (WSL Ubuntu 24.04, ext4 `/tmp`, uid 0). Every safety guard was mutated with single edits in copies outside the checkout (`/root/s2-mut-*`, `Q:\Temp\s2-mut-win`), each edited file written anew (fresh mtime) and restored byte-for-byte with a SHA-256 check; each lane first ran an unmutated baseline that passed.
+Method: test-first. Each slice recorded its failing tests before the implementation, then green on Windows (default and `ha-fault-barriers` builds) and Linux (WSL Ubuntu 24.04, ext4 `/tmp`, uid 0). Every safety guard was mutated with single edits in copies outside the checkout (`/root/s2-mut-*`, `Q:\Temp\s2-mut-win`, `Q:\Temp\s2c-mut-*`), each edited file written anew (fresh mtime) and restored byte-for-byte with a SHA-256 check; each lane first ran an unmutated baseline that passed. S2c's mutants ran on Windows `ha-fault-barriers` builds (the flow tests run there) with build outputs on `C:`, because the WSL disk image is on the shared `Q:` drive, which ran out of space during the first S2c lanes.
 
 ## S2a: root, layout, nonce, witnesses, free-space check
 
@@ -75,7 +75,7 @@ Code: `src/bin/vlite-server.rs`; tests in `tests/server_writer_authority_cli.rs`
 - `disposable-v1` refuses a positional database path and `--create-if-missing`/`--create-format`, and requires `--writer-image-root` (flag only) and `--archive-policy-file`. Because the policy file is a writer authority option, the existing authority checks also give it `--authority-target-file`, `--serve-mode writer`, no `--grpc-bind` and persistent durability (`--durability none` keeps its `writer_authority_base_unverified`). `--writer-image-root` without `disposable-v1` is refused.
 - CR-S3-3: `disposable-v1` refuses `VLITE_ADMIN_DIR` explicitly, ahead of the generic `--archive-policy-file` refusal, and requires `--archive-policy-file`; both are pinned in `tests/server_cli.rs`.
 - Both flags are in `SERVER_FLAGS` and the frozen fragment ends the "Writer authority:" usage line. A startup failure prints the JSON error line for the new flags and for any `VLITE_WRITER_PROFILE` other than `legacy`.
-- Interim: after every argument refusal (including `ServerOptions::validate`, which reads the policy file) a `disposable-v1` start answers `writer_image_unimplemented` until S2c lands.
+- Interim: after every argument refusal (including `ServerOptions::validate`, which reads the policy file) a `disposable-v1` start answered `writer_image_unimplemented` until S2c, which removes it.
 
 Agent decisions (S2b), for confirmation: the path-less form rule (recorded in the interface, section 1); requiring `--archive-policy-file` (since confirmed by CR-S3-3), because `bind` refuses a disposable writer without a budget only after its claim; and the JSON error line for an environment-selected profile.
 
@@ -113,3 +113,100 @@ Mutants (`tests/server_writer_authority_cli.rs` unless noted), all killed:
 - `cargo test --locked --features server --lib --no-fail-fast`: Windows 3075 passed, 0 failed, 10 ignored; Linux 3105 passed, 0 failed, 10 ignored.
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged). `vlite-server` launch flags are not an `api.html` surface: the checker's CLI keys are the `vlite-shell` commands and `vlite-memory-cli` verbs, and it skips `bin/` and `server` sources; help parity for these flags is enforced by `tests/server_cli.rs`.
 - `python tests/graph_build_boundary.py`: OK.
+
+## CR-S5-S2a and CR-S5-S2b: the writer profile marker
+
+Base: the S2 branch with CR-S5-1 commit 1 (`cb3caa4e`) merged. Commit `3a0ff73f`. Code: `src/server/writer_authority.rs` and its tests, `tests/server_cli.rs` (usage parity) and `tests/server_writer_authority_cli.rs`.
+
+- CR-S5-S2a: `check_profile` refuses a record whose `writer_profile` is not the writer's own with `writer_profile_mismatch` (409). A legacy start (`prepare_database` and the legacy claim) refuses any marked record before any effect; a disposable start (S2c) refuses any record not marked `disposable-v1` before anything is allocated. The existing legacy writer tests are unchanged.
+- CR-S5-S2b: `vlite-server authority init [--writer-profile legacy|disposable-v1]` (default `legacy`) calls `create_profiled`. Any other value, and the flag on `show`, is refused before the target is read, and is never echoed. The summary that `init` and `show` print adds `writer_profile` only for a marked record, so `authority show` names the profile (decision 25(d)).
+
+Red (Linux, the tests before the code): lib `0 passed; 2 failed` (`legacy_writer_refuses_a_disposable_profile_record_before_any_effect` at `writer_authority.rs:757`, `authority_init_writes_the_requested_profile_and_show_names_it` at `:693`); CLI `authority_usage_lists_exactly_the_flags_each_verb_accepts` (`tests/server_cli.rs:2517`) and `authority_init_writer_profile_is_validated_before_the_target_is_read` (`tests/server_writer_authority_cli.rs:99`) failed.
+
+Green: Linux lib 46 passed (selector `server::writer_authority::`), `server_cli` 30 and `server_writer_authority_cli` 5 passed; Windows full lib 3103 passed, 0 failed, 10 ignored; `cargo fmt`, `clippy +1.100.0 --all-features -D warnings` and `api_reference.py` (952) clean.
+
+Mutants (Linux), each killed after passing baselines: C1 the summary never names the profile; C2 it names one for legacy too; C3 `legacy` writes the marker; C4 `disposable-v1` writes none; C5 any value is accepted (lib and CLI); C6 `init` refuses the flag; C7 `init` ignores the profile; C8 the legacy preparation skips the check; C9 the legacy claim skips it; C10 the check never refuses; C11 the usage omits the flag; C12 `show` accepts the flag.
+
+## S2c: restore and one-shot claim
+
+Base: `aa0a0a7c` (CR-S5 `3a0ff73f` plus the decision 16b reader `2970b860`). Code: `src/server/writer_authority/disposable.rs` (new, tests in `disposable/tests.rs`), `writer_authority/image.rs`, `writer_authority.rs`, `cloud_backup/archive.rs` (`RestorePlan`, `Sets::restore_plan`, the replay injection site), `cloud_backup/inject.rs` (new), `cloud_backup.rs` (the download injection site; `hash_file` visible to the server), `src/bin/vlite-server.rs` and `tests/server_writer_authority_cli.rs`.
+
+- **Preparation** (`WriterAuthority::prepare_image`, interface section 9 steps 1 to 6 in decision 24's order). It is one shot. The archive policy and its disposable budget are required before anything is created (CR-S3-1's two `bind` refusals, made early). The root is validated, and created if absent. The authority is read once. A record that is not `disposable-v1`, already has a writer, has no base, or whose base is not strictly earlier than E is refused before anything is allocated: no intent, no directory, no quarantine (decision 22(f)). Then come the nonce, the metadata-only restore plan of the exact base (set record, manifest and HA index; no pin, no payload) and the free-space admission at the root against `restore_space_needed(database + segments, bundle)`, which fails closed with 507 before the intent. Only then are the intent and the attempt directory created, the attempt announced (S7), and the base restored and verified into `download/` (barrier `during-restore-replay`). The result is installed as `database.vlite` (`rename_no_replace`, directory sync, hash) and witnessed `restored`. The observation is never refreshed.
+- **Claim** (steps 7 to 11, CR-S3-1, decision 9). The binary opens `database.vlite` and points the archive runtime at the attempt's `backup-state/` (decision 22(a)). `with_writer_authority` then:
+  1. checks that the opened database is the restored image (lineage and sequence);
+  2. reaches barrier `after-restore-before-claim`;
+  3. applies the ITEM-007 lifecycle guard;
+  4. claims exactly once against the same observation (an unknown outcome is resolved by readback; any refusal is final);
+  5. calls `bind` and `WriterFence::disposable`, and moves the fence Claiming, Recovering, Serving;
+  6. writes `receipt.json` and its event;
+  7. installs the engine meter;
+  8. reaches barrier `after-claim-before-first-head`.
+
+  Startup never confirms a baseline, so data, reads and `/ready` stay latched (S3).
+- **Failure.** Every failure once the attempt exists quarantines it in place with its reason code and the stage reached, and nothing is retried. A prepared image dropped before its claim is quarantined.
+- **Full volume** (decisions 16a and 22). `StorageFull`, ENOSPC/EDQUOT or Windows 112/39 during the download or the replay is 507 with `quarantine.json` at stage `intent`. `cloud_backup::inject` (test and `ha-fault-barriers` builds only) fails the Nth download or replay write under one attempt directory with a real `StorageFull`, through the normal mapping; it is the seam for S2d's `inject-storage-full`.
+- **Typed startup line** (decision 22(c)). Every typed refusal prints `{"error", "code", "status"}` (`WriterAuthority::refusal_line`); a refused start never binds a listener (the CLI test holds the `--bind` port).
+- **Witness events** (decisions 20c and 25c, interface section 7). Exactly `event` and the attempt record without its target, plus `writer_id_prefix`, `claim_epoch`, `claim_revision` and `claimed_unix_ms` (receipt), or `reason`, `stage` and `quarantined_unix_ms` (quarantine).
+- The interim `writer_image_unimplemented` refusal is removed.
+
+Agent decisions (S2c), for confirmation:
+
+1. Once the fence is installed, a later startup failure (for example the listener cannot bind) leaves the attempt `claimed` with its receipt and no quarantine. The process exits without serving, and the next start finds the record claimed (`writer_authority_claimed`) until explicit failover, as for a legacy writer.
+2. A prepared image dropped before its claim is quarantined with reason `internal_error`.
+3. A full volume is recognised by the rendered error text, because the download and replay paths report local I/O failures only as text: `StorageFull`'s own rendering and the platform's full-volume codes.
+4. `during-restore-replay` is reached once per restore, just before the replay. The per-frame placement of decision 22(d) lands in S2d.
+5. `refusal_status` is a hand-maintained table that lists every S2 code; a unit test checks each entry it can construct against the status its constructor assigns.
+6. Only a successful `prepare_image` blocks a second call. The binary exits on the first failure, so there is never a second call.
+7. An HA base naming an absent set, or an index that does not match it, is `cloud_set_corrupt` from the plan (the HA head path treats the authority as authoritative) and refuses the start as `writer_authority_base_mismatch`.
+8. `--writer-image-capacity-file` is not reserved in the parser before S6 slice C (interface section 11).
+
+Red (a scaffold with `prepare_image`, `restore_plan`, the injector, `full_volume` and `refusal_line` stubbed; Windows `ha-fault-barriers`, filters `server::writer_authority::` and `server::cloud_backup::inject`): `54 passed; 17 failed`, every new S2c test. The CLI test `writer_profile_is_validated_before_any_side_effect` failed on the untyped line (`tests/server_writer_authority_cli.rs:371`). `a_legacy_writer_refuses_a_disposable_budget_before_the_authority_read` held on the scaffold, since it exercises `prepare_database`; mutant W5 is its evidence.
+
+Green: at the S2c commit `947659b9`, Windows default 55 passed and `ha-fault-barriers` 71 passed (same filters), and the Windows full lib 3118 passed, 0 failed, 10 ignored. At the merged head `ec4f917d` (with HA `354a7bb4`): Windows `ha-fault-barriers` 71 passed, `server_cli` 30 and `server_writer_authority_cli` 5 passed; Linux default and `ha-fault-barriers` 73 passed each, `server_cli` 30 and `server_writer_authority_cli` 5 passed.
+
+Mutants (Windows `ha-fault-barriers`, the same filters, or the CLI test where noted), killed unless stated:
+
+| ID | Single edit |
+|---|---|
+| D1 | a second `prepare_image` is not refused |
+| D2, D3 | a missing policy, or a policy without a budget, is not refused up front |
+| D4 | the authority is read before the root is validated |
+| D5 | CR-S5-S2a disposable direction: an unmarked record is not refused |
+| D6 | a claimed record is not refused before allocation |
+| D7 | no base is not `writer_image_base_missing` |
+| D8 | the explicit phase and base-epoch guard removed: **survived, equivalent**. `Record::validate` already refuses a base whose epoch is not below E, and `Serving` requires a writer, which is refused just before |
+| D9 | no free-space admission |
+| A1, A2 | the plan, or its peak, omits the archived segments |
+| I1, I2 | unmeasurable free space admits; exactly the needed space is refused |
+| D10 | a failed restore is not quarantined |
+| D11 | a full volume during the restore is not mapped to 507 |
+| I3, I4 | the kind-only `StorageFull` text, or ERROR_DISK_FULL (112; ENOSPC on Linux), is not a full volume |
+| C1, A3 | download or replay writes bypass the injection seam |
+| J1 to J5 | the injector ignores its occurrence, is not spent, counts writes outside its directory, accepts occurrence 0, or accepts a second injection for one phase |
+| D12 | an unclaimed prepared image dropped is not quarantined |
+| D13 | a failed claim is retried once |
+| D14 | a failed claim is not quarantined with its reason |
+| D15 | the ITEM-007 guard is ignored |
+| D16 | ownership does not reach Serving at the claim |
+| D17 | the engine meter is not installed |
+| D18 | the opened database is not checked against the restored image |
+| D19, D20, D21 | barrier `after-restore-before-claim`, `after-claim-before-first-head` or `during-restore-replay` removed |
+| I5, I6, I7 | the receipt event carries the full writer ID, is renamed, or the quarantine event is not emitted |
+| I8 to I12 | the events carry the storage target, omit the observed ETag or the base's manifest digest, the receipt event carries an extra field, or the quarantine event's time is not the witness's |
+| W1 to W4 | space refusals are not 507; `writer_image_base_missing` has no status; the typed line omits its status or its code |
+| W5 | CR-S3-1: a legacy start does not refuse a disposable budget |
+| W6 | a legacy preparation after a prepared image is not refused |
+| B1 (CLI) | the binary prints the untyped line |
+| B2 (CLI) | the archive runtime directory is not the attempt's `backup-state/`: **survived**. No end-to-end start of the binary runs without a coordination store; S7's two-process Azurite harness covers it (B10 hashes `backup-state/`), and `image_paths()` is pinned by the flow test |
+
+The lanes ran the S2c commit's code with 48 mutants. The event mutants (I5 to I12, after decision 25(c) reshaped the events), W5 and W6, and D5 and D13 again (the merge brought CR-S5-1 commit 2) ran on the merged head `ec4f917d`, each lane after a passing unmutated baseline. The scaffold reds (lib and CLI) are recorded above.
+
+## Validation (CR-S5 + S2c, merged head `ec4f917d`)
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean. The first run flagged `inject::arm` and `disarm` as dead in non-test `ha-fault-barriers` builds (only tests arm an injection until S2d's control command); they carry `cfg_attr(not(test), allow(dead_code))`, as elsewhere in the crate.
+- `cargo +1.89.0 check --locked --features server,ha-fault-barriers --lib --bins --tests` (MSRV): clean at the S2c code.
+- `cargo test --locked --features server --lib --no-fail-fast`: Windows 3141 passed, 0 failed, 10 ignored; Linux 3183 passed, 0 failed, 10 ignored.
+- `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 5 passed, on Windows and Linux.
+- `python tests/api_reference.py`: OK, 952 public API items (unchanged).
+- `python tests/graph_build_boundary.py` (in a detached worktree at `ec4f917d`): OK, 10 tests.
