@@ -69,6 +69,161 @@ fn activate(control: &Arc<Control>, site: &Site) {
     });
 }
 
+#[cfg(not(feature = "ha-fault-barriers"))]
+#[test]
+fn ordinary_builds_do_not_know_inject_storage_full() {
+    let (control, site) = fixture();
+    activate(&control, &site);
+    let error = request(
+        &control,
+        json!({"op":"inject-storage-full","site":wire(&site),
+            "phase":"replay-write","occurrence":1}),
+    )
+    .unwrap_err();
+    assert!(error.contains("unknown variant"), "{error}");
+}
+
+#[cfg(feature = "ha-fault-barriers")]
+#[test]
+fn inject_storage_full_is_one_shot_and_attempt_scoped() {
+    use crate::server::cloud_backup::inject::{self, Phase};
+
+    // Capture the real transport's journal without a process-global stderr hook.
+    if std::env::var_os("VLITE_INJECT_CONTROL_TEST_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::writer_authority::barrier::control_tests::inject_storage_full_is_one_shot_and_attempt_scoped", "--nocapture"])
+            .env("VLITE_INJECT_CONTROL_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let events: Vec<Value> = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                matches!(
+                    event["event"].as_str(),
+                    Some("storage_full_armed" | "storage_full_consumed")
+                )
+            })
+            .collect();
+        assert_eq!(events.len(), 2, "{stderr}");
+        for (event, name) in events
+            .iter()
+            .zip(["storage_full_armed", "storage_full_consumed"])
+        {
+            assert_eq!(event["event"], name);
+            assert_eq!(event["id"], 1);
+            assert_eq!(event["run"], "hook-tests");
+            assert_eq!(
+                event["detail"],
+                json!({"phase":"replay-write","occurrence":1})
+            );
+            assert!(event["site"]["attempt"].as_str().is_some());
+        }
+        assert_eq!(events[0]["site"], events[1]["site"]);
+        return;
+    }
+
+    let (control, site) = fixture();
+    activate(&control, &site);
+    let op = |phase: &str, occurrence: u64| json!({"op":"inject-storage-full","site":wire(&site),"phase":phase,"occurrence":occurrence});
+    let error = request(&control, op("replay-write", 1)).unwrap_err();
+    assert!(error.starts_with("ERR storage_full_mismatch "), "{error}");
+    let dir = tempfile::tempdir().unwrap();
+    let staged = dir.path().join("download");
+    inject::register(&site.attempt, &staged).unwrap();
+    let error = request(&control, op("replay-write", 0)).unwrap_err();
+    assert!(error.starts_with("ERR storage_full_invalid "), "{error}");
+    request(&control, op("replay-write", 1)).unwrap();
+    let error = request(&control, op("download-write", 1)).unwrap_err();
+    assert!(error.starts_with("ERR conflict "), "one-shot: {error}");
+    let full = inject::write(&staged.join("database.vlite"), Phase::ReplayWrite).unwrap_err();
+    assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+    inject::write(&staged.join("database.vlite"), Phase::ReplayWrite).unwrap();
+    assert_eq!(inject::close(&site.attempt), 0);
+}
+
+#[cfg(feature = "ha-fault-barriers")]
+#[test]
+fn inject_storage_full_refuses_request_scoped_and_unannounced_sites() {
+    use crate::server::cloud_backup::inject::{self, Phase};
+
+    let (control, site) = fixture();
+    let op = |site: &Site| json!({"op":"inject-storage-full","site":wire(site),"phase":"download-write","occurrence":1});
+    let error = request(&control, op(&site)).unwrap_err();
+    assert!(error.starts_with("ERR not_started "), "{error}");
+    activate(&control, &site);
+    let dir = tempfile::tempdir().unwrap();
+    inject::register(&site.attempt, dir.path()).unwrap();
+    let request_site = Site {
+        request: Some("request".into()),
+        ..site.clone()
+    };
+    let error = request(&control, op(&request_site)).unwrap_err();
+    assert!(error.starts_with("ERR site_invalid "), "{error}");
+    let foreign = Site {
+        attempt: new_attempt_nonce().unwrap(),
+        ..site.clone()
+    };
+    let error = request(&control, op(&foreign)).unwrap_err();
+    assert!(error.starts_with("ERR attempt_mismatch "), "{error}");
+    request(&control, op(&site)).unwrap();
+    let full = inject::write(&dir.path().join("database.vlite"), Phase::DownloadWrite).unwrap_err();
+    assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+    assert_eq!(inject::close(&site.attempt), 0);
+}
+
+#[cfg(feature = "ha-fault-barriers")]
+#[test]
+fn inject_storage_full_preserves_seam_conflict_and_late_error_codes() {
+    use crate::server::cloud_backup::inject::{self, Phase};
+
+    for late in [false, true] {
+        let (control, site) = fixture();
+        activate(&control, &site);
+        let dir = tempfile::tempdir().unwrap();
+        inject::register(&site.attempt, dir.path()).unwrap();
+        let code = if late {
+            assert_eq!(inject::close(&site.attempt), 0);
+            "storage_full_late"
+        } else {
+            inject::arm(dir.path(), Phase::ReplayWrite, 1).unwrap();
+            "storage_full_conflict"
+        };
+        let op = json!({"op":"inject-storage-full","site":wire(&site),
+            "phase":"replay-write","occurrence":1});
+        let error = request(&control, op).unwrap_err();
+        assert!(error.starts_with(&format!("ERR {code} ")), "{error}");
+        if !late {
+            assert!(inject::disarm(dir.path(), Phase::ReplayWrite));
+            request(
+                &control,
+                json!({"op":"inject-storage-full","site":wire(&site),
+                    "phase":"replay-write","occurrence":1}),
+            )
+            .unwrap();
+            assert_eq!(inject::close(&site.attempt), 1);
+        }
+    }
+}
+
+#[test]
+fn incomplete_frame_read_timeout_has_timeout_error_code() {
+    let control = Control::bind(Config {
+        run: "hook-tests".into(),
+        token: [0xab; 32],
+        timeout: Duration::from_millis(100),
+    })
+    .unwrap();
+    let mut stream = TcpStream::connect_timeout(&control.address(), WAIT).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.write_all(b"{").unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(line.starts_with("ERR timeout "), "{line}");
+}
+
 #[test]
 fn bad_token_and_foreign_run_are_refused() {
     let (control, _) = fixture();
