@@ -370,6 +370,25 @@ struct Loaded {
 
 type Connector = Box<dyn Fn(&Target) -> Result<Sets, ApiError> + Send + Sync>;
 
+/// DD-009 S7 hook item 5 (decision 22(d)): the fault harness's archive
+/// trigger for one writer attempt. The process-wide control
+/// (`barrier::control::active`) is the real source; tests stand in for it,
+/// because the test binary cannot bind that control.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(super) trait ArchiveTrigger: Send + Sync {
+    /// Takes the trigger pending at `site`: true once per trigger. An error
+    /// is a control failure, never an archive outcome.
+    fn consume(&self, site: &barrier::Site) -> Result<bool, String>;
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+impl ArchiveTrigger for barrier::control::Control {
+    fn consume(&self, site: &barrier::Site) -> Result<bool, String> {
+        self.consume_archive_trigger(site)
+            .map_err(|error| error.to_string())
+    }
+}
+
 pub(super) struct Runtime {
     dir: PathBuf,
     state: Mutex<Loaded>,
@@ -393,6 +412,13 @@ pub(super) struct Runtime {
     /// which reaches no barrier.
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     site: Option<barrier::Site>,
+    /// A test's stand-in for the harness's control ([`ArchiveTrigger`]).
+    #[cfg(test)]
+    trigger: Option<Arc<dyn ArchiveTrigger>>,
+    /// The control error the archive poll recorded last: an identical
+    /// error on the next poll is not recorded again.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    poll_error: Mutex<Option<String>>,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -475,6 +501,15 @@ struct Busy<'a>(&'a AtomicBool);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Busy<'_> {
+    /// Hands the flag to the thread that runs the claimed operation, which
+    /// releases it ([`Runtime::spawn_claimed`]).
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn hand_over(self) {
+        std::mem::forget(self);
     }
 }
 
@@ -1087,7 +1122,18 @@ impl Runtime {
             connector,
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             site: None,
+            #[cfg(test)]
+            trigger: None,
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            poll_error: Mutex::default(),
         })
+    }
+
+    /// Tests: `trigger` stands in for the harness's control.
+    #[cfg(test)]
+    pub(super) fn with_trigger(mut self, trigger: Arc<dyn ArchiveTrigger>) -> Self {
+        self.trigger = Some(trigger);
+        self
     }
 
     /// Whether the scheduler should run: also while the policy is uncertain,
@@ -1397,6 +1443,12 @@ impl Runtime {
             return;
         };
         let archive = self.archive_claim.swap(false, Ordering::AcqRel);
+        self.spawn_claimed(active, handle, archive);
+    }
+
+    /// Runs a claimed cycle, an archive checkpoint when `archive`, on its
+    /// own thread, which releases the claim. The caller holds the run slot.
+    fn spawn_claimed(self: &Arc<Self>, active: Active, handle: Handle, archive: bool) {
         let runtime = self.clone();
         let spawned = std::thread::Builder::new()
             .name("vlite-cloud-backup".into())
@@ -1535,6 +1587,88 @@ impl Runtime {
         self.archive_cycle(handle)
     }
 
+    /// The harness's trigger: the process-wide control when one is active,
+    /// or a test's stand-in.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn trigger(&self) -> Option<Arc<dyn ArchiveTrigger>> {
+        #[cfg(test)]
+        if let Some(trigger) = &self.trigger {
+            return Some(trigger.clone());
+        }
+        barrier::control::active().map(|control| control.clone() as Arc<dyn ArchiveTrigger>)
+    }
+
+    /// DD-009 S7 hook item 5: whether this runtime polls the fault harness's
+    /// archive trigger. Only a disposable writer attempt's runtime does, and
+    /// only while a control is active.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn polls_ha_archive(&self) -> bool {
+        self.site.is_some() && self.trigger().is_some()
+    }
+
+    /// DD-009 S7 hook item 5 (decision 22(d)), polled by the ops worker on
+    /// every wake, outside its lock and the database lock.
+    ///
+    /// The active and busy guards come before the trigger is consumed, so a
+    /// closed or busy runtime leaves it pending for a later poll. A consumed
+    /// trigger hands the run slot to an archive cycle on its own thread,
+    /// exactly as a scheduled archive runs: the cycle keeps its admission
+    /// and fence checks and records its own outcome. A control error takes
+    /// the archive error path, once while the same error repeats (a
+    /// poisoned control fails every poll). Returns whether a cycle started.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn poll_ha_archive(self: &Arc<Self>, handle: &Handle) -> bool {
+        let Some(site) = self.site.as_ref() else {
+            return false;
+        };
+        let Some(trigger) = self.trigger() else {
+            return false;
+        };
+        let Ok(active) = self.enter() else {
+            return false;
+        };
+        let Ok(busy) = self.try_busy() else {
+            return false;
+        };
+        let consumed = trigger.consume(site);
+        let repeated = {
+            let mut last = self
+                .poll_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let error = consumed.as_ref().err();
+            let repeated = error.is_some() && last.as_ref() == error;
+            *last = error.cloned();
+            repeated
+        };
+        match consumed {
+            Ok(true) => {
+                busy.hand_over();
+                self.spawn_claimed(active, handle.clone(), true);
+                true
+            }
+            Ok(false) => false,
+            Err(message) => {
+                drop(busy);
+                if !repeated {
+                    let error = ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "ha_control_failed",
+                        message,
+                    );
+                    self.archive_failed(handle, &error);
+                }
+                false
+            }
+        }
+    }
+
+    /// Ordinary builds poll no archive trigger.
+    #[cfg(not(any(test, feature = "ha-fault-barriers")))]
+    pub(super) fn poll_ha_archive(self: &Arc<Self>, _: &Handle) -> bool {
+        false
+    }
+
     /// One continuous-archive checkpoint of the latest published set
     /// (blob-pitr ITEM-PITR-001). Its outcome is recorded in
     /// `status.archive` and audited; snapshot counters are untouched.
@@ -1601,28 +1735,32 @@ impl Runtime {
                         "set_id":report["set_id"],"sequence":checkpoint["sequence"]}));
                 }
             }
-            Err(error) => {
-                self.note(|l| {
-                    let a = l.status.archive.get_or_insert_with(Default::default);
-                    bump(&mut a.runs);
-                    bump(&mut a.failures);
-                    a.last_error = Some(LastError {
-                        code: error.code.into(),
-                        message: clip(&error.message),
-                    });
-                });
-                handle.audit(
-                    json!({"event":"cloud_backup_archive_failed","code":error.code,
-                    "message":error.message}),
-                );
-                logs::stderr(
-                    "error",
-                    "cloud_backup",
-                    json!({"event":"cloud_backup_archive_failed","code":error.code}).to_string(),
-                );
-            }
+            Err(error) => self.archive_failed(handle, error),
         }
         outcome
+    }
+
+    /// Records a failed archive run: counted, kept as the archive's last
+    /// error, audited and logged.
+    fn archive_failed(&self, handle: &Handle, error: &ApiError) {
+        self.note(|l| {
+            let a = l.status.archive.get_or_insert_with(Default::default);
+            bump(&mut a.runs);
+            bump(&mut a.failures);
+            a.last_error = Some(LastError {
+                code: error.code.into(),
+                message: clip(&error.message),
+            });
+        });
+        handle.audit(
+            json!({"event":"cloud_backup_archive_failed","code":error.code,
+            "message":error.message}),
+        );
+        logs::stderr(
+            "error",
+            "cloud_backup",
+            json!({"event":"cloud_backup_archive_failed","code":error.code}).to_string(),
+        );
     }
 
     /// Cuts the log after the archive's last checkpoint (or the baseline)
