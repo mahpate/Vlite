@@ -385,7 +385,7 @@ Mutants (Windows `ha-fault-barriers` with the same filters, or Linux where noted
 | S1 (Linux) | the binary never starts the control |
 | S2 (Linux) | the shutdown never parks |
 
-The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The follow-up lanes (G1 to G3, R9, O3 and J6) ran on the merged head `7240cc75`'s tree, with the group tests. Each lane first ran an unmutated baseline that passed, and no mutant hung past the harness's bound. On Linux, F3, S1 and S2 ran on the S2d tree before its last two edits: the test-only `Disarming` guard and the final form of the `Meter::admit` hunk. Their mutated lines and killing tests are unchanged at `a1412b91`. E2 and F1L ran on `01930594`.
+The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The follow-up lanes (G1 to G3, R9, O3 and J6) ran on the merged head `7240cc75`'s tree, with the group tests. Totals: 36 distinct single edits (F1 and F1L are one edit on two platforms), of which 34 are killed and two survive (E2 and J6, left to the S7 harness). Each lane first ran an unmutated baseline that passed, and no mutant hung past the harness's bound. On Linux, F3, S1 and S2 ran on the S2d tree before its last two edits: the test-only `Disarming` guard and the final form of the `Meter::admit` hunk. Their mutated lines and killing tests are unchanged at `a1412b91`. E2 and F1L ran on `01930594`.
 
 ## Validation (S2d, merged head `7240cc75` with HA `f99c4ad3`)
 
