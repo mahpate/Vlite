@@ -1,0 +1,355 @@
+//! DD-009 S5 prefix: the lifecycle coordinator of a managed DD-009 target,
+//! frozen steps 1-6 (offline, like phase two).
+//!
+//! - Step 1, [`own`]: the tenant's global lifecycle slot (the integrator's
+//!   [`LifecycleSlots`] port) must be held by exactly this lifecycle
+//!   operation on exactly this target, with no cancellation requested.
+//!   Only then is the operation journal claimed for the actuator attempt
+//!   (its fence) and the target guard held, bound to the guard version the
+//!   slot recorded.
+//! - Steps 2-6 are the phase-two driver over [`Managed`]. The phase-two
+//!   owner is the lifecycle operation, not the actuator attempt: the fence
+//!   tells attempts apart, so an attempt that takes the operation over
+//!   (with proof that the former one stopped) continues the same journal,
+//!   and a retained fence is refused. Every acting transition re-checks
+//!   the slot and the owner-scoped transfer grant
+//!   (`Guards::check_owner_transfer`: the guard held by this operation,
+//!   under this target, at the fence its journal holds now), so the holder
+//!   transfers without releasing its guard and nobody else can.
+//!   Observations, safety proofs, the barrier and the one CAS come from the
+//!   inner adapter unchanged: lifecycle ownership is never a safety proof.
+//! - Step 6 ends in a [`TransferReceipt`], a T receipt only (G6): nothing
+//!   here turns it into lifecycle success or releases the slot or the
+//!   guard. Steps 7-10 are the [`Suffix`] port (S2, S3, S4, S6); a suffix
+//!   failure is retried from the same receipt and never re-runs T.
+//! - A requested cancellation refuses every new effect: reserve, report,
+//!   acknowledge, prepare, dispatch and the suffix. It never refuses
+//!   settling: the cancel itself, or sealing a T that landed and reading
+//!   its receipt (FR-006: exact outcomes are reconciled). The slot holder,
+//!   the fence and the guard are required either way.
+//!
+//! Like the phase-two driver, [`Managed`] has no production constructor.
+
+use std::sync::Arc;
+
+use super::{Driver, Error, OfflineAdapter, Reservation, Safety, Snapshot};
+use crate::server::{
+    ApiError,
+    authority::Record,
+    cloud_backup::ObjectStore,
+    failover::api::{OperationIntent, TargetBinding, TerminalOutcome},
+    tenant_provisioning::{
+        ActuatorStopped, Fence, Operations,
+        guard::{Guards, OwnerTransfer},
+    },
+};
+
+/// The tenant's global lifecycle slot as the integrator's control state
+/// holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Slot {
+    pub(super) tenant: String,
+    /// The lifecycle operation holding the slot.
+    pub(super) operation_id: String,
+    /// The exact target the slot reserves, lifecycle generation included.
+    pub(super) target: TargetBinding,
+    /// The target guard version the slot was acquired over (`None`: no
+    /// guard object yet). Step 1's hold is bound to it.
+    pub(super) guard_bound: Option<String>,
+    pub(super) cancellation_requested: bool,
+}
+
+/// The slot could not be read now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlotUnavailable;
+
+/// DD-009 S5, integrator port (CR-S5-L1): the current holder of a tenant's
+/// global lifecycle slot, read fresh at every check. `Ok(None)`: no
+/// operation holds it.
+pub(super) trait LifecycleSlots {
+    fn slot(&self, tenant: &str) -> Result<Option<Slot>, SlotUnavailable>;
+}
+
+/// One lifecycle operation of one tenant on one exact target, acting as
+/// one actuator attempt. The operation, not the attempt, is the phase-two
+/// owner (and the status `attempt_id`); the attempt holds the fence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) tenant: String,
+    pub(super) operation_id: String,
+    pub(super) attempt: String,
+    pub(super) target: TargetBinding,
+}
+
+/// Step 1 held: the owner and the actuator fence its operation journal
+/// granted. Only [`own`] makes one. A retained copy is refused once
+/// another attempt takes the operation over, even if this attempt later
+/// takes it back under a new fence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Owned {
+    owner: Owner,
+    fence: Fence,
+}
+
+impl Owned {
+    pub(super) fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    pub(super) fn fence(&self) -> &Fence {
+        &self.fence
+    }
+}
+
+fn lifecycle(error: ApiError) -> Error {
+    Error::Lifecycle(error.code)
+}
+
+/// The slot is held by exactly `owner`'s operation on exactly its target,
+/// and, unless the step only settles (`settling`), no cancellation is
+/// requested.
+fn check_slot(slots: &impl LifecycleSlots, owner: &Owner, settling: bool) -> Result<Slot, Error> {
+    let slot = slots
+        .slot(&owner.tenant)
+        .map_err(|SlotUnavailable| Error::Lifecycle("lifecycle_slot_unavailable"))?
+        .ok_or(Error::Lifecycle("lifecycle_slot_not_held"))?;
+    if slot.tenant != owner.tenant || slot.operation_id != owner.operation_id {
+        return Err(Error::Lifecycle("lifecycle_slot_foreign"));
+    }
+    if slot.target != owner.target {
+        return Err(Error::Lifecycle("lifecycle_target_mismatch"));
+    }
+    if slot.cancellation_requested && !settling {
+        return Err(Error::Lifecycle("lifecycle_cancellation_requested"));
+    }
+    Ok(slot)
+}
+
+/// Step 1: claim lifecycle and operation ownership of the exact target.
+/// The slot is checked before anything is written. Then the operation
+/// journal is claimed for `owner.attempt` (taking it over needs `prior`,
+/// proof that the former attempt stopped) and the guard of the target's
+/// coordination store `objects` is held, bound to the slot's recorded
+/// version. A retry by the same attempt is idempotent.
+pub(super) fn own(
+    slots: &impl LifecycleSlots,
+    operations: &Operations,
+    objects: Arc<dyn ObjectStore>,
+    owner: Owner,
+    prior: Option<&ActuatorStopped>,
+) -> Result<Owned, Error> {
+    let slot = check_slot(slots, &owner, false)?;
+    let fence = operations
+        .claim(&owner.operation_id, &owner.attempt, prior)
+        .map_err(lifecycle)?;
+    Guards::new(objects, &owner.target.authority_prefix)
+        .hold_bound(
+            &owner.tenant,
+            &owner.operation_id,
+            slot.guard_bound.as_deref(),
+        )
+        .map_err(lifecycle)?;
+    Ok(Owned { owner, fence })
+}
+
+/// The phase-two adapter of a managed DD-009 target (steps 2-6).
+pub(super) struct Managed<A, S> {
+    inner: A,
+    slots: S,
+    operations: Operations,
+    guards: Guards,
+    owned: Owned,
+}
+
+#[cfg(test)]
+impl<A, S> Managed<A, S> {
+    pub(super) fn new(
+        inner: A,
+        slots: S,
+        operations: Operations,
+        objects: Arc<dyn ObjectStore>,
+        owned: Owned,
+    ) -> Self {
+        let guards = Guards::new(objects, &owned.owner.target.authority_prefix);
+        Self {
+            inner,
+            slots,
+            operations,
+            guards,
+            owned,
+        }
+    }
+}
+
+impl<A, S: LifecycleSlots> Managed<A, S> {
+    /// The live slot, then the owner-scoped grant (G2): the guard held by
+    /// this operation, under exactly its target, at the fence its journal
+    /// holds now. It only reads, so the guard is never released to act.
+    fn check(&self, settling: bool) -> Result<(), Error> {
+        let owner = &self.owned.owner;
+        check_slot(&self.slots, owner, settling)?;
+        self.guards
+            .check_owner_transfer(
+                &self.operations,
+                &OwnerTransfer {
+                    target: &owner.target.authority_prefix,
+                    tenant: &owner.tenant,
+                    operation_id: &owner.operation_id,
+                    fence: &self.owned.fence,
+                },
+            )
+            .map_err(lifecycle)
+    }
+}
+
+impl<A: OfflineAdapter, S: LifecycleSlots> OfflineAdapter for Managed<A, S> {
+    fn reservation(
+        &mut self,
+        operation: &OperationIntent,
+        owner: &str,
+    ) -> Result<Reservation, Error> {
+        self.check(false)?;
+        let lifecycle = &self.owned.owner;
+        if owner != lifecycle.operation_id {
+            return Err(Error::Ownership);
+        }
+        if operation.intent.target != lifecycle.target {
+            return Err(Error::Binding);
+        }
+        Ok(Reservation {
+            operation_id: operation.operation_id.clone(),
+            owner: lifecycle.operation_id.clone(),
+            tenant: lifecycle.tenant.clone(),
+            generation: lifecycle
+                .target
+                .lifecycle_generation
+                .0
+                .checked_add(1)
+                .ok_or(Error::Invalid)?,
+            target: lifecycle.target.clone(),
+        })
+    }
+
+    /// Proofs come only from the inner adapter: holding the slot, the
+    /// fence or the guard proves nothing about the old writer.
+    fn safety(&mut self, reservation: &Reservation) -> Result<Safety, Error> {
+        self.inner.safety(reservation)
+    }
+
+    fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
+        self.inner.authority(target)
+    }
+
+    /// Replaces the legacy check, which refuses the holder too.
+    fn check_guard(&mut self, target: &TargetBinding, settling: bool) -> Result<(), Error> {
+        if *target != self.owned.owner.target {
+            return Err(Error::Binding);
+        }
+        self.check(settling)
+    }
+
+    fn check_owner(&mut self, reservation: &Reservation, settling: bool) -> Result<(), Error> {
+        let owner = &self.owned.owner;
+        if reservation.owner != owner.operation_id
+            || reservation.tenant != owner.tenant
+            || reservation.target != owner.target
+        {
+            return Err(Error::Ownership);
+        }
+        self.check(settling)
+    }
+
+    fn retire_authority(&mut self, target: &TargetBinding) -> Result<(), Error> {
+        self.inner.retire_authority(target)
+    }
+
+    fn compare_exchange(
+        &mut self,
+        target: &TargetBinding,
+        expected: &Snapshot,
+        candidate: &Record,
+    ) -> Result<(), Error> {
+        self.inner.compare_exchange(target, expected, candidate)
+    }
+}
+
+/// DD-009 S5 G6: step 6's receipt, the T of this lifecycle operation
+/// sealed `TransferPrepared` in its phase-two journal. It is a transfer
+/// receipt only. It is not lifecycle success, admits no data and releases
+/// neither the slot nor the guard, and nothing here turns it into a
+/// completion: steps 7-10 and the release follow from their own receipts
+/// (S2-S6). Only [`Driver::transferred`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TransferReceipt {
+    operation_id: String,
+    record: Record,
+    etag: String,
+}
+
+impl TransferReceipt {
+    pub(super) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    /// The authority record T wrote: E+1, base frozen, no writer.
+    pub(super) fn record(&self) -> &Record {
+        &self.record
+    }
+
+    /// The record's version when T was sealed. A later authority barrier
+    /// may retire this version without changing the record, so step 7 binds
+    /// its startup attempt to the record (epoch, revision and base; S2
+    /// interface section 9), never to this version.
+    pub(super) fn etag(&self) -> &str {
+        &self.etag
+    }
+}
+
+/// Steps 7-10, after T (S2: a fresh private attempt claims against the
+/// receipt; S3: baseline, head, data admission and route; S4 and S6:
+/// readers and abandoned attempts). Not implemented in this slice. Never
+/// called while a cancellation is requested; an implementation re-checks
+/// its own preconditions before each of its effects.
+pub(super) trait Suffix {
+    fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<(), Error>;
+}
+
+impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
+    /// Step 6 settled, for the current lifecycle owner only. It reconciles
+    /// read-only (never dispatches) and returns the receipt once the
+    /// phase-two journal is sealed `TransferPrepared`. Reading it settles,
+    /// so a requested cancellation does not refuse it. A superseded
+    /// operation is `Stale` (F2); `history` settles its T instead.
+    pub(super) fn transferred(&mut self, id: &str) -> Result<TransferReceipt, Error> {
+        let owner = self.adapter.owned.owner.operation_id.clone();
+        self.reconcile(id, &owner)?;
+        self.adapter.check(true)?;
+        let current = self.load(id)?;
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        let record = execution.candidate.clone().ok_or(Error::Invalid)?;
+        let Some(TerminalOutcome::TransferPrepared { etag, .. }) = &current.record.status.terminal
+        else {
+            return Err(Error::Invalid);
+        };
+        Ok(TransferReceipt {
+            operation_id: id.to_owned(),
+            record,
+            etag: etag.clone(),
+        })
+    }
+
+    /// Steps 7-10, given step 6's receipt: new work, so a requested
+    /// cancellation refuses it before the suffix is called. A suffix
+    /// failure is returned with the slot, the guard and every journal as
+    /// they were, and a retry reads the same receipt again: T is never
+    /// re-run, and nothing is released here.
+    pub(super) fn after_transfer(
+        &mut self,
+        id: &str,
+        suffix: &mut impl Suffix,
+    ) -> Result<(), Error> {
+        let receipt = self.transferred(id)?;
+        self.adapter.check(false)?;
+        suffix.after_transfer(&receipt)
+    }
+}
