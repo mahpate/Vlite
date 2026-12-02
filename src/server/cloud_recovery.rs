@@ -539,6 +539,13 @@ pub(in crate::server) const CIFS_SUPER_MAGIC: u32 = 0xFF53_4D42;
 /// dialects (`include/uapi/linux/magic.h`; `SMB2_MAGIC_NUMBER` before 6.x).
 #[cfg(target_os = "linux")]
 pub(in crate::server) const SMB2_SUPER_MAGIC: u32 = 0xFE53_4D42;
+/// `statfs` `f_type` of the retired Linux `smbfs` client
+/// (`include/uapi/linux/magic.h`).
+#[cfg(target_os = "linux")]
+pub(in crate::server) const SMB_SUPER_MAGIC: u32 = 0x517B;
+/// `statfs` `f_type` of the Linux NFS client (`include/uapi/linux/magic.h`).
+#[cfg(target_os = "linux")]
+pub(in crate::server) const NFS_SUPER_MAGIC: u32 = 0x6969;
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {

@@ -2244,6 +2244,77 @@ fn tenant_deployment_routes_are_opt_in_and_refused_before_creating_a_database() 
     assert!(String::from_utf8_lossy(&output.stderr).contains("admin_dir_busy"));
 }
 
+/// CR-S3-3 (DD-009 S2 section 1): a disposable-v1 writer requires
+/// --archive-policy-file and refuses VLITE_ADMIN_DIR, selected by the flag or
+/// by VLITE_WRITER_PROFILE, before anything is created or contacted.
+#[test]
+fn disposable_writer_requires_an_archive_policy_and_refuses_the_admin_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("writer-images");
+    let admin = directory.path().join("admin");
+    let target = directory.path().join("target.json");
+    let policy = directory.path().join("policy.json");
+    let target_value = json!({"account":"devstoreaccount1","container":"data",
+        "coordination_container":"coord","prefix":"p/",
+        "endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"});
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(
+        &policy,
+        json!({"target": target_value, "enabled": true, "drill_every": 0,
+            "archive": {"enabled": true},
+            "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576}})
+        .to_string(),
+    )
+    .unwrap();
+    let refused = |by_flag: bool, with_policy: bool, admin_dir: bool, expected: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        if by_flag {
+            command.args(["--writer-profile", "disposable-v1"]);
+        }
+        command
+            .arg("--writer-image-root")
+            .arg(&root)
+            .args(["--serve-mode", "writer", "--insecure-local"])
+            .arg("--authority-target-file")
+            .arg(&target)
+            .env_remove("VLITE_AUTH_TOKEN")
+            .env_remove("VLITE_AUTH_TOKEN_FILE")
+            .env_remove("VLITE_PROVIDERS_FILE")
+            .env_remove("VLITE_SERVE_MODE")
+            .env_remove("VLITE_ADMIN_DIR")
+            .env_remove("VLITE_WRITER_PROFILE");
+        if with_policy {
+            command.arg("--archive-policy-file").arg(&policy);
+        }
+        if !by_flag {
+            command.env("VLITE_WRITER_PROFILE", "disposable-v1");
+        }
+        if admin_dir {
+            command.env("VLITE_ADMIN_DIR", &admin);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        let error = error["error"].as_str().unwrap();
+        assert!(error.starts_with("invalid_arguments: "), "{error}");
+        assert!(error.contains(expected), "{error}");
+    };
+    let no_policy = "--writer-profile disposable-v1 requires --archive-policy-file";
+    let no_admin = "--writer-profile disposable-v1 cannot be used with VLITE_ADMIN_DIR";
+    for by_flag in [true, false] {
+        refused(by_flag, false, false, no_policy);
+        refused(by_flag, true, true, no_admin);
+    }
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["policy.json", "target.json"], "nothing was created");
+}
+
 /// Server launch flags as listed by `vlite-server --help`.
 fn help_server_flags(stdout: &str) -> Vec<String> {
     let lines: Vec<&str> = stdout
@@ -2294,9 +2365,20 @@ fn help_alone_prints_usage_and_server_flags_without_opening_or_creating_anything
         "--authority-target-file",
         "--archive-policy-file",
         "--reader-apply-file",
+        "--writer-profile",
+        "--writer-image-root",
     ] {
         assert!(flags.iter().any(|flag| flag == required), "{required}");
     }
+    // DD-009 S2 section 1: the frozen help text ends the writer authority line.
+    let writer_authority = stdout
+        .lines()
+        .find(|line| line.starts_with("Writer authority: "))
+        .unwrap();
+    assert!(
+        writer_authority.ends_with("; [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)"),
+        "{writer_authority}"
+    );
     assert_eq!(
         std::fs::read_dir(directory.path()).unwrap().count(),
         0,

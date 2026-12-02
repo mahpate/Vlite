@@ -16,6 +16,8 @@ use super::{
 };
 
 pub(in crate::server) mod barrier;
+/// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
+pub(in crate::server) mod image;
 
 const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>]";
 

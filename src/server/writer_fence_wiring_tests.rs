@@ -812,3 +812,115 @@ async fn disposable_router_admits_the_archive_status_view() {
         "writer_authority_unavailable",
     );
 }
+
+// ------------------------------------------------ DD-009 S3 CR-S3-4
+
+/// DD-009 S3 CR-S3-4 part 1, D-S8-2, through the real router: writes that
+/// passed request admission together and then queue behind the held owner
+/// lock, grouped or not, reach the engine meter. In a race for a budget
+/// with room for one frame, exactly that frame commits; once the position
+/// becomes unknown while they queue, none does. Every refused write answers
+/// the meter's own 503 code, never 500, and appends nothing.
+#[tokio::test]
+async fn disposable_router_answers_a_queued_meter_refusal_with_its_code() {
+    const WRITES: u64 = 3;
+    for (unknown, code, committed) in [
+        (false, "writer_unarchived_budget_exceeded", 1),
+        (true, "writer_archive_position_unknown", 0),
+    ] {
+        for group in [false, true] {
+            let m = Metered::new(
+                Budget {
+                    commits: 1,
+                    bytes: 1 << 20,
+                },
+                group,
+            );
+            m.confirm(1);
+            let c0 = m.sequence();
+            let (held, holding) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let database = m.service.database.clone();
+            let holder = std::thread::spawn(move || {
+                let _owner = database.write().unwrap();
+                held.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            holding.recv().unwrap();
+            let writes: Vec<_> = (1..=WRITES)
+                .map(|id| {
+                    let router = m.router.clone();
+                    tokio::spawn(async move {
+                        let path = format!("/v1/vectors/{id}");
+                        call(&router, "PUT", &path, r#"{"vector":[1.0]}"#).await
+                    })
+                })
+                .collect();
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while m.service.workers.available_permits() != MAX_IN_FLIGHT - WRITES as usize {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("every write queues behind the held owner lock");
+            if unknown {
+                m.fence.mark_archive_unknown("test_unknown_while_queued");
+            }
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            let mut admitted = 0;
+            for write in writes {
+                let response = write.await.unwrap();
+                if response.0.is_success() {
+                    admitted += 1;
+                } else {
+                    error(&response, StatusCode::SERVICE_UNAVAILABLE, code);
+                }
+            }
+            assert_eq!(
+                (admitted, m.sequence()),
+                (committed, c0 + committed),
+                "{group}"
+            );
+        }
+    }
+}
+
+/// DD-009 S3 CR-S3-4 part 2: a disposable writer starts no successor
+/// generation. Its commit meter is bound to the database it was installed
+/// on, so a successor would commit frames its ledger never sees. The
+/// refusal leaves the original handle's meter and archived position as
+/// they were; a plain writer's successor still shares its fence
+/// (`successor_shares_the_latched_fence`).
+#[tokio::test]
+async fn disposable_writer_refuses_a_successor_generation() {
+    let m = Metered::new(
+        Budget {
+            commits: 1,
+            bytes: 1 << 20,
+        },
+        false,
+    );
+    m.confirm(1);
+    let c0 = m.sequence();
+    let refused = m
+        .service
+        .successor(Database::create_in_memory(1, crate::CreateOptions::default()).unwrap());
+    let message = refused
+        .err()
+        .expect("a disposable writer started a successor generation")
+        .to_string();
+    assert!(message.contains("disposable"), "{message}");
+    m.fence.admit_mutation().unwrap();
+    let response = call(&m.router, "PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#).await;
+    assert!(response.0.is_success(), "{:?}", response.2);
+    {
+        let mut owner = m.service.database.write().unwrap();
+        let direct = owner.as_mut().unwrap().put(2, &[2.0], b"direct");
+        assert_eq!(
+            crate::commit_refusal(&direct.unwrap_err()),
+            Some(crate::CommitRefusal::UnarchivedBudgetExceeded)
+        );
+    }
+    assert_eq!(m.sequence(), c0 + 1);
+}

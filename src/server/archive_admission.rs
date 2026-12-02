@@ -84,6 +84,8 @@ pub(crate) fn bind(
 }
 
 /// Each refusal is a 503: the request was not executed and may be retried.
+/// The server's `From<Error> for ApiError` answers a meter refusal that
+/// reaches a handler the same way (CR-S3-4).
 impl From<CommitRefusal> for ApiError {
     fn from(refusal: CommitRefusal) -> Self {
         let (code, message) = match refusal {
@@ -103,16 +105,6 @@ impl From<CommitRefusal> for ApiError {
             CommitRefusal::WriterClosed => return AuthorityError::Unavailable.into(),
         };
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
-    }
-}
-
-/// An engine error as a disposable writer answers it: a meter refusal with
-/// its own 503 code, anything else as before. CR-S3-4 asks the server's
-/// `From<Error> for ApiError` to apply the same rule.
-pub(crate) fn engine_error(error: crate::Error) -> ApiError {
-    match crate::commit_refusal(&error) {
-        Some(refusal) => refusal.into(),
-        None => error.into(),
     }
 }
 
