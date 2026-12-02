@@ -158,6 +158,8 @@ fn blocked(error: ApiError) -> (Outcome, ApiError) {
     (Outcome::Blocked, error)
 }
 
+type Startable = (bool, Fence, reader_inputs::ReaderClass, Option<u64>);
+
 /// The gates every reader attempt shares, before any evidence is read.
 /// Returns whether this attempt already holds the claim (see
 /// [`unclaimed`]) and the fence it would hold once it claims: evidence
@@ -167,7 +169,7 @@ fn startable(
     ops: &Operations,
     loaded: &Loaded,
     attempt: &str,
-) -> Result<(bool, Fence, reader_inputs::ReaderClass, Option<u64>), (Outcome, ApiError)> {
+) -> Result<Startable, (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let Payload::SetReaders { fleet, .. } = &intent.payload else {
         return Err(blocked(conflict(
@@ -957,7 +959,7 @@ mod tests {
     impl Managed {
         fn new() -> Self {
             use crate::server::reader_apply::enrollment::{self, Expect};
-            use crate::server::writer_fence::first_head::first_head_name;
+            use crate::server::writer_fence::first_head::{decode_first_head, first_head_name};
             let (w, arm, legacy) = dd009_setup(true);
             let (env, _, _) = enrollment::tests::setup_strict_ha();
             let mut profile: Value = serde_json::from_slice(&legacy.profile).unwrap();
@@ -973,11 +975,9 @@ mod tests {
                 .binding_generation;
             let epoch = env.sets.read_authority().unwrap().unwrap().record.epoch;
             let first_name = first_head_name("vlite/prod/", epoch);
-            let mut first: Value =
-                serde_json::from_slice(&env.meta.raw(&first_name).unwrap()).unwrap();
-            first["memory_binding_generation"] = json!(route_generation);
-            env.meta
-                .set_raw(&first_name, &serde_json::to_vec(&first).unwrap());
+            let mut first = decode_first_head(&env.meta.raw(&first_name).unwrap()).unwrap();
+            first.memory_binding_generation = route_generation;
+            env.meta.set_raw(&first_name, &first.encode().unwrap());
             let prefix = archive(&legacy.tenant).prefix;
             for store in [&env.meta, &env.data] {
                 for name in store.names() {
@@ -1072,11 +1072,12 @@ mod tests {
                 "missing-claim" => f.meta.remove(&f.verified.binding().claim.name),
                 "route-generation" => {
                     let first_name = &f.verified.binding().first_head.name;
-                    let mut first: Value =
-                        serde_json::from_slice(&f.meta.raw(first_name).unwrap()).unwrap();
-                    first["memory_binding_generation"] = json!(42);
-                    f.meta
-                        .set_raw(first_name, &serde_json::to_vec(&first).unwrap());
+                    let mut first = crate::server::writer_fence::first_head::decode_first_head(
+                        &f.meta.raw(first_name).unwrap(),
+                    )
+                    .unwrap();
+                    first.memory_binding_generation = 42;
+                    f.meta.set_raw(first_name, &first.encode().unwrap());
                 }
                 _ => unreachable!(),
             }
@@ -1100,6 +1101,15 @@ mod tests {
             )
             .unwrap();
             refused(&done, Outcome::Blocked, expected);
+            if case == "route-generation" {
+                assert!(
+                    done.error
+                        .as_ref()
+                        .unwrap()
+                        .message
+                        .contains("strict enrollment lifecycle or route differs")
+                );
+            }
             assert_eq!(adapted.get(), 0, "{case}");
             assert_eq!(reader_inputs::RESOLVE_CALLS.get(), 0, "{case}");
             assert_eq!(f.arm.calls(), calls);

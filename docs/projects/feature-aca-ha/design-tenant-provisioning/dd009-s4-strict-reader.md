@@ -551,11 +551,13 @@ No requested command was skipped. The ten opt-in/ignored library tests, live
 Azure/Azurite and Unix-only checks were **NOT EXECUTED**. Legacy production reader
 logic is unchanged; the full library and existing 15-test CLI suites pass.
 
-## CR-S4-1 K2b evidence (2026-12-02; base fe6f9287)
+## CR-S4-1 K2b evidence (2026-12-02; qualification base 1f9e957b)
 
-**Implementation present; Rust qualification BLOCKED.** The historical GREEN
-results above are not results for this change. Only the six K2b-owned paths
-changed; `enrollment.rs` changes export test fixtures only.
+**GREEN gates PASS; mutation qualification incomplete only for out-of-scope
+K2-M9.** The checkout drive precheck found **95.48 GB free**, above the required
+30 GB. This qualification changes only `worker/readers.rs` and this evidence
+section; `reader_inputs.rs` is restored byte-for-byte after mutation testing.
+The historical GREEN results above are not results for this qualification.
 
 Managed worker dispatch and offline evidence binding share one helper. It uses
 the route binding generation from the classifier's existing snapshot, verifies
@@ -582,44 +584,51 @@ and target digest. Exact readback reconciles a lost acknowledgement or an
 identical replay; conflicting or unconfirmed writes refuse. Legacy dispatch
 adds no coordination I/O or enrollment object.
 
-Five requested regression tests were added, using the real claim/first-head
-fixture encoders. They cover forged non-digest target fields, every later file
+Five requested regression tests were added by K2b. This qualification fixes
+both first-head fixture edits to use `decode_first_head`, set
+`memory_binding_generation`, and write `first.encode().unwrap()`, preserving
+canonical bytes. The route-generation case now also asserts
+`strict enrollment lifecycle or route differs`, excluding a decode failure
+as its refusal reason. The tests cover forged non-digest target fields, every later file
 check, authority errors without fallback, same-byte ETag changes before the
 claim, create-only replay/lost acknowledgement, a superseded fence, and absence
 of enrollment records on a successful Legacy run. The existing forged table
 still checks refusal, now against an authentic but different capability.
 
-**Observed RED/GREEN counts: 0/0; no Rust test binary ran.** The initial baseline
-and RED attempts, a reduced/debug-free compressed build, a metadata-only check,
-and the final library gate failed while building dependencies with disk-full
-errors (Windows error 112). Clippy likewise failed linking a dependency
-(`LNK1108: cannot write file`). Only this checkout's failed build output was
-removed; no shared files, dependencies or caches were removed.
+**Observed GREEN: 3,225 passed, 0 failed, 10 ignored** in the full server
+library suite, both before mutations and after restoring every mutation.
+The targeted `dd009` baseline passed **78/78**. Each RED/mutant below ran
+`cargo test --locked --features server --lib dd009 --no-fail-fast` against
+one isolated edit, restored before the next. Every executed mutation compiled
+and failed test assertions (not compilation); counts are passed/failed.
 
-| Mutation | Intended regression coverage | Executed result |
+| RED or mutation | Regression coverage / isolated change | Executed result |
 |---|---|---|
-| K2-M1: twin becomes Legacy | Existing Managed dispatch spy | NOT EXECUTED |
-| K2-M2: Managed fallback to resolve | Existing Managed dispatch spy | NOT EXECUTED |
-| K2-M3: adapter before classification | Existing adapter count assertion | NOT EXECUTED |
-| K2-M4: second classifier snapshot | Existing control-store read count | NOT EXECUTED |
-| K2-M5: early `files()` success | New later-file-check test | NOT EXECUTED |
-| K2-M6: digest-only equality | New derived-target-only forged-field table | NOT EXECUTED |
-| K2-M7: omit reverify | New stale-before-claim test | NOT EXECUTED |
-| K2-M8: Legacy enrollment record | New successful Legacy absence assertion | NOT EXECUTED |
-| K2-M9: accept unmarked authority | New profile-disagreement test | NOT EXECUTED |
-| K2-M10: evidence uses ordinary resolve | Existing binding-dispatch test plus new Managed positive control | NOT EXECUTED |
+| R1: Managed ignores coordination port | Stale-before-claim, enrollment record and profile-disagreement tests | RED: 75/3 |
+| R2: `files()` refuses after equality | Positive resolution, later-file checks, stale-before-claim and enrollment record tests | RED: 74/4 |
+| R3: `generate_dd009` always refuses | Positive generation/resolution and later-file-check tests | RED: 76/2 |
+| K2-M5: early `files()` success | Later-file-check test | KILLED: 77/1 |
+| K2-M6: equality on archive, claim and first-head digests only | Derived-target-only forged-field table | KILLED: 77/1 |
+| K2-M7: omit capability reverify, retain authority check | Stale-before-claim test | KILLED: 77/1 |
+| K2-M7b: retain reverify, omit authority ETag/revision check | Stale-before-claim test | KILLED: 77/1 |
+| K2-M8: `record_enrollment` without `ops.holds` | Superseded-fence enrollment absence assertion | KILLED: 77/1 |
+| K2-M9: `enrollment::verify` accepts unmarked authority | Profile-disagreement test passes in GREEN; exact mutation is outside the three-path write allowlist (`src/server/reader_apply/enrollment.rs`) | NOT EXECUTED; not claimed killed |
+| K2a-M1: twin DisposableV1 classified Legacy | Managed dispatch, binding, stale-before-claim, enrollment record and profile-disagreement tests | KILLED: 73/5 |
 
-No mutation is claimed killed; the build blocker prevented the requested
-K2a reruns and K2b mutation executions.
+No test exposed a production behavioral defect. Clippy exposed K2b's
+`startable` return-type complexity warning; a local `Startable` tuple alias
+fixes the warning without changing behavior. No production logic changed.
 
 | Gate | This change's result |
 |---|---|
 | `cargo fmt --all -- --check` | PASS |
-| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | BLOCKED in dependency build |
-| `cargo test --locked --features server --lib --no-fail-fast` | BLOCKED in dependency build |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo test --locked --features server --lib --no-fail-fast` | PASS: 3,225 passed, 0 failed, 10 ignored |
 | `python tests/api_reference.py` | PASS: all 952 public API items |
 | `git diff --check` | PASS |
 
+The ten ignored library tests, live Azure/Azurite and Unix-only checks were
+NOT EXECUTED. Exact K2-M9 remains blocked by the write allowlist, not disk.
 Cargo ran with `CARGO_NET_OFFLINE=true`; no dependency changes, installation,
 network/Azure access, commit, push or branch switch occurred. Production still
 uses `Evidence::none()`. A production provider must independently authenticate
