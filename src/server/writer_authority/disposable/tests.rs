@@ -28,6 +28,8 @@ use crate::server::{
 
 const AUTHORITY: &str = "vlite/prod/authority.json";
 const PREFIX: &str = "vlite/prod/";
+/// Decision 26: the claim receipt of the transferred fixtures' epoch 2.
+const CLAIM: &str = "vlite/prod/writer-attempts/v1/e-00000000000000000002/claim.json";
 const BUDGET: Option<(u64, u64)> = Some((8, 1 << 20));
 const DISPOSABLE: Option<WriterProfile> = Some(WriterProfile::DisposableV1);
 
@@ -147,6 +149,7 @@ impl Fixture {
             prepared: None,
             policy: Some(self.policy(budget)),
             image: None,
+            memory_bindings: false,
         }
     }
 
@@ -305,6 +308,30 @@ fn default_builds_off_linux_refuse_the_root_before_the_authority_read() {
     assert!(authority.image_paths().is_none());
 }
 
+/// Decision 27: DD-009 v1 tenants are not memory tenants. A disposable start
+/// with a memory-bindings file refuses at the precheck, before its root, the
+/// authority read, the nonce or any attempt. A legacy start with one
+/// prepares as before.
+#[test]
+fn memory_bindings_are_refused_before_the_root_or_the_authority_read() {
+    let fixture = Fixture::transferred(DISPOSABLE, false);
+    let mut authority = fixture.authority(BUDGET);
+    authority.set_memory_bindings(true);
+    let error = authority.prepare_image(&fixture.root).unwrap_err();
+    refused(&error, "writer_memory_bindings_unsupported");
+    assert_eq!(WriterAuthority::refusal_line(&error)["status"], 409);
+    assert!(!fixture.root.exists(), "nothing is created");
+    assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
+    assert!(authority.image_paths().is_none());
+
+    let legacy = Fixture::transferred(None, false);
+    let database = legacy.env.dir.path().join("writer.vlite");
+    let mut authority = legacy.authority(None);
+    authority.set_memory_bindings(true);
+    let report = authority.prepare_database(&database).unwrap().unwrap();
+    assert_eq!(report["sequence"], legacy.record().base.unwrap().sequence);
+}
+
 /// CR-S3-1: a legacy writer binds no enrollment, so a policy carrying a
 /// disposable budget is refused before the authority is read; without the
 /// budget the same writer starts as before.
@@ -420,6 +447,20 @@ fn a_restore_plan_reads_only_the_bases_metadata() {
     }
 }
 
+/// Decision 26 I-2: an epoch's attempt objects are named under the
+/// authority prefix, outside `sets/` and `reader-pins/`.
+#[test]
+fn attempt_objects_are_named_per_epoch_under_the_authority_prefix() {
+    assert_eq!(
+        image::coordination_name(PREFIX, 2, image::CLAIM_FILE),
+        CLAIM
+    );
+    assert_eq!(
+        image::coordination_name("p/", 12_345, "first-head.json"),
+        "p/writer-attempts/v1/e-00000000000000012345/first-head.json"
+    );
+}
+
 /// Decision 22c: a typed startup refusal's JSON line names its code and its
 /// HTTP status, the status its own constructor assigns; other text names
 /// neither.
@@ -469,6 +510,7 @@ fn typed_startup_refusals_name_their_code_and_status() {
             409,
         ),
         (NEEDS_BUDGET.to_owned(), 400),
+        (memory_bindings_unsupported(), 409),
     ];
     for (error, expected) in lines {
         let code = error.split_once(": ").unwrap().0;
@@ -1148,10 +1190,161 @@ mod flow {
         );
     }
 
+    /// Decision 26 I-1 and I-2: after its confirmed claim the attempt
+    /// publishes `claim.json` in the authority store, holding exactly the
+    /// `receipt.json` bytes, and the server-visible decoder reads it
+    /// strictly.
+    #[test]
+    fn the_claim_receipt_is_published_with_the_exact_receipt_bytes() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        image::queue_nonce([0xd1; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        assert!(
+            fixture.env.meta.raw(CLAIM).is_none(),
+            "nothing before the claim"
+        );
+        enroll(authority).unwrap();
+        let attempt = fixture.attempt(&hex(0xd1));
+        let bytes = std::fs::read(attempt.join("receipt.json")).unwrap();
+        assert_eq!(fixture.env.meta.raw(CLAIM).as_deref(), Some(&bytes[..]));
+
+        let receipt = image::decode_claim_receipt(&bytes).unwrap();
+        let record = fixture.record();
+        assert_eq!(Some(&receipt.writer_id), record.writer_id.as_ref());
+        assert_eq!(receipt.claim_epoch, 2);
+        assert_eq!(receipt.claim_revision, record.revision);
+        let intent = json_file(
+            &fixture
+                .epoch_dir()
+                .join(format!("intents/a-{}.json", hex(0xd1))),
+        );
+        assert_eq!(
+            serde_json::to_value(&receipt.attempt).unwrap(),
+            intent["attempt"]
+        );
+        let altered = |field: &str, value: Value| {
+            let mut altered: Value = serde_json::from_slice(&bytes).unwrap();
+            altered[field] = value;
+            image::decode_claim_receipt(&serde_json::to_vec(&altered).unwrap())
+        };
+        assert!(altered("unknown", json!(1)).is_err());
+        assert!(altered("schema", json!("vlite.writer-image-receipt/2")).is_err());
+        assert!(altered("claim_epoch", json!(3)).is_err());
+        assert!(altered("writer_id", json!("not-a-writer")).is_err());
+        assert!(image::decode_claim_receipt(b"").is_err());
+    }
+
+    /// Decision 26 I-1: a claim receipt that cannot be confirmed by its
+    /// exact-bytes readback (a rival object, a lost, refused or unreadable
+    /// write, a readback that differs) quarantines the attempt at stage
+    /// `claimed`, before its first head: it never serves. A write whose
+    /// outcome is unknown but whose readback matches is published.
+    #[test]
+    fn an_unconfirmed_claim_receipt_quarantines_the_attempt() {
+        let cases: [(u8, &str, Option<&str>); 6] = [
+            (0xd2, "rival", Some("writer_authority_conflict")),
+            (0xd3, "lost", Some("writer_authority_unresolved")),
+            (0xd4, "refused", Some("writer_authority_unavailable")),
+            (0xd5, "unreadable", Some("writer_authority_unresolved")),
+            (0xd6, "overwritten", Some("writer_authority_conflict")),
+            (0xd7, "applied", None),
+        ];
+        for (byte, case, expected) in cases {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            let meta = fixture.env.meta.clone();
+            match case {
+                "rival" => meta.set_raw(CLAIM, b"{\"rival\":true}"),
+                "lost" => meta.fault(Op::Put, "claim.json", Fault::Before, 0, 1),
+                "refused" => meta.fault(Op::Put, "claim.json", Fault::Refuse, 0, 1),
+                "unreadable" => {
+                    meta.fault(Op::Put, "claim.json", Fault::After, 0, 1);
+                    meta.fault(Op::Get, "claim.json", Fault::Refuse, 0, 1);
+                }
+                "overwritten" => {
+                    let store = meta.clone();
+                    meta.hook(Op::Get, "claim.json", move || {
+                        store.set_raw(CLAIM, b"{\"other\":true}");
+                    });
+                }
+                _ => meta.fault(Op::Put, "claim.json", Fault::After, 0, 1),
+            }
+            let attempt = fixture.attempt(&hex(byte));
+            let result = enroll(authority);
+            let receipt = std::fs::read(attempt.join("receipt.json")).unwrap();
+            match expected {
+                Some(code) => {
+                    let error = result.err().unwrap();
+                    refused(&error, code);
+                    quarantined(&attempt, code, "claimed");
+                }
+                None => {
+                    result.unwrap();
+                    assert_eq!(meta.raw(CLAIM).as_deref(), Some(&receipt[..]), "{case}");
+                    assert!(!attempt.join("quarantine.json").exists());
+                }
+            }
+            assert_eq!(fixture.puts(), 1, "{case}: exactly one claim");
+        }
+    }
+
+    /// Decision 26 I-4 and decision 27: the fence hands this attempt's first
+    /// head its claim linkage. Confirming the first baseline publishes a
+    /// `first-head.json` whose `claim_receipt_sha256` is the SHA-256 of the
+    /// exact published `claim.json` bytes and whose
+    /// `memory_binding_generation` is the Service's at the claim: 0 without
+    /// bindings (a disposable writer under decision 27), and the Service's
+    /// own generation when it has bindings.
+    #[test]
+    fn the_first_head_binds_the_claim_receipt_and_the_claim_time_generation() {
+        use crate::server::{
+            cloud_backup::sha_hex,
+            reserved::Bindings,
+            writer_fence::{admission::tests::receipt, first_head},
+        };
+        const BINDINGS: &str = r#"{"version":"memory-bindings-v1","bindings":[{"binding":"notes","tenant":"@root","generation":1,"state":"active","graph":"notes_graph","evidence_collection":"notes_ev","schema_version":"memory-schema-v1","ranking_version":"memory-ranking-v1","digest_version":"memory-request-v1","receipt_window_ms":86400000,"grants":[{"principal":"abcdefghij27","scopes":[{"agent":"a"}]}]}]}"#;
+        for (byte, bound) in [(0xe1, false), (0xe2, true)] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            let (database, _) = authority.image_paths().unwrap();
+            let mut service = Service::try_new(crate::Database::open(&database).unwrap()).unwrap();
+            if bound {
+                let set = crate::memory::binding::parse(BINDINGS.as_bytes()).unwrap();
+                service = service.with_bindings(Bindings::new(set));
+            }
+            let generation = service.memory_bindings.current().binding_generation();
+            assert_eq!(generation != 0, bound);
+            let service = service
+                .with_serve_mode(ServeMode::Writer)
+                .unwrap()
+                .with_writer_authority(authority)
+                .unwrap();
+            let fence = &service.writer_fence;
+            let (store, claim) = fence.authority().unwrap();
+            let sequence = fixture.record().base.unwrap().sequence;
+            let cut = fence.cut_snapshot(sequence).unwrap();
+            fence
+                .confirm_snapshot(&cut, &receipt(store, claim, sequence, 1))
+                .unwrap();
+            let name = first_head::first_head_name(PREFIX, 2);
+            let first =
+                first_head::decode_first_head(&fixture.env.meta.raw(&name).unwrap()).unwrap();
+            let published = fixture.env.meta.raw(CLAIM).unwrap();
+            assert_eq!(first.claim_receipt_sha256, sha_hex(&published));
+            assert_eq!(first.memory_binding_generation, generation);
+            assert_eq!(first.attempt_nonce, hex(byte));
+        }
+    }
+
     /// Section 9 and D-S8-1: the startup barriers pause exactly this
     /// attempt, in order: during the replay (the base pinned, nothing
     /// installed), after the restore (no claim yet) and after the claim
-    /// (receipt written, before the first head).
+    /// (receipt written and published, before the first head).
     #[test]
     fn startup_barriers_pause_the_restore_and_the_claim_in_order() {
         const RUN: &str = "s2c-startup-barriers";
@@ -1205,11 +1398,17 @@ mod flow {
         assert!(attempt.join("database.vlite").is_file());
         assert_eq!((fixture.env.pins(), fixture.puts()), (0, 0));
         assert!(fixture.record().writer_id.is_none());
+        assert!(fixture.env.meta.raw(CLAIM).is_none());
         barrier::release(RUN, Barrier::AfterRestoreBeforeClaim, &site, WAIT).unwrap();
 
         pause(Barrier::AfterClaimBeforeFirstHead);
         assert_eq!(stage(), "claimed");
-        assert!(attempt.join("receipt.json").is_file());
+        let receipt = std::fs::read(attempt.join("receipt.json")).unwrap();
+        assert_eq!(
+            fixture.env.meta.raw(CLAIM).as_deref(),
+            Some(&receipt[..]),
+            "the claim receipt is published before the first head"
+        );
         assert_eq!(fixture.puts(), 1);
         assert!(fixture.record().writer_id.is_some());
         barrier::release(RUN, Barrier::AfterClaimBeforeFirstHead, &site, WAIT).unwrap();

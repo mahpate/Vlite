@@ -10,9 +10,10 @@ use crate::server::cloud_backup::fake::{Fault, Op};
 use crate::server::writer_authority::barrier::{self, Barrier, Site};
 use crate::server::writer_fence::admission::{
     Budget,
-    tests::{budget, target},
+    tests::{budget, claim_linkage, target},
 };
 use crate::server::writer_fence::attempt::{AttemptIdentity, AttemptNonce};
+use crate::server::writer_fence::first_head::{decode_first_head, first_head_name};
 use crate::server::writer_fence::{State as FenceState, WriterFence};
 
 fn writer_policy(dir: &FilePath, budget: Option<Value>, extra: Value) -> Result<Policy, String> {
@@ -182,6 +183,7 @@ fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
         AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
         claim,
         identity,
+        claim_linkage(),
         budget,
     )
     .unwrap();
@@ -423,6 +425,10 @@ async fn disposable_no_data_before_the_runtimes_confirmed_first_head() {
     publisher.join().unwrap();
     let baseline = head(&store).unwrap();
     assert_eq!((baseline.sequence, baseline.index_sha256), (c0, None));
+    // CR-S4-1b: the receipt that let the latch open names this baseline.
+    let name = first_head_name("vlite/prod/", baseline.epoch);
+    let written = decode_first_head(&env.meta.raw(&name).unwrap()).unwrap();
+    assert_eq!(Some(written.head), head(&store));
     for (method, path, body) in probes {
         let (status, code) = call(method, path, body).await;
         assert!(status.is_success(), "{method} {path}: {status} {code:?}");
@@ -635,15 +641,21 @@ fn first_head_worker(env: &Env, h: &Handle) -> std::thread::JoinHandle<()> {
 /// The baseline-confirmed events the process-wide log holds for `attempt`
 /// (its nonce in hex) after the entry `since`.
 fn baseline_events(attempt: &str, since: u64) -> usize {
+    attempt_events(attempt, since)
+        .iter()
+        .filter(|event| *event == "writer_archive_baseline_confirmed")
+        .count()
+}
+
+/// The S3 events the process-wide log holds for `attempt` after the entry
+/// `since`, in order.
+fn attempt_events(attempt: &str, since: u64) -> Vec<String> {
     let (entries, ..) = logs::buffer().snapshot();
     entries
         .iter()
-        .filter(|entry| {
-            entry.seq > since
-                && entry.fields["event"] == "writer_archive_baseline_confirmed"
-                && entry.fields["attempt_prefix"] == attempt[..8]
-        })
-        .count()
+        .filter(|entry| entry.seq > since && entry.fields["attempt_prefix"] == attempt[..8])
+        .filter_map(|entry| entry.fields["event"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// DD-009 S3 (d), D-S8-1 and coordinator decision 22(d), S2 interface
@@ -652,9 +664,10 @@ fn baseline_events(attempt: &str, since: u64) -> usize {
 /// at the authority, data is refused and the slot is free for an exact
 /// archive trigger. It pauses at `after-first-head-before-ready` once this
 /// attempt's first head is at the authority but before its receipt reaches
-/// the latch: data is still refused, `/ready` is false and nothing was
-/// confirmed. Released, the latch opens with one baseline-confirmed event,
-/// and later heads reach neither barrier.
+/// the latch: data is still refused, `/ready` is false, nothing was
+/// confirmed and no first-head receipt is written (CR-S4-1b). Released, the
+/// receipt naming that head is written, and only then does the latch open,
+/// with one baseline-confirmed event. Later heads reach neither barrier.
 #[test]
 fn disposable_first_head_barriers_pause_exactly_on_the_first_head_path() {
     const RUN: &str = "s3-d-first-head";
@@ -676,6 +689,7 @@ fn disposable_first_head_barriers_pause_exactly_on_the_first_head_path() {
         ("runtime", fence.epoch().unwrap(), None)
     );
     assert_eq!(site.attempt, "d7".repeat(16));
+    let receipt_name = first_head_name("vlite/prod/", site.epoch);
     let (_, _, _, since) = logs::buffer().snapshot();
     let armed = both.map(|barrier| Armed::new(RUN, barrier, &site));
     let worker = first_head_worker(&env, &h);
@@ -694,11 +708,21 @@ fn disposable_first_head_barriers_pause_exactly_on_the_first_head_path() {
     assert!(!fence.ready());
     assert_eq!(code(env.runtime.try_busy().map(drop)), "cloud_backup_busy");
     assert_eq!(baseline_events(&site.attempt, since), 0);
+    assert_eq!(env.meta.raw(&receipt_name), None);
     barrier::release(RUN, both[1], &site, BARRIER_WAIT).unwrap();
     worker.join().unwrap();
     fence.admit_mutation().unwrap();
     assert!(fence.ready());
     assert_eq!(baseline_events(&site.attempt, since), 1);
+    let written = decode_first_head(&env.meta.raw(&receipt_name).unwrap()).unwrap();
+    assert_eq!(written.head, first);
+    let events = attempt_events(&site.attempt, since);
+    let at = |event: &str| events.iter().position(|seen| seen == event);
+    assert!(
+        at("writer_first_head_published") < at("writer_archive_baseline_confirmed")
+            && at("writer_first_head_published").is_some(),
+        "{events:?}"
+    );
     // The latch is open: a later head reaches neither barrier.
     assert!(fence.first_head_site().is_none());
     drop(armed);

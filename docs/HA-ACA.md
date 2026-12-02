@@ -1357,6 +1357,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
 | `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
 | `writer_fenced` | 409 | This writer no longer holds the authority. This is also a log event name, but the authority error has this status. | Stop using the stale writer, inspect current authority and follow the guarded failover procedure. Do not retry with the old claim. |
+| `writer_memory_bindings_unsupported` | 409 | A `--writer-profile disposable-v1` start configures a memory-bindings file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). DD-009 v1 tenants are not memory tenants. The refusal comes before the image root is created or the authority is read; nothing is created or claimed. | Remove the flag and the variable from the disposable writer's configuration, then start it again. Keep memory bindings on legacy writers. Do not switch the target's writer profile to work around the refusal. |
 | `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
 | `reader_anchor_unavailable` | 409 | The tenant's writer apps are missing or not valid Container App resource IDs, so the reader app cannot be shown distinct. | Establish verified writer-app anchors before resolving the reader; do not assume the reader app is distinct. |
 | `reader_approval_unavailable` | 503 | No controller approval of the retained reader inputs is available. | Keep the operation blocked until trusted controller approval for those inputs exists. |
@@ -1368,9 +1369,11 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
-`src/server/authority.rs`, `src/server/reader_apply/strict.rs` (using
+`src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,
+`src/server/reader_apply/strict.rs` (using
 `follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
 (using `tenant_provisioning.rs::conflict`), with the
+[S2 interface](projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md),
 [S3 admission](projects/feature-aca-ha/design-tenant-provisioning/dd009-s3-admission.md)
 and [S4 strict-reader](projects/feature-aca-ha/design-tenant-provisioning/dd009-s4-strict-reader.md)
 slice records. A log event or field alone is not an HTTP error code.
