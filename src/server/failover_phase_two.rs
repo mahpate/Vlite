@@ -11,8 +11,10 @@
 //! ledger seal, and caller flags cannot establish these facts.
 //!
 //! This extends the manual journal and earlier interleaving model. The adapter
-//! seam is private and its only implementation/driver constructor are test-only.
-//! There is no production actuator, host, permission source or lifecycle adapter.
+//! seam is private. Its implementations are the test fixture and the DD-009 S5
+//! lifecycle wrapper (`failover_lifecycle.rs`), and the driver and the wrapper
+//! have test-only constructors. There is no production actuator, host,
+//! permission source or lifecycle slot source.
 //! Production guards, CLI, routes and qualification gates are unchanged.
 //!
 //! OD-002 option A (2): `reserve` also writes a create-only reservation claim
@@ -39,8 +41,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AcceptedOperation, OperationError, OperationJournal, OperationRecord, initial_status,
-    validate_record,
+    AcceptedOperation, OperationError, OperationJournal, OperationRecord, cancelled_status,
+    initial_status, validate_record,
 };
 use crate::server::{
     authority::{Observed, Phase, Record},
@@ -148,6 +150,9 @@ enum Error {
     Conflict,
     Indeterminate,
     Invalid,
+    /// DD-009 S5: a managed target's lifecycle owner refused (its slot,
+    /// actuator fence or target guard), with the refusal code.
+    Lifecycle(&'static str),
 }
 
 impl From<OperationError> for Error {
@@ -238,7 +243,17 @@ trait OfflineAdapter {
     /// a loss report and the snapshot its transfer CAS is conditioned on
     /// from a single such read (DD-009 S5 G5), never from two.
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>;
-    fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error>;
+    /// The target guard, before reserve and inside every safety check.
+    /// `settling` marks the one such step that only settles an outcome
+    /// that already happened (sealing a landed T): a managed target lets a
+    /// requested cancellation through then (FR-006), never for new work.
+    fn check_guard(&mut self, target: &TargetBinding, settling: bool) -> Result<(), Error>;
+    /// DD-009 S5: the lifecycle owner of a managed target, for the
+    /// transitions that call no other adapter method: acknowledge, and
+    /// cancel, which settles (`settling` lets a requested cancellation
+    /// through). An adapter of a target outside any lifecycle has no owner
+    /// to check.
+    fn check_owner(&mut self, reservation: &Reservation, settling: bool) -> Result<(), Error>;
     /// Rewrites the exact authority record unchanged under a new ETag,
     /// conditioned on the version read, so every authority version readable
     /// before the call loses a later CAS. Missing record: `MissingProof`; an
@@ -560,7 +575,8 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             evidence_digest: None,
             terminal_digest: None,
         });
-        self.adapter.check_guard(&next.intent.intent.target)?;
+        self.adapter
+            .check_guard(&next.intent.intent.target, false)?;
         validate_record(&next, &next.intent.operation_id)?;
         let reservation = next
             .execution
@@ -667,7 +683,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         Ok(())
     }
 
-    fn check_safety(&mut self, execution: &Execution) -> Result<String, Error> {
+    fn check_safety(&mut self, execution: &Execution, settling: bool) -> Result<String, Error> {
         let expected = &execution.reservation;
         self.check_claim(expected)?;
         let safety = self.adapter.safety(expected)?;
@@ -723,7 +739,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
                 _ => return Err(Error::MissingProof),
             }
         }
-        self.adapter.check_guard(&expected.target)?;
+        self.adapter.check_guard(&expected.target, settling)?;
         digest(&(
             expected,
             excluded.evidence_digest,
@@ -744,7 +760,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         ) {
             return Err(Error::Indeterminate);
         }
-        self.check_safety(current.record.execution.as_ref().ok_or(Error::Invalid)?)?;
+        self.check_safety(
+            current.record.execution.as_ref().ok_or(Error::Invalid)?,
+            false,
+        )?;
         let target = &current.record.intent.intent.target;
         // Caller-supplied diagnostics are not evidence: no verified
         // archive-status or writer-observation source exists, so the report
@@ -799,6 +818,8 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         // reservation; it is never recorded once the claim stops proving it.
         let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
         self.check_claim(&execution.reservation)?;
+        // DD-009 S5: nor once a managed target's lifecycle owner moved.
+        self.adapter.check_owner(&execution.reservation, false)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Acknowledged)?;
         next.status.acknowledgement = Some(ack);
@@ -816,7 +837,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         if Some(self.adapter.authority(&next.intent.intent.target)?) != execution.expected {
             return Err(Error::Stale);
         }
-        execution.evidence_digest = Some(self.check_safety(execution)?);
+        execution.evidence_digest = Some(self.check_safety(execution, false)?);
         execution.candidate = Some(candidate(&next.intent, execution)?);
         Self::advance(&mut next, OperationPhase::TransferPending)?;
         Ok(self.persist(&current, next)?.record.status)
@@ -839,6 +860,9 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         // it was (an uncertain claim never releases anything).
         let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
         self.check_claim(&execution.reservation)?;
+        // DD-009 S5: a managed target's lifecycle owner, which may cancel
+        // once a cancellation is requested.
+        self.adapter.check_owner(&execution.reservation, true)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Cancelled)?;
         next.status.acknowledgement = None;
@@ -856,7 +880,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             return Err(Error::Indeterminate);
         }
         let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
-        let evidence_digest = self.check_safety(execution)?;
+        let evidence_digest = self.check_safety(execution, false)?;
         if Some(
             self.adapter
                 .authority(&current.record.intent.intent.target)?,
@@ -878,7 +902,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         let execution = retained.record.execution.as_ref().ok_or(Error::Invalid)?;
         // Repeat after persistence: loss of any proof consumes the ticket.
         // Restart never recreates it, even if authority still looks unchanged.
-        self.check_safety(execution)?;
+        self.check_safety(execution, false)?;
         let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
         if self
             .adapter
@@ -934,7 +958,9 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         }
         // A matching CAS settles the authority write, not the exclusion of
         // the old writer. Do not seal a new terminal record without both.
-        self.check_safety(execution)?;
+        // Sealing only settles a T that landed, so a requested cancellation
+        // does not stop it (DD-009 S5, FR-006).
+        self.check_safety(execution, true)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::TransferPrepared)?;
         next.status.indeterminate = false;
@@ -956,9 +982,14 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     fn history(&mut self, id: &str) -> Result<TransferHistory, Error> {
         let current = self.load(id)?;
         let Some(execution) = current.record.execution.as_ref() else {
-            return match current.record.status.phase {
-                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
-                _ => Err(Error::Invalid),
+            // Never reserved, so never dispatched: the accepted record, or
+            // the one `cancel_accepted` writes (review CR-S5-3). Exactly
+            // those two; any other execution-less record is not history.
+            let (status, intent) = (&current.record.status, &current.record.intent);
+            return if *status == initial_status(intent) || *status == cancelled_status(intent) {
+                Ok(TransferHistory::NotDispatched)
+            } else {
+                Err(Error::Invalid)
             };
         };
         match current.record.status.phase {
@@ -1004,6 +1035,9 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         }
     }
 }
+
+#[path = "failover_lifecycle.rs"]
+mod lifecycle;
 
 #[cfg(test)]
 #[path = "failover_phase_two_tests.rs"]

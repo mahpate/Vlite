@@ -12,6 +12,12 @@
 //! dispatch through the real `prepare_transfer` CAS and monitor/shutdown
 //! parking) is S7 work; see the design PRD.
 
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) mod control;
+
+#[cfg(test)]
+mod control_tests;
+
 /// The named points S8 pauses a writer at. Each slice places the barriers on
 /// the path it builds: S2 the restore and claim barriers, S3 the admission,
 /// commit and archive barriers.

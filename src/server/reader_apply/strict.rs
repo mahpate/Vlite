@@ -1,0 +1,234 @@
+use super::*;
+use crate::server::authority::{HeadRef, Observed, Phase};
+
+/// A full immutable archive position, not merely a sequence number.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentHead {
+    pub epoch: u64,
+    pub set_id: String,
+    pub manifest_sha256: String,
+    pub index_sha256: Option<String>,
+    pub sequence: u64,
+    pub chain_sha256: String,
+}
+
+impl EnrollmentHead {
+    fn head(&self) -> HeadRef {
+        HeadRef {
+            epoch: self.epoch,
+            set_id: self.set_id.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            index_sha256: self.index_sha256.clone(),
+            sequence: self.sequence,
+            chain_sha256: self.chain_sha256.clone(),
+        }
+    }
+}
+
+/// Trusted projection of a successful live-claim publication receipt.
+///
+/// Materialization/provenance must authenticate this projection. In particular,
+/// the archive has no startup nonce: `startup_attempt_nonce` and `receipt_sha256`
+/// are trusted receipt linkage, not independently verified archive evidence.
+/// `archive_target_sha256` hashes the exact bytes of `target_file`.
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentTarget {
+    pub schema: String,
+    pub archive_target_sha256: String,
+    pub authority_prefix: String,
+    pub installation_id: String,
+    pub scope_id: String,
+    pub lineage: String,
+    pub epoch: u64,
+    pub writer_id: String,
+    pub claim_revision: String,
+    pub startup_attempt_nonce: String,
+    pub receipt_sha256: String,
+    /// Audit context, not a required revision for future same-claim progress.
+    pub source_revision: String,
+    pub source_etag: String,
+    pub baseline_set_id: String,
+    pub baseline_manifest_sha256: String,
+    pub selected_head: EnrollmentHead,
+    /// Existing JSON-safe binding-set digest; zero denotes the empty set.
+    pub memory_binding_generation: u64,
+}
+
+fn refused(detail: &str) -> ApiError {
+    error("reader_apply_reseed_required", detail)
+}
+
+impl EnrollmentTarget {
+    pub const SCHEMA: &str = "vlite.reader-enrollment/1";
+
+    pub(super) fn validate(&self, file: &Path) -> Result<(), ApiError> {
+        let hex = |value: &str, len| value.len() == len && cloud::lower_hex(value.as_bytes());
+        let id = |value: &str| {
+            (1..=128).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        let head = &self.selected_head;
+        if self.schema != Self::SCHEMA
+            || !cloud::is_sha256(&self.archive_target_sha256)
+            || !id(&self.installation_id)
+            || !id(&self.scope_id)
+            || !hex(&self.lineage, 16)
+            || self.epoch == 0
+            || !hex(&self.writer_id, 32)
+            || !hex(&self.claim_revision, 32)
+            || !hex(&self.startup_attempt_nonce, 64)
+            || !cloud::is_sha256(&self.receipt_sha256)
+            || !hex(&self.source_revision, 32)
+            || self.source_etag.is_empty()
+            || self.source_etag.len() > 1024
+            || self.source_etag.bytes().any(|b| b.is_ascii_control())
+            || !cloud::valid_set_id(&self.baseline_set_id)
+            || !cloud::is_sha256(&self.baseline_manifest_sha256)
+            || head.epoch != self.epoch
+            || head.set_id != self.baseline_set_id
+            || head.manifest_sha256 != self.baseline_manifest_sha256
+            || !cloud::is_sha256(&head.chain_sha256)
+            || head
+                .index_sha256
+                .as_deref()
+                .is_some_and(|sha| !cloud::is_sha256(sha))
+            || self.memory_binding_generation > (1_u64 << 53) - 1
+        {
+            return Err(error(
+                "reader_apply_invalid",
+                "invalid strict enrollment target",
+            ));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(file)
+            .and_then(|file| file.take(65_537).read_to_end(&mut bytes))
+            .map_err(|_| error("reader_apply_invalid", "cannot read strict archive target"))?;
+        if bytes.len() > 65_536 || cloud::sha_hex(&bytes) != self.archive_target_sha256 {
+            return Err(error(
+                "reader_apply_invalid",
+                "strict archive target digest differs",
+            ));
+        }
+        let target: cloud::Target = serde_json::from_slice(&bytes)
+            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
+        target
+            .validate()
+            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
+        if target.prefix != self.authority_prefix {
+            return Err(error(
+                "reader_apply_invalid",
+                "strict authority locator differs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn serving<'a>(
+        &self,
+        observed: Option<&'a Observed>,
+    ) -> Result<&'a HeadRef, ApiError> {
+        let observed = observed.ok_or_else(|| refused("strict enrollment requires authority"))?;
+        let record = &observed.record;
+        record.validate().map_err(ApiError::from)?;
+        if record.installation_id != self.installation_id
+            || record.scope_id != self.scope_id
+            || record.lineage != self.lineage
+            || record.epoch != self.epoch
+            || record.writer_id.as_deref() != Some(self.writer_id.as_str())
+            || record.phase != Phase::Serving
+        {
+            return Err(refused(
+                "strict enrollment claim changed; re-enrollment required",
+            ));
+        }
+        let head = record
+            .head
+            .as_ref()
+            .ok_or_else(|| refused("strict enrollment requires a Serving head"))?;
+        if head.epoch != self.epoch
+            || head.set_id != self.baseline_set_id
+            || head.manifest_sha256 != self.baseline_manifest_sha256
+            || head.sequence < self.selected_head.sequence
+        {
+            return Err(refused(
+                "strict enrollment baseline or head changed; re-enrollment required",
+            ));
+        }
+        Ok(head)
+    }
+
+    /// Resolve from the already paired observation, never from a set listing or
+    /// a second unpaired authority read. The recovery opener checks all hashes.
+    pub(super) fn resolve(
+        &self,
+        sets: &Sets,
+        observed: Option<&Observed>,
+    ) -> Result<Record, ApiError> {
+        let head = self.serving(observed)?;
+        let (store, prefix) = sets.coordination();
+        if prefix != self.authority_prefix {
+            return Err(refused("strict enrollment archive locator differs"));
+        }
+        let selected = sets.open_archive_ha_at(head)?;
+        let manifest = &selected.manifest;
+        if manifest.manifest.installation_id != self.installation_id
+            || manifest.authority.scope_id != self.scope_id
+            || manifest.authority.lineage != self.lineage
+            || manifest.authority.epoch != self.epoch
+            || manifest.authority.writer_id != self.writer_id
+        {
+            return Err(refused("strict enrollment manifest claim differs"));
+        }
+        Self::check_extension(sets, head, &self.selected_head.head())?;
+        let blob = store.get(
+            &format!("{prefix}sets/{}/record.json", head.set_id),
+            1024 * 1024,
+        )?;
+        let record: Record = serde_json::from_slice(&blob.bytes)
+            .map_err(|_| refused("strict enrollment Published record is invalid"))?;
+        if record.set_id != head.set_id
+            || record.installation_id != self.installation_id
+            || record.state != SetState::Published
+            || record.manifest_sha256 != head.manifest_sha256
+        {
+            return Err(refused("strict enrollment Published record differs"));
+        }
+        Ok(record)
+    }
+
+    pub(super) fn check_extension(
+        sets: &Sets,
+        head: &HeadRef,
+        anchor: &HeadRef,
+    ) -> Result<(), ApiError> {
+        let selected = sets.open_archive_ha_at(head)?;
+        let previous = sets.open_archive_ha_at(anchor)?;
+        if head.epoch != anchor.epoch
+            || head.set_id != anchor.set_id
+            || head.manifest_sha256 != anchor.manifest_sha256
+            || head.sequence < anchor.sequence
+            || selected.manifest != previous.manifest
+            || !selected.checkpoints().starts_with(previous.checkpoints())
+            || (head.sequence == anchor.sequence && head != anchor)
+        {
+            return Err(refused(
+                "strict selected head does not extend the verified anchor",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck(&self, sets: &Sets, selected: &HeadRef) -> Result<(), ApiError> {
+        let observed = sets.read_authority()?;
+        if self.serving(observed.as_ref())? != selected {
+            return Err(refused(
+                "strict enrollment head moved during verification; retry enrollment",
+            ));
+        }
+        Ok(())
+    }
+}

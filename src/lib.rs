@@ -943,6 +943,34 @@ pub struct Database {
 /// Source of commit timestamps (milliseconds since the Unix epoch).
 pub type CommitClock = Box<dyn FnMut() -> u64 + Send + Sync>;
 
+/// DD-009 S3: why a server commit meter refused a frame before any byte of
+/// it was appended. Crate-private and server-only: embedded handles never
+/// install a meter, and the server maps each refusal to its own 503 code.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitRefusal {
+    /// The writer attempt's first archive baseline is not confirmed.
+    ArchiveNotReady,
+    /// The verified archived position is unknown or inconsistent.
+    ArchivePositionUnknown,
+    /// The frame would exceed the unarchived commit or byte budget.
+    UnarchivedBudgetExceeded,
+}
+
+#[cfg(feature = "server")]
+impl fmt::Display for CommitRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ArchiveNotReady => "commit refused: the first archive baseline is not confirmed",
+            Self::ArchivePositionUnknown => "commit refused: the archived position is unknown",
+            Self::UnarchivedBudgetExceeded => "commit refused: the unarchived budget is exhausted",
+        })
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::error::Error for CommitRefusal {}
+
 /// Optional features for `Database::create_with_options`.
 #[derive(Debug, Default)]
 pub struct CreateOptions {

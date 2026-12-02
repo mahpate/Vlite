@@ -168,6 +168,12 @@ impl Policy {
             if self.retention_enabled {
                 return Err("disposable_writer needs retention_enabled false".into());
             }
+            // DD-009 decision 12b: a drill downloads a whole set into scratch
+            // on the image volume, outside S2's free-space check and S6's
+            // reservation, so a disposable writer never drills.
+            if self.drill_every > 0 {
+                return Err("disposable_writer needs drill_every 0".into());
+            }
         }
         Ok(())
     }
@@ -545,7 +551,7 @@ impl Handle {
         if let Some(expected) = self.writer_fence.authority_target() {
             check_writer_target(target, expected)?;
         }
-        self.writer_fence.verify_before_commit()?;
+        self.writer_fence.archive_authorized()?;
         let observed = store
             .verify_writer(claim)
             .map_err(|error| self.ha_error(error))?;
@@ -560,7 +566,7 @@ impl Handle {
 
     fn ha_error(&self, error: impl Into<ApiError>) -> ApiError {
         // Latch an ownership loss observed inside the HA protocol as well.
-        match self.writer_fence.verify_before_commit() {
+        match self.writer_fence.archive_authorized() {
             Ok(()) => error.into(),
             Err(error) => error,
         }
@@ -1148,12 +1154,14 @@ impl Runtime {
     /// The one authority check for remote publication writes: refused once
     /// an expired shutdown wait fenced this runtime (a successor may own the
     /// directory). The lock is held only for the check, never across the
-    /// remote call that follows.
+    /// remote call that follows. Ownership only: a DD-009 writer's closed
+    /// data latch or exhausted budget never stops the archive work that
+    /// restores them.
     fn authorized(&self, handle: &Handle) -> Result<(), ApiError> {
         if lock(&self.state)?.fenced {
             return Err(closed());
         }
-        handle.writer_fence.verify_before_commit()
+        handle.writer_fence.archive_authorized()
     }
 
     fn configured(&self) -> Result<(Policy, String), ApiError> {
@@ -1186,6 +1194,17 @@ impl Runtime {
     ) -> Result<Value, ApiError> {
         handle.refusal_for_policy()?;
         policy.validate().map_err(unprocessable)?;
+        // DD-009 S3: the startup profile fixes the budget for the attempt.
+        if policy
+            .disposable_writer
+            .map(writer_fence::admission::Budget::from)
+            != handle.writer_fence.budget()
+        {
+            return Err(conflict(
+                "archive_policy_invalid",
+                "disposable_writer must equal this writer's startup budget: absent unless it started as a DD-009 disposable writer, and fixed for its startup attempt",
+            ));
+        }
         handle.check_authority(&policy.target, None)?;
         let _active = self.enter()?;
         let _busy = self.try_busy()?;
@@ -2480,15 +2499,15 @@ mod tests {
     use std::time::{Duration, Instant};
     use tower::ServiceExt;
 
-    const BASE: u64 = 1_700_000_000_000;
+    pub(super) const BASE: u64 = 1_700_000_000_000;
 
-    struct Env {
+    pub(super) struct Env {
         _dir: tempfile::TempDir,
         root: PathBuf,
-        meta: Arc<Memory>,
-        data: Arc<Memory>,
-        service: Service,
-        runtime: Arc<Runtime>,
+        pub(super) meta: Arc<Memory>,
+        pub(super) data: Arc<Memory>,
+        pub(super) service: Service,
+        pub(super) runtime: Arc<Runtime>,
     }
 
     fn target() -> Value {
@@ -2533,7 +2552,7 @@ mod tests {
         service
     }
 
-    fn setup() -> Env {
+    pub(super) fn setup() -> Env {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let (meta, data) = (Arc::new(Memory::default()), Arc::new(Memory::default()));
@@ -2573,7 +2592,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn code<T>(result: Result<T, ApiError>) -> &'static str {
+    pub(super) fn code<T>(result: Result<T, ApiError>) -> &'static str {
         result.err().expect("expected an error").code
     }
 
@@ -4460,7 +4479,7 @@ mod tests {
         }
     }
 
-    fn archiving() -> Policy {
+    pub(super) fn archiving() -> Policy {
         policy(json!({"enabled":true,"drill_every":0,
             "archive":{"enabled":true,"interval_secs":60}}))
     }

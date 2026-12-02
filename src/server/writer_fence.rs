@@ -26,6 +26,10 @@ pub(super) mod attempt;
 
 const SAMPLE_LIMIT: usize = 256;
 
+/// DD-009 decision 12a: the one route a disposable writer admits on
+/// ownership alone (`backup_policy::routes`), matched exactly with POST.
+const ARCHIVE_TRIGGER_ROUTE: &str = "/v1/admin/cloud-backup/run";
+
 tokio::task_local! {
     static REQUEST: Request;
 }
@@ -109,6 +113,9 @@ struct Gate {
     count: u64,
     samples: VecDeque<Duration>,
     max: Duration,
+    /// DD-009 S3: the data latch, archived position and commit ledger of a
+    /// disposable writer; `None` for every other writer.
+    admission: Option<admission::Admission>,
 }
 
 struct Inner {
@@ -116,6 +123,8 @@ struct Inner {
     claim: Claim,
     gate: Mutex<Gate>,
     stop: watch::Sender<bool>,
+    /// DD-009 S3: fixed for the attempt; `Some` exactly when disposable.
+    budget: Option<admission::Budget>,
 }
 
 #[derive(Clone)]
@@ -134,12 +143,17 @@ impl WriterFence {
     }
 
     pub(super) fn new(store: AuthorityStore, claim: Claim) -> Self {
+        Self::build(store, claim, None)
+    }
+
+    fn build(store: AuthorityStore, claim: Claim, admission: Option<admission::Admission>) -> Self {
         let (stop, _) = watch::channel(false);
         Self {
             inner: Some(Arc::new(Inner {
                 store,
                 claim,
                 stop,
+                budget: admission.as_ref().map(admission::Admission::budget),
                 gate: Mutex::new(Gate {
                     state: State::Starting,
                     uncertain: false,
@@ -150,6 +164,7 @@ impl WriterFence {
                     count: 0,
                     samples: VecDeque::with_capacity(SAMPLE_LIMIT),
                     max: Duration::ZERO,
+                    admission,
                 }),
             })),
             target: None,
@@ -171,6 +186,110 @@ impl WriterFence {
         self.target.as_deref()
     }
 
+    /// A DD-009 disposable writer's fence: the claim authorizes archive work
+    /// at once, but its data latch stays closed until this attempt's first
+    /// baseline is confirmed (`confirm_snapshot`). Refuses an identity that
+    /// does not name `claim`.
+    pub(super) fn disposable(
+        store: AuthorityStore,
+        claim: Claim,
+        identity: attempt::AttemptIdentity,
+        budget: admission::Budget,
+    ) -> Result<Self, String> {
+        identity.check(&claim)?;
+        let target = identity.target.clone();
+        let admission = admission::Admission::new(identity, budget);
+        Ok(Self::build(store, claim, Some(admission)).with_target(target))
+    }
+
+    pub(super) fn is_disposable(&self) -> bool {
+        self.budget().is_some()
+    }
+
+    /// The disposable writer's unarchived budget, fixed for the attempt.
+    pub(super) fn budget(&self) -> Option<admission::Budget> {
+        self.inner.as_ref().and_then(|inner| inner.budget)
+    }
+
+    /// Archive work (snapshot, checkpoint, head CAS) needs ownership only:
+    /// never the data latch, the archived position or the budget, which
+    /// only archive work can restore.
+    pub(super) fn archive_authorized(&self) -> Result<(), ApiError> {
+        self.verify_before_commit()
+    }
+
+    fn with_admission<T>(
+        &self,
+        apply: impl FnOnce(&Inner, &mut admission::Admission) -> T,
+    ) -> Option<T> {
+        let inner = self.inner.as_ref()?;
+        let mut gate = inner.gate.lock().unwrap();
+        gate.admission
+            .as_mut()
+            .map(|admission| apply(inner, admission))
+    }
+
+    /// Starts the commit ledger at the opened database's sequence C0, once.
+    pub(super) fn begin_ledger(&self, sequence: u64) -> Result<(), String> {
+        self.with_admission(|_, admission| admission.begin_ledger(sequence))
+            .unwrap_or_else(|| Err(admission::NOT_DISPOSABLE.into()))
+    }
+
+    /// Cuts the ledger for a snapshot of the database whose sequence was
+    /// read under the same lock as the snapshot capture.
+    pub(super) fn cut_snapshot(&self, sequence: u64) -> Result<admission::CutToken, ApiError> {
+        self.with_admission(|inner, admission| {
+            let cut = admission.cut_snapshot(sequence);
+            if cut.is_err() {
+                inner.archive_event("writer_archive_position_unknown", admission);
+            }
+            cut.map_err(ApiError::from)
+        })
+        .unwrap_or_else(|| Err(super::internal(admission::NOT_DISPOSABLE)))
+    }
+
+    /// Confirms this attempt's published baseline for `cut` as the archived
+    /// position, opening the data latch the first time. Revalidates
+    /// ownership first; a fence, drain or uncertain commit since the check
+    /// began, or any receipt that is not exactly this attempt's head for
+    /// this cut, is refused and opens nothing.
+    pub(super) fn confirm_snapshot(
+        &self,
+        cut: &admission::CutToken,
+        receipt: &admission::SnapshotReceipt,
+    ) -> Result<(), ApiError> {
+        let Some(inner) = self.inner.as_ref().filter(|inner| inner.budget.is_some()) else {
+            return Err(super::internal(admission::NOT_DISPOSABLE));
+        };
+        let outcome = self.verify_then(false, |gate| {
+            let Some(admission) = gate.admission.as_mut() else {
+                return Err("not_disposable");
+            };
+            let confirmed = admission.confirm_snapshot(cut, receipt);
+            match confirmed {
+                Ok(true) => inner.archive_event("writer_archive_baseline_confirmed", admission),
+                Ok(false) => {}
+                Err(_) => inner.archive_event("writer_archive_receipt_refused", admission),
+            }
+            confirmed
+        });
+        match outcome {
+            Err(()) => Err(AuthorityError::Unavailable.into()),
+            Ok(Err(reason)) => Err(admission::position_unknown(reason)),
+            Ok(Ok(_)) => Ok(()),
+        }
+    }
+
+    /// Marks the archived position unknown: new writes are refused until a
+    /// snapshot cut after this mark is confirmed. A no-op for other writers.
+    pub(super) fn mark_archive_unknown(&self, reason: &'static str) {
+        self.with_admission(|inner, admission| {
+            if admission.mark_unknown(reason) {
+                inner.archive_event("writer_archive_position_unknown", admission);
+            }
+        });
+    }
+
     pub(super) fn state(&self) -> State {
         self.inner
             .as_ref()
@@ -182,13 +301,17 @@ impl WriterFence {
     }
 
     pub(super) fn admit_read(&self) -> Result<(), ApiError> {
-        if matches!(
-            self.state(),
-            State::Fenced | State::Draining | State::Stopped
-        ) {
-            Err(AuthorityError::Unavailable.into())
-        } else {
-            Ok(())
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let gate = inner.gate.lock().unwrap();
+        if matches!(gate.state, State::Fenced | State::Draining | State::Stopped) {
+            return Err(AuthorityError::Unavailable.into());
+        }
+        match &gate.admission {
+            // Never an incomplete installation served as an empty tenant.
+            Some(admission) => admission.admit_reads().map_err(ApiError::from),
+            None => Ok(()),
         }
     }
 
@@ -199,7 +322,14 @@ impl WriterFence {
         path: &str,
     ) -> Result<(), ApiError> {
         if !super::read_request(method, route, path) {
-            self.admit_mutation()
+            if self.is_disposable()
+                && method == axum::http::Method::POST
+                && route == ARCHIVE_TRIGGER_ROUTE
+            {
+                self.admit_archive_trigger()
+            } else {
+                self.admit_mutation()
+            }
         } else if diagnostic(path) {
             Ok(())
         } else {
@@ -207,15 +337,50 @@ impl WriterFence {
         }
     }
 
-    pub fn ready(&self) -> bool {
-        matches!(self.state(), State::Disabled | State::Serving)
+    /// DD-009 decision 12a: a disposable writer's archive trigger needs
+    /// ownership only (state Serving, as `admit_mutation` admits any write
+    /// of a plain writer), never the data latch or the budget, which only
+    /// archive work restores. Admitting it confirms and advances nothing:
+    /// only a confirmed cut does (`confirm_snapshot`).
+    fn admit_archive_trigger(&self) -> Result<(), ApiError> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        if inner.gate.lock().unwrap().state != State::Serving {
+            return Err(AuthorityError::Unavailable.into());
+        }
+        Ok(())
     }
 
+    /// The acknowledgement guard: the owner still serves and, for a
+    /// disposable writer, its first baseline is confirmed. Never budget
+    /// headroom or the archived position, so a write that legitimately
+    /// committed keeps its success.
+    pub fn ready(&self) -> bool {
+        let Some(inner) = &self.inner else {
+            return true;
+        };
+        let gate = inner.gate.lock().unwrap();
+        gate.state == State::Serving
+            && gate
+                .admission
+                .as_ref()
+                .is_none_or(admission::Admission::baseline_confirmed)
+    }
+
+    /// New writes (and `/ready`): a disposable writer also needs a known
+    /// archived position with budget left for at least one more frame.
     pub(super) fn admit_mutation(&self) -> Result<(), ApiError> {
-        if self.ready() {
-            Ok(())
-        } else {
-            Err(AuthorityError::Unavailable.into())
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let gate = inner.gate.lock().unwrap();
+        if gate.state != State::Serving {
+            return Err(AuthorityError::Unavailable.into());
+        }
+        match &gate.admission {
+            Some(admission) => admission.admit_data().map_err(ApiError::from),
+            None => Ok(()),
         }
     }
 
@@ -320,8 +485,22 @@ impl WriterFence {
     }
 
     fn verify(&self, after_commit: bool) -> Result<(), ()> {
-        let Some(inner) = &self.inner else {
+        if self.inner.is_none() {
             return Ok(());
+        }
+        self.verify_then(after_commit, |_| ())
+    }
+
+    /// Verifies ownership and, only when the check is still current (no
+    /// failure, fence or drain since it began), applies `apply` in the same
+    /// critical section that accepts the check.
+    fn verify_then<T>(
+        &self,
+        after_commit: bool,
+        apply: impl FnOnce(&mut Gate) -> T,
+    ) -> Result<T, ()> {
+        let Some(inner) = &self.inner else {
+            return Err(());
         };
         let generation = {
             let mut gate = inner.gate.lock().unwrap();
@@ -348,7 +527,7 @@ impl WriterFence {
                     && matches!(gate.state, State::Serving | State::AuthorityUnavailable)
                 {
                     gate.state = State::Serving;
-                    return Ok(());
+                    return Ok(apply(&mut gate));
                 }
                 if after_commit {
                     inner.unavailable(&mut gate, true);
@@ -427,6 +606,13 @@ impl Inner {
         self.event("writer_fenced", gate);
     }
 
+    /// DD-009 S3 transitions of the data latch and archived position.
+    fn archive_event(&self, event: &'static str, admission: &admission::Admission) {
+        let mut fields = admission.log_fields();
+        fields["event"] = json!(event);
+        log_stderr("warn", "writer_fence", fields.to_string());
+    }
+
     fn event(&self, event: &'static str, gate: &Gate) {
         let writer_prefix: String = self
             .claim
@@ -482,7 +668,8 @@ mod tests {
         memory.fault(Op::Get, KEY, Fault::Refuse, 0, 1);
     }
 
-    fn error(result: Result<(), ApiError>, status: StatusCode, code: &str) {
+    #[track_caller]
+    fn error<T: std::fmt::Debug>(result: Result<T, ApiError>, status: StatusCode, code: &str) {
         let error = result.unwrap_err();
         assert_eq!(error.status, status);
         assert_eq!(error.code, code);
@@ -730,5 +917,511 @@ mod tests {
         assert!(thread.join().unwrap().is_err());
         assert_eq!(fence.state(), State::Fenced);
         assert!(!fence.ready());
+    }
+
+    // ------------------------------------------------ DD-009 S3 data latch
+
+    use super::admission::tests::{attempt_identity, disposable_fence, receipt};
+    use super::admission::{Budget, CutToken, SnapshotReceipt};
+
+    const BUDGET: Budget = Budget {
+        commits: 2,
+        bytes: 1 << 20,
+    };
+
+    struct Disposable {
+        memory: Arc<Memory>,
+        store: AuthorityStore,
+        claim: Claim,
+        fence: WriterFence,
+    }
+
+    fn disposable_with(budget: Budget, nonce: u8) -> Disposable {
+        let memory = Arc::new(Memory::default());
+        let (store, claim, fence) = disposable_fence(&memory, budget, nonce);
+        Disposable {
+            memory,
+            store,
+            claim,
+            fence,
+        }
+    }
+
+    fn disposable() -> Disposable {
+        disposable_with(BUDGET, 9)
+    }
+
+    fn baseline(d: &Disposable, cut: &CutToken, set: u64) -> SnapshotReceipt {
+        receipt(&d.store, &d.claim, cut.sequence(), set)
+    }
+
+    /// DD-009 S3 (b), design 4.1: a successful claim authorizes archive work
+    /// but serves no data, and a successful ownership recheck never opens
+    /// the latch. A plain fence is unchanged.
+    #[test]
+    fn disposable_claim_authorizes_archive_but_not_data() {
+        let d = disposable();
+        for _ in 0..2 {
+            d.fence.archive_authorized().unwrap();
+            error(
+                d.fence.admit_mutation(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            error(
+                d.fence.admit_read(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            assert!(!d.fence.ready());
+            d.fence.verify_before_commit().unwrap();
+            assert_eq!(d.fence.state(), State::Serving);
+        }
+        assert!(d.fence.is_disposable());
+        assert_eq!(d.fence.budget(), Some(BUDGET));
+        // Never an attempt identity that does not name the fence's claim.
+        let mut later = d.claim.clone();
+        later.epoch += 1;
+        let store = AuthorityStore::new(d.memory.clone(), "test/".into());
+        let identity = attempt_identity(&later, 9);
+        assert!(WriterFence::disposable(store, d.claim.clone(), identity, BUDGET).is_err());
+        let (_, legacy) = setup();
+        assert!(!legacy.is_disposable());
+        assert_eq!(legacy.budget(), None);
+        legacy.archive_authorized().unwrap();
+        legacy.admit_mutation().unwrap();
+        legacy.admit_read().unwrap();
+        assert!(legacy.ready());
+    }
+
+    /// DD-009 S3 (b): this attempt's confirmed baseline opens data. An
+    /// unknown position then refuses new writes but neither reads nor the
+    /// acknowledgement guard (`ready`); a recheck does not clear it, and
+    /// only a cut taken after the unknown mark can. Either cap at zero
+    /// admits no unarchived frame.
+    #[test]
+    fn disposable_baseline_opens_data_and_unknown_position_refuses_writes() {
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        assert_eq!(cut.sequence(), 4);
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+            .unwrap();
+        d.fence.admit_mutation().unwrap();
+        d.fence.admit_read().unwrap();
+        assert!(d.fence.ready());
+        let stale = d.fence.cut_snapshot(4).unwrap();
+        d.fence.mark_archive_unknown("head_unresolved");
+        for _ in 0..2 {
+            error(
+                d.fence.admit_mutation(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_position_unknown",
+            );
+            d.fence.admit_read().unwrap();
+            assert!(d.fence.ready());
+            d.fence.verify_before_commit().unwrap();
+        }
+        let late = baseline(&d, &stale, 2);
+        error(
+            d.fence.confirm_snapshot(&stale, &late),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_position_unknown",
+        );
+        error(
+            d.fence.admit_mutation(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_position_unknown",
+        );
+        // A database that committed outside the ledger cannot be cut.
+        error(
+            d.fence.cut_snapshot(5),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_position_unknown",
+        );
+        let fresh = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&fresh, &baseline(&d, &fresh, 3))
+            .unwrap();
+        d.fence.admit_mutation().unwrap();
+        assert!(d.fence.begin_ledger(4).is_err());
+        for (budget, admitted) in [
+            (
+                Budget {
+                    commits: 0,
+                    bytes: 0,
+                },
+                false,
+            ),
+            (
+                Budget {
+                    commits: 0,
+                    bytes: 9,
+                },
+                false,
+            ),
+            (
+                Budget {
+                    commits: 9,
+                    bytes: 0,
+                },
+                false,
+            ),
+            (
+                Budget {
+                    commits: 1,
+                    bytes: 1,
+                },
+                true,
+            ),
+        ] {
+            let d = disposable_with(budget, 9);
+            d.fence.begin_ledger(4).unwrap();
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            d.fence
+                .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+                .unwrap();
+            if admitted {
+                d.fence.admit_mutation().unwrap();
+            } else {
+                error(
+                    d.fence.admit_mutation(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_unarchived_budget_exceeded",
+                );
+            }
+            assert!(d.fence.ready(), "{budget:?}");
+        }
+    }
+
+    /// DD-009 S3 (b): only this attempt's exact baseline head for this cut
+    /// opens the latch. Any other receipt, or a cut another attempt minted,
+    /// is refused and leaves the latch closed.
+    #[test]
+    fn disposable_latch_opens_only_for_this_attempts_exact_receipt() {
+        type Change = fn(&mut SnapshotReceipt);
+        let changes: [(&str, Change); 11] = [
+            ("record epoch", |r| r.observed.record.epoch += 1),
+            ("record writer", |r| {
+                r.observed.record.writer_id = Some("f".repeat(32));
+            }),
+            ("installation", |r| {
+                r.observed.record.installation_id = "other".into();
+            }),
+            ("scope", |r| r.observed.record.scope_id = "other".into()),
+            ("lineage", |r| {
+                r.observed.record.lineage = "fedcba9876543210".into();
+            }),
+            ("head epoch", |r| {
+                r.observed.record.head.as_mut().unwrap().epoch += 1;
+            }),
+            ("checkpoint head", |r| {
+                r.observed.record.head.as_mut().unwrap().index_sha256 = Some("b".repeat(64));
+            }),
+            ("set", |r| r.set_id = "other".into()),
+            ("database object", |r| r.database_sha256 = "c".repeat(64)),
+            ("head sequence", |r| {
+                r.observed.record.head.as_mut().unwrap().sequence += 1;
+            }),
+            ("no head", |r| r.observed.record.head = None),
+        ];
+        // Cuts minted by other attempts, differing only in the nonce, the
+        // writer or E, never confirm this attempt's receipt. Every attempt
+        // here is fresh (no unknown mark yet), so only the identity check
+        // can refuse them, not the stale-cut check.
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let foreign: Vec<CutToken> = [
+            (d.claim.epoch, d.claim.writer_id.clone(), 8),
+            (d.claim.epoch, "f".repeat(32), 9),
+            (d.claim.epoch + 1, d.claim.writer_id.clone(), 9),
+        ]
+        .into_iter()
+        .map(|(epoch, writer_id, nonce)| {
+            let claim = Claim {
+                writer_id,
+                epoch,
+                revision: d.claim.revision.clone(),
+            };
+            let identity = attempt_identity(&claim, nonce);
+            let store = AuthorityStore::new(d.memory.clone(), "test/".into());
+            let fence = WriterFence::disposable(store, claim, identity, BUDGET).unwrap();
+            fence.transition(State::Recovering).unwrap();
+            fence.transition(State::Serving).unwrap();
+            fence.begin_ledger(4).unwrap();
+            fence.cut_snapshot(4).unwrap()
+        })
+        .collect();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        let ours = baseline(&d, &cut, 20);
+        for (index, other) in foreign.iter().enumerate() {
+            let confirmed = d.fence.confirm_snapshot(other, &ours);
+            assert!(!d.fence.ready(), "{index}");
+            assert!(confirmed.is_err(), "{index}");
+        }
+        d.fence.confirm_snapshot(&cut, &ours).unwrap();
+        assert!(d.fence.ready());
+        d.fence.admit_mutation().unwrap();
+        // Altered receipts for this attempt's own cuts.
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        for (set, (why, change)) in (1..).zip(changes) {
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            let mut receipt = baseline(&d, &cut, set);
+            change(&mut receipt);
+            let confirmed = d.fence.confirm_snapshot(&cut, &receipt);
+            error(
+                d.fence.admit_mutation(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            assert!(!d.fence.ready(), "{why}");
+            assert!(confirmed.is_err(), "{why}");
+        }
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 22))
+            .unwrap();
+        assert!(d.fence.ready());
+    }
+
+    /// DD-009 S3 (b), design 4.2: a fence, drain or uncertain commit closes
+    /// the latch for good. Neither a successful recheck nor a late receipt,
+    /// even one whose ownership check began before the fence, reopens it.
+    #[test]
+    fn disposable_recheck_or_late_receipt_never_reopens_terminal_gate() {
+        for terminal in ["fenced", "uncertain", "draining", "paused"] {
+            let d = disposable();
+            d.fence.begin_ledger(4).unwrap();
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            let receipt = baseline(&d, &cut, 1);
+            let confirmed = match terminal {
+                "fenced" => {
+                    change(&d.memory, |record| record.epoch += 1);
+                    assert!(d.fence.verify_before_commit().is_err());
+                    change(&d.memory, |record| record.epoch -= 1);
+                    d.fence.confirm_snapshot(&cut, &receipt)
+                }
+                "uncertain" => {
+                    unavailable(&d.memory);
+                    assert!(d.fence.verify_before_ack().is_err());
+                    d.fence.confirm_snapshot(&cut, &receipt)
+                }
+                "draining" => {
+                    d.fence.transition(State::Fenced).unwrap();
+                    d.fence.begin_drain().unwrap();
+                    d.fence.confirm_snapshot(&cut, &receipt)
+                }
+                _ => {
+                    let (arrived, arrival) = std::sync::mpsc::channel();
+                    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+                    d.memory.hook(Op::Get, KEY, move || {
+                        arrived.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    });
+                    let worker = d.fence.clone();
+                    let (late_cut, late) = (cut.clone(), receipt.clone());
+                    let thread =
+                        std::thread::spawn(move || worker.confirm_snapshot(&late_cut, &late));
+                    arrival
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("a confirmation checks ownership");
+                    change(&d.memory, |record| record.epoch += 1);
+                    assert!(d.fence.verify_before_commit().is_err());
+                    change(&d.memory, |record| record.epoch -= 1);
+                    resume.send(()).unwrap();
+                    thread.join().unwrap()
+                }
+            };
+            assert!(!d.fence.ready(), "{terminal}");
+            assert!(d.fence.admit_mutation().is_err(), "{terminal}");
+            assert!(d.fence.verify_before_commit().is_err(), "{terminal}");
+            let again = d.fence.confirm_snapshot(&cut, &receipt);
+            assert!(!d.fence.ready(), "{terminal}");
+            assert!(
+                confirmed.is_err(),
+                "{terminal}: the late receipt was refused"
+            );
+            assert!(again.is_err(), "{terminal}: a later receipt was refused");
+        }
+    }
+
+    /// DD-009 S3 (b), coordinator decision 9 condition 3: ownership is
+    /// rechecked while the latch waits for the first head, because the
+    /// fence already serves ownership. A transfer to E+1 before that head
+    /// fences the writer through the real recheck loop, and the latch never
+    /// opens, not even for the head this attempt published before the
+    /// transfer.
+    #[tokio::test]
+    async fn disposable_recheck_fences_a_transfer_before_the_first_head() {
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        let receipt = baseline(&d, &cut, 1);
+        let (_stop, stopped) = watch::channel(false);
+        let recheck = tokio::spawn(super::super::writer_authority::recheck_for_measurement(
+            d.fence.clone(),
+            Duration::from_millis(5),
+            stopped,
+        ));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while d.fence.measurements().count < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("ownership is rechecked while the latch is closed");
+        assert!(!d.fence.ready());
+        let current = d.store.read().unwrap();
+        d.store
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), recheck)
+            .await
+            .expect("the recheck fences the writer and stops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.fence.state(), State::Fenced);
+        let late = d.fence.confirm_snapshot(&cut, &receipt);
+        assert!(!d.fence.ready());
+        error(
+            d.fence.admit_mutation(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+        error(
+            d.fence.admit_read(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+        error(
+            late,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+    }
+
+    /// DD-009 S3 (b2), coordinator decision 12a: a disposable writer admits
+    /// exactly `POST /v1/admin/cloud-backup/run` on ownership alone (state
+    /// Serving, as `admit_mutation` admits any write of a plain writer):
+    /// before its first baseline, with an unknown position and with its
+    /// budget exhausted. Admitting it confirms nothing. Another method, a
+    /// route it prefixes and the archive control routes beside it still
+    /// need the latch and the budget, and no state but Serving admits it.
+    #[test]
+    fn disposable_archive_trigger_needs_ownership_only() {
+        use axum::http::Method;
+        const RUN: &str = "/v1/admin/cloud-backup/run";
+        const SET: &str = "/v1/admin/cloud-backup/sets/{id}";
+        let trigger = |fence: &WriterFence| fence.admit(&Method::POST, RUN, RUN);
+        let others: Vec<(Method, String)> = vec![
+            (Method::PUT, RUN.into()),
+            (Method::DELETE, RUN.into()),
+            (Method::PATCH, RUN.into()),
+            (Method::POST, format!("{RUN}/now")),
+            (Method::POST, format!("{RUN}s")),
+            (Method::POST, "/v1/admin/cloud-backup/collect".into()),
+            (Method::PUT, "/v1/admin/cloud-backup".into()),
+            (Method::POST, format!("{SET}/drill")),
+            (Method::POST, format!("{SET}/restore")),
+            (Method::POST, format!("{SET}/pins")),
+            (Method::DELETE, format!("{SET}/pins/{{pin}}")),
+            (Method::POST, "/v1/admin/restores".into()),
+            (Method::PUT, "/v1/vectors/{id}".into()),
+        ];
+        let refused = |fence: &WriterFence, code: &str| {
+            for (method, route) in &others {
+                let error = fence.admit(method, route, route).unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (StatusCode::SERVICE_UNAVAILABLE, code),
+                    "{method} {route}"
+                );
+            }
+        };
+        let d = disposable_with(
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            9,
+        );
+        for _ in 0..2 {
+            trigger(&d.fence).unwrap();
+            refused(&d.fence, "writer_archive_not_ready");
+            error(
+                d.fence.admit(&Method::GET, RUN, RUN),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            assert!(!d.fence.ready());
+        }
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+            .unwrap();
+        trigger(&d.fence).unwrap();
+        refused(&d.fence, "writer_unarchived_budget_exceeded");
+        d.fence.mark_archive_unknown("head_unresolved");
+        trigger(&d.fence).unwrap();
+        refused(&d.fence, "writer_archive_position_unknown");
+        // Ownership, not the latch: an outage refuses it until a fresh check
+        // succeeds, and a fence, its drain and the stop refuse it for good.
+        unavailable(&d.memory);
+        assert!(d.fence.verify_before_commit().is_err());
+        assert_eq!(d.fence.state(), State::AuthorityUnavailable);
+        error(
+            trigger(&d.fence),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+        d.fence.verify_before_commit().unwrap();
+        trigger(&d.fence).unwrap();
+        change(&d.memory, |record| record.epoch += 1);
+        assert!(d.fence.verify_before_commit().is_err());
+        for next in [None, Some(State::Draining), Some(State::Stopped)] {
+            if let Some(next) = next {
+                d.fence.transition(next).unwrap();
+            }
+            error(
+                trigger(&d.fence),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable",
+            );
+        }
+        // Nor before the claim serves.
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        let prepared = store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+        let (claim, _) = store.claim(&prepared, 1).unwrap();
+        let identity = attempt_identity(&claim, 9);
+        let starting = WriterFence::disposable(store, claim, identity, BUDGET).unwrap();
+        for next in [None, Some(State::Recovering)] {
+            if let Some(next) = next {
+                starting.transition(next).unwrap();
+            }
+            error(
+                trigger(&starting),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable",
+            );
+        }
+        // A plain writer admits it exactly as every other write.
+        let (memory, legacy) = setup();
+        trigger(&legacy).unwrap();
+        for (method, route) in &others {
+            legacy.admit(method, route, route).unwrap();
+        }
+        change(&memory, |record| record.epoch += 1);
+        assert!(legacy.verify_before_commit().is_err());
+        error(
+            trigger(&legacy),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
     }
 }

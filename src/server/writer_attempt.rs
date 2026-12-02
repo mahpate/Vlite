@@ -14,7 +14,8 @@ use super::super::{
     cloud_backup::{Target, lower_hex},
 };
 
-/// S2's opaque 128-bit startup attempt nonce. All zeroes is never a nonce.
+/// S2's opaque 128-bit startup attempt nonce: its 16 fresh random bytes.
+/// All zeroes is never a nonce.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttemptNonce([u8; 16]);
 
