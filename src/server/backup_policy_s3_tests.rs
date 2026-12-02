@@ -5,7 +5,7 @@
 use super::tests::{BASE, Env, archiving, code, setup};
 use super::*;
 use crate::CommitRefusal;
-use crate::server::authority::{AuthorityStore, HeadRef};
+use crate::server::authority::{AuthorityStore, HeadRef, WriterProfile};
 use crate::server::cloud_backup::fake::{Fault, Op};
 use crate::server::writer_authority::barrier::{self, Barrier, Site};
 use crate::server::writer_fence::admission::{
@@ -162,13 +162,21 @@ pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
 }
 
 /// `setup_disposable` for the startup attempt `[nonce; 16]`: tests that arm
-/// a barrier or read the process-wide log use their own attempt.
+/// a barrier or read the process-wide log use their own attempt. The target's
+/// authority record is created `disposable-v1`, as for every managed target.
 fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
     let mut env = setup();
     env.runtime.seed_installation(INSTALLATION_ID).unwrap();
     let store = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
     let lineage = lineage_hex(env.service.lineage).unwrap();
-    let prepared = store.create(INSTALLATION_ID, "runtime", &lineage).unwrap();
+    let prepared = store
+        .create_profiled(
+            INSTALLATION_ID,
+            "runtime",
+            &lineage,
+            Some(WriterProfile::DisposableV1),
+        )
+        .unwrap();
     let (claim, _) = store.claim(&prepared, BASE).unwrap();
     let identity = AttemptIdentity {
         installation_id: INSTALLATION_ID.into(),
@@ -1040,6 +1048,201 @@ fn unconnected() -> Connector {
     Box::new(|_: &Target| panic!("not connected"))
 }
 
+/// Every object of the runtime's stores and its bytes.
+fn contents_of(env: &Env) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut all = std::collections::BTreeMap::new();
+    for (store, memory) in [("meta", &env.meta), ("data", &env.data)] {
+        for name in memory.names() {
+            all.insert(format!("{store} {name}"), memory.raw(&name).unwrap());
+        }
+    }
+    all
+}
+
+/// The ids of the target's sets still in `staging`.
+fn staging_sets(env: &Env) -> Vec<String> {
+    let listing = env.runtime.list().unwrap();
+    listing["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|set| set["record"]["state"] == "staging")
+        .map(|set| set["set_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A run whose manifest upload is refused leaves an unpublished `staging`
+/// set: debris that any collection pass past its grace period deletes.
+fn orphaned_run(env: &Env, h: &Handle) -> String {
+    env.data
+        .fault(Op::Put, "manifest.json", Fault::Refuse, 0, 1);
+    assert!(env.runtime.run_now(h).is_err());
+    let orphans = staging_sets(env);
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+    orphans[0].clone()
+}
+
+/// DD-009 S6 slice B (decision 24(h)): a disposable writer never collects,
+/// at the runtime or at the route, whatever its policy says about
+/// retention (omitted, false, or a true that slipped past validation). It
+/// refuses first, so the pass neither connects nor records or audits a
+/// collection, and its debris, an orphan made collectable at once by a zero
+/// grace period that also bypasses validation, is kept.
+#[tokio::test]
+async fn disposable_writer_never_collects() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (env, _, h) = configured(Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    });
+    let orphan = orphaned_run(&env, &h);
+    let before = contents_of(&env);
+    let mut service = env.service.clone();
+    let state = admin::AdminState::default();
+    let _ = state.cloud.set(env.runtime.clone());
+    service.admin = Arc::new(state);
+    let app = routes().with_state(service);
+    for retention in [None, Some(false), Some(true)] {
+        env.runtime
+            .update(|loaded| {
+                let policy = loaded.policy.as_mut().unwrap();
+                if let Some(enabled) = retention {
+                    policy.retention_enabled = enabled;
+                }
+                policy.orphan_grace_hours = 0;
+            })
+            .unwrap();
+        let error = env.runtime.collect(&h).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "cloud_backup_collection_disabled"),
+            "{retention:?}"
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/admin/cloud-backup/collect")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (
+                StatusCode::CONFLICT,
+                Some("cloud_backup_collection_disabled")
+            ),
+            "{retention:?}: {body}"
+        );
+        assert_eq!(contents_of(&env), before, "{retention:?}");
+    }
+    let status = env.runtime.view().unwrap()["status"].clone();
+    assert!(status["last_collection"].is_null(), "{status}");
+    assert_eq!(staging_sets(&env), [orphan]);
+}
+
+/// DD-009 S6 slice B: a disposable writer's runs, manual or scheduled, never
+/// collect or drill after they publish, even under a policy that asks for
+/// both (retention on, no grace period, a drill every run). A plain
+/// writer's run over the same debris does collect it, so the debris is
+/// collectable and the disposable runs keep it only because they refuse.
+#[test]
+fn disposable_runs_never_collect_or_drill() {
+    for disposable in [true, false] {
+        let (env, h) = if disposable {
+            let (env, _, h) = configured(Budget {
+                commits: 5,
+                bytes: 1 << 20,
+            });
+            (env, h)
+        } else {
+            let env = setup();
+            let h = Handle::new(&env.service);
+            env.runtime.configure(archiving(), &h, BASE).unwrap();
+            (env, h)
+        };
+        let orphan = orphaned_run(&env, &h);
+        let names = |env: &Env| {
+            let mut names = env.meta.names();
+            names.extend(env.data.names());
+            names
+        };
+        let before = names(&env);
+        env.runtime
+            .update(|loaded| {
+                let policy = loaded.policy.as_mut().unwrap();
+                policy.retention_enabled = true;
+                policy.orphan_grace_hours = 0;
+                policy.drill_every = if disposable { 1 } else { 0 };
+            })
+            .unwrap();
+        let manual = env.runtime.run_now(&h).unwrap();
+        if !disposable {
+            assert_eq!(manual["collection"]["ok"], true, "{manual}");
+            assert_eq!(
+                manual["collection"]["result"]["orphans_deleted"],
+                json!([orphan]),
+                "{manual}"
+            );
+            continue;
+        }
+        let scheduled = env.runtime.cycle(&h, true).unwrap();
+        for report in [&manual, &scheduled] {
+            assert!(report["set_id"].is_string(), "{report}");
+            assert!(report["collection"].is_null(), "{report}");
+            assert!(report["drill"].is_null(), "{report}");
+        }
+        let after = names(&env);
+        let lost: Vec<_> = before.iter().filter(|name| !after.contains(name)).collect();
+        assert!(lost.is_empty(), "deleted: {lost:?}");
+        assert_eq!(staging_sets(&env), [orphan]);
+        let status = env.runtime.view().unwrap()["status"].clone();
+        assert!(status["last_collection"].is_null(), "{status}");
+        assert!(status["last_drill"].is_null(), "{status}");
+    }
+}
+
+/// DD-009 S6 slice B: the target's own marker refuses a collector that runs
+/// for another server, here a plain writer whose policy points at a
+/// `disposable-v1` target. The refusal is that runtime's recorded
+/// collection outcome, and the target's debris is kept.
+#[test]
+fn a_plain_writer_never_collects_a_managed_target() {
+    let env = setup();
+    let h = Handle::new(&env.service);
+    env.runtime.configure(archiving(), &h, BASE).unwrap();
+    let orphan = orphaned_run(&env, &h);
+    AuthorityStore::new(env.meta.clone(), "vlite/prod/".into())
+        .create_profiled(
+            INSTALLATION_ID,
+            "runtime",
+            "0123456789abcdef",
+            Some(WriterProfile::DisposableV1),
+        )
+        .unwrap();
+    env.runtime
+        .update(|loaded| loaded.policy.as_mut().unwrap().orphan_grace_hours = 0)
+        .unwrap();
+    let before = contents_of(&env);
+    let error = env.runtime.collect(&h).unwrap_err();
+    assert_eq!(
+        (error.status, error.code),
+        (StatusCode::CONFLICT, "cloud_backup_collection_disabled")
+    );
+    assert_eq!(contents_of(&env), before);
+    let status = env.runtime.view().unwrap()["status"].clone();
+    assert_eq!(status["last_collection"]["ok"], false, "{status}");
+    assert_eq!(
+        status["last_collection"]["error"]["code"], "cloud_backup_collection_disabled",
+        "{status}"
+    );
+    assert_eq!(staging_sets(&env), [orphan]);
+}
+
 /// DD-009 S6 slice B: a disposable writer's archive runtime opens only on
 /// its startup attempt's own fresh `backup-state` directory (S2 interface
 /// section 4). An absent directory is created; an empty one is used. One
@@ -1165,3 +1368,60 @@ fn disposable_backup_state_write_pauses_before_the_state_file_is_replaced() {
     })
     .unwrap();
 }
+
+/// `text` with every `"unix_ms":<digits>` set to 0: the clock is the only
+/// byte a repeated legacy collection may change.
+fn clockless(text: &str) -> String {
+    const KEY: &str = "\"unix_ms\":";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        out.push_str(&rest[..at + KEY.len()]);
+        out.push('0');
+        rest = rest[at + KEY.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
+}
+
+/// DD-009 S6 slice B (decision 24(h)): a legacy runtime's collection keeps
+/// its report, status and audit bytes. The goldens were captured from the
+/// collector before slice B (`d7060fe3`), where this test passes unchanged;
+/// only the clock and the orphan's random set id are masked.
+#[test]
+fn a_legacy_collection_keeps_its_report_status_and_audit_bytes() {
+    let mut env = setup();
+    let audit_dir = tempfile::tempdir().unwrap();
+    let mut state = admin::AdminState::default();
+    state.audit_log = Some(Arc::new(audit::Log::open(audit_dir.path()).unwrap()));
+    env.service.admin = Arc::new(state);
+    let h = Handle::new(&env.service);
+    env.runtime.configure(archiving(), &h, BASE).unwrap();
+    let orphan = orphaned_run(&env, &h);
+    env.runtime
+        .update(|loaded| loaded.policy.as_mut().unwrap().orphan_grace_hours = 0)
+        .unwrap();
+    let log = audit_dir.path().join("audit.jsonl");
+    let start = std::fs::read_to_string(&log).unwrap().len();
+    let masked = |text: &str| clockless(text).replace(&orphan, "ORPHAN");
+    let report = env.runtime.collect(&h).unwrap();
+    assert_eq!(
+        masked(&serde_json::to_string(&report).unwrap()),
+        LEGACY_REPORT
+    );
+    let status = &env.runtime.view().unwrap()["status"]["last_collection"];
+    assert_eq!(
+        masked(&serde_json::to_string(status).unwrap()),
+        LEGACY_STATUS
+    );
+    let audit = std::fs::read_to_string(&log).unwrap();
+    let audit: Vec<String> = audit[start..].lines().map(masked).collect();
+    assert_eq!(audit, LEGACY_AUDIT);
+    assert!(staging_sets(&env).is_empty());
+}
+
+/// The report, status and audit lines of that collection on `d7060fe3`.
+const LEGACY_REPORT: &str = r#"{"ok":true,"result":{"decision":null,"deleted":[],"failures":[],"orphans_deleted":["ORPHAN"],"resumed":[],"skipped":[],"swept":[],"unreadable":[]},"retention_enabled":false,"unix_ms":0}"#;
+const LEGACY_STATUS: &str = r#"{"ok":true,"result":{"decision":null,"deleted":{"count":0,"sample":[],"truncated":false},"failures":{"count":0,"sample":[],"truncated":false},"orphans_deleted":{"count":1,"sample":["ORPHAN"],"truncated":false},"resumed":{"count":0,"sample":[],"truncated":false},"skipped":{"count":0,"sample":[],"truncated":false},"swept":{"count":0,"sample":[],"truncated":false},"unreadable":{"count":0,"sample":[],"truncated":false}},"retention_enabled":false,"unix_ms":0}"#;
+const LEGACY_AUDIT: &[&str] =
+    &[r#"{"deleted":0,"event":"cloud_backup_collected","ok":true,"unix_ms":0}"#];

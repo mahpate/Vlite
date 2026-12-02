@@ -171,9 +171,15 @@ advance the authority head by CAS; continuous archive checkpoints extend that
 head through immutable HA indexes, never the legacy archive. Every archive
 commit rechecks the writer epoch. `failover report` therefore reflects the
 authority-bound archived sequence, not merely local backup status.
-Retention never deletes the set named by the authority head or base. In a
-cycle where the authority cannot be read it condemns no Published set; it only
-finishes deletes already in progress and removes stale staging sets.
+Retention never deletes the set named by the authority head or base. A
+collection pass first classifies the target from its own authority record,
+before it reads the catalog. If that record cannot be read or is invalid, the
+whole pass is refused (`writer_authority_unavailable` or
+`writer_authority_invalid`) and nothing changes; earlier versions still
+finished deletes in progress and removed stale staging sets in that case. A
+DD-009 managed target is never collected (`cloud_backup_collection_disabled`);
+see the refusal codes below. A version older than this refusal ignores the
+managed markers, so never run collection on a managed prefix from one.
 
 For an **admin-directory writer**, configure cloud backup with
 `PUT /v1/admin/cloud-backup` before initializing authority:
@@ -1356,6 +1362,9 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_archive_not_ready` | 503 | This writer attempt's first archive baseline is not confirmed; data admission stays closed. | Restore archive access and wait for this attempt's confirmed baseline. An ownership recheck alone cannot open admission. |
 | `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
 | `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
+| `cloud_backup_collection_disabled` | 409 | Collection is refused because the archive is quarantine-only: this server is a DD-009 disposable writer, the target's writer authority names a writer profile, or the target holds managed writer history (`writer-attempts/`) beside a missing or unmarked authority record. It is refused before the catalog is read, and nothing changes. | Leave the target's staging sets, pending deletions and late uploads in place; collection of a managed archive is not provided. Never delete or re-create the authority record or `writer-attempts/` objects to get past the refusal. |
+| `cloud_backup_drill_disabled` | 409 | A DD-009 disposable writer never drills a backup set: the download would land on its image volume, outside its reserved space. | Drill the set from another server. |
+| `cloud_backup_restore_disabled` | 409 | A DD-009 disposable writer never restores a backup set, for the same reason. | Restore offline from another server ([Restore an archive checkpoint offline](#restore-an-archive-checkpoint-offline)). |
 | `writer_fenced` | 409 | This writer no longer holds the authority. This is also a log event name, but the authority error has this status. | Stop using the stale writer, inspect current authority and follow the guarded failover procedure. Do not retry with the old claim. |
 | `writer_memory_bindings_unsupported` | 409 | A `--writer-profile disposable-v1` start configures a memory-bindings file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). DD-009 v1 tenants are not memory tenants. The refusal comes before the image root is created or the authority is read; nothing is created or claimed. | Remove the flag and the variable from the disposable writer's configuration, then start it again. Keep memory bindings on legacy writers. Do not switch the target's writer profile to work around the refusal. |
 | `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
@@ -1370,6 +1379,8 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
 `src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,
+`src/server/cloud_backup.rs`, `src/server/backup_policy.rs` (the collection,
+drill and restore refusals),
 `src/server/reader_apply/strict.rs` (using
 `follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
 (using `tenant_provisioning.rs::conflict`), with the
