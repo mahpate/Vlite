@@ -20,13 +20,14 @@ use super::super::{
     authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::Policy,
     cloud_backup::{
-        Cond, MAX_DATABASE_BYTES, ObjectStore, StoreError, Target, create_private_subdir, hash_file,
+        Cond, MAX_DATABASE_BYTES, ObjectStore, StoreError, Target, create_private_subdir,
+        hash_file, sha_hex,
     },
     cloud_recovery::{rename_no_replace, sync_directory},
     tenant_provisioning::guard::Guards,
     writer_fence::{
         State, WriterFence, admission,
-        attempt::{AttemptIdentity, AttemptNonce},
+        attempt::{AttemptIdentity, AttemptNonce, ClaimLinkage},
     },
 };
 use super::{
@@ -338,7 +339,14 @@ fn claim_steps(
     else {
         return Err("internal_error: a DD-009 disposable writer was bound as legacy".into());
     };
-    let fence = WriterFence::disposable(store, claim.clone(), identity, budget)?;
+    // Decision 26 I-4: what the first head binds, the digest of the exact
+    // claim receipt bytes and the Service's memory-binding generation at the
+    // claim (0 under decision 27). Neither is read again after the bind.
+    let linkage = ClaimLinkage {
+        claim_receipt_sha256: sha_hex(receipt.bytes()),
+        memory_binding_generation: service.memory_bindings.current().binding_generation(),
+    };
+    let fence = WriterFence::disposable(store, claim.clone(), identity, linkage, budget)?;
     // Decision 9: ownership serves at the claim, as for a legacy writer;
     // the S3 latch keeps data, reads and readiness closed until this
     // attempt's first confirmed baseline. Startup never confirms one.

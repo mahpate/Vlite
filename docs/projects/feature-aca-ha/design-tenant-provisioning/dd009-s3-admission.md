@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -449,6 +449,7 @@
   - **`after-claim-before-first-head`.** The first statement of `Runtime::initial_base`, the startup first-head path, while the baseline is unconfirmed. This is before `run_now` takes the run slot.
     - So while the startup worker is parked there, an exact `POST /v1/admin/cloud-backup/run` can still publish the first head and answer 201 (A01).
     - A run that holds the slot answers 409 `cloud_backup_busy`, as before.
+    - Decision 22(h): this is the second of the barrier's two occurrences. S2d places the first before the data listener binds, after its `claim.json` publication; B04, R01 and R02 arm it before go. This one is on the post-bind first-head worker, which A01 arms after bind, so the two never compete for one run's arming. Occurrences count since arming.
   - **`after-first-head-before-ready`.** `Runtime::publish`, after `publish_ha` and the selected-head check, immediately before `confirm_snapshot` applies the first receipt to the latch, while the baseline is unconfirmed.
   - **`after-upload-before-response`.** The payload is uploaded, nothing is published, and no further authorization has run.
     - In `Sets::publish_ha`, after the upload loop and before the manifest's authorization.
@@ -642,7 +643,175 @@
     - `before-local-flush`;
     - `before-backup-state-write`: status and receipt persistence after a real archive outcome.
   - S7's deterministic test-only archive trigger is the pool hook core's, as the S2 interface section 9 says. `Runtime::run_now`/`initial_base` is the call it needs; no 60-second timer is involved.
-  - Coordinator decision 26 (CR-S4-1b, I-5 to I-7) is the next commit of this slice: the `vlite.writer-first-head/1` receipt, published create-only before the latch opens. It adds the S2 claim linkage (the claim receipt's SHA-256 and the memory-binding generation) as a parameter of `WriterFence::disposable`.
+  - Coordinator decision 26 (CR-S4-1b, I-5 to I-7) follows as part 2 below: the `vlite.writer-first-head/1` receipt, published create-only before the latch opens.
+
+## (d) part 2: the first-head receipt (CR-S4-1b I-5 to I-7; coordinator decisions 26 and 27)
+
+- **Base.** `cf82a265`, slice (d). Source: the CR-S4-1 design (`cr-s4-1-design.md` section 3.2, items I-5 to I-7) and decision 26; decision 27 (the binding generation) arrived during the mutation batch.
+- **Finding.**
+  - A strict reader enrolls only from authentic records (CR-S4-1 section 3.1).
+  - Nothing remote named this attempt's first new-E head together with its nonce and claim. The `SnapshotReceipt` lived only in memory, and the next head CAS replaced the authority revision.
+  - So a writer could become ready with no record that a strict reader could verify.
+- **Decision.**
+  - **I-4, the input.**
+    - `writer_fence::attempt::ClaimLinkage { claim_receipt_sha256, memory_binding_generation }` is what S2 hands over beside `AttemptIdentity`, which does not change.
+    - `WriterFence::disposable(store, claim, identity, linkage, budget)` refuses a malformed linkage: a digest that is not 64 lowercase hexadecimal characters, or a generation above 2^53 - 1.
+  - **I-5, the receipt.** `FirstHead`, in the new `src/server/writer_first_head.rs` (`writer_fence::first_head`).
+    - Schema `vlite.writer-first-head/1`, with `deny_unknown_fields`.
+    - Fields, in this order: `schema`, `epoch`, `writer_id`, `attempt_nonce` (32 hex), `claim_receipt_sha256`, `head` (a `HeadRef`), `head_revision` and `head_etag` (the head CAS's `Observed`), and `memory_binding_generation`.
+    - No timestamp. Compact JSON in field order is its one encoding.
+    - Validation:
+      - E is at least 1;
+      - the writer, the nonce (never all zero) and the revision are 32 lowercase hex;
+      - the digests are SHA-256 hex;
+      - the head is a snapshot head of epoch E (`index_sha256` null) with a valid set id;
+      - the ETag is 1-256 printable ASCII characters without spaces;
+      - the generation is at most 2^53 - 1.
+  - **I-7, the exports.**
+    - `first_head_name(prefix, E)` is `{prefix}writer-attempts/v1/e-{E:020}/first-head.json`, under the authority record's prefix, beside S2's `claim.json`.
+    - `decode_first_head` is the strict decoder. It accepts at most 64 KiB, exactly the receipt's fields with valid values, and only the canonical bytes: it decodes, re-encodes and compares.
+  - **I-6, `WriterFence::confirm_snapshot` in three steps.**
+    1. **Check**, under the gate mutex.
+       - A gate that no longer serves (fenced, draining, stopped, or after an uncertain commit) answers `writer_authority_unavailable` before any I/O.
+       - `Admission::check_snapshot` applies the old confirmation's exact-receipt rule: a mismatch still makes the position unknown. It opens and advances nothing.
+       - Before the first baseline it returns the receipt bytes. The first receipt it accepts fixes them, so every retry gets the same bytes, whichever later baseline it confirms.
+    2. **Publish**, with the gate mutex released.
+       - `first_head::publish` writes create-only (`If-None-Match: *`) and reads back. Only the exact bytes confirm, including bytes an earlier lost response wrote.
+       - A definite refusal is `first_head_unpublished`. An outcome the readback cannot settle is `first_head_unresolved`. Other bytes at the name are `first_head_conflict`.
+       - Each answers 503 `writer_archive_position_unknown` with that reason, logs `writer_first_head_unpublished`, and keeps the latch closed.
+       - A conflict is final: the position becomes unknown, and no later snapshot cut is taken, so nothing more is uploaded.
+    3. **Open.** `verify_then` revalidates ownership, and `Admission::confirm_snapshot` opens the first baseline only once its receipt is `Published`. A fence, drain or uncertain commit since the check began opens nothing.
+  - **I-7, the invariants.**
+    - Every reservation before the first baseline is refused (`ArchiveNotReady`), so the first cut is at C0.
+    - When the receipt's authority record carries the claim's frozen `base`, the first head's sequence must equal the base's. Otherwise nothing is published (`first_head_not_at_base`) and the latch stays closed.
+    - A fresh tenant has no base.
+  - **Placement.** The publication is inside `confirm_snapshot`, after `after-first-head-before-ready` (frozen in 22(d)). At that barrier no receipt is written yet.
+  - **Log.**
+    - New events: `writer_first_head_published`, and `writer_first_head_unpublished` with its `reason`.
+    - Every S3 event now carries `first_head`: `unbuilt`, `pending`, `published` or `conflict`.
+  - **Legacy.** A plain fence has no admission, never reaches this code, and its `confirm_snapshot` is refused as before. No route, code or store object changes for a legacy writer.
+- **Scaffold for the red stage.**
+  - Real: the types, `first_head_name` and the encoder.
+  - Stubbed:
+    - `decode_first_head` was a bare `serde_json::from_slice`;
+    - `publish` returned `Ok(())` without writing;
+    - `ClaimLinkage::check` accepted everything;
+    - `check_snapshot` never returned bytes, and `first_head_published` did nothing;
+    - the open step had no `Published` requirement, no base check and no conflict refusal.
+- **Tests** (new unless marked).
+  - `server::writer_fence::first_head::tests` (`writer_first_head.rs`):
+    - `first_head_name_is_the_attempt_namespace_of_its_epoch`: E 7 and `u64::MAX`, in 20 digits.
+    - `first_head_receipt_has_one_exact_encoding_without_a_timestamp`: the golden bytes of a sample receipt.
+    - `first_head_decoder_is_strict`.
+      - The canonical bytes decode.
+      - Refused: pretty JSON, a trailing space, an unknown field, a missing field, an absent `index_sha256`, reordered keys and an oversized object.
+      - Also refused: 14 invalid values, each also refused by the encoder. They are another schema, epoch 0, a head of another epoch, a 64-hex nonce, a zero nonce, an uppercase writer, a short claim digest, a checkpoint head, a bad set id, an uppercase manifest digest, a short revision, an ETag with a space, an empty ETag, and generation 2^53.
+    - `first_head_publication_is_create_only_and_confirmed_by_readback`:
+      - a fresh name is written and read back, and the same bytes again confirm;
+      - another nonce's receipt is a conflict and is left untouched;
+      - `Fault::After` confirms by its readback;
+      - `Fault::Before` is unresolved, and the retry confirms;
+      - `Fault::Refuse` writes nothing;
+      - an unreadable readback is unresolved;
+      - oversized bytes at the name are a conflict.
+  - `server::writer_fence::admission::tests`:
+    - `claim_linkage_must_be_well_formed`: a short, uppercase or empty digest, and generation 2^53, are refused by `check` and by `WriterFence::disposable`. 2^53 - 1 is accepted.
+    - `a_first_baseline_opens_only_after_its_receipt_is_published`, the pure state machine:
+      - there is no opening before the publication;
+      - the first receipt fixes the bytes, and a later check returns them;
+      - failed or unresolved outcomes, or other bytes confirmed, publish nothing;
+      - once published, the check returns nothing more and the open opens;
+      - later baselines publish nothing;
+      - a conflict makes the position unknown and refuses the next cut.
+  - `server::writer_fence::tests`, the fence against a real authority record over `Memory`:
+    - `disposable_first_head_is_published_before_the_latch_opens`.
+      - A hook in the receipt's PUT sees `ready()` false and a read refused with `writer_archive_not_ready`.
+      - Afterwards the latch is open, and the stored bytes are exactly the expected receipt: nonce 9's, with the claim linkage and the head CAS's head, revision and ETag.
+      - A later baseline writes nothing, and the receipt is the only object under `writer-attempts/`.
+    - `disposable_failed_first_head_keeps_the_latch_closed_and_retries_the_same_bytes`.
+      - `Fault::Refuse` answers `first_head_unpublished`, and `Fault::Before` answers `first_head_unresolved`. Each time the latch stays closed and no object exists.
+      - The retry confirms a third baseline and writes the first receipt's bytes.
+      - A write that landed but answered unknown (`Fault::After`) opens.
+    - `disposable_foreign_first_head_never_opens_the_latch`: nonce 8's receipt for the same head is at the name.
+      - The confirmation answers `first_head_conflict`, and the latch stays closed.
+      - No later cut is taken (`writer_archive_position_unknown`), and a recheck opens nothing.
+      - Nonce 8's bytes are untouched.
+    - `disposable_first_head_is_the_first_cut_at_the_claims_base` (I-7).
+      - A predecessor's head at 10 becomes E 2's frozen base through `prepare_transfer`.
+      - E 2's attempt with C0 = 10 cannot reserve a frame before its baseline, cuts at 10, and writes its receipt at `e-00000000000000000002` with head sequence 10.
+      - An attempt with C0 = 9 answers `first_head_not_at_base`, stays closed and writes nothing.
+      - Its fence is handed generation 41, not the real 0, and the receipt carries 41 (decision 27, below).
+    - `disposable_recheck_or_late_receipt_never_reopens_terminal_gate` (extended): a fenced, uncertain or draining gate writes no receipt.
+    - `disposable_checkpoint_advances_only_to_its_exact_cut` (adjusted). Its artificial second attempt of the same claim (nonce 8) publishes its own receipt under a cleared name, and the first attempt's receipt is then put back. One claim never has two attempts.
+  - `server::backup_policy::s3_tests`, the runtime:
+    - `disposable_no_data_before_the_runtimes_confirmed_first_head` (extended): the receipt that let the latch open names the baseline at the authority.
+    - `disposable_first_head_barriers_pause_exactly_on_the_first_head_path` (extended).
+      - At `after-first-head-before-ready` no receipt is written.
+      - After the release the receipt names the head, and `writer_first_head_published` precedes `writer_archive_baseline_confirmed` in the attempt's log.
+- **Red** (`cf82a265` plus the scaffold and tests, `-- server::writer_fence server::backup_policy::s3_tests`): `test result: FAILED. 71 passed; 11 failed; 3 ignored; 0 measured; 3010 filtered out`.
+  - `a_first_baseline_opens_only_after_its_receipt_is_published`, `archive_admission.rs:906`: `left: Ok(true)`, `right: Err("first_head_unpublished")`.
+  - `claim_linkage_must_be_well_formed`, `archive_admission.rs:871`: `short digest`.
+  - `first_head_decoder_is_strict`, `writer_first_head.rs:264`: `pretty`, decoded to `Ok(FirstHead { .. })`.
+  - `first_head_publication_is_create_only_and_confirmed_by_readback`, `writer_first_head.rs:286`: `left: None`; nothing was written.
+  - `disposable_first_head_is_published_before_the_latch_opens`, `writer_fence.rs:2095`: `the receipt is written while the latch is closed`, `left: None`.
+  - `disposable_failed_first_head_keeps_the_latch_closed_and_retries_the_same_bytes`, `writer_fence.rs:2138`, and `disposable_foreign_first_head_never_opens_the_latch`, `:2184`: ``called `Result::unwrap_err()` on an `Ok` value: ()``. The latch opened.
+  - `disposable_first_head_is_the_first_cut_at_the_claims_base`, `writer_fence.rs:2254`: ``called `Option::unwrap()` on a `None` value``. The latch opened with no receipt.
+  - `disposable_checkpoint_advances_only_to_its_exact_cut`, `writer_fence.rs:1982`: `the first head published its receipt`, from the adjusted plumbing.
+  - `disposable_no_data_before_the_runtimes_confirmed_first_head`, `backup_policy_s3_tests.rs:430`, and `disposable_first_head_barriers_pause_exactly_on_the_first_head_path`, `:717`: ``called `Option::unwrap()` on a `None` value``. The runtime opened the latch with no receipt.
+  - Already green, as guards:
+    - the name and golden-encoding tests, because the name and the encoder were real in the scaffold (their evidence is Mf9 and Mf3a);
+    - the terminal-gate test's new assertion, because the scaffold wrote nothing (its evidence is Mf7).
+- **Green.** Same selector: 82 passed, 0 failed, 3 ignored.
+- **Mutations.** Selector `server::writer_fence server::backup_policy::s3_tests` (82 tests), batch `d2-mutations.ps1`, through `mutate.ps1`. Every file was restored and its SHA-256 re-checked.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | Mf1 | Decision 26 mutant 1, open the latch before the publication: `confirm_snapshot` marks the pending bytes published and opens through `verify_then` before it calls `first_head::publish` | 78 passed, 4 failed | `first_head_is_published_before_the_latch_opens` (D11), `failed_first_head_keeps_the_latch_closed_..` (D12), `foreign_first_head_never_opens_the_latch` (D13), `first_head_barriers_pause_exactly_on_the_first_head_path` (D7) |
+  | Mf1b | `Admission::confirm_snapshot`: the `first_head_unpublished` refusal before the first baseline removed | 81 passed, 1 failed | `a_first_baseline_opens_only_after_its_receipt_is_published` (AD1) |
+  | Mf2a | Decision 26 mutant 2, a failed publication is not fatal: the fence's `published.map_err(..)?` -> `let _ = published;` | 80 passed, 2 failed | D12, D13 |
+  | Mf2b | `first_head_published`: `Ok(()) if pending.as_slice() == bytes` -> `_ if ..`, so any outcome publishes | 79 passed, 3 failed | AD1, D12, D13 |
+  | Mf3a | Decision 26 mutant 3, a timestamp: `encode` adds `published_unix_ms` (the clock) to the object | 74 passed, 8 failed | `first_head_receipt_has_one_exact_encoding_without_a_timestamp` (FH2), `first_head_decoder_is_strict` (FH3), AD1, D11, D12, `first_head_is_the_first_cut_at_the_claims_base` (D14), `no_data_before_the_runtimes_confirmed_first_head` (D1), D7 |
+  | Mf3b | `first_head_bytes`: the clock in place of `memory_binding_generation`, so a retry writes other bytes | 80 passed, 2 failed | D11, D12 |
+  | Mf4a | Decision 26 mutant 4, another nonce's receipt confirmed: the readback arm `Ok(blob) if blob.bytes == bytes` -> `Ok(_)` | 80 passed, 2 failed | `first_head_publication_is_create_only_and_confirmed_by_readback` (FH4), D13 |
+  | Mf4b | The readback compares only the decoded `head`, so nonce 8's receipt for the same head confirms | 80 passed, 2 failed | FH4, D13 |
+  | Mf5 | `cut_snapshot`: the refusal after a conflict removed | 80 passed, 2 failed | AD1, D13 |
+  | Mf6 | `first_head_bytes`: `base.sequence != head.sequence` -> `base.sequence != base.sequence` | 81 passed, 1 failed | D14 |
+  | Mf7 | Check step: the pre-check of a gate that no longer serves removed | 81 passed, 1 failed | `recheck_or_late_receipt_never_reopens_terminal_gate` |
+  | Mf8 | `first_head_published`: the `Conflict` arm (record it, mark the position unknown) removed | 80 passed, 2 failed | AD1, D13 |
+  | Mf9 | `first_head_name`: `e-{epoch:020}` -> `e-{epoch}` | 80 passed, 2 failed | `first_head_name_is_the_attempt_namespace_of_its_epoch` (FH1), D14 |
+  | Mf10 | `decode_first_head`: the canonical re-encode comparison dropped | 81 passed, 1 failed | FH3 |
+  | Mf11 | `ClaimLinkage::check`: `\|\|` -> `&&` | 81 passed, 1 failed | `claim_linkage_must_be_well_formed` |
+  | Mf12 | `FirstHead::valid`: `head.index_sha256.is_none()` removed | 81 passed, 1 failed | FH3 |
+  | Mf13 | `FirstHead::valid`: the nonce's 32-character width dropped (any lowercase hex) | 81 passed, 1 failed | FH3 |
+  | Mf14 | The open step without `verify_then`: the closure runs under the gate lock alone (Md31's rerun with the publication) | 80 passed, 2 failed (30.4 s: D8 waited out its barrier) | `first_head_receipt_after_a_transfer_never_opens_the_latch` (D8), `recheck_or_late_receipt_never_reopens_terminal_gate` |
+  | Mf15 | `check_snapshot`: a retry rebuilds the bytes from its own baseline instead of returning the fixed ones | 80 passed, 2 failed | AD1, D12 |
+  | Mf16 | Decision 27: `memory_binding_generation: self.linkage.memory_binding_generation` -> `memory_binding_generation: 0` | with the fixture at 0 and no nonzero case: 82 passed, 0 failed (survived); with D14's generation 41: 81 passed, 1 failed | D14 (`left: 0`, `right: 41`) |
+
+  Mf1-Mf15 ran with the fixture's generation at 41, before decision 27. After it (fixture 0, D14 at 41), Mf3b was rerun: 79 passed, 3 failed (D11, D12, and now also D14). No other mutant depends on the generation's value.
+- **Decision 27** (the binding generation).
+  - S2 claims before `configured_service` installs memory bindings, so a disposable writer refuses any memory-bindings file at startup, and its claim-time generation is always 0.
+  - The receipt writes `linkage.memory_binding_generation` exactly as handed. S3 never reads the `Service`'s generation, before or after bind.
+  - The fixture `claim_linkage()` now uses 0, the real value. D14 hands 41 and asserts that the receipt carries 41, so the field is shown to be copied, not hard-coded (Mf16).
+- **Validation** (at the commit below).
+  - `cargo fmt --check` passes.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes.
+  - `cargo check --locked --features server --lib` and `--features "server ha-fault-barriers" --lib` both finish with no warning.
+  - `cargo test --locked --features server --lib --no-fail-fast`: 3085 passed, 0 failed, 10 ignored. That is 3075 plus 10 new: four in `first_head`, two admission tests and four fence tests.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; every new item is crate-private. `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py`: OK.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 243 passed, 0 failed, 5 ignored (233 plus the 10 new).
+    - The first run of this selector hung in `cloud_backup::azure::tests::staged_blocks_need_no_etag_but_the_block_list_commit_does`. Its fake server waits in `accept()` with no timeout, while other builds loaded the machine.
+    - That test is not touched here and passed in the full run above. I stopped only that test process by PID, and the rerun passed.
+    - After decision 27's test-only edit: full lib again 3085 passed, 0 failed, 10 ignored; these selectors again 243 passed, 0 failed, 5 ignored, with no hang; fmt and clippy clean.
+- **Interface for S2** (CR-S3-1 step 2 is updated).
+  - Call `WriterFence::disposable(store, claim, identity, linkage, budget)`.
+    - `linkage.claim_receipt_sha256` is the SHA-256 of the exact `claim.json` bytes S2 publishes (CR-S4-1a I-1).
+    - `linkage.memory_binding_generation` is the claim-time `Bindings::binding_generation()`. A disposable writer refuses any memory-bindings file at startup (decision 27), so it is always 0. S3 writes it as handed and never rereads it.
+  - The fence's authority store and prefix name the receipt, so `claim.json` must be under the same prefix and epoch directory.
+  - S3 binds the claim digest but never reads `claim.json`; a strict reader checks the chain (K1).
+- **What this does not do.**
+  - Verify anything as a reader. That is K1 (`reader_apply/enrollment.rs`).
+  - Quarantine an attempt whose receipt conflicts. It stays closed until it is replaced; S2 owns `quarantine.json`.
+  - Avoid a receipt after a transfer. If the authority moves after the head CAS but before the open, this attempt may already have written the receipt for E. The receipt truthfully names its first head at E, but the latch never opens, and readers of E+1 never read E's name.
 
 ## Change requests
 
@@ -650,7 +819,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
 
 - **CR-S3-1 (owner: `writer_authority.rs`, `src/bin/vlite-server.rs`). Startup wiring of a `disposable-v1` writer.**
   1. After S2's one-shot claim (`dd009-s2-interface.md` section 9 step 8), build `writer_fence::attempt::AttemptIdentity` from `PreparedImage` (section 6 table) and call `writer_fence::admission::bind(Some(identity), Some(&policy))`. Refuse startup on its error, before any data path exists. A legacy start calls `bind(None, policy)`, which must return `Profile::Legacy`, and keeps `WriterFence::new`.
-  2. For `Profile::Disposable { identity, budget }`, build the fence with `WriterFence::disposable(store, claim, identity, budget)` instead of `WriterFence::new(..).with_target(..)` (the target comes from the identity). Then make the same `Claiming`, `Recovering`, `Serving` transitions as today (decision 9: ownership serves at the claim; the latch keeps data closed).
+  2. For `Profile::Disposable { identity, budget }`, build the fence with `WriterFence::disposable(store, claim, identity, linkage, budget)` instead of `WriterFence::new(..).with_target(..)` (the target comes from the identity). `linkage` is `writer_fence::attempt::ClaimLinkage`: the SHA-256 of the exact `claim.json` bytes (CR-S4-1a I-1) and the claim-time `Bindings::binding_generation()`, always 0 for a disposable writer because it refuses any memory-bindings file at startup (decision 27; slice (d) part 2). Then make the same `Claiming`, `Recovering`, `Serving` transitions as today (decision 9: ownership serves at the claim; the latch keeps data closed).
   3. Once the restored database is open, and before the handle serves, call `fence.install_meter(&mut database)` (slice c). It begins the ledger at the database's sequence C0 and installs the engine meter. Do not also call `begin_ledger`: the ledger begins once, so the second call refuses. It must run before the runtime's first publication (`Service::initialize_archive_base`): without the ledger a disposable cut fails closed with 503 `writer_archive_position_unknown` (slice d).
   4. Never call `confirm_snapshot` from startup. The latch opens only through the runtime's first confirmed baseline (slice d). The barrier `after-claim-before-first-head` is the first statement of `Runtime::initial_base` (slice d).
   5. Coordinator decision 22(e): run `Service::initialize_archive_base` on a worker started after the data listener binds, not awaited before `serve` as `vlite-server.rs:1303` does today. It needs archive authorization only, never the data latch (slice d).
