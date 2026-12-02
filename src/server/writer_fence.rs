@@ -839,6 +839,15 @@ impl crate::CommitMeter for Meter {
         if known && !admission.position_known() {
             inner.archive_event("writer_archive_position_unknown", admission);
         }
+        // DD-009 decision 22(d), S2d: a request's reserved frame, before its
+        // append, with the gate released.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if reserved.is_ok() {
+            drop(gate);
+            super::writer_authority::request_site::reach_entered(
+                super::writer_authority::barrier::Barrier::BeforeLocalFlush,
+            );
+        }
         reserved
     }
 
