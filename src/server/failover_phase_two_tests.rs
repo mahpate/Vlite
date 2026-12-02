@@ -166,18 +166,6 @@ impl OfflineAdapter for RecordingAdapter {
         Ok(safety)
     }
 
-    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error> {
-        self.check_target(&operation.intent.target)?;
-        // The real CLI report builder supplies loss semantics and rendering.
-        // This fixture does not accept caller diagnostic/fence claims.
-        if operation.intent.diagnostics.is_some() {
-            return Err(Error::MissingProof);
-        }
-        let report =
-            failover::build_report(&self.store(), None, None).map_err(|_| Error::Indeterminate)?;
-        Ok((report, self.authority(&operation.intent.target)?))
-    }
-
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
         self.check_target(target)?;
         self.store()
@@ -1616,4 +1604,164 @@ fn phase_two_every_acting_transition_rechecks_the_reservation_claim() {
         admitted.is_empty(),
         "not refused by the claim re-read: {admitted:#?}"
     );
+}
+
+/// Runs `change` once, just before the second authority read of the next
+/// driver step: for `publish_report`, between the observation its report is
+/// built from and its validation read.
+fn before_second_authority_read(world: &World, change: impl FnOnce() + Send + 'static) {
+    let memory = world.memory.clone();
+    world
+        .memory
+        .hook(Op::Get, "authority/authority.json", move || {
+            memory.hook(Op::Get, "authority/authority.json", change);
+        });
+}
+
+type AuthorityChange = fn(&Arc<Memory>);
+
+/// Authority changes that land between two reads: a barrier (same record,
+/// new ETag), a head advance, and a rival transfer to the next epoch.
+fn authority_changes() -> [(&'static str, AuthorityChange); 3] {
+    [
+        ("barrier", |memory| {
+            AuthorityStore::new(memory.clone(), "authority/".into())
+                .barrier()
+                .unwrap()
+                .unwrap();
+        }),
+        ("head advance", |memory| {
+            let store = AuthorityStore::new(memory.clone(), "authority/".into());
+            let mut moved = store.read().unwrap().record;
+            moved.head.as_mut().unwrap().sequence += 1;
+            memory.set_raw(
+                "authority/authority.json",
+                &serde_json::to_vec(&moved).unwrap(),
+            );
+        }),
+        ("rival transfer", |memory| {
+            let store = AuthorityStore::new(memory.clone(), "authority/".into());
+            let current = store.read().unwrap();
+            store
+                .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                .unwrap();
+        }),
+    ]
+}
+
+/// DD-009 S5 G5/T5: the loss report and the expected snapshot the transfer
+/// CAS is later conditioned on come from one authority observation. A
+/// change landing between that observation and the validation read
+/// (barrier only, head advance or rival transfer) refuses `Stale` with the
+/// journal unchanged; a retry observes once more and both its report and
+/// its snapshot are that observation. A barrier-only change keeps the
+/// report's content and ID: the report has no ETag.
+#[test]
+fn phase_two_report_and_expected_snapshot_come_from_one_observation() {
+    let mut failures = Vec::new();
+    for (name, change) in authority_changes() {
+        let world = World::new();
+        world.driver().reserve(&world.accepted, OWNER).unwrap();
+        let before = failover::build_report(&world.adapter().store(), None, None).unwrap();
+        let journal_name = world.journal.object_name(world.id()).unwrap();
+        let journal = world.memory.raw(&journal_name).unwrap();
+        let memory = world.memory.clone();
+        before_second_authority_read(&world, move || change(&memory));
+        let first = world.driver().publish_report(world.id(), OWNER, 2);
+        if first != Err(Error::Stale) || world.memory.raw(&journal_name).unwrap() != journal {
+            failures.push(format!("{name}: {:?}", first.map(|status| status.phase)));
+            continue;
+        }
+        let ready = world.driver().publish_report(world.id(), OWNER, 2).unwrap();
+        let current = world.adapter().store().read().unwrap();
+        let execution = world
+            .driver()
+            .load(world.id())
+            .unwrap()
+            .record
+            .execution
+            .unwrap();
+        let report = failover::build_report(&world.adapter().store(), None, None).unwrap();
+        assert_eq!(ready.phase, OperationPhase::ReportReady, "{name}");
+        assert_eq!(execution.expected, Some(current.into()), "{name}");
+        assert_eq!(execution.report, Some(report.clone()), "{name}");
+        if name == "barrier" {
+            assert_eq!(report, before, "a barrier leaves the report unchanged");
+        }
+        assert_eq!(world.count(), 0, "{name}");
+    }
+    assert!(
+        failures.is_empty(),
+        "split report/snapshot observations admitted: {failures:#?}"
+    );
+}
+
+/// DD-009 S5 G5/T5: dispatch's CAS is conditioned on the retained expected
+/// snapshot, never on a version read after its last check. A barrier that
+/// lands right after dispatch's last validation read retires that version:
+/// the CAS loses, nothing transfers and the journal stays `Reconciling`.
+#[test]
+fn phase_two_transfer_cas_is_conditioned_on_the_retained_snapshot() {
+    let world = World::new();
+    world.pending();
+    let memory = world.memory.clone();
+    // Dispatch reads the authority before persisting its ticket and again
+    // after; the barrier runs just after that second read.
+    world
+        .memory
+        .hook(Op::Get, "authority/authority.json", move || {
+            let second = memory.clone();
+            memory.hook(Op::Get, "authority/authority.json", move || {
+                let barrier = second.clone();
+                second.hook_nth(0, move || {
+                    AuthorityStore::new(barrier, "authority/".into())
+                        .barrier()
+                        .unwrap()
+                        .unwrap();
+                });
+            });
+        });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Conflict)
+    );
+    assert!(!world.memory.disarm_nth(), "the barrier ran");
+    assert_eq!(world.count(), 1);
+    let status = world.status();
+    assert_eq!(status.phase, OperationPhase::Reconciling);
+    assert!(status.terminal.is_none());
+    assert_eq!(
+        world.adapter().store().read().unwrap().record,
+        world.initial
+    );
+}
+
+/// The report is the authority observation's alone: caller-supplied
+/// diagnostics in the intent are not verified evidence, so a report for
+/// such an intent is refused before anything is observed or written.
+#[test]
+fn phase_two_caller_diagnostics_never_enter_the_report() {
+    let world = World::new();
+    let mut intent = world.accepted.intent.intent.clone();
+    intent.diagnostics = Some(failover::api::Diagnostics {
+        provenance: "operator-supplied".into(),
+        content_digest: "a".repeat(64),
+        observation: None,
+        archive_status: None,
+    });
+    let accepted = world.journal.accept("operator", "key-d", &intent).unwrap();
+    let id = accepted.intent.operation_id.clone();
+    let driver = || {
+        let mut driver = world.driver();
+        driver.adapter.reservation.operation_id = id.clone();
+        driver
+    };
+    driver().reserve(&accepted, OWNER).unwrap();
+    let name = world.journal.object_name(&id).unwrap();
+    let journal = world.memory.raw(&name).unwrap();
+    assert_eq!(
+        driver().publish_report(&id, OWNER, 2),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.memory.raw(&name).unwrap(), journal);
 }

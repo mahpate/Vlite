@@ -346,58 +346,67 @@ pub(super) fn build_report(
     status: Option<&ArchiveStatus>,
     observation: Option<WriterObservation>,
 ) -> Result<LossReport, FailoverError> {
-    (|| {
-        let current = store.read()?;
-        current.record.validate()?;
-        let record = current.record;
-        let archived = record.head.or(record.base);
-        let sequence = archived.as_ref().map(|head| head.sequence);
-        let archive_status = status.map(|status| ArchiveCrossCheck {
-            last_checkpoint_sequence: status.last_checkpoint_sequence,
-            last_checkpoint_unix_ms: status.last_checkpoint_unix_ms,
-            failures: status.failures,
-            last_error_code: status.last_error.as_ref().map(|error| error.code.clone()),
-            unpublished_commits: status.last_checkpoint_sequence.zip(sequence).and_then(
-                |(checkpoint, archived)| (checkpoint > archived).then(|| checkpoint - archived),
-            ),
-        });
-        let loss = match (observation, sequence) {
-            (Some(observed), Some(archived))
-                if observed.sequence >= archived
-                    && status
-                        .and_then(|status| status.last_checkpoint_sequence)
-                        .is_none_or(|checkpoint| checkpoint <= observed.sequence) =>
-            {
-                Loss::Known {
-                    commits: observed.sequence - archived,
-                }
+    (|| report_from(&store.read()?, status, observation))().inspect_err(refused)
+}
+
+/// DD-009 S5 G5: the loss report of exactly one validated authority
+/// observation. It reads nothing, so a caller that keeps `current` as the
+/// version its transfer CAS is conditioned on has the report and that
+/// version from the same read. The report carries no ETag: a barrier-only
+/// change (same record, new ETag) leaves it, and its ID, unchanged.
+pub(super) fn report_from(
+    current: &Observed,
+    status: Option<&ArchiveStatus>,
+    observation: Option<WriterObservation>,
+) -> Result<LossReport, FailoverError> {
+    current.record.validate()?;
+    let record = current.record.clone();
+    let archived = record.head.or(record.base);
+    let sequence = archived.as_ref().map(|head| head.sequence);
+    let archive_status = status.map(|status| ArchiveCrossCheck {
+        last_checkpoint_sequence: status.last_checkpoint_sequence,
+        last_checkpoint_unix_ms: status.last_checkpoint_unix_ms,
+        failures: status.failures,
+        last_error_code: status.last_error.as_ref().map(|error| error.code.clone()),
+        unpublished_commits: status.last_checkpoint_sequence.zip(sequence).and_then(
+            |(checkpoint, archived)| (checkpoint > archived).then(|| checkpoint - archived),
+        ),
+    });
+    let loss = match (observation, sequence) {
+        (Some(observed), Some(archived))
+            if observed.sequence >= archived
+                && status
+                    .and_then(|status| status.last_checkpoint_sequence)
+                    .is_none_or(|checkpoint| checkpoint <= observed.sequence) =>
+        {
+            Loss::Known {
+                commits: observed.sequence - archived,
             }
-            _ => Loss::Unknown,
-        };
-        let mut report = LossReport {
-            report_id: String::new(),
-            scope_id: record.scope_id,
-            lineage: record.lineage,
-            epoch: record.epoch,
-            revision: record.revision,
-            phase: record.phase,
-            writer_id_prefix: record
-                .writer_id
-                .map(|writer| writer.chars().take(8).collect()),
-            archived,
-            archived_unix_ms: status.and_then(|status| {
-                sequence
-                    .filter(|sequence| Some(*sequence) == status.last_checkpoint_sequence)
-                    .and(status.last_checkpoint_unix_ms)
-            }),
-            archive_status,
-            observation,
-            loss,
-        };
-        report.report_id = report.digest()?;
-        Ok(report)
-    })()
-    .inspect_err(refused)
+        }
+        _ => Loss::Unknown,
+    };
+    let mut report = LossReport {
+        report_id: String::new(),
+        scope_id: record.scope_id,
+        lineage: record.lineage,
+        epoch: record.epoch,
+        revision: record.revision,
+        phase: record.phase,
+        writer_id_prefix: record
+            .writer_id
+            .map(|writer| writer.chars().take(8).collect()),
+        archived,
+        archived_unix_ms: status.and_then(|status| {
+            sequence
+                .filter(|sequence| Some(*sequence) == status.last_checkpoint_sequence)
+                .and(status.last_checkpoint_unix_ms)
+        }),
+        archive_status,
+        observation,
+        loss,
+    };
+    report.report_id = report.digest()?;
+    Ok(report)
 }
 
 pub(super) fn execute(
@@ -1537,6 +1546,68 @@ mod tests {
                 .record
                 .epoch,
             2
+        );
+    }
+
+    /// DD-009 S5 G5/T5, legacy path: `execute` conditions its CAS on the
+    /// observation it validated against the report, never on a version
+    /// read after its guard check. A barrier landing right after that check
+    /// makes the CAS lose. The barrier changed only the ETag, so the same
+    /// report and acknowledgement still apply: `execute` takes a fresh
+    /// observation, validates it against the report and transfers.
+    #[test]
+    fn failover_transfer_cas_uses_the_observation_it_validated() {
+        let (memory, store, _, served) = setup();
+        let report = build_report(&store, None, None).unwrap();
+        let armed = memory.clone();
+        memory.hook(Op::Get, "lifecycle-guard.json", move || {
+            let barrier = armed.clone();
+            armed.hook_nth(0, move || {
+                AuthorityStore::new(barrier, "test/".into())
+                    .barrier()
+                    .unwrap()
+                    .unwrap();
+            });
+        });
+        assert_eq!(
+            execute(&store, &report, &ack(&report)).unwrap_err(),
+            FailoverError::Conflict
+        );
+        assert!(!memory.disarm_nth(), "the barrier ran");
+        let after = store.read().unwrap();
+        assert_eq!(after.record, served.record, "nothing transferred");
+        assert_ne!(after.etag, served.etag);
+        assert_eq!(build_report(&store, None, None).unwrap(), report);
+        let transferred = execute(&store, &report, &ack(&report)).unwrap();
+        assert_eq!(transferred.record.epoch, served.record.epoch + 1);
+        assert_eq!(transferred.record.base, served.record.head);
+    }
+
+    /// DD-009 S5 G5: `report_from` is the report of one observation. It
+    /// reads nothing, ignores the ETag (a barrier-only change keeps the
+    /// report and its ID) and equals what `build_report` makes from the same
+    /// record.
+    #[test]
+    fn failover_report_from_is_the_report_of_one_observation() {
+        let (memory, store, _, served) = setup();
+        let built = build_report(&store, None, Some(observation(15))).unwrap();
+        memory.fault(Op::Get, KEY, Fault::Refuse, 0, 1);
+        let from = report_from(&served, None, Some(observation(15))).unwrap();
+        assert_eq!(from, built);
+        assert!(store.read().is_err(), "report_from read nothing");
+        let retired = Observed {
+            etag: format!("{}-retired", served.etag),
+            ..served.clone()
+        };
+        assert_eq!(
+            report_from(&retired, None, Some(observation(15))).unwrap(),
+            from
+        );
+        let mut invalid = served;
+        invalid.record.lineage.clear();
+        assert_eq!(
+            report_from(&invalid, None, None).unwrap_err(),
+            FailoverError::Invalid
         );
     }
     #[test]

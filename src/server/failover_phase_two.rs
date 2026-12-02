@@ -44,7 +44,7 @@ use crate::server::{
     authority::{Observed, Phase, Record},
     cloud_backup::{Cond, StoreError},
     failover::{
-        LossReport,
+        self, LossReport,
         api::{
             Acknowledgement, OperationIntent, OperationPhase, Status, TargetBinding,
             TerminalOutcome,
@@ -110,6 +110,15 @@ impl From<Observed> for Snapshot {
         Self {
             record: observed.record,
             etag: observed.etag,
+        }
+    }
+}
+
+impl Snapshot {
+    fn observed(&self) -> Observed {
+        Observed {
+            record: self.record.clone(),
+            etag: self.etag.clone(),
         }
     }
 }
@@ -201,7 +210,9 @@ trait OfflineAdapter {
         owner: &str,
     ) -> Result<Reservation, Error>;
     fn safety(&mut self, reservation: &Reservation) -> Result<Safety, Error>;
-    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error>;
+    /// One validated read of the exact authority record. The driver builds
+    /// a loss report and the snapshot its transfer CAS is conditioned on
+    /// from a single such read (DD-009 S5 G5), never from two.
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>;
     fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error>;
     /// Rewrites the exact authority record unchanged under a new ETag,
@@ -710,12 +721,23 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             return Err(Error::Indeterminate);
         }
         self.check_safety(current.record.execution.as_ref().ok_or(Error::Invalid)?)?;
-        let (report, authority) = self.adapter.report(&current.record.intent)?;
-        if !report_matches(&report, &authority, &current.record.intent.intent.target)
-            || self
-                .adapter
-                .authority(&current.record.intent.intent.target)?
-                != authority
+        let target = &current.record.intent.intent.target;
+        // Caller-supplied diagnostics are not evidence: no verified
+        // archive-status or writer-observation source exists, so the report
+        // is the authority observation's alone.
+        if current.record.intent.intent.diagnostics.is_some() {
+            return Err(Error::MissingProof);
+        }
+        // DD-009 S5 G5: the report and the expected snapshot come from this
+        // one observation, so the transfer CAS is conditioned on exactly the
+        // version the report describes. The second read only validates: any
+        // change since (a barrier included) refuses, and a retry observes
+        // again.
+        let observed = self.adapter.authority(target)?;
+        let report =
+            failover::report_from(&observed.observed(), None, None).map_err(|_| Error::Invalid)?;
+        if !report_matches(&report, &observed, target)
+            || self.adapter.authority(target)? != observed
         {
             return Err(Error::Stale);
         }
@@ -732,7 +754,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         next.status.text = Some(report.render());
         next.status.acknowledgement = None;
         let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
-        execution.expected = Some(authority);
+        execution.expected = Some(observed);
         execution.report = Some(report);
         execution.candidate = None;
         execution.evidence_digest = None;
