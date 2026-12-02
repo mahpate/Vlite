@@ -2304,6 +2304,206 @@ try {
         Assert ($arm.Requests.Count -eq 0 -and $script:E2Calls.Count -eq 0) "Phase 1 ($($case[0])) made a call before refusing"
         foreach ($path in 'e2-new-ledger.jsonl', 'e2-new-baseline.json', 'e2-new-receipt.json') { Assert (-not (Test-Path -LiteralPath (Join-Path $scratch $path))) "Phase 1 ($($case[0])) wrote $path" }
     }
+    # Slice E3: phase 2 wired from its start check, and the exact command lists -Mode Plan prints,
+    # compared with what the fake ARM and the fake runners record. A list is read through its
+    # nextLink pages, and consecutive identical reads compare as one: polling repeats a read until
+    # the resource settles, so the readback after it reads the same path.
+    function ConvertTo-E3Lines($Requests) {
+        $lines = [Collections.Generic.List[string]]::new()
+        foreach ($request in @($Requests)) {
+            if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
+            $line = "$($request.method) $($request.path)"
+            if ($request.method -ceq 'GET' -and $lines.Count -and $lines[$lines.Count - 1] -ceq $line) { continue }
+            $lines.Add($line)
+        }
+        return ,$lines.ToArray()
+    }
+    $e3Arm = New-VLiteS8FakeArm
+    $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $e3Paths = @{ LedgerPath = (Join-Path $scratch 'e3-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e3-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e3-receipt.json') }
+    $script:E2Change = @{}
+    $script:E2Calls.Clear()
+    $e3One = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e3Transport @e3Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
+    $e3OneRequests = @($e3Arm.Requests)
+    $e3OneCalls = @($script:E2Calls | ForEach-Object { $_ })
+    # Phase 1's list: the S8 token, the baseline, the ACR create, then the image build's commands.
+    $e3ImagePlan = Invoke-VLiteS8Qualification Plan $imageInputs $scratch $local { throw 'Plan must not call Azure' }
+    Assert ($e3ImagePlan.status -ceq 'S8_PLAN' -and $e3ImagePlan.azureCalls -eq 0 -and $e3ImagePlan.plan.phase -ceq 'image' -and
+        $e3ImagePlan.plan.planSha256 -ceq $phase1Plan.planSha256) "Plan refused the phase-1 manifest: $($e3ImagePlan.reasons -join '; ')"
+    $e3ImageCommands = @($e3ImagePlan.commands)
+    $e3Token = @('account', 'get-access-token', '--subscription', $subscription, '--resource', 'https://management.azure.com/', '--query',
+        'accessToken', '--output', 'tsv', '--only-show-errors')
+    Assert ($e3ImageCommands[0].method -ceq 'RUN' -and $e3ImageCommands[0].file -ceq 'az' -and $e3ImageCommands[0].purpose -ceq 'arm-token' -and
+        (@($e3ImageCommands[0].arguments) -join ' ') -ceq ($e3Token -join ' ')) 'Phase 1 does not begin with the S8 subscription''s ARM token'
+    $e3Limits = (New-VLiteS8ArmSender).Module.SessionState.PSVariable.GetValue('limits')
+    Assert ((@($e3Limits.TokenArguments) -join ' ') -ceq ($e3Token -join ' ')) 'The live sender asks for another token than the planned one'
+    Assert (((ConvertTo-E3Lines $e3OneRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3ImageCommands) -join "`n")) "Phase 1's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3OneRequests) -join "`n")"
+    $e3Worktree = $e3OneCalls[0].arguments[-2]
+    $e3Local = @(foreach ($command in @($e3ImageCommands | Where-Object { $_.method -ceq 'RUN' -and $_.purpose -cne 'arm-token' })) {
+        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree) }) -join ' ')
+    })
+    Assert ((@($e3OneCalls | ForEach-Object { $_.line }) -join "`n") -ceq ($e3Local -join "`n")) "Phase 1's local commands differ from its command list:`n$($e3Local -join "`n")"
+    $e3ImagePut = @($e3ImageCommands | Where-Object { $_.method -ceq 'PUT' })
+    Assert ($e3ImagePut.Count -eq 1 -and $e3ImagePut[0].body.operationId -ceq $e3One.receipt.registryOperationId -and
+        $e3ImagePut[0].body.sha256 -ceq $e3One.receipt.registryBodySha256) 'Phase 1''s planned registry body is not the one its receipt records'
+    # Each create is exactly: the absence read, the PUT, the reads until it settles, the readback.
+    $e3IdPath = "$($identityId.w0)?api-version=2023-01-31"
+    $e3Create = Get-VLiteS8CreateCommands 'run' $e2Plan (Get-VLiteS8OwnedEntry $e2Plan $identityId.w0)
+    Assert ((@($e3Create | ForEach-Object { "$($_.step) $($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
+        (@("create-id-w0 GET $e3IdPath absence", "create-id-w0 PUT $e3IdPath create", "create-id-w0 GET $e3IdPath until-present",
+            "create-id-w0 GET $e3IdPath readback") -join "`n")) 'A planned create is not absence, PUT, reads until settled, readback'
+    $e3Inventory = Get-VLiteS8InventoryCommands 'run' 'start'
+    $e3Inventory = @($e3Inventory | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" })
+    Assert (($e3Inventory -join "`n") -ceq (@("GET $rg/resources?api-version=2021-04-01 list", "GET /subscriptions/$subscription/resourcegroups?api-version=2021-04-01 list",
+        "GET $rg/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01 list", "GET $environmentId/httpRouteConfigs?api-version=2026-07-01 list",
+        "GET $environmentId/storages?api-version=2024-03-01 list", "GET $environmentId/daprComponents?api-version=2024-03-01 list",
+        "GET $($originals[1].id)?api-version=2024-03-01 projection", "GET $($originals[2].id)?api-version=2024-03-01 projection",
+        "GET $($originals[0].id)?api-version=2024-03-01 projection") -join "`n")) "The planned inventory differs:`n$($e3Inventory -join "`n")"
+    # Phase 2 from the receipt: Plan lists it before anything runs, then it runs and is cleaned up.
+    $e3Manifest = Copy-Doc $manifest
+    $e3Manifest.image.receipt = @{ path = 'e3-receipt.json'; sha256 = $e3One.receiptSha256 }
+    $e3Manifest.image.reference = $e3One.reference
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        Set-Body $e3Manifest $role { param($b) foreach ($container in @($b.properties.template.containers)) { $container.image = $e3One.reference } }
+    }
+    $e3TwoPlan = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+    Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
+    $e3TwoCommands = @($e3TwoPlan.commands)
+    $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
+    Assert ($e3Printed.Count -eq 6 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+        $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands))) 'Plan does not print the plan and then its command list'
+    $e3LedgerTwo = Join-Path $scratch 'e3-ledger-phase2.jsonl'
+    $script:D3Change = @{}
+    $script:D3Calls.Clear()
+    $e3KeygenAt = @{}
+    $e3Keygen = { param([string]$Tool, [string[]]$Arguments) $e3KeygenAt.requests = $e3Arm.Requests.Count; & $d3Runner $Tool $Arguments }
+    $e3Two = Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen
+    Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
+    Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
+    $e3Apps = @($appId.w0, $appId.w1, $appId.gw, $jobId)
+    $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
+    Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
+        (@($e3Two.ledger | Select-Object -Last 4 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, w1, gw, drv)'
+    Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,w1,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+    $e3Cleanup = Copy-Doc $cleanup
+    $e3Cleanup.planSha256 = $e3Two.plan.planSha256
+    Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
+    $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath
+    Assert ($e3Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e3Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 did not clean up to 7/0/1/0: $($e3Post.reasons -join '; ')"
+    $e3TwoRequests = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
+    Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3TwoCommands) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
+    # Cleanup deletes dependents before parents and, within a rank, in ledger order, on both editions.
+    $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
+    $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.w1, $appId.gw) +
+        @(foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $identityId[$role] }) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') { $containerIds[$container] }) + @($registryId, $accountId)
+    Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "Cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
+    $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
+    $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
+    Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
+        (@("GET $e3GrantPath readback", "DELETE $e3GrantPath delete", "GET $e3GrantPath until-absent", "GET $e3GrantPath absence") -join "`n")) 'A planned delete is not readback, DELETE, reads until gone, absence'
+    # Each planned body is the ledger's: hash and operation, a grant's principal from its identity's
+    # readback, an app's secret names (the values exist only in its PUT).
+    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
+        $id = $command.path.Substring(0, $command.path.IndexOf('?'))
+        $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
+        Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
+        if ($op.resourceType -ceq 'Microsoft.Authorization/roleAssignments') {
+            $assignee = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $command.body.principalFrom })[0]
+            Assert ($op.principalId -ceq $assignee.principalId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId -and
+                $null -eq $command.body.sha256) "The planned grant $id is not bound to its assignee's readback principal"
+        } else {
+            Assert ($command.body.sha256 -ceq $op.desiredBodySha256) "The planned body hash of $id is not the ledger's"
+        }
+        if ($op.resourceType -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+            $sent = ConvertFrom-VLiteS8Json (@($e3TwoRequests | Where-Object { $_.method -ceq 'PUT' -and $_.path -ceq $command.path })[0].body)
+            $secrets = @($sent.properties.configuration.secrets)
+            Assert ((@($secrets | ForEach-Object { $_.name }) -join ',') -ceq (@($command.body.injectedSecrets) -join ',') -and
+                @($secrets | Where-Object { [string]::IsNullOrEmpty([string]$_.value) }).Count -eq 0) "The planned secret names of $id differ from its PUT"
+        }
+    }
+    $e3KeygenPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'keygen' })
+    $e3KeygenRan = $script:D3Calls[0]
+    Assert ($e3KeygenPlanned.Count -eq 1 -and [array]::IndexOf($e3TwoCommands, $e3KeygenPlanned[0]) -eq 1 -and $e3KeygenPlanned[0].file -ceq $e3KeygenRan.tool -and
+        (@($e3KeygenPlanned[0].arguments | ForEach-Object { $_.Replace('<keygen-dir>', $e3KeygenRan.directory) }) -join '|') -ceq (@($e3KeygenRan.arguments) -join '|')) 'The planned keygen is not the one that ran, right after the token'
+    Assert ((@($e3TwoCommands | Where-Object { $_.purpose -ceq 'arm-token' } | ForEach-Object { $_.phase }) -join ',') -ceq 'run,postflight') 'Phase 2 does not take the S8 token for the run and for postflight'
+    # The scope check: writes only to exact run-owned IDs, reads only within the S8 boundary, az
+    # only on the S8 subscription and run ACR, the pinned tool only for keygen.
+    Assert-VLiteS8CommandScope $e3Two.plan $e3TwoCommands
+    Assert-VLiteS8CommandScope $phase1Plan $e3ImageCommands
+    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }
+    foreach ($case in @(
+        @($e3Two.plan, 'a PUT to the original app', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$($originals[0].id)?api-version=2024-03-01" 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a PUT to the imported ACR', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$registryId`?api-version=2023-07-01" 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a PUT without a body', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' $e3IdPath 'create' $null), 'writes beyond'),
+        @($e3Two.plan, 'a PUT under another API version', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$($identityId.w0)?api-version=2018-11-30" 'create' $e3Body), 'writes beyond'),
+        @($phase1Plan, 'a phase-1 PUT beyond its ACR', (New-VLiteS8ArmCommand 'image' 'x' 'PUT' $e3IdPath 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a DELETE of the reused environment', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' "$environmentId`?api-version=2024-03-01" 'delete'), 'deletes beyond'),
+        @($e3Two.plan, 'a DELETE of an original', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' "$($originals[5].id)?api-version=2024-03-01" 'delete'), 'deletes beyond'),
+        @($e3Two.plan, 'a DELETE with a body', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' $e3IdPath 'delete' $e3Body), 'deletes beyond'),
+        @($e3Two.plan, 'a GET of another group', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "/subscriptions/$subscription/resourceGroups/rg-unrelated/resources?api-version=2021-04-01" 'list'), 'reads beyond'),
+        @($e3Two.plan, 'a GET of another subscription', (New-VLiteS8ArmCommand 'run' 'x' 'GET' '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups?api-version=2021-04-01' 'list'), 'reads beyond'),
+        @($e3Two.plan, 'a GET of an original network', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[5].id)?api-version=2024-03-01" 'projection'), 'reads beyond'),
+        @($e3Two.plan, 'a GET with a body', (New-VLiteS8ArmCommand 'run' 'x' 'GET' $e3IdPath 'absence' $e3Body), 'reads beyond'),
+        @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), 'unknown method'),
+        @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az in another group', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'rg-unrelated', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az showing another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'repository', 'show', '--name', 'vlitemeast26', '--subscription', $subscription) 'acr-show'), 'runs az beyond'),
+        @($e3Two.plan, 'az deleting the group', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('group', 'delete', '--name', 'vlite-ha-test-20261126', '--subscription', $subscription) 'x'), 'runs az beyond'),
+        @($e3Two.plan, 'a token for another subscription', (New-VLiteS8LocalCommand 'run' 'token' 'az' @('account', 'get-access-token', '--subscription', '00000000-0000-0000-0000-000000000000', '--resource', 'https://management.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'arm-token'), 'runs az beyond'),
+        @($e3Two.plan, 'git without a checkout', (New-VLiteS8LocalCommand 'run' 'x' 'git' @('push', 'origin', 'HEAD') 'x'), 'runs git outside a checkout'),
+        @($phase1Plan, 'git pushing from the checkout', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', 'push', 'origin', 'HEAD') 'x'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'git configured to run a program', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<worktree>', '-c', 'core.fsmonitor=calc', 'status', '--porcelain', '--untracked-files=all') 'checkout'), 'runs git beyond the image checkout'),
+        @($e3Two.plan, 'a checkout in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'git' @('-C', '<worktree>', 'rev-parse', 'HEAD') 'checkout'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'a checkout with other settings', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', '-c', 'core.fsmonitor=calc', '-c', 'core.eol=lf', 'worktree', 'add', '--detach', '<worktree>', $phase1Plan.image.candidateSha) 'checkout'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'a worktree move', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', 'worktree', 'move', '<worktree>', '<repository>') 'cleanup'), 'runs git beyond the image checkout'),
+        @($e3Two.plan, 'an image build in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('acr', 'build', '--registry', $e3Two.plan.image.registryId.Substring($e3Two.plan.image.registryId.LastIndexOf('/') + 1), '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($e3Two.plan, 'a PUT to a case variant of an owned ID', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' ($e3IdPath.Substring(0, $e3IdPath.IndexOf('?')).ToUpperInvariant() + $e3IdPath.Substring($e3IdPath.IndexOf('?'))) 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'another program', (New-VLiteS8LocalCommand 'run' 'x' 'curl' @('https://management.azure.com/') 'x'), 'unknown program'),
+        @($phase1Plan, 'the tool in phase 1', (New-VLiteS8LocalCommand 'image' 'x' $e3Two.plan.tools.vliteServer.path @('gateway-keygen') 'keygen'), 'unknown program'),
+        @($e3Two.plan, 'the tool beyond keygen', (New-VLiteS8LocalCommand 'run' 'x' $e3Two.plan.tools.vliteServer.path @('authority', 'init') 'x'), 'more than keygen')
+    )) {
+        $e3Base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3TwoCommands }
+        Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
+    }
+    Refuses { Assert-VLiteS8CommandScope $e3Two.plan (@($e3TwoCommands) + @('GET /')) } 'must be commands'
+    # Plan lists nothing when its list fails the scope check, for both manifest kinds.
+    $e3Scope = ${function:Assert-VLiteS8CommandScope}
+    try {
+        ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands) throw "scope probe: $(@($Commands).Count) commands" }
+        foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
+            $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
+            Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
+                ($e3Refused.reasons -join ';') -cmatch '^scope probe: [1-9][0-9]* commands$') "Plan ($($e3Probe.schema)) listed commands that failed its scope check: $($e3Refused.reasons -join '; ')"
+        }
+    } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
+    # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
+    # failed keygen; without the run ACR it stops at the start check, having only read.
+    foreach ($case in @(
+        @('stale inputs', @{ Inputs = (& { $m = Copy-Doc $e3Manifest; $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $m }) }, @{}, 'createdAt stale/future', 0),
+        @('an existing ledger', @{ LedgerPath = $e3LedgerTwo }, @{}, 'the ledger file already exists; phase 2 never replaces one', 0),
+        @('no baseline', @{ BaselinePath = (Join-Path $scratch 'e3-missing-baseline.json') }, @{}, 'missing baseline file', 0),
+        @('a failed keygen', @{}, @{ exit = 2 }, 'gateway-keygen failed \(exit 2\)', 1),
+        @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1)
+    )) {
+        $arm = New-VLiteS8FakeArm
+        $ledgerPath = Join-Path $scratch ('e3-refused-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $parameters = @{ Inputs = $e3Manifest; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
+            PrivateRoot = $d3Private; KeygenRunner = $d3Runner
+            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10) }
+        foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
+        $script:D3Change = $case[2]
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo @parameters } $case[3]
+        Assert ($script:D3Calls.Count -eq $case[4] -and @($arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+            ($case[0] -ceq 'no run ACR' -or $arm.Requests.Count -eq 0) -and -not (Test-Path -LiteralPath $ledgerPath)) "Phase 2 ($($case[0])) called Azure, wrote or ledgered before refusing"
+        Assert (@(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($($case[0])) left keygen files"
+    }
+    $script:D3Change = @{}
+    Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
