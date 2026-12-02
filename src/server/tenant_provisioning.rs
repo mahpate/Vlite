@@ -37,6 +37,7 @@
 
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
 use super::control_state::{self, Objects, Receipt, Route, Slot, Snapshot};
+use super::failover::api::{DecimalU64, TargetBinding};
 use super::*;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde::Serialize;
@@ -95,6 +96,28 @@ pub(super) enum Payload {
         reason: String,
         data_disposition: DataDisposition,
     },
+    /// DD-009 decision 23(a): one managed transfer (T) of `tenant_id`'s
+    /// writer authority from E to E+1, on exactly `target`, acknowledging
+    /// the loss report `transfer-report` printed. Every field is a binding
+    /// the operation checks against the authority it observes, never
+    /// evidence. Only the CLI accepts it; no HTTPS route does.
+    Transfer {
+        tenant_id: String,
+        target: TargetBinding,
+        acknowledgement: TransferAcknowledgement,
+    },
+}
+
+/// DD-009 decision 23(a): what the operator acknowledged, from one
+/// `transfer-report`: its report ID and the authority epoch and revision
+/// it describes. The controller fills in the journal generations itself;
+/// they are bindings, not knowledge the operator supplies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferAcknowledgement {
+    pub(super) report_id: String,
+    pub(super) expected_epoch: DecimalU64,
+    pub(super) expected_revision: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +170,7 @@ impl Payload {
             Self::SetReaders { .. } => Kind::SetReaders,
             Self::Migrate { .. } => Kind::Migrate,
             Self::Retire { .. } => Kind::Retire,
+            Self::Transfer { .. } => Kind::Transfer,
         }
     }
 
@@ -155,7 +179,8 @@ impl Payload {
             Self::Create { .. } => None,
             Self::SetReaders { tenant_id, .. }
             | Self::Migrate { tenant_id, .. }
-            | Self::Retire { tenant_id, .. } => Some(tenant_id),
+            | Self::Retire { tenant_id, .. }
+            | Self::Transfer { tenant_id, .. } => Some(tenant_id),
         }
     }
 
@@ -176,7 +201,7 @@ impl Payload {
                     },
                 ..
             } => vec![reader_profile, scaling_rule],
-            Self::SetReaders { .. } | Self::Retire { .. } => Vec::new(),
+            Self::SetReaders { .. } | Self::Retire { .. } | Self::Transfer { .. } => Vec::new(),
             Self::Migrate {
                 target_profile,
                 migration_profile,
@@ -237,6 +262,19 @@ impl Payload {
                     reason,
                     ..
                 } => is_hex(expected_receipt, 64) && text(reason) && reason.len() <= 512,
+                // DD-009 decision 23(a): the target's form, and what the
+                // operator acknowledged in the authority's own form (a
+                // 64-hex report ID, a positive epoch, a 32-hex revision).
+                Self::Transfer {
+                    target,
+                    acknowledgement,
+                    ..
+                } => {
+                    target.valid()
+                        && is_hex(&acknowledgement.report_id, 64)
+                        && acknowledgement.expected_epoch != DecimalU64::from(0)
+                        && is_hex(&acknowledgement.expected_revision, 32)
+                }
             };
         if ok {
             Ok(())

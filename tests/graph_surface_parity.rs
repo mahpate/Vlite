@@ -115,7 +115,8 @@ const APPROVED_OPENAPI_EDITS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Short reviewed wording changes on the already-approved KV route additions.
+/// Short reviewed edits of already-approved additions: wording on the KV
+/// route additions, and the DD-009 transfer operation kind.
 const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         "none is memory-only. Indeterminate outcomes must not be blindly retried.",
@@ -128,6 +129,15 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         "after is exclusive. One owner guard",
         "after is exclusive. Query strings use form decoding: + is a space and literal plus must be encoded as %2B. One owner guard",
+    ),
+    // DD-009 decision 23(a) (coordinator, 2026-12-02, under the user's
+    // delegation): the list and status routes return `transfer` operations,
+    // which only the `tenant-deployment transfer` CLI verb accepts, so the
+    // served operation-kind enum names the kind. The schema is itself an
+    // approved addition, so its reviewed edit is recorded here.
+    (
+        r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire"]}"##,
+        r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire","transfer"]}"##,
     ),
 ];
 

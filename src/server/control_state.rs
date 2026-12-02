@@ -142,6 +142,9 @@ fn delivery_id(id: &str) -> bool {
 }
 
 /// A provisioning operation's kind (design-tenant-provisioning §3.3).
+/// DD-009 decision 23(a): `Transfer` moves a managed tenant's writer
+/// authority from E to E+1 (one T), through `tenant-deployment
+/// transfer-report|transfer|work` only; no HTTPS route accepts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -150,6 +153,7 @@ pub(super) enum OperationKind {
     SetReaders,
     Migrate,
     Retire,
+    Transfer,
 }
 
 /// The per-tenant operation slot. `generation` is the slot's own counter:
@@ -1289,8 +1293,9 @@ impl Snapshot {
 
     /// Reserves the tenant's slot for `operation_id`. Refused while another
     /// operation holds it or a legacy migration of the tenant is active; a
-    /// `create` needs an unrouted tenant, every other kind a routed one. A
-    /// withdrawn operation never reserves (EPIC-005).
+    /// `create` needs an unrouted tenant, a `transfer` (DD-009 decision
+    /// 23(a)) either, every other kind a routed one. A withdrawn operation
+    /// never reserves (EPIC-005).
     pub(super) fn reserve(
         &self,
         tenant: &str,
@@ -1325,7 +1330,9 @@ impl Snapshot {
             ));
         }
         let route = self.record_for(tenant);
-        if (kind == OperationKind::Create) != route.is_none() {
+        // A transfer moves a never-activated tenant (the bootstrap) as well
+        // as a routed one.
+        if kind != OperationKind::Transfer && (kind == OperationKind::Create) != route.is_none() {
             return Err(lifecycle_error(
                 "lifecycle_transition_unavailable",
                 "the tenant's routing state does not allow this operation",
@@ -3790,6 +3797,122 @@ mod tests {
             .unwrap();
         let (read, _) = objects.read().unwrap();
         assert!(read.record_for(T1).is_none() && read.slot_held(T1));
+    }
+
+    /// DD-009 decision 23(a): a `transfer` reserves its tenant's slot
+    /// whether or not the tenant is routed. The bootstrap transfer moves a
+    /// tenant that was never activated; a later one moves a routed tenant.
+    /// Like every kind, the slot records the route the transfer found, and
+    /// the published state parses back. Like every kind, a held slot (the
+    /// transfer's own included), the operation's own released slot and a
+    /// withdrawal refuse it and change nothing. The other kinds keep their
+    /// routing rule.
+    #[test]
+    fn dd009_a_transfer_reserves_a_routed_or_unrouted_tenant() {
+        let w = world();
+        let (op, other, digest) = ("1".repeat(32), "9".repeat(32), "2".repeat(64));
+        let t2 = Route::dedicated_for_test(T2, 1);
+        let start = w.import().with_directory(vec![t2.clone()]);
+        for (tenant, route) in [(T1, None), (T2, Some(route_digest(&t2)))] {
+            let next = start
+                .reserve(tenant, &op, OperationKind::Transfer, &digest)
+                .unwrap_or_else(|error| panic!("{tenant}: refused {}", error.code));
+            let entry = next.lifecycle(tenant).unwrap().clone();
+            assert_eq!(entry.generation, 1, "{tenant}");
+            assert_eq!(
+                entry.slot,
+                Slot::Reserved {
+                    operation_id: op.clone(),
+                    kind: OperationKind::Transfer,
+                    request_digest: digest.clone(),
+                    expected_route: route,
+                    cancellation_requested: false,
+                    receipt: None,
+                },
+                "{tenant}"
+            );
+            assert_eq!(next.record_for(T2), Some(&t2), "{tenant}: routes unchanged");
+            let objects = Objects::new(Arc::new(Memory::default()), NAME);
+            objects.create(next, 1).unwrap();
+            let (read, _) = objects.read().unwrap();
+            assert_eq!(read.lifecycle(tenant), Some(&entry), "{tenant}");
+        }
+        let held = start
+            .reserve(T1, &op, OperationKind::Transfer, &digest)
+            .unwrap();
+        let mut released = held.clone();
+        released.lifecycle[0].slot = Slot::Released {
+            operation_id: op.clone(),
+            terminal_digest: "3".repeat(64),
+        };
+        let withdrawn = start.withdraw(T1, &other).unwrap();
+        for (name, snapshot, operation, code) in [
+            ("held by another", &held, &other, "lifecycle_reserved"),
+            ("held by itself", &held, &op, "lifecycle_reserved"),
+            (
+                "its own released slot",
+                &released,
+                &op,
+                "operation_terminal",
+            ),
+            ("withdrawn", &withdrawn, &other, "operation_terminal"),
+        ] {
+            let error = snapshot
+                .reserve(T1, operation, OperationKind::Transfer, &digest)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: reserved"));
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::CONFLICT, code),
+                "{name}"
+            );
+        }
+        // The next transfer after a release reserves the next generation.
+        let next = released
+            .reserve(T1, &other, OperationKind::Transfer, &digest)
+            .unwrap();
+        assert_eq!(next.lifecycle(T1).unwrap().generation, 2);
+        for (kind, tenant) in [
+            (OperationKind::Create, T2),
+            (OperationKind::SetReaders, T1),
+            (OperationKind::Migrate, T1),
+            (OperationKind::Retire, T1),
+        ] {
+            let error = start
+                .reserve(tenant, &op, kind, &digest)
+                .err()
+                .unwrap_or_else(|| panic!("{kind:?} on {tenant}: reserved"));
+            assert_eq!(error.code, "lifecycle_transition_unavailable", "{kind:?}");
+        }
+    }
+
+    /// DD-009 decision 23(a), REG-008: the served OpenAPI names exactly the
+    /// operation kinds, in declaration order, so the list and status routes
+    /// describe every operation they can return. `wire` is exhaustive: a
+    /// new kind does not compile until it is named here and in `KINDS`.
+    #[test]
+    fn dd009_the_served_operation_kinds_are_exactly_the_kinds() {
+        const KINDS: [OperationKind; 5] = [
+            OperationKind::Create,
+            OperationKind::SetReaders,
+            OperationKind::Migrate,
+            OperationKind::Retire,
+            OperationKind::Transfer,
+        ];
+        let wire = |kind: OperationKind| match kind {
+            OperationKind::Create => "create",
+            OperationKind::SetReaders => "set_readers",
+            OperationKind::Migrate => "migrate",
+            OperationKind::Retire => "retire",
+            OperationKind::Transfer => "transfer",
+        };
+        for kind in KINDS {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(wire(kind)));
+        }
+        let openapi: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+        let served = &openapi["components"]["schemas"]["TenantDeploymentOperation"]["properties"]["kind"]
+            ["enum"];
+        assert_eq!(*served, json!(KINDS.map(wire)));
     }
 
     const PROFILE: WriterProfile = WriterProfile::DisposableV1;
