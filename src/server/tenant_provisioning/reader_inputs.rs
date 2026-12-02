@@ -28,6 +28,7 @@ use crate::server::cloud_backup::{self, AuthMode};
 use crate::server::control_state::{ReadRouting, Source};
 use crate::server::gateway_trust;
 use crate::server::principal_envelope::{Policy, Verifier};
+use crate::server::reader_apply::EnrollmentTarget;
 use crate::server::unique_json::UniqueJson;
 
 pub(super) const PROFILE_SCHEMA: &str = "vlite.reader-profile/1";
@@ -197,6 +198,16 @@ pub(super) fn resolve(
     writer_apps: &[String],
     archive: Option<&Archive>,
     approval: Option<&Approval>,
+) -> Result<Resolved, ApiError> {
+    resolve_profile(loaded, writer_apps, archive, approval, false)
+}
+
+fn resolve_profile(
+    loaded: &Loaded,
+    writer_apps: &[String],
+    archive: Option<&Archive>,
+    approval: Option<&Approval>,
+    dd009: bool,
 ) -> Result<Resolved, ApiError> {
     let Payload::SetReaders {
         tenant_id,
@@ -374,7 +385,7 @@ pub(super) fn resolve(
     let body = &bodies[&doc.reader_app_id];
     let process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
-    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound)?;
+    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, dd009)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -443,6 +454,23 @@ pub(super) fn resolve(
         identity,
         secrets,
     })
+}
+
+/// DD-009's explicitly selected managed-profile boundary. The caller must
+/// select this from trusted tenant state, never from optional retained content.
+///
+/// CR-S4-1: the lifecycle/admin owner must persist the new-tenant opt-in and
+/// dispatch here before adapter construction or claims; ordinary `resolve`
+/// cannot authorize DD-009. No such trusted discriminator exists in `Archive`.
+/// Until that integration and CR-S4-2 are implemented, this returns no resolved
+/// DD-009 input, even for a structurally valid approved target.
+pub(super) fn resolve_dd009(
+    loaded: &Loaded,
+    writer_apps: &[String],
+    archive: Option<&Archive>,
+    approval: Option<&Approval>,
+) -> Result<Resolved, ApiError> {
+    resolve_profile(loaded, writer_apps, archive, approval, true)
 }
 
 /// Each projection's prepared [SecretFile]: the retained file it delivers,
@@ -934,6 +962,43 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
     })
 }
 
+/// DD-009 generation never silently emits the legacy config without a target.
+/// CR-S4-1 also requires the trusted profile selection to dispatch here.
+pub(super) fn generate_dd009(
+    _spec: &Spec,
+    target: Option<&EnrollmentTarget>,
+) -> Result<Generated, ApiError> {
+    require_enrollment(target)?;
+    Err(enrollment_unproven())
+}
+
+fn require_enrollment(target: Option<&EnrollmentTarget>) -> Result<&EnrollmentTarget, ApiError> {
+    let target = target.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "reader_enrollment_required",
+            "the DD-009 reader profile requires an explicitly versioned strict enrollment target",
+        )
+    })?;
+    if target.schema != EnrollmentTarget::SCHEMA {
+        return Err(profile_invalid(
+            "the strict reader enrollment schema version is unsupported",
+        ));
+    }
+    Ok(target)
+}
+
+fn enrollment_unproven() -> ApiError {
+    // CR-S4-2: expose the core EnrollmentTarget validation as a pure,
+    // server-visible method over exact target bytes. Its current private
+    // validate(Path) performs filesystem I/O, which this resolver cannot do.
+    // Do not duplicate its semantic rules or treat deserialization as proof.
+    conflict(
+        "reader_enrollment_unproven",
+        "strict reader enrollment validation is not available to retained profile resolution",
+    )
+}
+
 /// `repo@sha256:<64 hex>`, the repository without whitespace or controls.
 fn pinned(image: &str) -> bool {
     image.split_once("@sha256:").is_some_and(|(repo, digest)| {
@@ -991,6 +1056,8 @@ struct ApplyFile {
     poll_interval_ms: u64,
     #[serde(default)]
     isolated_pins: bool,
+    #[serde(default)]
+    enrollment_target: Option<EnrollmentTarget>,
 }
 
 /// `gateway_trust::TrustFile`, with paths as POSIX text.
@@ -1251,6 +1318,7 @@ fn files(
     process: &Process,
     archive: &Archive,
     bound: &ProjectionTarget,
+    dd009: bool,
 ) -> Result<(Vec<ProjectedFile>, String, u64), ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
@@ -1290,6 +1358,13 @@ fn files(
     if apply.shared_key_file.is_some() {
         return Err(unresolved("a shared key file is not a reader input"));
     }
+    if dd009 {
+        require_enrollment(apply.enrollment_target.as_ref())?;
+    } else if apply.enrollment_target.is_some() {
+        return Err(profile_invalid(
+            "strict enrollment requires the explicitly selected DD-009 profile boundary",
+        ));
+    }
     if !apply.isolated_pins {
         return Err(role_unsafe(
             "a reader must pin sets with isolated pins, never set record writes",
@@ -1324,6 +1399,20 @@ fn files(
         ));
     }
     let client_id = files.target(&apply.target_file, archive_at(archive), archive_mismatch)?;
+    if dd009 {
+        let target = require_enrollment(apply.enrollment_target.as_ref())?;
+        let content = files.take(&apply.target_file, FileKind::StorageTarget)?;
+        let bytes = serde_json::to_vec(content)
+            .map_err(|_| profile_invalid("the reader archive target is invalid"))?;
+        if target.archive_target_sha256 != sha256_hex(&bytes)
+            || target.authority_prefix != archive.prefix
+        {
+            return Err(profile_invalid(
+                "the strict enrollment target does not bind the exact reader archive target",
+            ));
+        }
+        return Err(enrollment_unproven());
+    }
 
     let trust: TrustDoc = typed(files.take(&process.trust_file, FileKind::GatewayTrust)?)?;
     if trust.control_state.is_some() {
@@ -2040,10 +2129,211 @@ mod tests {
                 Some(&self.approval()),
             )
         }
+
+        fn run_dd009(&self) -> Result<Resolved, ApiError> {
+            resolve_dd009(
+                &self.loaded(),
+                &self.writers,
+                self.archive.as_ref(),
+                Some(&self.approval()),
+            )
+        }
     }
 
     fn base() -> Case {
         Case::new(&profile(), &scaling())
+    }
+
+    #[test]
+    fn strict_profile_omission_is_not_a_legacy_downgrade() {
+        let legacy = base();
+        assert!(
+            legacy.run().is_ok(),
+            "ordinary legacy profiles must remain valid"
+        );
+        let result = resolve_dd009(
+            &legacy.loaded(),
+            &legacy.writers,
+            legacy.archive.as_ref(),
+            Some(&legacy.approval()),
+        );
+        assert!(
+            result.is_err(),
+            "DD-009 profile omission resolved as legacy before adapter/claim"
+        );
+        refused(result, "reader_enrollment_required");
+
+        for value in [Value::Null, json!(false), json!("legacy"), json!({})] {
+            let mut doc = profile();
+            doc["files"][0]["content"]["enrollment_target"] = value.clone();
+            let code = if value.is_null() {
+                "reader_enrollment_required"
+            } else {
+                "reader_profile_invalid"
+            };
+            refused(Case::new(&doc, &scaling()).run_dd009(), code);
+        }
+
+        let strict = strict_profile();
+        let approved = Case::new(&strict, &scaling());
+        refused(approved.run_dd009(), "reader_enrollment_unproven");
+        refused(approved.run(), "reader_profile_invalid");
+        let original_approval = approved.approval();
+        for edit in [
+            |doc: &mut Value| {
+                doc["files"][0]["content"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("enrollment_target");
+            },
+            |doc: &mut Value| {
+                doc["files"][0]["content"]["enrollment_target"]["receipt_sha256"] =
+                    json!("3".repeat(64));
+            },
+            |doc: &mut Value| {
+                doc["files"][0]["content"]["enrollment_target"]["selected_head"]["sequence"] =
+                    json!(5);
+            },
+        ] {
+            let mut tampered = strict.clone();
+            edit(&mut tampered);
+            let changed = Case::new(&tampered, &scaling());
+            assert_ne!(
+                original_approval.reader_profile,
+                changed.approval().reader_profile
+            );
+            assert_ne!(original_approval.delivery, changed.approval().delivery);
+            refused(
+                resolve_dd009(
+                    &changed.loaded(),
+                    &changed.writers,
+                    changed.archive.as_ref(),
+                    Some(&original_approval),
+                ),
+                "reader_profile_unapproved",
+            );
+            let mut corrupt = approved.loaded();
+            corrupt.contents.insert(
+                original_approval.reader_profile.clone(),
+                changed.profile.clone(),
+            );
+            refused(
+                resolve_dd009(
+                    &corrupt,
+                    &approved.writers,
+                    approved.archive.as_ref(),
+                    Some(&original_approval),
+                ),
+                "operation_input_unavailable",
+            );
+        }
+
+        let mut encrypted = strict;
+        encrypted["resources"][1]["body"]["properties"]["template"]["containers"][0]["args"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("--encryption-key-file"), json!("/run/vlite/key")]);
+        refused(
+            Case::new(&encrypted, &scaling()).run_dd009(),
+            "reader_role_unsafe",
+        );
+    }
+
+    fn strict_profile() -> Value {
+        let mut doc = profile();
+        let target_bytes = serde_json::to_vec(&doc["files"][2]["content"]).unwrap();
+        let set_id = cloud_backup::new_set_id(1_000).unwrap();
+        let manifest = "a".repeat(64);
+        let target = json!({
+            "schema": EnrollmentTarget::SCHEMA,
+            "archive_target_sha256": sha(&target_bytes),
+            "authority_prefix": "tenants/t1/",
+            "installation_id": "installation-t1",
+            "scope_id": "scope-t1",
+            "lineage": "b".repeat(16),
+            "epoch": 2,
+            "writer_id": "c".repeat(32),
+            "claim_revision": "d".repeat(32),
+            "startup_attempt_nonce": "e".repeat(64),
+            "receipt_sha256": "f".repeat(64),
+            "source_revision": "1".repeat(32),
+            "source_etag": "\"receipt-etag\"",
+            "baseline_set_id": set_id,
+            "baseline_manifest_sha256": manifest,
+            "selected_head": {
+                "epoch": 2,
+                "set_id": set_id,
+                "manifest_sha256": manifest,
+                "index_sha256": null,
+                "sequence": 4,
+                "chain_sha256": "2".repeat(64)
+            },
+            "memory_binding_generation": 0
+        });
+        serde_json::from_value::<EnrollmentTarget>(target.clone()).unwrap();
+        doc["files"][0]["content"]["enrollment_target"] = target;
+        doc
+    }
+
+    #[test]
+    fn dd009_target_uses_core_schema_and_stays_closed_without_shared_validation() {
+        let original = strict_profile();
+        for (field, value) in [
+            ("schema", json!("vlite.reader-enrollment/0")),
+            ("archive_target_sha256", json!("0".repeat(64))),
+            ("authority_prefix", json!("another/tenant/")),
+            ("unexpected", json!(SENTINEL)),
+            ("epoch", json!("not-an-epoch")),
+        ] {
+            let mut doc = original.clone();
+            doc["files"][0]["content"]["enrollment_target"][field] = value;
+            refused(
+                Case::new(&doc, &scaling()).run_dd009(),
+                "reader_profile_invalid",
+            );
+        }
+        let keys: Vec<String> = original["files"][0]["content"]["enrollment_target"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for key in keys {
+            let mut doc = original.clone();
+            doc["files"][0]["content"]["enrollment_target"]
+                .as_object_mut()
+                .unwrap()
+                .remove(&key);
+            assert!(Case::new(&doc, &scaling()).run_dd009().is_err(), "{key}");
+        }
+        let mut doc = original;
+        doc["files"][0]["content"]["enrollment_target"]["selected_head"]["unexpected"] =
+            json!(SENTINEL);
+        refused(
+            Case::new(&doc, &scaling()).run_dd009(),
+            "reader_profile_invalid",
+        );
+    }
+
+    #[test]
+    fn dd009_generation_cannot_emit_a_legacy_profile_or_unvalidated_target() {
+        let spec = spec(1);
+        assert_eq!(
+            generate_dd009(&spec, None).unwrap_err().code,
+            "reader_enrollment_required"
+        );
+        let target: EnrollmentTarget = serde_json::from_value(
+            strict_profile()["files"][0]["content"]["enrollment_target"].clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            generate_dd009(&spec, Some(&target)).unwrap_err().code,
+            "reader_enrollment_unproven"
+        );
+        assert!(
+            generate(&spec).is_ok(),
+            "legacy generation must remain valid"
+        );
     }
 
     fn with(edit: impl FnOnce(&mut Value)) -> Result<Resolved, ApiError> {

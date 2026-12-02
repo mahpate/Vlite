@@ -22,6 +22,8 @@ use crate::Database;
 
 mod follower;
 pub(in crate::server) use follower::pin_reason;
+#[allow(unused_imports)] // Named API for sibling handoff producers.
+pub use follower::{EnrollmentHead, EnrollmentTarget};
 pub use follower::{ReaderApply, ReaderApplyConfig};
 
 /// The local monotonic time source a reader ages its confirmations with.
@@ -357,12 +359,457 @@ pub(in crate::server) mod tests {
             staleness_bound_ms: 30_000,
             poll_interval_ms: 10_000,
             isolated_pins: false,
+            enrollment_target: None,
         }
     }
 
     fn enroll(env: &Env) -> ReaderApply {
         ReaderApply::enroll_with(env.sets.clone(), config(env), "replica", 1_000)
             .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+    }
+
+    fn strict_config(env: &Env) -> ReaderApplyConfig {
+        let mut config = config(env);
+        config.isolated_pins = true;
+        let target = serde_json::json!({
+            "account": "archive", "container": "data", "coordination_container": "coordination",
+            "prefix": "vlite/prod/"
+        });
+        let bytes = serde_json::to_vec(&target).unwrap();
+        std::fs::write(&config.target_file, &bytes).unwrap();
+        let observed = env.sets.read_authority().unwrap().unwrap();
+        let head = observed.record.head.as_ref().unwrap();
+        config.enrollment_target = Some(
+            serde_json::from_value(serde_json::json!({
+                "schema": "vlite.reader-enrollment/1",
+                "archive_target_sha256": cloud::sha_hex(&bytes),
+                "authority_prefix": "vlite/prod/",
+                "installation_id": observed.record.installation_id,
+                "scope_id": observed.record.scope_id,
+                "lineage": observed.record.lineage,
+                "epoch": observed.record.epoch,
+                "writer_id": observed.record.writer_id,
+                "claim_revision": "a".repeat(32),
+                "startup_attempt_nonce": "b".repeat(64),
+                "receipt_sha256": "c".repeat(64),
+                "source_revision": observed.record.revision,
+                "source_etag": observed.etag,
+                "baseline_set_id": head.set_id,
+                "baseline_manifest_sha256": head.manifest_sha256,
+                "selected_head": head,
+                "memory_binding_generation": 0
+            }))
+            .unwrap(),
+        );
+        config
+    }
+
+    fn strict_attempt(
+        env: &Env,
+        config: ReaderApplyConfig,
+    ) -> Result<ReaderApply, super::ApiError> {
+        ReaderApply::enroll_clocked(
+            env.sets.clone(),
+            config,
+            "strict-replica",
+            1_000,
+            super::Clock::Manual(Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000))),
+        )
+    }
+
+    fn strict_successor(env: &Env, authority: &crate::server::authority::AuthorityStore) {
+        let current = authority.read().unwrap();
+        let old = env
+            .sets
+            .open_archive_ha_at(current.record.head.as_ref().unwrap())
+            .unwrap();
+        let prepared = authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        let (claim, _) = authority.claim(&prepared, 2_000).unwrap();
+        let mut manifest = old.manifest;
+        let uploads: Vec<_> = manifest
+            .manifest
+            .objects
+            .iter()
+            .map(|entry| {
+                cloud::Upload::bytes(
+                    if entry.role == cloud::ROLE_DATABASE {
+                        cloud::ROLE_DATABASE
+                    } else {
+                        cloud::ROLE_BUNDLE
+                    },
+                    env.data
+                        .raw(&format!(
+                            "vlite/prod/sets/{}/objects/{}",
+                            manifest.manifest.set_id, entry.sha256
+                        ))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        manifest.manifest.set_id = cloud::new_set_id(2_000).unwrap();
+        manifest.authority.writer_id = claim.writer_id.clone();
+        manifest.authority.epoch = claim.epoch;
+        env.sets
+            .publish_ha(
+                authority,
+                &claim,
+                &manifest,
+                &uploads,
+                2_000,
+                &cloud::fake::open,
+            )
+            .unwrap();
+        crate::server::cloud_recovery::tests::checkpoint_ha(env, authority, &claim, 5..=8);
+    }
+
+    #[test]
+    fn strict_enroll_missing_authority_never_uses_published_legacy() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        env.meta.remove("vlite/prod/authority.json");
+        assert!(
+            strict_attempt(&env, config).is_err(),
+            "strict enrollment accepted missing authority"
+        );
+    }
+
+    #[test]
+    fn strict_enroll_base_is_never_an_initial_confirmation() {
+        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        let current = authority.read().unwrap();
+        authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        assert!(
+            strict_attempt(&env, config).is_err(),
+            "strict enrollment confirmed a recovering base"
+        );
+    }
+
+    #[test]
+    fn strict_enroll_rejects_receipt_identity_substitution() {
+        for field in ["installation_id", "scope_id", "lineage", "writer_id"] {
+            let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let config = strict_config(&env);
+            let mut current = serde_json::to_value(authority.read().unwrap().record).unwrap();
+            current[field] = serde_json::json!(match field {
+                "lineage" => "f".repeat(16),
+                "writer_id" => "f".repeat(32),
+                _ => "substituted".into(),
+            });
+            env.meta.set_raw(
+                "vlite/prod/authority.json",
+                &serde_json::to_vec(&current).unwrap(),
+            );
+            assert!(
+                strict_attempt(&env, config).is_err(),
+                "strict enrollment accepted a substituted {field}"
+            );
+        }
+        for field in ["archive_target_sha256", "chain_sha256"] {
+            let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let mut config = strict_config(&env);
+            let target = config.enrollment_target.as_mut().unwrap();
+            if field == "chain_sha256" {
+                target.selected_head.chain_sha256 = "f".repeat(64);
+            } else {
+                target.archive_target_sha256 = "f".repeat(64);
+            }
+            assert!(
+                strict_attempt(&env, config).is_err(),
+                "strict enrollment accepted substituted {field}"
+            );
+        }
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        let valid = serde_json::to_value(config.enrollment_target.unwrap()).unwrap();
+        let sentinel = slot(&env, "reader-a");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, b"old verified slot").unwrap();
+        let pin = env
+            .sets
+            .pin_reader(&env.set_id, &super::pin_reason("strict-replica"), 1)
+            .unwrap();
+        for (field, value) in [
+            ("schema", serde_json::json!("vlite.reader-enrollment/2")),
+            ("epoch", serde_json::json!(0)),
+            ("startup_attempt_nonce", serde_json::json!("not-a-nonce")),
+            ("receipt_sha256", serde_json::json!("not-a-digest")),
+            ("claim_revision", serde_json::json!("not-a-revision")),
+            ("memory_binding_generation", serde_json::json!(1_u64 << 53)),
+        ] {
+            let mut projected = valid.clone();
+            projected[field] = value;
+            let mut config = strict_config(&env);
+            config.enrollment_target = Some(serde_json::from_value(projected).unwrap());
+            assert!(
+                strict_attempt(&env, config).is_err(),
+                "invalid strict field accepted: {field}"
+            );
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"old verified slot");
+            assert!(
+                env.sets
+                    .reader_pins()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, existing)| existing.id == pin.id)
+            );
+        }
+        let mut unknown = valid.clone();
+        unknown["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<super::EnrollmentTarget>(unknown).is_err());
+        let mut unknown_head = valid.clone();
+        unknown_head["selected_head"]["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<super::EnrollmentTarget>(unknown_head).is_err());
+        for field in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<super::EnrollmentTarget>(missing).is_err(),
+                "strict target accepted missing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_enroll_ignores_newest_published_orphan() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        extra_set(&env, true, SetState::Published);
+        env.meta.fault(Op::List, "sets/", Fault::Refuse, 0, 100);
+        let result = strict_attempt(&env, config);
+        assert!(
+            result.is_ok(),
+            "strict enrollment consulted listing instead of exact head"
+        );
+        assert_eq!(result.unwrap().progress().applied().0, 4);
+    }
+
+    #[test]
+    fn strict_enroll_refuses_previous_epoch_and_corrupt_head_material() {
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        for corrupt in [false, true] {
+            let (env, authority, claim) = setup_ha();
+            checkpoint_ha(&env, &authority, &claim, 5..=6);
+            let config = strict_config(&env);
+            let current = authority.read().unwrap();
+            if corrupt {
+                let head = current.record.head.unwrap();
+                env.data.set_raw(
+                    &format!(
+                        "vlite/prod/sets/{}/objects/{}",
+                        head.set_id,
+                        head.index_sha256.unwrap()
+                    ),
+                    b"corrupt",
+                );
+            } else {
+                let mut record = current.record;
+                record.epoch += 1;
+                record.head.as_mut().unwrap().epoch += 1;
+                env.meta.set_raw(
+                    "vlite/prod/authority.json",
+                    &serde_json::to_vec(&record).unwrap(),
+                );
+            }
+            let sentinel = slot(&env, "reader-a");
+            std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+            std::fs::write(&sentinel, b"preserve until validated").unwrap();
+            assert!(strict_attempt(&env, config).is_err());
+            assert_eq!(
+                std::fs::read(&sentinel).ok().as_deref(),
+                Some(b"preserve until validated".as_slice()),
+                "invalid strict head destroyed old slots"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_enroll_transfer_during_fetch_never_stamps_successor() {
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, _) = setup_ha();
+        let config = strict_config(&env);
+        let current = authority.read().unwrap();
+        let archive = env
+            .sets
+            .open_archive_ha_at(current.record.head.as_ref().unwrap())
+            .unwrap();
+        let payload = archive
+            .manifest
+            .manifest
+            .objects
+            .iter()
+            .find(|entry| entry.role == cloud::ROLE_DATABASE)
+            .unwrap()
+            .sha256
+            .clone();
+        env.data.hook(Op::Get, &payload, move || {
+            authority
+                .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                .unwrap();
+        });
+        assert!(
+            strict_attempt(&env, config).is_err(),
+            "strict enrollment published after transfer during fetch"
+        );
+
+        let (env, authority, claim) = setup_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let current = authority.read().unwrap();
+        let archive = env
+            .sets
+            .open_archive_ha_at(current.record.head.as_ref().unwrap())
+            .unwrap();
+        let segment = archive
+            .checkpoints()
+            .last()
+            .unwrap()
+            .checkpoint
+            .segment_sha256
+            .clone();
+        env.data.hook(Op::Get, &segment, move || {
+            authority
+                .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                .unwrap();
+        });
+        assert_eq!(apply.step(&service, 2_000), Step::Failed);
+        assert_eq!(
+            apply.progress().observation(),
+            before,
+            "follow race refreshed the old observation"
+        );
+        let database = Database::open_read_only(slot(&env, "reader-a")).unwrap();
+        assert!(
+            database.get(6).unwrap().is_none(),
+            "follow race exposed unconfirmed bytes"
+        );
+        database.close().unwrap();
+
+        let (env, authority, _) = setup_ha();
+        let config = strict_config(&env);
+        let current = authority.read().unwrap();
+        let archive = env
+            .sets
+            .open_archive_ha_at(current.record.head.as_ref().unwrap())
+            .unwrap();
+        let payload = archive
+            .manifest
+            .manifest
+            .objects
+            .iter()
+            .find(|entry| entry.role == cloud::ROLE_DATABASE)
+            .unwrap()
+            .sha256
+            .clone();
+        env.data.hook(Op::Get, &payload, move || {
+            authority.barrier().unwrap();
+        });
+        assert!(
+            strict_attempt(&env, config).is_ok(),
+            "barrier-only ETag movement rejected valid bytes"
+        );
+    }
+
+    #[test]
+    fn strict_enroll_allows_verified_same_baseline_progress_not_reset() {
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let config = strict_config(&env);
+        let receipt = config.enrollment_target.clone();
+        checkpoint_ha(&env, &authority, &claim, 7..=8);
+        let clock = Progress::manual_clock(1_000);
+        let slow = clock.clone();
+        env.data.hook(Op::Get, "", move || {
+            slow.set(std::time::Duration::from_millis(32_000))
+        });
+        let result =
+            ReaderApply::enroll_clocked(env.sets.clone(), config, "strict-replica", 1_000, clock);
+        assert!(
+            result.is_err(),
+            "strict enrollment reported success after consuming freshness bound"
+        );
+        let mut current_config = strict_config(&env);
+        current_config.enrollment_target = receipt;
+        let apply = strict_attempt(&env, current_config).unwrap();
+        assert_eq!(apply.progress().applied().0, 8);
+        assert_eq!(
+            apply.progress().observation().unwrap().anchor,
+            std::time::Duration::from_millis(1_000)
+        );
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        checkpoint_ha(&env, &authority, &claim, 9..=10);
+        let clock = apply.progress().clock.clone();
+        env.data.hook(Op::Get, "", move || {
+            clock.set(std::time::Duration::from_millis(5_000))
+        });
+        apply.progress().set_clock_ms(2_000);
+        assert_eq!(apply.step(&service, 5_000), Step::Swapped);
+        assert_eq!(
+            apply.progress().observation().unwrap().anchor,
+            std::time::Duration::from_millis(2_000)
+        );
+        assert_eq!(apply.progress().applied().0, 10);
+    }
+
+    #[test]
+    fn strict_follow_recovering_keeps_old_anchor_then_requires_new_head_reseed() {
+        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation();
+        let current = authority.read().unwrap();
+        authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        apply.progress().set_clock_ms(20_000);
+        assert_eq!(
+            apply.step(&service, 20_000),
+            Step::Retry,
+            "Recovering is not a confirmation"
+        );
+        assert_eq!(apply.progress().observation(), before);
+        let mut successor = current.record;
+        successor.epoch += 1;
+        successor.head.as_mut().unwrap().epoch += 1;
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&successor).unwrap(),
+        );
+        assert_eq!(apply.step(&service, 21_000), Step::Failed);
+        assert_eq!(apply.progress().observation(), before);
+    }
+
+    #[test]
+    fn strict_replacement_serves_new_head_data_not_predecessor_slots() {
+        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let old_config = strict_config(&env);
+        let old = strict_attempt(&env, strict_config(&env)).unwrap();
+        old.stop();
+        let previous = std::fs::read(slot(&env, "reader-a")).unwrap();
+        strict_successor(&env, &authority);
+        assert!(
+            strict_attempt(&env, old_config).is_err(),
+            "replacement recycled predecessor enrollment target"
+        );
+        assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), previous);
+        let replacement = strict_attempt(&env, strict_config(&env)).unwrap();
+        assert_eq!(replacement.progress().applied().0, 8);
+        assert_eq!(
+            replacement.progress().epoch(),
+            Some(authority.read().unwrap().record.epoch)
+        );
+        for name in ["reader-a", "reader-b"] {
+            let database = Database::open_read_only(slot(&env, name)).unwrap();
+            assert_eq!(database.get(8).unwrap().unwrap().payload, b"p8");
+            database.close().unwrap();
+        }
     }
 
     fn slot(env: &Env, name: &str) -> std::path::PathBuf {
