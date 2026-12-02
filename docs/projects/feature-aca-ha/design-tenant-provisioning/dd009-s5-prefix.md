@@ -262,3 +262,162 @@
   | M-G2f | Write-enabled transfers: `State::Held => {}` replaced by `State::Held \| State::WriteEnabled => {}` | 169 passed, 1 failed | `only_the_holder_at_its_current_fence_may_transfer_while_it_holds` |
 
 - **What this does not do.** It does not take or release the guard, claim a fence or decide who holds the global lifecycle slot (the integrator's port; see the change requests). `Operations::holds` is a check-then-write admission (F3 slice 4): an actuator superseded after the check is not revoked, so the transfer stays protected by the authority CAS on the version read before, and by the reservation and hold barriers. The composed "pause at the transfer boundary" test, with foreign manual, automatic and other-operation transfers attempted while the holder's CAS is in flight, is in the coordinator slice below.
+
+## G1/T1 (shortcut part): a managed DD-009 target never takes the manual or automatic shortcut
+
+- **Finding (gap report G1).** Manual `failover report|execute` (`run` -> `build_report` -> `execute`) and the automatic supervisor (`tick` -> `promote`: guard, external fence, report, `execute`, promotion) reach T without steps 1-4: no lifecycle ownership, no phase-two reservation or barrier, no independent proofs. Their only DD-009 protection was `Guards::check_transfer`, which passes when the guard is absent or released, so a managed target between lifecycle operations was open to both shortcuts.
+- **Decision.** Whether a target is managed is the integrator's decision, made through a port: `TargetProfiles::profile(&AuthorityStore) -> Result<Profile, ProfileUnavailable>`, where `Profile` is `Legacy` or `Managed` and the argument is the exact target (the coordination store and prefix of the authority record the shortcut would transfer). Both shortcuts start with `admit_shortcut`, which returns a typed `Admitted` only for a positive `Legacy` answer. `Managed` refuses `failover_managed_target`, and an unavailable profile refuses `failover_profile_unavailable`, so uncertainty never admits. The refusal comes before the shortcut reads or writes the target, fences or promotes. The transfer primitive is now `transfer(&Admitted, &LossReport, &FailoverAck)`, so no production path reaches the authority CAS of a target it did not classify. The manual command classifies once, before its report; the supervisor classifies once per tick, before its policy read, holds (`Tick::Held(code)`) and restarts its failure count like any other hold, and carries that tick's admission into `promote`. The profile of a target is fixed at creation (DD-009 has no in-place conversion), so one classification per command or tick suffices.
+  - **Production classifier.** `failover_command` and `auto_command` pass `NoManagedTargets`, which answers `Legacy` for every target: the shortcuts' behaviour before DD-009, unchanged for every target today. Change request CR-S5-1 asks the integrator to replace it with a positive, fail-closed classifier before any DD-009 creation is enabled. Target guards cannot classify: a legacy shared-SMB managed tenant holds them too, and its failover stays unchanged (PRD, "Legacy shared-SMB profile").
+  - **Legacy callers.** `execute(store, report, ack)` survives as a `#[cfg(test)]` wrapper (`transfer(&admit_shortcut(&NoManagedTargets, store)?, ..)`) for the existing tests and the `backup_policy` MEAS-003 probe, which is test-only and outside this write scope. No production caller can transfer without an admission.
+- **Patch (production code; test call sites pass `&NoManagedTargets` or a test adapter).**
+
+  ```diff
+  // src/server/failover.rs
+  +//! DD-009 S5 G1: both are shortcuts that a managed DD-009 target never
+  +//! takes. Each first asks the integrator's [`TargetProfiles`] port and
+  +//! refuses anything not positively classified legacy before it reads or
+  +//! writes the target, fences or promotes anything ([`admit_shortcut`]);
+  +//! the transfer itself needs that admission ([`transfer`]).
+  @@ failover_command
+           run(
+               &AuthorityStore::new(meta, prefix),
+  +            &NoManagedTargets,
+               Request {
+  @@
+               let description = match error {
+  +                FailoverError::ManagedTarget => {
+  +                    "this target is a managed DD-009 target; only its lifecycle operation may transfer its authority"
+  +                }
+  +                FailoverError::ProfileUnavailable => {
+  +                    "the target's profile could not be established; nothing was read or changed"
+  +                }
+  -fn run(store: &AuthorityStore, request: Request) -> Result<Value, FailoverError> {
+  +fn run(
+  +    store: &AuthorityStore,
+  +    profiles: &dyn TargetProfiles,
+  +    request: Request,
+  +) -> Result<Value, FailoverError> {
+  +    let admitted = admit_shortcut(profiles, store)?;
+       let report = build_report(store, request.status.as_ref(), request.observation)?;
+       let mut output = json!({"report": report, "text": report.render()});
+       if let Some(ack) = request.ack {
+  -        let result = execute(store, &report, &ack)?;
+  +        let result = transfer(&admitted, &report, &ack)?;
+  +pub(super) enum Profile { Legacy, Managed }
+  +pub(super) struct ProfileUnavailable;
+  +pub(super) trait TargetProfiles {
+  +    fn profile(&self, target: &AuthorityStore) -> Result<Profile, ProfileUnavailable>;
+  +}
+  +pub(super) struct NoManagedTargets;
+  +impl TargetProfiles for NoManagedTargets {
+  +    fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+  +        Ok(Profile::Legacy)
+  +    }
+  +}
+  +#[cfg(test)]
+  +impl TargetProfiles for Result<Profile, ProfileUnavailable> {
+  +    fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+  +        *self
+  +    }
+  +}
+  +pub(super) struct Admitted<'a> {
+  +    store: &'a AuthorityStore,
+  +}
+  +pub(super) fn admit_shortcut<'a>(
+  +    profiles: &dyn TargetProfiles,
+  +    store: &'a AuthorityStore,
+  +) -> Result<Admitted<'a>, FailoverError> {
+  +    match profiles.profile(store) {
+  +        Ok(Profile::Legacy) => Ok(Admitted { store }),
+  +        Ok(Profile::Managed) => Err(FailoverError::ManagedTarget),
+  +        Err(ProfileUnavailable) => Err(FailoverError::ProfileUnavailable),
+  +    }
+  +    .inspect_err(refused)
+  +}
+  @@ enum FailoverError
+  +    ManagedTarget,
+  +    ProfileUnavailable,
+  @@ FailoverError::code
+  +            Self::ManagedTarget => "failover_managed_target",
+  +            Self::ProfileUnavailable => "failover_profile_unavailable",
+  -pub(super) fn execute(
+  -    store: &AuthorityStore,
+  -    report: &LossReport,
+  -    ack: &FailoverAck,
+  -) -> Result<Observed, FailoverError> {
+  +#[cfg(test)]
+  +pub(super) fn execute(
+  +    store: &AuthorityStore,
+  +    report: &LossReport,
+  +    ack: &FailoverAck,
+  +) -> Result<Observed, FailoverError> {
+  +    transfer(&admit_shortcut(&NoManagedTargets, store)?, report, ack)
+  +}
+  +pub(super) fn transfer(
+  +    admitted: &Admitted<'_>,
+  +    report: &LossReport,
+  +    ack: &FailoverAck,
+  +) -> Result<Observed, FailoverError> {
+  +    let store = admitted.store;
+       (|| {
+  // src/server/auto_failover.rs
+  +    profiles: Box<dyn TargetProfiles>,
+  @@ Supervisor::new
+  +        profiles: Box<dyn TargetProfiles>,
+  @@ Supervisor::tick
+       pub fn tick(&mut self) -> Tick {
+  +        let admitted = match admit_shortcut(&*self.profiles, &self.authority) {
+  +            Ok(admitted) => admitted,
+  +            Err(error) => {
+  +                self.detector.reset();
+  +                return Tick::Held(error.code());
+  +            }
+  +        };
+           match self.policy.current() {
+  @@
+  -                self.promote(&record)
+  +                self.promote(&admitted, &record)
+  -    fn promote(&self, seen: &Record) -> Tick {
+  +    fn promote(&self, admitted: &Admitted<'_>, seen: &Record) -> Tick {
+  @@
+  -        let transferred = match execute(&self.authority, &report, &ack) {
+  +        let transferred = match transfer(admitted, &report, &ack) {
+  @@ auto_command
+  +        Box::new(NoManagedTargets),
+  ```
+
+  Doc comments are omitted above; the source carries them.
+- **Scaffold for the red stage.** The whole API above existed first, with `admit_shortcut` reduced to `let _ = profiles.profile(store); Ok(Admitted { store })`, the old behaviour: every target admitted.
+- **Tests.**
+  - `failover::tests::dd009_manual_shortcut_refuses_a_managed_target_before_any_effect` (T1, manual). For `Ok(Managed)` and `Err(ProfileUnavailable)`, the execute verb (with a valid acknowledgement) and then the report verb each refuse with exactly their code, and a `hook_nth(0)` probe proves the command issued no store operation at all. The authority (record and ETag) is unchanged and `admit_shortcut` refuses the same way. Control: `Ok(Legacy)` through the same adapter reports, then transfers (epoch + 1, `Recovering`).
+  - `auto_failover::tests::dd009_auto_shortcut_refuses_a_managed_target_before_fence_or_promotion` (T1, automatic). Policy on, threshold 1, the writer healthy on the first tick and down on the next three, fence confirming. For both answers, all four ticks are `Held(code)`, no tick touches the store (`hook_nth(0)`), the probe never runs, and fences, promotions and the authority are unchanged. Control: `Ok(Legacy)` promotes once (fence 1, promote 1, epoch + 1).
+  - `auto_failover::tests::dd009_a_profile_hold_restarts_the_failure_count`. Threshold 2: after one counted failure, an unavailable profile holds, and the next legacy tick counts `Suspected(1)` again; nothing is fenced.
+  - The existing manual and automatic tests now run through the production `NoManagedTargets` and are unchanged, which pins legacy behaviour (see M-G1h).
+  - Selector: `cargo test --locked --features server --lib -- dd009_manual_shortcut dd009_auto_shortcut dd009_a_profile_hold`.
+- **Red (scaffold).** `test result: FAILED. 0 passed; 2 failed`.
+  - Manual: `run(..).unwrap_err()` panicked on an `Ok` value whose `"result"` held the transferred record (ETag `"4"`, `base` = the old head at sequence 10). The managed target was transferred by the execute verb.
+  - Automatic: `(fake.fences(), fake.promotes())` was `(1, 1)` instead of `(0, 0)` for `failover_managed_target`. The managed target was fenced, transferred and promoted.
+  - The count-restart test was added after the fix; M-G1s below re-applies the scaffold and shows it red too.
+- **Green.** Mutation selector: 173 passed, 0 failed. `server::backup_policy::tests::meas003` still compiles against the test-only `execute` (1 passed, 1 ignored opt-in probe).
+- **Mutations** (mutation selector, 173 tests).
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | M-G1s | The red scaffold: `admit_shortcut`'s match replaced by `let _ = profiles.profile(store); Ok(Admitted { store })` | 170 passed, 3 failed | `dd009_manual_shortcut_refuses_a_managed_target_before_any_effect`, `dd009_auto_shortcut_refuses_a_managed_target_before_fence_or_promotion`, `dd009_a_profile_hold_restarts_the_failure_count` |
+  | M-G1a | `Ok(Profile::Managed) => Ok(Admitted { store }),` | 171 passed, 2 failed | `dd009_manual_shortcut_...`, `dd009_auto_shortcut_...` |
+  | M-G1b | `Err(ProfileUnavailable) => Ok(Admitted { store }),` (uncertainty admits) | 170 passed, 3 failed | `dd009_manual_shortcut_...`, `dd009_auto_shortcut_...`, `dd009_a_profile_hold_...` |
+  | M-G1c | `run` ignores its port: `admit_shortcut(&NoManagedTargets, store)?` | 172 passed, 1 failed | `dd009_manual_shortcut_...` |
+  | M-G1d | `run` builds the report before it admits (reads the target first) | 172 passed, 1 failed | `dd009_manual_shortcut_...` (the command touched the target) |
+  | M-G1e | The supervisor ignores its port: `admit_shortcut(&NoManagedTargets, &self.authority)` | 171 passed, 2 failed | `dd009_auto_shortcut_...`, `dd009_a_profile_hold_...` |
+  | M-G1f | A profile hold keeps the failure count (`self.detector.reset();` removed from the admission refusal) | 172 passed, 1 failed | `dd009_a_profile_hold_restarts_the_failure_count` |
+  | M-G1g | The supervisor reads its policy before it admits the target | 172 passed, 1 failed | `dd009_auto_shortcut_...` (a tick touched the target) |
+  | M-G1h | Legacy refused: `Ok(Profile::Legacy) => Err(FailoverError::ManagedTarget),` | 138 passed, 35 failed | The 16 existing `failover::tests` that run a report through `run` or transfer (including `a_hold_defeats_an_in_flight_transfer_and_keeps_the_report_valid` and `failover_transfer_cas_uses_the_observation_it_validated`), all 16 `auto_failover::tests::drill_*`, and the three new tests |
+
+- **What this does not do.** It classifies nothing in production: until CR-S5-1, `NoManagedTargets` admits every target exactly as before. It does not cover the other legacy mutation paths in PRD §3.3 item 7 (directory replacement, admin deletion); those are integrator-owned. A managed target's failover goes only through the lifecycle coordinator (below), which uses the phase-two driver and the G2 owner grant, never `transfer`.
+
+## Change requests for the integrator
+
+These need files outside this slice's write scope, so they are proposed rather than made.
+
+- **CR-S5-1: production target-profile classifier.** Replace `failover::NoManagedTargets` in `failover_command` and `auto_command` with a positive classifier of DD-009 targets before any DD-009 creation is enabled: `Managed` for every target created under DD-009, `Legacy` only on positive evidence, `Err(ProfileUnavailable)` on any doubt. It runs once per manual command and once per supervisor tick, so it should be cheap or cache an immutable positive answer. Target guards must not be used: legacy shared-SMB managed tenants hold them too.
+- **CR-S5-2: runbook codes.** Add `failover_managed_target` and `failover_profile_unavailable` to the failover refusal codes in `docs/HA-ACA.md` (the list near "`failover_fence_unconfirmed`, mismatches with `failover_ack_mismatch`") and to the runbook-link list in `feature-aca-ha.prd.md` (EPIC-010 item 7). Both codes are unreachable until CR-S5-1 lands.

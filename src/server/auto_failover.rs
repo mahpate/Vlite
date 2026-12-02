@@ -2,6 +2,9 @@
 //! GATE-005 passes: off by default, switched by a shared policy object that a
 //! person can disable it (with a final pre-transfer cutoff), and built only
 //! from the operator-acknowledged failover steps (fence, loss report, transfer).
+//! DD-009 S5 G1: every tick first admits the target through the integrator's
+//! profile port; a target not classified legacy is held before the policy,
+//! the authority or the writer is read, and is never fenced or promoted.
 
 use std::{
     ffi::OsString,
@@ -25,7 +28,10 @@ use super::{
     ApiError, Service, admin, audit,
     authority::{AuthorityStore, Phase, Record},
     cloud_backup::{Cond, ObjectStore, StoreError, random_hex},
-    failover::{FailoverAck, FailoverError, LossReport, build_report, execute},
+    failover::{
+        Admitted, FailoverAck, FailoverError, LossReport, NoManagedTargets, TargetProfiles,
+        admit_shortcut, build_report, transfer,
+    },
     gateway_mode::{flags, utf8},
     tenant_provisioning::guard::Guards,
     users,
@@ -400,15 +406,23 @@ pub(super) struct Supervisor<A: Actions> {
     policy: PolicyStore,
     authority: AuthorityStore,
     actions: A,
+    profiles: Box<dyn TargetProfiles>,
     detector: Detector,
 }
 
 impl<A: Actions> Supervisor<A> {
-    pub fn new(objects: Arc<dyn ObjectStore>, prefix: String, threshold: u32, actions: A) -> Self {
+    pub fn new(
+        objects: Arc<dyn ObjectStore>,
+        prefix: String,
+        threshold: u32,
+        actions: A,
+        profiles: Box<dyn TargetProfiles>,
+    ) -> Self {
         Self {
             policy: PolicyStore::new(objects.clone(), prefix.clone()),
             authority: AuthorityStore::new(objects, prefix),
             actions,
+            profiles,
             detector: Detector::new(threshold),
         }
     }
@@ -417,6 +431,13 @@ impl<A: Actions> Supervisor<A> {
     /// unchanged immediately before the fence, and never transfers unless the
     /// policy is still on after it and the authority is unchanged throughout.
     pub fn tick(&mut self) -> Tick {
+        let admitted = match admit_shortcut(&*self.profiles, &self.authority) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                self.detector.reset();
+                return Tick::Held(error.code());
+            }
+        };
         match self.policy.current() {
             Ok(current) if current.enabled() => {}
             Ok(_) => {
@@ -453,12 +474,12 @@ impl<A: Actions> Supervisor<A> {
             Verdict::Hold(reason) => Tick::Held(reason),
             Verdict::Promote => {
                 self.detector.reset();
-                self.promote(&record)
+                self.promote(&admitted, &record)
             }
         }
     }
 
-    fn promote(&self, seen: &Record) -> Tick {
+    fn promote(&self, admitted: &Admitted<'_>, seen: &Record) -> Tick {
         // Read again immediately before the fence: nothing has happened yet,
         // so a change here only stops this attempt.
         match self.policy.current() {
@@ -472,7 +493,7 @@ impl<A: Actions> Supervisor<A> {
             Err(_) => return Tick::Held("authority_unavailable"),
         }
         // design-tenant-provisioning ITEM-007: a target held by a managed
-        // lifecycle operation is never fenced; `execute` checks again.
+        // lifecycle operation is never fenced; `transfer` checks again.
         if let Err(refusal) = Guards::of(&self.authority).check_transfer() {
             return Tick::Held(refusal.code());
         }
@@ -500,7 +521,7 @@ impl<A: Actions> Supervisor<A> {
             Ok(_) => return Tick::Aborted("disabled_during_promotion"),
             Err(_) => return Tick::Aborted("policy_unavailable_during_promotion"),
         }
-        let transferred = match execute(&self.authority, &report, &ack) {
+        let transferred = match transfer(admitted, &report, &ack) {
             Ok(transferred) => transferred,
             Err(FailoverError::ReportStale | FailoverError::Conflict) => {
                 return Tick::Aborted("authority_changed");
@@ -835,6 +856,7 @@ pub(super) fn auto_command(args: &[OsString]) -> Result<Value, String> {
             promote: config.promote_command,
             timeout: Duration::from_millis(config.command_timeout_ms),
         },
+        Box::new(NoManagedTargets),
     );
     log(
         "auto_failover_started",
@@ -1070,7 +1092,7 @@ mod tests {
     use crate::server::{
         authority::{Claim, HeadRef, Observed},
         cloud_backup::fake::{Fault, Memory, Op},
-        failover::Loss,
+        failover::{Loss, Profile, ProfileUnavailable},
     };
 
     const POLICY: &str = "test/auto-failover.json";
@@ -1189,7 +1211,28 @@ mod tests {
         fake: &'a Fake,
         threshold: u32,
     ) -> Supervisor<&'a Fake> {
-        Supervisor::new(memory.clone(), "test/".into(), threshold, fake)
+        Supervisor::new(
+            memory.clone(),
+            "test/".into(),
+            threshold,
+            fake,
+            Box::new(NoManagedTargets),
+        )
+    }
+
+    fn profiled<'a>(
+        memory: &Arc<Memory>,
+        fake: &'a Fake,
+        threshold: u32,
+        answer: Result<Profile, ProfileUnavailable>,
+    ) -> Supervisor<&'a Fake> {
+        Supervisor::new(
+            memory.clone(),
+            "test/".into(),
+            threshold,
+            fake,
+            Box::new(answer),
+        )
     }
 
     /// One ready probe, so the supervisor has seen the writer healthy, then
@@ -1436,6 +1479,82 @@ mod tests {
             .unwrap();
         assert_eq!(supervisor.tick(), Tick::Suspected(1));
         assert_eq!(fake.fences(), 0);
+    }
+
+    /// DD-009 S5 G1/T1, automatic part: the policy is on, the writer was
+    /// seen healthy and then goes down past the threshold, and the fence
+    /// would confirm. A managed or unclassifiable target is still held on
+    /// every tick before the supervisor reads its policy, authority or
+    /// writer: nothing is probed, fenced, transferred or promoted. A legacy
+    /// target, classified by the same test adapter, promotes once (the
+    /// unchanged control).
+    #[test]
+    fn dd009_auto_shortcut_refuses_a_managed_target_before_fence_or_promotion() {
+        for (answer, code) in [
+            (Ok(Profile::Managed), "failover_managed_target"),
+            (Err(ProfileUnavailable), "failover_profile_unavailable"),
+        ] {
+            let (memory, _, before) = setup();
+            enable(&memory);
+            let fake = Fake::down();
+            *fake.during_probe.lock().unwrap() = Some(Box::new(|| {}));
+            let mut supervisor = profiled(&memory, &fake, 1, answer);
+            let mut ticks = Vec::new();
+            let mut touched = Vec::new();
+            for round in 0..4 {
+                *fake.healthy.lock().unwrap() = round == 0;
+                memory.hook_nth(0, || {});
+                ticks.push(supervisor.tick());
+                touched.push(!memory.disarm_nth());
+            }
+            assert_eq!((fake.fences(), fake.promotes()), (0, 0), "{code}");
+            assert_eq!(authority(&memory).read().unwrap(), before, "{code}");
+            assert!(
+                fake.during_probe.lock().unwrap().is_some(),
+                "{code}: probed"
+            );
+            assert_eq!(ticks, vec![Tick::Held(code); 4]);
+            assert_eq!(touched, [false; 4], "{code}: a tick touched the target");
+        }
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let mut supervisor = profiled(&memory, &fake, 1, Ok(Profile::Legacy));
+        seen_ready(&mut supervisor, &fake);
+        assert!(matches!(supervisor.tick(), Tick::Promoted { .. }));
+        assert_eq!((fake.fences(), fake.promotes()), (1, 1));
+        let transferred = authority(&memory).read().unwrap().record;
+        assert_eq!(transferred.epoch, before.record.epoch + 1);
+    }
+
+    /// DD-009 S5 G1: a profile hold is a hold like any other: it restarts
+    /// the failure count, so a target classified legacy again is not
+    /// promoted on failures counted before it.
+    #[test]
+    fn dd009_a_profile_hold_restarts_the_failure_count() {
+        struct Switch(Arc<Mutex<Result<Profile, ProfileUnavailable>>>);
+        impl TargetProfiles for Switch {
+            fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+                *self.0.lock().unwrap()
+            }
+        }
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let answer = Arc::new(Mutex::new(Ok(Profile::Legacy)));
+        let switch = Box::new(Switch(answer.clone()));
+        let mut supervisor = Supervisor::new(memory.clone(), "test/".into(), 2, &fake, switch);
+        seen_ready(&mut supervisor, &fake);
+        assert_eq!(supervisor.tick(), Tick::Suspected(1));
+        *answer.lock().unwrap() = Err(ProfileUnavailable);
+        assert_eq!(
+            supervisor.tick(),
+            Tick::Held("failover_profile_unavailable")
+        );
+        *answer.lock().unwrap() = Ok(Profile::Legacy);
+        assert_eq!(supervisor.tick(), Tick::Suspected(1));
+        assert_eq!(fake.fences(), 0);
+        assert_eq!(authority(&memory).read().unwrap().record, before.record);
     }
 
     #[test]
