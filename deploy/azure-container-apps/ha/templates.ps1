@@ -243,9 +243,8 @@ function Assert-VLiteHaDisposableWriter {
     }
     Assert-VLiteHaKeys $Config @('WriterImageRoot')
     if ($Config.WriterImageRoot -isnot [string] -or
-        $Config.WriterImageRoot -cnotmatch '^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$' -or
-        $Config.WriterImageRoot -match '^/(?:run|usr|bin|sbin|etc|proc|sys|dev)(?:/|$)') {
-        throw 'Config.WriterImageRoot must be a private absolute directory outside system and secret projection paths.'
+        $Config.WriterImageRoot -cnotmatch '^/data/[A-Za-z0-9_-]+\z') {
+        throw 'Config.WriterImageRoot must be an explicit strict subdirectory of /data matching ^/data/[A-Za-z0-9_-]+$; /data itself and deeper paths are prohibited.'
     }
     foreach ($key in @('WriterMaxUnarchivedCommits', 'WriterMaxUnarchivedBytes')) {
         Assert-VLiteHaInteger $Config $key 0 ([decimal][ulong]::MaxValue)
@@ -439,13 +438,19 @@ function New-VLiteHaWriterArchivePolicy {
         @('WriterBackupKeepSets', 3, 3, 1000),
         @('WriterBackupKeepDays', 30, 30, 3650),
         @('WriterBackupOrphanGraceHours', 24, 1, 720),
-        @('WriterBackupDrillEvery', 24, 0, 100),
+        @('WriterBackupDrillEvery', $(if ($disposable) { 0 } else { 24 }), 0, 100),
         @('WriterArchiveIntervalSecs', 300, 60, 86400)
     )) {
         if (-not $values.ContainsKey($entry[0])) { $values[$entry[0]] = $entry[1] }
         Assert-VLiteHaInteger $values $entry[0] $entry[2] $entry[3]
     }
     Assert-VLiteHaFlag $Config 'WriterBackupRetentionEnabled'
+    if ($disposable -and $Config['WriterBackupRetentionEnabled']) {
+        throw "Config.WriterBackupRetentionEnabled is prohibited for disposable-v1: 'disposable_writer needs retention_enabled false'."
+    }
+    if ($disposable -and [long]$values.WriterBackupDrillEvery -ne 0) {
+        throw "Config.WriterBackupDrillEvery must be 0 for disposable-v1: 'disposable_writer needs drill_every 0'."
+    }
     $policy = @{
         target = $Config.ArchiveTarget.Clone()
         enabled = $true
@@ -578,7 +583,7 @@ function New-VLiteHaAppTemplate {
     if ($Role -eq 'Writer') {
         if ($disposable) {
             $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
-            $mounts += @{ volumeName = 'vlite-data'; mountPath = $Config.WriterImageRoot }
+            $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
         } else {
             $volumes += @{
                 name = 'vlite-data'; storageType = 'AzureFile'; storageName = $Config.WriterStorageName

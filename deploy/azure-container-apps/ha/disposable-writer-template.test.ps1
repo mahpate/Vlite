@@ -86,7 +86,7 @@ Assert-Throws { New-TestWriter $noAck } 'AllowUnqualifiedWriterStorage'
 $clean = $config.Clone()
 foreach ($key in @('ShareName', 'WriterStorageName', 'AllowUnqualifiedWriterStorage')) { $clean.Remove($key) }
 $clean.WriterProfile = 'disposable-v1'
-$clean.WriterImageRoot = '/writer-images'
+$clean.WriterImageRoot = '/data/writer-images'
 $clean.AuthorityTarget = $clean.ArchiveTarget.Clone()
 $clean.WriterMaxUnarchivedCommits = 10
 $clean.WriterMaxUnarchivedBytes = 1048576
@@ -97,14 +97,15 @@ Assert ($json -notmatch 'AzureFile|Nfs|storageName|shareName|accountKey|mountOpt
 Assert ($writer.properties.template.volumes.Count -eq 2) 'Unexpected volume.'
 $data = @($writer.properties.template.volumes | Where-Object name -eq 'vlite-data')[0]
 Assert ($data.storageType -ceq 'EmptyDir' -and $data.Count -eq 2) 'Writer data must be private EmptyDir.'
-Assert (@($container.volumeMounts | Where-Object { $_.volumeName -ceq 'vlite-data' -and $_.mountPath -ceq $clean.WriterImageRoot }).Count -eq 1) 'Image root is not the private mount.'
-foreach ($pair in @(@('--writer-profile', 'disposable-v1'), @('--writer-image-root', '/writer-images'))) {
+$dataMounts = @($container.volumeMounts | Where-Object volumeName -CEQ 'vlite-data')
+Assert ($dataMounts.Count -eq 1 -and $dataMounts[0].mountPath -ceq '/data') 'Disposable EmptyDir must mount at /data, not WriterImageRoot.'
+foreach ($pair in @(@('--writer-profile', 'disposable-v1'), @('--writer-image-root', $clean.WriterImageRoot))) {
     $indices = @(0..($container.args.Count - 1) | Where-Object { $container.args[$_] -ceq $pair[0] })
     Assert ($indices.Count -eq 1 -and $container.args[$indices[0] + 1] -ceq $pair[1]) "Frozen CLI mismatch: $($pair[0])"
 }
 Assert ($container.args[0].StartsWith('--') -and $container.args -notcontains '--create-if-missing') 'Disposable args contain legacy initialization or positional database.'
 Assert (($container.args -join '|') -ceq (
-    '--writer-profile|disposable-v1|--writer-image-root|/writer-images|--serve-mode|writer|' +
+    '--writer-profile|disposable-v1|--writer-image-root|/data/writer-images|--serve-mode|writer|' +
     '--bind|0.0.0.0:8080|--allow-remote|--gateway-trust-file|/run/vlite/trust.json|--durability|full|' +
     '--authority-target-file|/run/vlite/archive-target.json|--archive-policy-file|/run/vlite/archive-policy.json'
 )) 'Disposable argument contract differs.'
@@ -121,6 +122,35 @@ $projection = @($writer.properties.template.volumes | Where-Object storageType -
 Assert (($projection.secrets.path | Sort-Object) -join ',' -ceq 'archive-policy.json,archive-target.json,control-target.json,public-keys.json,trust.json') 'Secret projection allowlist changed.'
 $policy = New-VLiteHaWriterArchivePolicy $clean
 Assert ($policy.disposable_writer.max_unarchived_commits -eq 10 -and $policy.disposable_writer.max_unarchived_bytes -eq 1048576 -and $policy.disposable_writer.Count -eq 2) 'S3 explicit caps missing.'
+Assert (-not $policy.retention_enabled -and $policy.drill_every -eq 0) 'Disposable defaults must disable retention and drills.'
+$bad = $clean.Clone(); $bad.WriterBackupRetentionEnabled = $true
+Assert-Throws { New-TestWriter $bad } "'disposable_writer needs retention_enabled false'"
+Assert-Throws { New-VLiteHaWriterArchivePolicy $bad } "'disposable_writer needs retention_enabled false'"
+$bad = $clean.Clone(); $bad.WriterBackupDrillEvery = 5
+Assert-Throws { New-TestWriter $bad } "'disposable_writer needs drill_every 0'"
+Assert-Throws { New-VLiteHaWriterArchivePolicy $bad } "'disposable_writer needs drill_every 0'"
+$disabled = $clean.Clone(); $disabled.WriterBackupRetentionEnabled = $false; $disabled.WriterBackupDrillEvery = 0
+$disabledWriter = New-TestWriter $disabled
+$disabledPolicy = $disabledWriter.properties.configuration.secrets |
+    Where-Object name -CEQ 'archive-policy-g7' | ForEach-Object { $_.value | ConvertFrom-Json }
+Assert ($disabledPolicy.drill_every -eq 0 -and -not $disabledPolicy.retention_enabled) 'Explicit disabled policy did not render.'
+foreach ($drill in @(0, 5, 24, 100)) {
+    foreach ($profile in @($null, 'legacy')) {
+        $allowed = $config.Clone(); $allowed.WriterBackupRetentionEnabled = $true; $allowed.WriterBackupDrillEvery = $drill
+        if ($null -ne $profile) { $allowed.WriterProfile = $profile }
+        $allowedWriter = New-TestWriter $allowed
+        $allowedPolicy = $allowedWriter.properties.configuration.secrets |
+            Where-Object name -CEQ 'archive-policy-g7' | ForEach-Object { $_.value | ConvertFrom-Json }
+        Assert ($allowedPolicy.retention_enabled -and $allowedPolicy.drill_every -eq $drill) 'Legacy retention or drill rendering changed.'
+    }
+}
+foreach ($root in @('/data/Images_2-test', '/data/a')) {
+    $valid = $clean.Clone(); $valid.WriterImageRoot = $root
+    $validContainer = (New-TestWriter $valid).properties.template.containers[0]
+    $rootIndex = [array]::IndexOf($validContainer.args, '--writer-image-root')
+    Assert ($rootIndex -ge 0 -and $validContainer.args[$rootIndex + 1] -ceq $root) 'Explicit root was changed.'
+    Assert (@($validContainer.volumeMounts | Where-Object { $_.volumeName -ceq 'vlite-data' -and $_.mountPath -ceq '/data' }).Count -eq 1) 'Custom root changed the /data mount.'
+}
 
 $forbidden = @(
     'ShareName', 'WriterShareName', 'WriterStorageName', 'AllowUnqualifiedWriterStorage',
@@ -145,7 +175,12 @@ foreach ($profile in @('Disposable-v1', 'disposable-v2', '', ' disposable-v1', $
     $bad = $clean.Clone(); $bad.WriterProfile = $profile
     Assert-Throws { New-TestWriter $bad } 'WriterProfile'
 }
-foreach ($root in @('relative', '/', '/run', '/run/vlite/images', '/writer/../images', '/writer//images', '/writer images', @('/writer'))) {
+foreach ($root in @(
+    'relative', '/', '/run', '/run/vlite/images', '/writer/../images', '/writer//images', '/writer images', @('/writer'),
+    '/data', '/data/', '/data/images/nested', '/writer-images', '/other/images', '/database/images',
+    '/Data/images', '/data/../images', '/data//images', '/data/images/', '/data/image.name',
+    '/data/image name', '/data/images\child', "/data/images`n"
+)) {
     $bad = $clean.Clone(); $bad.WriterImageRoot = $root
     Assert-Throws { New-TestWriter $bad } 'WriterImageRoot'
 }
