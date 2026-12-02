@@ -1197,12 +1197,21 @@ A managed DD-009 target is one whose authority record carries the
 move the writer authority to its next epoch (T). `failover report` and
 `execute` and the automatic supervisor refuse it (`failover_managed_target`).
 **Not ACA-qualified.** The verbs stop at T: nothing here starts, stops or
-deploys a writer or routes the tenant, and the steps after T are not
-available yet, so a landed transfer stays reserved (its status says so).
+deploys a writer or routes the tenant. The steps after T are not available
+yet, so a transfer whose T moved a published head, or one of a routed tenant,
+stays reserved (its status says so). A headless transfer of a never-routed
+tenant (its old writer claimed but never published a head) ends at T: the
+same `work` seals it `succeeded` and releases the reservation (DD-009
+decision 28).
 
 T moves the authority to epoch E+1, which fences the old writer whether or
 not it is still running. Nothing in this procedure claims that the old writer
-stopped, and no `--old-replicas` assertion is asked for or accepted.
+stopped, and no `--old-replicas` assertion is asked for or accepted. The
+guarantee is fencing, not stopping: from E+1 on, every ownership check of the
+old writer's claim fails, so it cannot advance the head or publish; no
+authority compare-and-swap of the old epoch lands after T; and once a
+cancellation is observed, no new grant is issued. The old process may still
+run until it is stopped, but nothing it does that needs ownership succeeds.
 
 ```sh
 vlite-server tenant-deployment transfer-report --tenant <id> \
@@ -1273,15 +1282,19 @@ Together with `authority_prefix` it names exactly one authority.
    the target's lifecycle guard, then reads the authority, checks the
    acknowledgement against that read, records the dispatch and sends T: one
    compare-and-swap of the authority record to epoch E+1. It then enables
-   writes on the guard for this operation. Each attempt appends a
-   `tenant_deployment_attempt` audit event. Outcomes:
+   writes on the guard for this operation and records T in the operation
+   journal. A headless transfer of a never-routed tenant then ends in the
+   same `work`: it is sealed `succeeded`, this operation's custody of the
+   guard ends and the reservation is released, so the tenant may be reserved
+   again. Each attempt appends a `tenant_deployment_attempt` audit event.
+   Outcomes:
 
    | Outcome | Exit | Meaning | What to do |
    |---------|------|---------|------------|
-   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, and writes are enabled. `transfer.journal_recorded: false` only means the operation journal missed T's entry; T stands and status reads it from the transfer's own record. | The successor writer may claim the new epoch. The transfer stays reserved until the steps after T exist; do not cancel it (refused). |
-   | `transferred` | 1 | T landed, but this attempt failed after it (enabling writes), or a later attempt was refused (`actuator_fence_unproven`). T never runs twice. | Do not rerun. Read `status` and escalate. |
-   | `blocked` | 1 | T was not dispatched: the named check refused. | Resolve the code. A transfer another attempt claimed stays claimed (`actuator_fence_unproven`, OD-002): cancel it and submit a new one from a fresh report. |
-   | `unknown` | 1 | T was dispatched and its outcome is not settled, or the transfer's records could not be read. T may have landed. | Do not rerun or cancel. Read `status` and escalate. |
+   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, writes are enabled and the operation journal records T. `transfer.ended: true` means the transfer ended (headless, never-routed tenant); otherwise it stays reserved. | The successor writer may claim the new epoch. A transfer that stays reserved waits for the steps after T; do not cancel it (refused). |
+   | `transferred` | 1 | T landed, but this attempt failed after it (enabling writes, recording T in the operation journal, or ending the transfer), or a later attempt was refused (`actuator_fence_unproven`, or `operation_terminal` once the transfer ended). T never runs twice. | Do not cancel. If the message says T "is recorded, but the transfer did not end", run `work` again: it finishes the end with no claim and no T. Otherwise read `status` and escalate. |
+   | `blocked` | 1 | T was not dispatched and none can follow: this attempt claimed the transfer and its own check refused, or the operation is sealed cancelled. | Resolve the code. If the transfer is still reserved, cancel it and submit a new one from a fresh report. |
+   | `unknown` | 1 | T was dispatched and its outcome is not settled, the transfer's records could not be read, or another attempt claimed the transfer (`actuator_fence_unproven`) and may still send T. T may have landed, or may yet land. | Do not rerun. Read `status`. If the claiming attempt ended before T was dispatched, cancel the transfer (the cancel refuses once T was dispatched) and submit a new one from a fresh report; otherwise escalate. |
 
 4. **Status.** On the command line `status` adds `transfer`: the phase-two
    operation, its `stage` (`absent`, `not_dispatched`, `dispatched` or

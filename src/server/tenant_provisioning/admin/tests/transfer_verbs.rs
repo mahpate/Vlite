@@ -1092,9 +1092,12 @@ fn dd009_work_and_cancel_never_write_the_twin() {
 /// DD-009 decision 23(a): the old writer published after the report, so
 /// the report the request acknowledges no longer describes the authority.
 /// `work` claims and holds the guard, but its acknowledgement is refused
-/// (`transfer_acknowledgement_mismatch`, outcome `blocked`) and T is never
+/// (`transfer_acknowledgement_mismatch`, outcome `blocked`: the attempt
+/// that refused is the claimant, so no T can follow) and T is never
 /// dispatched. Cancelling fences the guard, seals and releases the slot,
-/// and the old writer keeps serving.
+/// and the old writer keeps serving. A later work by another attempt is
+/// refused (`operation_terminal`), still `blocked`: the operation is sealed
+/// cancelled (review 69104bc4 F2).
 #[test]
 fn dd009_a_report_the_authority_outran_is_never_acknowledged() {
     let lab = Lab::managed();
@@ -1130,8 +1133,133 @@ fn dd009_a_report_the_authority_outran_is_never_acknowledged() {
         lab.slot(SEEDED),
         Some(Slot::Released { operation_id, .. }) if operation_id == id
     ));
+    let error = lab.work(&id, "worker-2").unwrap_err();
+    assert_eq!(error.code, "operation_terminal");
+    assert!(
+        error.message.ends_with("attempt worker-2, outcome blocked"),
+        "{}",
+        error.message
+    );
     let serving = store.verify_writer(&lab.writer).unwrap();
     store.advance_head(&lab.writer, &serving, head(12)).unwrap();
+}
+
+/// Review 69104bc4 F2: a work that lost the claim never reports `blocked`
+/// while the claimant may still send T. The claimant pauses just before
+/// its dispatch persists `Reconciling`; meanwhile another attempt is
+/// refused (`actuator_fence_unproven`) and samples the phase two showing
+/// no dispatch. That sample proves nothing, so it reports `unknown` (exit
+/// 1), audited as such. The claimant then lands T at E=2.
+#[test]
+fn dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_t() {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let ((stage, error), owner) = race(&lab, &id, |release| {
+        let stage = lab.status(&id)["transfer"]["stage"].clone();
+        let error = lab.work(&id, "worker-2").unwrap_err();
+        release();
+        (stage, error)
+    });
+    assert_eq!(stage, "not_dispatched");
+    assert_eq!(error.code, "actuator_fence_unproven");
+    assert!(
+        error.message.ends_with("attempt worker-2, outcome unknown"),
+        "{}",
+        error.message
+    );
+    let attempt = lab
+        .log()
+        .tail(10)
+        .unwrap()
+        .into_iter()
+        .find(|e| e["event"] == "tenant_deployment_attempt" && e["attempt"] == "worker-2")
+        .unwrap();
+    assert_eq!(attempt["outcome"], "unknown");
+    assert_eq!(owner.unwrap()["outcome"], "transferred");
+    assert_eq!(
+        lab.record().epoch,
+        2,
+        "the claimant sent T after the sample"
+    );
+}
+
+/// Review 69104bc4 F2, before the phase two exists: the claimant pauses
+/// just before it creates its phase-two record (claimed, guard held). The
+/// other attempt is refused (`actuator_fence_unproven`) and reads no phase
+/// two at all, which proves nothing either: `unknown`. The claimant then
+/// lands T.
+#[test]
+fn dd009_a_work_that_lost_the_claim_before_its_phase_two_existed_reports_unknown() {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let (paused, on_pause) = mpsc::channel();
+    let (go, on_go) = mpsc::channel::<()>();
+    lab.control.hook(Op::Put, "failover-operations/", move || {
+        paused.send(()).unwrap();
+        on_go.recv_timeout(WAIT).expect("released");
+    });
+    std::thread::scope(|scope| {
+        // Owned here, so a failed assertion drops it and the paused
+        // claimant fails at once instead of waiting out `WAIT`.
+        let go = go;
+        let (control, target, operation) = (lab.control.clone(), lab.target.clone(), id.clone());
+        let owner = scope.spawn(move || work_on(&control, &target, None, &operation, "worker-1"));
+        on_pause
+            .recv_timeout(WAIT)
+            .expect("the claimant reached its phase two");
+        assert_eq!(lab.status(&id)["transfer"]["stage"], "absent");
+        let error = lab.work(&id, "worker-2").unwrap_err();
+        assert_eq!(error.code, "actuator_fence_unproven");
+        assert!(
+            error.message.ends_with("attempt worker-2, outcome unknown"),
+            "{}",
+            error.message
+        );
+        go.send(()).unwrap();
+        assert_eq!(owner.join().unwrap().unwrap()["outcome"], "transferred");
+    });
+    assert_eq!(lab.record().epoch, 2);
+}
+
+/// Review 69104bc4 F2: where T stands after a transfer's work that did not
+/// land it. `blocked` needs a phase two showing no dispatch and proof that
+/// no T can follow; one showing no dispatch without that proof, a
+/// dispatched one or an unreadable one is `unknown`, and a landed one
+/// `transferred`.
+#[test]
+fn dd009_a_work_reports_blocked_only_when_no_t_can_follow() {
+    let landed = || {
+        Ok(Stage::Landed {
+            epoch: 2,
+            receipt: "e".repeat(64),
+            headless: false,
+        })
+    };
+    let rows: [(&str, Result<Stage, ApiError>, bool, &str); 8] = [
+        ("absent, proven", Ok(Stage::Absent), true, "blocked"),
+        (
+            "not dispatched, proven",
+            Ok(Stage::NotDispatched),
+            true,
+            "blocked",
+        ),
+        ("absent, unproven", Ok(Stage::Absent), false, "unknown"),
+        (
+            "not dispatched, unproven",
+            Ok(Stage::NotDispatched),
+            false,
+            "unknown",
+        ),
+        ("dispatched", Ok(Stage::Dispatched), true, "unknown"),
+        ("unreadable", Err(state_invalid()), true, "unknown"),
+        ("landed", landed(), false, "transferred"),
+        ("landed, proven", landed(), true, "transferred"),
+    ];
+    for (name, stage, proven, outcome) in rows {
+        assert_eq!(outcome_of(stage, || proven), outcome, "{name}");
+    }
 }
 
 /// DD-009 decision 23(a): once T may have been dispatched, nothing cancels

@@ -1813,6 +1813,26 @@ struct LandedT {
     ended: bool,
 }
 
+/// The outcome a transfer's `work` reports when T did not land in it, from
+/// its phase-two `stage` read after the attempt stopped (review 69104bc4
+/// F2). `blocked` needs a read showing no dispatch and, read after it,
+/// proof that no T can follow ([`transfer::no_t_follows`]): a pre-dispatch
+/// sample alone proves nothing while the claimant may still act. Anything
+/// dispatched, unreadable or unproven is `unknown`.
+fn outcome_of(stage: Result<Stage, ApiError>, no_t_follows: impl FnOnce() -> bool) -> &'static str {
+    match stage {
+        Ok(Stage::Landed { .. }) => "transferred",
+        Ok(Stage::Absent | Stage::NotDispatched) => {
+            if no_t_follows() {
+                "blocked"
+            } else {
+                "unknown"
+            }
+        }
+        Ok(Stage::Dispatched) | Err(_) => "unknown",
+    }
+}
+
 /// DD-009 decision 23(a): `work` on a transfer. One invocation runs the
 /// lifecycle entry point as actuator `attempt` ([`transfer::work`]: steps
 /// 1-6 to T, then the guard handoff), then journals T with its receipt
@@ -1825,9 +1845,11 @@ struct LandedT {
 /// ([`transfer::finishable`]). T stands whatever fails after it; anything
 /// left undone keeps the slot held and refuses. The outcome names where T
 /// stands after the attempt, read from the transfer's phase two, and is
-/// audited: `transferred` (T landed and is sealed), `blocked` (T was never
-/// dispatched) or `unknown` (dispatched and unsettled, or unreadable). A
-/// refusal names the operation, the attempt and that outcome.
+/// audited ([`outcome_of`]): `transferred` (T landed and is sealed),
+/// `blocked` (T was not dispatched and none can follow) or `unknown`
+/// (dispatched and unsettled, unreadable, or not dispatched while another
+/// attempt may still dispatch it). A refusal names the operation, the
+/// attempt and that outcome.
 fn work_transfer(
     deployments: &Deployments,
     log: Option<&audit::Log>,
@@ -1876,11 +1898,9 @@ fn work_transfer(
     let result = steps();
     let outcome = match &landed {
         Some(_) => "transferred",
-        None => match transfer::stage(ops, intent) {
-            Ok(Stage::Absent | Stage::NotDispatched) => "blocked",
-            Ok(Stage::Landed { .. }) => "transferred",
-            Ok(Stage::Dispatched) | Err(_) => "unknown",
-        },
+        None => outcome_of(transfer::stage(ops, intent), || {
+            transfer::no_t_follows(ops, intent, attempt)
+        }),
     };
     let mut event = json!({
         "event": "tenant_deployment_attempt",
@@ -1938,6 +1958,7 @@ fn work_transfer(
         }
     }
 }
+
 /// Runs one command against open stores (blocking); the CLI's testable core.
 pub(super) fn run(
     deployments: &Deployments,

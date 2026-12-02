@@ -585,12 +585,19 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
 
 /// DD-009 decision 23(a): the identity of a target's coordination store as
 /// a transfer binds it (`TargetBinding.authority_store_id`). Every transfer
-/// verb derives it here from the `--authority-target-file` it connected
+/// verb derives it here from the `--authority-target-file` it connects
 /// with: the blob endpoint in canonical URL form (lower-case scheme and
 /// host, no default port, no trailing slash; the account's
 /// `https://{account}.blob.core.windows.net` when the target names none),
 /// then `/` and the coordination container. With `authority_prefix` it
 /// names exactly one authority record.
+///
+/// Review 69104bc4 F3: the connector sends every request under the
+/// endpoint as written (`{endpoint}/{container}/{blob}`, parsed per
+/// request), so the ID must name the location those requests reach. An
+/// endpoint whose text, once joined, reaches another path than its
+/// canonical form (a final backslash or space, which parsing the endpoint
+/// alone drops) is refused rather than given another location's ID.
 pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
     let endpoint = target.endpoint_url()?;
     let url = reqwest::Url::parse(&endpoint)
@@ -599,7 +606,14 @@ pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
         .coordination_container
         .as_deref()
         .unwrap_or(&target.container);
-    let id = format!("{}/{container}", url.as_str().trim_end_matches('/'));
+    let canonical = url.as_str().trim_end_matches('/');
+    let id = format!("{canonical}/{container}");
+    let joined = |base: &str| reqwest::Url::parse(&format!("{base}/")).map(String::from);
+    if joined(&format!("{endpoint}/{container}")) != joined(&id) {
+        return Err(format!(
+            "the authority endpoint does not name one path: write it as {canonical}"
+        ));
+    }
     if id.len() > 512 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("the authority store's endpoint is too long to bind".to_owned());
     }

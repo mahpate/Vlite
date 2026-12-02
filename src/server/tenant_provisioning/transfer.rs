@@ -56,9 +56,13 @@ pub(super) struct Authority {
 impl Authority {
     /// Connects to the store `--authority-target-file` names, with
     /// `--authority-shared-key-file`, or else the target's managed identity,
-    /// never an ambient key (`connect_explicit`). The file is read before
-    /// and after connecting and must not change, so the store ID derived
-    /// from it names the store connected to. Blocking.
+    /// never an ambient key (`connect_explicit`). The store ID is derived
+    /// from the file's bytes before connecting, so an endpoint whose ID
+    /// would not name the location connected to is refused first (review
+    /// 69104bc4 F3; a file that does not parse or validate is left to
+    /// `connect_explicit` to describe). The file is read again after
+    /// connecting and must not have changed, so the ID names the store
+    /// connected to. Blocking.
     pub(super) fn connect(
         target: &std::path::Path,
         key: Option<&std::path::Path>,
@@ -69,6 +73,13 @@ impl Authority {
         let bytes = backup_policy::read_limited(target)
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
+        let store_id = match serde_json::from_slice::<cloud_backup::Target>(&bytes) {
+            Ok(parsed) if parsed.validate().is_ok() => Some(
+                lifecycle::store_id(&parsed)
+                    .map_err(|message| format!("invalid_target: {message}"))?,
+            ),
+            _ => None,
+        };
         let sets = cloud_recovery::connect_explicit(target, key)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         if backup_policy::read_limited(target)
@@ -78,9 +89,7 @@ impl Authority {
         {
             return Err(invalid());
         }
-        let parsed: cloud_backup::Target = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let store_id =
-            lifecycle::store_id(&parsed).map_err(|message| format!("invalid_target: {message}"))?;
+        let store_id = store_id.ok_or_else(invalid)?;
         let (store, prefix) = sets.coordination();
         Ok(Self {
             store,
@@ -585,6 +594,29 @@ pub(super) fn end(
     ops.release(objects, intent, now)
 }
 
+/// DD-009 decision 23(a) (review 69104bc4 F2): whether no T of the
+/// transfer `intent` can follow once its phase two showed no dispatch to
+/// `attempt`, read after `attempt` stopped. Only the attempt that claimed
+/// the operation can dispatch T (OD-002), so none can when `attempt` is
+/// that claimant (it refused and stopped), or once the operation is sealed
+/// `Cancelled` (sealed only after a read that followed the cancellation
+/// request showed no dispatch, so a later dispatch's owner check refuses;
+/// a released slot implies a sealed terminal). Otherwise the claimant may
+/// still dispatch T: a sample showing no dispatch proves nothing while it
+/// may act, and neither does a record that cannot be read.
+pub(super) fn no_t_follows(ops: &Operations, intent: &Intent, attempt: &str) -> bool {
+    let id = &intent.operation_id;
+    matches!(
+        ops.terminal(id),
+        Ok(Some(Terminal {
+            outcome: TerminalOutcome::Cancelled,
+            ..
+        }))
+    ) || ops
+        .journal(id)
+        .is_ok_and(|journal| journal.attempt.as_deref() == Some(attempt))
+}
+
 /// DD-009 decision 23(a): a transfer seals `Cancelled` only while its phase
 /// two never dispatched T (decision 13: nothing goes back past T). Every
 /// other kind passes.
@@ -707,6 +739,23 @@ mod tests {
         ] {
             assert_eq!(lifecycle::store_id(&target).unwrap(), id, "{target:?}");
         }
+        for endpoint in [
+            "http://localhost:10000/devstoreaccount1\\",
+            "http://localhost:10000/devstoreaccount1/\\",
+            "http://localhost:10000/devstoreaccount1 ",
+        ] {
+            let target = target(
+                "devstoreaccount1",
+                Some("coord"),
+                Some(endpoint),
+                EmulatorSharedKey,
+            );
+            assert_eq!(
+                lifecycle::store_id(&target).unwrap_err(),
+                "the authority endpoint does not name one path: write it as http://localhost:10000/devstoreaccount1",
+                "{endpoint:?}"
+            );
+        }
     }
 
     /// DD-009 decision 23(a), condition 1: a transfer verb connects exactly
@@ -754,5 +803,121 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.starts_with("invalid_target"), "{error}");
+    }
+
+    /// A loopback blob endpoint: answers every request `404` and keeps its
+    /// request line in `lines`, until `stop` is set.
+    fn not_found(
+        listener: std::net::TcpListener,
+        lines: &std::sync::Mutex<Vec<String>>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        listener.set_nonblocking(true).unwrap();
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    lines.lock().unwrap().push(line.trim_end().to_owned());
+                    let mut header = String::from("-");
+                    while !(header == "\r\n" || header.is_empty()) {
+                        header.clear();
+                        reader.read_line(&mut header).unwrap();
+                    }
+                    (&stream)
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Sets its flag when dropped, so a failed assertion still stops the
+    /// endpoint thread a scope waits for.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Review 69104bc4 F3, end to end: the store ID names exactly the path
+    /// a transfer verb's connection reads. Spellings of one emulator
+    /// endpoint that reach one path (a final slash, an upper-case scheme, a
+    /// dot segment) connect with one ID, and the authority read goes to
+    /// that ID's path, then the prefix and `authority.json`. Spellings that
+    /// would reach another path than their ID names (a final backslash,
+    /// slash and backslash, or space) are refused before any request.
+    #[test]
+    fn dd009_the_store_id_names_the_path_the_connection_reads() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (lines, stop) = (
+            std::sync::Mutex::new(Vec::new()),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        std::fs::write(&key, "c2VjcmV0LWtleS1ub3QtZWNob2Vk").unwrap();
+        let canonical = format!("http://{host}/devstoreaccount1");
+        let id = format!("{canonical}/coord");
+        let read = "GET /devstoreaccount1/coord/p/authority.json HTTP/1.1".to_owned();
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            scope.spawn(|| not_found(listener, &lines, &stop));
+            for (endpoint, one_path) in [
+                (canonical.clone(), true),
+                (format!("{canonical}/"), true),
+                (format!("HTTP://{host}/devstoreaccount1"), true),
+                (format!("http://{host}/x/../devstoreaccount1"), true),
+                (format!("{canonical}\\"), false),
+                (format!("{canonical}/\\"), false),
+                (format!("{canonical} "), false),
+            ] {
+                let path = directory.path().join("target.json");
+                std::fs::write(
+                    &path,
+                    json!({"account": "devstoreaccount1", "container": "vlite-data",
+                        "coordination_container": "coord", "prefix": "p/",
+                        "endpoint": endpoint, "auth": "emulator_shared_key"})
+                    .to_string(),
+                )
+                .unwrap();
+                let before = lines.lock().unwrap().len();
+                match Authority::connect(&path, Some(&key)) {
+                    Ok(authority) => {
+                        assert!(one_path, "{endpoint:?} connected");
+                        assert_eq!(authority.store_id, id, "{endpoint:?}");
+                        let _ = authority.read();
+                        let sent = lines.lock().unwrap()[before..].to_vec();
+                        assert!(
+                            !sent.is_empty() && sent.iter().all(|line| *line == read),
+                            "{endpoint:?}: {sent:?}"
+                        );
+                    }
+                    Err(error) => {
+                        assert!(!one_path, "{endpoint:?}: {error}");
+                        assert_eq!(
+                            error,
+                            format!(
+                                "invalid_target: the authority endpoint does not name one path: write it as {canonical}"
+                            ),
+                            "{endpoint:?}"
+                        );
+                        assert_eq!(lines.lock().unwrap().len(), before, "{endpoint:?}");
+                    }
+                }
+            }
+        });
     }
 }
