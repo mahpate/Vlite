@@ -115,7 +115,8 @@ const APPROVED_OPENAPI_EDITS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Short reviewed wording changes on the already-approved KV route additions.
+/// Short reviewed edits of already-approved additions: wording on the KV
+/// route additions, and the DD-009 transfer operation kind.
 const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         "none is memory-only. Indeterminate outcomes must not be blindly retried.",
@@ -128,6 +129,27 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         "after is exclusive. One owner guard",
         "after is exclusive. Query strings use form decoding: + is a space and literal plus must be encoded as %2B. One owner guard",
+    ),
+    // DD-009 decision 23(a) (coordinator, 2026-12-02, under the user's
+    // delegation): the list and status routes return `transfer` operations,
+    // which only the `tenant-deployment transfer` CLI verb accepts, so the
+    // served operation-kind enum names the kind. The schema is itself an
+    // approved addition, so its reviewed edit is recorded here.
+    (
+        r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire"]}"##,
+        r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire","transfer"]}"##,
+    ),
+    // DD-009 S6 slice B (coordinator decision 24(h); REG-008 opt-in edit
+    // approved 2026-12-02 under the user's delegation): the collect route is
+    // quarantine-only for managed targets and now answers the writer
+    // authority's error instead of a partial pass.
+    (
+        "Audited (cloud_backup_collected).",
+        "Audited (cloud_backup_collected). Quarantine-only under DD-009: never runs for a disposable writer, nor on a target whose writer authority names a writer profile or that holds managed writer history (writer-attempts/). The target is classified before its catalog is read; such a target, or an unreadable or invalid writer authority, refuses and nothing changes.",
+    ),
+    (
+        r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured or cloud_backup_busy"},"502":{"description":"cloud_store_failed"},"503":{"description":"cloud_store_unavailable: the store did not confirm the request; retry"}"##,
+        r##""409":{"description":"admin_directory_disabled (VLITE_ADMIN_DIR not configured) or cloud_backup_not_configured, cloud_backup_busy or cloud_backup_collection_disabled (a quarantine-only archive)"},"502":{"description":"cloud_store_failed or writer_authority_invalid"},"503":{"description":"cloud_store_unavailable or writer_authority_unavailable: the store or writer authority did not confirm the request; retry"}"##,
     ),
 ];
 
