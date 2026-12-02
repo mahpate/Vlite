@@ -21,6 +21,9 @@ use crate::server::{
 const OWNER: &str = "attempt-a";
 const NOW: u64 = 1_000_000;
 
+#[path = "failover_lifecycle_tests.rs"]
+mod lifecycle_tests;
+
 #[derive(Clone, Copy, Default)]
 enum Omit {
     #[default]
@@ -174,11 +177,16 @@ impl OfflineAdapter for RecordingAdapter {
             .map_err(|_| Error::Indeterminate)
     }
 
-    fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error> {
+    fn check_guard(&mut self, target: &TargetBinding, _: bool) -> Result<(), Error> {
         self.check_target(target)?;
         Guards::of(&self.store())
             .check_transfer()
             .map_err(|_| Error::MissingProof)
+    }
+
+    /// A target outside any lifecycle: no owner to check.
+    fn check_owner(&mut self, _: &Reservation, _: bool) -> Result<(), Error> {
+        Ok(())
     }
 
     fn retire_authority(&mut self, target: &TargetBinding) -> Result<(), Error> {

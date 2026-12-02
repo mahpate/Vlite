@@ -696,6 +696,19 @@ struct Paths {
 }
 
 fn control_state(paths: &Paths, verb: &str, extra: &[&std::ffi::OsStr]) -> Value {
+    let (ok, value, stderr) = control_state_cli(paths, verb, extra);
+    assert!(ok, "control-state {verb}: {value} {stderr}");
+    assert!(value["generation"].as_u64().is_some(), "{value}");
+    value
+}
+
+/// One `vlite-server control-state` run, which may fail: (ok, stdout JSON,
+/// stderr).
+fn control_state_cli(
+    paths: &Paths,
+    verb: &str,
+    extra: &[&std::ffi::OsStr],
+) -> (bool, Value, String) {
     let mut args: Vec<&std::ffi::OsStr> = vec![
         "control-state".as_ref(),
         verb.as_ref(),
@@ -709,10 +722,7 @@ fn control_state(paths: &Paths, verb: &str, extra: &[&std::ffi::OsStr]) -> Value
         paths.admin.as_os_str(),
     ];
     args.extend_from_slice(extra);
-    let (ok, value, stderr) = cli(&args);
-    assert!(ok, "control-state {verb}: {value} {stderr}");
-    assert!(value["generation"].as_u64().is_some(), "{value}");
-    value
+    cli(&args)
 }
 
 fn write_directory(path: &Path, routes: &[Value]) -> PathBuf {
@@ -1492,7 +1502,10 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     // can be cut off until it goes stale. The binding generation and the
     // epoch are changed by control-state edits only: no admin path changes
     // a memory binding through the control state, so binding propagation
-    // itself is not tested, and no failover happens.
+    // itself is not tested. DD-009 G9 makes a published dedicated epoch a
+    // permanent floor for its tenant lineage, so this section stays at
+    // epoch 1; the reader's epoch check runs at the failover's epoch-2 fence
+    // below, and the killed-reader fallback after that failover.
     let reader_partition = Partition::start(emulator_host.to_owned());
     let absolute = root.canonicalize().unwrap();
     let reader_target = absolute.join("reader-target.json");
@@ -1535,13 +1548,16 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         reader_ready(&reader)
     });
     let reader_url = format!("http://{}", reader.address);
-    let reader_route = |gateway: &Proc, binding_generation: u64, epoch: u64| {
+    let reader_directory = |binding_generation: u64, epoch: u64| {
         let mut directory = routes(&a_url);
         directory[2]["reader"] = json!(reader_url);
         directory[2]["read_routing"] = json!("readers");
         directory[2]["binding_generation"] = json!(binding_generation);
         directory[2]["epoch"] = json!(epoch);
-        write_directory(&routes_file, &directory);
+        directory
+    };
+    let reader_route = |gateway: &Proc, binding_generation: u64, epoch: u64| {
+        write_directory(&routes_file, &reader_directory(binding_generation, epoch));
         let generation = control_state(
             &paths,
             "update",
@@ -1552,6 +1568,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         eventually("reader route", Duration::from_secs(10), || {
             ready_generation(gateway) == Some(generation)
         });
+        generation
     };
     let count = |gateway: &mut Proc, name: &str, code: &str| {
         gateway.drain_events();
@@ -1639,45 +1656,13 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     // A binding generation the reader does not report.
     reader_route(&g1, 1, 1);
     falls_back(&mut g1, "reader_ineligible");
-
-    // An epoch above both backends' (a directory edit, not a failover):
-    // the reader is ineligible and the writer's answer is refused as
-    // deposed, so the read fails closed instead of serving either.
-    reader_route(&g1, 0, 2);
-    let before = (
-        count(&mut g1, fallback, "reader_ineligible"),
-        count(&mut g1, upstream_failed, "backend_epoch_stale"),
-    );
-    let refused = g1.call("GET", "/v1/collections", "", as_t3);
-    assert_eq!(
-        (refused.status, refused.code()),
-        (503, Some("backend_epoch_stale")),
-        "{refused:?}"
-    );
-    g1.wait_event(upstream_failed, Some("backend_epoch_stale"));
-    assert_eq!(
-        (
-            count(&mut g1, fallback, "reader_ineligible"),
-            count(&mut g1, upstream_failed, "backend_epoch_stale"),
-        ),
-        (before.0 + 1, before.1 + 1),
-        "{:?}",
-        g1.seen
-    );
+    // Back to the generation the reader reports: it serves again.
     reader_route(&g1, 0, 1);
     reader_serves(&mut g1);
 
-    // A killed reader: nothing reaches it, so each read is sent once more,
-    // to the writer.
-    drop(reader);
-    let before = count(&mut g1, upstream_failed, "backend_unavailable");
-    falls_back(&mut g1, "backend_unavailable");
-    assert_eq!(
-        count(&mut g1, upstream_failed, "backend_unavailable") - before,
-        3,
-        "{:?}",
-        g1.seen
-    );
+    // Writer-only routing, still at epoch 1: every epoch-1 route is
+    // published before the first epoch-2 one (G9). The reader keeps
+    // running, unrouted, for the fence below.
     write_directory(&routes_file, &routes(&a_url));
     let writer_only = control_state(
         &paths,
@@ -1689,21 +1674,22 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     eventually("writer-only route", Duration::from_secs(10), || {
         ready_generation(&g1) == Some(writer_only) && ready_generation(&g2) == Some(writer_only)
     });
-    drop(reader_partition);
 
     // Writer failover behind the gateway (recovery, offline): the route is
     // fenced at epoch 2 first, so the still-running epoch-1 writer's
-    // answers are refused, not served. The old writer is then stopped, which
-    // is what `--old-replicas 0` attests here (test-only; a real operator
-    // must prove every old replica stopped), and the dedicated route fails
-    // closed with 502. `failover execute` moves the authority to epoch 2
-    // over the archived base; a replacement writer starting from no
-    // database file restores exactly that base and claims; routed to it, the
-    // gateway serves the restored base with epoch-2 stamps and accepts new
-    // writes. Writes acknowledged after the archived base (`own`) are lost,
-    // as the report's `archived` head bounds. This exercises the existing
-    // authority, restore and gateway epoch check together; it is not ACA
-    // revision fencing, a failover automation or a measurement.
+    // answers are refused, not served; while the reader is still routed,
+    // that fence is an epoch above both backends'. The old writer is then
+    // stopped, which is what `--old-replicas 0` attests here (test-only; a
+    // real operator must prove every old replica stopped), and the
+    // dedicated route fails closed with 502. `failover execute` moves the
+    // authority to epoch 2 over the archived base; a replacement writer
+    // starting from no database file restores exactly that base and
+    // claims; routed to it, the gateway serves the restored base with
+    // epoch-2 stamps and accepts new writes. Writes acknowledged after the
+    // archived base (`own`) are lost, as the report's `archived` head
+    // bounds. This exercises the existing authority, restore and gateway
+    // epoch check together; it is not ACA revision fencing, a failover
+    // automation or a measurement.
     let failover_cli = |verb: &str, extra: &[&str]| {
         let mut args: Vec<&std::ffi::OsStr> = vec![
             "failover".as_ref(),
@@ -1740,7 +1726,59 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         (t3_listing.status, &t3_listing.body)
     );
     assert!(epoch_one.head.contains("x-vlite-epoch: 1"), "{epoch_one:?}");
+    // The fence with the reader still routed: an epoch above both backends'
+    // (a directory edit before the failover). The reader is ineligible and
+    // the writer's answer is refused as deposed, so the read fails closed
+    // instead of serving either.
+    let fenced_generation = reader_route(&g1, 0, 2);
+    let before = (
+        count(&mut g1, fallback, "reader_ineligible"),
+        count(&mut g1, upstream_failed, "backend_epoch_stale"),
+    );
+    let refused = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (503, Some("backend_epoch_stale")),
+        "{refused:?}"
+    );
+    g1.wait_event(upstream_failed, Some("backend_epoch_stale"));
+    assert_eq!(
+        (
+            count(&mut g1, fallback, "reader_ineligible"),
+            count(&mut g1, upstream_failed, "backend_epoch_stale"),
+        ),
+        (before.0 + 1, before.1 + 1),
+        "{:?}",
+        g1.seen
+    );
+    // G9: the published epoch never goes back. Lowering it to 1 (the reader
+    // route this test once restored here) is refused with
+    // route_epoch_regression and publishes nothing: the gateway still
+    // fails closed, and the next accepted update takes the very next
+    // generation.
+    write_directory(&routes_file, &reader_directory(0, 1));
+    let (lowered, value, stderr) = control_state_cli(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes_file.as_os_str()],
+    );
+    assert!(
+        !lowered && stderr.contains("route_epoch_regression"),
+        "lowering the published epoch to 1 must be refused: {value} {stderr}"
+    );
+    let still = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(
+        (still.status, still.code()),
+        (503, Some("backend_epoch_stale")),
+        "{still:?}"
+    );
+    // The writer-only fence: the epoch-1 writer alone is refused as deposed.
     publish_dedicated(format!("http://{}", backend_b.address), 2, &[&g1]);
+    assert_eq!(
+        ready_generation(&g1),
+        Some(fenced_generation + 1),
+        "the refused update must not publish a generation"
+    );
     let before = count(&mut g1, upstream_failed, "backend_epoch_stale");
     let fenced = g1.call("GET", "/v1/collections", "", as_t3);
     assert_eq!(
@@ -1755,6 +1793,8 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         "{:?}",
         g1.seen
     );
+    // The reader stops here; its fallback is checked after the failover.
+    drop(reader);
     drop(backend_b);
     let down = g1.call("GET", "/v1/collections", "", as_t3);
     assert_eq!(
@@ -1833,6 +1873,23 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         (listing.status, &listing.body),
         (t3_listing.status, &t3_listing.body)
     );
+    // A killed reader (stopped at the fence): nothing reaches it, so each
+    // read is sent once more, to the writer, now the epoch-2 replacement.
+    reader_route(&g1, 0, 2);
+    let before = count(&mut g1, upstream_failed, "backend_unavailable");
+    falls_back(&mut g1, "backend_unavailable");
+    assert_eq!(
+        count(&mut g1, upstream_failed, "backend_unavailable") - before,
+        3,
+        "{:?}",
+        g1.seen
+    );
+    publish_dedicated(
+        format!("http://{}", replacement.address),
+        2,
+        &[&g1, &replacement],
+    );
+    drop(reader_partition);
     let backend_b = replacement;
 
     // Drain: readiness reports draining before the listener closes, then

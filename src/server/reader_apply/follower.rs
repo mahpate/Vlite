@@ -20,6 +20,10 @@ use crate::server::{
     serve_mode::unix_ms,
 };
 
+#[path = "strict.rs"]
+mod strict;
+pub use strict::{EnrollmentHead, EnrollmentTarget};
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReaderApplyConfig {
@@ -35,6 +39,10 @@ pub struct ReaderApplyConfig {
     /// the prefix honours reader pin objects.
     #[serde(default)]
     pub isolated_pins: bool,
+    /// Absent only for legacy profiles. Trusted materialization must prevent
+    /// omission/downgrade in the strict DD-009 profile.
+    #[serde(default)]
+    pub enrollment_target: Option<EnrollmentTarget>,
 }
 
 fn invalid(detail: &str) -> String {
@@ -62,6 +70,12 @@ impl ReaderApplyConfig {
         }
         let config: Self = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("configuration fields are invalid"))?;
+        config.validate(served)?;
+        Ok(config)
+    }
+
+    fn validate(&self, served: &Path) -> Result<(), String> {
+        let config = self;
         if !config.follower_dir.is_absolute()
             || config
                 .follower_dir
@@ -97,13 +111,19 @@ impl ReaderApplyConfig {
         {
             return Err(invalid("served path must be slot A"));
         }
-        Ok(config)
+        if let Some(target) = &config.enrollment_target {
+            target
+                .validate(&config.target_file)
+                .map_err(|_| invalid("invalid strict enrollment target"))?;
+        }
+        Ok(())
     }
 }
 
 struct State {
     served: usize,
     released: bool,
+    strict_head: Option<crate::server::authority::HeadRef>,
 }
 
 struct Follower {
@@ -276,11 +296,26 @@ impl ReaderApply {
         now: u64,
         clock: Clock,
     ) -> Result<Self, ApiError> {
+        if config.enrollment_target.is_some() {
+            config
+                .validate(&config.follower_dir.join("reader-a").join("database.vlite"))
+                .map_err(|_| {
+                    error(
+                        "reader_apply_invalid",
+                        "invalid strict reader configuration",
+                    )
+                })?;
+        }
         let progress = Arc::new(Progress::with_clock(clock));
         // Anchored before the authoritative read: every read, fetch, apply
         // and copy below consumes the staleness bound.
         let anchor = progress.sample().ok_or_else(clock_invalid)?;
         let authority = sets.read_authority()?;
+        let strict_record = config
+            .enrollment_target
+            .as_ref()
+            .map(|target| target.resolve(&sets, authority.as_ref()))
+            .transpose()?;
         let head = authority
             .as_ref()
             .map(|observed| {
@@ -288,7 +323,13 @@ impl ReaderApply {
                     .record
                     .head
                     .as_ref()
-                    .or(observed.record.base.as_ref())
+                    .or_else(|| {
+                        config
+                            .enrollment_target
+                            .is_none()
+                            .then_some(observed.record.base.as_ref())
+                            .flatten()
+                    })
                     .ok_or_else(|| {
                         error(
                             "reader_apply_no_set",
@@ -297,14 +338,23 @@ impl ReaderApply {
                     })
             })
             .transpose()?;
-        let listing = sets.list()?;
-        let chosen = listing
-            .sets
-            .iter()
-            .filter_map(|set| set.record.as_ref())
-            .find(|record| {
-                record.state == SetState::Published
-                    && head.is_none_or(|head| head.set_id == record.set_id)
+        let listing = if config.enrollment_target.is_none() {
+            Some(sets.list()?)
+        } else {
+            None
+        };
+        let chosen = strict_record
+            .as_ref()
+            .or_else(|| {
+                listing
+                    .as_ref()?
+                    .sets
+                    .iter()
+                    .filter_map(|set| set.record.as_ref())
+                    .find(|record| {
+                        record.state == SetState::Published
+                            && head.is_none_or(|head| head.set_id == record.set_id)
+                    })
             })
             .ok_or_else(|| {
                 error(
@@ -321,7 +371,12 @@ impl ReaderApply {
                 }
             }
         } else {
-            for record in listing.sets.iter().filter_map(|set| set.record.as_ref()) {
+            for record in listing
+                .iter()
+                .flat_map(|listing| &listing.sets)
+                .filter_map(|set| set.record.as_ref())
+                .chain(strict_record.iter())
+            {
                 for pin in record.pins.iter().filter(|pin| pin.reason == reason) {
                     sets.release(&record.set_id, &pin.id, now)?;
                 }
@@ -409,6 +464,37 @@ impl ReaderApply {
                 cloud::create_private_file(&dirs[1].join("database.vlite")).map_err(io_error)?;
             std::io::copy(&mut input, &mut output).map_err(io_error)?;
             output.sync_all().map_err(io_error)?;
+            drop(output);
+            if let Some(target) = &config.enrollment_target {
+                for dir in &dirs {
+                    let path = dir.join("database.vlite");
+                    let verification = crate::maintenance::verify(&path)
+                        .map_err(|e| error("reader_apply_verify_failed", e.to_string()))?;
+                    if verification.inspection.commits != sequence
+                        || verification.inspection.incomplete_tail_bytes != 0
+                    {
+                        return Err(error(
+                            "reader_apply_verify_failed",
+                            "strict served copy differs from selected head",
+                        ));
+                    }
+                    let database = Database::open_read_only(&path)
+                        .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+                    let matches = database.lineage().map(cloud::lineage_hex).as_deref()
+                        == Some(target.lineage.as_str());
+                    database
+                        .close()
+                        .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+                    if !matches {
+                        return Err(error(
+                            "reader_apply_verify_failed",
+                            "strict served copy lineage differs",
+                        ));
+                    }
+                }
+                target.validate(&config.target_file)?;
+                target.recheck(&sets, head.expect("strict head validated"))?;
+            }
             Ok((fetched, sequence))
         })();
         let (fetched, sequence) = match enrolled {
@@ -427,6 +513,14 @@ impl ReaderApply {
             release(&sets, isolated, &chosen.set_id, &pin.id, now);
             return Err(clock_invalid());
         }
+        if config.enrollment_target.is_some() && progress.freshness(progress.observation()).stale {
+            clean_slots(&dirs);
+            release(&sets, isolated, &chosen.set_id, &pin.id, now);
+            return Err(error(
+                "reader_apply_stale",
+                "strict enrollment consumed its freshness bound",
+            ));
+        }
         log_stderr(
             "info",
             "reader_apply",
@@ -436,6 +530,7 @@ impl ReaderApply {
             })
             .to_string(),
         );
+        let strict_head = config.enrollment_target.as_ref().and(head).cloned();
         Ok(Self {
             inner: Arc::new(Follower {
                 sets,
@@ -449,6 +544,7 @@ impl ReaderApply {
                 state: Mutex::new(State {
                     served: 0,
                     released: false,
+                    strict_head,
                 }),
             }),
             worker: None,
@@ -573,6 +669,21 @@ impl Follower {
         };
         let result = (|| {
             let authority = self.sets.read_authority()?;
+            if let Some(target) = &self.config.enrollment_target {
+                if authority.as_ref().is_some_and(|observed| {
+                    observed.record.phase == crate::server::authority::Phase::Recovering
+                }) {
+                    return Ok(Step::Retry);
+                }
+                target.resolve(&self.sets, authority.as_ref())?;
+                if let Some(previous) = &state.strict_head {
+                    EnrollmentTarget::check_extension(
+                        &self.sets,
+                        target.serving(authority.as_ref())?,
+                        previous,
+                    )?;
+                }
+            }
             if self.ha.is_some() && authority.is_none() {
                 return Err(crate::server::authority::AuthorityError::Missing.into());
             }
@@ -583,7 +694,13 @@ impl Follower {
                         .record
                         .head
                         .as_ref()
-                        .or(observed.record.base.as_ref())
+                        .or_else(|| {
+                            self.config
+                                .enrollment_target
+                                .is_none()
+                                .then_some(observed.record.base.as_ref())
+                                .flatten()
+                        })
                         .ok_or_else(|| {
                             error(
                                 "reader_apply_no_set",
@@ -684,10 +801,16 @@ impl Follower {
                     "the archive head moved backwards",
                 ));
             }
+            if let Some(target) = &self.config.enrollment_target {
+                target.recheck(&self.sets, head.expect("strict head validated"))?;
+            }
             if sequence == served {
                 if !record(served) {
                     log_clock_invalid();
                     return Ok(Step::Retry);
+                }
+                if self.config.enrollment_target.is_some() {
+                    state.strict_head = head.cloned();
                 }
                 return Ok(Step::Confirmed);
             }
@@ -705,12 +828,18 @@ impl Follower {
                 .swap_reader_generation(next)
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
             state.served = standby;
+            if let Some(target) = &self.config.enrollment_target {
+                target.recheck(&self.sets, head.expect("strict head validated"))?;
+            }
             if !record(sequence) {
                 // The new generation is served; its sequence must not stay
                 // behind it, so keep the earlier anchor and retry.
                 self.progress.hold(sequence, epoch);
                 log_clock_invalid();
                 return Ok(Step::Retry);
+            }
+            if self.config.enrollment_target.is_some() {
+                state.strict_head = head.cloned();
             }
             log_stderr(
                 "info",
