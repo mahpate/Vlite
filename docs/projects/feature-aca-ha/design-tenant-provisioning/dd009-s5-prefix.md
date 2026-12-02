@@ -1082,3 +1082,111 @@ These need files outside this slice's write scope, so they are proposed rather t
   - release the slot or report lifecycle success only once the startup claim (S2), the baseline and head, admission and route (S3), and reader replacement and quarantine (S4, S6) all have exact receipts. A `TransferReceipt` alone is never completion.
 - **CR-S5-L5: the other legacy mutation paths (G1).** Directory replacement and admin deletion (PRD section 3.3 item 7) must also refuse a managed target, or join its lifecycle, before any effect. This slice covers only the manual and automatic failover shortcuts.
 - **CR-S5-L6: control-host barriers around T (pool owner, `writer_authority/barrier.rs`).** If S8 must pause the control host's side of T, add `Barrier` variants such as `before-transfer-cas` and `after-transfer-before-seal`. Place their `reach_with` sites on the S7 path that dispatches the real `prepare_transfer`. Example interleavings: an old writer's head CAS against T, or a startup attempt against a second T. This slice adds none, because the offline phase-two driver is never S8's dispatch path.
+
+## Decision 17: the integrator CRs move to this slice
+
+- **Authority.** Coordinator decision 17, made under the user's delegation, moves CR-S5-1, CR-S5-L1, CR-S5-L3 and CR-S5-L5 to this slice. CR-S5-L4 waits for S2c. The write scope grows to the integrator files these CRs need, except the S2 session's files: `src/server.rs`, `src/bin/vlite-server.rs`, `writer_authority*` and the writer-image files. Changes those files need are sent to the coordinator as snippets.
+- **Base.** HA `6005c9df`, merged as `2332dd3e`.
+- **Approval (HA-COORD, 2026-12-02).** The coordinator approved the three designs below with these changes:
+  1. The classifier keeps the legacy codes: a missing record is `failover_authority_missing`, an invalid one is `failover_authority_invalid`, and only a store or read failure is `failover_profile_unavailable`.
+  2. CR-S5-1 ships as two commits. Commit 1 is the authority part only (S2 builds on it); commit 2 is the classifier.
+  3. The coordinator checks these tests:
+     - legacy bytes are golden;
+     - every transition keeps the marker (claim, advance_head, barrier, prepare_transfer and `candidate()`);
+     - an unknown profile is invalid;
+     - a test-local copy of the pre-change `Record` refuses a marked record;
+     - the classifier mutants Err→Legacy, DisposableV1→Legacy and a dropped `skip_serializing_if` are killed.
+  4. L5's new 409s are documented in OpenAPI and the API docs. No `src/dashboard` source changes, because the tour hashes depend on them.
+  5. L1 is approved, including `Slot.target: Option<TargetBinding>`. The binding record is create-only and stays after completion.
+  6. `docs/HA-ACA.md` is edited only after merging `origin/mahpate-ha-docs`.
+
+  The order is CR-S5-1 (two commits), then L5, L1 and L3.
+
+### CR-S5-1 design: the profile marker lives in the authority record
+
+The choice is option A, the coordinator's preferred option: evidence bound to the target's authority, so changing it takes an authority write.
+
+- **Marker.** `authority::Record` gains `writer_profile: Option<WriterProfile>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`. `WriterProfile` has one value, `disposable-v1`.
+  - Absent means legacy, so every existing record keeps its exact bytes.
+  - There is no explicit `"legacy"` value, and `null` is refused (`deserialize_with`), so legacy has exactly one encoding.
+  - An unknown value does not parse, so the whole record is `Invalid`.
+- **No API call adds or removes it.** `Record` is `deny_unknown_fields`, and every transition clones the record it is given: `claim`, `advance_head`, `barrier` (the same bytes), `prepare_transfer` and phase two's `candidate()`. Only creation builds a record, and creation is `Cond::Create`.
+  - A new `create_profiled(installation, scope, lineage, profile)` writes the marker at E=1.
+  - `create` keeps its signature and behaviour (legacy, now through `create_profiled` without a profile), because S2's `authority init` calls it.
+  - Changing the marker of an existing record therefore takes a raw store write, which is outside property P, like a raw authority rollback.
+- **Version skew fails closed.** A binary without the field refuses a marked record (`deny_unknown_fields`). An old control host reports `failover_authority_invalid`, and an old writer cannot claim.
+- **Classifier.** `failover::AuthorityProfiles` replaces the production `NoManagedTargets` in `failover_command` and `auto_command`.
+  - It makes exactly one `AuthorityStore::read` per manual command and per supervisor tick.
+  - No marker gives `Legacy`, and `disposable-v1` gives `Managed`.
+  - From that same read, a missing record gives `Missing` and an invalid one `Invalid` (an unknown profile included). Only a store or read failure gives `Unreadable`, refused as `failover_profile_unavailable`.
+  - It never writes, and it never reads a guard, because legacy shared-SMB managed tenants hold guards too.
+  - `NoManagedTargets` stays, for tests only.
+- **Legacy behaviour kept (approval change 1).** Every case refuses before any write, and the single read leaves no gap between the check and its use.
+  - A manual report or execute against a missing or invalid record refuses with its legacy code, `failover_authority_missing` or `failover_authority_invalid`. It emits the same single `failover_refused` event, which the report step used to emit.
+  - The supervisor tick keeps its legacy outcomes for a missing or invalid record: `Disabled`, `Held("policy_unavailable")` or `Held("authority_unavailable")`. It still emits no event, and it never acts on the record.
+- **Creation path.** `tenant_provisioning::establish_authority` creates the authority with the tenant's profile (see L5: the control-state marker is its source), and an existing record with another profile is refused `authority_identity_mismatch`, never rewritten. The profile is part of the target's identity, like the installation, scope and lineage that code already covers, so no new code reaches the dashboard.
+- **Why not `{prefix}profile.json` (S2 interface section 2).**
+  - Absent means legacy, so one unconditional delete of that file silently downgrades a managed target.
+  - A binary that predates the file ignores it.
+  - It is a second object, so its creation is not atomic with the authority's.
+- **Why not a schema tag** (for example a second `schema` string). It avoids touching the six `Record` literals, but it overloads the format version, and a copied `schema: SCHEMA` silently means legacy. A field makes every construction site choose a profile, and it follows G9's optional-field pattern.
+- **S2 change requests** (sent as snippets; S2 owns the files).
+  - **CR-S5-S2a.** A `disposable-v1` writer refuses, before its claim, an authority record without the `disposable-v1` marker, and a `legacy` writer refuses a marked record. Then every serving disposable attempt is on a target the classifier calls `Managed`.
+  - **CR-S5-S2b.** `authority init` gains `--writer-profile legacy|disposable-v1` (default `legacy`) and calls `create_profiled`; `authority show` prints `writer_profile`.
+- **CR-S4-1** (the S4 reader dispatch) can reuse `AuthorityProfiles`, or read `Record::writer_profile`, as is.
+
+### CR-S5-L5 design: a control-state twin of the marker
+
+- **Why a second marker.** No route names its authority store, so a control-state edit cannot read the authority marker. The control state gets its own: `Snapshot.writer_profiles`, a list of (tenant, profile), absent (and so byte-identical) until the first.
+- **One decision, two stores.** The managed create sets it inside its reservation CAS (`Snapshot::mark_writer_profile`: the tenant's slot reserved by a create, and the tenant unrouted). `establish_authority` then copies it into the authority record through `create_profiled`. So the one creation-time decision lands in both stores before the tenant is ever routable.
+- **Permanent.** Every control-state write carries the markers forward, like G9's floors. A write that changes one is refused.
+- **Legacy edits.** `Objects::apply` covers legacy directory replacement, revoke, suspend and resume, and admin re-import (so admin deletion). It treats a marked tenant like a reserved one, permanently: only a restriction may change it. Anything else is refused 409 `lifecycle_managed_tenant`, and nothing is written.
+- **Admin deletion before any effect.** On a server with tenant deployments configured, `DELETE /v1/admin/tenants/{id}` reads the control state and refuses a marked tenant with the same code before it touches the admin directory. On a server without that configuration, the local deletion still happens and only its publication is refused, as for reserved tenants today.
+
+### CR-S5-L1 design: the production lifecycle slot adapter
+
+- **Sources.** The control-state slot gives the holder, `cancellation_requested` and `Lifecycle.generation`. Nothing in the control state or a provisioning intent records a `TargetBinding` or a guard version. So a create-only target-binding record is added per operation in the operations store: `{tenant, operation_id, request_digest, lifecycle_generation, target, guard_bound}`.
+- **Writing the record.** `bind_target` writes it at DD-009 admission, right after the reservation. It checks that the slot is reserved by that operation with that request digest and generation, uncancelled. It binds the guard version it observes, refusing a guard another operation holds, first writer wins. The record is create-only, and nothing deletes it: it stays after the operation completes, as the record of what that reservation bound.
+- **Reading the slot.** The adapter requires the record's operation, request digest and generation to equal the slot's.
+- **Port change.** `Slot.target` becomes `Option<TargetBinding>`. A holder without a record (any non-DD-009 operation) is reported as itself, so another operation reads as `lifecycle_slot_foreign`, not as unavailable. A record that does not match its slot, and any read or parse error, give `SlotUnavailable`.
+- **Constructor and codes.** `ControlSlots::connect(&Source)` mirrors `Deployments::connect`. The five `lifecycle_*` codes go into the runbook.
+
+### CR-S5-1 commit 1: the authority-record marker
+
+- **Change.** In `authority.rs`:
+  - `WriterProfile` (one value, `disposable-v1`);
+  - `Record.writer_profile` with `#[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_profile")]`;
+  - `create_profiled(installation, scope, lineage, profile)`;
+  - `create` keeps its signature and behaviour, calling `create_profiled` without a profile.
+
+  The five test-only `Record` literals gain `writer_profile: None`: `failover_harness.rs`, `failover_phase_two_tests.rs`, `tenant_provisioning/tests.rs`, `tenant_provisioning/aca/evidence/tests.rs` and the test module of `tenant_provisioning/worker/readers.rs`. No production path writes a profile yet, so production behaviour is unchanged.
+- **Tests.** Selector: `cargo test --locked --features server --lib -- server::authority:: phase_two_transfer_keeps_the_writer_profile`.
+  - `authority::tests::a_profile_is_written_at_creation_and_every_transition_keeps_it`:
+    - `create_profiled` writes `"writer_profile":"disposable-v1"`;
+    - claim, advance_head, barrier, prepare_transfer, and the claim and head at E+1 all keep it, in both the returned observation and the stored record.
+  - `authority::tests::a_legacy_record_has_one_encoding`:
+    - a legacy record has no key and re-encodes byte for byte;
+    - `null`, `"legacy"`, `"disposable-v2"`, `"DisposableV1"` and `1` make the record `Invalid`;
+    - `"disposable-v1"` reads back.
+  - `authority::tests::legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record`:
+    - a golden legacy record parses and re-encodes to the same string;
+    - `PreChange`, a test-local copy of the pre-change `Record` (`deny_unknown_fields`), reads legacy bytes and refuses marked ones with ``unknown field `writer_profile` ``.
+  - `failover_phase_two::tests::phase_two_transfer_keeps_the_writer_profile`: `candidate()` and the landed T record keep the marker.
+- **Red.** The scaffold had the field and `create_profiled`, but `create_profiled` wrote no profile. Result: 2 failed, 2 passed; the passes are the two pins, the encoding test and the phase-two test.
+  - `a_profile_is_written_at_creation_and_every_transition_keeps_it` panicked at the `contains(r#""writer_profile":"disposable-v1""#)` assertion. The raw record had no key.
+  - `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record`: ``called `Result::unwrap_err()` on an `Ok` value: PreChange { … }``. The pre-change parser accepted the record that should have been marked.
+- **Green.** The selector above: 22 passed.
+- **Mutants.** Selector `server::authority server::failover`, 170 tests; all nine are killed.
+
+  | ID | Mutation | Failing tests |
+  |---|---|---|
+  | C1-M1 | drop `skip_serializing_if` | 111, including the golden and encoding tests: a legacy record then writes `null`, which every read refuses |
+  | C1-M1b | drop `skip_serializing_if` and `deserialize_with` (`#[serde(default)]`) | `a_legacy_record_has_one_encoding`, `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record` |
+  | C1-M2 | drop `deserialize_with` (`null` accepted) | `a_legacy_record_has_one_encoding` |
+  | C1-M3 | `create_profiled` writes `writer_profile: None` | `a_profile_is_written_at_creation_and_every_transition_keeps_it`, `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record` |
+  | C1-M4 | `claim` clears the marker | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M5 | `advance_head` clears it | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M6 | `barrier` rewrites the record without it | `a_profile_is_written_at_creation_and_every_transition_keeps_it`, `phase_two_transfer_keeps_the_writer_profile` |
+  | C1-M7 | `prepare_transfer` clears it | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M8 | phase two's `candidate()` clears it | `phase_two_transfer_keeps_the_writer_profile` |
+- **Validation.** `cargo fmt --check` passed. `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passed (the first run flagged `result_large_err` on a test closure, now fixed). The full lib (`cargo test --locked --features server --lib --no-fail-fast`): 3057 passed, 0 failed, 10 ignored.
