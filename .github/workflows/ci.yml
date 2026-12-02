@@ -593,6 +593,56 @@ jobs:
           Write-Host "All $($results.Count) HA PowerShell suite runs passed."
           exit 0
 
+  # The offline unit tests of the HA Python helpers there (the measurement entrypoint and fixture, and the
+  # qualification file REST probe): every test_*.py and *.test.py under deploy/azure-container-apps/ha. They
+  # use the standard library only and run on Linux with Python 3.11, as in the measurement image
+  # (rust:1.89-bookworm): Windows skips their POSIX branches (0600 files, process-group kill, private
+  # directories) and the fixture's path rules are POSIX-only. Each file runs in its own process even after
+  # another one fails; the step prints a per-test table and fails at the end. No test is excluded.
+  ha-python:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run every HA Python test, then fail if any failed
+        run: |
+          # Not -e: a failing test must not stop the others.
+          set +e -uo pipefail
+          mapfile -t tests < <(find deploy/azure-container-apps/ha -type f \( -name 'test_*.py' -o -name '*.test.py' \) | LC_ALL=C sort)
+          if [ "${#tests[@]}" -eq 0 ]; then echo "::error::No HA Python test found"; exit 1; fi
+          log="$(mktemp)"
+          rows=()
+          failed=0
+          for test in "${tests[@]}"; do
+            echo "::group::$test"
+            start=$SECONDS
+            python "$test" 2>&1 | tee "$log"
+            code=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            ran="$(sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' "$log" | tail -n 1)"
+            if [ "$code" -eq 0 ] && [ "${ran:-0}" -gt 0 ]; then
+              result=pass
+            else
+              if [ "$code" -eq 0 ]; then result="FAIL (no tests ran)"; else result="FAIL (exit $code)"; fi
+              failed=$((failed + 1))
+              echo "::error title=HA Python test failed::$test exited with $code after ${ran:-0} tests"
+            fi
+            rows+=("| $test | $result | ${ran:--} | $((SECONDS - start)) |")
+          done
+          table="$(printf '%s\n' '| Test | Result | Tests | Seconds |' '|---|---|---:|---:|' "${rows[@]}")"
+          echo "$table"
+          echo "$table" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::$failed of ${#tests[@]} HA Python tests failed"
+            exit 1
+          fi
+          echo "All ${#tests[@]} HA Python tests passed."
+
   wasm:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -643,7 +693,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check

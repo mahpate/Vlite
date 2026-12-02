@@ -447,7 +447,13 @@ try {
     $trialOptions = @{ Id = 't26'; SourceRevision = $revision; OutDir = (Join-Path $scratch 'plan-trial'); Plan = $true; Measurements = @('MEAS-004') }
     $defaultJson = ConvertTo-Json @(Invoke-VLiteMeas -Options $trialOptions.Clone() 6>$null) -Depth 40
     $fixedJson = ConvertTo-Json @(Invoke-VLiteMeas -Options ($trialOptions.Clone() + @{ GatewayTrial = 'fixed-two' }) 6>$null) -Depth 40
-    Assert ($defaultJson -ceq $fixedJson) 'Explicit fixed-two must equal the default plan'
+    # Each plan stamps its own one-day expiry at second resolution, so two plans built a moment apart can
+    # straddle a second. Mask exactly that stamp, asserted to occur once per plan so that a future second
+    # timestamp cannot hide a difference, and compare everything else exactly.
+    $expiry = 'vliteMeasurementExpires=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ'
+    Assert ([regex]::Matches($defaultJson, $expiry).Count -eq 1 -and [regex]::Matches($fixedJson, $expiry).Count -eq 1) 'Each plan must stamp exactly one expiry'
+    Assert (($defaultJson -creplace $expiry, 'vliteMeasurementExpires=<expiry>') -ceq
+        ($fixedJson -creplace $expiry, 'vliteMeasurementExpires=<expiry>')) 'Explicit fixed-two must equal the default plan'
     Assert (-not $defaultJson.Contains('http_concurrency') -and -not $defaultJson.Contains('InventoryDuring') -and
         -not $defaultJson.Contains('http-concurrency')) 'Default plan has no scale trial'
     $scaleSteps = @(Invoke-VLiteMeas -Options ($trialOptions.Clone() + @{ GatewayTrial = 'scale'; GatewayScaleThreshold = '10' }) 6>$null)
