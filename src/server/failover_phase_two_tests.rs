@@ -392,27 +392,47 @@ fn phase_two_journal_round_trip_preserves_cli_report_and_exact_transfer() {
 
 /// DD-009 CR-S5-1: phase two's T keeps the writer profile, because
 /// `candidate()` clones the observed record: the transfer cannot turn a
-/// managed target into a legacy one.
+/// managed target into a legacy one. Its receipt names the profile; a
+/// legacy receipt has no profile key, as before profiles.
 #[test]
 fn phase_two_transfer_keeps_the_writer_profile() {
-    let profile = Some(crate::server::authority::WriterProfile::DisposableV1);
-    let mut world = World::new();
-    world.initial.writer_profile = profile;
-    world.memory.set_raw(
-        "authority/authority.json",
-        &serde_json::to_vec(&world.initial).unwrap(),
-    );
-    world.pending();
-    let before = world.driver().load(world.id()).unwrap();
-    let candidate = before.record.execution.unwrap().candidate.unwrap();
-    assert_eq!(candidate.writer_profile, profile);
-    let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
-    assert_eq!(done.phase, OperationPhase::TransferPrepared);
-    let landed = AuthorityStore::new(world.memory.clone(), "authority/".into())
-        .read()
-        .unwrap()
-        .record;
-    assert_eq!((landed.epoch, landed.writer_profile), (2, profile));
+    for profile in [
+        None,
+        Some(crate::server::authority::WriterProfile::DisposableV1),
+    ] {
+        let mut world = World::new();
+        world.initial.writer_profile = profile;
+        world.memory.set_raw(
+            "authority/authority.json",
+            &serde_json::to_vec(&world.initial).unwrap(),
+        );
+        world.pending();
+        let before = world.driver().load(world.id()).unwrap();
+        let candidate = before.record.execution.unwrap().candidate.unwrap();
+        assert_eq!(candidate.writer_profile, profile);
+        let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+        assert_eq!(done.phase, OperationPhase::TransferPrepared);
+        let landed = AuthorityStore::new(world.memory.clone(), "authority/".into())
+            .read()
+            .unwrap()
+            .record;
+        assert_eq!((landed.epoch, landed.writer_profile), (2, profile));
+        let Some(TerminalOutcome::TransferPrepared { record, .. }) = &done.terminal else {
+            panic!("{done:?}");
+        };
+        assert_eq!(
+            record.writer_profile, profile,
+            "the receipt names the profile"
+        );
+        assert_eq!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("writer_profile")
+                .cloned(),
+            profile.map(|_| serde_json::json!("disposable-v1")),
+            "{profile:?}"
+        );
+    }
 }
 
 #[test]
