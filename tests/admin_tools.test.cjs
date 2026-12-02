@@ -1839,8 +1839,8 @@ async function tenantDeploymentWriteTests() {
   assert.deepEqual(terminal, ["cancelled", "retired", "succeeded"]);
   for (const phase of terminal) assert.equal(deploymentTerminal({ phase, observed: {} }), true, phase);
   const admin = sourceOf("src/server/tenant_provisioning/admin.rs");
-  const render = admin.match(/let \(phase, next_step\) = match [\s\S]*?\n    \};/)?.[0];
-  assert.ok(render, "the phase match in admin.rs render() was not found");
+  const render = admin.match(/\nfn shown\([\s\S]*?\n\}/)?.[0];
+  assert.ok(render, "the phase match in admin.rs shown() was not found");
   const rendered = [...new Set([...render.matchAll(/=>\s*\(\s*"([a-z_]+)"/g)].map((m) => m[1]))].sort();
   assert.deepEqual(Object.keys(DEPLOY_PHASES).sort(), rendered, "DEPLOY_PHASES must list exactly the phases admin.rs renders");
   assert.deepEqual(Object.keys(DEPLOY_PHASES).filter((phase) => deploymentTerminal({ phase, observed: {} })).sort(), terminal);

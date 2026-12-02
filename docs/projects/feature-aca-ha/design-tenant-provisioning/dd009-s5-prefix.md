@@ -29,7 +29,8 @@
   | `c310caac` | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
   | `220ac92d` | Decision 23 slice 1 (23(a)): the `transfer` operation kind |
   | `78cd0fe3` | Decision 23 slice 1: its evidence (red, mutants, validation) |
-  | (this commit) | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
+  | `34e18101` | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
+  | (this commit) | REG-008: the served phase enum names `retired` |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
@@ -1824,7 +1825,7 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   | O2 | the approved parity edit dropped | parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
 
 - **Validation at `220ac92d`.** Full lib (`cargo test --locked --features server --lib -j 6 --no-fail-fast`): 3190 passed, 0 failed, 10 ignored (`d23-kind-fulllib.txt`). Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-kind-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py` (6 tests), `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass, with no `src/dashboard` or `site` change.
-- **Noted, not changed.** The served OpenAPI's operation phase enum lacks `retired`, which the routes can return today. That predates this slice; it is reported to the coordinator.
+- **Noted, not changed.** The served OpenAPI's operation phase enum lacks `retired`, which the routes can return today. That predates this slice; it was reported to the coordinator, who approved closing it ("The served phase enum names `retired`", below).
 
 ### Slice 2 (23(b)): the production phase-two adapter and the managed step 4
 
@@ -1869,3 +1870,22 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-adapter-clippy.txt`). `cargo fmt --check`: clean.
   - The guard differential was not rerun: `guard.rs` is unchanged.
 - **What this does not do.** Production still runs no phase two: `Managed` and the driver have test-only constructors and nothing calls `AuthorityAdapter::new` outside tests. The verbs slice adds the entry point. A legacy target's step 4 is unchanged: it needs every proof, so it still refuses in production, and `failover execute` keeps `--old-replicas 0`.
+
+### The served phase enum names `retired` (REG-008)
+
+- **Basis.** HA-COORD 2026-12-02, approving the gap reported with slice 1 under REG-008: the status view renders `retired` for a retired tenant (`admin.rs`, `TerminalOutcome::Retired`, EPIC-004 ITEM-011), but the served `TenantDeploymentOperation.phase` enum omitted it. The ruling asked for a reviewed addition edit and a test that every phase the view can render is in the served enum, with a mutant that drops a value killed. The panel already labels `retired` ("Retired: route removed, data kept"), so there is no `src/dashboard` edit and no recapture. `docs/HA-ACA.md` already lists `retired` among the status phases.
+- **Change.**
+  - `tenant_provisioning/admin.rs`: `render`'s phase `match` moves, unchanged, into a pure `shown(outcome, Standing)`, where `Standing` carries the seven flags `render` read (create, pins sets, reserved, cancelling, activated, withdrawn, release pending). `render` computes the two payload flags eagerly; both are pure, so the view is unchanged (the 49 other admin tests pass).
+  - `src/openapi.json`: the phase enum gains `retired`, last. `tests/graph_surface_parity.rs` records it as a second `APPROVED_OPENAPI_ADDITION_EDITS` entry (the schema is an approved addition, as with `transfer`). `tests/openapi_contract.py` expects the seven phases.
+- **Test.** `admin::tests::the_served_operation_phases_are_exactly_those_rendered`: `shown` over no outcome and one of each `TerminalOutcome` (an exhaustive `match` makes a new outcome fail to compile until it is listed), times all 128 combinations of the flags. The set of phases it renders must equal the served enum, so a value missing from either side fails. Decision 28's `Transferred` renders `succeeded`, so its slice adds it to the list and the set stays the same.
+- **Red.** The lib test: `left: {"accepted", "activated", "cancelled", "cancelling", "reserved", "succeeded"}`, `right: {.., "retired", ..}` (`phases-red.txt`). `tests/openapi_contract.py`: `AssertionError: Items in the second set but not the first` (`retired`).
+- **Green.** `-- server::tenant_provisioning::admin server::control_state::tests::dd009_the_served_operation_kinds`: 51 passed, 0 failed (`phases-green.txt`). `tests/openapi_contract.py`: 6 tests OK. `graph_surface_parity`: 7 passed.
+- **Mutants.** 8, all killed (`mutate-phase.ps1`: one replacement, the lib test, `tests/openapi_contract.py`, and parity for R7; every file restored byte-exact).
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | PH-R1 to PH-R6 | the served enum drops `accepted`, `reserved`, `cancelling`, `activated`, `succeeded` or `cancelled` (one each) | `the_served_operation_phases_are_exactly_those_rendered`, and `tests/openapi_contract.py` |
+  | PH-R7 | the served enum drops `retired` (the change reverted) | the same, and parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
+  | PH-S1 | `shown` renders a retired tenant as `succeeded` | `the_served_operation_phases_are_exactly_those_rendered` (the enum then names a phase nothing renders) |
+
+- **Validation.** Full lib: 3200 passed, 0 failed, 10 ignored (`phases-fulllib.txt`). Clippy 1.100: clean (`phases-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py`, `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py`, `tests/dashboard_tours.py site` and `node --test tests/admin_tools.test.cjs`: pass. The node suite scrapes the phase `match` from `admin.rs` to check that the panel's `DEPLOY_PHASES` lists exactly the rendered phases; its pattern now finds that `match` in `shown` (it found it in `render` before), and it still reads the same seven phases.

@@ -116,7 +116,8 @@ const APPROVED_OPENAPI_EDITS: &[(&str, &str)] = &[
 ];
 
 /// Short reviewed edits of already-approved additions: wording on the KV
-/// route additions, and the DD-009 transfer operation kind.
+/// route additions, the DD-009 transfer operation kind and the `retired`
+/// operation phase.
 const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         "none is memory-only. Indeterminate outcomes must not be blindly retried.",
@@ -138,6 +139,15 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
     (
         r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire"]}"##,
         r##""kind":{"type":"string","enum":["create","set_readers","migrate","retire","transfer"]}"##,
+    ),
+    // REG-008 (coordinator, 2026-12-02, under the user's delegation): the
+    // status view renders `retired` for a retired tenant (EPIC-004
+    // ITEM-011), so the served phase enum names it. The admin test
+    // `the_served_operation_phases_are_exactly_those_rendered` pins the
+    // enum to every phase the view can render.
+    (
+        r##""phase":{"type":"string","enum":["accepted","reserved","cancelling","activated","succeeded","cancelled"]}"##,
+        r##""phase":{"type":"string","enum":["accepted","reserved","cancelling","activated","succeeded","cancelled","retired"]}"##,
     ),
 ];
 

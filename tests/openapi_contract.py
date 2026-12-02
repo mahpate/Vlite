@@ -206,6 +206,7 @@ class OpenApiTests(unittest.TestCase):
                          "observed"} <= set(view["required"]))
         self.assertEqual(set(view["properties"]["phase"]["enum"]), {
             "accepted", "reserved", "cancelling", "activated", "succeeded", "cancelled",
+            "retired",
         })
 
 
