@@ -1335,6 +1335,44 @@ Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
 
+### Publish a seed to a managed target (DD-009 decision 23(c))
+
+**Not a command yet.** The logic of `vlite-server authority seed-publish` is in
+`src/server/tenant_provisioning/seed/bootstrap.rs`; the command-line wrapper
+comes with the writer's authority verbs (S2). It bootstraps a seeded
+install's managed authority, once:
+
+1. It runs the offline seed in a staging directory, or verifies an existing
+   one.
+2. If no authority record exists, it creates one from the seed's lineage with
+   the `disposable-v1` marker.
+3. It checks the target's lifecycle guard and claims the authority once.
+4. It publishes the seed as the first HA baseline (the head).
+5. It writes the create-only receipt `<seed-id>.seed-publish-receipt.json`:
+   the seed receipt's digest, the `writer_id` its claim generated, the epoch
+   and the head.
+
+It takes no writer ID and no lineage: both are outputs. It never binds a
+listener or serves, and it writes no control state, guard, route or
+operation journal. A rerun after the head was published rebuilds a missing
+receipt without claiming. The seed then reaches its first writer through an
+ordinary transfer (above), which moves the authority to the next epoch with
+the seed as its base.
+
+| Code | HTTP | Meaning | What to do |
+|------|------|---------|------------|
+| `seed_publish_claimed` | 409 | A writer holds the seed authority and no seed head was committed: a seed-publish stopped after its claim. | Keep the artifacts. Clear the claim with a transfer (above): it is headless, so it ends at T. Then run seed-publish again; it publishes at the next epoch. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | 409 | The authority has a recovery base, or a head while it is not serving, so it is not an empty bootstrap target. | Keep it. Move it with the transfer verbs or restore it; seed-publish never replaces a base. |
+| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the receipt does not describe this seed publication. | Keep every artifact and investigate. Do not claim, replace the receipt or pick another listed set. |
+| `authority_identity_mismatch` | 409 | The authority's installation, scope, lineage or marker differs from the seed and target given. | Check the target and staging inputs. Never reset the authority to make them match. |
+| `lifecycle_write_disabled` | 409 | An operation holds the target's lifecycle guard (a transfer before its handoff). Nothing was claimed. | Wait for that operation, then run seed-publish again. |
+| `seed_artifact_unverified` | 409 | A seed artifact in the staging directory is missing, partial or does not match its receipt. | Keep it, and seed again under a fresh staging directory or seed ID, which gives a new lineage; a partial seed is never overwritten. |
+| `seed_configuration_unsupported` | 422 | The seed is encrypted. Nothing was written. | Publish an unencrypted seed. |
+
+Statuses and meanings come from
+`src/server/tenant_provisioning/seed/bootstrap.rs`, with the
+[seed-publish record](projects/feature-aca-ha/design-tenant-provisioning/dd009-seed-publish.md).
+
 ## Recover control-state availability or publish a refresh
 
 **When:** gateways/trusted backends fail readiness after a control-store
