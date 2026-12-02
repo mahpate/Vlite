@@ -3,27 +3,37 @@
 use serde_json::Value;
 use std::process::Command;
 
-fn refused(args: &[&str], code: &str) {
-    let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+/// Starts the server with `args` and `env` (with the token, serve-mode,
+/// admin-directory and writer-profile settings cleared first), expects a
+/// failed start, and returns its JSON `error`.
+fn startup_error(args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+    command
         .args(args)
         .env_remove("VLITE_SERVE_MODE")
         .env_remove("VLITE_ADMIN_DIR")
         .env_remove("VLITE_AUTH_TOKEN")
         .env_remove("VLITE_AUTH_TOKEN_FILE")
-        .output()
-        .unwrap();
+        .env_remove("VLITE_WRITER_PROFILE");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
-    assert!(
-        error["error"]
-            .as_str()
-            .unwrap()
-            .starts_with(&format!("{code}: ")),
-        "{stderr}"
-    );
     assert!(!stderr.contains("do-not-echo-this-secret"), "{stderr}");
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap())
+        .unwrap_or_else(|_| panic!("no JSON error: {stderr}"));
+    error["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{stderr}"))
+        .to_owned()
+}
+
+fn refused(args: &[&str], code: &str) {
+    let error = startup_error(args, &[]);
+    assert!(error.starts_with(&format!("{code}: ")), "{error}");
 }
 
 #[test]
@@ -206,4 +216,190 @@ fn archive_policy_startup_refusals_precede_listening_and_database_creation() {
     refused(&args, "writer_authority_target_mismatch");
     assert!(!database.exists());
     assert!(!directory.path().join("admin").exists());
+}
+
+/// DD-009 S2 section 1: the writer profile is validated before any side
+/// effect. The flag wins over `VLITE_WRITER_PROFILE`; `disposable-v1` takes no
+/// database path, never creates one, and needs its image root, the writer
+/// authority and an archive policy (its budget); `--writer-image-root` is
+/// refused without it.
+#[test]
+fn writer_profile_is_validated_before_any_side_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    let (root, target, policy, database) = (
+        path("writer-images"),
+        path("target.json"),
+        path("policy.json"),
+        path("never-created.vlite"),
+    );
+    // Never contacted: every case stops before the authority is read.
+    let target_value = serde_json::json!({
+        "account":"devstoreaccount1", "container":"data",
+        "coordination_container":"coordination", "prefix":"writer/",
+        "endpoint":"http://127.0.0.1:10010/devstoreaccount1", "auth":"emulator_shared_key"
+    });
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    let budget = serde_json::json!({"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576});
+    let disposable_policy = serde_json::json!({
+        "target": target_value, "enabled": true, "drill_every": 0,
+        "archive": {"enabled": true}, "disposable_writer": budget,
+    });
+    std::fs::write(&policy, disposable_policy.to_string()).unwrap();
+    let profile = ["--writer-profile", "disposable-v1"];
+    let image = ["--writer-image-root", root.as_str()];
+    let rest = [
+        "--serve-mode",
+        "writer",
+        "--insecure-local",
+        "--authority-target-file",
+        target.as_str(),
+        "--archive-policy-file",
+        policy.as_str(),
+    ];
+    let complete = [&profile[..], &image, &rest].concat();
+    let expect = |args: &[&str], env: &[(&str, &str)], code: &str, says: &str| {
+        let error = startup_error(args, env);
+        assert!(
+            error.starts_with(&format!("{code}: ")) && error.contains(says),
+            "{args:?} {env:?}: {error}"
+        );
+    };
+    let unimplemented = "writer_image_unimplemented";
+    let invalid = "invalid_arguments";
+
+    // Selected by the flag or the environment; the interim build stops after
+    // every argument check.
+    expect(&complete, &[], unimplemented, "disposable-v1");
+    let by_env = [&image[..], &rest].concat();
+    let env = [("VLITE_WRITER_PROFILE", "disposable-v1")];
+    expect(&by_env, &env, unimplemented, "disposable-v1");
+
+    // Values: exactly legacy or disposable-v1, once, never echoed.
+    let bad_value = "--writer-profile must be legacy or disposable-v1";
+    for value in [
+        "bogus",
+        "Disposable-v1",
+        "disposable-v2",
+        "",
+        "do-not-echo-this-secret",
+    ] {
+        let args = [&["--writer-profile", value][..], &image, &rest].concat();
+        expect(&args, &[], invalid, bad_value);
+    }
+    expect(&["--writer-profile"], &[], invalid, "needs a value");
+    expect(
+        &[&complete[..], &profile].concat(),
+        &[],
+        invalid,
+        "duplicate",
+    );
+    expect(&[&complete[..], &image].concat(), &[], invalid, "duplicate");
+    expect(
+        &[&complete[..], &["--writer-image-root"]].concat(),
+        &[],
+        invalid,
+        "needs a value",
+    );
+    let bad_env = "VLITE_WRITER_PROFILE must be legacy or disposable-v1";
+    for value in ["bogus", "do-not-echo-this-secret"] {
+        let env = [("VLITE_WRITER_PROFILE", value)];
+        expect(
+            &[database.as_str(), "--insecure-local"],
+            &env,
+            invalid,
+            bad_env,
+        );
+        expect(&by_env, &env, invalid, bad_env);
+        // The flag wins: the environment is not read.
+        expect(&complete, &env, unimplemented, "disposable-v1");
+    }
+    let legacy_root = "--writer-image-root needs --writer-profile disposable-v1";
+    let legacy_writer = [
+        database.as_str(),
+        "--insecure-local",
+        "--writer-image-root",
+        root.as_str(),
+        "--serve-mode",
+        "writer",
+        "--authority-target-file",
+        target.as_str(),
+    ];
+    expect(&legacy_writer, &[], invalid, legacy_root);
+    expect(
+        &legacy_writer,
+        &[("VLITE_WRITER_PROFILE", "legacy")],
+        invalid,
+        legacy_root,
+    );
+    let flag_legacy = [&legacy_writer[..], &["--writer-profile", "legacy"]].concat();
+    expect(&flag_legacy, &env, invalid, legacy_root);
+    // Legacy keeps its database path first.
+    let no_path = "the legacy writer profile needs <database-path> first";
+    expect(
+        &["--writer-profile", "legacy", "--insecure-local"],
+        &[],
+        invalid,
+        no_path,
+    );
+    let flag_legacy = [&image[..], &rest, &["--writer-profile", "legacy"]].concat();
+    expect(&flag_legacy, &env, invalid, "");
+
+    // What disposable-v1 refuses and requires.
+    let no_database = "disposable-v1 takes no <database-path>";
+    expect(
+        &[&[database.as_str()][..], &complete].concat(),
+        &[],
+        invalid,
+        no_database,
+    );
+    expect(
+        &[&[database.as_str()][..], &by_env].concat(),
+        &env,
+        invalid,
+        no_database,
+    );
+    let creates = "disposable-v1 cannot be used with --create-if-missing/--create-format";
+    for extra in [&["--create-if-missing", "1"][..], &["--create-format", "5"]] {
+        expect(&[&complete[..], extra].concat(), &[], invalid, creates);
+    }
+    expect(
+        &[&profile[..], &rest].concat(),
+        &[],
+        invalid,
+        "requires --writer-image-root",
+    );
+    let without_policy = [&profile[..], &image, &rest[..5]].concat();
+    expect(
+        &without_policy,
+        &[],
+        invalid,
+        "requires --archive-policy-file",
+    );
+    let without_target = [&profile[..], &image, &rest[..3], &rest[5..]].concat();
+    expect(
+        &without_target,
+        &[],
+        invalid,
+        "require --authority-target-file",
+    );
+    let standalone = [&profile[..], &image, &rest[2..]].concat();
+    expect(&standalone, &[], invalid, "require --serve-mode writer");
+    let reader = [&standalone[..], &["--serve-mode", "reader"]].concat();
+    expect(&reader, &[], invalid, "require --serve-mode writer");
+    let grpc = [&complete[..], &["--grpc-bind", "127.0.0.1:0"]].concat();
+    expect(&grpc, &[], invalid, "--grpc-bind");
+    let in_memory = [&complete[..], &["--durability", "none"]].concat();
+    expect(
+        &in_memory,
+        &[],
+        "writer_authority_base_unverified",
+        "--durability none",
+    );
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["policy.json", "target.json"], "nothing was created");
 }

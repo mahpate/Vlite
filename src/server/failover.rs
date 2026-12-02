@@ -2,10 +2,11 @@
 //! The opt-in automatic supervisor (`auto_failover`) reuses these steps and makes one attempt.
 //!
 //! DD-009 S5 G1: both are shortcuts that a managed DD-009 target never
-//! takes. Each first asks the integrator's [`TargetProfiles`] port and
-//! refuses anything not positively classified legacy before it reads or
-//! writes the target, fences or promotes anything ([`admit_shortcut`]);
-//! the transfer itself needs that admission ([`transfer`]).
+//! takes. Each first asks [`TargetProfiles`] ([`AuthorityProfiles`] in
+//! production, CR-S5-1) and refuses anything not positively classified
+//! legacy before it writes the target, fences or promotes anything
+//! ([`admit_shortcut`]); the transfer itself needs that admission
+//! ([`transfer`]).
 
 use std::{ffi::OsString, io::Read, path::PathBuf};
 
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase},
+    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::ArchiveStatus,
     gateway_mode::{flags, utf8},
     tenant_provisioning::guard::{Guards, Refusal},
@@ -141,7 +142,7 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
         let (meta, prefix) = sets.coordination();
         run(
             &AuthorityStore::new(meta, prefix),
-            &NoManagedTargets,
+            &AuthorityProfiles,
             Request {
                 status,
                 observation,
@@ -154,7 +155,7 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
                     "this target is a managed DD-009 target; only its lifecycle operation may transfer its authority"
                 }
                 FailoverError::ProfileUnavailable => {
-                    "the target's profile could not be established; nothing was read or changed"
+                    "the target's authority record could not be read to establish its profile; nothing was changed"
                 }
                 FailoverError::FenceUnconfirmed => "old writer must have zero replicas",
                 FailoverError::AckMismatch => "acknowledgement does not match the exact report",
@@ -186,7 +187,13 @@ fn run(
     profiles: &dyn TargetProfiles,
     request: Request,
 ) -> Result<Value, FailoverError> {
-    let admitted = admit_shortcut(profiles, store)?;
+    let admitted = admit_shortcut(profiles, store).inspect_err(|error| {
+        // CR-S5-1: a missing or invalid record keeps the one event its
+        // report step logged before admission classified it.
+        if matches!(error, FailoverError::Missing | FailoverError::Invalid) {
+            refused(error);
+        }
+    })?;
     let report = build_report(store, request.status.as_ref(), request.observation)?;
     let mut output = json!({"report": report, "text": report.render()});
     if let Some(ack) = request.ack {
@@ -204,15 +211,24 @@ pub(super) enum Profile {
     Legacy,
     /// A DD-009 managed target. Its authority moves only through its
     /// lifecycle operation (reservation, proofs and the owner-scoped
-    /// transfer grant), never through a shortcut. Only test adapters make
-    /// it until the integrator's classifier lands (CR-S5-1).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// transfer grant), never through a shortcut. [`AuthorityProfiles`]
+    /// makes it from a record created with a writer profile (CR-S5-1).
     Managed,
 }
 
-/// The target's profile could not be established now.
+/// Why the target's profile could not be established now (CR-S5-1). A
+/// missing or invalid record keeps its legacy failover code; only a store
+/// or read failure is `Unreadable` (`failover_profile_unavailable`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProfileUnavailable;
+pub(super) enum ProfileUnavailable {
+    /// The store could not be read: `failover_profile_unavailable`.
+    Unreadable,
+    /// There is no record: `failover_authority_missing`.
+    Missing,
+    /// The record does not parse or validate, an unknown profile
+    /// included: `failover_authority_invalid`.
+    Invalid,
+}
 
 /// DD-009 S5 G1, integrator port: classifies the exact target a shortcut
 /// would transfer, the coordination store and prefix of its authority
@@ -223,17 +239,41 @@ pub(super) trait TargetProfiles {
     fn profile(&self, target: &AuthorityStore) -> Result<Profile, ProfileUnavailable>;
 }
 
-/// The production classifier until the integrator supplies one (S5 change
-/// request CR-S5-1): every target is [`Profile::Legacy`], the shortcuts'
-/// behaviour before DD-009. That is correct only while no DD-009 managed
-/// target exists; it must be replaced by a positive, fail-closed
-/// classifier before DD-009 creation is enabled. Target guards cannot
-/// classify: a legacy shared-SMB managed tenant holds them too.
+/// Test adapter: every target is [`Profile::Legacy`], the shortcuts'
+/// behaviour before DD-009, for the tests that predate target profiles.
+/// It is test-only so that wiring it back into a command fails the build.
+#[cfg(test)]
 pub(super) struct NoManagedTargets;
 
+#[cfg(test)]
 impl TargetProfiles for NoManagedTargets {
     fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
         Ok(Profile::Legacy)
+    }
+}
+
+/// DD-009 CR-S5-1: the production classifier. It reads the target's
+/// authority record once: a record created with a writer profile
+/// ([`AuthorityStore::create_profiled`]) is [`Profile::Managed`], a record
+/// without one is [`Profile::Legacy`], and anything else refuses.
+///
+/// One read suffices because a record's profile is fixed for its life:
+/// only creation (create-only) writes it, every authority transition keeps
+/// it, and no product path deletes an authority record. Target guards never
+/// classify: a legacy shared-SMB managed tenant holds them too.
+pub(super) struct AuthorityProfiles;
+
+impl TargetProfiles for AuthorityProfiles {
+    fn profile(&self, target: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+        match target.read() {
+            Ok(observed) => Ok(match observed.record.writer_profile {
+                None => Profile::Legacy,
+                Some(WriterProfile::DisposableV1) => Profile::Managed,
+            }),
+            Err(AuthorityError::Missing) => Err(ProfileUnavailable::Missing),
+            Err(AuthorityError::Invalid) => Err(ProfileUnavailable::Invalid),
+            Err(_) => Err(ProfileUnavailable::Unreadable),
+        }
     }
 }
 
@@ -255,7 +295,9 @@ pub(super) struct Admitted<'a> {
 
 /// DD-009 S5 G1: the first step of every shortcut. Anything but a positive
 /// legacy classification refuses, before the shortcut reads or writes the
-/// target, fences or promotes anything.
+/// target, fences or promotes anything. A managed or unreadable target
+/// logs a `failover_refused` event here; a missing or invalid record keeps
+/// its legacy codes and events, which the caller owns (CR-S5-1).
 pub(super) fn admit_shortcut<'a>(
     profiles: &dyn TargetProfiles,
     store: &'a AuthorityStore,
@@ -263,9 +305,18 @@ pub(super) fn admit_shortcut<'a>(
     match profiles.profile(store) {
         Ok(Profile::Legacy) => Ok(Admitted { store }),
         Ok(Profile::Managed) => Err(FailoverError::ManagedTarget),
-        Err(ProfileUnavailable) => Err(FailoverError::ProfileUnavailable),
+        Err(ProfileUnavailable::Unreadable) => Err(FailoverError::ProfileUnavailable),
+        Err(ProfileUnavailable::Missing) => Err(FailoverError::Missing),
+        Err(ProfileUnavailable::Invalid) => Err(FailoverError::Invalid),
     }
-    .inspect_err(refused)
+    .inspect_err(|error| {
+        if matches!(
+            error,
+            FailoverError::ManagedTarget | FailoverError::ProfileUnavailable
+        ) {
+            refused(error);
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -844,6 +895,9 @@ pub(super) mod api {
         pub base: Option<Head>,
         pub head: Option<Head>,
         pub claimed_unix_ms: Option<DecimalU64>,
+        /// Absent for a legacy record, so its bytes are unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub writer_profile: Option<super::super::authority::WriterProfile>,
     }
 
     impl From<&super::super::authority::Record> for AuthorityRecord {
@@ -860,6 +914,7 @@ pub(super) mod api {
                 base: record.base.as_ref().map(Into::into),
                 head: record.head.as_ref().map(Into::into),
                 claimed_unix_ms: record.claimed_unix_ms.map(Into::into),
+                writer_profile: record.writer_profile,
             }
         }
     }
@@ -909,7 +964,7 @@ mod tests {
 
     use super::*;
     use crate::server::{
-        authority::{Claim, HeadRef},
+        authority::{Claim, HeadRef, WriterProfile},
         backup_policy::LastError,
         cloud_backup::fake::{Fault, Memory, Op},
     };
@@ -1730,7 +1785,10 @@ mod tests {
     fn dd009_manual_shortcut_refuses_a_managed_target_before_any_effect() {
         for (answer, refusal) in [
             (Ok(Profile::Managed), FailoverError::ManagedTarget),
-            (Err(ProfileUnavailable), FailoverError::ProfileUnavailable),
+            (
+                Err(ProfileUnavailable::Unreadable),
+                FailoverError::ProfileUnavailable,
+            ),
         ] {
             let (memory, store, _, served) = setup();
             let report = build_report(&store, None, Some(observation(15))).unwrap();
@@ -1785,7 +1843,10 @@ mod tests {
         let (_, _, _, since) = crate::server::logs::buffer().snapshot();
         for (answer, refusal) in [
             (Ok(Profile::Managed), FailoverError::ManagedTarget),
-            (Err(ProfileUnavailable), FailoverError::ProfileUnavailable),
+            (
+                Err(ProfileUnavailable::Unreadable),
+                FailoverError::ProfileUnavailable,
+            ),
         ] {
             memory.hook_nth(0, || {});
             assert_eq!(admit_shortcut(&answer, &store).err(), Some(refusal));
@@ -1824,7 +1885,7 @@ mod tests {
             fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
                 self.0.set(self.0.get() + 1);
                 if self.0.get() == 1 {
-                    Err(ProfileUnavailable)
+                    Err(ProfileUnavailable::Unreadable)
                 } else {
                     Ok(Profile::Legacy)
                 }
@@ -1840,6 +1901,305 @@ mod tests {
         assert_eq!(profiles.0.get(), 1, "the admission asked again");
         assert!(memory.disarm_nth(), "the admission touched the target");
         assert_eq!(store.read().unwrap(), served);
+    }
+
+    /// Records each store call by kind, then delegates.
+    struct Counted {
+        inner: Arc<Memory>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl Counted {
+        fn note(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl crate::server::cloud_backup::ObjectStore for Counted {
+        fn get(
+            &self,
+            name: &str,
+            max: u64,
+        ) -> Result<crate::server::cloud_backup::Blob, crate::server::cloud_backup::StoreError>
+        {
+            self.note("get");
+            self.inner.get(name, max)
+        }
+
+        fn download(
+            &self,
+            name: &str,
+            out: &mut dyn std::io::Write,
+            max: u64,
+        ) -> Result<u64, crate::server::cloud_backup::StoreError> {
+            self.note("download");
+            self.inner.download(name, out, max)
+        }
+
+        fn put(
+            &self,
+            name: &str,
+            bytes: &[u8],
+            cond: crate::server::cloud_backup::Cond<'_>,
+        ) -> Result<String, crate::server::cloud_backup::StoreError> {
+            self.note("put");
+            self.inner.put(name, bytes, cond)
+        }
+
+        fn put_file(
+            &self,
+            name: &str,
+            path: &std::path::Path,
+            cond: crate::server::cloud_backup::Cond<'_>,
+        ) -> Result<String, crate::server::cloud_backup::StoreError> {
+            self.note("put_file");
+            self.inner.put_file(name, path, cond)
+        }
+
+        fn delete(&self, name: &str) -> Result<(), crate::server::cloud_backup::StoreError> {
+            self.note("delete");
+            self.inner.delete(name)
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<String>, crate::server::cloud_backup::StoreError> {
+            self.note("list");
+            self.inner.list(prefix)
+        }
+    }
+
+    fn marked(_: &Arc<Memory>, store: &AuthorityStore) {
+        store
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+    }
+
+    fn legacy(_: &Arc<Memory>, store: &AuthorityStore) {
+        store
+            .create("installation", "scope", "0123456789abcdef")
+            .unwrap();
+    }
+
+    fn with_profile_value(memory: &Arc<Memory>, store: &AuthorityStore) {
+        legacy(memory, store);
+        let text = String::from_utf8(memory.raw(KEY).unwrap()).unwrap();
+        let edited = format!(
+            "{},\"writer_profile\":\"disposable-v2\"}}",
+            text.strip_suffix('}').unwrap()
+        );
+        memory.set_raw(KEY, edited.as_bytes());
+    }
+
+    /// DD-009 CR-S5-1: the production classifier makes one read of the
+    /// target's authority record and writes nothing. Only the
+    /// `disposable-v1` marker is managed and only a readable unmarked record
+    /// is legacy. From that same read a missing record is `Missing`, an
+    /// invalid one (an unknown profile included) `Invalid`, and only a
+    /// failed store read `Unreadable`.
+    #[test]
+    fn dd009_authority_profiles_classify_from_one_read_of_the_record() {
+        type Prepare = fn(&Arc<Memory>, &AuthorityStore);
+        let rows: [(&str, Prepare, Result<Profile, ProfileUnavailable>); 9] = [
+            ("managed", marked, Ok(Profile::Managed)),
+            (
+                "managed after a transfer",
+                |memory, store| {
+                    marked(memory, store);
+                    let created = store.read().unwrap();
+                    store
+                        .prepare_transfer(&created, 1, &created.record.revision)
+                        .unwrap();
+                },
+                Ok(Profile::Managed),
+            ),
+            ("legacy", legacy, Ok(Profile::Legacy)),
+            (
+                "legacy, serving",
+                |_, store| {
+                    let created = store
+                        .create("installation", "scope", "0123456789abcdef")
+                        .unwrap();
+                    let (claim, claimed) = store.claim(&created, 42).unwrap();
+                    store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+                },
+                Ok(Profile::Legacy),
+            ),
+            ("missing", |_, _| {}, Err(ProfileUnavailable::Missing)),
+            (
+                "unreadable",
+                |memory, store| {
+                    legacy(memory, store);
+                    memory.fault(Op::Get, KEY, Fault::Refuse, 0, 1);
+                },
+                Err(ProfileUnavailable::Unreadable),
+            ),
+            (
+                "unknown read outcome",
+                |memory, store| {
+                    legacy(memory, store);
+                    memory.fault(Op::Get, KEY, Fault::Before, 0, 1);
+                },
+                Err(ProfileUnavailable::Unreadable),
+            ),
+            (
+                "invalid",
+                |memory, _| memory.set_raw(KEY, b"{}"),
+                Err(ProfileUnavailable::Invalid),
+            ),
+            (
+                "unknown profile",
+                with_profile_value,
+                Err(ProfileUnavailable::Invalid),
+            ),
+        ];
+        for (name, prepare, expected) in rows {
+            let memory = Arc::new(Memory::default());
+            prepare(
+                &memory,
+                &AuthorityStore::new(memory.clone(), "test/".into()),
+            );
+            let before = memory.raw(KEY);
+            let counted = Arc::new(Counted {
+                inner: memory.clone(),
+                calls: std::sync::Mutex::default(),
+            });
+            let target = AuthorityStore::new(counted.clone(), "test/".into());
+            assert_eq!(AuthorityProfiles.profile(&target), expected, "{name}");
+            assert_eq!(*counted.calls.lock().unwrap(), ["get"], "{name}");
+            assert_eq!(memory.raw(KEY), before, "{name}");
+        }
+    }
+
+    /// DD-009 CR-S5-1: through the production classifier, the manual
+    /// shortcut refuses a marked target before any effect, report included,
+    /// and still reports and transfers a legacy one.
+    #[test]
+    fn dd009_the_production_classifier_refuses_a_marked_target_before_any_effect() {
+        let memory = Arc::new(Memory::default());
+        let store = AuthorityStore::new(memory.clone(), "test/".into());
+        marked(&memory, &store);
+        let created = store.read().unwrap();
+        let (claim, claimed) = store.claim(&created, 42).unwrap();
+        let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        let report = build_report(&store, None, Some(observation(15))).unwrap();
+        for ack in [None, Some(ack(&report))] {
+            assert_no_put(
+                &memory,
+                || run(&store, &AuthorityProfiles, request(ack)),
+                FailoverError::ManagedTarget,
+            );
+        }
+        assert_eq!(store.read().unwrap(), served);
+        let (_, store, _, served) = setup();
+        let report = build_report(&store, None, Some(observation(15))).unwrap();
+        let output = run(&store, &AuthorityProfiles, request(Some(ack(&report)))).unwrap();
+        assert_eq!(output["result"]["record"]["epoch"], served.record.epoch + 1);
+        assert_eq!(store.read().unwrap().record.phase, Phase::Recovering);
+    }
+
+    fn missing(_: &Arc<Memory>, _: &AuthorityStore) {}
+
+    fn invalid(memory: &Arc<Memory>, _: &AuthorityStore) {
+        memory.set_raw(KEY, b"{}");
+    }
+
+    /// DD-009 CR-S5-1 (approval change 1): for a missing or invalid record
+    /// the production classifier keeps the legacy codes, for report and
+    /// execute alike. That is exactly what the shortcut answered when every
+    /// target was legacy, and nothing is written.
+    #[test]
+    fn dd009_a_missing_or_invalid_record_keeps_its_legacy_codes() {
+        type Prepare = fn(&Arc<Memory>, &AuthorityStore);
+        let rows: [(Prepare, FailoverError); 3] = [
+            (missing, FailoverError::Missing),
+            (invalid, FailoverError::Invalid),
+            (with_profile_value, FailoverError::Invalid),
+        ];
+        let stale = FailoverAck {
+            report_id: "report".into(),
+            expected_epoch: 1,
+            expected_revision: "0".repeat(32),
+            old_replicas: 0,
+        };
+        for (prepare, code) in rows {
+            for ack in [None, Some(stale.clone())] {
+                let answers: Vec<_> =
+                    [&AuthorityProfiles as &dyn TargetProfiles, &NoManagedTargets]
+                        .into_iter()
+                        .map(|profiles| {
+                            let memory = Arc::new(Memory::default());
+                            let store = AuthorityStore::new(memory.clone(), "test/".into());
+                            prepare(&memory, &store);
+                            let before = memory.raw(KEY);
+                            let answer = run(&store, profiles, request(ack.clone())).unwrap_err();
+                            assert_eq!(memory.raw(KEY), before, "{code}");
+                            answer
+                        })
+                        .collect();
+                assert_eq!(answers, [code, code], "{code}");
+            }
+        }
+    }
+
+    /// DD-009 CR-S5-1 (approval change 1): a manual run against a missing or
+    /// invalid record emits the one warn `failover_refused` event it always
+    /// did, with the legacy code, whichever classifier admitted it. The body
+    /// runs in a child process, alone, because the log buffer is
+    /// process-wide.
+    #[test]
+    fn dd009_a_missing_or_invalid_record_keeps_its_one_manual_event() {
+        const CHILD: &str = "VLITE_DD009_LEGACY_EVENT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::failover::tests::dd009_a_missing_or_invalid_record_keeps_its_one_manual_event",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let events = |profiles: &dyn TargetProfiles| {
+            let (_, _, _, since) = crate::server::logs::buffer().snapshot();
+            for prepare in [missing, invalid] {
+                let memory = Arc::new(Memory::default());
+                let store = AuthorityStore::new(memory.clone(), "test/".into());
+                prepare(&memory, &store);
+                run(&store, profiles, request(None)).unwrap_err();
+            }
+            let (entries, ..) = crate::server::logs::buffer().snapshot();
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry.seq > since
+                        && entry.target == "failover"
+                        && entry.fields["event"] == "failover_refused"
+                })
+                .map(|entry| (entry.level, entry.fields["code"].clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("warn", json!("failover_authority_missing")),
+            ("warn", json!("failover_authority_invalid")),
+        ];
+        assert_eq!(events(&NoManagedTargets), expected);
+        assert_eq!(events(&AuthorityProfiles), expected);
     }
 
     #[test]

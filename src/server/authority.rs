@@ -48,6 +48,23 @@ pub(super) enum Phase {
     Serving,
 }
 
+/// DD-009 (CR-S5-1): the writer profile a target was created for. Absent
+/// from the record means legacy; there is no explicit legacy value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum WriterProfile {
+    /// A DD-009 disposable writer (`--writer-profile disposable-v1`).
+    #[serde(rename = "disposable-v1")]
+    DisposableV1,
+}
+
+/// A present `writer_profile` must name a profile: `null` is refused, so a
+/// legacy record has exactly one encoding (the field absent).
+fn present_profile<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WriterProfile>, D::Error> {
+    WriterProfile::deserialize(deserializer).map(Some)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +80,16 @@ pub(super) struct Record {
     pub base: Option<HeadRef>,
     pub head: Option<HeadRef>,
     pub claimed_unix_ms: Option<u64>,
+    /// DD-009 (CR-S5-1): set only at creation ([`AuthorityStore::create_profiled`])
+    /// and kept by every transition, which clone the record. Absent, so a
+    /// legacy record's bytes are unchanged; a binary that predates the
+    /// field refuses a marked record.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_profile"
+    )]
+    pub writer_profile: Option<WriterProfile>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -254,11 +281,24 @@ impl AuthorityStore {
         Ok((observed, bytes == intended))
     }
 
+    /// A legacy target's record: [`Self::create_profiled`] without a profile.
     pub fn create(
         &self,
         installation_id: &str,
         scope_id: &str,
         lineage: &str,
+    ) -> Result<Observed, AuthorityError> {
+        self.create_profiled(installation_id, scope_id, lineage, None)
+    }
+
+    /// Creates the record at E=1 for a target of `profile` (`None`: legacy).
+    /// This is the only place a profile is written.
+    pub fn create_profiled(
+        &self,
+        installation_id: &str,
+        scope_id: &str,
+        lineage: &str,
+        profile: Option<WriterProfile>,
     ) -> Result<Observed, AuthorityError> {
         let record = Record {
             schema: SCHEMA.into(),
@@ -272,6 +312,7 @@ impl AuthorityStore {
             base: None,
             head: None,
             claimed_unix_ms: None,
+            writer_profile: profile,
         };
         let bytes = Self::encode(&record)?;
         match self.store.put(&self.key, &bytes, Cond::Create) {
@@ -1058,5 +1099,125 @@ mod tests {
         let readmitted = store.verify_writer(&claim).unwrap();
         assert_eq!(readmitted.record, served.record);
         assert_ne!(readmitted.etag, served.etag);
+    }
+
+    /// DD-009 CR-S5-1: a profile is written only by `create_profiled`, at
+    /// E=1, and every transition keeps it, the transfer included, so none
+    /// of them can turn a managed target into a legacy one.
+    #[test]
+    fn a_profile_is_written_at_creation_and_every_transition_keeps_it() {
+        let (memory, store) = setup();
+        let profile = Some(WriterProfile::DisposableV1);
+        let created = store
+            .create_profiled("installation", "scope", "0123456789abcdef", profile)
+            .unwrap();
+        let raw = String::from_utf8(memory.raw(KEY).unwrap()).unwrap();
+        assert!(raw.contains(r#""writer_profile":"disposable-v1""#), "{raw}");
+        let kept = |step: &str, observed: &Observed| {
+            assert_eq!(observed.record.writer_profile, profile, "{step}");
+            assert_eq!(store.read().unwrap(), *observed, "{step}");
+        };
+        kept("create", &created);
+        let (claim, claimed) = store.claim(&created, 42).unwrap();
+        kept("claim", &claimed);
+        let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        kept("head", &served);
+        let retired = store.barrier().unwrap().unwrap();
+        kept("barrier", &retired);
+        let transferred = store
+            .prepare_transfer(&retired, 1, &retired.record.revision)
+            .unwrap();
+        kept("transfer", &transferred);
+        let (claim, claimed) = store.claim(&transferred, 43).unwrap();
+        kept("claim at E+1", &claimed);
+        let served = store.advance_head(&claim, &claimed, head(2, 11)).unwrap();
+        kept("head at E+1", &served);
+    }
+
+    /// DD-009 CR-S5-1: a legacy record has one encoding, the field absent,
+    /// so a record written before the field existed keeps its bytes. A
+    /// present profile must name a known one: `null`, an explicit legacy
+    /// value or an unknown profile makes the record invalid.
+    #[test]
+    fn a_legacy_record_has_one_encoding() {
+        let (memory, store) = setup();
+        assert_eq!(create(&store).record.writer_profile, None);
+        let bytes = memory.raw(KEY).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("writer_profile"), "{text}");
+        let parsed: Record = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), bytes);
+        // The profile read, or whether the record was refused as invalid.
+        let with = |value: &str| {
+            let edited = format!(
+                "{},\"writer_profile\":{value}}}",
+                text.strip_suffix('}').unwrap()
+            );
+            memory.set_raw(KEY, edited.as_bytes());
+            store
+                .read()
+                .map(|observed| observed.record.writer_profile)
+                .map_err(|error| matches!(error, AuthorityError::Invalid))
+        };
+        for value in [
+            "null",
+            r#""legacy""#,
+            r#""disposable-v2""#,
+            r#""DisposableV1""#,
+            "1",
+        ] {
+            assert_eq!(with(value), Err(true), "{value}");
+        }
+        assert_eq!(
+            with(r#""disposable-v1""#),
+            Ok(Some(WriterProfile::DisposableV1))
+        );
+    }
+
+    /// The authority record exactly as binaries before CR-S5-1 parse it.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct PreChange {
+        schema: String,
+        installation_id: String,
+        scope_id: String,
+        lineage: String,
+        writer_id: Option<String>,
+        epoch: u64,
+        revision: String,
+        phase: Phase,
+        base: Option<HeadRef>,
+        head: Option<HeadRef>,
+        claimed_unix_ms: Option<u64>,
+    }
+
+    /// DD-009 CR-S5-1: legacy bytes are pinned (golden), and a binary that
+    /// predates the field still reads a legacy record but refuses a marked
+    /// one, so version skew fails closed.
+    #[test]
+    fn legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record() {
+        const GOLDEN: &str = r#"{"schema":"vlite.writer-authority/1","installation_id":"installation","scope_id":"scope","lineage":"0123456789abcdef","writer_id":null,"epoch":1,"revision":"0123456789abcdef0123456789abcdef","phase":"recovering","base":null,"head":null,"claimed_unix_ms":null}"#;
+        let record: Record = serde_json::from_str(GOLDEN).unwrap();
+        assert_eq!(record.writer_profile, None);
+        assert_eq!(serde_json::to_string(&record).unwrap(), GOLDEN);
+        serde_json::from_str::<PreChange>(GOLDEN).unwrap();
+        let (memory, store) = setup();
+        create(&store);
+        serde_json::from_slice::<PreChange>(&memory.raw(KEY).unwrap()).unwrap();
+        let (memory, store) = setup();
+        store
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        let error = serde_json::from_slice::<PreChange>(&memory.raw(KEY).unwrap()).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `writer_profile`"),
+            "{error}"
+        );
     }
 }

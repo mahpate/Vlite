@@ -2889,10 +2889,17 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Q8: keep `reader_enrollment_unproven`, and add `reader_enrollment_stale` and `reader_profile_mismatch` (409). The reader reuses `reader_enrollment_required`. Runbook rows come with K2. The dashboard hints join the final UI task, with a real tour recapture.
   - Q9 residual (recorded): under the built-in role, reader principals can write the coordination container, so they could pre-create `writer-attempts` objects. That fails closed: the writer quarantines and readers refuse. No custom roles; revisit with a separate receipts container when permissions are hardened.
   - Slices:
-    - K1: strict reader v2 and verifier (`reader_apply/*`, `tests/server_reader_apply_cli.rs`). Needs S2c and S3 (d).
+    - K1: strict reader v2 and verifier (`reader_apply/*`, `tests/server_reader_apply_cli.rs`). Split into K1a and K1b by the addendum below; the authenticated verifier in K1b needs S2c2 and S3 (d).
     - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d).
     - K3: S6 slice D reader closure (`reader_apply/closure*`). Needs S6 slice A, K1 and K2.
-    - Owners: the pool, after the receipts land.
+    - Owners: the pool. "After the receipts land" applies to K1b, K2 and K3; K1a starts now under the addendum below.
+- **Decision 26 addendum (2026-12-02, K1 split):**
+  - K1a starts now in the pool (plan `07863888`, base `83e06f1b`) and covers:
+    - v1 retirement;
+    - the v2 type with a 32-hex nonce plus `receipt_etag`, `first_head_sha256` and `first_head_etag`;
+    - the reader backstop: a marked authority with a legacy config refuses `reader_enrollment_required` before any listing, pin or slot I/O.
+  - K1b follows after S2c2 (`claim.json`) and S3 (d) (`first-head.json`) land. It adds the `verify`/`reverify` body, authentication of both objects before pins and slots, claim-scoped later-baseline acceptance (Q5), and the binding-generation check.
+  - This matches [design section 5, K1](dd009-s4-cr1-design.md), where the first commit is a facade/scaffold. "Owners: the pool, after the receipts land" now applies to K1b, K2 and K3.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);

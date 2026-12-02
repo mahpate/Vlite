@@ -63,7 +63,40 @@ fn refused(detail: &str) -> ApiError {
 impl EnrollmentTarget {
     pub const SCHEMA: &str = "vlite.reader-enrollment/1";
 
-    pub(super) fn validate(&self, file: &Path) -> Result<(), ApiError> {
+    pub(in crate::server::reader_apply) fn validate(&self, file: &Path) -> Result<(), ApiError> {
+        self.validate_identity()?;
+        let mut bytes = Vec::new();
+        fs::File::open(file)
+            .and_then(|file| file.take(65_537).read_to_end(&mut bytes))
+            .map_err(|_| error("reader_apply_invalid", "cannot read strict archive target"))?;
+        self.validate_bytes(&bytes)
+    }
+
+    /// Validates this projection against the exact archive-target bytes.
+    /// Integrity and syntax only; the caller must establish trusted provenance.
+    pub(in crate::server) fn validate_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
+        self.validate_identity()?;
+        if bytes.len() > 65_536 || cloud::sha_hex(bytes) != self.archive_target_sha256 {
+            return Err(error(
+                "reader_apply_invalid",
+                "strict archive target digest differs",
+            ));
+        }
+        let target: cloud::Target = serde_json::from_slice(bytes)
+            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
+        target
+            .validate()
+            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
+        if target.prefix != self.authority_prefix {
+            return Err(error(
+                "reader_apply_invalid",
+                "strict authority locator differs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_identity(&self) -> Result<(), ApiError> {
         let hex = |value: &str, len| value.len() == len && cloud::lower_hex(value.as_bytes());
         let id = |value: &str| {
             (1..=128).contains(&value.len())
@@ -101,27 +134,6 @@ impl EnrollmentTarget {
             return Err(error(
                 "reader_apply_invalid",
                 "invalid strict enrollment target",
-            ));
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(file)
-            .and_then(|file| file.take(65_537).read_to_end(&mut bytes))
-            .map_err(|_| error("reader_apply_invalid", "cannot read strict archive target"))?;
-        if bytes.len() > 65_536 || cloud::sha_hex(&bytes) != self.archive_target_sha256 {
-            return Err(error(
-                "reader_apply_invalid",
-                "strict archive target digest differs",
-            ));
-        }
-        let target: cloud::Target = serde_json::from_slice(&bytes)
-            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
-        target
-            .validate()
-            .map_err(|_| error("reader_apply_invalid", "invalid strict archive target"))?;
-        if target.prefix != self.authority_prefix {
-            return Err(error(
-                "reader_apply_invalid",
-                "strict authority locator differs",
             ));
         }
         Ok(())
