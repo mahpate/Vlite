@@ -13,8 +13,9 @@
 use super::super::writer_authority::barrier::Site;
 use super::super::{
     authority::Claim,
-    cloud_backup::{Target, lower_hex},
+    cloud_backup::{Target, is_sha256, lower_hex},
 };
+use super::first_head::MAX_SAFE_INTEGER;
 
 /// S2's opaque 128-bit startup attempt nonce: its 16 fresh random bytes.
 /// All zeroes is never a nonce.
@@ -98,5 +99,31 @@ impl AttemptIdentity {
             epoch: self.epoch,
             request,
         }
+    }
+}
+
+/// DD-009 CR-S4-1a (I-4): the two claim facts S2 hands over beside the
+/// attempt's identity, which its first-head receipt binds (CR-S4-1b I-5).
+/// S3 derives neither.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaimLinkage {
+    /// SHA-256 of the exact claim receipt bytes S2 publishes as
+    /// `claim.json` (I-1): 64 lowercase hexadecimal characters.
+    pub claim_receipt_sha256: String,
+    /// The writer's memory-binding generation
+    /// (`Bindings::binding_generation`): 0 for none, and never above
+    /// 2^53 - 1.
+    pub memory_binding_generation: u64,
+}
+
+impl ClaimLinkage {
+    /// Refuses a malformed linkage.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if !is_sha256(&self.claim_receipt_sha256)
+            || self.memory_binding_generation > MAX_SAFE_INTEGER
+        {
+            return Err("internal_error: the DD-009 claim linkage is malformed".into());
+        }
+        Ok(())
     }
 }
