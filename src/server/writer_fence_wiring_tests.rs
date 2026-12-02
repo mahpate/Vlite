@@ -84,6 +84,7 @@ async fn call(
     )
 }
 
+#[track_caller]
 fn error(response: &(StatusCode, HeaderMap, Value), status: StatusCode, code: &str) {
     assert_eq!(response.0, status, "{:?}", response.2);
     assert_eq!(response.2["error"]["code"], code, "{:?}", response.2);
@@ -375,4 +376,65 @@ async fn read_routes_do_not_read_authority_while_serving() {
         }
     }
     assert_eq!(gets.load(Ordering::SeqCst), 0);
+}
+
+/// DD-009 S3 (b): a disposable writer's router serves no tenant data until
+/// this attempt's first baseline is confirmed: no read, write or readiness,
+/// while diagnostics stay available and no request reads the authority. An
+/// ownership recheck opens nothing; the confirmed baseline does.
+#[tokio::test]
+async fn disposable_router_serves_no_data_before_its_first_baseline() {
+    use super::writer_fence::admission::{
+        Budget,
+        tests::{disposable_fence, receipt},
+    };
+    for group in [false, true] {
+        let memory = Arc::new(Memory::default());
+        let budget = Budget {
+            commits: 8,
+            bytes: 1 << 20,
+        };
+        let (store, claim, fence) = disposable_fence(&memory, budget, 9);
+        let gets = Arc::new(AtomicU64::new(0));
+        count_gets(&memory, gets.clone());
+        let service = writer(fence.clone(), group);
+        let router = router(service.clone());
+        for recheck in [false, true] {
+            if recheck {
+                fence.verify_before_commit().unwrap();
+            }
+            for (method, path, body) in [
+                ("PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#),
+                ("GET", "/v1/vectors/1", ""),
+                ("POST", "/v1/search", r#"{"vector":[1.0],"k":1}"#),
+                ("GET", "/v1/database", ""),
+                ("GET", "/ready", ""),
+            ] {
+                error(
+                    &call(&router, method, path, body).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_archive_not_ready",
+                );
+            }
+            for path in ["/health", "/metrics", "/v1/admin/serve-status"] {
+                let response = call(&router, "GET", path, "").await;
+                assert!(response.0.is_success(), "{path}: {:?}", response.2);
+            }
+            assert_eq!(gets.load(Ordering::SeqCst), u64::from(recheck), "{group}");
+        }
+        let sequence = service.database.read().unwrap().as_ref().unwrap().sequence;
+        fence.begin_ledger(sequence).unwrap();
+        let cut = fence.cut_snapshot(sequence).unwrap();
+        fence
+            .confirm_snapshot(&cut, &receipt(&store, &claim, cut.sequence(), 1))
+            .unwrap();
+        let before = gets.load(Ordering::SeqCst);
+        let response = call(&router, "PUT", "/v1/vectors/1", r#"{"vector":[1.0]}"#).await;
+        assert!(response.0.is_success(), "{group}: {:?}", response.2);
+        for path in ["/v1/vectors/1", "/ready"] {
+            let response = call(&router, "GET", path, "").await;
+            assert!(response.0.is_success(), "{path}: {:?}", response.2);
+        }
+        assert_eq!(gets.load(Ordering::SeqCst), before + 2, "{group}");
+    }
 }
