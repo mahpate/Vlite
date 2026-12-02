@@ -268,6 +268,8 @@ Final source SHA-256 (native file bytes; uncommitted candidate identified by bas
 | **H-S7 ProcessEvidence** | Execute integrated real-process paused/open-handle, same-E, crash-point, inaccessible-volume and successor-isolation tests. Unit enum witnesses and supplied alias observations do not qualify filesystem/process isolation. |
 | **H-S8 QualificationManifest** | Qualify integrated binaries, actual allocation profiles, register-before-work crash ordering, durable backend faults, receipt/ownership replay and all zero-delete entrypoints. Collect config/profile digests, exact attempt/set/tombstone inventory and byte/reservation timelines; carry this RED/GREEN/mutant evidence forward without calling it a live qualification campaign. |
 
+The production wiring plan for these handoffs is [the S6 wiring plan](dd009-s6-wiring.md), a verbatim copy of pool report `1a63162b` on base `354a7bb4`. Coordinator decision 24 in [the design PRD](design-tenant-provisioning.prd.md) settles its section 7 questions.
+
 ## Not done
 
 **No production wiring, cleanup-entrypoint gating, or template changes.** No production
