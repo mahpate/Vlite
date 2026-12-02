@@ -1291,6 +1291,56 @@ mod flow {
         }
     }
 
+    /// Decision 26 I-4 and decision 27: the fence hands this attempt's first
+    /// head its claim linkage. Confirming the first baseline publishes a
+    /// `first-head.json` whose `claim_receipt_sha256` is the SHA-256 of the
+    /// exact published `claim.json` bytes and whose
+    /// `memory_binding_generation` is the Service's at the claim: 0 without
+    /// bindings (a disposable writer under decision 27), and the Service's
+    /// own generation when it has bindings.
+    #[test]
+    fn the_first_head_binds_the_claim_receipt_and_the_claim_time_generation() {
+        use crate::server::{
+            cloud_backup::sha_hex,
+            reserved::Bindings,
+            writer_fence::{admission::tests::receipt, first_head},
+        };
+        const BINDINGS: &str = r#"{"version":"memory-bindings-v1","bindings":[{"binding":"notes","tenant":"@root","generation":1,"state":"active","graph":"notes_graph","evidence_collection":"notes_ev","schema_version":"memory-schema-v1","ranking_version":"memory-ranking-v1","digest_version":"memory-request-v1","receipt_window_ms":86400000,"grants":[{"principal":"abcdefghij27","scopes":[{"agent":"a"}]}]}]}"#;
+        for (byte, bound) in [(0xe1, false), (0xe2, true)] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            let (database, _) = authority.image_paths().unwrap();
+            let mut service = Service::try_new(crate::Database::open(&database).unwrap()).unwrap();
+            if bound {
+                let set = crate::memory::binding::parse(BINDINGS.as_bytes()).unwrap();
+                service = service.with_bindings(Bindings::new(set));
+            }
+            let generation = service.memory_bindings.current().binding_generation();
+            assert_eq!(generation != 0, bound);
+            let service = service
+                .with_serve_mode(ServeMode::Writer)
+                .unwrap()
+                .with_writer_authority(authority)
+                .unwrap();
+            let fence = &service.writer_fence;
+            let (store, claim) = fence.authority().unwrap();
+            let sequence = fixture.record().base.unwrap().sequence;
+            let cut = fence.cut_snapshot(sequence).unwrap();
+            fence
+                .confirm_snapshot(&cut, &receipt(store, claim, sequence, 1))
+                .unwrap();
+            let name = first_head::first_head_name(PREFIX, 2);
+            let first =
+                first_head::decode_first_head(&fixture.env.meta.raw(&name).unwrap()).unwrap();
+            let published = fixture.env.meta.raw(CLAIM).unwrap();
+            assert_eq!(first.claim_receipt_sha256, sha_hex(&published));
+            assert_eq!(first.memory_binding_generation, generation);
+            assert_eq!(first.attempt_nonce, hex(byte));
+        }
+    }
+
     /// Section 9 and D-S8-1: the startup barriers pause exactly this
     /// attempt, in order: during the replay (the base pinned, nothing
     /// installed), after the restore (no claim yet) and after the claim

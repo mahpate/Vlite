@@ -1,6 +1,6 @@
 # DD-009 S2: disposable writer image (implementation record)
 
-Status: S2a, S2b, CR-S5-S2a/S2b and S2c implemented; S2c2 (decision 26: the published claim receipt and its linkage) and S2d (S7 hook wiring) to follow. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b, 16, 20c, 22, 24 and 25 and CR-S3-1, CR-S3-3 and CR-S5-1 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
+Status: S2a, S2b, CR-S5-S2a/S2b, S2c and S2c2 implemented; S2d (S7 hook wiring) to follow. Nothing here activates production, publishes a release or contacts Azure. The interface is frozen in `dd009-s2-interface.md`; coordinator decisions 9, 11, 12b, 16, 20c, 22, 24, 25, 26 and 27 and CR-S3-1, CR-S3-3 and CR-S5-1 override it where they differ. Agent decisions are made under the user's delegation ("take your best judement in my absens for any approval") and are listed for coordinator confirmation.
 
 Method: test-first. Each slice recorded its failing tests before the implementation, then green on Windows (default and `ha-fault-barriers` builds) and Linux (WSL Ubuntu 24.04, ext4 `/tmp`, uid 0). Every safety guard was mutated with single edits in copies outside the checkout (`/root/s2-mut-*`, `Q:\Temp\s2-mut-win`, `Q:\Temp\s2c-mut-*`), each edited file written anew (fresh mtime) and restored byte-for-byte with a SHA-256 check; each lane first ran an unmutated baseline that passed. S2c's mutants ran on Windows `ha-fault-barriers` builds (the flow tests run there) with build outputs on `C:`, because the WSL disk image is on the shared `Q:` drive, which ran out of space during the first S2c lanes.
 
@@ -210,3 +210,77 @@ The lanes ran the S2c commit's code with 48 mutants. The event mutants (I5 to I1
 - `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 5 passed, on Windows and Linux.
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged).
 - `python tests/graph_build_boundary.py` (in a detached worktree at `ec4f917d`): OK, 10 tests.
+
+## S2c2: the published claim receipt, its linkage and no memory bindings (decisions 26 and 27)
+
+Base: `a48991bf` (S2c). Commits:
+- `610d8fef`: I-1, I-2 and decision 27, with their tests.
+- `545fd02c`: merge of HA `63197e0f` (batch 12).
+- `007951d9`: merge of S3 (d) part 2 `8bf99950`. It adapts the fence construction to the new `ClaimLinkage` in the same commit (I-4), because neither side compiles alone.
+- The next commit: the I-4 test and these records.
+
+Code: `writer_authority/disposable.rs` and `disposable/tests.rs`, `writer_authority/image.rs` and `image/tests.rs` (plus `image/reader.rs`'s one test call), `writer_authority.rs`, `src/bin/vlite-server.rs` and `tests/server_writer_authority_cli.rs`.
+
+- **Claim receipt (I-1).**
+  - `Attempt::receipt` encodes the receipt once, right after the claim.
+  - `Attempt::claimed(&ClaimReceipt)` writes exactly those bytes as `receipt.json` (create_new) with its event, and refuses a second call or another attempt's receipt.
+  - `claim_steps` then publishes the same bytes create-only as `{prefix}writer-attempts/v1/e-{E:020}/claim.json`, and reads them back whatever the create returned (at most the receipt's length). Equal bytes publish.
+  - Another object is `writer_authority_conflict`, a refused write `writer_authority_unavailable`, and a write or readback that cannot be confirmed `writer_authority_unresolved`. Each quarantines the attempt at stage `claimed`, before the engine meter and barrier `after-claim-before-first-head`, so it never serves.
+- **Names and decoder (I-2).** `image::coordination_name(prefix, epoch, leaf)`, and `image::decode_claim_receipt`, which is the strict witness decoder: an unknown field, another schema, a claim epoch other than E or a malformed writer ID refuses.
+- **Marker (I-3).** CR-S5-S2a (`3a0ff73f`) already refuses an unmarked record before anything is allocated, so a published receipt always implies a marked record.
+- **Claim linkage (I-4).** `WriterFence::disposable(store, claim, identity, ClaimLinkage { claim_receipt_sha256, memory_binding_generation }, budget)`. It carries the SHA-256 of the exact receipt bytes and the Service's memory-binding generation at the claim, computed before the fence is built and never again. Under decision 27 the generation is 0.
+- **No memory bindings (decision 27).**
+  - The binary passes `config.memory_bindings_file.is_some()`, which covers both the flag and `VLITE_MEMORY_BINDINGS_FILE`, to `WriterAuthority::set_memory_bindings` on every authority start.
+  - `prepare_image`'s precheck refuses a disposable start with `writer_memory_bindings_unsupported`. The code is 409 in `refusal_status`, and the typed-status test checks it against its constructor. The check comes after the policy and budget checks and before the root.
+  - `prepare_database` ignores the flag, so legacy is unchanged.
+
+Agent decisions (S2c2), for confirmation:
+
+1. The `claim.json` create is not retried. A write lost with an unknown outcome, whose readback finds nothing, is unresolved and final, as for the one-shot claim. `create_verified` is not reused: it retries once, skips the readback after a confirmed create, and answers cloud codes rather than the authority's.
+2. The publication reuses the authority's codes and statuses (409 conflict, 503 unavailable or unresolved). Its readback reads at most the receipt's length, so a larger rival object is `TooLarge`, which is a conflict.
+3. `writer_authority_claimed` is still logged right after `receipt.json`, before the publication, since the authority already names the writer. A failed publication follows it with `writer_image_quarantined`.
+4. The publication precedes the engine meter, and both precede the barrier. If the meter fails after a published receipt, `claim.json` stands without a first head, and a strict reader refuses to enroll (`reader_enrollment_unproven`).
+5. When the policy or budget is missing too, that refusal shows first: the bindings refusal comes after them in the precheck.
+
+Red, recorded against compiling scaffolds before each implementation:
+- I-1 and I-2 (Windows `ha-fault-barriers`, filters `server::writer_authority::` and `server::cloud_backup::inject`; stubbed `coordination_name` and `decode_claim_receipt`, no publication): `70 passed; 4 failed`. The failures were the name test, the exact-bytes publication test, the unconfirmed-receipt test (at the rival case) and the barrier test (no `claim.json` at `after-claim-before-first-head`).
+- Decision 27 (Windows default; the field and setter present, no precheck, no status entry): lib `0 passed; 2 failed`. The precheck test got `writer_image_root_unverified`, and the typed-status test's line had no code or status. CLI `disposable_writers_refuse_memory_bindings_before_any_side_effect` failed on the code.
+- I-4 (Windows `ha-fault-barriers`, a linkage of 64 zeros): `75 passed; 1 failed`. The first-head test published a first head whose `claim_receipt_sha256` was not `claim.json`'s.
+
+Green: at `610d8fef`, Windows default 57 and `ha-fault-barriers` 75 passed; Linux default and `ha-fault-barriers` 77 passed each; `server_cli` 30 and `server_writer_authority_cli` 6 passed on both. At the merged head, with the I-4 test: Windows `ha-fault-barriers` 76 and Linux default and `ha-fault-barriers` 78 each. The counts differ by platform-only tests: four on Linux (root and capability-file checks, the SMB restore refusal) and two off Linux (the degraded root and capability-file subsets).
+
+Mutants (Windows, the same filters, or the CLI test where noted), killed unless stated:
+
+| ID | Single edit |
+|---|---|
+| C1 | the exact-bytes readback is skipped after a confirmed create |
+| C2 | `claim.json` is published after the meter and barrier `after-claim-before-first-head` |
+| C3 | a re-encoded (pretty) receipt is published instead of the exact bytes |
+| C4 | the writer serves after a failed publication |
+| C5 | a readback of any content is accepted |
+| C6 | an unreadable or missing readback counts as published |
+| C7 | a definite write refusal is read back like an unknown outcome |
+| C8 | a rival receipt is reported unresolved, not a conflict |
+| C9 | the receipt is published before `receipt.json` is durable |
+| C10 | `claimed()` records another attempt's receipt |
+| C11 | `receipt.json` is not the bytes published |
+| C12 | the coordination name drops its `v1` segment |
+| C13 | `decode_claim_receipt` skips the witness checks |
+| C14 | `receipt()` drops its epoch check: **survived, equivalent**. `witness::encode` runs `Receipt::check`, which refuses a claim epoch other than E |
+| E1 | the linkage digest is not that of the published bytes |
+| E2 | the linkage generation is pinned to 0 instead of the Service's |
+| D27a | the memory-bindings refusal is removed |
+| D27b | the refusal comes only after the root is validated (and created) |
+| D27c | the code has no status in `refusal_status` |
+| D27d (CLI) | the binary never tells the authority about the bindings file |
+
+C1 to C14 ran on `610d8fef`'s code, after baselines that passed. E1, E2, the D27 mutants, and C2 and C4 again ran on the merged head; each lane first ran an unmutated baseline that passed.
+
+## Validation (S2c2, merged head with HA `63197e0f` and S3 `8bf99950`)
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `cargo +1.89.0 check --locked --features server,ha-fault-barriers --lib --bins --tests` (MSRV): clean.
+- `cargo test --locked --features server --lib --no-fail-fast`: Windows 3193 passed, 0 failed, 10 ignored; Linux 3238 passed, 0 failed, 10 ignored.
+- `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 6 passed, on Windows and Linux.
+- `python tests/api_reference.py`: OK, 952 public API items (unchanged; `set_memory_bindings` is `#[doc(hidden)]` like the other startup methods).
