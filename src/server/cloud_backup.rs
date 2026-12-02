@@ -32,6 +32,7 @@
 //! whose authority record names a writer profile, or that holds any object
 //! under `{p}writer-attempts/`, before it reads the catalog or changes
 //! anything. Every destructive step takes the resulting [`Janitor`].
+use super::writer_authority::image::{LocalWrites, note_local_write};
 use super::*;
 use crate::maintenance;
 use serde::{Serialize, de::DeserializeOwned};
@@ -2073,21 +2074,32 @@ impl Sets {
         )?;
 
         let database = dir.join("database.vlite");
-        let file = create_private_file(&database).map_err(internal)?;
+        let file = create_private_file(&database)
+            .inspect_err(note_local_write)
+            .map_err(internal)?;
         let mut writer = Hashing::new(BufWriter::new(file));
         let key = self.object_key(id, &db.sha256);
+        // Review F5: each local write of the download reports its failure,
+        // still typed, to a watching restore.
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         let downloaded = self.data.download(
             &key,
-            &mut inject::DownloadWriter::new(&mut writer, dir),
+            &mut LocalWrites(&mut inject::DownloadWriter::new(&mut writer, dir)),
             db.bytes,
         );
         #[cfg(not(any(test, feature = "ha-fault-barriers")))]
-        let downloaded = self.data.download(&key, &mut writer, db.bytes);
+        let downloaded = self
+            .data
+            .download(&key, &mut LocalWrites(&mut writer), db.bytes);
         downloaded.map_err(missing)?;
         let (buffered, sha, bytes) = writer.finish();
-        let file = buffered.into_inner().map_err(internal)?;
-        file.sync_all().map_err(internal)?;
+        let file = buffered
+            .into_inner()
+            .inspect_err(|error| note_local_write(error.error()))
+            .map_err(internal)?;
+        file.sync_all()
+            .inspect_err(note_local_write)
+            .map_err(internal)?;
         drop(file);
         if bytes != db.bytes || sha != db.sha256 {
             return Err(corrupt("the database object does not match its hash"));

@@ -210,6 +210,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
         | "writer_image_base_missing"
+        | "writer_image_attempt_exists"
         | "writer_archive_state_not_fresh"
         | "lifecycle_reserved"
         | "lifecycle_write_disabled"
@@ -437,6 +438,7 @@ fn restore_base(
     capacity: u64,
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
+        image::note_local_write(&error);
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
     };
     let pin = sets
