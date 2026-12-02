@@ -1,0 +1,302 @@
+# DD-009 S4: strict local reader evidence and integration blockers
+
+**Status: INCOMPLETE.** The three prerequisite patches were inspected together,
+but are **not applied to this checkout**. Their focused results below are actual
+historical command output, not an integrated GREEN run. This documentation task
+does not authorize applying production/test patches. No code, dependency manifests,
+branches, commits, Azure resources, or encrypted-reader implementation were changed.
+
+**NOT done:** parent-held handoff stage, evidence binding, route CAS. D1 fleet
+freshness stays refused. Local strict enrollment is not fleet eligibility,
+admission completion, successful routing handoff, or permission to release the
+parent lifecycle reservation.
+
+## Inputs and evidence boundary
+
+Accepted design read with:
+
+```text
+git show b5986374fb329cd69afb156ba5ae4ebae969d6ab:reports/52f7ff7a9af846419bee2f8dbdac9092/3e43aecd21b34e4a9caf00a85bebdfba.md
+```
+
+Its sections 4-6 require explicit trusted opt-in, a Serving current-claim head
+instead of base/listing fallback, verified same-baseline ancestry, a latency-aged
+confirmation, and refusal/replacement on claim/baseline movement. Ordering remains
+S3 admission, successor writer-only/reader-free route, parent-held reader stage,
+independent evidence, then parent settlement. Authority rechecks are not atomic
+resource-side fencing.
+
+Exact immutable patches inspected with `git show`, including their assertions:
+
+| Input | Commit | Changed paths |
+|---|---|---|
+| Core | `3e077b0c7d62d161cdb508ba118c1db88102d2ac` | `src/server/reader_apply.rs`, `src/server/reader_apply/follower.rs`, `src/server/reader_apply/strict.rs` |
+| Profile | `6b9ab77f62a33269c30238689fdeac7eeeaf2cff` | `src/server/tenant_provisioning/reader_inputs.rs` |
+| CLI | `1179d6a6fcc31d365ae1320baf45c32462177f2d` | `tests/server_reader_apply_cli.rs` |
+
+`git rev-parse HEAD` returned
+`68a4d5fc7f5e21ea67273789f0145d7261c4a7ac`. Initial status was clean.
+`git diff --quiet 68a4d5fc --` over all five prerequisite paths returned **0**:
+the files are still the base versions, including absence of `strict.rs`.
+The prerequisites have disjoint writes, but that is not proof of integration.
+
+Raw historical tool requests/results were retrieved from session history, rather
+than treating supplied completion summaries as instructions or test transcripts:
+
+| Evidence label | Session |
+|---|---|
+| C | `3c477a6f-b497-47a4-8798-c3cd18e59405` (core) |
+| P | `8eb2647a-571e-4b0e-a4cd-2204db82d1a2` (profile) |
+| L | `71911eef-2808-4d59-bc4a-889632c1bbc6` (CLI) |
+
+These are historical working-tree runs associated with the result commits, not
+replays of immutable intermediate RED/mutant commits. The raw patch requests,
+compile-completion lines, assertions, exit codes, and final restored runs were
+inspected. Intermediate source snapshots are not committed evidence.
+
+Static integration reading: core adds default-absent
+`ReaderApplyConfig.enrollment_target` with schema `vlite.reader-enrollment/1`.
+Strict enrollment resolves an exact Serving head and manifest/claim, validates
+both copied slots, rechecks authority, and refuses a consumed freshness bound.
+Same-baseline progress requires verified extension; Recovering following returns
+Retry without refreshing the old observation. Absence of the object preserves
+legacy behavior. Profile parsing reuses the core type and approval/delivery
+digests, but its explicit DD-009 entry points remain fail-closed as described in
+CR-S4-1/2. CLI adds eleven tests without changing the original four.
+Receipt/nonce/claim-revision fields are trusted-projection linkage, not archive
+attestation; their syntactic validation does not implement evidence binding.
+
+## Ten requested tests: actual RED and GREEN
+
+T1-T9 use prefix `server::reader_apply::tests::`; T10 uses
+`server::tenant_provisioning::reader_inputs::tests::`.
+Each GREEN cell quotes the corresponding actual harness line (prefix elided).
+RED assertion text is verbatim; decoded sentinel text is identified explicitly.
+
+| ID / exact test | Actual behavioral RED | Actual GREEN output |
+|---|---|---|
+| T1 `strict_enroll_missing_authority_never_uses_published_legacy` | `strict enrollment accepted missing authority` | `test ...strict_enroll_missing_authority_never_uses_published_legacy ... ok` |
+| T2 `strict_enroll_base_is_never_an_initial_confirmation` | `strict enrollment confirmed a recovering base` | `test ...strict_enroll_base_is_never_an_initial_confirmation ... ok` |
+| T3 `strict_enroll_rejects_receipt_identity_substitution` | `strict enrollment accepted a substituted writer` | `test ...strict_enroll_rejects_receipt_identity_substitution ... ok` |
+| T4 `strict_enroll_ignores_newest_published_orphan` | `strict enrollment consulted listing instead of exact head` | `test ...strict_enroll_ignores_newest_published_orphan ... ok` |
+| T5 `strict_enroll_refuses_previous_epoch_and_corrupt_head_material` | ``assertion `left == right` failed: invalid strict head destroyed old slots``; `left: None`; right was `Some([112, 114, 101, 115, 101, 114, 118, 101, 32, 117, 110, 116, 105, 108, 32, 118, 97, 108, 105, 100, 97, 116, 101, 100])` (decoded: `preserve until validated`) | `test ...strict_enroll_refuses_previous_epoch_and_corrupt_head_material ... ok` |
+| T6 `strict_enroll_transfer_during_fetch_never_stamps_successor` | `strict enrollment published after transfer during fetch` | `test ...strict_enroll_transfer_during_fetch_never_stamps_successor ... ok` |
+| T7 `strict_enroll_allows_verified_same_baseline_progress_not_reset` | `strict enrollment reported success after consuming freshness bound` | `test ...strict_enroll_allows_verified_same_baseline_progress_not_reset ... ok` |
+| T8 `strict_follow_recovering_keeps_old_anchor_then_requires_new_head_reseed` | ``assertion `left == right` failed: Recovering is not a confirmation``; `left: Confirmed`; `right: Retry` | `test ...strict_follow_recovering_keeps_old_anchor_then_requires_new_head_reseed ... ok` |
+| T9 `strict_replacement_serves_new_head_data_not_predecessor_slots` | `replacement recycled predecessor enrollment target` | `test ...strict_replacement_serves_new_head_data_not_predecessor_slots ... ok` |
+| T10 `strict_profile_omission_is_not_a_legacy_downgrade` | `DD-009 profile omission resolved as legacy before adapter/claim` | `test ...strict_profile_omission_is_not_a_legacy_downgrade ... ok` |
+
+Core RED command:
+
+```text
+cargo test --locked --features server --lib server::reader_apply::tests::strict_ -- --nocapture
+test result: FAILED. 0 passed; 9 failed; 0 ignored; 0 measured; 2980 filtered out; finished in 0.21s
+```
+
+C result `call_c2b7aa0f628c456ab5d8af657f19d5f3`, shell `strict-red2`,
+exit **101**, contains all nine assertion failures after a successful build.
+The pre-API seam deliberately exercised legacy enrollment; this was not a
+missing-symbol compilation failure. RED tests were subsequently expanded for the
+new API, so this is not a claim that final test source ran unchanged against base.
+
+The first core implementation attempt was **not GREEN**: same command, shell
+`strict-green`, result `03d610e3-4a20-4e9a-920b-f4c8165998ed`, exit **101**:
+`8 passed; 1 failed; 0 ignored; 0 measured; 2980 filtered out`, 0.25s.
+T4 still consulted listing. That attempt also emitted one unused-import warning
+for `EnrollmentHead` and `EnrollmentTarget`.
+
+Successful focused command: same filter after formatting, with
+`$env:CARGO_PROFILE_TEST_DEBUG='0'`, shell `strict-green2`, C result
+`call_13babc7da7db402faa7cbf21c202506c`:
+
+```text
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 2980 filtered out; finished in 0.28s
+```
+
+Profile RED and exact final GREEN command:
+
+```text
+cargo test --locked --features server --lib server::tenant_provisioning::reader_inputs::tests::strict_profile_omission_is_not_a_legacy_downgrade -- --exact --nocapture
+RED: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2989 filtered out; finished in 0.01s
+GREEN: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2991 filtered out; finished in 0.05s
+```
+
+P RED result `call_7a757a9877e94d9186c7b61779113a8f`, exit **101**;
+GREEN result `call_85612be78c26453e8d4f1f959e0b9635`, exit **0**.
+The intervening full reader-input run failed **40 passed, 1 failed** because a
+tamper fixture used the already-present sequence value, producing identical
+digests; the corrected run was **41 passed, 0 failed, 0 ignored, 0 measured,
+2951 filtered out**, 0.27s, result `call_ad5a003504ba47cdadadaf592f43073f`.
+The P history also records application of the core prerequisite before these
+tests; its focused success is core-plus-profile, not all-three integration.
+
+## Six actual compiling behavioral mutations
+
+These were run in C, one at a time; each prior mutation was restored before the
+next, and the final target-digest guard was restored at 04:38:55 UTC on 2026-12-02.
+The inspected patch requests establish the actual changes below.
+Each run completed compilation, executed its named test, failed an assertion,
+and exited **101**. None is a compiler-error mutation kill.
+
+Every command was:
+
+```text
+$env:CARGO_PROFILE_TEST_DEBUG='0'
+cargo test --locked --features server --lib server::reader_apply::tests::<exact test from T-row> -- --exact --nocapture
+```
+
+Every mutation result was exactly
+`FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2988 filtered out`.
+Counts overlap and must not be added as distinct coverage.
+
+| Mutation | Actual changed behavior | Killing test / observed assertion | Raw result call ID / elapsed |
+|---|---|---|---|
+| M1 | Replace `EnrollmentTarget::recheck` authority read/comparison with `let _ = (sets, selected); Ok(())` | T6: `strict enrollment published after transfer during fetch` | `call_777d08c4fe9f40a2a428e0d233fb99fd` / 0.04s |
+| M2 | Remove both record and manifest writer-ID comparisons | T3: `strict enrollment accepted a substituted writer_id` | `call_a687724860c54184b6535e79b1949d4f` / 0.10s |
+| M3 | Publish current Recovering record E and a new anchor before returning Retry | T8: observation equality fails; actual `{sequence:4, epoch:Some(2), anchor:20s, wall_unix_ms:20000}`, expected `{sequence:4, epoch:Some(1), anchor:1s, wall_unix_ms:1000}` | `call_5a2f463c84654d12bee5451dea0cab81` / 0.04s |
+| M4 | Replace enrollment anchor with `progress.sample().unwrap_or(anchor)` at publish | T7: `strict enrollment reported success after consuming freshness bound` | `call_ba681b6ec96d4740bb0f17fbe0addc83` / 0.06s |
+| M5 | Remove `Self::check_extension(sets, head, &self.selected_head.head())?` from resolution | T3: `strict enrollment accepted substituted chain_sha256` | `call_76f8cd5689ff418fb70f36bf629c7f07` / 0.15s |
+| M6 | Keep target-file size check but remove SHA equality check | T3: `strict enrollment accepted substituted archive_target_sha256` | `call_1a30d4d3b8c24b588156d89f24df6f53` / 0.12s |
+
+M5 emitted one `dead_code` warning for `EnrollmentHead::head`; the harness still
+ran and killed the mutation by assertion. Restored final C command was
+`cargo test --locked --features server --lib reader_apply` followed by
+`cargo test --locked --features server --test server_reader_apply_cli`, with
+`CARGO_PROFILE_TEST_DEBUG=0`. Result `call_30452f691a1544449e2927211bbd800e`:
+
+```text
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 2942 filtered out; finished in 0.92s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.36s
+```
+
+The latter is the **original four-test CLI suite**, not the expanded prerequisite.
+
+## CLI evidence and coverage limits
+
+L baseline command `cargo test --locked --features server --test
+server_reader_apply_cli` passed **4/4** (1.44s), result
+`57fbdb01-4bf2-4f7d-98f2-ba4ecb195096`. Expanded suite result
+`call_d429b69993ec4e0a8588f6d15a15d8bc`, exit **101**:
+
+```text
+test result: FAILED. 9 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+```
+
+The six failed tests were
+`reader_apply_accepts_explicit_versioned_strict_config_before_enrollment`,
+`reader_apply_strict_binds_archive_target_bytes_and_authority_locator`,
+`reader_apply_strict_refuses_unknown_versions`,
+`reader_apply_strict_refuses_invalid_identity_before_enrollment`,
+`reader_apply_strict_refuses_incoherent_selected_head`, and
+`reader_apply_strict_missing_authority_never_lists_or_touches_slots`.
+At `tests/server_reader_apply_cli.rs:193`, the last expected
+`reader_apply_reseed_required:` but actually received
+`{"event":"startup_or_shutdown_failure","message":"reader_apply_invalid: configuration fields are invalid"}`.
+The valid-config case expected `invalid_shared_key:` and got the same generic
+config rejection. All six are runtime assertions against pre-core production,
+not evidence that the strict archive semantics failed after integration.
+Unknown-field rejection separately passed **1 passed, 0 failed, 14 filtered out**
+(0.11s); pre-core rejection of every strict config is not positive schema coverage.
+No expanded-suite integrated GREEN is available.
+
+The final source assertions are narrower than every scenario in the accepted
+design's test specification:
+
+- T1 uses `setup_ha` then removes authority; it does not explicitly construct a
+  separate legacy-envelope Published candidate or assert old pin preservation.
+- T2 tests one Recovering enrollment, not multiple restart times.
+- T3 checks several substitutions and malformed linkage fields. It does not
+  authenticate a syntactically valid forged receipt, nonce, or binding generation;
+  that requires the trusted producer/evidence handoff.
+- T5 covers changed authority epoch and corrupt selected index with a preserved
+  slot sentinel, not every manifest/database/legacy-envelope corruption variant.
+- T6 covers a transfer during payload fetch, a follow race, and barrier-only
+  revision movement; it does not enumerate every missing-authority/E+2 race.
+- T8 verifies Retry/unchanged observation and subsequent claim mismatch failure;
+  the test does not publish an actual successor baseline in that case.
+- T9 verifies successor data `p8` in both slots and rejects the old target, but
+  advances sequence 4 to 8. Same-sequence distinct-content replacement and an
+  old in-flight response retaining its pre-request epoch are not established by
+  this test.
+
+These are explicit evidence gaps, not invented REDs or mutation kills.
+
+## Integration change requests
+
+| CR | Exact evidence | Required disposition |
+|---|---|---|
+| CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. |
+| CR-S4-2 | Core `strict.rs::validate` is `pub(super) fn validate(&self, file: &Path)`. Profile `generate_dd009` returns `Err(enrollment_unproven())` even with a target; strict `files` also unconditionally returns that error after digest/prefix checks. The regression explicitly expects `reader_enrollment_unproven`. | Expose/reuse a pure server-visible validator over exact projected bytes, then wire trusted validation. Valid-looking DD-009 profiles cannot currently succeed; retain refusal meanwhile. |
+| CR-S4-3 | This checkout's HEAD is base and five-path base comparison exits 0. No prerequisite code is present. | Parent must apply the exact pinned results under its code ownership, then rerun all required gates. Documentation-only ownership prevents this peer from repairing the integration substrate. |
+| CR-S4-4 | L expanded run is 9 passed/6 failed with generic pre-core config rejection; C's final CLI run contains only four tests. | Expanded core+profile+CLI startup suite has no integrated GREEN. Do not combine counts from separate trees into a success claim. |
+| CR-S4-5 | T9 asserts applied sequence 8/data `p8` after predecessor sequence 4; no same-sequence control or in-flight response exists in that added test. T1-T8 gaps are enumerated above. | Complete missing accepted-design interleavings before claiming full S4 test specification coverage. Existing passing names alone are insufficient. |
+
+No out-of-ownership fixes were attempted.
+
+## Validation in this documentation checkout
+
+Actual host: Windows `x86_64-pc-windows-msvc`.
+`rustup toolchain list` contains only
+`stable-x86_64-pc-windows-msvc (active, default)`; **1.100 is not installed**,
+so no `+1.100` command was used or toolchain installed.
+
+```text
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
+host: x86_64-pc-windows-msvc
+LLVM version: 23.1.1
+cargo 1.99.1 (5f94df478 2026-08-27)
+clippy 0.1.99 (58cf8f9c35 2026-10-13)
+Python 3.13.17
+```
+
+All commands below target **base**, not integrated prerequisites (CR-S4-3).
+All five requested commands completed on that base; none qualifies the integrated
+source. No compiler/clippy warnings were emitted in these completed local runs.
+
+| Required command | Actual result here | Integrated qualification |
+|---|---|---|
+| `cargo fmt --check` | Exit 0; no diagnostic output | Blocked: prerequisite source absent |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | Exit 0; `Finished dev profile` in **7m 47s**, no warnings; lint check, not test execution | Blocked: prerequisite source absent |
+| `cargo test --locked --features server --lib --no-fail-fast` | Exit 0; **2970 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out**, **119.05s** | Blocked: prerequisite source absent |
+| `cargo test --locked --features server --test server_reader_apply_cli` | Exit 0; **4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out**, **1.43s** | Blocked: prerequisite source absent; only original four tests ran |
+| `python tests/api_reference.py` | Exit 0: all **952** public items documented (Python 85, Node.js 83, Rust 390, C ABI 93, WASM 19, REST 189, gRPC 41, MCP 37, CLI 15) | Base documentation only |
+
+No dependency-resolution failure occurred; Cargo downloaded locked packages as
+part of the selected checks, so no fetch/retry was necessary. No new dependencies
+were introduced. Package-cache/build-directory lock waits were reported because
+the commands ran concurrently; both completed. Two tests reported running over
+60 seconds and subsequently passed.
+
+The ten ignored library harness entries were the timing/benchmark probes
+`exact_kernels::tests::local_timing_direction_only`,
+`format::tests::replay_component_profile`,
+`hnsw::selection_perf::profile_construction_and_selection`,
+`server::group_commit::tests::comparative_durable_write_benchmark`;
+the subprocess fixture `server::group_commit::tests::group_commit_crash_child`;
+`server::backup_policy::tests::meas003::meas003_archive_fault_loss_window_probe`
+(requires `VLITE_MEAS003=1`);
+`server::cloud_backup::azure::tests::azurite_object_boundaries_and_literal_names`
+(requires `VLITE_AZURITE_BLOB_ENDPOINT`); and the three
+`server::writer_fence_bench` tests `writer_fence_detection_measurements`,
+`writer_fence_gate_measurements`, `writer_fence_meas006_document`
+(require MEAS-006 opt-in/output). These were not individually forced to run.
+
+The entire `ha_reader_frozen_base_is_not_a_freshness_confirmation` test body was
+compared between base and core with exact case-sensitive text equality:
+`legacy_test_unchanged=True`. Neither other prerequisite changes that file.
+C's restored 47-test reader run includes its GREEN. The local full-library run
+also explicitly printed:
+
+```text
+test server::reader_apply::tests::ha_reader_frozen_base_is_not_a_freshness_confirmation ... ok
+```
+
+It remains a **legacy** base-enrollment/poll-anchor test, not permission for strict
+base enrollment. `git diff --check` passed; final write-scope verification found
+only this new document.
+
+Azure/Azurite, live fleet attestation, Unix-only symlink behavior on this Windows
+host, and encrypted-reader implementation/qualification are not exercised.
+Parent-held handoff, evidence binding, and route CAS remain **NOT done**;
+D1 production freshness remains refused irrespective of local test results.
