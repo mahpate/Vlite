@@ -7,13 +7,15 @@ use tokio::sync::watch;
 
 use super::{
     ApiError, Service,
-    authority::{AuthorityError, AuthorityStore, Observed, Phase, Record},
-    cloud_backup::{PinKind, Sets},
+    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, Record},
+    cloud_backup::{MAX_DATABASE_BYTES, PinKind, Sets},
     cloud_recovery::{Staging, rename_no_replace, sync_directory},
     gateway_mode::{flags, utf8},
     tenant_provisioning::guard::Guards,
     writer_fence::{State, WriterFence},
 };
+
+pub(in crate::server) mod barrier;
 
 const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>]";
 
@@ -242,80 +244,14 @@ impl WriterAuthority {
         let staging = Staging::create(parent).map_err(io_error)?;
         let download = staging.path().join("download");
         super::cloud_backup::create_private_subdir(&download).map_err(io_error)?;
-        let pin = self
-            .sets
-            .pin(
-                &base.set_id,
-                "writer startup base restore",
-                PinKind::Operation,
-                super::admin::now_ms() as u64,
-            )
-            .map_err(restore_error)?;
-        let verified = (|| {
-            let fetched = self
-                .sets
-                .fetch(&base.set_id, &pin.id, &download)
-                .map_err(restore_error)?;
-            let identity = fetched
-                .ha
-                .as_ref()
-                .ok_or_else(|| mismatch("the base has no HA manifest"))?;
-            identity
-                .check_scope(&fetched.manifest.installation_id, record)
-                .map_err(restore_error)?;
-            if fetched.record.set_id != base.set_id
-                || fetched.record.manifest_sha256 != base.manifest_sha256
-                || fetched.manifest.source_lineage.as_deref() != Some(record.lineage.as_str())
-                || identity.epoch != base.epoch
-            {
-                return Err(mismatch(
-                    "the base set, manifest, epoch or lineage differs from the authority",
-                ));
-            }
-            self.sets
-                .restore_ha_head(&fetched, &download, base)
-                .map_err(restore_error)?;
-            let detail =
-                crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
-                    mismatch(format!("the restored database failed inspection: {error}"))
-                })?;
-            if detail.inspection.commits != base.sequence
-                || detail
-                    .lineage
-                    .map(|lineage| format!("{lineage:016x}"))
-                    .as_deref()
-                    != Some(record.lineage.as_str())
-            {
-                return Err(mismatch(
-                    "the restored sequence or lineage differs from the base",
-                ));
-            }
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&fetched.database)
-                .and_then(|file| file.sync_all())
-                .map_err(io_error)?;
-            Ok((fetched.database, detail.lineage.expect("verified lineage")))
-        })();
-        let released = self
-            .sets
-            .release(&base.set_id, &pin.id, super::admin::now_ms() as u64);
-        let (staged, lineage) = match (verified, released) {
-            (Ok(verified), Ok(())) => verified,
-            (Err(error), Ok(())) => return Err(error),
-            (result, Err(error)) => {
-                return Err(format!(
-                    "{}; operation pin {} on set {} could not be released: {}",
-                    result.err().unwrap_or_else(|| {
-                        "writer_authority_unavailable: restore cleanup failed".into()
-                    }),
-                    pin.id,
-                    base.set_id,
-                    error.message
-                ));
-            }
-        };
+        let (staged, lineage) = restore_base(
+            &self.sets,
+            record,
+            base,
+            &download,
+            "writer startup base restore",
+            MAX_DATABASE_BYTES,
+        )?;
         // The engine has no WAL or lock sidecar. Drop the disposable ANN cache
         // so no cache from the superseded database can be loaded after restore.
         match std::fs::remove_file(crate::Database::ann_snapshot_path(database)) {
@@ -345,6 +281,90 @@ impl WriterAuthority {
             "lineage": record.lineage,
             "superseded": had_database.then(|| superseded.display().to_string()),
         })))
+    }
+}
+
+/// Pins `base`, downloads at most `capacity` bytes of it into the empty
+/// private `download` directory, and verifies it against `record`: set,
+/// manifest, HA scope, epoch, lineage, the replayed head and the restored
+/// sequence. The pin is always released; the verified file stays in
+/// `download`. Returns its path and lineage.
+fn restore_base(
+    sets: &Sets,
+    record: &Record,
+    base: &HeadRef,
+    download: &Path,
+    pin_reason: &str,
+    capacity: u64,
+) -> Result<(PathBuf, u64), String> {
+    let io_error = |error: std::io::Error| {
+        format!("writer_authority_unavailable: cannot install the archived base: {error}")
+    };
+    let pin = sets
+        .pin(
+            &base.set_id,
+            pin_reason,
+            PinKind::Operation,
+            super::admin::now_ms() as u64,
+        )
+        .map_err(restore_error)?;
+    let verified = (|| {
+        let fetched = sets
+            .fetch_with(&base.set_id, &pin.id, download, capacity)
+            .map_err(restore_error)?;
+        let identity = fetched
+            .ha
+            .as_ref()
+            .ok_or_else(|| mismatch("the base has no HA manifest"))?;
+        identity
+            .check_scope(&fetched.manifest.installation_id, record)
+            .map_err(restore_error)?;
+        if fetched.record.set_id != base.set_id
+            || fetched.record.manifest_sha256 != base.manifest_sha256
+            || fetched.manifest.source_lineage.as_deref() != Some(record.lineage.as_str())
+            || identity.epoch != base.epoch
+        {
+            return Err(mismatch(
+                "the base set, manifest, epoch or lineage differs from the authority",
+            ));
+        }
+        sets.restore_ha_head(&fetched, download, base)
+            .map_err(restore_error)?;
+        let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
+            mismatch(format!("the restored database failed inspection: {error}"))
+        })?;
+        if detail.inspection.commits != base.sequence
+            || detail
+                .lineage
+                .map(|lineage| format!("{lineage:016x}"))
+                .as_deref()
+                != Some(record.lineage.as_str())
+        {
+            return Err(mismatch(
+                "the restored sequence or lineage differs from the base",
+            ));
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fetched.database)
+            .and_then(|file| file.sync_all())
+            .map_err(io_error)?;
+        Ok((fetched.database, detail.lineage.expect("verified lineage")))
+    })();
+    let released = sets.release(&base.set_id, &pin.id, super::admin::now_ms() as u64);
+    match (verified, released) {
+        (Ok(verified), Ok(())) => Ok(verified),
+        (Err(error), Ok(())) => Err(error),
+        (result, Err(error)) => Err(format!(
+            "{}; operation pin {} on set {} could not be released: {}",
+            result
+                .err()
+                .unwrap_or_else(|| "writer_authority_unavailable: restore cleanup failed".into()),
+            pin.id,
+            base.set_id,
+            error.message
+        )),
     }
 }
 
