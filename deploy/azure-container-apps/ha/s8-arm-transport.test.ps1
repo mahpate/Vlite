@@ -301,7 +301,8 @@ try {
         $entry = Get-VLiteS8OwnedEntry $plan $id
         $operation = New-VLiteS8Guid "operation|$id"
         $bodySha = Get-VLiteS8Sha256 ($utf8.GetBytes("desired|$id"))
-        $intent = Add-VLiteS8LedgerIntent $plan $ledger $id $operation $bodySha $transport $persist
+        $principal = if ($entry.type -ceq 'Microsoft.Authorization/roleAssignments') { $principals[$entry.assigneeId] } else { $null }
+        $intent = Add-VLiteS8LedgerIntent $plan $ledger $id $operation $bodySha $transport $persist -PrincipalId $principal
         $tags = $runTags.Clone()
         $tags.vliteMeasurementOperation = $operation; $tags.vliteMeasurementPlan = $plan.planSha256; $tags.vliteMeasurementBody = $bodySha
         $request = switch ($entry.type) {
