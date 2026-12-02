@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use super::super::{
     authority::HeadRef,
-    cloud_backup::{Cond, ObjectStore, StoreError, is_sha256, lower_hex, valid_set_id},
+    cloud_backup::{
+        Cond, ObjectStore, StoreError, WRITER_ATTEMPTS, is_sha256, lower_hex, valid_set_id,
+    },
 };
 
 pub(crate) const SCHEMA: &str = "vlite.writer-first-head/1";
@@ -49,9 +51,10 @@ pub(crate) struct FirstHead {
 }
 
 /// The coordination name of epoch `epoch`'s first-head receipt under the
-/// authority record's `prefix`. S2's `claim.json` is its sibling.
+/// authority record's `prefix`. S2's `claim.json` is its sibling. The
+/// namespace is the one collection probes for managed writer history.
 pub(crate) fn first_head_name(prefix: &str, epoch: u64) -> String {
-    format!("{prefix}writer-attempts/v1/e-{epoch:020}/first-head.json")
+    format!("{prefix}{WRITER_ATTEMPTS}v1/e-{epoch:020}/first-head.json")
 }
 
 impl FirstHead {

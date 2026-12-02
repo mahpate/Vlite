@@ -26,6 +26,12 @@
 //! A reader creates its pin and then requires the record to still be
 //! `published`; deletion lists reader pins only after its `delete_pending`
 //! CAS and waits while any exist, so a missed pin is always withdrawn.
+//!
+//! A DD-009 managed target is never collected (S6 slice B): a collection
+//! pass first classifies the target from its own records, and refuses one
+//! whose authority record names a writer profile, or that holds any object
+//! under `{p}writer-attempts/`, before it reads the catalog or changes
+//! anything. Every destructive step takes the resulting [`Janitor`].
 use super::*;
 use crate::maintenance;
 use serde::{Serialize, de::DeserializeOwned};
@@ -51,6 +57,11 @@ pub(super) const ROLE_BUNDLE: &str = "recovery_bundle";
 pub(super) const MAX_DATABASE_BYTES: u64 = 1 << 30;
 /// Free space kept beyond the restore's own peak use.
 pub(super) const RESTORE_SPACE_MARGIN: u64 = 64 << 20;
+/// DD-009: the namespace of the writer-attempt objects under a target
+/// prefix (S2's `claim.json`, S3's `first-head.json`). Only a managed
+/// (DD-009 disposable) writer creates anything here, so one object proves
+/// managed writer history.
+pub(super) const WRITER_ATTEMPTS: &str = "writer-attempts/";
 
 /// Refuses a database outside the supported size envelope.
 pub(super) fn check_database_size(bytes: u64) -> Result<(), ApiError> {
@@ -1006,6 +1017,18 @@ enum Condemn<'a> {
     Orphan(u64),
 }
 
+/// DD-009 S6 slice B (coordinator decision 24(h)): a positive legacy
+/// classification of the target a collection pass changes. Only
+/// [`Sets::janitor`] makes one, from the target's own records, and every
+/// destructive step of the pass (the retention decision, condemnation,
+/// deletion, sweep and tombstone mark) takes it, so none runs on a target
+/// that was not classified first, whatever profile the calling server has.
+pub(super) struct Janitor {
+    /// The authority record that classified the target (`None`: a prefix
+    /// without one). Its head and base are never collected.
+    authority: Option<super::authority::Observed>,
+}
+
 fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code, message)
 }
@@ -1015,6 +1038,11 @@ fn prefix_owned() -> ApiError {
         "cloud_prefix_owned",
         "the cloud prefix belongs to another installation; configure a new prefix",
     )
+}
+
+/// DD-009 S6 slice B: a managed target's archive is quarantine-only.
+pub(super) fn collection_disabled(message: &str) -> ApiError {
+    conflict("cloud_backup_collection_disabled", message)
 }
 
 fn corrupt(message: impl Into<String>) -> ApiError {
@@ -2141,6 +2169,7 @@ impl Sets {
     /// collection; an unknown result is resolved by reading the decision back.
     fn write_catalog(
         &self,
+        _: &Janitor,
         catalog: &Catalog,
         etag: &str,
         now: u64,
@@ -2171,7 +2200,13 @@ impl Sets {
 
     /// Moves a set to `delete_pending` (if `why` still applies) and finishes
     /// the deletion. Returns false when the set no longer qualifies.
-    fn delete_set(&self, id: &str, why: &Condemn, now: u64) -> Result<bool, ApiError> {
+    fn delete_set(
+        &self,
+        janitor: &Janitor,
+        id: &str,
+        why: &Condemn,
+        now: u64,
+    ) -> Result<bool, ApiError> {
         if matches!(why, Condemn::Retention(..)) && !self.reader_pin_names(id)?.is_empty() {
             return Ok(false);
         }
@@ -2200,7 +2235,7 @@ impl Sets {
             (Step::Skip, _) => Ok(false),
             (_, SetState::Tombstoned) => Ok(true),
             _ => {
-                self.finish_delete(id, now)?;
+                self.finish_delete(janitor, id, now)?;
                 Ok(true)
             }
         }
@@ -2217,7 +2252,7 @@ impl Sets {
     }
 
     /// Deletes a set's data objects, manifest first. Returns the count.
-    fn sweep(&self, id: &str) -> Result<usize, ApiError> {
+    fn sweep(&self, _: &Janitor, id: &str) -> Result<usize, ApiError> {
         let manifest = self.manifest_key(id);
         let mut names = self.data_names(id)?;
         names.sort_by_key(|name| *name != manifest);
@@ -2227,7 +2262,7 @@ impl Sets {
         Ok(names.len())
     }
 
-    fn mark(&self, id: &str) -> Result<(), ApiError> {
+    fn mark(&self, _: &Janitor, id: &str) -> Result<(), ApiError> {
         match self.meta.put(&self.tombstone_key(id), b"", Cond::Create) {
             Ok(_) | Err(StoreError::Conflict) => Ok(()),
             Err(e) => Err(e.into()),
@@ -2237,14 +2272,14 @@ impl Sets {
     /// Sweeps a `delete_pending` set and tombstones it. Reader pin objects are
     /// listed only after the set left `published`, so a reader pin this list
     /// misses was created later and withdrawn by [`Sets::pin_reader`].
-    fn finish_delete(&self, id: &str, now: u64) -> Result<(), ApiError> {
+    fn finish_delete(&self, janitor: &Janitor, id: &str, now: u64) -> Result<(), ApiError> {
         if !self.reader_pin_names(id)?.is_empty() {
             return Err(conflict(
                 "cloud_set_pinned",
                 "a reader still pins the backup set; deletion resumes once it is released",
             ));
         }
-        self.sweep(id)?;
+        self.sweep(janitor, id)?;
         self.update(id, now, |record, _| match record.state {
             SetState::DeletePending => {
                 record.state = SetState::Tombstoned;
@@ -2257,13 +2292,43 @@ impl Sets {
                 "the backup set left delete_pending unexpectedly",
             )),
         })?;
-        self.mark(id)
+        self.mark(janitor, id)
+    }
+
+    /// DD-009 S6 slice B: classifies the target from its own records before
+    /// a collection pass reads its catalog (which can create it) or changes
+    /// anything, whatever profile the calling server has. A record naming a
+    /// writer profile refuses: a managed target's archive is
+    /// quarantine-only. So does managed writer history beside a missing or
+    /// unmarked record, found by one bounded listing of `writer-attempts/`:
+    /// known managed history never downgrades on a later missing or
+    /// re-created record. A record or listing that cannot be read refuses
+    /// with its own error.
+    fn janitor(&self) -> Result<Janitor, ApiError> {
+        let authority = self.read_authority()?;
+        if authority
+            .as_ref()
+            .is_some_and(|observed| observed.record.writer_profile.is_some())
+        {
+            return Err(collection_disabled(
+                "the target's writer authority names a DD-009 disposable writer profile: its archive is quarantine-only and is never collected",
+            ));
+        }
+        let history = format!("{}{WRITER_ATTEMPTS}", self.prefix);
+        if !self.meta.list_page(&history, None, 1)?.names.is_empty() {
+            return Err(collection_disabled(&format!(
+                "the target holds managed writer history under {WRITER_ATTEMPTS}: its archive is quarantine-only and is never collected, even after its authority record is lost or re-created without a profile"
+            )));
+        }
+        Ok(Janitor { authority })
     }
 
     /// Janitor pass: resumes an interrupted retention decision, removes
     /// expired own staging sets, finishes pending deletions, sweeps objects a
     /// stale writer added after a tombstone and, when enabled, applies
     /// retention. Per-set failures are reported and do not stop the pass.
+    /// A target that is not classified legacy first ([`Sets::janitor`]) is
+    /// refused before its catalog is read, and nothing is changed.
     pub(super) fn collect(
         &self,
         installation: &str,
@@ -2276,24 +2341,15 @@ impl Sets {
         if self.owner()?.is_some_and(|owner| owner != installation) {
             return Err(prefix_owned());
         }
+        let janitor = self.janitor()?;
         let (mut catalog, mut etag) = self.catalog(now)?;
-        let authority = self.read_authority();
-        let authority_readable = authority.is_ok();
-        let protected: Vec<String> = match authority {
-            Ok(Some(observed)) => observed
-                .record
-                .head
-                .iter()
-                .chain(observed.record.base.iter())
-                .map(|head| head.set_id.clone())
-                .collect(),
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                out.fail("", error);
-                Vec::new()
-            }
-        };
-        if let Some(decision) = catalog.decision.clone().filter(|_| authority_readable) {
+        let protected: Vec<String> = janitor
+            .authority
+            .iter()
+            .flat_map(|observed| observed.record.head.iter().chain(&observed.record.base))
+            .map(|head| head.set_id.clone())
+            .collect();
+        if let Some(decision) = catalog.decision.clone() {
             for victim in &decision.delete {
                 if protected.contains(&victim.set_id) {
                     out.skipped.push(victim.set_id.clone());
@@ -2303,7 +2359,7 @@ impl Sets {
                     &victim.set_id,
                     Condemn::Retention(&decision.id, &victim.revision),
                 );
-                match self.delete_set(id, &why, now) {
+                match self.delete_set(&janitor, id, &why, now) {
                     Ok(true) => out.resumed.push(id.clone()),
                     Ok(false) => out.skipped.push(id.clone()),
                     Err(e) => out.fail(id, e),
@@ -2312,7 +2368,7 @@ impl Sets {
             catalog.decision = None;
             catalog.revision += 1;
             catalog.updated_unix_ms = now;
-            (catalog, etag) = self.write_catalog(&catalog, &etag, now)?;
+            (catalog, etag) = self.write_catalog(&janitor, &catalog, &etag, now)?;
         }
 
         let listing = self.list()?;
@@ -2331,7 +2387,7 @@ impl Sets {
                     if record.installation_id == installation
                         && record.updated_unix_ms.saturating_add(grace_ms) <= now =>
                 {
-                    self.delete_set(id, &Condemn::Orphan(grace_ms), now)
+                    self.delete_set(&janitor, id, &Condemn::Orphan(grace_ms), now)
                         .map(|done| {
                             if done {
                                 out.orphans_deleted.push(id.clone());
@@ -2339,13 +2395,13 @@ impl Sets {
                         })
                 }
                 SetState::DeletePending => self
-                    .finish_delete(id, now)
+                    .finish_delete(&janitor, id, now)
                     .map(|()| out.deleted.push(id.clone())),
-                SetState::Tombstoned => self.sweep(id).and_then(|swept| {
+                SetState::Tombstoned => self.sweep(&janitor, id).and_then(|swept| {
                     if swept > 0 {
                         out.swept.push(id.clone());
                     }
-                    self.mark(id)
+                    self.mark(&janitor, id)
                 }),
                 _ => Ok(()),
             };
@@ -2355,14 +2411,14 @@ impl Sets {
         }
         for (id, data) in &listing.tombstoned {
             if *data > 0 && !protected.contains(id) {
-                match self.sweep(id) {
+                match self.sweep(&janitor, id) {
                     Ok(_) => out.swept.push(id.clone()),
                     Err(e) => out.fail(id, e),
                 }
             }
         }
 
-        if !retention.enabled || !authority_readable {
+        if !retention.enabled {
             return Ok(out);
         }
         let reader_pinned = match self.reader_pinned_sets() {
@@ -2420,14 +2476,14 @@ impl Sets {
         catalog.decision = Some(decision.clone());
         catalog.revision += 1;
         catalog.updated_unix_ms = now;
-        (catalog, etag) = self.write_catalog(&catalog, &etag, now)?;
+        (catalog, etag) = self.write_catalog(&janitor, &catalog, &etag, now)?;
         out.decision = Some(decision.id.clone());
         for victim in &decision.delete {
             let (id, why) = (
                 &victim.set_id,
                 Condemn::Retention(&decision.id, &victim.revision),
             );
-            match self.delete_set(id, &why, now) {
+            match self.delete_set(&janitor, id, &why, now) {
                 Ok(true) => out.deleted.push(id.clone()),
                 Ok(false) => out.skipped.push(id.clone()),
                 Err(e) => out.fail(id, e),
@@ -2436,7 +2492,7 @@ impl Sets {
         catalog.decision = None;
         catalog.revision += 1;
         catalog.updated_unix_ms = now;
-        if let Err(e) = self.write_catalog(&catalog, &etag, now) {
+        if let Err(e) = self.write_catalog(&janitor, &catalog, &etag, now) {
             // The next pass resumes the recorded decision.
             out.fail("", e);
         }
@@ -2760,6 +2816,9 @@ mod tests {
     use super::fake::{Fault, Memory, Op, open};
     use super::*;
 
+    /// DD-009 S6 slice B: quarantine-only collection (decision 24(h)).
+    mod quarantine;
+
     const INSTALL: &str = "0123456789abcdef";
     const HOUR: u64 = 3_600_000;
     const BASE: u64 = 1_700_000_000_000;
@@ -2995,15 +3054,16 @@ mod tests {
         );
         env.meta
             .fault(Op::Get, "authority.json", Fault::Before, 0, 1);
-        let out = env
+        // DD-009 S6 slice B: an unreadable authority leaves the target
+        // unclassified, so the whole pass refuses before the catalog and
+        // touches nothing. It used to collect the orphan and skip retention.
+        let error = env
             .sets
             .collect(INSTALL, &policy, BASE + 10 * HOUR)
-            .unwrap();
-        assert!(out.deleted.is_empty());
-        assert!(out.resumed.is_empty());
-        assert_eq!(out.orphans_deleted, vec![staging.set_id]);
+            .unwrap_err();
+        assert_eq!(error.code, "writer_authority_unavailable");
+        assert_eq!(record(&env, &staging.set_id).state, SetState::Staging);
         assert_eq!(env.meta.raw(&env.sets.catalog_key()).unwrap(), bytes);
-        assert_eq!(out.failures.len(), 1);
         assert_eq!(record(&env, &victim).state, SetState::Published);
         let out = env
             .sets
@@ -3012,6 +3072,7 @@ mod tests {
         assert!(out.failures.is_empty());
         assert!(out.resumed.contains(&victim));
         assert!(out.skipped.contains(&base.manifest.set_id));
+        assert_eq!(out.orphans_deleted, vec![staging.set_id]);
         for id in [&base.manifest.set_id, &head.manifest.set_id] {
             assert_eq!(record(&env, id).state, SetState::Published);
         }
@@ -4800,7 +4861,8 @@ mod tests {
         // sweep a reader-pinned set: deletion waits in delete_pending.
         let seen = record(&env, &ids[0]).revision;
         let why = Condemn::Retention("d", &seen);
-        assert!(!env.sets.delete_set(&ids[0], &why, later).unwrap());
+        let janitor = env.sets.janitor().unwrap();
+        assert!(!env.sets.delete_set(&janitor, &ids[0], &why, later).unwrap());
         env.sets
             .update(&ids[0], later, |record, _| {
                 record.state = SetState::DeletePending;
@@ -4842,7 +4904,8 @@ mod tests {
             "cloud_set_unavailable"
         );
         assert!(reader_pin_names(&env).is_empty());
-        env.sets.finish_delete(&id, BASE).unwrap();
+        let janitor = env.sets.janitor().unwrap();
+        env.sets.finish_delete(&janitor, &id, BASE).unwrap();
         assert_eq!(record(&env, &id).state, SetState::Tombstoned);
     }
 

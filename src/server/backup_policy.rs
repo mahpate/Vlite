@@ -1928,17 +1928,18 @@ impl Runtime {
                 "drill":null,"collection":null,"stopped_for_shutdown":true}),
             );
         }
-        let drill = (policy.drill_every > 0 && published % policy.drill_every == 0).then(|| {
-            match self.hold(&sets, &record.set_id, "drill") {
+        // DD-009 decision 12b and S6 slice B: a disposable writer neither
+        // drills nor collects, whatever its policy says.
+        let disposable = handle.writer_fence.is_disposable();
+        let drill = (!disposable && policy.drill_every > 0 && published % policy.drill_every == 0)
+            .then(|| match self.hold(&sets, &record.set_id, "drill") {
                 Ok(held) => {
                     self.drill_pinned(handle, &sets, &record.set_id, &held.pin)
                         .0
                 }
                 Err(error) => self.drilled(handle, &record.set_id, Err(error), false).0,
-            }
-        });
-        let collection = policy
-            .retention_enabled
+            });
+        let collection = (policy.retention_enabled && !disposable)
             .then(|| self.collect_with(handle, &sets, policy, installation).0);
         Ok(
             json!({"set_id":record.set_id,"record":record,"settled":settled,
@@ -2277,6 +2278,7 @@ impl Runtime {
     /// Janitor (staging orphans, interrupted deletions) plus retention when
     /// enabled. Needs the janitor role; refused while a run is active.
     pub(super) fn collect(&self, handle: &Handle) -> Result<Value, ApiError> {
+        handle.refuse_collection()?;
         let _active = self.enter()?;
         let _busy = self.try_busy()?;
         let (sets, policy, installation) = self.connect()?;
@@ -2434,6 +2436,19 @@ impl Handle {
                 format!(
                     "a DD-009 disposable writer does not {operation} a backup set: it would download the whole set onto its image volume; {operation} it from another server"
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// DD-009 S6 slice B (coordinator decision 24(h)): a disposable writer's
+    /// archive is quarantine-only. No collection runs for it, on request or
+    /// after a run, whatever its policy says. The target's own marker also
+    /// refuses every other collector ([`cloud::Sets::collect`]).
+    fn refuse_collection(&self) -> Result<(), ApiError> {
+        if self.writer_fence.is_disposable() {
+            return Err(cloud::collection_disabled(
+                "a DD-009 disposable writer never collects its archive: collection could delete a predecessor's late uploads, staging sets or pending deletions",
             ));
         }
         Ok(())
