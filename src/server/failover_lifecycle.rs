@@ -29,6 +29,7 @@
 //!   the fence and the guard are required either way.
 //!
 //! Like the phase-two driver, [`Managed`] has no production constructor.
+//! [`ControlSlots`] is the production slot port (CR-S5-L1).
 
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ use crate::server::{
     ApiError,
     authority::Record,
     cloud_backup::ObjectStore,
+    control_state::{self, Objects},
     failover::api::{OperationIntent, TargetBinding, TerminalOutcome},
     tenant_provisioning::{
         ActuatorStopped, Fence, Operations,
@@ -51,8 +53,10 @@ pub(super) struct Slot {
     pub(super) tenant: String,
     /// The lifecycle operation holding the slot.
     pub(super) operation_id: String,
-    /// The exact target the slot reserves, lifecycle generation included.
-    pub(super) target: TargetBinding,
+    /// The exact target the holder's reservation bound
+    /// (`Operations::bind_target`), lifecycle generation included; `None`
+    /// when it bound none. Every check needs exactly the owner's target.
+    pub(super) target: Option<TargetBinding>,
     /// The target guard version the slot was acquired over (`None`: no
     /// guard object yet). Step 1's hold is bound to it.
     pub(super) guard_bound: Option<String>,
@@ -68,6 +72,73 @@ pub(super) struct SlotUnavailable;
 /// operation holds it.
 pub(super) trait LifecycleSlots {
     fn slot(&self, tenant: &str) -> Result<Option<Slot>, SlotUnavailable>;
+}
+
+/// DD-009 CR-S5-L1: the production [`LifecycleSlots`]. It reads a tenant's
+/// slot in the published control state and the target and guard version
+/// its holder bound (`Operations::bind_target`), and writes nothing. A
+/// holder that bound no target is reported with none, so step 1 refuses it.
+/// A record that disagrees with its slot (tenant, request digest or
+/// generation), and any read or parse failure, is `SlotUnavailable`, never
+/// `Ok(None)`. `Deployments::slots` builds it over the tenant-deployment
+/// surface's own objects.
+pub(in crate::server) struct ControlSlots<'a> {
+    objects: &'a Objects,
+    operations: &'a Operations,
+}
+
+impl<'a> ControlSlots<'a> {
+    pub(in crate::server) fn new(objects: &'a Objects, operations: &'a Operations) -> Self {
+        Self {
+            objects,
+            operations,
+        }
+    }
+}
+
+impl LifecycleSlots for ControlSlots<'_> {
+    fn slot(&self, tenant: &str) -> Result<Option<Slot>, SlotUnavailable> {
+        let Some((snapshot, _)) = self.objects.read_published().map_err(|_| SlotUnavailable)?
+        else {
+            return Ok(None);
+        };
+        let Some(control_state::Lifecycle {
+            generation,
+            slot:
+                control_state::Slot::Reserved {
+                    operation_id,
+                    request_digest,
+                    cancellation_requested,
+                    ..
+                },
+            ..
+        }) = snapshot.lifecycle(tenant)
+        else {
+            return Ok(None);
+        };
+        let binding = self
+            .operations
+            .binding(operation_id)
+            .map_err(|_| SlotUnavailable)?;
+        let (target, guard_bound) = match binding {
+            None => (None, None),
+            Some(binding)
+                if binding.tenant == tenant
+                    && binding.request_digest == *request_digest
+                    && binding.lifecycle_generation == *generation =>
+            {
+                (Some(binding.target), binding.guard_bound)
+            }
+            Some(_) => return Err(SlotUnavailable),
+        };
+        Ok(Some(Slot {
+            tenant: tenant.to_owned(),
+            operation_id: operation_id.clone(),
+            target,
+            guard_bound,
+            cancellation_requested: *cancellation_requested,
+        }))
+    }
 }
 
 /// One lifecycle operation of one tenant on one exact target, acting as
@@ -116,7 +187,7 @@ fn check_slot(slots: &impl LifecycleSlots, owner: &Owner, settling: bool) -> Res
     if slot.tenant != owner.tenant || slot.operation_id != owner.operation_id {
         return Err(Error::Lifecycle("lifecycle_slot_foreign"));
     }
-    if slot.target != owner.target {
+    if slot.target.as_ref() != Some(&owner.target) {
         return Err(Error::Lifecycle("lifecycle_target_mismatch"));
     }
     if slot.cancellation_requested && !settling {

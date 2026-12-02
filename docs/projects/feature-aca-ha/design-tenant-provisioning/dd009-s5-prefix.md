@@ -25,7 +25,8 @@
   | `c7b12138` | Decision 17: CR-S5-L3, the `Journal.fence` wording |
   | `32b5a959` | Decision 23 design note (no code) |
   | `20c37eff` | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
-  | (this commit) | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
+  | `dcfc57b1` | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
+  | (this commit) | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`) and `7d6fe2eb` (`354a7bb4`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`) and `827d4d13` (`d9632aa0`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
@@ -545,7 +546,7 @@
 
 - **Finding.** This covers the rest of the gap report's G1 (step 1: "Phase two does **not** call `Operations::claim`, consume its `Fence`, or acquire the global slot"), the G2 composition (the holder must transfer without releasing exclusion), G3 for managed targets, and G6 ("Transfer settlement can be mistaken for completed lifecycle success because the existing journal ends at T"). Before this slice nothing tied the phase-two driver to a lifecycle owner: no slot check, no operation-journal fence and no guard hold. `acknowledge` and `cancel` called no adapter method, so no lifecycle state could stop them. `TransferPrepared` ended the journal, and no type separated a T receipt from lifecycle success.
 - **Decision.** A new module, `src/server/failover_lifecycle.rs`, is a child of the phase-two module (registered with `#[path]`). It reuses the private driver, and like the driver it has no production constructor.
-  - **The slot port (CR-S5-L1).** `LifecycleSlots::slot(tenant) -> Result<Option<Slot>, SlotUnavailable>` is read fresh at every check. `Slot` is `{ tenant, operation_id, target: TargetBinding, guard_bound, cancellation_requested }`. `check_slot` refuses, in this order:
+  - **The slot port (CR-S5-L1).** `LifecycleSlots::slot(tenant) -> Result<Option<Slot>, SlotUnavailable>` is read fresh at every check. `Slot` is `{ tenant, operation_id, target: TargetBinding, guard_bound, cancellation_requested }` (CR-S5-L1 later made `target` an `Option`: see "CR-S5-L1: the production slot port"). `check_slot` refuses, in this order:
     - an unreadable slot: `lifecycle_slot_unavailable`;
     - no holder: `lifecycle_slot_not_held`;
     - another tenant or another operation: `lifecycle_slot_foreign`;
@@ -883,7 +884,7 @@
   | M-L44 | Phase two: `cancel` also accepts `TransferPrepared` (a cancel after T) | 184 passed, 1 failed | post-transfer rollback |
 
 - **What this does not do.**
-  - No production constructor exists for `Managed` or the driver, and there is no production `LifecycleSlots` (CR-S5-L1). A production takeover still refuses `actuator_fence_unproven`.
+  - No production constructor exists for `Managed` or the driver, and there is no production `LifecycleSlots` (CR-S5-L1; `ControlSlots` later adds it, see "CR-S5-L1: the production slot port"). A production takeover still refuses `actuator_fence_unproven`.
   - The journal fence is not a storage fence. `check_owner_transfer` admits at a point in time, so an actuator superseded after the check is not revoked. T stays protected by the authority CAS on the retained version, the reservation claim and the barrier.
   - The slot and the guard are separate objects, read at each check. `guard_bound` covers only the race of acquiring the guard after the slot.
   - A retained fence calling `reconcile` on a sealed journal still gets the historical status, which is read-only and writes nothing; `transferred` adds the owner check before any receipt.
@@ -1370,6 +1371,108 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed.
   - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
   - `node --test tests/admin_tools.test.cjs`, `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
+
+### CR-S5-L1: the production slot port
+
+- **Approval.** Decision 17 ruling 5 approved the design above, including `Slot.target: Option<TargetBinding>`. The coordinator then approved two changes (HA-COORD 2026-12-02):
+  - (a) The production constructor is `Deployments::slots()`, not the design's `ControlSlots::connect(&Source)`.
+  - (b) The five step-1 codes get their runbook rows with the decision-23 verbs, the first production caller.
+- **Change.**
+  - `tenant_provisioning/binding.rs` (new): the target-binding record.
+    - `Binding` is schema `vlite.lifecycle-target-binding/1`, with `deny_unknown_fields`: `{schema, tenant, operation_id, request_digest, lifecycle_generation, target, guard_bound}`. It is stored at `{operations prefix}/operations/{operation_id}/binding.json`.
+    - `Operations::bind_target(objects, guards, tenant, operation_id, target)` checks, in order, and writes nothing unless every check passes:
+      1. The published control state is read (`objects.read()`): absent gives `control_state_missing`, a read failure `control_state_unavailable`.
+      2. The tenant's slot must be `Reserved` by `operation_id` (else `lifecycle_not_reserved`) and uncancelled (else `lifecycle_cancellation_requested`).
+      3. `target.lifecycle_generation` must equal the slot's generation (else `lifecycle_target_mismatch`).
+      4. A recorded binding of the same reservation is returned unchanged, whatever guard version it holds, so a retry after step 1 succeeds. A recorded binding of another target or generation is refused `lifecycle_target_mismatch`.
+      5. The guard must be absent (bound as `None`) or released (bound at its version). A held or write-enabled guard is refused `lifecycle_guard_held`, even this operation's own, because binding comes before step 1.
+      6. The record is written create-only. On a conflict, the record that won is read back. If it binds the same reservation, it is returned with its own guard version; otherwise the call is refused `lifecycle_target_mismatch`.
+    - `Operations::binding(operation_id)` reads the record and returns `Ok(None)` when there is none. Any of these is `operation_state_invalid`: a corrupt record, an unknown field, another schema, an invalid field, a target generation that differs from the record's, an empty guard version, or an operation ID other than its path's.
+    - Nothing rewrites or deletes a binding. It stays after the slot is released, as the record of what that reservation bound (decision 17 ruling 5).
+    - `bind_target` has no production caller yet (`cfg_attr(not(test), allow(dead_code))`). The decision-23 `transfer` verb will be the first. `Binding` is re-exported for tests only.
+    - The write-side `!wanted.valid()` refusal (`operation_request_invalid`) is a defensive gate: it never writes a record that `binding` would refuse. It is unreachable today, because every field comes from a parsed control state (lowercase hex IDs and digest, a positive generation) or has just been checked (the target generation).
+  - `failover_lifecycle.rs`:
+    - `Slot.target` is now `Option<TargetBinding>`. `check_slot` requires `Some` of exactly the owner's target, so a holder that bound nothing is refused `lifecycle_target_mismatch`. Another operation is still `lifecycle_slot_foreign`.
+    - The new `ControlSlots<'a>` implements `LifecycleSlots` over the published control state and the holder's binding. It writes nothing:
+      - No control state, no entry for the tenant, or a released slot: `Ok(None)` (no holder).
+      - A reserved slot with no binding: the holder, with `target: None` and `guard_bound: None`.
+      - A binding whose tenant, request digest and generation equal the slot's: `target: Some(binding.target)`, with `guard_bound` from the record.
+      - Any read or parse failure, or a binding that disagrees with its slot: `SlotUnavailable`.
+      - `cancellation_requested` is the slot's own.
+  - `tenant_provisioning/admin.rs`: `Deployments::slots() -> ControlSlots<'_>` borrows the deployment surface's own `Objects` and `Operations`. The port therefore reads exactly the control state and operation records that the surface reserves slots in and binds targets to, with no second name format, and tests can build it on the memory store. `Source::coordination` is Azure-only, so a `connect` constructor could not be tested offline.
+  - Module visibility: `failover::operations::phase_two` and `phase_two::lifecycle` are now `pub(in crate::server)`, so that `admin.rs` can name `ControlSlots`.
+- **Codes.** No new code. The step-1 codes and `bind_target`'s codes become operator-reachable only with the decision-23 verbs, and their runbook rows come with them.
+- **Tests** (`failover_lifecycle_tests.rs`). The tests publish a real control state (`Snapshot::reserve`), then move the tenant's slot to the fixture target's lifecycle generation, 7, by editing the stored JSON. `Snapshot.lifecycle` is private to `control_state`, and `parse` accepts any positive generation.
+  - `dd009_lifecycle_owner_must_be_exact_before_any_effect` gets a new fake-slot row: "no target bound" gives `lifecycle_target_mismatch` and writes nothing.
+  - `dd009_control_slots_report_the_holder_and_the_target_it_bound`:
+    - No control state, another tenant's slot and a released slot report no holder.
+    - An unbound holder is reported with no target; a bound one with its exact target and guard version.
+    - A requested cancellation is reported, and the target is kept.
+    - The binding stays after its slot is released.
+    - The next holder is reported unbound, and the former holder's step 1 is `lifecycle_slot_foreign`.
+  - `dd009_control_slots_refuse_every_doubt_as_unavailable`: 12 rows, each `SlotUnavailable` with step 1 refused `lifecycle_slot_unavailable` and nothing written:
+    - unreadable control state; unreadable binding;
+    - corrupt control state; corrupt binding;
+    - a binding with an unknown field, another schema, another operation, another tenant, another request, another generation, a target of another generation, or an empty guard version.
+  - `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, end to end over `Deployments::slots()`:
+    - An unbound holder's step 1 is refused and writes nothing.
+    - Once bound, step 1 holds the guard. A retry of the binding returns the recorded one, and a binding of another target is refused and writes nothing.
+    - Steps 2-6 run to T.
+    - A cancellation requested after T refuses the suffix, the receipt still settles, and T runs once.
+  - `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard`: 12 rows, each with its code and nothing written:
+    - no control state; no slot; another holder; a released slot; cancellation requested; another lifecycle generation;
+    - a guard that another operation holds or write-enabled, and a guard this operation holds;
+    - unreadable control state, binding record or guard.
+  - `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins`:
+    - A guard another operation released is bound at its version: a retry returns it, the port reports it, and step 1 holds over exactly it.
+    - A racing binder that lands first (store hook before this call's create) decides. This call returns the racer's record of the same reservation, with the racer's guard version, and refuses one of another target, which stays.
+- **Red.**
+  - Scaffold A: `Slot.target` is an `Option` but `check_slot` lets `None` pass; `ControlSlots::slot` returns `Ok(None)` (no production holder, as before); `bind_target` refuses `lifecycle_not_reserved` and `binding` returns `Ok(None)` (no binding can exist). Result: 206 passed, 6 failed (`d17-l1-red.txt`):
+    - `dd009_lifecycle_owner_must_be_exact_before_any_effect`: "no target bound: got None, want lifecycle_target_mismatch" and "no target bound: step 1 wrote".
+    - `dd009_control_slots_report_the_holder_and_the_target_it_bound`: the port read `Ok(None)` for a reserved slot.
+    - `dd009_control_slots_refuse_every_doubt_as_unavailable`: the setup could not bind (`lifecycle_not_reserved`).
+    - `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`: an unbound holder's step 1 got `lifecycle_slot_not_held` (the port saw no holder), not `lifecycle_target_mismatch`.
+    - `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard`: 9 of 12 rows got `lifecycle_not_reserved`. The three rows that expect it are pins.
+    - `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins`: the first binding was refused `lifecycle_not_reserved`.
+  - Scaffold B: the real `binding.rs` with scaffold A's port, which shows the port tests fail on the port itself. Result: 207 passed, 5 failed (`d17-l1-red-port.txt`). The binding test now passes. The other five fail:
+    - the owner test, the report test and the end-to-end test fail as with scaffold A;
+    - in the refusal test, all 12 rows got "step 1 got `lifecycle_slot_not_held`, the port read `Ok(None)`";
+    - the guard-version test found no holder in the port.
+- **Green.** 212 passed, 0 failed (`d17-l1-green.txt`).
+- **Mutants** (`mutations-d17-l1.ps1`, the default selector, 212 tests). 21 of 22 were killed; LBE survived and is equivalent. Each mutant restored its file to the pre-batch hash (`failover_lifecycle.rs` `79B2F2E7…`, `binding.rs` `EEB67D3B…`).
+
+  | Mutant | Change | Result |
+  |---|---|---|
+  | LM1 | the port accepts a binding of another tenant (drops `binding.tenant == tenant`) | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LM2 | the port accepts a binding of another request (drops the request-digest equality) | killed: the same test |
+  | LM3 | the port accepts a binding of another generation (drops the generation equality) | killed: the same test |
+  | LM4 | a control-state read error reads as no holder (`unwrap_or(None)`) | killed: the same test |
+  | LM5 | a binding read error reads as an unbound holder (`unwrap_or(None)`) | killed: the same test |
+  | LM6 | the port reports every holder uncancelled | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_control_slots_report_the_holder_and_the_target_it_bound` |
+  | LM7 | a binding that disagrees with its slot reads as an unbound holder (`(None, None)`) | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LM8 | the port drops the recorded guard version | killed: `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins` |
+  | LM9 | an unbound holder is `SlotUnavailable` instead of reported | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_control_slots_report_the_holder_and_the_target_it_bound` |
+  | LC1 | `check_slot` lets a holder that bound nothing pass (`is_some_and`) | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_lifecycle_owner_must_be_exact_before_any_effect` |
+  | LB1 | `bind_target` lets another holder bind | killed: `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB2 | `bind_target` ignores a requested cancellation | killed: the same test |
+  | LB3 | `bind_target` accepts a target of another lifecycle generation | killed: the same test |
+  | LB4 | `binding` accepts a record whose target generation differs from its own | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LB5 | `bind_target` binds over a held or write-enabled guard | killed: `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB6 | `recorded_or_mismatch` compares the whole record, guard version included | killed: `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins` (the racer's record carries its own guard version) |
+  | LB7 | `bind_target` returns its own record after losing the create race | killed: the same test |
+  | LB8 | `bind_target` skips the recorded-binding read, so a retry after step 1 meets its own held guard | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB9 | `binding` accepts a record of another operation | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LB10 | `binding` accepts an empty guard version | killed: the same test |
+  | LB11 | `binding` accepts another schema | killed: the same test |
+  | LBE | `bind_target` drops the write-side `!wanted.valid()` gate | survived: equivalent. `objects.read()` parses the control state and refuses any lifecycle entry that fails `valid_lifecycle` (`control_state.rs:791`). The slot is found by `tenant`, so `wanted.tenant` is the entry's 32-hex tenant (`:1089`) and its generation is positive (`:1090`). `operation_id` equals the holder, which is 32 hex (`:1110`), and the request digest is 64 hex (`:1111`). Both checks are lowercase-only (`hex_id`, `is_hex`). The target's generation was compared just before the gate, and `wanted` has no guard version yet. So no input reaches the gate. It stays as the write-side mirror of `binding`'s read-side check. |
+
+- **Validation.** At this commit (its parent is `dcfc57b1`):
+  - `cargo fmt --check` passed.
+  - `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3135 passed, 0 failed, 10 ignored (`d17-l1-fulllib.txt`).
+  - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean (`d17-l1-clippy.txt`).
+  - `node --test tests/admin_tools.test.cjs`, `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed. L1 adds no route, code or public item.
 
 ## Decision 23 design note: a production managed transfer and the seeded-install bootstrap
 
