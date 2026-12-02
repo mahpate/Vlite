@@ -182,10 +182,11 @@ impl WriterAuthority {
     }
 
     /// Section 9 step 6 inside the registered attempt: the S7 announcement,
-    /// then the verified restore (barrier `during-restore-replay`) installed
-    /// as the attempt's database. A full volume on the way is
-    /// `writer_image_space_insufficient` (decisions 16a and 22). Returns the
-    /// restored lineage and the report.
+    /// then the verified restore installed as the attempt's database. Each
+    /// archived checkpoint it replays reaches `during-restore-replay` at
+    /// the attempt's site (decision 22(d), S2d ruling). A full volume on
+    /// the way is `writer_image_space_insufficient` (decisions 16a and 22).
+    /// Returns the restored lineage and the report.
     fn restore_image(
         &self,
         attempt: &mut Attempt,
@@ -193,20 +194,27 @@ impl WriterAuthority {
         base: &HeadRef,
         site: &Site,
     ) -> Result<(u64, Value), String> {
-        announce(site, &self.store)?;
         let download = attempt.download();
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        let injectable = Injectable::open(&site.attempt, &download)?;
+        announce(site, &self.store)?;
         create_private_subdir(&download)
             .map_err(|error| image::io_refusal("create the restore staging directory", error))?;
-        let (staged, lineage) = restore_base(
-            &self.sets,
-            &observed.record,
-            base,
-            &download,
-            "writer image restore",
-            MAX_DATABASE_BYTES,
-            &mut || barrier::reach(Barrier::DuringRestoreReplay, site),
-        )
-        .map_err(image::full_volume)?;
+        let restored = {
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            let _replay = super::super::writer_fence::barrier_site::enter(Some(site.clone()));
+            restore_base(
+                &self.sets,
+                &observed.record,
+                base,
+                &download,
+                "writer image restore",
+                MAX_DATABASE_BYTES,
+            )
+        };
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        drop(injectable);
+        let (staged, lineage) = restored.map_err(image::full_volume)?;
         let installed = attempt.database();
         rename_no_replace(&staged, &installed)
             .map_err(|error| image::io_refusal("install the restored database", error))?;
@@ -259,6 +267,30 @@ fn announce(_site: &Site, _store: &AuthorityStore) -> Result<(), String> {
     Ok(())
 }
 
+/// S2d `inject-storage-full` (decision 22(b)), test and fault-barrier
+/// builds only: an attempt's restore accepts injections under its staging
+/// directory from before its announcement, whose continue gate is where the
+/// harness arms one, until this guard drops as the restore ends. An unspent
+/// injection ends with it, and a later one is late.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+struct Injectable<'a>(&'a str);
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+impl<'a> Injectable<'a> {
+    fn open(attempt: &'a str, download: &Path) -> Result<Self, String> {
+        super::super::cloud_backup::inject::register(attempt, download)
+            .map_err(|error| format!("internal_error: {error}"))?;
+        Ok(Self(attempt))
+    }
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+impl Drop for Injectable<'_> {
+    fn drop(&mut self) {
+        super::super::cloud_backup::inject::close(self.0);
+    }
+}
+
 /// Section 9 steps 7 to 11 and CR-S3-1 on the opened restored database:
 /// claims once against the observation the restore used and installs the
 /// disposable fence and its engine meter. Any failure quarantines the
@@ -283,9 +315,10 @@ pub(super) fn claim(
         &mut image,
         sequence,
     )
-    .and_then(|fence| {
+    .and_then(|(fence, attempt)| {
         service
             .with_writer_fence(fence)
+            .map(|service| service.with_writer_attempt(attempt))
             .map_err(|_| "internal_error: cannot install writer authority".to_owned())
     });
     match claimed {
@@ -304,7 +337,7 @@ fn claim_steps(
     policy: Option<&Policy>,
     image: &mut PreparedImage,
     sequence: Option<u64>,
-) -> Result<WriterFence, String> {
+) -> Result<(WriterFence, AttemptIdentity), String> {
     if service.lineage != Some(image.lineage) || sequence != Some(image.sequence) {
         return Err(mismatch(
             "the opened database differs from the restored image",
@@ -346,6 +379,9 @@ fn claim_steps(
         claim_receipt_sha256: sha_hex(receipt.bytes()),
         memory_binding_generation: service.memory_bindings.current().binding_generation(),
     };
+    // S3's `open_attempt` CR: the archive runtime opens with this same
+    // identity (`Service::with_writer_attempt`).
+    let attempt = identity.clone();
     let fence = WriterFence::disposable(store, claim.clone(), identity, linkage, budget)?;
     // Decision 9: ownership serves at the claim, as for a legacy writer;
     // the S3 latch keeps data, reads and readiness closed until this
@@ -375,7 +411,7 @@ fn claim_steps(
         fence.install_meter(database)?;
     }
     barrier::reach(Barrier::AfterClaimBeforeFirstHead, &image.site);
-    Ok(fence)
+    Ok((fence, attempt))
 }
 
 /// Decision 26 I-1: publishes this attempt's claim receipt as `name` in the

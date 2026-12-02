@@ -1,12 +1,15 @@
 #Requires -Version 5.1
 <#
 DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
-CLI: -Mode ValidateInputs|Plan|Run|Image|Postflight -Manifest <external s8-inputs.json>,
+CLI: -Mode ValidateInputs|Plan|Run|Image|Postflight|Tool -Manifest <external s8-inputs.json>,
 plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight.
 ValidateInputs and Plan make no Azure call. Postflight only reads (one inventory and exact
-GETs through s8-arm-transport.ps1). Run and Image refuse until the coordinator's go.
+GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds vlite-server
+from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
+Run and Image refuse until the coordinator's go.
 
-Schema s8-inputs version 3 follows decision 20, with decision 25's documents and tools:
+Schema s8-inputs version 4 follows decision 20, with decision 25's documents and tools and
+the harness's own tool build (D3 ruling 1):
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId; a manifest cannot list or widen them.
@@ -31,8 +34,9 @@ Schema s8-inputs version 3 follows decision 20, with decision 25's documents and
   secrets are exactly its role's templates.ps1 generation-1 set (s8-secrets.ps1), projected
   as files under /run/vlite, never read from env.
 - (decision 25) documents.{gateway-config,backend-trust,control-target,archive-target} are
-  the configuration records projected as secrets, and tools.vliteServer is the local
-  vlite-server, built from candidateSha, that runs gateway-keygen.
+  the configuration records projected as secrets, and tools.vliteServer is the vlite-server
+  that runs gateway-keygen: the harness's build of candidateSha (Tool mode), pinned by its
+  SHA-256, with the build receipt as tools.vliteServerBuild.
 Records map path/sha256, relative to the external manifest directory. Source mappings
 are repository-relative Git paths, hashed from exact Git blobs. Input validation checks
 artifacts, not the truth of an approval or a test report.
@@ -63,7 +67,7 @@ and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('ValidateInputs', 'Plan', 'Run', 'Image', 'Postflight')][string]$Mode = 'ValidateInputs',
+    [ValidateSet('ValidateInputs', 'Plan', 'Run', 'Image', 'Postflight', 'Tool')][string]$Mode = 'ValidateInputs',
     [Alias('Manifest')][string]$InputManifest,
     [Alias('Ledger')][string]$LedgerFile,
     [Alias('Baseline')][string]$BaselineFile
@@ -72,6 +76,7 @@ param(
 . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-transport.ps1')
 . (Join-Path $PSScriptRoot 's8-secrets.ps1')
+. (Join-Path $PSScriptRoot 's8-build.ps1')
 $script:VLiteS8Subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
 $script:VLiteS8Group = 'vlite-ha-test-20261126'
 $script:VLiteS8Root = "/subscriptions/$script:VLiteS8Subscription/resourceGroups/$script:VLiteS8Group"
@@ -522,8 +527,8 @@ function Test-VLiteS8Inputs {
     }
     try {
         Check-Exact $Inputs $script:VLiteS8InputFields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 3) {
-            throw 'unknown s8-inputs schema/version (version 3 required)'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 4) {
+            throw 'unknown s8-inputs schema/version (version 4 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -672,12 +677,15 @@ function Test-VLiteS8Inputs {
             [long]$documents['gateway-config'].json.max_replicas -ne [long]$admitted.gw.properties.template.scale.maxReplicas) {
             throw 'documents.gateway-config max_replicas must equal the bodies.gw scale maximum (templates.ps1)'
         }
-        Check-Exact $Inputs.tools @('vliteServer', 'vliteServerCandidateSha') 'tools'
+        Check-Exact $Inputs.tools @('vliteServer', 'vliteServerBuild', 'vliteServerCandidateSha') 'tools'
         Check-Exact $Inputs.tools.vliteServer @('path', 'sha256') 'tools.vliteServer'
         Check-Record $Inputs.tools.vliteServer 'tools.vliteServer'
         if ($Inputs.tools.vliteServerCandidateSha -cne $Inputs.candidateSha) {
             throw 'tools.vliteServer must be built from candidateSha (tools.vliteServerCandidateSha)'
         }
+        # D3 ruling 1: the harness's own build of candidateSha, recorded beside the binary.
+        Check-Exact $Inputs.tools.vliteServerBuild @('path', 'sha256') 'tools.vliteServerBuild'
+        Assert-VLiteS8ToolBuild (Read-VLiteS8RecordJson $InputRoot $Inputs.tools.vliteServerBuild 'tools.vliteServerBuild') $Inputs
         $null = New-VLiteS8Plan $Inputs $InputRoot
         Check-Fields $Inputs.retention @('location', 'durationDays', 'acl', 'reviewer') 'retention'
         Check-Record $Inputs.approvals 'approvals'
@@ -1541,10 +1549,25 @@ function Invoke-VLiteS8PostflightMode($Inputs, [string]$InputRoot, [scriptblock]
     return $result
 }
 
+function Invoke-VLiteS8ToolMode($Inputs, [string]$InputRoot, [scriptblock]$Runner, [string]$BuildRoot) {
+    # Offline (no Azure call). It needs only runId and candidateSha: the manifest is completed
+    # with the tools block it prints (D3 ruling 1).
+    $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @() }
+    try {
+        if ($Inputs -isnot [Collections.IDictionary]) { throw 's8-inputs must be a JSON object' }
+        $parameters = @{ RunId = [string]$Inputs.runId; CandidateSha = [string]$Inputs.candidateSha; OutputRoot = $InputRoot; Runner = $Runner }
+        if ($BuildRoot) { $parameters.BuildRoot = $BuildRoot }
+        $result.tools = Invoke-VLiteS8ToolBuild @parameters
+        $result.status = 'S8_TOOL_BUILT'
+    } catch { $result.reasons = @($_.Exception.Message) }
+    return $result
+}
+
 function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     [Collections.IDictionary]$LocalState, [scriptblock]$Transport = { throw 'offline Azure transport forbidden' },
-    [string]$LedgerPath, [string]$BaselinePath) {
+    [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$BuildRunner = $script:VLiteS8BuildRunner, [string]$BuildRoot) {
     if ($Mode -ceq 'Postflight') { return (Invoke-VLiteS8PostflightMode $Inputs $InputRoot $Transport $LedgerPath $BaselinePath) }
+    if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot) }
     if ($Mode -ceq 'Image') {
         return @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @($script:VLiteS8LiveRefusal) }
     }
@@ -1567,6 +1590,7 @@ function Format-VLiteS8Result($Result) {
     'reasons=' + (ConvertTo-Json -InputObject @($Result.reasons) -Compress)
     if ($Result.status -ceq 'S8_PLAN') { ConvertTo-VLiteS8Canonical $Result.plan }
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
+    if ($Result.status -ceq 'S8_TOOL_BUILT') { 'tools=' + (ConvertTo-VLiteS8Canonical $Result.tools) }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
