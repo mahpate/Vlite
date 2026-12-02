@@ -24,6 +24,7 @@
 // Served by `vlite-server gateway` (gateway_mode) and gateway-trusted
 // backends (gateway_trust) through a `Feed`; written by
 // `vlite-server control-state publish|update`.
+use super::authority::WriterProfile;
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
 use super::*;
 use serde::Serialize;
@@ -73,6 +74,20 @@ pub(super) struct Snapshot {
     /// Absent (byte-identical) until authority has first been published.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     route_epoch_floors: Vec<RouteEpochFloor>,
+    /// DD-009 CR-S5-L5: the writer profile each DD-009 tenant was created
+    /// with ([`Snapshot::mark_writer_profile`]), the twin of its authority
+    /// record's marker. Absent (byte-identical) until the first; an older
+    /// consumer refuses a snapshot that carries it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writer_profiles: Vec<ProfileMark>,
+}
+
+/// DD-009 CR-S5-L5: one tenant's creation-time writer profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileMark {
+    tenant: String,
+    profile: WriterProfile,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -469,6 +484,7 @@ impl Snapshot {
             withdrawn: Vec::new(),
             candidates: Vec::new(),
             route_epoch_floors: Vec::new(),
+            writer_profiles: Vec::new(),
         })
     }
 
@@ -495,7 +511,8 @@ impl Snapshot {
     /// Migration records and activated credential views also stay: a local
     /// file may add restrictions but cannot restore retired secret hashes.
     /// So does every credential a create published (`candidates`), even
-    /// after its slot is released: the local file never holds them.
+    /// after its slot is released: the local file never holds them. So do
+    /// the writer profile marks (DD-009 CR-S5-L5).
     pub(super) fn reimport(
         &self,
         credentials: &credentials::Store,
@@ -507,6 +524,7 @@ impl Snapshot {
         next.withdrawn = self.withdrawn.clone();
         next.candidates = self.candidates.clone();
         next.route_epoch_floors = self.route_epoch_floors.clone();
+        next.writer_profiles = self.writer_profiles.clone();
         let imported_restrictions = next.credentials.clone();
         for migration in &self.migrations {
             if matches!(
@@ -774,6 +792,7 @@ impl Snapshot {
             || !snapshot.valid_withdrawn()
             || !snapshot.valid_candidates()
             || !snapshot.valid_route_epoch_floors()
+            || !snapshot.valid_writer_profiles()
         {
             return Err(Self::invalid());
         }
@@ -1169,6 +1188,88 @@ impl Snapshot {
     /// Every tenant's lifecycle slot (ITEM-024: the release sweep).
     pub(super) fn lifecycles(&self) -> &[Lifecycle] {
         &self.lifecycle
+    }
+
+    /// DD-009 CR-S5-L5: the writer profile `tenant` was created with;
+    /// `None` for a legacy tenant.
+    pub(super) fn writer_profile(&self, tenant: &str) -> Option<WriterProfile> {
+        self.writer_profiles
+            .iter()
+            .find(|mark| mark.tenant == tenant)
+            .map(|mark| mark.profile)
+    }
+
+    /// DD-009 CR-S5-L5: refuses, before it is made, a legacy change to a
+    /// DD-009 managed tenant (409 `lifecycle_managed_tenant`).
+    pub(super) fn refuse_managed(&self, tenant: &str) -> Result<(), ApiError> {
+        match self.writer_profile(tenant) {
+            Some(_) => Err(managed_tenant()),
+            None => Ok(()),
+        }
+    }
+
+    /// DD-009 CR-S5-L5: marks `tenant` as created with `profile`, from the
+    /// create that reserves it: `operation_id` must hold the tenant's slot
+    /// for an uncancelled create, and the tenant must be unrouted. Every
+    /// later write keeps the mark (`keep_writer_profiles`), so it is fixed
+    /// for the tenant's life. Marking again with the same profile changes
+    /// nothing.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn mark_writer_profile(
+        &self,
+        tenant: &str,
+        operation_id: &str,
+        profile: WriterProfile,
+    ) -> Result<Self, ApiError> {
+        let index = self.slot_index(tenant, operation_id)?;
+        if !matches!(
+            self.lifecycle[index].slot,
+            Slot::Reserved {
+                kind: OperationKind::Create,
+                cancellation_requested: false,
+                ..
+            }
+        ) || self.record_for(tenant).is_some()
+        {
+            return Err(lifecycle_error(
+                "lifecycle_transition_unavailable",
+                "only an uncancelled create of an unrouted tenant marks its writer profile",
+            ));
+        }
+        match self.writer_profile(tenant) {
+            Some(marked) if marked == profile => Ok(self.clone()),
+            Some(_) => Err(managed_tenant()),
+            None => {
+                let mut next = self.clone();
+                next.writer_profiles.push(ProfileMark {
+                    tenant: tenant.to_owned(),
+                    profile,
+                });
+                Ok(next)
+            }
+        }
+    }
+
+    fn valid_writer_profiles(&self) -> bool {
+        let mut tenants = std::collections::HashSet::new();
+        self.writer_profiles
+            .iter()
+            .all(|mark| hex_id(&mark.tenant, 32) && tenants.insert(mark.tenant.as_str()))
+    }
+
+    /// DD-009 CR-S5-L5: every published mark stays, first and in order. A
+    /// change closure may return an old snapshot or a fresh import; marks
+    /// come from the CAS observation, never from that closure, which may
+    /// only add new ones.
+    fn keep_writer_profiles(&mut self, current: &Self) {
+        let added: Vec<_> = self
+            .writer_profiles
+            .iter()
+            .filter(|mark| current.writer_profile(&mark.tenant).is_none())
+            .cloned()
+            .collect();
+        self.writer_profiles = current.writer_profiles.clone();
+        self.writer_profiles.extend(added);
     }
 
     fn slot_index(&self, tenant: &str, operation_id: &str) -> Result<usize, ApiError> {
@@ -1781,20 +1882,24 @@ impl Objects {
 
     /// The published snapshot and its ETag.
     pub(super) fn read(&self) -> Result<(Snapshot, String), ApiError> {
-        let blob = self
-            .store
-            .get(&self.name, MAX_BYTES)
-            .map_err(|error| match error {
-                StoreError::NotFound => {
-                    unavailable("control_state_missing", "control state is not published")
-                }
-                StoreError::TooLarge => Snapshot::invalid(),
-                _ => unavailable(
+        self.read_published()?
+            .ok_or_else(|| unavailable("control_state_missing", "control state is not published"))
+    }
+
+    /// [`Self::read`], with `None` when no control state is published yet.
+    pub(super) fn read_published(&self) -> Result<Option<(Snapshot, String)>, ApiError> {
+        let blob = match self.store.get(&self.name, MAX_BYTES) {
+            Ok(blob) => blob,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(StoreError::TooLarge) => return Err(Snapshot::invalid()),
+            Err(_) => {
+                return Err(unavailable(
                     "control_state_unavailable",
                     "control state could not be read",
-                ),
-            })?;
-        Ok((Snapshot::parse(&blob.bytes)?, blob.etag))
+                ));
+            }
+        };
+        Ok(Some((Snapshot::parse(&blob.bytes)?, blob.etag)))
     }
 
     fn write(&self, bytes: &[u8], cond: Cond<'_>) -> Result<(), Option<ApiError>> {
@@ -1855,6 +1960,7 @@ impl Objects {
                 .ok_or_else(Snapshot::invalid)?;
             let mut next = change(&current)?;
             next.keep_route_epochs(&current)?;
+            next.keep_writer_profiles(&current);
             let (next, bytes) = next.publish(generation, now)?;
             #[cfg(test)]
             prepared_for_test();
@@ -1918,9 +2024,41 @@ impl Objects {
             // Report epoch regressions consistently, including reserved slots.
             current.check_route_epochs(&next)?;
             keep_reservations(current, &next)?;
+            keep_managed_tenants(current, &next)?;
             Ok(next)
         })
     }
+}
+
+/// DD-009 CR-S5-L5: 409 `lifecycle_managed_tenant`.
+fn managed_tenant() -> ApiError {
+    lifecycle_error(
+        "lifecycle_managed_tenant",
+        "a DD-009 managed tenant changes only through its lifecycle operations; a legacy control edit may only suspend it or revoke its credentials",
+    )
+}
+
+/// DD-009 CR-S5-L5: a control-state edit (legacy directory replacement,
+/// revoke, suspend/resume, admin re-import, so also an admin tenant
+/// deletion) may change a DD-009 managed tenant only by adding a
+/// restriction, as [`keep_reservations`] allows for a reserved tenant, but
+/// permanently: only its lifecycle operations ([`Objects::update`]) change
+/// it otherwise. Else 409 `lifecycle_managed_tenant`, nothing written.
+fn keep_managed_tenants(current: &Snapshot, next: &Snapshot) -> Result<(), ApiError> {
+    for mark in &current.writer_profiles {
+        let tenant = mark.tenant.as_str();
+        let (before, after) = (
+            TenantView::of(current, tenant)?,
+            TenantView::of(next, tenant)?,
+        );
+        if current.record_for(tenant) != next.record_for(tenant)
+            || current.lifecycle(tenant) != next.lifecycle(tenant)
+            || !after.restricts(&before)
+        {
+            return Err(managed_tenant());
+        }
+    }
+    Ok(())
 }
 
 /// design-tenant-provisioning ITEM-007: a control-state edit (legacy
@@ -3652,6 +3790,289 @@ mod tests {
             .unwrap();
         let (read, _) = objects.read().unwrap();
         assert!(read.record_for(T1).is_none() && read.slot_held(T1));
+    }
+
+    const PROFILE: WriterProfile = WriterProfile::DisposableV1;
+
+    /// DD-009 CR-S5-L5: T1 created as a DD-009 managed tenant. Its create
+    /// reserved it and marked its writer profile, then published
+    /// `directory` and released the slot (its own writes, collapsed).
+    /// Generation 3.
+    fn managed(w: &World, directory: Vec<Route>) -> Objects {
+        let objects = w.objects();
+        let (op, digest) = ("1".repeat(32), "2".repeat(64));
+        objects.create(w.import(), 1).unwrap();
+        objects
+            .update(2, |current| {
+                current
+                    .reserve(T1, &op, OperationKind::Create, &digest)?
+                    .mark_writer_profile(T1, &op, PROFILE)
+            })
+            .unwrap();
+        objects
+            .update(3, |current| {
+                let mut next = current.clone().with_directory(directory.clone());
+                next.lifecycle[0].slot = Slot::Released {
+                    operation_id: op.clone(),
+                    terminal_digest: "3".repeat(64),
+                };
+                Ok(next)
+            })
+            .unwrap();
+        objects
+    }
+
+    fn assert_managed_refusal(
+        objects: &Objects,
+        generation: u64,
+        result: Result<Snapshot, ApiError>,
+    ) {
+        let error = result.err().expect("refused");
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "lifecycle_managed_tenant")
+        );
+        assert_eq!(
+            objects.read().unwrap().0.generation(),
+            generation,
+            "nothing was written"
+        );
+    }
+
+    /// DD-009 CR-S5-L5: a writer profile is marked only by the create that
+    /// holds the tenant's slot, uncancelled, while the tenant is unrouted.
+    /// Marking again with the same profile changes nothing, and a snapshot
+    /// without marks keeps its bytes.
+    #[test]
+    fn dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile() {
+        let w = world();
+        let (op, other, digest) = ("1".repeat(32), "9".repeat(32), "2".repeat(64));
+        let unrouted = w
+            .import()
+            .with_directory(vec![Route::dedicated_for_test(T2, 1)]);
+        let bytes = serde_json::to_string(&unrouted).unwrap();
+        assert!(!bytes.contains("writer_profiles"), "{bytes}");
+        let created = unrouted
+            .reserve(T1, &op, OperationKind::Create, &digest)
+            .unwrap();
+        let marked = created.mark_writer_profile(T1, &op, PROFILE).unwrap();
+        assert_eq!(
+            (marked.writer_profile(T1), marked.writer_profile(T2)),
+            (Some(PROFILE), None)
+        );
+        assert_eq!(
+            marked
+                .mark_writer_profile(T1, &op, PROFILE)
+                .unwrap()
+                .writer_profiles,
+            marked.writer_profiles
+        );
+        let cancelled = created.request_cancel(T1, &op, 5).unwrap();
+        let mut released = created.clone();
+        released.lifecycle[0].slot = Slot::Released {
+            operation_id: op.clone(),
+            terminal_digest: "3".repeat(64),
+        };
+        let activated = created.clone().with_directory(vec![
+            Route::dedicated_for_test(T2, 1),
+            Route::dedicated_for_test(T1, 1),
+        ]);
+        let readers = unrouted
+            .reserve(T2, &op, OperationKind::SetReaders, &digest)
+            .unwrap();
+        // A retire leaves its tenant unrouted with its slot still held: only
+        // the slot's kind refuses it.
+        let retiring = unrouted
+            .reserve(T2, &op, OperationKind::Retire, &digest)
+            .unwrap();
+        let receipt_route = route_digest(retiring.record_for(T2).unwrap());
+        let retired = retiring.retire_route(T2, &op, &receipt_route).unwrap();
+        assert!(retired.record_for(T2).is_none());
+        for (name, snapshot, tenant, operation, code) in [
+            ("no slot", &unrouted, T1, &op, "lifecycle_not_reserved"),
+            (
+                "another operation",
+                &created,
+                T1,
+                &other,
+                "lifecycle_not_reserved",
+            ),
+            ("released", &released, T1, &op, "lifecycle_not_reserved"),
+            (
+                "cancelled",
+                &cancelled,
+                T1,
+                &op,
+                "lifecycle_transition_unavailable",
+            ),
+            (
+                "activated",
+                &activated,
+                T1,
+                &op,
+                "lifecycle_transition_unavailable",
+            ),
+            (
+                "not a create",
+                &readers,
+                T2,
+                &op,
+                "lifecycle_transition_unavailable",
+            ),
+            (
+                "a retire that removed the route",
+                &retired,
+                T2,
+                &op,
+                "lifecycle_transition_unavailable",
+            ),
+        ] {
+            let error = snapshot
+                .mark_writer_profile(tenant, operation, PROFILE)
+                .err()
+                .unwrap_or_else(|| panic!("{name}: marked"));
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::CONFLICT, code),
+                "{name}"
+            );
+        }
+    }
+
+    /// DD-009 CR-S5-L5: a published mark is permanent. A write whose change
+    /// returns a snapshot without it (here a fresh import) still publishes
+    /// it, as does a reimport. Malformed marks never parse.
+    #[test]
+    fn dd009_a_writer_profile_mark_is_permanent() {
+        let w = world();
+        let objects = managed(&w, vec![Route::dedicated_for_test(T1, 1)]);
+        let fresh = objects.update(4, |_| Ok(w.import())).unwrap();
+        assert_eq!(fresh.writer_profile(T1), Some(PROFILE));
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.writer_profile(T1), Some(PROFILE));
+        let reimported = read.reimport(&w.credentials, Some(&w.tenants)).unwrap();
+        assert_eq!(reimported.writer_profile(T1), Some(PROFILE));
+
+        let mut value = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            value["writer_profiles"],
+            json!([{"tenant": T1, "profile": "disposable-v1"}])
+        );
+        for (name, marks) in [
+            (
+                "duplicate",
+                json!([{"tenant": T1, "profile": "disposable-v1"}, {"tenant": T1, "profile": "disposable-v1"}]),
+            ),
+            (
+                "short tenant",
+                json!([{"tenant": "0123", "profile": "disposable-v1"}]),
+            ),
+            (
+                "upper-case tenant",
+                json!([{"tenant": T1.to_uppercase(), "profile": "disposable-v1"}]),
+            ),
+            (
+                "unknown profile",
+                json!([{"tenant": T1, "profile": "disposable-v2"}]),
+            ),
+            ("null profile", json!([{"tenant": T1, "profile": null}])),
+            (
+                "unknown field",
+                json!([{"tenant": T1, "profile": "disposable-v1", "x": 1}]),
+            ),
+        ] {
+            value["writer_profiles"] = marks;
+            let bytes = serde_json::to_vec(&value).unwrap();
+            assert_eq!(
+                Snapshot::parse(&bytes).err().map(|error| error.code),
+                Some("control_state_invalid"),
+                "{name}"
+            );
+        }
+    }
+
+    /// DD-009 CR-S5-L5: a DD-009 managed tenant takes only restrictions
+    /// from a legacy control edit, permanently: after its create released
+    /// the slot as much as during it. Anything else is 409
+    /// `lifecycle_managed_tenant` and nothing is written. Its lifecycle
+    /// operations (`Objects::update`) still change it, a reservation's own
+    /// refusal comes first, and unmarked tenants keep the legacy behaviour.
+    #[test]
+    fn dd009_a_managed_tenant_takes_only_restrictions_from_control_edits() {
+        let w = world();
+        let directory = vec![
+            Route::dedicated_for_test(T1, 1),
+            Route::dedicated_for_test(T2, 1),
+        ];
+        let objects = managed(&w, directory.clone());
+
+        // The legacy directory replacement cannot move, change or drop its
+        // route.
+        let mut moved = directory.clone();
+        moved[0].epoch = Some(2);
+        let mut readers = directory.clone();
+        readers[0].read_routing = ReadRouting::Readers;
+        for routes in [&moved, &readers, &vec![directory[1].clone()]] {
+            let result = objects.apply(4, &Edit::Directory, Some(&routes[..]), None);
+            assert_managed_refusal(&objects, 3, result);
+        }
+        // A re-import cannot add a credential to it or delete it.
+        let (newer, _) = credentials::tests::issued(
+            &[
+                ("aaaaaaaaaaaa", Some(T1)),
+                ("bbbbbbbbbbbb", Some(T2)),
+                ("cccccccccccc", None),
+                ("dddddddddddd", Some(T1)),
+            ],
+            0x77,
+        );
+        let result = objects.apply(4, &Edit::Reimport(&newer, &w.tenants), None, None);
+        assert_managed_refusal(&objects, 3, result);
+        let only_t2 = tenants::Store::for_test(vec![tenants::Tenant::for_test(T2, None)]);
+        let result = objects.apply(4, &Edit::Reimport(&w.credentials, &only_t2), None, None);
+        assert_managed_refusal(&objects, 3, result);
+
+        // Restrictions still apply at once, and only restrictions.
+        objects
+            .apply(4, &revoke("aaaaaaaaaaaa"), None, None)
+            .unwrap();
+        objects.apply(5, &suspend(T1, true), None, None).unwrap();
+        let result = objects.apply(6, &suspend(T1, false), None, None);
+        assert_managed_refusal(&objects, 5, result);
+        objects
+            .apply(6, &Edit::Reimport(&w.credentials, &w.tenants), None, None)
+            .unwrap();
+
+        // Unmarked tenants keep the legacy behaviour.
+        let mut t2_moved = directory.clone();
+        t2_moved[1].epoch = Some(2);
+        objects
+            .apply(7, &Edit::Directory, Some(&t2_moved[..]), None)
+            .unwrap();
+        objects.apply(8, &suspend(T2, true), None, None).unwrap();
+        objects.apply(9, &suspend(T2, false), None, None).unwrap();
+
+        // Its own lifecycle still reserves it; the reservation's refusal
+        // comes first.
+        objects
+            .update(10, |current| {
+                current.reserve(
+                    T1,
+                    &"4".repeat(32),
+                    OperationKind::SetReaders,
+                    &"5".repeat(64),
+                )
+            })
+            .unwrap();
+        let mut both_moved = t2_moved.clone();
+        both_moved[0].epoch = Some(2);
+        let result = objects.apply(11, &Edit::Directory, Some(&both_moved[..]), None);
+        assert_reserved_refusal(&objects, result);
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.generation(), 10);
+        assert_eq!(read.writer_profile(T1), Some(PROFILE));
+        assert!(read.record_for(T1) == Some(&directory[0]));
+        assert_eq!(read.admit(T1).err().unwrap().code, "tenant_suspended");
     }
 
     /// design-tenant-provisioning EPIC-005: T1 and T2 routed.

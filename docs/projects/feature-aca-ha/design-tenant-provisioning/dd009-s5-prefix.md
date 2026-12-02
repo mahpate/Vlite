@@ -23,9 +23,10 @@
   | `cb3caa4e` | Decision 17: CR-S5-1 (1/2), the authority-record marker |
   | `9677e133` | Decision 17: CR-S5-1 (2/2), the production classifier |
   | `c7b12138` | Decision 17: CR-S5-L3, the `Journal.fence` wording |
-  | (this commit) | Decision 23 design note (no code) |
+  | `32b5a959` | Decision 23 design note (no code) |
+  | (this commit) | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`) and `6808e377` (`a26961bd`). Merge of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`). None of them changed a file in this write scope.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`) and `6808e377` (`a26961bd`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`) and `70042e58` (`eaebb98e`). None of them changed a file in this write scope.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1284,6 +1285,84 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 
 - **Change.** In `tenant_provisioning.rs`, the doc comment of `Journal.fence` said "The resource-side fence generation". It now says "The journal fence generation (not a storage or resource-side fence: it fences journal mutations by compliant actuators only)", which is the frozen contract's boundary (gap report T14). The rest of the comment is unchanged.
 - **Evidence.** The change is to a comment only, so no test or mutant can observe it, and the compiled code is identical to `9677e133`, whose full lib and clippy results carry over. `cargo fmt --check` passed.
+
+### CR-S5-L5: managed tenants refuse legacy control edits and admin deletion
+
+- **Change.**
+  - `control_state.rs`:
+    - `Snapshot.writer_profiles` holds the control-state twin of the authority marker: a list of `ProfileMark {tenant, profile}`, `deny_unknown_fields`, left out of the bytes until the first mark exists (`skip_serializing_if = "Vec::is_empty"`). `Snapshot::writer_profile(tenant)` returns a tenant's mark.
+    - `mark_writer_profile(tenant, operation, profile)` marks a tenant only for the holder of an uncancelled `Create` reservation of an unrouted tenant. Anyone else gets `lifecycle_not_reserved` (from `slot_index`) or `lifecycle_transition_unavailable`. Marking again with the same profile changes nothing; a different profile would be `lifecycle_managed_tenant`.
+    - `parse` validates the list: 32-hex tenants, at most one mark per tenant.
+    - `update_guarded` carries the current marks forward (`keep_writer_profiles`): the current marks come first, and a change can only add new ones. `reimport` copies them.
+    - `apply` refuses, through `keep_managed_tenants`, every legacy edit of a marked tenant that is not a restriction: 409 `lifecycle_managed_tenant`, nothing written.
+    - `read_published` returns `Ok(None)` when no control state was ever published, and `Objects::read` now goes through it.
+  - `tenant_provisioning.rs`:
+    - `establish_authority` creates the authority with the tenant's mark (`create_profiled`).
+    - An existing record whose profile differs is refused `authority_identity_mismatch` and never rewritten.
+  - `tenant_provisioning/admin.rs`: `refuse_managed_tenant(service, tenant)`. On a server with tenant deployments configured, it reads the published control state and refuses a marked tenant before any effect. With no control state published, behaviour is unchanged.
+  - `tenants.rs`: the `DELETE /v1/admin/tenants/{id}` handler calls `refuse_managed_tenant` before it touches the admin directory.
+- **The twin, for CR-S4-1's K2 (decision 26, Q1).**
+  - Name and shape: `Snapshot.writer_profiles`, serialized as `"writer_profiles": [{"tenant": "<32 hex>", "profile": "disposable-v1"}]` and omitted while empty. Readers use `Snapshot::writer_profile(tenant) -> Option<WriterProfile>`.
+  - It is permanent: every published write keeps it (`keep_writer_profiles`), and `parse` refuses a malformed or duplicated mark.
+  - Its only writer is `mark_writer_profile`. It has no production caller yet (`cfg_attr(not(test), allow(dead_code))`), because DD-009 creation is not reachable. The managed create must call it in the same `update` closure as its `reserve`, so that the reservation and the mark are one compare-and-swap.
+- **Contracts and docs.**
+  - `src/openapi.json`: the DELETE route's 409 description adds `lifecycle_managed_tenant`, and its 503 adds `control_state_unavailable` or `control_state_invalid`.
+  - `tests/graph_surface_parity.rs`: one `APPROVED_OPENAPI_EDITS` entry (REG-008).
+  - `tests/admin_tools.test.cjs`: `lifecycle_managed_tenant` goes into `NOT_FROM_PANEL_ROUTES`, because only `Objects::apply` (the CLI) and the admin DELETE raise it, never a deployment panel route. No `src/dashboard` source changed.
+  - `docs/HA-ACA.md`:
+    - The manual and automatic failover paragraphs now say which path emits `failover_profile_unavailable` (the classification read failed; the tick holds it even when the switch is off) and which emits `failover_authority_unavailable` (a later read or the transfer write failed after classification).
+    - A new control-state paragraph covers `lifecycle_managed_tenant`.
+  - `docs/SECURITY.md`: the DELETE bullet now covers the refusal.
+- **Red.**
+  - The scaffold had the field and an unchecked `mark_writer_profile`: no keep, no refusal, no profile handed to the authority.
+  - Result: 1 passed, 5 failed (`d17-l5-red.txt`).
+    - `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile`: the same mark was appended twice (`left: [mark, mark]`).
+    - `dd009_a_writer_profile_mark_is_permanent`: an update dropped the mark (`left: None`).
+    - `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits`: a non-restricting edit was accepted (`refused`).
+    - `epic_004::dd009_authority_takes_the_tenant_writer_profile`: the authority was created without the profile (`left: None`).
+    - `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect`: the deletion went ahead, `(200, None)` against `(409, Some("lifecycle_managed_tenant"))`.
+  - The legacy pin `dd009_admin_delete_without_a_published_control_state_is_unchanged` passed.
+- **Green.** 6 passed (`d17-l5-green.txt`). After the M1 row was added, the selector below passed 245/245 (`d17-l5-green2.txt`).
+- **Mutants.** Selector: `cargo test --locked --features server --lib -j 6 --no-fail-fast -- server::control_state server::tenant_provisioning::tests::epic_004 server::tenant_provisioning::admin::tests server::tenants` (245 tests). Scripts: `mutations-d17-l5.ps1` (the first run) and `mutations-d17-l5b.ps1` (the rerun).
+  - In the first run, M11-M13 failed with "IO failure on output stream: no space on device" on the shared Q: drive, so they are not results. The batch was stopped during M14 and rerun from a target directory on C:.
+  - M8 did not compile, because its set lost its only use. M8b makes the same change in a form that compiles.
+
+  | Mutant | Change | Result |
+  |---|---|---|
+  | M1 | `mark_writer_profile` ignores the slot's kind | Survived the first run. It was a test gap, not an equivalent: `retire_route` leaves its tenant unrouted with the Retire slot still held. A new row, "a retire that removed the route", kills it: `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile` panics with "a retire that removed the route: marked". |
+  | M2 | ignores `cancellation_requested` | killed: `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile` |
+  | M3 | ignores the route (a routed tenant can be marked) | killed: the same test |
+  | M4 | finds the slot by tenant only (any holder can mark) | killed: the same test |
+  | M5 | marking again appends a second mark | killed: the same test |
+  | M6 | a different profile is accepted (`Ok`) instead of `lifecycle_managed_tenant` | survived: equivalent. `WriterProfile` has one value, so no tenant can be marked with a different one. |
+  | M7 | `parse` accepts a non-hex tenant | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M8b | `parse` accepts two marks for one tenant (`insert(..) \|\| true`) | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M9 | `parse` skips `valid_writer_profiles` | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M10 | `update_guarded` does not keep the current marks | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M11 | `keep_writer_profiles` drops the marks a change adds | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits`, `dd009_a_writer_profile_mark_is_permanent`, `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect`, `epic_004::dd009_authority_takes_the_tenant_writer_profile` |
+  | M12 | `reimport` drops the marks | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M13 | `apply` skips `keep_managed_tenants` | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits` |
+  | M14 | `keep_managed_tenants` ignores a route change | killed: the same test |
+  | M15 | `keep_managed_tenants` ignores a lifecycle change | survived: equivalent. No `apply` edit changes the lifecycle. Revoke, Suspend and Directory never write it (`with_revoked`, `with_suspended`, `with_directory`), and Reimport copies it unchanged (`next.lifecycle = self.lifecycle.clone()` in `reimport`). Only the lifecycle transitions write it, and `apply` calls none of them. The clause stays, like the same clause in `keep_reservations`. |
+  | M16 | `keep_managed_tenants` ignores a non-restricting credential or tenant edit | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits` |
+  | M17 | checks managed tenants before reservations, which changes which code wins | killed: the same test |
+  | M18 | `refuse_managed` admits a marked tenant | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | M19 | `read_published` treats an absent control state as invalid | killed: `poller_fails_closed_without_a_snapshot_and_after_s_ctl`, `admin::tests::dd009_admin_delete_without_a_published_control_state_is_unchanged` |
+  | E1 | `establish_authority` creates the authority without the profile | killed: `epic_004::dd009_authority_takes_the_tenant_writer_profile` |
+  | E2 | `establish_authority` does not compare an existing record's profile | killed: the same test |
+  | E3 | `establish_authority` ignores the control state's mark | killed: the same test |
+  | D1 | the DELETE handler skips `refuse_managed_tenant` | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | D2 | `refuse_managed_tenant` refuses when no control state is published | killed: `admin::tests::dd009_admin_delete_without_a_published_control_state_is_unchanged` |
+  | D3 | `refuse_managed_tenant` treats a read error as no control state (fails open) | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | N1 | `tests/admin_tools.test.cjs` without the `lifecycle_managed_tenant` exemption | killed: the DEPLOY_HINTS completeness assertion lists `['lifecycle_managed_tenant']` (`d17-l5-n1.txt`) |
+  | O1 | `src/openapi.json` without the DELETE 409/503 edit | killed: `reg008_served_openapi_matches_baseline_except_approved_additions` (6 passed, 1 failed; `d17-l5-o1.txt`) |
+
+- **Contract checks.**
+  - `node --test tests/admin_tools.test.cjs` passed.
+  - `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity` passed 7/7.
+  - The site checks on a scratch build passed: `site_links`, `release_docs`, `agent_docs`, `content_budget` and `api_route_inventory`.
+- **Validation.** Recorded at the merge with `mahpate-vlite-ha-continue` that follows this commit (see the slice table).
 
 ## Decision 23 design note: a production managed transfer and the seeded-install bootstrap
 
