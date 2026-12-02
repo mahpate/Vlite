@@ -11,11 +11,24 @@
 //! ledger seal, and caller flags cannot establish these facts.
 //!
 //! This extends the manual journal and earlier interleaving model. The adapter
-//! seam is private. Its implementations are the test fixture and the DD-009 S5
-//! lifecycle wrapper (`failover_lifecycle.rs`), and the driver and the wrapper
-//! have test-only constructors. There is no production actuator, host,
-//! permission source or lifecycle slot source.
+//! seam is private. Its implementations are the test fixture, the DD-009 S5
+//! lifecycle wrapper (`failover_lifecycle.rs`) and the decision-23 production
+//! adapter over the authority store (`lifecycle::AuthorityAdapter`, which
+//! alone reserves, owns and guards nothing). The driver and the lifecycle
+//! wrapper still have test-only constructors, so production runs no phase
+//! two yet. The production lifecycle slot source is `ControlSlots`
+//! (CR-S5-L1). There is no production actuator, host or ARM permission
+//! source.
 //! Production guards, CLI, routes and qualification gates are unchanged.
+//!
+//! DD-009 decision 23(b): a managed target's step 4 (its observation carries
+//! the `disposable-v1` marker) needs none of the stop, exclusion and
+//! prior-operation proofs above. It needs `ManagedEvidence`, minted only from
+//! the observation the report describes and the transfer CAS is conditioned
+//! on, plus the reservation claim and the lifecycle owner, re-read at every
+//! acting step. The marker makes every claimant run the DD-009 protocol, so
+//! E+1 fences the old writer whether it runs or not. A legacy target still
+//! needs every proof, so its step 4 still refuses in production.
 //!
 //! OD-002 option A (2): `reserve` also writes a create-only reservation claim
 //! (`failover-reservations/<target scope>/<generation>.json`) in the same Blob
@@ -227,6 +240,39 @@ struct Safety {
     stopped: Option<WriterFenceProof>,
     now_ms: u64,
     max_age_ms: u64,
+}
+
+const MANAGED_STEP_FOUR: &str = "vlite.dd009-managed-step-four/1";
+
+/// DD-009 decision 23(b): a managed target's step-4 evidence, in place of
+/// the stop, exclusion and prior-operation proofs. It is the
+/// `disposable-v1` marker ([`failover::Profile::of`]) in the very
+/// observation the report describes, whose archived position is its head
+/// (else its base), and whose version the transfer CAS is conditioned on.
+/// It is typed, has no `Deserialize`, and only [`ManagedEvidence::mint`]
+/// makes one, from that observation, never from the request. Lifecycle
+/// ownership and the reservation claim are still checked at every step.
+struct ManagedEvidence {
+    digest: String,
+}
+
+impl ManagedEvidence {
+    /// `None` for a legacy observation, or one the report does not
+    /// describe: step 4 then needs the legacy proofs.
+    fn mint(
+        observed: &Snapshot,
+        report: &LossReport,
+        target: &TargetBinding,
+    ) -> Result<Option<Self>, Error> {
+        if failover::Profile::of(&observed.record) != failover::Profile::Managed
+            || !report_matches(report, observed, target)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            digest: digest(&(MANAGED_STEP_FOUR, observed, &report.report_id))?,
+        }))
+    }
 }
 
 /// Read-only observations except the one exact authority CAS and the
@@ -684,8 +730,32 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     }
 
     fn check_safety(&mut self, execution: &Execution, settling: bool) -> Result<String, Error> {
+        let observed = execution.expected.as_ref().zip(execution.report.as_ref());
+        self.check_safety_on(execution, settling, observed)
+    }
+
+    /// Step 4 for `observed`: the authority observation and the report built
+    /// from it, the version the transfer CAS is conditioned on (`None`
+    /// before any report). A managed observation needs its
+    /// [`ManagedEvidence`] (decision 23(b)); any other needs every legacy
+    /// proof. The reservation claim and the guard (for a managed target,
+    /// its lifecycle owner) are checked either way.
+    fn check_safety_on(
+        &mut self,
+        execution: &Execution,
+        settling: bool,
+        observed: Option<(&Snapshot, &LossReport)>,
+    ) -> Result<String, Error> {
         let expected = &execution.reservation;
         self.check_claim(expected)?;
+        let managed = match observed {
+            Some((snapshot, report)) => ManagedEvidence::mint(snapshot, report, &expected.target)?,
+            None => None,
+        };
+        if let Some(evidence) = managed {
+            self.adapter.check_guard(&expected.target, settling)?;
+            return digest(&(expected, MANAGED_STEP_FOUR, evidence.digest));
+        }
         let safety = self.adapter.safety(expected)?;
         if safety.binding != expected.target
             || safety.reservation != *expected
@@ -760,25 +830,23 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         ) {
             return Err(Error::Indeterminate);
         }
-        self.check_safety(
-            current.record.execution.as_ref().ok_or(Error::Invalid)?,
-            false,
-        )?;
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
         let target = &current.record.intent.intent.target;
+        // DD-009 S5 G5: the report and the expected snapshot come from this
+        // one observation, so the transfer CAS is conditioned on exactly the
+        // version the report describes. Step 4 judges that observation
+        // (decision 23(b)). The second read only validates: any change since
+        // (a barrier included) refuses, and a retry observes again.
+        let observed = self.adapter.authority(target)?;
+        let report =
+            failover::report_from(&observed.observed(), None, None).map_err(|_| Error::Invalid)?;
+        self.check_safety_on(execution, false, Some((&observed, &report)))?;
         // Caller-supplied diagnostics are not evidence: no verified
         // archive-status or writer-observation source exists, so the report
         // is the authority observation's alone.
         if current.record.intent.intent.diagnostics.is_some() {
             return Err(Error::MissingProof);
         }
-        // DD-009 S5 G5: the report and the expected snapshot come from this
-        // one observation, so the transfer CAS is conditioned on exactly the
-        // version the report describes. The second read only validates: any
-        // change since (a barrier included) refuses, and a retry observes
-        // again.
-        let observed = self.adapter.authority(target)?;
-        let report =
-            failover::report_from(&observed.observed(), None, None).map_err(|_| Error::Invalid)?;
         if !report_matches(&report, &observed, target)
             || self.adapter.authority(target)? != observed
         {
