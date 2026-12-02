@@ -1,0 +1,421 @@
+//! DD-009 S2: the disposable writer image of `--writer-profile disposable-v1`.
+//!
+//! A disposable writer never serves a database it did not restore in this
+//! process. Each start validates a private root, takes one authority
+//! observation, registers a fresh attempt (a durable intent, then a new
+//! owner-only directory named by a 128-bit nonce), restores the exact base
+//! into it and claims once against that same observation. An attempt is
+//! never reopened, rediscovered, resumed or re-claimed, and a failed one is
+//! quarantined in place: nothing here deletes. The interface is frozen in
+//! `docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md`.
+//!
+//! ```text
+//! <root>/<fp>/e-<E:020>/intents/a-<nonce>.json   the intent, before the directory
+//! <root>/<fp>/e-<E:020>/a-<nonce>/               this attempt, mode 0700
+//!     download/ database.vlite image.json receipt.json quarantine.json backup-state/
+//! ```
+#![cfg_attr(
+    any(
+        not(test),
+        all(not(target_os = "linux"), not(feature = "ha-fault-barriers"))
+    ),
+    allow(dead_code)
+)]
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use axum::http::StatusCode;
+
+use super::super::{
+    ApiError,
+    authority::Claim,
+    cloud_backup::{create_private_file, create_private_subdir, sha_hex},
+    cloud_recovery::sync_directory,
+    writer_fence::attempt::AttemptNonce,
+};
+
+mod root;
+#[cfg(test)]
+mod tests;
+mod witness;
+
+use root::Root;
+use witness::{AttemptRecord, Image, Intent, Quarantine, Receipt, Restored, Stage};
+
+const INTENTS: &str = "intents";
+pub(in crate::server) const IMAGE_FILE: &str = "image.json";
+pub(in crate::server) const RECEIPT_FILE: &str = "receipt.json";
+pub(in crate::server) const QUARANTINE_FILE: &str = "quarantine.json";
+pub(in crate::server) const DATABASE_FILE: &str = "database.vlite";
+const DOWNLOAD: &str = "download";
+const BACKUP_STATE: &str = "backup-state";
+/// Draws of the random source before an all-zero one is refused.
+const NONCE_DRAWS: usize = 8;
+
+fn refusal(status: StatusCode, code: &'static str, message: impl Into<String>) -> String {
+    let error = ApiError::new(status, code, message);
+    format!("{}: {}", error.code, error.message)
+}
+
+fn internal(message: &str) -> String {
+    format!("internal_error: {message}")
+}
+
+/// `writer_image_root_unverified`: root validation failed, or cannot be
+/// done on this platform.
+pub(in crate::server) fn root_unverified(message: impl Into<String>) -> String {
+    refusal(
+        StatusCode::CONFLICT,
+        "writer_image_root_unverified",
+        message,
+    )
+}
+
+/// 507 `writer_image_space_insufficient`: free space below the restore
+/// requirement, or unmeasurable.
+pub(in crate::server) fn space_error(message: impl Into<String>) -> ApiError {
+    ApiError::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "writer_image_space_insufficient",
+        message,
+    )
+}
+
+fn space_insufficient(message: impl Into<String>) -> String {
+    let error = space_error(message);
+    format!("{}: {}", error.code, error.message)
+}
+
+/// A local file failure: a full volume is `writer_image_space_insufficient`,
+/// anything else `writer_authority_unavailable`, as for a legacy base install.
+fn io_refusal(action: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        space_insufficient(format!("cannot {action}: {error}"))
+    } else {
+        format!("writer_authority_unavailable: cannot {action}: {error}")
+    }
+}
+
+/// The directory of one tenant lineage's attempts: the lowercase hex SHA-256
+/// of `installation_id \0 scope_id \0 lineage`.
+pub(in crate::server) fn fingerprint(
+    installation_id: &str,
+    scope_id: &str,
+    lineage: &str,
+) -> String {
+    sha_hex([installation_id, scope_id, lineage].join("\0").as_bytes())
+}
+
+fn epoch_name(epoch: u64) -> String {
+    format!("e-{epoch:020}")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: bytes the next draws of this thread's random source return.
+    static NONCES: std::cell::RefCell<std::collections::VecDeque<[u8; 16]>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Test-only: the next draw of this thread's random source returns `bytes`,
+/// so a test knows the attempt (and so its barrier sites) in advance.
+#[cfg(test)]
+pub(in crate::server) fn queue_nonce(bytes: [u8; 16]) {
+    NONCES.with(|queue| queue.borrow_mut().push_back(bytes));
+}
+
+/// A fresh attempt nonce: 16 bytes from `getrandom`, redrawn when all zero.
+pub(in crate::server) fn new_nonce() -> Result<AttemptNonce, String> {
+    draw_nonce(&mut |bytes| {
+        #[cfg(test)]
+        if let Some(queued) = NONCES.with(|queue| queue.borrow_mut().pop_front()) {
+            *bytes = queued;
+            return Ok(());
+        }
+        getrandom::fill(bytes).map_err(|error| error.to_string())
+    })
+}
+
+fn draw_nonce(
+    fill: &mut dyn FnMut(&mut [u8; 16]) -> Result<(), String>,
+) -> Result<AttemptNonce, String> {
+    for _ in 0..NONCE_DRAWS {
+        let mut bytes = [0u8; 16];
+        fill(&mut bytes).map_err(|error| internal(&format!("no attempt nonce: {error}")))?;
+        if bytes != [0; 16] {
+            return Ok(AttemptNonce::new(bytes));
+        }
+    }
+    Err(internal(
+        "the random source returned only all-zero attempt nonces",
+    ))
+}
+
+/// Creates `path` owner-only (0700 on Unix) if it is absent, without
+/// following a link at it, refuses anything there but a real directory, and
+/// makes its entry durable.
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    match create_private_subdir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(path)?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a directory", path.display()),
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    sync_directory(path.parent().unwrap_or(Path::new(".")))
+}
+
+/// Creates `dir/name` (create_new, owner-only) with `bytes`, and makes the
+/// file and its directory entry durable.
+fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = create_private_file(&dir.join(name))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    sync_directory(dir)
+}
+
+/// Replaces `dir/name` atomically: temporary file, sync, rename, then the
+/// directory sync.
+fn write_replace(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = dir.join(format!(".{name}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, dir.join(name))?;
+    sync_directory(dir)
+}
+
+/// The refusal code of a startup error, `internal_error` if it has none.
+fn reason_code(error: &str) -> &str {
+    let code = error.split(':').next().unwrap_or_default();
+    if (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        code
+    } else {
+        "internal_error"
+    }
+}
+
+/// Section 8: the free space where an attempt restores must cover `needed`
+/// (`restore_space_needed` of the manifest sizes). Unmeasurable free space
+/// fails closed: a disposable writer never restores without a measurement.
+pub(in crate::server) fn check_space(dir: &Path, needed: u64) -> Result<(), String> {
+    match free_bytes(dir) {
+        Some(free) if free >= needed => Ok(()),
+        Some(free) => Err(space_insufficient(format!(
+            "the restore needs {needed} free bytes and {free} are free"
+        ))),
+        None => Err(space_insufficient(format!(
+            "the free space at {} cannot be measured, and the restore needs {needed} bytes",
+            dir.display()
+        ))),
+    }
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+static INJECTED_FREE_BYTES: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test and fault-barrier images only, never a release: free space measured
+/// under `root` is `free` (`None`: unmeasurable) on every thread. The latest
+/// injection for a root replaces the previous one.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) fn inject_free_bytes(root: &Path, free: Option<u64>) {
+    let mut injected = INJECTED_FREE_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    injected.retain(|(path, _)| path != root);
+    injected.push((root.to_path_buf(), free));
+}
+
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    if let Some((_, free)) = INJECTED_FREE_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(root, _)| dir.starts_with(root))
+    {
+        return *free;
+    }
+    super::super::compaction::free_bytes(dir)
+}
+
+/// One startup attempt: its directory and witnesses. A process allocates one
+/// and never reopens another.
+pub(in crate::server) struct Attempt {
+    dir: PathBuf,
+    image: Image,
+}
+
+impl Attempt {
+    /// Section 9 steps 3 and 4: writes and syncs the intent (create_new, file
+    /// and directory), and only then creates the attempt directory
+    /// (create_new, owner-only) and its `image.json` at stage `intent`. An
+    /// attempt directory without an intent is therefore foreign, and a crash
+    /// before the intent implies no claim. A failure once the directory
+    /// exists quarantines the attempt.
+    pub(in crate::server) fn allocate(
+        root: &Root,
+        attempt: AttemptRecord,
+        now_ms: u64,
+    ) -> Result<Self, String> {
+        attempt.validate().map_err(internal)?;
+        let lineage = root.path().join(fingerprint(
+            &attempt.installation_id,
+            &attempt.scope_id,
+            &attempt.lineage,
+        ));
+        let epoch = lineage.join(epoch_name(attempt.epoch));
+        let intents = epoch.join(INTENTS);
+        for dir in [&lineage, &epoch, &intents] {
+            ensure_private_dir(dir)
+                .map_err(|error| io_refusal("create the writer image layout", error))?;
+        }
+        let name = format!("a-{}", attempt.nonce);
+        let intent = Intent {
+            schema: witness::INTENT_SCHEMA.into(),
+            attempt: attempt.clone(),
+            created_unix_ms: now_ms,
+        };
+        write_new(
+            &intents,
+            &format!("{name}.json"),
+            &witness::encode(&intent)?,
+        )
+        .map_err(|error| io_refusal("register the attempt intent", error))?;
+        let dir = epoch.join(&name);
+        create_private_subdir(&dir)
+            .map_err(|error| io_refusal("create the attempt directory", error))?;
+        let mut allocated = Self {
+            dir,
+            image: Image {
+                schema: witness::IMAGE_SCHEMA.into(),
+                attempt,
+                stage: Stage::Intent,
+                restored: None,
+                created_unix_ms: now_ms,
+            },
+        };
+        let created = sync_directory(&epoch)
+            .map_err(|error| io_refusal("make the attempt directory durable", error))
+            .and_then(|()| allocated.write_image());
+        match created {
+            Ok(()) => Ok(allocated),
+            Err(error) => Err(allocated.quarantine(error, now_ms)),
+        }
+    }
+
+    pub(in crate::server) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Where the restored database lives (its ANN cache beside it).
+    pub(in crate::server) fn database(&self) -> PathBuf {
+        self.dir.join(DATABASE_FILE)
+    }
+
+    /// The restore staging directory of this attempt only.
+    pub(in crate::server) fn download(&self) -> PathBuf {
+        self.dir.join(DOWNLOAD)
+    }
+
+    /// This attempt's private backup and archive state.
+    pub(in crate::server) fn backup_state(&self) -> PathBuf {
+        self.dir.join(BACKUP_STATE)
+    }
+
+    pub(in crate::server) fn record(&self) -> &AttemptRecord {
+        &self.image.attempt
+    }
+
+    pub(in crate::server) fn stage(&self) -> Stage {
+        self.image.stage
+    }
+
+    fn write_image(&self) -> Result<(), String> {
+        write_replace(&self.dir, IMAGE_FILE, &witness::encode(&self.image)?)
+            .map_err(|error| io_refusal("write image.json", error))
+    }
+
+    /// The exact base is restored and verified into this attempt.
+    pub(in crate::server) fn restored(&mut self, restored: Restored) -> Result<(), String> {
+        if self.image.stage != Stage::Intent {
+            return Err(internal("only a new attempt is restored, once"));
+        }
+        self.image.stage = Stage::Restored;
+        self.image.restored = Some(restored);
+        self.write_image()
+    }
+
+    /// Section 9 step 10, after a confirmed claim: `receipt.json`
+    /// (create_new), then `image.json` at stage `claimed`. Only a restored
+    /// attempt records its own epoch's claim, once.
+    pub(in crate::server) fn claimed(&mut self, claim: &Claim, now_ms: u64) -> Result<(), String> {
+        if self.image.stage != Stage::Restored || claim.epoch != self.image.attempt.epoch {
+            return Err(internal(
+                "only a restored attempt records its own epoch's claim, once",
+            ));
+        }
+        self.image.stage = Stage::Claimed;
+        let receipt = Receipt {
+            schema: witness::RECEIPT_SCHEMA.into(),
+            attempt: self.image.attempt.clone(),
+            writer_id: claim.writer_id.clone(),
+            claim_epoch: claim.epoch,
+            claim_revision: claim.revision.clone(),
+            claimed_unix_ms: now_ms,
+        };
+        write_new(&self.dir, RECEIPT_FILE, &witness::encode(&receipt)?)
+            .map_err(|error| io_refusal("write receipt.json", error))?;
+        self.write_image()
+    }
+
+    /// Quarantines the attempt in place and returns `error`, its reason:
+    /// `quarantine.json` (create_new) names the reason code and the stage
+    /// reached, then `image.json` moves to `quarantined`. A quarantined
+    /// attempt never serves, and quarantine is final.
+    pub(in crate::server) fn quarantine(&mut self, error: String, now_ms: u64) -> String {
+        if self.image.stage == Stage::Quarantined {
+            return error;
+        }
+        let record = Quarantine {
+            schema: witness::QUARANTINE_SCHEMA.into(),
+            attempt: self.image.attempt.clone(),
+            reason: reason_code(&error).into(),
+            stage: self.image.stage,
+            quarantined_unix_ms: now_ms,
+        };
+        self.image.stage = Stage::Quarantined;
+        let written = witness::encode(&record)
+            .and_then(|bytes| {
+                write_new(&self.dir, QUARANTINE_FILE, &bytes)
+                    .map_err(|failure| io_refusal("write quarantine.json", failure))
+            })
+            .and_then(|()| self.write_image());
+        match written {
+            Ok(()) => error,
+            Err(failure) => format!("{error}; the attempt was not fully quarantined: {failure}"),
+        }
+    }
+}
