@@ -1,0 +1,134 @@
+# DD-009 S2 interface freeze: disposable writer image
+
+Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers.
+
+Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4) and the coordinator's pre-review of this freeze.
+
+## 1. Profile discriminator
+
+- Flag `--writer-profile legacy|disposable-v1`, or environment variable `VLITE_WRITER_PROFILE`. The flag wins when both are set.
+- Default `legacy`: behaviour is byte-for-byte unchanged, including the existing `.superseded-epochN` handling.
+- Any other value is refused with `invalid_arguments` before any side effect.
+- `disposable-v1` requires all of:
+  - `--serve-mode writer`;
+  - `--authority-target-file <json>`;
+  - persistent durability (`--durability none` refused);
+  - REST only (`--grpc-bind` refused);
+  - `--writer-image-root <dir>` (flag only; there is no environment variable).
+- `disposable-v1` refuses the positional database path and `--create-if-missing`. The database path is derived from the attempt (section 4). `--writer-image-root` without `disposable-v1` is refused.
+- Both flags are added to `SERVER_FLAGS`, so `vlite-server --help` and `tests/server_cli.rs` list them.
+- Help text, appended to the existing "Writer authority:" usage line: `[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`. S7 matches help text exactly, so any later change to this string is an interface change.
+
+## 2. Creation-time profile record (CR-S5-1)
+
+- **OPEN (shape proposed).** `{prefix}profile.json` in the tenant's authority prefix, schema `vlite.writer-profile/1`, fields `profile` (`legacy` or `disposable-v1`), `scope_id`, `lineage`, `created_at`. Written with a create-only condition before the target becomes routable, and never rewritten.
+- Classifier semantics for S5: an absent record is Legacy; an unreadable, invalid or mismatched record is Unavailable (`failover_profile_unavailable`); `disposable-v1` is Managed (`failover_managed_target`).
+- `NoManagedTargets` leaves production in the same commit that makes DD-009 creation reachable (CR-S5-1 acceptance 4).
+- Any new code in `tenant_provisioning*.rs` or `control_state.rs` needs DEPLOY_HINTS entries and a tour recapture (decision 8 lesson).
+
+## 3. Fresh install and seed receipt
+
+- A writer never creates a database on restart. `authority create()` writes E=1, `Recovering`, base `None`; a disposable writer that observes no base refuses with `writer_image_base_missing` and creates nothing. There is no generic create-if-missing path.
+- Existing facts: the offline seed engine writes `{dir}/{operation_id}.vlite` and the create-only receipt `{dir}/{operation_id}.seed-receipt.json`, schema `vlite.tenant-seed-receipt/1`, fields `schema`, `operation_id`, `configuration_digest`, `lineage`, `database_digest` (`tenant_provisioning/seed.rs`).
+- **OPEN.** How a verified seed becomes the first base (E=1 to E=2, or a published E=1 baseline before the first claim), and the explicit fresh-install receipt path S7's template passes. Until decided, a disposable writer on a tenant with no base refuses.
+
+## 4. Attempt root layout
+
+```text
+<writer-image-root>/
+  <fp>/                                  fp = sha256hex(installation_id \0 scope_id \0 lineage)
+    e-<E:020>/                           E zero-padded to 20 digits
+      intents/
+        a-<nonce:32hex>.json             allocation intent, create_new + fsync (file and directory)
+      a-<nonce:32hex>/                   attempt directory, mode 0700, create_new
+        download/                        restore staging for this attempt only
+        database.vlite                   restored database (plus its ANN cache beside it)
+        image.json                       restore-progress and opened-image witness
+        receipt.json                     claim receipt, create_new, after the claim
+        quarantine.json                  present only when the attempt is quarantined
+        backup-state/                    this attempt's private backup and archive state
+```
+
+- Nonce: 16 bytes from `getrandom::fill`, refused and redrawn if all zero. This supersedes the frozen contract's "existing random-ID helper" wording, because `random_hex` yields 8 bytes.
+- The intent is written and fsynced before the attempt directory is created, giving S6 a closed roster: an attempt directory without an intent is foreign; a crash before the intent implies no claim.
+- The root is not a `TempDir`, is not under `.vlite-cloud-restore-` (so the restore-staging janitor never sees it), and survives `Drop`.
+- One-shot: an attempt directory is never reopened, rediscovered, resumed or re-claimed. Every process start allocates a new nonce.
+- On ACA the root is `/data/writer-images` on the `vlite-data` EmptyDir (S7 template work).
+
+## 5. Root validation
+
+- Linux (production): the root is opened with `O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC`, must be owned by `geteuid()`, must satisfy `mode & 0o077 == 0`, and must not be on SMB/CIFS/NFS (`statfs` magic). Failure: `writer_image_root_unverified`, before any intent.
+- Other platforms, default and release builds: always `writer_image_root_unverified`.
+- Other platforms, only with the test-only feature `ha-fault-barriers` (listed in `TEST_ONLY_FEATURES`, never in release or published images): a degraded checkable subset, logged at warn level on every start: the root is a real directory per `symlink_metadata`, not a symlink or reparse point, not a UNC or network path, and created fresh by the test. A test proves the default build still refuses.
+
+## 6. Typed identity
+
+- `PreparedImage` maps onto the S3 child's `writer_fence::attempt::AttemptIdentity` (`src/server/writer_attempt.rs`, commit `3a03dfcb`). There is no second identity shape.
+
+  | AttemptIdentity field | Source |
+  |---|---|
+  | `installation_id`, `scope_id`, `lineage` | the one validated authority observation |
+  | `target` | the authority `cloud_backup::Target` (store and prefix) |
+  | `epoch` | E from that same observation |
+  | `writer_id` | the returned `Claim` |
+  | `attempt` | `AttemptNonce::new(nonce)` |
+
+- `AttemptIdentity::check(&Claim)` refuses a zero nonce, epoch 0, malformed identifiers or target, and an epoch or writer mismatch.
+- `PreparedImage` additionally carries the observed revision and ETag, the exact base tuple (`set_id`, `epoch`, `sequence`, `manifest_sha256`), the root locator and a one-shot claim slot. Restore and claim use the same single E+1 observation (G7/T9). After an unknown claim there is no ETag refresh and no re-claim.
+
+## 7. Witnesses (readable by tests, no public data route)
+
+- `image.json`, schema `vlite.writer-image/1`, rewritten atomically (temp file, fsync, rename, directory fsync) as `stage` advances `intent` to `restored` to `claimed` or `quarantined`. Fields: scope and lineage, store and prefix, E, nonce hex, observed revision and ETag, base tuple, restored commits and bytes, database SHA-256, stage, created time. No credentials or keys.
+- `receipt.json` (create_new after a confirmed claim): the `image.json` identity plus `writer_id`, claim epoch and claim revision.
+- `quarantine.json` (create_new): identity, reason code and stage reached. A quarantined attempt never serves.
+- Barrier event identity (D-S8-1, S7): run, tenant, attempt nonce, E, occurrence.
+
+## 8. Free-space refusal
+
+- Checked after the attempt directory exists and before any payload download, against `restore_space_needed(database, bundle)` from the manifest sizes. Failure: `writer_image_space_insufficient` (507), and the attempt is quarantined.
+- Unmeasurable free space fails closed on `disposable-v1` (legacy keeps its skip).
+- The injector is compiled only under `any(test, feature = "ha-fault-barriers")`, because S7 drives the real binary where `cfg(test)` is off.
+- Real ENOSPC during restore: **OPEN** (INCOMPLETE in S7).
+
+## 9. Startup ordering
+
+1. Validate the root (section 5).
+2. One authority read: the single observation used for both restore and claim.
+3. Write and fsync the intent.
+4. Create the attempt directory.
+5. Free-space check (section 8).
+6. Restore and verify the exact base into the attempt (barrier `during-restore-replay`).
+7. Barrier `after-restore-before-claim`.
+8. One-shot `claim` against the same observation.
+9. Fence moves Starting to Claiming to Recovering; never Serving at the claim (G8).
+10. Write `receipt.json`.
+11. Barrier `after-claim-before-first-head`.
+12. First new-E head (S3).
+13. Barrier `after-first-head-before-ready`.
+14. The S3 data-admission latch opens; archive capability stays separate.
+15. Barrier `before-new-write-admission`.
+16. `/ready` reports ready.
+
+- A lost, unresolved or unavailable claim writes `quarantine.json`, and the process stays non-serving.
+- `LISTENING` on stdout is not readiness; readiness is the `/ready` route.
+- Restore and claim run before bind, so pre-bind barriers need the pool hook core's `CONTROL_READY` handshake. The test-only archive trigger and real `prepare_transfer` dispatch are gated `any(test, feature = "ha-fault-barriers")` (pool hook core).
+
+## 10. Error codes
+
+| Code | Meaning |
+|---|---|
+| `writer_image_unimplemented` | `disposable-v1` selected before its implementation lands |
+| `writer_image_base_missing` | the observed authority record has no base |
+| `writer_image_root_unverified` | root validation failed or is unavailable on this platform |
+| `writer_image_space_insufficient` | free space below the restore requirement, or unmeasurable |
+| `writer_authority_claimed` | existing code: the record already has a writer |
+| `writer_authority_base_mismatch` | existing code: the restored image does not match the base |
+| `reader_capacity_exceeded` | existing code from `fetch_with` |
+
+## 11. OPEN
+
+- How an externally started writer presents its attempt identity and one-shot result to the controller (typed offline seam only; gate closed).
+- Fresh-install receipt linkage (section 3).
+- `profile.json` semantics beyond the proposal (section 2).
+- Real ENOSPC behaviour (section 8).
+- Naming of the measured-capacity input for the S7 template.
