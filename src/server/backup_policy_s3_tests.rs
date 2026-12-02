@@ -233,3 +233,65 @@ fn runtime_policy_budget_matches_the_writer_profile() {
         budget(5, 4096)
     );
 }
+
+/// DD-009 S3 (c), coordinator decision 12b: a disposable writer never
+/// drills or restores. Either would download a whole set into scratch on
+/// the image volume, outside S2's free-space check and S6's reservation, so
+/// both are refused first (no connection, pin, scratch or admin directory),
+/// at the runtime and at the route, where the admin directory check would
+/// otherwise answer first. A plain writer on the same runtime goes on to
+/// look the set up, as before.
+#[tokio::test]
+async fn disposable_writer_never_drills_or_restores() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    const SET: &str = "20250101T000000Z-0123456789abcdef";
+    const DRILL: &str = "cloud_backup_drill_disabled";
+    const RESTORE: &str = "cloud_backup_restore_disabled";
+    let (env, _) = setup_disposable(Budget {
+        commits: 5,
+        bytes: 4096,
+    });
+    let admin = tempfile::tempdir().unwrap();
+    let h = Handle::new(&env.service);
+    env.runtime
+        .configure(disposable_policy(5, 4096), &h, BASE)
+        .unwrap();
+    let refused = |result: Result<Value, ApiError>, expected: &str| {
+        let error = result.unwrap_err();
+        assert_eq!((error.status, error.code), (StatusCode::CONFLICT, expected));
+    };
+    refused(env.runtime.drill(&h, SET), DRILL);
+    refused(env.runtime.restore(&h, SET, admin.path()), RESTORE);
+    assert!(std::fs::read_dir(admin.path()).unwrap().next().is_none());
+
+    let mut service = env.service.clone();
+    let state = admin::AdminState::default();
+    let _ = state.cloud.set(env.runtime.clone());
+    service.admin = Arc::new(state);
+    let app = routes().with_state(service);
+    for (operation, expected) in [("drill", DRILL), ("restore", RESTORE)] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/admin/cloud-backup/sets/{SET}/{operation}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some(expected)),
+            "{operation}: {body}"
+        );
+    }
+
+    let mut legacy = env.service.clone();
+    legacy.writer_fence = WriterFence::disabled();
+    let h = Handle::new(&legacy);
+    assert_ne!(code(env.runtime.drill(&h, SET)), DRILL);
+    assert_ne!(code(env.runtime.restore(&h, SET, admin.path())), RESTORE);
+}
