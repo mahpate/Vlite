@@ -47,6 +47,21 @@ pub(in crate::server) struct Site {
 #[inline(always)]
 pub(in crate::server) fn reach(_barrier: Barrier, _site: &Site) {}
 
+/// [`reach`] for hot paths: `site` is built only in builds that can arm a
+/// barrier, so ordinary builds allocate nothing.
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+#[allow(dead_code)]
+#[inline(always)]
+pub(in crate::server) fn reach_with(_barrier: Barrier, _site: impl FnOnce() -> Site) {}
+
+/// [`reach`] for hot paths: `site` is built only in builds that can arm a
+/// barrier, so ordinary builds allocate nothing.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::server) fn reach_with(barrier: Barrier, site: impl FnOnce() -> Site) {
+    reach(barrier, &site());
+}
+
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(in crate::server) use armed::{arm, disarm, reach, release, wait_arrival};
@@ -404,6 +419,26 @@ mod tests {
             wait_arrival("run-c", barrier, &site(attempt), WAIT).unwrap();
             assert!(!resumed.load(Ordering::SeqCst));
             release("run-c", barrier, &site(attempt), WAIT).unwrap();
+        });
+        assert!(resumed.into_inner());
+    }
+
+    #[test]
+    fn reach_with_matches_the_built_site_like_reach() {
+        let attempt = "barrier-lazy";
+        let barrier = Barrier::BeforeLocalFlush;
+        reach_with(barrier, || site(attempt));
+        arm("run-d", barrier, site(attempt), 1).unwrap();
+        reach_with(barrier, || site("barrier-lazy-other"));
+        let resumed = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                reach_with(barrier, || site(attempt));
+                resumed.store(true, Ordering::SeqCst);
+            });
+            wait_arrival("run-d", barrier, &site(attempt), WAIT).unwrap();
+            assert!(!resumed.load(Ordering::SeqCst));
+            release("run-d", barrier, &site(attempt), WAIT).unwrap();
         });
         assert!(resumed.into_inner());
     }
