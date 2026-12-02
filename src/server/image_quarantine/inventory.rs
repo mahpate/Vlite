@@ -1,15 +1,43 @@
 use super::{Evidence, Unknown};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct Context {
-    pub profile: String,
+    /// Writer profile, not a capacity measurement identifier.
+    pub writer_profile: String,
+    /// Exactly the authority installation_id; scope and lineage are independent.
     pub incarnation: String,
     pub scope: String,
     pub lineage: String,
     pub store_prefix: String,
+    #[serde(default)]
+    pub measurement: Option<MeasurementProfile>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct MeasurementProfile {
+    pub measurement_profile_id: String,
+    pub capacity_profile_digest: String,
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Context");
+        d.field("profile", &self.writer_profile)
+            .field("incarnation", &self.incarnation)
+            .field("scope", &self.scope)
+            .field("lineage", &self.lineage)
+            .field("store_prefix", &self.store_prefix);
+        if let Some(measurement) = &self.measurement {
+            d.field("measurement", measurement);
+        }
+        d.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(in crate::server) struct Nonce([u8; 16]);
 
 impl Nonce {
@@ -21,7 +49,8 @@ impl Nonce {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct AttemptKey {
     pub context: Context,
     pub epoch: u64,
@@ -29,7 +58,8 @@ pub(in crate::server) struct AttemptKey {
     pub nonce: Nonce,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct RootLocator {
     pub replica: String,
     pub process_start: String,
@@ -91,6 +121,58 @@ pub(in crate::server) struct Attempt {
     pub age_seconds: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct ProvisionalKey {
+    pub context: Context,
+    pub epoch: u64,
+    pub nonce: Nonce,
+    pub root: RootLocator,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct RestoreBinding {
+    pub observed_revision: u64,
+    pub observed_etag: String,
+    pub base_set: String,
+    pub base_digest: String,
+    pub base_epoch: u64,
+    pub base_sequence: u64,
+    pub receipt_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) enum AttemptEvidence {
+    PreparationFailed {
+        settled_no_work: Evidence<String>,
+    },
+    ClaimNotStarted {
+        settled_no_work: Evidence<String>,
+    },
+    ClaimOutcomeUnknown,
+    Prepared(RestoreBinding),
+    Claimed {
+        restore: RestoreBinding,
+        writer: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct RegisteredAttempt {
+    pub schema: u32,
+    pub key: ProvisionalKey,
+    pub operation: String,
+    pub intent_digest: String,
+    pub evidence: AttemptEvidence,
+    pub stage: Stage,
+    pub no_resume: bool,
+    pub effects_settled: Evidence<bool>,
+    pub set_ids: Vec<String>,
+    pub objects_digest: Evidence<String>,
+    pub tombstone_revision: Evidence<u64>,
+    pub late_upload: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) enum Provenance {
     ExactPrivateChild,
@@ -115,6 +197,7 @@ pub(in crate::server) struct Roster {
     pub sealed: bool,
     pub revision: u64,
     pub attempts: Vec<Attempt>,
+    pub registered: Vec<RegisteredAttempt>,
     pub observations: Vec<RootObservation>,
     pub complete: bool,
 }
@@ -126,7 +209,13 @@ pub(in crate::server) trait AttemptInventory {
 }
 
 pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> Evidence<()> {
-    if roster.schema != 1 || roster.operation != operation || !roster.sealed || !roster.complete {
+    if !matches!(roster.schema, 1 | 2)
+        || (roster.schema == 1 && !roster.registered.is_empty())
+        || (roster.schema == 2 && context.measurement.is_none())
+        || roster.operation != operation
+        || !roster.sealed
+        || !roster.complete
+    {
         return Err(Unknown::Invalid("closed roster coverage"));
     }
     let mut keys = std::collections::BTreeSet::new();
@@ -164,6 +253,49 @@ pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> E
             return Err(Unknown::Invalid("prepared identity or base binding"));
         }
     }
+    for attempt in &roster.registered {
+        let key = &attempt.key;
+        if attempt.schema != 2
+            || &key.context != context
+            || !context.valid()
+            || !key.root.valid()
+            || attempt.operation.is_empty()
+            || attempt.intent_digest.is_empty()
+            || !nonces.insert(&key.nonce)
+            || !roots.insert((&key.root.private_volume, &key.root.generated_child))
+        {
+            return Err(Unknown::Invalid("registered provisional identity"));
+        }
+        let restore = match &attempt.evidence {
+            AttemptEvidence::Prepared(restore) => Some(restore),
+            AttemptEvidence::Claimed { restore, writer } => {
+                if writer.is_empty() {
+                    return Err(Unknown::Invalid("confirmed writer"));
+                }
+                Some(restore)
+            }
+            _ => None,
+        };
+        if let Some(binding) = restore
+            && (binding.observed_revision == 0
+                || binding.observed_etag.is_empty()
+                || binding.base_set.is_empty()
+                || binding.base_digest.is_empty()
+                || binding.receipt_digest.is_empty()
+                || binding.base_epoch > key.epoch)
+        {
+            return Err(Unknown::Invalid("registered restore binding"));
+        }
+        if roster
+            .observations
+            .iter()
+            .filter(|o| o.root == key.root)
+            .count()
+            != 1
+        {
+            return Err(Unknown::Missing("exact root observation"));
+        }
+    }
     for attempt in &roster.attempts {
         if roster
             .observations
@@ -176,7 +308,12 @@ pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> E
         }
     }
     for observation in &roster.observations {
-        if !roster.attempts.iter().any(|a| a.root == observation.root) {
+        if !roster.attempts.iter().any(|a| a.root == observation.root)
+            && !roster
+                .registered
+                .iter()
+                .any(|a| a.key.root == observation.root)
+        {
             return Err(Unknown::Invalid("unregistered root"));
         }
     }
@@ -186,7 +323,7 @@ pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> E
 impl Context {
     pub fn valid(&self) -> bool {
         [
-            &self.profile,
+            &self.writer_profile,
             &self.incarnation,
             &self.scope,
             &self.lineage,
@@ -194,6 +331,9 @@ impl Context {
         ]
         .iter()
         .all(|s| !s.is_empty())
+            && self.measurement.as_ref().is_none_or(|m| {
+                !m.measurement_profile_id.is_empty() && !m.capacity_profile_digest.is_empty()
+            })
     }
 }
 

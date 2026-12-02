@@ -1,12 +1,12 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
-struct Fake {
+pub(super) struct Fake {
     roster: Evidence<Roster>,
-    authority: Evidence<Authority>,
+    pub(super) authority: Evidence<Authority>,
     pins: Evidence<Vec<Protection>>,
-    owner: Evidence<OwnerWitness>,
-    sample: Evidence<CapacitySample>,
+    pub(super) owner: Evidence<OwnerWitness>,
+    pub(super) sample: Evidence<CapacitySample>,
     dependencies: Dependencies,
     changed: Cell<bool>,
     change_at: u32,
@@ -16,17 +16,19 @@ struct Fake {
     read_fails: bool,
     corrupt_read: bool,
     corrupt_digest: bool,
+    pub(super) zero_revision: bool,
     record: RefCell<Option<StoredClassification>>,
     reserved: Cell<bool>,
 }
 
 fn context() -> Context {
     Context {
-        profile: "measured-profile".into(),
+        writer_profile: "measured-profile".into(),
         incarnation: "installation".into(),
         scope: "tenant".into(),
         lineage: "lineage".into(),
         store_prefix: "logical-store/prefix".into(),
+        measurement: None,
     }
 }
 
@@ -39,7 +41,7 @@ fn key(epoch: u64, nonce: u8) -> AttemptKey {
     }
 }
 
-fn fixture() -> (Lifecycle, Fake) {
+pub(super) fn fixture() -> (Lifecycle, Fake) {
     let root = RootLocator {
         replica: "replica".into(),
         process_start: "process-start".into(),
@@ -96,6 +98,7 @@ fn fixture() -> (Lifecycle, Fake) {
             sealed: true,
             revision: 1,
             attempts: vec![attempt],
+            registered: Vec::new(),
             observations: vec![RootObservation {
                 root,
                 provenance: Provenance::ExactPrivateChild,
@@ -114,7 +117,7 @@ fn fixture() -> (Lifecycle, Fake) {
         pins: Ok(vec![]),
         owner: Ok(OwnerWitness::Closed),
         sample: Ok(CapacitySample {
-            profile: context().profile,
+            writer_profile: context().writer_profile,
             volume: "volume".into(),
             used: 60,
             reserved: 10,
@@ -125,6 +128,7 @@ fn fixture() -> (Lifecycle, Fake) {
             reserved_inodes: 1,
             free_reserve: 10,
             revision: 1,
+            measurement: None,
         }),
         dependencies: Dependencies {
             authority_etag: "etag".into(),
@@ -146,6 +150,7 @@ fn fixture() -> (Lifecycle, Fake) {
         read_fails: false,
         corrupt_read: false,
         corrupt_digest: false,
+        zero_revision: false,
         record: RefCell::new(None),
         reserved: Cell::new(false),
     };
@@ -178,6 +183,9 @@ impl ProtectionView for Fake {
 }
 impl ProcessWitness for Fake {
     fn owner(&self, _: &AttemptKey) -> Evidence<OwnerWitness> {
+        self.owner.clone()
+    }
+    fn provisional_owner(&self, _: &ProvisionalKey) -> Evidence<OwnerWitness> {
         self.owner.clone()
     }
 }
@@ -223,11 +231,14 @@ impl DurableRecordStore for Fake {
         if self.corrupt_digest {
             record.digest[0] ^= 1;
         }
+        if self.zero_revision {
+            record.revision = 0;
+        }
         Ok(record)
     }
 }
 
-fn run(lifecycle: &Lifecycle, fake: &Fake) -> Assessment {
+pub(super) fn run(lifecycle: &Lifecycle, fake: &Fake) -> Assessment {
     assess(
         lifecycle,
         Ports {
@@ -250,7 +261,7 @@ fn pending(result: &Assessment) {
     assert_eq!(result.destructive_effects, 0);
 }
 
-fn roster(fake: &mut Fake) -> &mut Roster {
+pub(super) fn roster(fake: &mut Fake) -> &mut Roster {
     fake.roster.as_mut().unwrap()
 }
 
@@ -528,8 +539,8 @@ fn dd009_s6_capacity_charges_retained_and_inflight() {
         inodes: 2,
     };
     let (_, fake) = fixture();
-    assert!(reserve(&fake, &context().profile, "volume", peak.clone()).is_ok());
-    assert!(reserve(&fake, &context().profile, "volume", peak.clone()).is_err());
+    assert!(reserve(&fake, &context(), "volume", peak.clone()).is_ok());
+    assert!(reserve(&fake, &context(), "volume", peak.clone()).is_err());
     for bad in 0..9 {
         let (_, mut fake) = fixture();
         match bad {
@@ -539,11 +550,11 @@ fn dd009_s6_capacity_charges_retained_and_inflight() {
             3 => fake.sample.as_mut().unwrap().available_bytes = 39,
             4 => fake.sample.as_mut().unwrap().available_inodes = 2,
             5 => fake.sample = Err(Unknown::Missing("measured profile")),
-            6 => fake.sample.as_mut().unwrap().profile = "stale".into(),
+            6 => fake.sample.as_mut().unwrap().writer_profile = "stale".into(),
             7 => fake.sample.as_mut().unwrap().volume = "other-volume".into(),
             _ => fake.sample.as_mut().unwrap().overhead = u64::MAX,
         }
-        assert!(reserve(&fake, &context().profile, "volume", peak.clone()).is_err());
+        assert!(reserve(&fake, &context(), "volume", peak.clone()).is_err());
         assert!(!fake.reserved.get(), "refuse before allocation/reservation");
     }
     struct ConcurrentCapacity {
@@ -561,7 +572,7 @@ fn dd009_s6_capacity_charges_retained_and_inflight() {
             if *sample != *expected {
                 return Err(Unknown::Changed);
             }
-            check_capacity(&sample, &sample.profile, &sample.volume, peak)?;
+            check_capacity(&sample, &sample.writer_profile, &sample.volume, peak)?;
             sample.reserved = sample
                 .reserved
                 .checked_add(peak.additional_bytes)
@@ -584,8 +595,8 @@ fn dd009_s6_capacity_charges_retained_and_inflight() {
         both_sampled: std::sync::Barrier::new(2),
     };
     std::thread::scope(|scope| {
-        let a = scope.spawn(|| reserve(&concurrent, &context().profile, "volume", peak.clone()));
-        let b = scope.spawn(|| reserve(&concurrent, &context().profile, "volume", peak.clone()));
+        let a = scope.spawn(|| reserve(&concurrent, &context(), "volume", peak.clone()));
+        let b = scope.spawn(|| reserve(&concurrent, &context(), "volume", peak.clone()));
         assert_eq!(
             [a.join().unwrap(), b.join().unwrap()]
                 .iter()
@@ -626,7 +637,7 @@ fn dd009_s6_capacity_distinguishes_free_reserve_from_overhead_and_checks_overflo
             _ => unreachable!(),
         }
         assert_eq!(
-            reserve(&fake, &context().profile, "volume", peak.clone()),
+            reserve(&fake, &context(), "volume", peak.clone()),
             Err(Unknown::Capacity),
             "{case}"
         );
