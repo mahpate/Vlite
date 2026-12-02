@@ -5,6 +5,13 @@ use std::{cell::RefCell, collections::BTreeMap};
 type PinObjects = BTreeMap<String, Result<(Vec<u8>, String)>>;
 
 struct Fake {
+    owner: RefCell<Owner>,
+    entries: RefCell<Vec<Entry>>,
+    fail_append: RefCell<bool>,
+    lose_append_ack: RefCell<bool>,
+    fail_release_after: RefCell<Option<usize>>,
+    lose_release_ack: RefCell<bool>,
+    fail_held_once: RefCell<bool>,
     plan: RefCell<Plan>,
     enrollment: RefCell<Vec<u8>>,
     pins: RefCell<PinObjects>,
@@ -40,20 +47,46 @@ impl ClosurePort for Fake {
             .cloned()
             .ok_or(ClosureError::Unavailable("archive"))
     }
-    fn hold(&self, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference> {
+    fn hold(&self, id: &str, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference> {
         let held = HeldReference {
-            id: format!("hold-{}", self.events.borrow().len()),
+            id: id.into(),
             reason: reason.into(),
             closure: closure.clone(),
         };
+        if let Some(prior) = self.held.borrow().get(id) {
+            return if prior == &held {
+                Ok(prior.clone())
+            } else {
+                Err(ClosureError::Changed("hold content"))
+            };
+        }
         self.events.borrow_mut().push(format!("pin:{}", held.id));
         self.held.borrow_mut().insert(held.id.clone(), held.clone());
         Ok(held)
     }
     fn held(&self, id: &str) -> Result<Option<HeldReference>> {
+        if self.fail_held_once.replace(false) {
+            return Err(ClosureError::Unavailable("hold readback"));
+        }
         Ok(self.held.borrow().get(id).cloned())
     }
-    fn release(&self, reference: &HeldReference) -> Result<()> {
+    fn release(&self, reference: &HeldReference, binding: &Binding, owner: &Owner) -> Result<()> {
+        if self.owner(binding)? != *owner {
+            return Err(ClosureError::Changed("stale release fence"));
+        }
+        let releases = self
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| e.starts_with("release:"))
+            .count();
+        if self
+            .fail_release_after
+            .borrow()
+            .is_some_and(|n| releases >= n)
+        {
+            return Err(ClosureError::Unavailable("release"));
+        }
         let events = self.events.borrow();
         assert!(events.iter().any(|e| e == "route-readback"));
         assert!(events.iter().any(|e| e == "drained"));
@@ -65,6 +98,10 @@ impl ClosurePort for Fake {
         self.events
             .borrow_mut()
             .push(format!("release:{}", reference.id));
+        if *self.lose_release_ack.borrow() && releases == 2 {
+            *self.fail_held_once.borrow_mut() = true;
+            return Err(ClosureError::Unavailable("release acknowledgement"));
+        }
         Ok(())
     }
     fn serving(&self, reader: &str) -> Result<Serving> {
@@ -268,6 +305,16 @@ fn fixture() -> (
         outstanding: vec![],
     };
     let fake = Fake {
+        owner: RefCell::new(Owner {
+            owner_digest: "a".repeat(64),
+            fence: 1,
+        }),
+        entries: RefCell::new(vec![]),
+        fail_append: RefCell::new(false),
+        lose_append_ack: RefCell::new(false),
+        fail_release_after: RefCell::new(None),
+        lose_release_ack: RefCell::new(false),
+        fail_held_once: RefCell::new(false),
         plan: RefCell::new(Plan {
             binding,
             inventory,
@@ -288,12 +335,78 @@ fn fixture() -> (
     (env, verified, fake)
 }
 
+impl ClosureIndex for Fake {
+    fn owner(&self, binding: &Binding) -> Result<Owner> {
+        if binding != &self.plan.borrow().binding {
+            return Err(ClosureError::Changed("index binding"));
+        }
+        Ok(self.owner.borrow().clone())
+    }
+
+    fn entries(&self, binding: &Binding) -> Result<Vec<Entry>> {
+        self.owner(binding)?;
+        Ok(self.entries.borrow().clone())
+    }
+
+    fn append(&self, entry: &Entry) -> Result<()> {
+        if entry.owner != self.owner(&entry.binding)? {
+            return Err(ClosureError::Changed("stale fence"));
+        }
+        let previous = self
+            .entries
+            .borrow()
+            .last()
+            .map(|e| cloud::sha_hex(&encode(e).unwrap()));
+        if previous != entry.previous {
+            return Err(ClosureError::Changed("index CAS"));
+        }
+        if *self.fail_append.borrow() {
+            return Err(ClosureError::Unavailable("index append"));
+        }
+        self.entries.borrow_mut().push(entry.clone());
+        if *self.lose_append_ack.borrow() {
+            return Err(ClosureError::Unavailable("index acknowledgement"));
+        }
+        Ok(())
+    }
+}
+
+#[path = "closure/replay_tests.rs"]
+mod replay_tests;
+
 fn close(fake: &Fake, sets: &cloud::Sets, verified: &VerifiedEnrollment) -> ResolvedClosure {
     let expected = fake.plan.borrow().binding.clone();
     begin(fake, sets, verified, &expected)
         .unwrap()
-        .finish(fake, sets, verified)
+        .finish(fake, fake, sets, verified)
         .unwrap()
+}
+
+fn begin(
+    fake: &Fake,
+    sets: &cloud::Sets,
+    verified: &VerifiedEnrollment,
+    expected: &Binding,
+) -> Result<ParentHeld> {
+    super::begin(fake, fake, sets, verified, expected, &fake.owner.borrow())
+}
+
+fn reresolve(
+    fake: &Fake,
+    sets: &cloud::Sets,
+    verified: &VerifiedEnrollment,
+    expected: &Binding,
+    digest: &str,
+) -> Result<ResolvedClosure> {
+    super::reresolve(
+        fake,
+        fake,
+        sets,
+        verified,
+        expected,
+        &fake.owner.borrow(),
+        digest,
+    )
 }
 
 #[test]
@@ -404,7 +517,7 @@ fn predecessor_pins_and_inflight_responses_survive_until_readback_and_drain() {
         );
         *fake.fail_route.borrow_mut() = failure == "route";
         *fake.fail_drain.borrow_mut() = failure == "drain";
-        let result = held.finish(&fake, &env.sets, &verified);
+        let result = held.finish(&fake, &fake, &env.sets, &verified);
         if failure != "none" {
             assert!(result.is_err());
             assert!(
@@ -468,7 +581,10 @@ fn zero_desired_readers_is_not_a_no_reader_proof_with_old_reader_or_restore_pend
         let expected = fake.plan.borrow().binding.clone();
         let result = begin(&fake, &env.sets, &verified, &expected);
         if pending == "none" {
-            let proof = result.unwrap().finish(&fake, &env.sets, &verified).unwrap();
+            let proof = result
+                .unwrap()
+                .finish(&fake, &fake, &env.sets, &verified)
+                .unwrap();
             assert!(matches!(proof.kind, ClosureKind::NoReadersRequired(_)));
         } else {
             assert!(result.is_err(), "{pending}");
@@ -539,7 +655,7 @@ fn same_sequence_different_content_successor_cannot_close() {
             }
         }
         assert!(
-            held.finish(&fake, &env.sets, &verified).is_err(),
+            held.finish(&fake, &fake, &env.sets, &verified).is_err(),
             "{mismatch}"
         );
         assert!(
