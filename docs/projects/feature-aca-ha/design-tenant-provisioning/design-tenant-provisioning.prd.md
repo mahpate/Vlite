@@ -2510,7 +2510,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - S1 freeze P and the interleaving model (2-4 days);
   - S2 `PreparedImage`, private root and startup (5-8 days);
   - S3 archive/admission separation plus the unarchived budget (3-5 days);
-  - S4 strict reader and routing handoff (3-5 days);
+  - S4 strict reader and routing handoff (3-5 days); [CR-S4-1 trusted dispatch and authenticated enrollment design](dd009-s4-cr1-design.md), copied verbatim from the coordinator-commissioned local report at base `354a7bb4`; its recommendations are adopted by coordinator decision 26 below;
   - S5 lifecycle and reservation integration (3-5 days);
   - S6 quarantine and cleanup, destructive cleanup off (3-5 days); [wiring plan](dd009-s6-wiring.md), copied verbatim from pool report `1a63162b` on base `354a7bb4`; its section 7 questions are settled by coordinator decision 24 below;
   - S7 offline two-process regression (4-7 days); [harness design](dd009-s7-harness.md), copied from pool report `25fa59c8` on base `eaabcdec` and amended by coordinator decision 22 below;
@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-25, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-26, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2750,7 +2750,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **15. S2 ownership.** S2 implementation moved to the dedicated session `0abc5f6b`, which implements the frozen `dd009-s2-interface.md`. It owns `src/server.rs`, `src/bin/vlite-server.rs`, `writer_authority*.rs`, the new writer-image files, CR-S3-1 (disposable startup wiring) and the hook-core wiring. The previous S2 owner moved to docs-only work, and its other integrator change requests are paused pending reassignment.
 - **16. S2 OPEN items.**
   - (a) An io `StorageFull` during download or replay maps to `writer_image_space_insufficient` (507) plus `quarantine.json`.
-  - (b) External attempt presentation: no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`).
+  - (b) External attempt presentation: no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`). S2c also publishes the exact claim receipt bytes create-only as `{prefix}writer-attempts/v1/e-{E:020}/claim.json`, confirmed by exact-bytes readback; a failure quarantines before the first head. This is an authority-store object, not a network route. *Amended by decision 26 Q2.*
   - (c) Fresh install (§3) and `profile.json` (§2) stay out of S2: no base gives `writer_image_base_missing`. Owner leanings, recorded and undecided: the provisioning operation publishes the verified seed as an E=1 HA set, then `prepare_transfer` moves it to E=2; `profile.json` is create-only from the DD-009 creation path, for the CR-S5-1 classifier. Section numbers refer to `dd009-s2-interface.md`.
 - **Decision 17 (2026-12-02): paused integrator CRs reassigned.**
   - The S5 child takes:
@@ -2777,7 +2777,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (c) The live witness read path is structured logs: `writer_image_receipt` (info) and `writer_image_quarantined` (warn), carrying the offline-reader fields, the `writer_id` 8-char prefix only, and no keys. There is no network route.
   - (d) Two-phase build: a run-tagged ACR and `az acr build` of the production target produce the image digest. Inputs, including the digest, are validated before deployment. Cleanup deletes the ACR by exact ID.
   - (e) The inventory baseline is the 7 resources of `vlite-ha-test-20261126` by exact ID, 0 `vliteMeasurement`-tagged, the single ME_ group `ME_vlite-ha-qual-env-20261128_vlite-ha-test-20261126_westus2`, and 0 role assignments at or below the RG. Inherited management-group grants are out of scope.
-  - (f) S8 excludes strict-reader enrollment until CR-S4-1 lands. Any reader uses the legacy profile. Pin writes use the built-in Storage Blob Data Contributor at run-owned container scope; no custom roles.
+  - (f) S8 excludes strict-reader enrollment until CR-S4-1 lands. Before it lands, any reader uses the legacy profile; after CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the reader-process backstop lands with CR-S4-1. Pin writes use the built-in Storage Blob Data Contributor at run-owned container scope; no custom roles. *Amended by decision 26 Q7.*
   - (g) Zero unarchived budgets are valid (D-S8-2).
   - (h) The writer profile comes from the authority-record marker (CR-S5-1), written once at creation by `create_profiled`. `authority seed-publish` writes it for a seeded install. `authority init --writer-profile disposable-v1` writes it otherwise, and that install then refuses `writer_image_base_missing`, the fresh-install boundary. *Amended by decision 23(c).*
   - (i) S8 reuses an existing managed environment and creates none. Run-owned resources (container apps, ACR, storage account and role assignments on them) are run-tagged and deleted by exact ID.
@@ -2877,6 +2877,22 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (b) The 5 run-owned UAMIs and the driver job are approved: tagged, exact IDs, built-in roles only at the narrowest scope (`AcrPull` on the run ACR; `Storage Blob Data Contributor` at container scope, including the control-state, operations, authority and archive containers the decision-23 verbs need), deleted by exact ID, postflight 7/0/1/0.
   - (c) Witness log events (20c) carry exactly `AttemptRecord` minus target (`installation_id`, `scope_id`, `lineage`, `epoch`, `nonce`, `revision`, `etag`, `base{set_id, epoch, sequence, manifest_sha256}`). `writer_image_receipt` adds `writer_id_prefix` (8), `claim_epoch`, `claim_revision` and `claimed_unix_ms`. `writer_image_quarantined` adds `reason`, `stage` and `quarantined_unix_ms`. Unknown fields are refused.
   - (d) `authority show` prints `writer_profile` (S2, CR-S5-S2b).
+- **Decision 26 (2026-12-02, CR-S4-1: trusted managed reader dispatch and authenticated strict enrollment):** Adopts the recommendations in the [coordinator-commissioned design report](dd009-s4-cr1-design.md), read-only at base `354a7bb4`.
+  - F4: v1 strict targets can never be authentic. They need a 64-hex nonce, while S2 nonces are 32 hex (`strict.rs:116` vs `writer_attempt.rs:19-28`). v1 is retired and refused as unsupported. v2 (`vlite.reader-enrollment/2`) derives every field from authentic records.
+  - Q1 dispatch: classify from the CR-S5-L5 control-state twin, read from `startable`'s single snapshot. Managed tenants also need agreement with the authority marker. Typed tokens: `resolve` needs `Legacy`; `resolve_dd009`/`generate_dd009` need a `VerifiedEnrollment`. There is no legacy fallback, and the reader process has a backstop. Same-commit rule. `aca/evidence.rs:85` uses the same dispatch.
+  - Q2: S2c publishes `claim.json` (the exact receipt bytes) create-only at `{prefix}writer-attempts/v1/e-{E:020}/`, confirmed by exact-bytes readback. A failure quarantines before the first head. This amends S2 interface section 7 and decision 16b: it is an authority-store object, not a network route. Items I-1 to I-4, owner S2.
+  - Q3: S3 (d) publishes `first-head.json` (`vlite.writer-first-head/1`, no timestamps) before the latch opens: check, then publish, then open; a failure keeps the latch closed. Items I-5 to I-7, owner S3.
+  - Q4: the binding generation is the writer's memory-binding digest (0 when there are no bindings). It must equal the route value and the reader Service's own value.
+  - Q5: the v2 target is claim-scoped. Its anchor is the first new-E head. Enrollment accepts later Published baseline sets of the same claim, with a manifest naming W and E and sequence >= anchor. This amends S4's same-baseline rule for enrollment only.
+  - Q6: admin approval of exact bytes stays per epoch. Derived-field approval is decided separately, before any automated takeover.
+  - Q7: 20(f) is amended. After CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the backstop lands with CR-S4-1.
+  - Q8: keep `reader_enrollment_unproven`, and add `reader_enrollment_stale` and `reader_profile_mismatch` (409). The reader reuses `reader_enrollment_required`. Runbook rows come with K2. The dashboard hints join the final UI task, with a real tour recapture.
+  - Q9 residual (recorded): under the built-in role, reader principals can write the coordination container, so they could pre-create `writer-attempts` objects. That fails closed: the writer quarantines and readers refuse. No custom roles; revisit with a separate receipts container when permissions are hardened.
+  - Slices:
+    - K1: strict reader v2 and verifier (`reader_apply/*`, `tests/server_reader_apply_cli.rs`). Needs S2c and S3 (d).
+    - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d).
+    - K3: S6 slice D reader closure (`reader_apply/closure*`). Needs S6 slice A, K1 and K2.
+    - Owners: the pool, after the receipts land.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
