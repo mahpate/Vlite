@@ -650,15 +650,17 @@ jobs:
   # development account, a fixed chaos seed). Each target runs in its own cargo invocation even after another
   # one fails, never retried; the step prints a per-target table and fails at the end, and failed runs upload
   # sanitized emulator and test logs. Test executables run in a directory under RUNNER_TEMP because the
-  # cloud-backup and gateway fixtures create directories in ".". When S7 lands, its
-  # `cargo test --locked --features server,ha-fault-barriers --test ha_disposable_writer_azurite` joins here.
+  # cloud-backup and gateway fixtures create directories in ".". The DD-009 S7 harness target
+  # ha_disposable_writer_azurite is the only one built and run with `--features server,ha-fault-barriers`;
+  # its fixture roots live under TMPDIR, and a failed case copies its secret-scanned evidence into
+  # ha-azurite-logs/ha_disposable_writer_azurite/ through VLITE_HA_S7_EVIDENCE_DIR, set for that cargo only.
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
-      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite
+      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -671,10 +673,17 @@ jobs:
           node-version: "22"
       - name: Build the Azurite test targets
         run: |
+          set -euo pipefail
           read -ra targets <<<"$HA_AZURITE_TARGETS"
-          cargo test --locked --features server --no-run "${targets[@]/#/--test=}"
+          legacy=()
+          for target in "${targets[@]}"; do
+            if [ "$target" != ha_disposable_writer_azurite ]; then legacy+=("$target"); fi
+          done
+          cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"
+          cargo test --locked --features server,ha-fault-barriers --no-run \
+            --test ha_disposable_writer_azurite
       - name: Run every Azurite target against Azurite 3.38.0, then fail if any failed
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/ha-azurite"
@@ -724,7 +733,15 @@ jobs:
             log="$logs/$target.log"
             echo "::group::$target"
             start=$SECONDS
-            cargo test --locked --features server --test "$target" -- --ignored --test-threads=1 2>&1 | tee "$log"
+            features=server
+            evidence=()
+            if [ "$target" = ha_disposable_writer_azurite ]; then
+              features=server,ha-fault-barriers
+              # Only this cargo process learns the evidence directory; inherited VLITE_* stay cleared.
+              evidence=("VLITE_HA_S7_EVIDENCE_DIR=$logs/$target")
+            fi
+            env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
+              -- --ignored --test-threads=1 2>&1 | tee "$log"
             code=${PIPESTATUS[0]}
             echo "::endgroup::"
             counts="$(grep -E '^test result: ' "$log" | tail -n 1)"
@@ -752,6 +769,8 @@ jobs:
         run: |
           logs="$RUNNER_TEMP/ha-azurite-logs"
           [ -d "$logs" ] || exit 0
+          # S7 evidence never holds capability or key files; drop any outright, whatever their content.
+          find "$logs" -type f \( -name '*.capability' -o -name '*.key' \) -delete
           # Only development-account fixtures run here; still keep credentials of any shape out of the artifact.
           find "$logs" -type f -exec sed -i -E \
             -e 's#(SharedKey(Lite)? [^:[:space:]]+:)[A-Za-z0-9+/=]+#\1<redacted>#g' \
