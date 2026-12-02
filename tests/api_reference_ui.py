@@ -64,7 +64,7 @@ def check(root, screenshots=None):
             page.reload()
             expect(page.locator("#api-detail-title")).to_have_text("POST /v1/index/hnsw/quality")
             page.locator("#api-category").select_option("Dashboard assets")
-            expect(page.locator("#api-results a")).to_have_count(18)
+            expect(page.locator("#api-results a")).to_have_count(19)
             page.locator("#api-search").fill("no-such-call")
             expect(page.locator("#api-results a")).to_have_count(0)
             expect(page.locator("#api-detail-title")).to_have_text("No matching calls")
