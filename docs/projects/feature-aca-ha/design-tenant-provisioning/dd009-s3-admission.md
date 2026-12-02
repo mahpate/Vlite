@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. No S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -236,7 +236,7 @@
     | gRPC | writer authority refuses `--grpc-bind` (`vlite-server.rs:479`); the meter is the backstop |
     | MCP | a separate binary that calls the REST API |
     | Webhooks (change-feed readers), managed compaction and its scheduler, local scheduled backups and drills, admin restores, tenant deployments | all need `VLITE_ADMIN_DIR`, which a disposable writer cannot have today (`--archive-policy-file` with `VLITE_ADMIN_DIR` is refused at `vlite-server.rs:687`, and `bind` needs a policy for an enrolled attempt); CR-S3-3 asks S2 to pin it |
-    | Compaction successor (`Service::successor`) | clones the fence onto a new database without the meter; unreachable without an admin directory, CR-S3-4 closes it |
+    | Compaction successor (`Service::successor`) | clones the fence onto a new database without the meter; unreachable without an admin directory, and refused since CR-S3-4 (section below) |
 - **Decision.**
   - **Engine hook** (`lib.rs`, crate-private, `#[cfg(feature = "server")]`). `CommitMeter { admit(sequence, bytes), indeterminate() }` is a trait. The database holds `commit_meter: Option<Box<dyn CommitMeter>>`, `None` unless `install_commit_meter` is called, which refuses a second meter. A legacy database never has one, so every branch below is skipped and its frames and I/O are unchanged.
     - `commit_frame_with_sync` consults the meter once per frame, after the exact output is built (time anchor and encryption included) and before `append_and_sync`. Frames inside a group reserve one by one, at their own commit.
@@ -254,7 +254,7 @@
     - `install_meter(&mut Database)`, for disposable fences only, begins the ledger at the opened database's sequence C0 and installs `Meter`. This replaces CR-S3-1's separate `begin_ledger` call.
     - `Meter::admit` takes the gate mutex, always after the database owner lock, never the reverse. It never holds it across an append, a sync or an authority read; it may log to stderr under it, as the existing fence events do. Any state other than `Serving` refuses `WriterClosed`; otherwise it reserves. When the reservation makes the position unknown, it logs `writer_archive_position_unknown`.
     - `Meter::indeterminate` is `mark_archive_unknown("append_indeterminate")`.
-  - **Codes.** `CommitRefusal::WriterClosed` is new and crate-private. It answers the existing 503 `writer_authority_unavailable`, as a write refused before the engine does. The three S3 refusals keep their 503 codes. `admission::engine_error(Error)` maps a meter refusal to that code and anything else as before. `server.rs` does not do this yet (CR-S3-4).
+  - **Codes.** `CommitRefusal::WriterClosed` is new and crate-private. It answers the existing 503 `writer_authority_unavailable`, as a write refused before the engine does. The three S3 refusals keep their 503 codes. `admission::engine_error(Error)` maps a meter refusal to that code and anything else as before. `server.rs` does not do this yet (CR-S3-4; since done, and `engine_error` removed).
   - **Decision 12c.** On a disposable fence, `GET` with the route template exactly `ARCHIVE_STATUS_ROUTE` (`/v1/admin/cloud-backup`, the status view) goes to `admit_archive_status`. That skips the data latch and the budget only: `Fenced`, `Draining` and `Stopped` answer 503 `writer_authority_unavailable`, as for any read. `HEAD`, `.../sets`, restores and every other read keep the latch, and plain fences are unchanged.
   - **Decision 12b.** `Handle::refuse_disposable` answers 409 `cloud_backup_drill_disabled` as the first statement of `Runtime::drill`. It answers 409 `cloud_backup_restore_disabled` as the first statement of `Runtime::restore`, and in the restore route before the admin-directory check, which a disposable writer never passes. `Handle::new` moved above that check; it has no side effect. Lift both only once the download scratch is off the image volume or covered by an S6 reservation.
   - **Maintenance.** `Ops::scheduled_tick` returns first when `Handle::data_latched()`: a disposable fence whose `admit_read` refuses, either before the baseline or once fenced, draining or stopped. No permit, owner lock or tick is taken. For a plain writer it reads only the fence's immutable profile (no lock) and ticks as before.
@@ -356,8 +356,57 @@
 - **What this does not do.**
   - Nothing calls `install_meter` in production yet (CR-S3-1).
   - The archive runtime does not cut or confirm yet. Slice (d) carries `CutToken` and `SnapshotReceipt` through publish, under the same owner lock as the capture. Until then, only an explicit `confirm_snapshot` releases budget.
-  - A meter refusal that reaches a handler through `?` still answers 500 `internal`, with nothing appended, until `server.rs` maps it (CR-S3-4). The race the meter exists for is the main case.
+  - A meter refusal that reaches a handler through `?` still answers 500 `internal`, with nothing appended, until `server.rs` maps it (CR-S3-4, since done). The race the meter exists for is the main case.
   - Fault barriers (`BeforeNewWriteAdmission` in `Meter::admit` before `reserve`, among others) come in the barrier slice.
+
+## CR-S3-4: engine refusals answer their own code, and a disposable writer has no successor (coordinator, 2026-12-02)
+
+- **Base.** `86b8b799` (slice c). The coordinator asked for both parts before slice (d) and allowed these two `server.rs` sites only.
+- **Finding.**
+  - A meter refusal travels as `Error::Io`, and `impl From<Error> for ApiError` had no arm for it. So a write that passed request admission and was then refused at its frame answered 500 `internal_error`, with nothing appended. That happens in the queued or grouped race, or when the position becomes unknown while the write queues.
+  - The (c) oversubscribe test hid this: its closure mapped errors with `admission::engine_error`, not with the conversion every handler applies through `?`.
+  - `Service::successor` copied the fence onto a new database without a meter. Its only production caller is the compaction rebuild (`compaction.rs:626`), which a disposable writer cannot reach: compaction needs the admin directory (CR-S3-3). So refusing it is purely fail-closed.
+- **Change.**
+  - `server.rs`, `From<Error> for ApiError`: the final arm is now `error => match crate::commit_refusal(&error) { Some(refusal) => refusal.into(), None => internal(error) }`.
+    - A meter refusal answers its own 503: `writer_unarchived_budget_exceeded`, `writer_archive_position_unknown`, `writer_archive_not_ready`, or `writer_authority_unavailable` for `WriterClosed`.
+    - Every other error maps as before. A legacy database has no meter, so it never produces a refusal.
+  - `server.rs`, `Service::successor`: the first statement refuses a disposable fence with the `io::Error` "a DD-009 disposable writer cannot start a successor generation". It builds nothing and does not reinstall the meter. A plain or disabled fence is unchanged.
+  - `admission::engine_error` is removed, because the server conversion now does the same. The (c) oversubscribe test maps with `ApiError::from`, as the handlers' `?` does.
+- **Tests.**
+  - `server::writer_fence_wiring_tests::disposable_router_answers_a_queued_meter_refusal_with_its_code` (new). Through the real router, grouped and not, three `PUT`s pass request admission and queue behind the held owner lock.
+    - Budget leg, on a 1-commit budget: exactly one commits, and two answer 503 `writer_unarchived_budget_exceeded`. The sequence is `C0+1`.
+    - Unknown leg: the position is marked unknown while they queue. None commits, all three answer 503 `writer_archive_position_unknown`, and the sequence is `C0`.
+  - `server::writer_fence_wiring_tests::disposable_writer_refuses_a_successor_generation` (new). `successor` on a disposable service refuses with a message naming the disposable writer. Afterwards, on the original handle:
+    - the fence still admits, so the position is still known;
+    - a `PUT` commits;
+    - a direct engine write past the cap is refused by the same meter (`UnarchivedBudgetExceeded`);
+    - the sequence is `C0+1`.
+  - `server::writer_fence::meter_tests::disposable_group_and_queued_writes_cannot_oversubscribe` (changed): it maps with `ApiError::from` instead of `engine_error`.
+  - `successor_shares_the_latched_fence` (plain fence) is unchanged, as a regression guard.
+- **Red** (`86b8b799` plus the tests, `server.rs` unchanged): `test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 3070 filtered out`.
+  - `disposable_router_answers_a_queued_meter_refusal_with_its_code`, `writer_fence_wiring_tests.rs:877`: `left: 500`, `right: 503`, body `{"error": {"code": "internal_error", ..}}`. The ungrouped budget leg ran first.
+    - The unknown leg's own red ran through `mutate.ps1` with the budget leg removed; the file was restored and its hash re-checked. It failed at `writer_fence_wiring_tests.rs:876` with `left: 500`, logging `{"event":"internal_error"}` three times, once per queued write.
+  - `disposable_group_and_queued_writes_cannot_oversubscribe`, `archive_meter_tests.rs:402`: `left: "internal_error"`, `right: "writer_unarchived_budget_exceeded"` (`ApiError { status: 500, code: "internal_error", .. }`).
+  - `disposable_writer_refuses_a_successor_generation`, `writer_fence_wiring_tests.rs:907`: `a disposable writer started a successor generation`.
+  - `successor_shares_the_latched_fence` passed, as a regression guard.
+- **Green.** The four tests pass 4 of 4.
+- **Mutations.** Selector: the three tests above plus `server::writer_fence_wiring_tests`, 23 tests. The batch script is `cr4-mutations.ps1`, driving `mutate.ps1`; every file was restored and its SHA-256 re-checked.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | Mcr1 | the new arm -> `error => internal(error),` (the fix reverted) | 21 passed, 2 failed | `cannot_oversubscribe`, `answers_a_queued_meter_refusal_with_its_code` |
+  | Mcr2 | `Some(refusal) => refusal.into(),` -> `Some(_) => crate::CommitRefusal::UnarchivedBudgetExceeded.into(),` (one fixed code) | 22 passed, 1 failed | `answers_a_queued_meter_refusal_with_its_code` (its unknown leg) |
+  | Mcr3 | `successor`: `if self.writer_fence.is_disposable() {` -> `if false {` | 22 passed, 1 failed | `refuses_a_successor_generation` |
+  | Mcr4 | `successor`: `if self.writer_fence.is_disposable() {` -> `if self.writer_fence.authority().is_some() {` (every authority fence) | 22 passed, 1 failed | `successor_shares_the_latched_fence` |
+
+- **Validation.**
+  - `cargo fmt --check` passes.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes.
+  - `cargo test --locked --features server --lib --no-fail-fast`: 3064 passed, 0 failed, 10 ignored (3062 plus the two new tests).
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; no public API was added.
+  - `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 222 passed, 0 failed, 5 ignored.
+  - `cargo test --locked --features "server compaction-test-hooks" --test server_compaction`: 9 passed. The compaction restart that calls `successor` is unchanged for a plain service.
 
 ## Change requests
 
@@ -378,6 +427,6 @@ Raised by this slice series for files outside its write scope. Each names its ow
   - Today a disposable writer cannot have that directory. `--archive-policy-file` together with `VLITE_ADMIN_DIR` is refused (`vlite-server.rs:687`), and `bind` refuses an enrolled attempt without a policy. The S2 interface freeze does not state this, though, so a later startup path could take the policy from the admin directory's runtime state instead.
   - Request: state in `dd009-s2-interface.md` that a `disposable-v1` start requires `--archive-policy-file` and refuses `VLITE_ADMIN_DIR` (`invalid_arguments`). Pin it with a CLI test next to the existing `--archive-policy-file` refusal.
   - S3 side: `disposable_router_refuses_every_data_class_before_its_baseline` (the routes of those subsystems are latched in any case), and the meter, which refuses any frame they would commit.
-- **CR-S3-4 (integrator: `src/server.rs`). Engine refusals and the compaction successor.**
+- **CR-S3-4 (integrator: `src/server.rs`). Engine refusals and the compaction successor. Done in S3 at the coordinator's direction (2026-12-02), at these two `server.rs` sites only; part 2 refuses and does not reinstall the meter. See the CR-S3-4 section above.**
   1. `impl From<Error> for ApiError`: before the final `error => internal(error)` arm, map `crate::commit_refusal(&error)` to `ApiError::from(refusal)`, exactly as `writer_fence::admission::engine_error` does. Without it, a frame the meter refuses after its request was admitted answers 500 `internal` instead of its 503 (`writer_unarchived_budget_exceeded`, `writer_archive_position_unknown`, or `writer_authority_unavailable` for `WriterClosed`). That is the queued or grouped race the meter exists for. Nothing is appended either way. Test to add with the change: a router-level version of `disposable_group_and_queued_writes_cannot_oversubscribe` that asserts the 503 on the refused requests.
   2. `Service::successor` (`server.rs:674`) clones the fence onto a new database without the meter. A disposable writer cannot reach it today (managed compaction needs the admin directory, CR-S3-3). Still, the successor must refuse a disposable fence (`writer_fence.is_disposable()`) until compaction is designed for it; alternatively it can call `install_meter` on the new database and mark the archived position unknown. Test to add: `successor` of a disposable service refuses, or the successor's first frame is metered.
