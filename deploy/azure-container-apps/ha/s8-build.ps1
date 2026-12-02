@@ -9,10 +9,10 @@ The harness proves where its vlite-server comes from itself, with no product cha
 - it copies exactly that binary into the external manifest directory, where tools.vliteServer
   pins its SHA-256, and writes the build receipt beside it (tools.vliteServerBuild);
 - the receipt records the command, the toolchain (rustc -V and cargo -V) and the hash.
-Variables that would change the build without appearing in the command are cleared for the
-build and the toolchain queries, and the receipt names them. Any failure refuses and nothing is
-retried: the worktree and target directory are removed, and so is a refused build's output (a
-removal failure also refuses).
+Variables that would change the build without appearing in the command are deleted (never just
+emptied) for the build and the toolchain queries, and the receipt names them. Any failure refuses
+and nothing is retried: the worktree and target directory are removed, and so is a refused build's
+output (a removal failure also refuses).
 #>
 
 $script:VLiteS8ToolBuildSchema = 'vlite.s8-tool-build/1'
@@ -45,10 +45,12 @@ function Test-VLiteS8BuildClearedName([string]$Name) {
 
 $script:VLiteS8BuildRunner = {
     param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
+    # [NullString]::Value deletes a variable on both editions: PowerShell 7 passes $null to a
+    # string parameter as "", which would leave the child an empty variable instead of none.
     $saved = @{}
     foreach ($name in $Unset) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-        [Environment]::SetEnvironmentVariable($name, $null)
+        [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
     }
     $ErrorActionPreference = 'Continue'
     Push-Location -LiteralPath $WorkingDirectory
@@ -57,7 +59,10 @@ $script:VLiteS8BuildRunner = {
         $code = $LASTEXITCODE
     } finally {
         Pop-Location
-        foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        foreach ($name in @($saved.Keys)) {
+            if ($null -eq $saved[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
+            else { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
     }
     @{ ExitCode = $code
         Stdout = (@($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ }) -join "`n")

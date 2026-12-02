@@ -1651,19 +1651,26 @@ try {
     Assert (-not $utf8.GetString($e1ReceiptBytes).Contains('e1-sentinel')) 'The receipt carries a cleared value'
     Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock }
     [IO.Directory]::Delete($e1OutDir, $true)
-    # The default runner clears the variables for the child process only, and runs it in the
-    # working directory (proven by a relative write: TEMP may be an 8.3 path on CI).
+    # The default runner deletes the variables for the child process only (an empty variable is
+    # still set, and cargo reads it), restores the parent's exactly (one that was absent stays
+    # absent), and runs the child in the working directory (proven by a relative write: TEMP may
+    # be an 8.3 path on CI).
     $shell = (Get-Process -Id $PID).Path
     $probeFile = Join-Path $toolOut 'e1-cwd-probe.txt'
+    $e1AbsentName = 'CARGO_PROFILE_E1_ABSENT'
+    Assert ($null -eq [Environment]::GetEnvironmentVariable($e1AbsentName)) "$e1AbsentName is set before the runner probe"
     $env:RUSTFLAGS = 'e1-sentinel-probe'
     try {
         $probe = & $script:VLiteS8BuildRunner $shell @('-NoProfile', '-NonInteractive', '-Command',
-            ("[IO.File]::WriteAllText([IO.Path]::GetFullPath('e1-cwd-probe.txt'), [string][Environment]::GetEnvironmentVariable('RUSTFLAGS') + '|'); " +
-            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS')
+            ("`$state = foreach (`$n in 'RUSTFLAGS', '$e1AbsentName') { if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -eq `$n }).Count) { 'set' } else { 'absent' } }; " +
+            "[IO.File]::WriteAllText([IO.Path]::GetFullPath('e1-cwd-probe.txt'), (`$state -join ',') + '|'); " +
+            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName)
         $restored = $env:RUSTFLAGS
+        $absentAfter = [Environment]::GetEnvironmentVariable($e1AbsentName)
     } finally { $env:RUSTFLAGS = $savedRustFlags }
+    $probeState = if ([IO.File]::Exists($probeFile)) { [IO.File]::ReadAllText($probeFile) } else { '<no probe file>' }
     Assert ($probe.ExitCode -eq 3 -and $probe.Stdout.Trim() -ceq 'probe-out' -and $probe.Stderr -match 'probe-error' -and $restored -ceq 'e1-sentinel-probe' -and
-        [IO.File]::Exists($probeFile) -and [IO.File]::ReadAllText($probeFile) -ceq '|') "The default runner did not clear the child's environment only: $(ConvertTo-VLiteS8Canonical $probe)"
+        $probeState -ceq 'absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
     [IO.File]::Delete($probeFile)
     # Every refusal: which commands ran, and what is left. A refused build keeps no output of its
     # own, never removes a directory it did not create, and keeps the first refusal's reason.
@@ -1736,24 +1743,37 @@ try {
     }
     # Tool mode: offline, from the manifest's runId and candidateSha, into the manifest directory.
     # With no build variable set (as on the operator machine), the receipt records [] and is admitted.
+    # CI's workflow env sets CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG (cleared names); a
+    # sentinel stands in for them everywhere. Each is deleted for the run, never emptied: PowerShell 7
+    # passes $null to a string parameter as "", and an empty variable is still a set variable.
     $script:E1Change = @{}
     $script:E1Calls.Clear()
-    $e1Saved = @{}
-    $e1Set = Get-VLiteS8BuildClearedEnvironment
-    foreach ($name in $e1Set) {
-        $e1Saved[$name] = [Environment]::GetEnvironmentVariable($name)
-        [Environment]::SetEnvironmentVariable($name, $null)
-    }
+    $e1Sentinel = 'CARGO_PROFILE_E1_SENTINEL'
+    $e1Saved = @{ $e1Sentinel = [Environment]::GetEnvironmentVariable($e1Sentinel) }
     try {
+        [Environment]::SetEnvironmentVariable($e1Sentinel, 'e1-sentinel')
+        $e1Set = Get-VLiteS8BuildClearedEnvironment
+        foreach ($name in $e1Set) {
+            if (-not $e1Saved.ContainsKey($name)) { $e1Saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+            [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
+        }
+        $e1Left = Get-VLiteS8BuildClearedEnvironment
         $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
-    } finally { foreach ($name in @($e1Saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $e1Saved[$name]) } }
+    } finally {
+        foreach ($name in @($e1Saved.Keys)) {
+            if ($null -eq $e1Saved[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
+            else { [Environment]::SetEnvironmentVariable($name, $e1Saved[$name]) }
+        }
+    }
+    Assert ($e1Set -ccontains $e1Sentinel -and $e1Left.Count -eq 0) "Clearing the build variables left some set: [$($e1Left -join ',')] of [$($e1Set -join ',')]"
+    Assert ($null -eq [Environment]::GetEnvironmentVariable($e1Sentinel)) "$e1Sentinel was not restored to absent"
     Assert ($toolMode.status -ceq 'S8_TOOL_BUILT' -and $toolMode.azureCalls -eq 0 -and @($toolMode.reasons).Count -eq 0) "Tool mode refused: $($toolMode.reasons -join '; ')"
     Assert ((@(Format-VLiteS8Result $toolMode) -join "`n") -ceq ("S8_TOOL_BUILT`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[]`ntools=" +
         (ConvertTo-VLiteS8Canonical $toolMode.tools))) 'Tool mode output differs'
     Assert ($script:E1Calls[0].line -ceq "git -C $($script:VLiteS8Repo) worktree add --detach $($script:E1Calls[0].arguments[5]) $sha" -and
         $script:E1Calls[0].arguments[5].StartsWith("$toolBuildRoot\", [StringComparison]::Ordinal)) 'Tool mode did not build from the harness checkout in its build root'
     $toolReceipt = Read-VLiteS8RecordJson $toolOut $toolMode.tools.vliteServerBuild 'tools.vliteServerBuild'
-    Assert ($toolReceipt.environmentCleared -is [array] -and $toolReceipt.environmentCleared.Count -eq 0) 'No cleared variable was not recorded as []'
+    Assert ($toolReceipt.environmentCleared -is [array] -and $toolReceipt.environmentCleared.Count -eq 0) "No cleared variable was not recorded as []: recorded [$(@($toolReceipt.environmentCleared) -join ',')]"
     Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools }
     [IO.Directory]::Delete((Join-Path $toolOut "vlite-server-build-$sha"), $true)
     foreach ($case in @(@(@(1, 2), 'must be a JSON object'), @(@{ runId = $runId }, 'candidateSha must be a full lowercase Git SHA'))) {
