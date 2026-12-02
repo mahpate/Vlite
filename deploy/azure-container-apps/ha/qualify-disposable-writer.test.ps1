@@ -221,6 +221,27 @@ try {
     $intent = Add-VLiteS8LedgerIntent $plan $ledger $plan.resources[0].id 'op-1' ('f' * 64) $transport $persist
     Assert ($intent.result -ceq 'Planned' -and $ledger.Count -eq 1) 'Intent not recorded'
     Assert ((Get-Content -LiteralPath $journal).Length -gt 0) 'Intent not persisted'
+    $script:GuardCalls = [Collections.Generic.List[object]]::new()
+    $recordOnly = {
+        param($request)
+        $script:GuardCalls.Add($request)
+        return @{ status = 'Absent'; id = $request.id; settled = $true }
+    }
+    $baselineIntent = Copy-Doc $intent
+    $baselineIntent.result = 'Confirmed'
+    $baselineIntent.cleanupState = 'Dispatched'
+    $baselineIntent.baseline = $true
+    Refuses {
+        Invoke-VLiteS8Transport Transport $recordOnly @{ action = 'DeleteExact'; id = $baselineIntent.resourceId } $plan $baselineIntent
+    } 'delete is not a dispatched ledger-owned exact ID'
+    Assert ($script:GuardCalls.Count -eq 0) 'Baseline intent reached delete transport'
+    foreach ($id in @($rg, $managed, '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26',
+        '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/foreign/providers/Microsoft.App/jobs/foreign')) {
+        foreach ($operation in 'GetExact', 'DeleteExact') {
+            Refuses { Invoke-VLiteS8Transport Transport $recordOnly @{ action = $operation; id = $id } $plan $intent } 'exact resource ID required; group/broad operations refused'
+            Assert ($script:GuardCalls.Count -eq 0) "$operation reached transport for broad/foreign ID $id"
+        }
+    }
     Refuses { Add-VLiteS8LedgerIntent $plan $ledger $originals[0].id 'op-2' ('f' * 64) $transport } 'plan|original|owned'
     $intent.result = 'Unknown'
     $script:Remote[$intent.resourceId] = @{ status = 'Unknown'; id = $intent.resourceId; settled = $false }
@@ -282,6 +303,35 @@ try {
         Assert ($call.action -cin @('Inventory', 'GetExact', 'DeleteExact')) 'Broad operation dispatched'
         if ($call.action -ceq 'DeleteExact') { Assert ($call.id -ceq $plan.resources[0].id) 'Broad or foreign delete' }
     }
+    $dependentManifest = Copy-Doc $withContainer
+    $dependentManifest.infrastructure.grants[0].scope = $containerId
+    $dependentPlan = New-VLiteS8Plan $dependentManifest
+    $dependentLedger = [Collections.Generic.List[object]]::new()
+    $dependentCleanup = Copy-Doc $cleanup
+    $dependentCleanup.planSha256 = $dependentPlan.planSha256
+    $script:Inventory = Copy-Doc $cleanInventory
+    $script:Remote = @{}
+    $script:DependentCalls = [Collections.Generic.List[object]]::new()
+    $script:DependentInnerTransport = $transport
+    $dependentTransport = {
+        param($request)
+        $script:DependentCalls.Add($request)
+        & $script:DependentInnerTransport $request
+    }
+    foreach ($id in $accountId, $containerId) {
+        $parentIntent = Add-VLiteS8LedgerIntent $dependentPlan $dependentLedger $id ("dependent-" + $dependentLedger.Count) $hash $dependentTransport $persist
+        $script:Remote[$id] = @{ status = 'Present'; id = $id; settled = $true
+            operationId = $parentIntent.operationId; planSha256 = $dependentPlan.planSha256
+            bodySha256 = $hash; tags = Copy-Doc $parentIntent.tagsExpected }
+        $null = Resolve-VLiteS8Operation $dependentPlan $parentIntent $dependentTransport $persist
+    }
+    $grantId = $dependentPlan.grants[0].id
+    $script:Remote[$grantId] = @{ status = 'Present'; id = $grantId; settled = $true }
+    Refuses {
+        Remove-VLiteS8Run $dependentPlan $dependentLedger $baseline $dependentTransport $dependentCleanup $persist
+    } 'cleanup dependent not confirmed absent; parent retained'
+    Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'GetExact' -and $_.id -ceq $grantId }).Count -gt 0) 'Cleanup did not observe the present dependent grant'
+    Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'DeleteExact' -and $_.id -ceq $containerId }).Count -eq 0) 'Deleted parent container while dependent grant remained present'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
