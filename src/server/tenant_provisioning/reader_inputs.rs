@@ -989,13 +989,10 @@ fn require_enrollment(target: Option<&EnrollmentTarget>) -> Result<&EnrollmentTa
 }
 
 fn enrollment_unproven() -> ApiError {
-    // CR-S4-2: expose the core EnrollmentTarget validation as a pure,
-    // server-visible method over exact target bytes. Its current private
-    // validate(Path) performs filesystem I/O, which this resolver cannot do.
-    // Do not duplicate its semantic rules or treat deserialization as proof.
+    // Byte validation is not trusted receipt provenance or managed dispatch.
     conflict(
         "reader_enrollment_unproven",
-        "strict reader enrollment validation is not available to retained profile resolution",
+        "strict reader enrollment trusted dispatch is not available to retained profile resolution",
     )
 }
 
@@ -1411,6 +1408,9 @@ fn files(
                 "the strict enrollment target does not bind the exact reader archive target",
             ));
         }
+        target
+            .validate_bytes(&bytes)
+            .map_err(|_| profile_invalid("the strict reader enrollment target is invalid"))?;
         return Err(enrollment_unproven());
     }
 
@@ -2276,7 +2276,7 @@ mod tests {
     }
 
     #[test]
-    fn dd009_target_uses_core_schema_and_stays_closed_without_shared_validation() {
+    fn dd009_target_uses_core_schema_and_stays_closed_without_trusted_dispatch() {
         let original = strict_profile();
         for (field, value) in [
             ("schema", json!("vlite.reader-enrollment/0")),
@@ -2313,6 +2313,38 @@ mod tests {
             Case::new(&doc, &scaling()).run_dd009(),
             "reader_profile_invalid",
         );
+    }
+
+    #[test]
+    fn dd009_linkage_validation_is_not_receipt_authentication() {
+        for (field, invalid, forged) in [
+            ("claim_revision", json!("bad"), json!("2".repeat(32))),
+            ("startup_attempt_nonce", json!("bad"), json!("3".repeat(64))),
+            ("receipt_sha256", json!("bad"), json!("4".repeat(64))),
+            ("memory_binding_generation", json!(1_u64 << 53), json!(42)),
+        ] {
+            let mut doc = strict_profile();
+            doc["files"][0]["content"]["enrollment_target"][field] = invalid;
+            refused(
+                Case::new(&doc, &scaling()).run_dd009(),
+                "reader_profile_invalid",
+            );
+            doc["files"][0]["content"]["enrollment_target"][field] = forged;
+            let target: EnrollmentTarget =
+                serde_json::from_value(doc["files"][0]["content"]["enrollment_target"].clone())
+                    .unwrap();
+            target
+                .validate_bytes(&serde_json::to_vec(&doc["files"][2]["content"]).unwrap())
+                .unwrap();
+            refused(
+                Case::new(&doc, &scaling()).run_dd009(),
+                "reader_enrollment_unproven",
+            );
+            assert_eq!(
+                generate_dd009(&spec(1), Some(&target)).unwrap_err().code,
+                "reader_enrollment_unproven",
+            );
+        }
     }
 
     #[test]
