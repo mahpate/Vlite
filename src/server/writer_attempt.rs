@@ -9,6 +9,8 @@
 //! frozen identity and ordering contract" in the provisioning PRD.
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+use super::super::writer_authority::barrier::Site;
 use super::super::{
     authority::Claim,
     cloud_backup::{Target, lower_hex},
@@ -82,5 +84,19 @@ impl AttemptIdentity {
             );
         }
         Ok(())
+    }
+
+    /// DD-009 D-S8-1: where this attempt reaches a fault barrier, the barrier
+    /// event identity of the S2 interface (section 7): the tenant scope, the
+    /// startup nonce in hex and E, with the request id of a request-scoped
+    /// barrier.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(in crate::server) fn barrier_site(&self, request: Option<String>) -> Site {
+        Site {
+            tenant: self.scope_id.clone(),
+            attempt: self.attempt.hex(),
+            epoch: self.epoch,
+            request,
+        }
     }
 }
