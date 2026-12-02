@@ -83,7 +83,12 @@ impl EnrollmentTarget {
             },
             observed,
         )
-        .map_err(|_| refused("strict enrollment receipts are unproven"))?;
+        .map_err(|error| {
+            refused(&format!(
+                "strict enrollment receipts are unproven: {}",
+                error.code
+            ))
+        })?;
         let actual = verified.target();
         if self.schema != actual.schema
             || self.archive_target_sha256 != actual.archive_target_sha256

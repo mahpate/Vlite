@@ -175,6 +175,37 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ApiError> {
     mutex.lock().map_err(internal)
 }
 
+/// The cloud runtime and handle that `run_loop` polls for the fault
+/// harness's archive trigger after a wake (DD-009 S7 hook item 5): only a
+/// disposable writer attempt's runtime while a control is active.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+fn ha_archive_poll(
+    inner: &Inner,
+) -> Option<(
+    Arc<super::backup_policy::Runtime>,
+    super::backup_policy::Handle,
+)> {
+    if inner.stopped {
+        return None;
+    }
+    inner
+        .cloud
+        .as_ref()
+        .filter(|(runtime, _)| runtime.polls_ha_archive())
+        .cloned()
+}
+
+/// Ordinary builds poll no archive trigger.
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+fn ha_archive_poll(
+    _: &Inner,
+) -> Option<(
+    Arc<super::backup_policy::Runtime>,
+    super::backup_policy::Handle,
+)> {
+    None
+}
+
 impl Ops {
     pub(super) fn new(
         database: Weak<RwLock<Option<Database>>>,
@@ -273,6 +304,19 @@ impl Ops {
         self.inner.lock().is_ok_and(|inner| inner.active.is_some())
     }
 
+    /// Tests: whether the worker's lock is free (DD-009 S7 hook item 5 polls
+    /// outside it).
+    #[cfg(test)]
+    pub(super) fn lock_free(&self) -> bool {
+        self.inner.try_lock().is_ok()
+    }
+
+    /// Tests: whether the worker was stopped; false while its lock is held.
+    #[cfg(test)]
+    pub(super) fn stopped(&self) -> bool {
+        self.inner.try_lock().is_ok_and(|inner| inner.stopped)
+    }
+
     fn ensure_thread(self: &Arc<Self>, inner: &mut Inner) {
         let cloud = inner.cloud.as_ref().is_some_and(|(r, _)| r.enabled());
         if inner.stopped
@@ -316,7 +360,7 @@ impl Ops {
 
     fn run_loop(self: Arc<Self>) {
         loop {
-            let (auto, backup, cloud) = {
+            let (auto, backup, cloud, poll) = {
                 let Ok(mut inner) = self.inner.lock() else {
                     return;
                 };
@@ -341,7 +385,7 @@ impl Ops {
                         if backup {
                             inner.next_backup = Some(now + inner.backup.interval);
                         }
-                        break (auto, backup, cloud);
+                        break (auto, backup, cloud, None);
                     }
                     let next = [
                         inner.next_auto.filter(|_| inner.auto.enabled),
@@ -359,11 +403,22 @@ impl Ops {
                         Ok((guard, _)) => guard,
                         Err(_) => return,
                     };
+                    // DD-009 S7 hook item 5: the fault harness's archive
+                    // trigger is polled on every wake, nothing due or not,
+                    // once this lock is released.
+                    if let Some(poll) = ha_archive_poll(&inner) {
+                        break (false, false, None, Some(poll));
+                    }
                 }
             };
             // The cloud cycle runs on its own thread (uploads can be long).
             if let Some((runtime, handle)) = cloud {
                 runtime.start_claimed(handle);
+            }
+            // Outside the ops and database locks; a triggered archive cycle
+            // runs on its own thread, as a scheduled one does.
+            if let Some((runtime, handle)) = poll {
+                runtime.poll_ha_archive(&handle);
             }
             if auto {
                 self.scheduled_tick();

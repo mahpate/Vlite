@@ -1425,3 +1425,362 @@ const LEGACY_REPORT: &str = r#"{"ok":true,"result":{"decision":null,"deleted":[]
 const LEGACY_STATUS: &str = r#"{"ok":true,"result":{"decision":null,"deleted":{"count":0,"sample":[],"truncated":false},"failures":{"count":0,"sample":[],"truncated":false},"orphans_deleted":{"count":1,"sample":["ORPHAN"],"truncated":false},"resumed":{"count":0,"sample":[],"truncated":false},"skipped":{"count":0,"sample":[],"truncated":false},"swept":{"count":0,"sample":[],"truncated":false},"unreadable":{"count":0,"sample":[],"truncated":false}},"retention_enabled":false,"unix_ms":0}"#;
 const LEGACY_AUDIT: &[&str] =
     &[r#"{"deleted":0,"event":"cloud_backup_collected","ok":true,"unix_ms":0}"#];
+
+// ------------------------ DD-009 S7 hook item 5: the harness's archive poll
+
+/// The budget of the archive poll tests' writers.
+const POLL_BUDGET: Budget = Budget {
+    commits: 5,
+    bytes: 1 << 20,
+};
+
+/// A stand-in for the harness's control (`barrier::control`): a trigger the
+/// test fires, an optional scripted control error, and every consume it
+/// saw.
+#[derive(Default)]
+struct Trigger {
+    pending: AtomicBool,
+    error: Mutex<Option<String>>,
+    seen: Mutex<Vec<Consumed>>,
+    locks: Option<Locks>,
+}
+
+/// The service locks a probing stand-in checks at every consume, held
+/// weakly: the runtime that holds the stand-in is held by that service.
+struct Locks {
+    ops: Weak<ops::Ops>,
+    database: Weak<RwLock<Option<Database>>>,
+}
+
+impl Trigger {
+    /// A trigger that also checks `env`'s service locks at every consume.
+    fn probing(env: &Env) -> Self {
+        let service = &env.service;
+        Self {
+            locks: Some(Locks {
+                ops: Arc::downgrade(&service.ops),
+                database: Arc::downgrade(&service.database),
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn fire(&self) {
+        assert!(
+            !self.pending.swap(true, Ordering::SeqCst),
+            "already pending"
+        );
+    }
+
+    fn pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    fn fail(&self, error: Option<&str>) {
+        *self.error.lock().unwrap() = error.map(str::to_owned);
+    }
+
+    fn seen(&self) -> Vec<Consumed> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// One consume the stand-in saw: its site and, for a probing stand-in,
+/// whether the ops worker's lock and the database lock were free and
+/// whether the worker was already stopped.
+#[derive(Clone, Debug)]
+struct Consumed {
+    site: Site,
+    ops_free: bool,
+    database_free: bool,
+    stopped: bool,
+}
+
+impl ArchiveTrigger for Trigger {
+    fn consume(&self, site: &Site) -> Result<bool, String> {
+        let (ops_free, database_free, stopped) =
+            self.locks.as_ref().map_or((true, true, false), |locks| {
+                let ops = locks.ops.upgrade().expect("ops worker dropped");
+                let database = locks.database.upgrade().expect("database dropped");
+                let free = database.try_write().is_ok();
+                (ops.lock_free(), free, ops.stopped())
+            });
+        self.seen.lock().unwrap().push(Consumed {
+            site: site.clone(),
+            ops_free,
+            database_free,
+            stopped,
+        });
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(self.pending.swap(false, Ordering::SeqCst)),
+        }
+    }
+}
+
+/// The archive runtime S2d builds for `env`'s disposable writer
+/// (`Runtime::open_attempt`) under `root`, on `env`'s stores, with `trigger`
+/// standing in for the harness's control. It is seeded and configured as
+/// `configured_as` configures `env.runtime`, at the current time, so no
+/// scheduled snapshot or checkpoint is due for a minute.
+fn attempt_runtime(
+    env: &Env,
+    h: &Handle,
+    root: &FilePath,
+    nonce: u8,
+    trigger: Arc<Trigger>,
+) -> Arc<Runtime> {
+    let (meta, data) = (env.meta.clone(), env.data.clone());
+    let connector: Connector = Box::new(move |target: &Target| {
+        Ok(Sets::new(
+            meta.clone(),
+            data.clone(),
+            false,
+            target.prefix.clone(),
+        ))
+    });
+    let runtime = Runtime::open_attempt_with(
+        root.join("backup-state"),
+        &attempt_identity(nonce),
+        connector,
+    )
+    .unwrap()
+    .with_trigger(trigger);
+    assert_eq!(runtime.site, h.writer_fence.barrier_site(), "attempt site");
+    runtime.seed_installation(INSTALLATION_ID).unwrap();
+    runtime
+        .configure(
+            disposable_policy(POLL_BUDGET.commits, POLL_BUDGET.bytes),
+            h,
+            now(),
+        )
+        .unwrap();
+    Arc::new(runtime)
+}
+
+/// Waits for the archive cycle a poll started on its own thread.
+fn join_cycle(runtime: &Runtime) {
+    let cycle = runtime
+        .operation
+        .lock()
+        .unwrap()
+        .take()
+        .expect("no archive cycle was started");
+    cycle.join().unwrap();
+}
+
+/// DD-009 S7 hook item 5 (decision 22(d)): the poll consults the harness's
+/// trigger at the attempt's site and does nothing while none is pending. A
+/// pending trigger is consumed once and runs one real archive cycle on its
+/// own thread, as a scheduled archive runs, holding the run slot until it
+/// ends: before the first baseline, it publishes that baseline at C0 and
+/// the latch opens on its confirmed receipt. The next poll finds nothing.
+/// Without a control (or a stand-in), an attempt's runtime does not poll,
+/// and a legacy runtime never consults a trigger.
+#[test]
+fn disposable_archive_trigger_runs_one_real_archive_cycle() {
+    const RUN: &str = "s3-i5-trigger";
+    const AT: Barrier = Barrier::AfterFirstHeadBeforeReady;
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc1);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc1, trigger.clone());
+    let site = h.writer_fence.barrier_site().unwrap();
+    let first_head = h.writer_fence.first_head_site().unwrap();
+    let c0 = sequence(&env);
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(runtime.operation.lock().unwrap().is_none());
+    let parked = Armed::new(RUN, AT, &first_head);
+    trigger.fire();
+    assert!(runtime.poll_ha_archive(&h), "the trigger was not consumed");
+    assert!(!trigger.pending());
+    barrier::wait_arrival(RUN, AT, &first_head, BARRIER_WAIT).unwrap();
+    assert_eq!(code(runtime.try_busy().map(drop)), "cloud_backup_busy");
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(!h.writer_fence.ready());
+    barrier::release(RUN, AT, &first_head, BARRIER_WAIT).unwrap();
+    join_cycle(&runtime);
+    drop(parked);
+    let baseline = head(&store).unwrap();
+    assert_eq!(
+        (baseline.sequence, baseline.index_sha256.clone()),
+        (c0, None)
+    );
+    assert!(h.writer_fence.ready());
+    assert_eq!(runtime.view().unwrap()["status"]["archive"]["runs"], 1);
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(runtime.operation.lock().unwrap().is_none());
+    assert_eq!(head(&store), Some(baseline));
+    let seen = trigger.seen();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen.iter().all(|seen| seen.site == site), "{seen:?}");
+    assert!(runtime.polls_ha_archive());
+
+    let plain = Runtime::open_attempt_with(
+        root.path().join("plain"),
+        &attempt_identity(0xc1),
+        unconnected(),
+    )
+    .unwrap();
+    assert!(!plain.polls_ha_archive());
+    assert!(!Arc::new(plain).poll_ha_archive(&h));
+
+    let legacy_trigger = Arc::new(Trigger::default());
+    legacy_trigger.fire();
+    let legacy = Runtime::open_with(root.path().join("legacy"), unconnected())
+        .unwrap()
+        .with_trigger(legacy_trigger.clone());
+    let legacy = Arc::new(legacy);
+    assert!(!legacy.polls_ha_archive());
+    assert!(!legacy.poll_ha_archive(&h));
+    assert!(legacy_trigger.seen().is_empty());
+    assert!(legacy_trigger.pending());
+}
+
+/// Hook core item 5: the poll takes the runtime's active and busy guards
+/// before it consumes the trigger. While another operation holds the run
+/// slot, the trigger is not consulted and stays pending; a later poll
+/// consumes it and runs the cycle. Once the runtime shuts down, a trigger is
+/// never consumed.
+#[test]
+fn a_busy_or_closed_runtime_leaves_the_archive_trigger_pending() {
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc2);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc2, trigger.clone());
+    trigger.fire();
+    let busy = runtime.try_busy().unwrap();
+    assert!(!runtime.poll_ha_archive(&h), "consumed while busy");
+    assert!(trigger.pending());
+    assert!(trigger.seen().is_empty(), "consulted while busy");
+    drop(busy);
+    assert!(
+        runtime.poll_ha_archive(&h),
+        "a later poll did not consume it"
+    );
+    join_cycle(&runtime);
+    assert!(head(&store).is_some());
+    trigger.fire();
+    assert!(runtime.shutdown(std::time::Duration::from_secs(10)));
+    assert!(!runtime.poll_ha_archive(&h), "consumed after shutdown");
+    assert!(trigger.pending());
+    assert_eq!(trigger.seen().len(), 1);
+}
+
+/// Hook core item 5: a control error takes the archive's existing error
+/// path. It counts as a failed archive run, becomes the archive's last
+/// error with code `ha_control_failed`, and is logged as
+/// `cloud_backup_archive_failed`; the run slot is released. The same error
+/// on the next poll is not recorded again (a poisoned control fails every
+/// poll). A different error is, and so is the same one after a poll that
+/// succeeded.
+#[test]
+fn a_control_error_takes_the_archive_error_path_once() {
+    const POISONED: &str = "not_started: go gate is not open";
+    const MISMATCH: &str = "attempt_mismatch: site was not announced by this server";
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc3);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc3, trigger.clone());
+    let (_, _, _, since) = logs::buffer().snapshot();
+    let recorded = || {
+        let archive = runtime.view().unwrap()["status"]["archive"].clone();
+        let (entries, ..) = logs::buffer().snapshot();
+        let logged = entries
+            .iter()
+            .filter(|entry| entry.seq > since)
+            .filter(|entry| entry.fields["event"] == "cloud_backup_archive_failed")
+            .filter(|entry| entry.fields["code"] == "ha_control_failed")
+            .count();
+        (
+            archive["failures"].as_u64().unwrap_or(0),
+            logged,
+            archive["last_error"].clone(),
+        )
+    };
+    trigger.fail(Some(POISONED));
+    trigger.fire();
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, last) = recorded();
+    assert_eq!((failures, logged), (1, 1), "{last}");
+    assert_eq!(last["code"], "ha_control_failed");
+    assert_eq!(last["message"], POISONED);
+    drop(runtime.try_busy().expect("the run slot was kept"));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, _) = recorded();
+    assert_eq!(
+        (failures, logged),
+        (1, 1),
+        "the repeated error was recorded"
+    );
+    trigger.fail(Some(MISMATCH));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, last) = recorded();
+    assert_eq!((failures, logged), (2, 2));
+    assert_eq!(last["message"], MISMATCH);
+    trigger.fail(None);
+    assert!(runtime.poll_ha_archive(&h), "the pending trigger was lost");
+    join_cycle(&runtime);
+    assert!(head(&store).is_some());
+    trigger.fail(Some(MISMATCH));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, _) = recorded();
+    assert_eq!((failures, logged), (3, 3), "the error after a success");
+    assert_eq!(trigger.seen().len(), 5);
+}
+
+/// Hook core item 5 through the ops worker: with nothing scheduled due, the
+/// worker still polls the trigger on every wake (every 500 ms at most), at
+/// the attempt's site, with neither its own lock nor the database lock
+/// held. A fired trigger is consumed by the next poll, and the cycle it
+/// starts publishes the first baseline and opens the latch. Stopped while it
+/// waits, the worker polls no more: `Service::close` stops it before the
+/// archive runtime, so a late poll could start a cycle during shutdown.
+#[test]
+fn the_ops_worker_polls_the_archive_trigger_on_every_wake_outside_its_locks() {
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc4);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::probing(&env));
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc4, trigger.clone());
+    let site = h.writer_fence.barrier_site().unwrap();
+    env.service.ops.configure_cloud(runtime.clone(), h.clone());
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait("fewer than three idle polls", &|| trigger.seen().len() >= 3);
+    assert!(runtime.view().unwrap()["status"]["archive"].is_null());
+    assert!(head(&store).is_none() && !h.writer_fence.ready());
+    trigger.fire();
+    wait("the trigger never published the first baseline", &|| {
+        h.writer_fence.ready()
+    });
+    assert!(!trigger.pending());
+    assert!(head(&store).is_some());
+    let seen = trigger.seen();
+    assert!(
+        seen.iter()
+            .all(|seen| seen.site == site && seen.ops_free && seen.database_free),
+        "{seen:?}"
+    );
+    // One more idle poll, then stop the worker while it waits for the next.
+    let polls = trigger.seen().len();
+    wait("no idle poll after the cycle", &|| {
+        trigger.seen().len() > polls
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    env.service.ops.shutdown();
+    let seen = trigger.seen();
+    assert!(
+        seen.iter().all(|seen| !seen.stopped),
+        "a stopped worker polled: {seen:?}"
+    );
+    assert!(runtime.shutdown(std::time::Duration::from_secs(10)));
+}
