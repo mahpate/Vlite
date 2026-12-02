@@ -42,6 +42,8 @@ mod root;
 mod tests;
 mod witness;
 
+pub(in crate::server) mod reader;
+
 use root::Root;
 use witness::{AttemptRecord, Image, Intent, Quarantine, Receipt, Restored, Stage};
 
