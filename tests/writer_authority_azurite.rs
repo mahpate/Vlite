@@ -533,6 +533,27 @@ impl ArchiveWriter {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+
+    /// The local status once it counts at least `published` sets. The
+    /// runtime records a publication only after committing it and moving
+    /// the authority head to it, so the head can be seen first.
+    fn wait_published(&self, published: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(100);
+        loop {
+            let state = self.state();
+            if state["status"]["published"]
+                .as_u64()
+                .is_some_and(|count| count >= published)
+            {
+                return state;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "status.published did not reach {published}; last state.json: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
 }
 
 #[test]
@@ -588,8 +609,10 @@ fn startup_policy_publishes_initial_base_and_restart_uses_the_existing_runtime()
     );
     replacement.write(2);
     env.wait_head(base_sequence + 3, 2);
+    // The epoch-2 base moves the head before state.json counts it; exactly
+    // one, so an extra base still fails.
     assert_eq!(
-        env.state()["status"]["published"],
+        env.wait_published(2)["status"]["published"],
         2,
         "new epoch needs one scheduled base"
     );

@@ -276,6 +276,7 @@ impl Model {
                 chain_sha256: "e".repeat(64),
             }),
             claimed_unix_ms: Some(42),
+            writer_profile: None,
         };
         record.validate().unwrap();
         Self {

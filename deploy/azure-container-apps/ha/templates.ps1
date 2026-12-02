@@ -3,10 +3,13 @@
 # These builders perform no I/O. Config keys are PascalCase; runtime JSON keys
 # deliberately follow the Rust schemas. File paths are fixed projection contracts.
 # All app builders require the complete deployment Config validated below:
-# SubscriptionId, ResourceGroup, Location, DeploymentId, Environment, ShareName,
-# WriterStorageName, Image, WorkloadProfileName, SecretGeneration, EnableHa,
-# AllowUnqualifiedWriterStorage, GatewayMinReplicas, GatewayMaxReplicas,
+# SubscriptionId, ResourceGroup, Location, DeploymentId, Environment,
+# Image, WorkloadProfileName, SecretGeneration, EnableHa,
+# GatewayMinReplicas, GatewayMaxReplicas,
 # GatewayHttpConcurrency, SafetyMarginMs, WriterAudience, plus runtime inputs.
+# Legacy requires ShareName/WriterStorageName/AllowUnqualifiedWriterStorage.
+# WriterProfile disposable-v1 instead requires WriterImageRoot, AuthorityTarget
+# (exactly ArchiveTarget), WriterMaxUnarchivedCommits/WriterMaxUnarchivedBytes.
 # Per enabled role: <Role>Name/Cpu/Memory/IdentityId/StartupBudgetSeconds/
 # TerminationGracePeriodSeconds; backends also require <Role>StopBudgetMs.
 # EnableReaders adds ReaderAudience/MinReplicas/MaxReplicas/HttpConcurrency and
@@ -211,17 +214,76 @@ function Assert-VLiteHaResources {
     }
 }
 
+function Get-VLiteHaWriterProfile {
+    param([hashtable]$Config)
+    if ($Config.ContainsKey('WriterProfile')) {
+        if ($Config.WriterProfile -isnot [string] -or $Config.WriterProfile -cnotin @('legacy', 'disposable-v1')) {
+            throw 'Config.WriterProfile must be exactly legacy or disposable-v1.'
+        }
+        $profile = $Config.WriterProfile
+    } else { $profile = 'legacy' }
+    if ($profile -ceq 'legacy') {
+        foreach ($key in @('WriterImageRoot', 'AuthorityTarget', 'WriterMaxUnarchivedCommits', 'WriterMaxUnarchivedBytes')) {
+            if ($Config.ContainsKey($key)) { throw "Config.$key requires Config.WriterProfile disposable-v1." }
+        }
+    }
+    $profile
+}
+
+function Assert-VLiteHaDisposableWriter {
+    param([hashtable]$Config)
+    foreach ($key in $Config.Keys) {
+        if ($key -match 'Share|Binding|AzureFiles?|Nfs|AccountKey|SharedKey|StorageKey|AccessKey|SasToken|ConnectionString|MountOptions|DatabasePath|DbPath|DataPath|Files?Account|Files?Storage' -or
+            $key -in @('WriterStorageName', 'StorageName', 'StorageType', 'AllowUnqualifiedWriterStorage')) {
+            throw "Config.$key is prohibited for disposable-v1; Files, keys and legacy database paths cannot be ignored."
+        }
+    }
+    if ($Config['InitializeTenant'] -or $Config.ContainsKey('Dimensions') -or $Config.ContainsKey('CreateFormat')) {
+        throw 'Config.InitializeTenant is unsupported for disposable-v1; generic create-if-missing is prohibited.'
+    }
+    Assert-VLiteHaKeys $Config @('WriterImageRoot')
+    if ($Config.WriterImageRoot -isnot [string] -or
+        $Config.WriterImageRoot -cnotmatch '^/data/[A-Za-z0-9_-]+\z') {
+        throw 'Config.WriterImageRoot must be an explicit strict subdirectory of /data matching ^/data/[A-Za-z0-9_-]+$; /data itself and deeper paths are prohibited.'
+    }
+    foreach ($key in @('WriterMaxUnarchivedCommits', 'WriterMaxUnarchivedBytes')) {
+        Assert-VLiteHaInteger $Config $key 0 ([decimal][ulong]::MaxValue)
+    }
+    foreach ($key in @('ArchiveTarget', 'AuthorityTarget')) {
+        $target = $Config[$key]
+        if ($target -isnot [hashtable] -or $target.Count -ne $script:VLiteHaBlobTargetFields.Count) {
+            throw "Config.$key must contain exactly the managed-identity Blob target fields."
+        }
+        foreach ($field in $script:VLiteHaBlobTargetFields) {
+            if (@($target.Keys) -cnotcontains $field -or $target[$field] -isnot [string] -or
+                [string]::IsNullOrWhiteSpace($target[$field])) {
+                throw "Config.$key requires the exact nonempty Blob target field $field."
+            }
+        }
+        if ($target.auth -cne 'managed_identity') { throw "Config.$key must use managed_identity, never shared keys." }
+    }
+    Assert-VLiteHaConfigFields -Actual $Config.AuthorityTarget -Expected $Config.ArchiveTarget -Label 'Config.AuthorityTarget'
+    if ($Config.ContainsKey('StorageAccount') -and $Config.StorageAccount -cne $Config.ArchiveTarget.account) {
+        throw 'Config.ArchiveTarget must agree with the Blob StorageAccount.'
+    }
+}
+
 function Test-VLiteHaParameters {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
     Assert-VLiteHaFlag $Config 'EnableHa' -Required
-    Assert-VLiteHaFlag $Config 'AllowUnqualifiedWriterStorage' -Required
+    $disposable = (Get-VLiteHaWriterProfile $Config) -ceq 'disposable-v1'
+    if ($disposable) { Assert-VLiteHaDisposableWriter $Config }
+    else {
+        Assert-VLiteHaFlag $Config 'AllowUnqualifiedWriterStorage' -Required
+        Assert-VLiteHaKeys $Config @('ShareName', 'WriterStorageName')
+    }
     Assert-VLiteHaFlag $Config 'EnableReaders'
     Assert-VLiteHaFlag $Config 'InitializeTenant'
     Assert-VLiteHaKeys $Config @(
         'SubscriptionId', 'ResourceGroup', 'Location', 'DeploymentId', 'Environment',
-        'GatewayName', 'WriterName', 'ShareName', 'WriterStorageName', 'Image',
+        'GatewayName', 'WriterName', 'Image',
         'WorkloadProfileName', 'GatewayIdentityId', 'WriterIdentityId', 'WriterAudience'
     )
     if ($Config.Image -isnot [string] -or $Config.Image -cnotmatch '^[^\s@]+@sha256:[a-fA-F0-9]{64}$') {
@@ -251,12 +313,12 @@ function Test-VLiteHaParameters {
     if (@($appKeys | ForEach-Object { $Config[$_] } | Select-Object -Unique).Count -ne $appKeys.Count) {
         throw 'GatewayName, WriterName and enabled ReaderName must be distinct.'
     }
-    if ($Config.ShareName -isnot [string] -or $Config.ShareName.Length -lt 3 -or
-        $Config.ShareName.Length -gt 63 -or $Config.ShareName -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$') {
+    if (-not $disposable -and ($Config.ShareName -isnot [string] -or $Config.ShareName.Length -lt 3 -or
+        $Config.ShareName.Length -gt 63 -or $Config.ShareName -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$')) {
         throw 'Config.ShareName must be a new Azure Files share name (3..63 lowercase letters, digits and nonconsecutive hyphens).'
     }
-    if ($Config.WriterStorageName -isnot [string] -or
-        $Config.WriterStorageName -cnotmatch '^[a-z][a-z0-9-]{0,62}$') {
+    if (-not $disposable -and ($Config.WriterStorageName -isnot [string] -or
+        $Config.WriterStorageName -cnotmatch '^[a-z][a-z0-9-]{0,62}$')) {
         throw 'Config.WriterStorageName must explicitly name the HA environment Azure Files storage binding.'
     }
     if ($Config.WorkloadProfileName -cne 'Consumption') {
@@ -337,6 +399,9 @@ function Assert-VLiteHaConfigFields {
         } else {
             $typeMatches = if ($Expected[$key] -is [string]) { $value -is [string] }
                 elseif ($Expected[$key] -is [bool]) { $value -is [bool] }
+                elseif ($Expected[$key] -is [ulong]) {
+                    $value -is [long] -or $value -is [int] -or $value -is [ulong] -or $value -is [System.Numerics.BigInteger]
+                }
                 else { $value -is [long] -or $value -is [int] }
             if (-not $typeMatches -or $value -cne $Expected[$key]) {
                 throw "$Label.$key must match the validated Config value."
@@ -364,6 +429,8 @@ function New-VLiteHaWriterArchivePolicy {
     [CmdletBinding()]
     param([Parameter(Mandatory)][hashtable]$Config)
 
+    $disposable = (Get-VLiteHaWriterProfile $Config) -ceq 'disposable-v1'
+    if ($disposable) { Assert-VLiteHaDisposableWriter $Config }
     if ($Config.ArchiveTarget -isnot [hashtable]) { throw 'Config.ArchiveTarget must be an object.' }
     $values = $Config.Clone()
     foreach ($entry in @(
@@ -371,14 +438,20 @@ function New-VLiteHaWriterArchivePolicy {
         @('WriterBackupKeepSets', 3, 3, 1000),
         @('WriterBackupKeepDays', 30, 30, 3650),
         @('WriterBackupOrphanGraceHours', 24, 1, 720),
-        @('WriterBackupDrillEvery', 24, 0, 100),
+        @('WriterBackupDrillEvery', $(if ($disposable) { 0 } else { 24 }), 0, 100),
         @('WriterArchiveIntervalSecs', 300, 60, 86400)
     )) {
         if (-not $values.ContainsKey($entry[0])) { $values[$entry[0]] = $entry[1] }
         Assert-VLiteHaInteger $values $entry[0] $entry[2] $entry[3]
     }
     Assert-VLiteHaFlag $Config 'WriterBackupRetentionEnabled'
-    @{
+    if ($disposable -and $Config['WriterBackupRetentionEnabled']) {
+        throw "Config.WriterBackupRetentionEnabled is prohibited for disposable-v1: 'disposable_writer needs retention_enabled false'."
+    }
+    if ($disposable -and [long]$values.WriterBackupDrillEvery -ne 0) {
+        throw "Config.WriterBackupDrillEvery must be 0 for disposable-v1: 'disposable_writer needs drill_every 0'."
+    }
+    $policy = @{
         target = $Config.ArchiveTarget.Clone()
         enabled = $true
         interval_secs = [long]$values.WriterBackupIntervalSecs
@@ -389,6 +462,13 @@ function New-VLiteHaWriterArchivePolicy {
         drill_every = [long]$values.WriterBackupDrillEvery
         archive = @{ enabled = $true; interval_secs = [long]$values.WriterArchiveIntervalSecs }
     }
+    if ($disposable) {
+        $policy.disposable_writer = @{
+            max_unarchived_commits = [ulong]$Config.WriterMaxUnarchivedCommits
+            max_unarchived_bytes = [ulong]$Config.WriterMaxUnarchivedBytes
+        }
+    }
+    $policy
 }
 
 function New-VLiteHaAppTemplate {
@@ -398,6 +478,7 @@ function New-VLiteHaAppTemplate {
         [switch]$IsolatedReaderPins
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
+    $disposable = (Get-VLiteHaWriterProfile $Config) -ceq 'disposable-v1'
     if ($IsolatedReaderPins -and $Role -ne 'Reader') {
         throw 'IsolatedReaderPins is valid only for the Reader role.'
     }
@@ -431,6 +512,10 @@ function New-VLiteHaAppTemplate {
                 '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--durability', 'full',
                 '--authority-target-file', '/run/vlite/archive-target.json',
                 '--archive-policy-file', '/run/vlite/archive-policy.json')
+            if ($disposable) {
+                $arguments = @('--writer-profile', 'disposable-v1', '--writer-image-root', $Config.WriterImageRoot) +
+                    $arguments[1..($arguments.Count - 1)]
+            }
             if ($Config['InitializeTenant']) {
                 $arguments += @('--create-if-missing', [string]$Config.Dimensions, '--create-format', [string]$Config.CreateFormat)
             }
@@ -496,11 +581,16 @@ function New-VLiteHaAppTemplate {
     $volumes = @(@{ name = 'vlite-config'; storageType = 'Secret'; secrets = $projections })
     $mounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' })
     if ($Role -eq 'Writer') {
-        $volumes += @{
-            name = 'vlite-data'; storageType = 'AzureFile'; storageName = $Config.WriterStorageName
-            mountOptions = 'uid=10001,gid=10001,file_mode=0600,dir_mode=0700'
+        if ($disposable) {
+            $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
+            $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
+        } else {
+            $volumes += @{
+                name = 'vlite-data'; storageType = 'AzureFile'; storageName = $Config.WriterStorageName
+                mountOptions = 'uid=10001,gid=10001,file_mode=0600,dir_mode=0700'
+            }
+            $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
         }
-        $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
     } elseif ($Role -eq 'Reader') {
         $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
         $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
@@ -514,7 +604,7 @@ function New-VLiteHaAppTemplate {
             vliteHaDeployment = $Config.DeploymentId
             vliteHaRole = $Role.ToLowerInvariant()
             vliteHaProduction = 'false'
-            vliteHaStorage = 'unqualified-azure-files'
+            vliteHaStorage = $(if ($disposable) { 'unqualified-disposable-local' } else { 'unqualified-azure-files' })
         }
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = $identityAssignments }
         properties = @{

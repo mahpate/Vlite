@@ -53,6 +53,9 @@ struct RecordingAdapter {
     lose_proof_at: Option<usize>,
     /// `(now_ms, max_age_ms)` replacing the default `(NOW, 1_000)`.
     clock: Option<(u64, u64)>,
+    /// A read the fake store cannot produce (an empty ETag, or the expected
+    /// ETag with other content), returned by `authority` instead of reading.
+    authority_override: Option<Snapshot>,
 }
 
 impl RecordingAdapter {
@@ -171,6 +174,9 @@ impl OfflineAdapter for RecordingAdapter {
 
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
         self.check_target(target)?;
+        if let Some(snapshot) = &self.authority_override {
+            return Ok(snapshot.clone());
+        }
         self.store()
             .read()
             .map(Into::into)
@@ -266,6 +272,7 @@ impl World {
                 chain_sha256: "e".repeat(64),
             }),
             claimed_unix_ms: Some(42),
+            writer_profile: None,
         };
         initial.validate().unwrap();
         memory.set_raw(
@@ -298,6 +305,7 @@ impl World {
             safety_reads: 0,
             lose_proof_at: None,
             clock: None,
+            authority_override: None,
         }
     }
 
@@ -380,6 +388,51 @@ fn phase_two_journal_round_trip_preserves_cli_report_and_exact_transfer() {
         done
     );
     assert_eq!(world.count(), 1);
+}
+
+/// DD-009 CR-S5-1: phase two's T keeps the writer profile, because
+/// `candidate()` clones the observed record: the transfer cannot turn a
+/// managed target into a legacy one. Its receipt names the profile; a
+/// legacy receipt has no profile key, as before profiles.
+#[test]
+fn phase_two_transfer_keeps_the_writer_profile() {
+    for profile in [
+        None,
+        Some(crate::server::authority::WriterProfile::DisposableV1),
+    ] {
+        let mut world = World::new();
+        world.initial.writer_profile = profile;
+        world.memory.set_raw(
+            "authority/authority.json",
+            &serde_json::to_vec(&world.initial).unwrap(),
+        );
+        world.pending();
+        let before = world.driver().load(world.id()).unwrap();
+        let candidate = before.record.execution.unwrap().candidate.unwrap();
+        assert_eq!(candidate.writer_profile, profile);
+        let done = world.driver().dispatch(world.id(), OWNER, 5).unwrap();
+        assert_eq!(done.phase, OperationPhase::TransferPrepared);
+        let landed = AuthorityStore::new(world.memory.clone(), "authority/".into())
+            .read()
+            .unwrap()
+            .record;
+        assert_eq!((landed.epoch, landed.writer_profile), (2, profile));
+        let Some(TerminalOutcome::TransferPrepared { record, .. }) = &done.terminal else {
+            panic!("{done:?}");
+        };
+        assert_eq!(
+            record.writer_profile, profile,
+            "the receipt names the profile"
+        );
+        assert_eq!(
+            serde_json::to_value(record)
+                .unwrap()
+                .get("writer_profile")
+                .cloned(),
+            profile.map(|_| serde_json::json!("disposable-v1")),
+            "{profile:?}"
+        );
+    }
 }
 
 #[test]
@@ -1960,4 +2013,366 @@ fn phase_two_history_never_guesses_an_old_transfer() {
     let landed = store.read().unwrap();
     store.claim(&landed, NOW).unwrap();
     settled_as_history(&world, Ok(TransferHistory::Overtaken));
+}
+
+/// DD-009 S5 review CR-S5-3: an operation without an execution was never
+/// reserved, so it never dispatched. `history` settles both such records
+/// `NotDispatched`, read-only: the accepted one, and the one
+/// `cancel_accepted` writes. An execution-less record that is neither,
+/// exactly, is refused and never settled.
+#[test]
+fn phase_two_history_settles_an_operation_cancelled_before_any_reservation() {
+    let cancel = |world: &World| {
+        let generation = world.status().operation_generation.0;
+        let cancelled = world
+            .journal
+            .cancel_accepted(world.id(), "operator", generation)
+            .unwrap();
+        assert_eq!(cancelled.status.phase, OperationPhase::Cancelled);
+    };
+    for cancelled in [false, true] {
+        let world = World::new();
+        if cancelled {
+            cancel(&world);
+        }
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().history(world.id()),
+            Ok(TransferHistory::NotDispatched),
+            "cancelled: {cancelled}"
+        );
+        assert_eq!(objects(&world), before, "history wrote");
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    cancel(&world);
+    let name = world.journal.object_name(world.id()).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&world.memory.raw(&name).unwrap()).unwrap();
+    record["status"]["operation_generation"] = "3".into();
+    world
+        .memory
+        .set_raw(&name, &serde_json::to_vec(&record).unwrap());
+    let before = objects(&world);
+    assert_eq!(
+        world.driver().history(world.id()),
+        Err(Error::Journal(OperationError::Corrupt))
+    );
+    assert_eq!(objects(&world), before, "history wrote");
+    assert_eq!(world.count(), 0);
+}
+
+fn put_authority(world: &World, record: &Record) {
+    world.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(record).unwrap(),
+    );
+}
+
+fn retained_execution(world: &World) -> Execution {
+    let record = world.driver().load(world.id()).unwrap().record;
+    record.execution.unwrap()
+}
+
+#[test]
+fn phase_two_history_rejects_matching_revision_with_foreign_base() {
+    let world = World::new();
+    world.at(At::Reconciling);
+    let own = retained_execution(&world).candidate.unwrap();
+    assert!(own.base.is_some());
+    let mut other = own.clone();
+    other.base = None;
+    other.validate().unwrap();
+    assert_ne!(other, own);
+    assert_eq!(other.revision, own.revision);
+    put_authority(&world, &other);
+    let before = objects(&world);
+    assert_eq!(
+        world.driver().history(world.id()),
+        Ok(TransferHistory::Overtaken)
+    );
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Conflict)
+    );
+    assert_eq!(objects(&world), before, "history or reconcile wrote");
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+}
+
+#[test]
+fn phase_two_history_refuses_terminal_seal_suffix_corruption() {
+    let world = World::new();
+    world.at(At::TransferPrepared);
+    let name = world.journal.object_name(world.id()).unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&world.memory.raw(&name).unwrap()).unwrap();
+    let old = record["execution"]["terminal_digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(old.len(), 64);
+    let mut changed = old[..63].to_string();
+    changed.push(if old.ends_with('0') { '1' } else { '0' });
+    assert_ne!(changed, old);
+    assert_eq!(&changed[..63], &old[..63]);
+    record["execution"]["terminal_digest"] = changed.into();
+    world
+        .memory
+        .set_raw(&name, &serde_json::to_vec(&record).unwrap());
+    let before = objects(&world);
+    assert_eq!(
+        world.journal.status(world.id()),
+        Err(OperationError::Corrupt)
+    );
+    assert_eq!(
+        world.driver().history(world.id()),
+        Err(Error::Journal(OperationError::Corrupt))
+    );
+    assert_eq!(objects(&world), before, "status or history wrote");
+    assert_eq!(world.count(), 1);
+}
+
+#[test]
+fn phase_two_reconcile_rejects_candidate_under_the_expected_etag() {
+    let world = World::new();
+    world.at(At::Reconciling);
+    let execution = retained_execution(&world);
+    let mut driver = world.driver();
+    driver.adapter.authority_override = Some(Snapshot {
+        record: execution.candidate.unwrap(),
+        etag: execution.expected.unwrap().etag,
+    });
+    let before = objects(&world);
+    assert_eq!(
+        driver.reconcile(world.id(), OWNER),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(objects(&world), before, "reconcile wrote");
+    assert_eq!(world.count(), 1);
+    let status = world.status();
+    assert_eq!(status.phase, OperationPhase::Reconciling);
+    assert!(status.indeterminate);
+    assert!(status.terminal.is_none());
+}
+
+#[test]
+fn phase_two_history_settles_each_undispatched_execution_phase() {
+    for at in [
+        At::Reserved,
+        At::ReportReady,
+        At::Acknowledged,
+        At::TransferPending,
+    ] {
+        let world = World::new();
+        world.at(at);
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().history(world.id()),
+            Ok(TransferHistory::NotDispatched),
+            "{at:?}"
+        );
+        assert_eq!(objects(&world), before, "{at:?}: history wrote");
+        assert_eq!(world.count(), 0, "{at:?}: history dispatched");
+    }
+}
+
+/// One input of the transfer candidate's revision digest (`candidate`).
+#[derive(Clone, Copy, Debug)]
+enum DigestInput {
+    OperationId,
+    Reservation,
+    ExpectedEtag,
+    ReportId,
+}
+
+/// DD-009 S5 review CR-S5-4: a T whose candidate differs from this
+/// operation's in exactly one digest input writes the same record except
+/// for the revision. Neither `history` nor the settling `reconcile` may
+/// attribute it to this operation: it is `Overtaken` and a `Conflict`, and
+/// nothing is written. The variant comes from the production `candidate`,
+/// so a digest that dropped the input would make it this operation's own.
+fn landed_only_from_the_exact_candidate(input: DigestInput) {
+    let world = World::new();
+    world.at(At::Reconciling);
+    let mut operation = world.driver().load(world.id()).unwrap().record.intent;
+    let mut execution = retained_execution(&world);
+    let own = execution.candidate.clone().unwrap();
+    match input {
+        DigestInput::OperationId => operation.operation_id = "f".repeat(64),
+        DigestInput::Reservation => execution.reservation.owner = "attempt-b".into(),
+        DigestInput::ExpectedEtag => execution.expected.as_mut().unwrap().etag = "\"999\"".into(),
+        DigestInput::ReportId => execution.report.as_mut().unwrap().report_id = "f".repeat(64),
+    }
+    let variant = candidate(&operation, &execution).unwrap();
+    let mut same = variant.clone();
+    same.revision.clone_from(&own.revision);
+    assert_eq!(same, own, "{input:?}: only the revision may differ");
+    put_authority(&world, &variant);
+    let before = objects(&world);
+    assert_eq!(
+        world.driver().history(world.id()),
+        Ok(TransferHistory::Overtaken),
+        "{input:?}"
+    );
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Conflict),
+        "{input:?}"
+    );
+    assert_eq!(
+        objects(&world),
+        before,
+        "{input:?}: history or reconcile wrote"
+    );
+    assert_eq!(world.count(), 1, "{input:?}");
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+}
+
+#[test]
+fn phase_two_landed_needs_this_operation_id() {
+    landed_only_from_the_exact_candidate(DigestInput::OperationId);
+}
+
+#[test]
+fn phase_two_landed_needs_this_reservation() {
+    landed_only_from_the_exact_candidate(DigestInput::Reservation);
+}
+
+#[test]
+fn phase_two_landed_needs_this_expected_etag() {
+    landed_only_from_the_exact_candidate(DigestInput::ExpectedEtag);
+}
+
+#[test]
+fn phase_two_landed_needs_this_report_id() {
+    landed_only_from_the_exact_candidate(DigestInput::ReportId);
+}
+
+type HistoryChange = fn(&World, &mut RecordingAdapter);
+
+/// A refusal row: its name, a change before the reservation, a change once
+/// the dispatch is uncertain, and the error `history` must return.
+type HistoryRefusal = (&'static str, fn(&World), HistoryChange, Error);
+
+/// What `history` refuses rather than settle, and with which error.
+fn history_refusals() -> [HistoryRefusal; 9] {
+    fn none(_: &World) {}
+    fn foreign(world: &World, change: fn(&mut Record)) {
+        let mut record = world.initial.clone();
+        change(&mut record);
+        record.validate().unwrap();
+        put_authority(world, &record);
+    }
+    [
+        (
+            "foreign installation",
+            none,
+            |w, _| foreign(w, |r| r.installation_id = "installation-b".into()),
+            Error::Binding,
+        ),
+        (
+            "foreign scope",
+            none,
+            |w, _| foreign(w, |r| r.scope_id = "scope-b".into()),
+            Error::Binding,
+        ),
+        (
+            "foreign lineage",
+            none,
+            |w, _| foreign(w, |r| r.lineage = "fedcba9876543210".into()),
+            Error::Binding,
+        ),
+        (
+            "empty ETag",
+            none,
+            |w, adapter| {
+                adapter.authority_override = Some(Snapshot {
+                    record: retained_execution(w).candidate.unwrap(),
+                    etag: String::new(),
+                })
+            },
+            Error::Invalid,
+        ),
+        (
+            "the expected ETag with other content",
+            none,
+            |w, adapter| {
+                let execution = retained_execution(w);
+                adapter.authority_override = Some(Snapshot {
+                    record: execution.candidate.unwrap(),
+                    etag: execution.expected.unwrap().etag,
+                })
+            },
+            Error::Invalid,
+        ),
+        (
+            "a lower epoch",
+            // E is 2 here, so the epoch-1 record is valid and lower.
+            |w| {
+                let mut later = w.initial.clone();
+                later.epoch = 2;
+                later.head.as_mut().unwrap().epoch = 2;
+                later.validate().unwrap();
+                put_authority(w, &later);
+            },
+            |w, _| put_authority(w, &w.initial),
+            Error::Invalid,
+        ),
+        (
+            "an unparseable journal",
+            none,
+            |w, _| {
+                let name = w.journal.object_name(w.id()).unwrap();
+                w.memory.set_raw(&name, b"{");
+            },
+            Error::Journal(OperationError::Corrupt),
+        ),
+        (
+            "a journal candidate rewritten to the authority's record",
+            none,
+            |w, _| {
+                let mut record = retained_execution(w).candidate.unwrap();
+                record.revision = "f".repeat(32);
+                put_authority(w, &record);
+                let name = w.journal.object_name(w.id()).unwrap();
+                let mut journal: serde_json::Value =
+                    serde_json::from_slice(&w.memory.raw(&name).unwrap()).unwrap();
+                journal["execution"]["candidate"]["revision"] = "f".repeat(32).into();
+                w.memory
+                    .set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+            },
+            Error::Journal(OperationError::Corrupt),
+        ),
+        (
+            "an authority read error",
+            none,
+            // Skip one read: the snapshot below reads every object first.
+            |w, _| {
+                w.memory
+                    .fault(Op::Get, "authority/authority.json", Fault::Before, 1, 1)
+            },
+            Error::Indeterminate,
+        ),
+    ]
+}
+
+/// DD-009 S5 review CR-S5-4: each row starts from an uncertain dispatch
+/// (`Reconciling`, one CAS that did not land), changes one thing, and
+/// `history` refuses with the exact error. It writes nothing and makes no
+/// other CAS.
+#[test]
+fn phase_two_history_refuses_what_it_cannot_attribute() {
+    for (name, before_reserve, change, error) in history_refusals() {
+        let world = World::new();
+        before_reserve(&world);
+        world.at(At::Reconciling);
+        let mut driver = world.driver();
+        change(&world, &mut driver.adapter);
+        let before = objects(&world);
+        assert_eq!(driver.history(world.id()), Err(error), "{name}");
+        assert_eq!(objects(&world), before, "{name}: history wrote");
+        assert_eq!(world.count(), 1, "{name}");
+    }
 }

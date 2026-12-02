@@ -6,6 +6,26 @@
 - **Write scope.** `src/server/failover.rs`, `failover_operations.rs`, `failover_phase_two.rs`, `failover_phase_two_tests.rs`, `auto_failover.rs`, `tenant_provisioning/guard.rs`, the new `failover_lifecycle.rs` and `failover_lifecycle_tests.rs`, and this file. No integrator, S2, S3, reader or production-constructor file is edited.
 - **Method.** Each test is written first and run against the code before its fix. Where a test needs an API that did not exist, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the fix, at least one mutation that reverts each guard is applied with `mutate.ps1` (one exact, unique text replacement; the file is restored and its SHA-256 re-checked), and the failing tests are listed. Cargo decides what to rebuild from file modification times, so every swap of a scaffold, mutation or restore writes the file anew (`WriteAllBytes`, a fresh mtime). In one coordinator run a `Copy-Item` restore kept the older mtime and cargo reused the scaffold build; that run was discarded and repeated.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib -j 6 --no-fail-fast -- server::failover server::auto_failover server::tenant_provisioning::guard`. Baseline at `dd61a55e`: 162 passed, 0 failed (2980 lib tests in total).
+- **Slices** (branch `mahpate-ha-s5-prefix`, in order; each section below is one slice):
+
+  | Commit | Slice |
+  |---|---|
+  | `4c205916` | G3/T4 |
+  | `56c19c9a` | G5/T5 |
+  | `f61e382f` | G2/T3 |
+  | `61f2c6ab` | G1/T1, the shortcut part, with CR-S5-1 and CR-S5-2 |
+  | `131bd743` | G2 test hardening (MX1, MX5) |
+  | `f16d22b4` | G4/T7 |
+  | `9a3d1cbb` | The coordinator (`failover_lifecycle.rs`) for steps 1-6, with CR-S5-L1 to L6 |
+  | `b826b422` | Review CR-S5-3 and CR-S5-4, and the F3 note |
+  | `7698df86` | The G9 route-rollback row |
+  | `62b75fbe` | Review CR-S5-5 to CR-S5-7 |
+  | `cb3caa4e` | Decision 17: CR-S5-1 (1/2), the authority-record marker |
+  | `9677e133` | Decision 17: CR-S5-1 (2/2), the production classifier |
+  | `c7b12138` | Decision 17: CR-S5-L3, the `Journal.fence` wording |
+  | (this commit) | Decision 23 design note (no code) |
+
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`) and `6808e377` (`a26961bd`). Merge of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`). None of them changed a file in this write scope.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -427,7 +447,7 @@
 
 - **Finding (gap report G4).** F2 makes `reconcile` re-read the reservation claim first, so a superseded operation gets `Stale` before its authority is read. That is right for current permission, but it left no way to settle what the old operation's T did. The frozen contract requires one: "An old operation whose authority CAS won before step 3 is ordered before the new reservation and is reconciled, never erased."
 - **Decision.** A read-only `Driver::history(id) -> Result<TransferHistory, Error>`. It checks no claim, owner or proof and writes nothing, so it still answers for a superseded operation. It returns the new `TransferHistory`, never a `Status`, so nothing it returns is a dispatch, start or admission ticket, and `reconcile` is unchanged (still `Stale` for superseded work). The classification:
-  - `NotDispatched`: the journal never reached `Reconciling` (`Accepted`, `Reserved`, `ReportReady`, `Acknowledged`, `TransferPending`, `Cancelled`). Dispatch persists `Reconciling` before its CAS, so this operation never issued T.
+  - `NotDispatched`: the journal never reached `Reconciling` (`Accepted`, `Reserved`, `ReportReady`, `Acknowledged`, `TransferPending`, `Cancelled`). Dispatch persists `Reconciling` before its CAS, so this operation never issued T. (As first written, the patch below kept this promise only for a `Cancelled` record that has an execution. Review CR-S5-3 below extends it to a cancel before any reservation.)
   - `Landed`: a sealed `TransferPrepared` receipt, or, in `Reconciling`, the authority record equals this operation's exact candidate under an ETag other than the expected one. The candidate's revision digests the operation, reservation, expected ETag and report, so no other operation writes that record.
   - `Lost`: in `Reconciling`, the authority is still at E, but not under the expected ETag. The CAS's version is retired and E only rises, so T did not land and never can.
   - `Overtaken`: in `Reconciling`, the authority has moved past E without being the candidate (a later transfer, or a writer claim on top of this T). T can no longer land, but whether it landed first cannot be read from the current authority.
@@ -537,10 +557,10 @@
     - `Managed::check` reads the slot, then calls `Guards::check_owner_transfer` with the owner's exact target prefix, tenant, operation and full fence (G2). It only reads; nothing releases the guard.
     - Safety proofs, authority observations, the barrier and the CAS come from the inner adapter unchanged, so lifecycle ownership is never a safety proof (T14).
   - **Step 6's receipt (G6).** `Driver<Managed>::transferred(id)` reconciles read-only (it never dispatches) and checks the lifecycle owner again. It returns `TransferReceipt { operation_id, record, etag }` from the sealed `TransferPrepared` journal. The receipt is a T receipt only: it releases neither the slot nor the guard and records no lifecycle success. `after_transfer(id, &mut impl Suffix)` hands the receipt to the port for steps 7-10 (S2-S6) and returns the suffix's error unchanged. A retry reads the same receipt again; T never runs again. A superseded operation gets `Stale` (F2) from `transferred`, and `history` settles its T (G4).
-- **Agent decisions, made under the delegation (reversible; for the owner to confirm).**
+- **Agent decisions, made under the delegation (reversible; for the owner to confirm).** Coordinator decision 13, also under the delegation, confirmed all four. Its reasoning: `own` checks the slot before any write; a takeover needs `ActuatorStopped`; and every acting step rechecks the slot and `check_owner_transfer` at the journal's current fence, so a takeover cannot cause a second T.
   - **The phase-two owner is the lifecycle operation, not the actuator attempt.** The frozen contract's step 1 makes the journal fence the ownership token, so the fence tells attempts apart. An attempt that takes the operation over, with proof that the former one stopped, therefore continues the same phase-two journal: it seals the T that landed and reads its receipt. A retained fence is refused at every acting step. With the attempt as owner, which the first draft of this slice used, a takeover by any other attempt could neither seal nor cancel its predecessor's journal, and only the same attempt string could resume. That is a liveness defect with no safety benefit, because every acting step is already fenced. The status `attempt_id` of a managed failover therefore holds the lifecycle operation ID.
   - **A requested cancellation refuses new effects, never settling.** It refuses reserve, report, acknowledge, prepare, dispatch (both checks) and the suffix. It does not refuse the cancel itself, the reconcile seal of a T that landed, or reading the receipt. The slot holder, the fence and the guard are required either way. This is FR-006 ("reconcile exact outcomes"). A request can land between the dispatch's last check and its CAS, and T then lands anyway; refusing the seal would leave that exact outcome unrecordable. A request that lands after the dispatch is journaled but before its last check stops T. The ticket is then consumed exactly like a lost proof: the journal stays `Reconciling`, and `history` settles the operation once a newer reservation supersedes it.
-  - **Rollback, cancel and replay never go back past T (G9).** Steps 1-6 write no route. Cancel exists only before T: it seals the phase-two journal `Cancelled`, and the route and authority were never touched. After T nothing restores E. Phase two refuses cancel, replay and re-dispatch of a transferred operation. No authority API lowers E, and a CAS on the pre-transfer version loses. G9 (`079833ad`, landing with batch `24200a3b`) refuses a route write back to E once E+1 is published, with 409 `route_epoch_regression`, so a cancelled or failed lifecycle past T only moves forward (CR-S5-L4). A retry, including a takeover's, reads the same receipt. `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` pins the steps 1-6 part. A row that composes it with G9's route write follows once `24200a3b` reaches `mahpate-vlite-ha-continue`.
+  - **Rollback, cancel and replay never go back past T (G9).** Steps 1-6 write no route. Cancel exists only before T: it seals the phase-two journal `Cancelled`, and the route and authority were never touched. After T nothing restores E. Phase two refuses cancel, replay and re-dispatch of a transferred operation. No authority API lowers E, and a CAS on the pre-transfer version loses. G9 (`079833ad`, landing with batch `24200a3b`) refuses a route write back to E once E+1 is published, with 409 `route_epoch_regression`, so a cancelled or failed lifecycle past T only moves forward (CR-S5-L4). A retry, including a takeover's, reads the same receipt. `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` pins this, including G9's route refusal (see "G9 route-rollback row" below).
   - **Fault barriers (D-S8-1).** No `reach` call site is added. The `Barrier` enum in the pool-owned `writer_authority/barrier.rs` names writer points only: restore, claim, head, admission and archive. In the S8 image, T is dispatched by S7 through the real `prepare_transfer`, not by this offline driver, so a call site here would never be reached. The interleaving with S2's startup ordering (S2 interface section 9) is carried by the receipt instead. Step 7 must bind its single authority observation to the receipt's record (E+1, revision, frozen base), not to the receipt's version, which a later barrier may retire. If S8 needs to pause on the control-host side of T, that needs new variants in barrier.rs (CR-S5-L6).
 - **Patch (`src/server/failover_phase_two.rs`).**
 
@@ -760,7 +780,7 @@
   - `dd009_a_retained_fence_is_refused_after_a_takeover_and_back` (T3). A/1, then B/2, then A/3: A/1 and B/2 refuse `actuator_fence_stale` with nothing written. A/3 transfers, A/1 gets no receipt, and the guard stays held. Then B/4, with proof that A/3 stopped, gets the same receipt without a second T, and A/3 is refused.
   - `dd009_a_transfer_receipt_is_not_lifecycle_success` (T8, prefix part). Two variants: sealed, and unsealed because the reconcile lost a proof after the CAS landed. In each, a suffix fails twice and then succeeds. Each call returns the suffix's result with one CAS in total and the journal `TransferPrepared`. The guard, its version, the slot and the operation fence are unchanged. The three receipts are equal: E+1, base equal to the old head, no writer.
   - `dd009_a_requested_cancellation_still_settles_a_landed_transfer` (FR-006). A cancellation requested inside the holder's CAS: the dispatch still seals `TransferPrepared` and `transferred` returns the receipt. `after_transfer` refuses `lifecycle_cancellation_requested` without calling the suffix. T ran once, and the guard and its version are unchanged. Pin: a request inside the dispatch's journal write refuses the dispatch with no T, and the journal stays `Reconciling`.
-  - `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` (G9 composition, coordinator request). This is a pin and passes on the scaffold. After T, cancel (`Indeterminate`), replaying the reservation (`Conflict`), dispatching again (`Indeterminate`) and an `If-Match` authority write of the pre-transfer bytes on the pre-transfer version (`Conflict`) are all refused. Every object keeps its bytes and version, one CAS was made, and the journal stays `TransferPrepared`.
+  - `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` (G9 composition, coordinator request). This is a pin and passes on the scaffold. After T, cancel (`Indeterminate`), replaying the reservation (`Conflict`), dispatching again (`Indeterminate`) and an `If-Match` authority write of the pre-transfer bytes on the pre-transfer version (`Conflict`) are all refused. Every object keeps its bytes and version, one CAS was made, and the journal stays `TransferPrepared`. The route rows came later, with G9 (see "G9 route-rollback row" below).
   - `dd009_lifecycle_ownership_is_never_a_safety_proof` (T14, prefix part). This is a pin and passes on the scaffold. With the slot, the fence and the guard all the owner's, each of seven missing, partial or expired proofs refuses the report `MissingProof` with the journal still `Reserved`. A proof lost after the dispatch is journaled refuses before T, with no CAS and the authority unchanged. `ActuatorStopped::from_evidence` refuses `actuator_fence_unproven` for a stopped status, deleted execution, pod, identity or role, and a year elapsed, and another attempt cannot take over.
 - **Red (scaffold).** Run on the merged tree with the final test file: `test result: FAILED. 2 passed; 7 failed`. The passing tests are the two pins, T14 and the post-transfer rollback test. The failures:
   - T1: every slot case was admitted (`got None`) and step 1 wrote, and the moved guard was taken over (`got None`).
@@ -867,9 +887,186 @@
   - A retained fence calling `reconcile` on a sealed journal still gets the historical status, which is read-only and writes nothing; `transferred` adds the owner check before any receipt.
   - Nothing here releases the slot, completes the lifecycle or admits data. Those need the step 7-10 receipts (S2-S6, CR-S5-L4).
 
+## Review CR-S5-3 and CR-S5-4: `history` settles a cancel before any reservation, and attributes `Landed` only to the exact candidate
+
+- **Findings** (independent S5 review: pool `28db9a64`, report `a7844a7d`).
+  - **CR-S5-3** (F2, low; it failed closed). An operation cancelled before any reservation had no valid history. `cancel_accepted` (`failover_operations.rs`) writes a `Cancelled` record with no execution, and `validate_record` accepts it. But `history`'s no-execution branch admitted only `Accepted` and returned `Invalid` for it, although the G4 decision above lists `Cancelled` as `NotDispatched`.
+  - **CR-S5-4** (coverage). No test showed that each input of the candidate's revision digest is needed to attribute `Landed`, and `history`'s refusals were only partly pinned.
+  - **F3** (a doc note): see the end of this section.
+- **Decision.**
+  - An execution-less record settles `NotDispatched` when its status is exactly the accepted status (`initial_status`) or exactly the status `cancel_accepted` writes (`cancelled_status`). Any other execution-less record is `Invalid`; no other invalid state becomes `NotDispatched`.
+  - `load` already refuses any other execution-less record (`validate_record` admits exactly these two), so `history`'s own check is a second gate. It compares whole statuses rather than trusting the phase.
+- **Patch (`src/server/failover_phase_two.rs`).**
+
+  ```diff
+   use super::{
+  -    AcceptedOperation, OperationError, OperationJournal, OperationRecord, initial_status,
+  -    validate_record,
+  +    AcceptedOperation, OperationError, OperationJournal, OperationRecord, cancelled_status,
+  +    initial_status, validate_record,
+   };
+  @@ fn history(&mut self, id: &str) -> Result<TransferHistory, Error>
+           let current = self.load(id)?;
+           let Some(execution) = current.record.execution.as_ref() else {
+  -            return match current.record.status.phase {
+  -                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
+  -                _ => Err(Error::Invalid),
+  -            };
+  +            // Never reserved, so never dispatched: the accepted record, or
+  +            // the one `cancel_accepted` writes (review CR-S5-3). Exactly
+  +            // those two; any other execution-less record is not history.
+  +            let (status, intent) = (&current.record.status, &current.record.intent);
+  +            return if *status == initial_status(intent) || *status == cancelled_status(intent) {
+  +                Ok(TransferHistory::NotDispatched)
+  +            } else {
+  +                Err(Error::Invalid)
+  +            };
+           };
+  ```
+
+  The test fixture (`failover_phase_two_tests.rs`) gains one field. The fake store cannot return an empty ETag, or the expected ETag with other content, so those reads come from an override:
+
+  ```diff
+   struct RecordingAdapter {
+       ...
+       clock: Option<(u64, u64)>,
+  +    /// A read the fake store cannot produce (an empty ETag, or the expected
+  +    /// ETag with other content), returned by `authority` instead of reading.
+  +    authority_override: Option<Snapshot>,
+   }
+  @@ fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>
+           self.check_target(target)?;
+  +        if let Some(snapshot) = &self.authority_override {
+  +            return Ok(snapshot.clone());
+  +        }
+  ```
+
+  `World::adapter` sets it to `None`, so every other test reads the store as before.
+- **Tests (`failover_phase_two_tests.rs`).** New helpers: `put_authority` (writes an authority record under a new ETag) and `retained_execution` (the journaled execution).
+  - `phase_two_history_settles_an_operation_cancelled_before_any_reservation` (CR-S5-3). Accepted, and accepted then `cancel_accepted`: each settles `NotDispatched`, with every object's bytes and version unchanged and no CAS. A cancelled record whose status was rewritten (operation generation 3, no execution) is refused with `Journal(Corrupt)`, never settled.
+  - Digest independence (CR-S5-4), one test per input of the candidate's revision digest: `phase_two_landed_needs_this_operation_id`, `phase_two_landed_needs_this_reservation` (the owner changed), `phase_two_landed_needs_this_expected_etag` and `phase_two_landed_needs_this_report_id`. They share `landed_only_from_the_exact_candidate`:
+    - From an uncertain dispatch (`Reconciling`, one CAS that did not land), it builds the variant with the production `candidate()`, changing exactly that one input.
+    - It asserts the variant differs from this operation's candidate only in the revision, and writes it as the authority.
+    - `history` must return `Overtaken`, not `Landed`, and the settling `reconcile` must return `Conflict`, not seal. Nothing is written, there is still one CAS, and the journal stays `Reconciling`.
+    - Because both sides call the production `candidate`, a digest that dropped the input would make the variant this operation's own candidate.
+  - `phase_two_history_refuses_what_it_cannot_attribute` (CR-S5-4). Nine rows, each from an uncertain dispatch, each changing one thing; `history` must return the exact error, write nothing and make no other CAS:
+
+    | Row | Change | Expected |
+    |---|---|---|
+    | foreign installation | the authority is the initial record with another `installation_id` | `Binding` |
+    | foreign scope | the same with another `scope_id` | `Binding` |
+    | foreign lineage | the same with another `lineage` | `Binding` |
+    | empty ETag | the adapter reads this operation's candidate under an empty ETag (override) | `Invalid` |
+    | the expected ETag with other content | the adapter reads this operation's candidate under the expected ETag (override) | `Invalid` |
+    | a lower epoch | E is 2 (the authority is raised before the reservation), then the valid epoch-1 record is written back | `Invalid` |
+    | an unparseable journal | the journal object is `{` | `Journal(Corrupt)` |
+    | a journal candidate rewritten to the authority's record | the authority and the journal's candidate both get another revision | `Journal(Corrupt)` |
+    | an authority read error | the store fails the authority read with an unknown result | `Indeterminate` |
+
+    The binding rows use the expected epoch and the override rows use this operation's own candidate. That way, dropping any one check turns the refusal into a settlement (`Lost` or `Landed`) rather than into another error.
+  - Selector: `cargo test --locked --features server --lib -- phase_two_history_settles_an_operation_cancelled phase_two_landed_needs_this phase_two_history_refuses_what_it_cannot_attribute`.
+- **Red.**
+  - CR-S5-3, against the code before the patch: `test result: FAILED. 0 passed; 1 failed`, at `cancelled: true` with `left: Err(Invalid)`, `right: Ok(NotDispatched)`.
+  - The CR-S5-4 tests pin behaviour that already held, so they pass without the patch: M-R1 below restores the pre-patch branch, and only the CR-S5-3 test fails. Their failing-first evidence is the mutation table: each test or row fails against the mutation that removes its guard.
+- **Green.** On the merged tree (`f15523ea`, which is HA `24200a3b` merged into `9a3d1cbb`) plus this slice, the mutation selector passes 191 and fails 0 (3041 lib tests in total). On the same tree:
+  - `cargo fmt --check` passes;
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes;
+  - the full lib passes: 3031 passed, 0 failed, 10 ignored.
+
+  After the mutation batch, clippy's `type_complexity` required the refusal row's type to become the alias `HistoryRefusal`. That changes a signature only, not the test's behaviour.
+- **Mutations** (mutation selector, 191 tests). Every failure is the intended assertion; the row or input named in the panic is quoted.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | M-R1 | The pre-patch branch: `match current.record.status.phase { OperationPhase::Accepted => Ok(NotDispatched), _ => Err(Invalid) }` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: true`: `Err(Invalid)`, not `Ok(NotDispatched)`) |
+  | M-R2 | The accepted status dropped: `if *status == cancelled_status(intent) {` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: false`: `Err(Invalid)`) |
+  | M-R3 | The cancelled status dropped: `if *status == initial_status(intent) {` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: true`: `Err(Invalid)`) |
+  | M-R4 | Any other execution-less record settles: the `else` arm returns `Ok(TransferHistory::NotDispatched)` | 191 passed, 0 failed | **survived** (equivalent, see below) |
+  | M-R5 | Pair: M-R4, and `load` skips `validate_record` | 189 passed, 2 failed | CR-S5-3 test (the rewritten status: `Ok(NotDispatched)`); refusals ("a journal candidate rewritten to the authority's record": `Ok(Landed)`) |
+  | M-D1 | The digest drops the operation ID (`&operation.operation_id,` removed from `candidate`) | 190 passed, 1 failed | `phase_two_landed_needs_this_operation_id` (`Ok(Landed)`, not `Ok(Overtaken)`) |
+  | M-D2 | The digest drops the reservation (`&execution.reservation,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_reservation` (`Ok(Landed)`) |
+  | M-D3 | The digest drops the expected ETag (`&expected.etag,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_expected_etag` (`Ok(Landed)`) |
+  | M-D4 | The digest drops the report ID (`&report.report_id,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_report_id` (`Ok(Landed)`) |
+  | M-F1 | `history` drops the installation comparison | 190 passed, 1 failed | refusals ("foreign installation": `Ok(Lost)`, not `Err(Binding)`) |
+  | M-F2 | `history` drops the scope comparison | 190 passed, 1 failed | refusals ("foreign scope": `Ok(Lost)`) |
+  | M-F3 | `history` drops the lineage comparison | 190 passed, 1 failed | refusals ("foreign lineage": `Ok(Lost)`) |
+  | M-F4 | `history` drops the empty-ETag check | 190 passed, 1 failed | refusals ("empty ETag": `Ok(Landed)`, not `Err(Invalid)`) |
+  | M-F5 | `history` drops the same-ETag branch | 189 passed, 2 failed | refusals ("the expected ETag with other content": `Ok(Landed)`); `phase_two_history_never_guesses_an_old_transfer` (`Ok(Lost)`, not `Err(Indeterminate)`) |
+  | M-F6 | The same-ETag branch ignores the content: `return Err(Error::Indeterminate);` | 190 passed, 1 failed | refusals ("the expected ETag with other content": `Err(Indeterminate)`, not `Err(Invalid)`) |
+  | M-F7 | A lower epoch settles: `Less => Ok(TransferHistory::Lost)` | 190 passed, 1 failed | refusals ("a lower epoch": `Ok(Lost)`, not `Err(Invalid)`) |
+  | M-F8 | `load` skips `validate_record` | 189 passed, 2 failed | refusals ("a journal candidate rewritten to the authority's record": `Ok(Landed)`); CR-S5-3 test (the rewritten status: `Err(Invalid)`, not `Err(Journal(Corrupt))`) |
+  | M-F9 | A journal error settles: `let Ok(current) = self.load(id) else { return Ok(TransferHistory::NotDispatched); };` | 189 passed, 2 failed | refusals ("an unparseable journal": `Ok(NotDispatched)`); CR-S5-3 test (`Ok(NotDispatched)`) |
+  | M-F10 | An authority read error settles: `let Ok(observed) = .. else { return Ok(TransferHistory::Lost); };` | 190 passed, 1 failed | refusals ("an authority read error": `Ok(Lost)`, not `Err(Indeterminate)`) |
+
+  **M-R4 is equivalent.** `load` refuses every execution-less record except the exact accepted and cancelled ones, so `history`'s `else` arm cannot be reached through it; dropping either gate alone is unobservable. The pair M-R5 shows the two gates together are load-bearing. This mirrors M-L20, M-L21 and M-L36 above, which coordinator decision 13 accepted as equivalent on the same rationale: two redundant gates with the same code and no write, and a killed pair mutant.
+- **F3 (doc note): two ports are not read-only by type.**
+  - `OfflineAdapter::authority`, which `history` uses for its one authority read, takes `&mut self` on a trait that also has `retire_authority` and `compare_exchange`. Nothing in the type stops an implementation from writing during the read.
+  - G1's classifier, `TargetProfiles::profile`, takes `&self` but receives an `&AuthorityStore`, which can write (claim, barrier and CAS).
+  - Today only test code implements them:
+    - `RecordingAdapter::authority` reads the store once, or returns the override.
+    - `Managed::authority` forwards to its inner adapter.
+    - `NoManagedTargets` and the test classifiers return fixed answers without touching the store.
+
+    The tests check that `history` writes nothing: `objects` compares every object's bytes and version. A production adapter (CR-S5-L1) and classifier (CR-S5-1) must be read-only by construction, for example by holding only a read handle, and need the same write-nothing tests.
+- **What this does not do.** `history` still returns one operation's settlement from its own journal and the current authority. It does not combine journals, and it has no production caller.
+
+## G9 route-rollback row: after T, the route cannot return to E
+
+- **Request (coordinator).** G9 (`079833ad`, in HA `24200a3b`) refuses a route write that lowers a tenant's published epoch, with 409 `route_epoch_regression`. Rollback, cancel and replay must be designed around it, with a test that a post-transfer rollback attempt is refused and changes nothing. The design is in the coordinator section ("Rollback, cancel and replay never go back past T"); this row adds the route to the existing pin.
+- **Change (test only, `failover_lifecycle_tests.rs`).** `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` now also builds the control state in the same store (`control/state.json`), through `control_state::{Objects, Route, Snapshot}`, the `credentials::tests::issued` and `tenants::Store::for_test` fixtures, and `Route::dedicated_for_test`:
+  - Before step 1, the tenant's dedicated route is published at E (its lineage set to the authority's).
+  - After T, the route is published at E+1, as step 9 (S3, outside this prefix) will publish it. The "nothing changed" snapshot is taken after that.
+  - With the existing refusals, restoring the route at E is attempted twice:
+    - through the admin directory edit, `apply(.., &Edit::Directory, Some(&[route at E]), None)`;
+    - through any other control-state writer, `update(.., |s| s.with_directory([route at E]))`.
+
+    Each must fail with exactly `(409, "route_epoch_regression")`. Every object, the control state included, keeps its bytes and version, T ran once, and the journal stays `TransferPrepared`.
+
+  No production file changes. Selector: `cargo test --locked --features server --lib -- lifecycle_tests::dd009_a_post_transfer_rollback`. Validation on the merged tree plus this change: `cargo fmt --check` passes, clippy 1.100 (all targets, all features, `-D warnings`) passes, and the full lib passes 3031, fails 0, ignores 10.
+- **Red, and mutations of G9 itself.** The row passes on the merged tree. G9 lives in `control_state.rs`, outside this write scope, so its guard was reverted only transiently: the harness restored the file and checked its hash after each run, `git diff HEAD -- src/server/control_state.rs` was empty afterwards, and nothing in it is committed. Mutation selector, 191 tests:
+
+  | ID | Exact transient mutation of `control_state.rs` | Result | Failure |
+  |---|---|---|---|
+  | M-G9a | `check_route_epochs` returns at once: `if true { return Ok(()); }` | 190 passed, 1 failed | "directory edit": `(503, "control_state_invalid")`, not `(409, "route_epoch_regression")` |
+  | M-G9b | The CAS loop's check dropped: `current.check_route_epochs(self)?;` removed from `keep_route_epochs` | 190 passed, 1 failed | "update": `(503, "control_state_invalid")`, not 409 |
+  | M-G9c | No floor history: `epoch_floors` returns `std::iter::empty()` | 190 passed, 1 failed | "directory edit": `(503, "control_state_invalid")`, not 409 |
+  | M-G9d | The floor ignores the epoch: `route.epoch.is_some_and(\|epoch\| epoch >= self.epoch)` becomes `route.epoch.is_some()` in `RouteEpochFloor::allows` | 190 passed, 1 failed | "directory edit: a route rollback to E was published" |
+
+  M-G9d is the behavioural red: without the floor's epoch comparison, restoring the pre-transfer route is published. M-G9a to M-G9c show that G9 has a further layer. Its publication records the E+1 floor and the parser checks every route against the stored floors, so without the 409 check the rollback still fails, with 503 `control_state_invalid`. The row requires the exact 409 code, the code the dashboard is hinted for (coordinator decision 8), so each such mutant also fails.
+- **What this does not do.** No step 1-6 path writes a route, so the row models step 9's publication with a direct `update`. It does not exercise S3's admission, the route's receipt digest, or the T11 composed failover.
+
+## Review CR-S5-5 to CR-S5-7: G1 admission test gaps
+
+- **Finding.** The independent G1 mutation rerun (pool `3d196c56`; report `2f8b6803:reports/3d196c56f48f4e799e6efc419127cca0/d75d6f67992d40c485756da269f7c42c.md`) ran six new mutants at `24200a3b`. It killed M1, M3 and M6. Three non-equivalent mutants survived the full lib:
+  - M2: the supervisor skips `detector.reset()` only for a managed-profile hold.
+  - M4: `admit_shortcut` loses `.inspect_err(refused)`, so its refusals are no longer logged.
+  - M5: an unavailable answer is retried within one admission, and a second legacy answer admits.
+
+  Production stays as it is. These are test-only additions, and the mutants are the report's exact diffs.
+- **Tests.**
+  - `server::auto_failover::tests::dd009_a_managed_profile_hold_restarts_the_failure_count` (CR-S5-5). The `Switch` classifier, which a test changes between ticks, moves from the existing unavailable-profile test to the test module, so both tests share it. The test uses an enabled policy, threshold 2, and a fence that would confirm (`Fake::down`). It runs:
+    1. Legacy, the writer seen ready, then down: `Suspected(1)`.
+    2. Managed: `Held("failover_managed_target")`, with no store operation during the tick (`hook_nth(0)` stays armed).
+    3. Legacy again, the writer still down: `Suspected(1)`, no fence and no promotion, and the authority observation (record and ETag) unchanged.
+  - `server::failover::tests::dd009_each_admission_refusal_emits_one_warn_event` (CR-S5-6). The log buffer is process-wide, and other tests emit `failover_refused` with these codes in parallel. So the test reruns itself in a child process: `current_exe()` with `--exact <this test> --nocapture --test-threads=1` and the marker `VLITE_DD009_REFUSAL_LOG_CHILD`, the pattern `providers/tests.rs` already uses. The parent asserts the child exited successfully with "1 passed".
+
+    In the child, after setup, it takes the buffer cursor, then refuses a managed and an unavailable answer through `admit_shortcut`, each touching nothing. Among entries after the cursor with target `failover` and event `failover_refused`, it requires exactly `[("warn", "failover_managed_target"), ("warn", "failover_profile_unavailable")]`, in order.
+  - `server::failover::tests::dd009_admission_does_not_retry_an_unavailable_profile` (CR-S5-7). A classifier counts its calls and answers unavailable on the first, legacy afterwards. `admit_shortcut` returns `ProfileUnavailable` after exactly one call, touches no store, and the authority is unchanged.
+  - Selector: `cargo test --locked --features server --lib -- server::failover::tests::dd009 server::auto_failover::tests::dd009`.
+- **Green on base.** The three tests pass with production unchanged: the mutation selector passes 194 and fails 0. The child-process test was stable over five repeated runs of `server::failover server::auto_failover` (179 passed each time).
+- **Red against each mutant** (mutation selector, 194 tests):
+
+  | ID | Exact mutation (report diff) | Result | Failing test |
+  |---|---|---|---|
+  | M2 | `auto_failover.rs`, the admission hold: `if error != FailoverError::ManagedTarget { self.detector.reset(); }` | 193 passed, 1 failed | `dd009_a_managed_profile_hold_restarts_the_failure_count`: step 3 is `Promoted { old_epoch: 1, new_epoch: 2, .. }`, not `Suspected(1)` |
+  | M4 | `failover.rs`, `admit_shortcut`: `.inspect_err(refused)` removed | 193 passed, 1 failed | `dd009_each_admission_refusal_emits_one_warn_event`: the child finds `[]`, not the two warn events, so the parent's child-success assertion fails |
+  | M5 | `failover.rs`, `admit_shortcut`: `Err(ProfileUnavailable) if matches!(profiles.profile(store), Ok(Profile::Legacy)) => Ok(Admitted { store }),` before the unavailable arm | 193 passed, 1 failed | `dd009_admission_does_not_retry_an_unavailable_profile`: `None`, not `Some(ProfileUnavailable)` |
+
+- **Validation.** `cargo fmt --check` passes; clippy 1.100 (all targets, all features, `-D warnings`) passes; the full lib passes 3034, fails 0, ignores 10.
+
 ## Change requests for the integrator
 
-These need files outside this slice's write scope, so they are proposed rather than made. CR-S5-1 and CR-S5-2 came with the G1 slice. The coordinator slice's requests are numbered CR-S5-L1 to L6, apart from the coordinator's review CRs to this slice, which continue from CR-S5-3.
+These need files outside this slice's write scope, so they are proposed rather than made. CR-S5-1 and CR-S5-2 came with the G1 slice. The coordinator slice's requests are numbered CR-S5-L1 to L6, apart from the coordinator's review CRs to this slice, which continue from CR-S5-3. Routing per the coordinator: CR-S5-L1 and CR-S5-L3 to L5 go to the owner, and CR-S5-L6 goes to the S7 hook-core review.
 
 - **CR-S5-1: production target-profile classifier.** Replace `failover::NoManagedTargets` in `failover_command` and `auto_command` with a positive classifier of DD-009 targets before any DD-009 creation is enabled: `Managed` for every target created under DD-009, `Legacy` only on positive evidence, `Err(ProfileUnavailable)` on any doubt. It runs once per manual command and once per supervisor tick, so it should be cheap or cache an immutable positive answer. Target guards must not be used: legacy shared-SMB managed tenants hold them too. The S2 interface freeze (`dd009-s2-interface.md`, section 2, OPEN shape) proposes the input: a create-only `{prefix}profile.json`, schema `vlite.writer-profile/1`. An absent record is `Legacy`; an unreadable, invalid or mismatched record is `ProfileUnavailable`; `disposable-v1` is `Managed`. That maps one-to-one onto `TargetProfiles`.
 - **CR-S5-2: runbook codes.** Add `failover_managed_target` and `failover_profile_unavailable` to the failover refusal codes in `docs/HA-ACA.md` (the list near "`failover_fence_unconfirmed`, mismatches with `failover_ack_mismatch`") and to the runbook-link list in `feature-aca-ha.prd.md` (EPIC-010 item 7). Both codes are unreachable until CR-S5-1 lands.
@@ -878,8 +1075,8 @@ These need files outside this slice's write scope, so they are proposed rather t
   - **Failures.** Any read or parse doubt returns `SlotUnavailable`, never `Ok(None)`.
   - **Production constructor.** A production `Managed` constructor (and the driver's) must map `authority_store_id` to the coordination `ObjectStore` and give the operations journal prefix.
   - **Codes.** When a production caller exists, add the refusal codes to the runbook: `lifecycle_slot_unavailable`, `lifecycle_slot_not_held`, `lifecycle_slot_foreign`, `lifecycle_target_mismatch` and `lifecycle_cancellation_requested`.
-  - **Owner confirmation.** Confirm or reverse two decisions recorded in the coordinator section above: the lifecycle operation is the phase-two owner, and a cancellation never blocks settling.
-- **CR-S5-L2: route-epoch monotonicity (G9, T12): addressed by the integrator.** G9 (`079833ad`, landing with batch `24200a3b`) keeps a route-epoch floor for each (tenant, lineage) through every control-state write. A route write that lowers a published epoch or drops its authority fails with 409 `route_epoch_regression` and changes nothing. Nothing more is requested; once `24200a3b` reaches `mahpate-vlite-ha-continue`, a route-rollback row composes it with `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing`.
+  - **Owner confirmation.** Confirm or reverse two decisions recorded in the coordinator section above: the lifecycle operation is the phase-two owner, and a cancellation never blocks settling. Coordinator decision 13 confirmed both under the delegation; the owner can still reverse them.
+- **CR-S5-L2: route-epoch monotonicity (G9, T12): addressed by the integrator.** G9 (`079833ad`, landed with batch `24200a3b`) keeps a route-epoch floor for each (tenant, lineage) through every control-state write. A route write that lowers a published epoch or drops its authority fails with 409 `route_epoch_regression` and changes nothing. Nothing more is requested. The "G9 route-rollback row" section composes it with `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing`.
 - **CR-S5-L3: wording of the journal fence.** `tenant_provisioning.rs:333` documents `Journal.fence` as "The resource-side fence generation". The frozen contract says the journal fence "fences journal mutations by compliant actuators only ... Neither is a storage fence" (gap report T14, low-severity wording boundary). Suggested text: "The journal fence generation (not a storage or resource-side fence): every change of owner raises it by exactly one ...".
 - **CR-S5-L4: completion and release only from step 7-10 receipts (G6, G10; T8 suffix part, T9-T13).** The integrator's `Suffix` must:
   - re-check its own preconditions before each effect: the slot, the fence, cancellation, and its claim against the receipt;
@@ -889,3 +1086,493 @@ These need files outside this slice's write scope, so they are proposed rather t
   - release the slot or report lifecycle success only once the startup claim (S2), the baseline and head, admission and route (S3), and reader replacement and quarantine (S4, S6) all have exact receipts. A `TransferReceipt` alone is never completion.
 - **CR-S5-L5: the other legacy mutation paths (G1).** Directory replacement and admin deletion (PRD section 3.3 item 7) must also refuse a managed target, or join its lifecycle, before any effect. This slice covers only the manual and automatic failover shortcuts.
 - **CR-S5-L6: control-host barriers around T (pool owner, `writer_authority/barrier.rs`).** If S8 must pause the control host's side of T, add `Barrier` variants such as `before-transfer-cas` and `after-transfer-before-seal`. Place their `reach_with` sites on the S7 path that dispatches the real `prepare_transfer`. Example interleavings: an old writer's head CAS against T, or a startup attempt against a second T. This slice adds none, because the offline phase-two driver is never S8's dispatch path.
+
+## Decision 17: the integrator CRs move to this slice
+
+- **Authority.** Coordinator decision 17, made under the user's delegation, moves CR-S5-1, CR-S5-L1, CR-S5-L3 and CR-S5-L5 to this slice. CR-S5-L4 waits for S2c. The write scope grows to the integrator files these CRs need, except the S2 session's files: `src/server.rs`, `src/bin/vlite-server.rs`, `writer_authority*` and the writer-image files. Changes those files need are sent to the coordinator as snippets.
+- **Base.** HA `6005c9df`, merged as `2332dd3e`.
+- **Approval (HA-COORD, 2026-12-02).** The coordinator approved the three designs below with these changes:
+  1. The classifier keeps the legacy codes: a missing record is `failover_authority_missing`, an invalid one is `failover_authority_invalid`, and only a store or read failure is `failover_profile_unavailable`.
+  2. CR-S5-1 ships as two commits. Commit 1 is the authority part only (S2 builds on it); commit 2 is the classifier.
+  3. The coordinator checks these tests:
+     - legacy bytes are golden;
+     - every transition keeps the marker (claim, advance_head, barrier, prepare_transfer and `candidate()`);
+     - an unknown profile is invalid;
+     - a test-local copy of the pre-change `Record` refuses a marked record;
+     - the classifier mutants Err→Legacy, DisposableV1→Legacy and a dropped `skip_serializing_if` are killed.
+  4. L5's new 409s are documented in OpenAPI and the API docs. No `src/dashboard` source changes, because the tour hashes depend on them.
+  5. L1 is approved, including `Slot.target: Option<TargetBinding>`. The binding record is create-only and stays after completion.
+  6. `docs/HA-ACA.md` is edited only after merging `origin/mahpate-ha-docs`.
+
+  The order is CR-S5-1 (two commits), then L5, L1 and L3.
+
+### CR-S5-1 design: the profile marker lives in the authority record
+
+The choice is option A, the coordinator's preferred option: evidence bound to the target's authority, so changing it takes an authority write.
+
+- **Marker.** `authority::Record` gains `writer_profile: Option<WriterProfile>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`. `WriterProfile` has one value, `disposable-v1`.
+  - Absent means legacy, so every existing record keeps its exact bytes.
+  - There is no explicit `"legacy"` value, and `null` is refused (`deserialize_with`), so legacy has exactly one encoding.
+  - An unknown value does not parse, so the whole record is `Invalid`.
+- **No API call adds or removes it.** `Record` is `deny_unknown_fields`, and every transition clones the record it is given: `claim`, `advance_head`, `barrier` (the same bytes), `prepare_transfer` and phase two's `candidate()`. Only creation builds a record, and creation is `Cond::Create`.
+  - A new `create_profiled(installation, scope, lineage, profile)` writes the marker at E=1.
+  - `create` keeps its signature and behaviour (legacy, now through `create_profiled` without a profile), because S2's `authority init` calls it.
+  - Changing the marker of an existing record therefore takes a raw store write, which is outside property P, like a raw authority rollback.
+- **Version skew fails closed.** A binary without the field refuses a marked record (`deny_unknown_fields`). An old control host reports `failover_authority_invalid`, and an old writer cannot claim.
+- **Classifier.** `failover::AuthorityProfiles` replaces the production `NoManagedTargets` in `failover_command` and `auto_command`.
+  - It makes exactly one `AuthorityStore::read` per manual command and per supervisor tick.
+  - No marker gives `Legacy`, and `disposable-v1` gives `Managed`.
+  - From that same read, a missing record gives `Missing` and an invalid one `Invalid` (an unknown profile included). Only a store or read failure gives `Unreadable`, refused as `failover_profile_unavailable`.
+  - It never writes, and it never reads a guard, because legacy shared-SMB managed tenants hold guards too.
+  - `NoManagedTargets` stays, for tests only.
+- **Legacy behaviour kept (approval change 1).** Every case refuses before any write, and the single read leaves no gap between the check and its use.
+  - A manual report or execute against a missing or invalid record refuses with its legacy code, `failover_authority_missing` or `failover_authority_invalid`. It emits the same single `failover_refused` event, which the report step used to emit.
+  - The supervisor tick keeps its legacy outcomes for a missing or invalid record: `Disabled`, `Held("policy_unavailable")` or `Held("authority_unavailable")`. It still emits no event, and it never acts on the record.
+- **Creation path.** `tenant_provisioning::establish_authority` creates the authority with the tenant's profile (see L5: the control-state marker is its source), and an existing record with another profile is refused `authority_identity_mismatch`, never rewritten. The profile is part of the target's identity, like the installation, scope and lineage that code already covers, so no new code reaches the dashboard.
+- **Why not `{prefix}profile.json` (S2 interface section 2).**
+  - Absent means legacy, so one unconditional delete of that file silently downgrades a managed target.
+  - A binary that predates the file ignores it.
+  - It is a second object, so its creation is not atomic with the authority's.
+- **Why not a schema tag** (for example a second `schema` string). It avoids touching the six `Record` literals, but it overloads the format version, and a copied `schema: SCHEMA` silently means legacy. A field makes every construction site choose a profile, and it follows G9's optional-field pattern.
+- **S2 change requests** (sent as snippets; S2 owns the files).
+  - **CR-S5-S2a.** A `disposable-v1` writer refuses, before its claim, an authority record without the `disposable-v1` marker, and a `legacy` writer refuses a marked record. Then every serving disposable attempt is on a target the classifier calls `Managed`.
+  - **CR-S5-S2b.** `authority init` gains `--writer-profile legacy|disposable-v1` (default `legacy`) and calls `create_profiled`; `authority show` prints `writer_profile`.
+- **CR-S4-1** (the S4 reader dispatch) can reuse `AuthorityProfiles`, or read `Record::writer_profile`, as is.
+
+### CR-S5-L5 design: a control-state twin of the marker
+
+- **Why a second marker.** No route names its authority store, so a control-state edit cannot read the authority marker. The control state gets its own: `Snapshot.writer_profiles`, a list of (tenant, profile), absent (and so byte-identical) until the first.
+- **One decision, two stores.** The managed create sets it inside its reservation CAS (`Snapshot::mark_writer_profile`: the tenant's slot reserved by a create, and the tenant unrouted). `establish_authority` then copies it into the authority record through `create_profiled`. So the one creation-time decision lands in both stores before the tenant is ever routable.
+- **Permanent.** Every control-state write carries the markers forward, like G9's floors. A write that changes one is refused.
+- **Legacy edits.** `Objects::apply` covers legacy directory replacement, revoke, suspend and resume, and admin re-import (so admin deletion). It treats a marked tenant like a reserved one, permanently: only a restriction may change it. Anything else is refused 409 `lifecycle_managed_tenant`, and nothing is written.
+- **Admin deletion before any effect.** On a server with tenant deployments configured, `DELETE /v1/admin/tenants/{id}` reads the control state and refuses a marked tenant with the same code before it touches the admin directory. On a server without that configuration, the local deletion still happens and only its publication is refused, as for reserved tenants today.
+
+### CR-S5-L1 design: the production lifecycle slot adapter
+
+- **Sources.** The control-state slot gives the holder, `cancellation_requested` and `Lifecycle.generation`. Nothing in the control state or a provisioning intent records a `TargetBinding` or a guard version. So a create-only target-binding record is added per operation in the operations store: `{tenant, operation_id, request_digest, lifecycle_generation, target, guard_bound}`.
+- **Writing the record.** `bind_target` writes it at DD-009 admission, right after the reservation. It checks that the slot is reserved by that operation with that request digest and generation, uncancelled. It binds the guard version it observes, refusing a guard another operation holds, first writer wins. The record is create-only, and nothing deletes it: it stays after the operation completes, as the record of what that reservation bound.
+- **Reading the slot.** The adapter requires the record's operation, request digest and generation to equal the slot's.
+- **Port change.** `Slot.target` becomes `Option<TargetBinding>`. A holder without a record (any non-DD-009 operation) is reported as itself, so another operation reads as `lifecycle_slot_foreign`, not as unavailable. A record that does not match its slot, and any read or parse error, give `SlotUnavailable`.
+- **Constructor and codes.** `ControlSlots::connect(&Source)` mirrors `Deployments::connect`. The five `lifecycle_*` codes go into the runbook.
+
+### CR-S5-1 commit 1: the authority-record marker
+
+- **Change.** In `authority.rs`:
+  - `WriterProfile` (one value, `disposable-v1`);
+  - `Record.writer_profile` with `#[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_profile")]`;
+  - `create_profiled(installation, scope, lineage, profile)`;
+  - `create` keeps its signature and behaviour, calling `create_profiled` without a profile.
+
+  The five test-only `Record` literals gain `writer_profile: None`: `failover_harness.rs`, `failover_phase_two_tests.rs`, `tenant_provisioning/tests.rs`, `tenant_provisioning/aca/evidence/tests.rs` and the test module of `tenant_provisioning/worker/readers.rs`. No production path writes a profile yet, so production behaviour is unchanged.
+- **Tests.** Selector: `cargo test --locked --features server --lib -- server::authority:: phase_two_transfer_keeps_the_writer_profile`.
+  - `authority::tests::a_profile_is_written_at_creation_and_every_transition_keeps_it`:
+    - `create_profiled` writes `"writer_profile":"disposable-v1"`;
+    - claim, advance_head, barrier, prepare_transfer, and the claim and head at E+1 all keep it, in both the returned observation and the stored record.
+  - `authority::tests::a_legacy_record_has_one_encoding`:
+    - a legacy record has no key and re-encodes byte for byte;
+    - `null`, `"legacy"`, `"disposable-v2"`, `"DisposableV1"` and `1` make the record `Invalid`;
+    - `"disposable-v1"` reads back.
+  - `authority::tests::legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record`:
+    - a golden legacy record parses and re-encodes to the same string;
+    - `PreChange`, a test-local copy of the pre-change `Record` (`deny_unknown_fields`), reads legacy bytes and refuses marked ones with ``unknown field `writer_profile` ``.
+  - `failover_phase_two::tests::phase_two_transfer_keeps_the_writer_profile`: `candidate()` and the landed T record keep the marker.
+- **Red.** The scaffold had the field and `create_profiled`, but `create_profiled` wrote no profile. Result: 2 failed, 2 passed; the passes are the two pins, the encoding test and the phase-two test.
+  - `a_profile_is_written_at_creation_and_every_transition_keeps_it` panicked at the `contains(r#""writer_profile":"disposable-v1""#)` assertion. The raw record had no key.
+  - `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record`: ``called `Result::unwrap_err()` on an `Ok` value: PreChange { … }``. The pre-change parser accepted the record that should have been marked.
+- **Green.** The selector above: 22 passed.
+- **Mutants.** Selector `server::authority server::failover`, 170 tests; all nine are killed.
+
+  | ID | Mutation | Failing tests |
+  |---|---|---|
+  | C1-M1 | drop `skip_serializing_if` | 111, including the golden and encoding tests: a legacy record then writes `null`, which every read refuses |
+  | C1-M1b | drop `skip_serializing_if` and `deserialize_with` (`#[serde(default)]`) | `a_legacy_record_has_one_encoding`, `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record` |
+  | C1-M2 | drop `deserialize_with` (`null` accepted) | `a_legacy_record_has_one_encoding` |
+  | C1-M3 | `create_profiled` writes `writer_profile: None` | `a_profile_is_written_at_creation_and_every_transition_keeps_it`, `legacy_bytes_are_golden_and_an_older_binary_refuses_a_marked_record` |
+  | C1-M4 | `claim` clears the marker | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M5 | `advance_head` clears it | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M6 | `barrier` rewrites the record without it | `a_profile_is_written_at_creation_and_every_transition_keeps_it`, `phase_two_transfer_keeps_the_writer_profile` |
+  | C1-M7 | `prepare_transfer` clears it | `a_profile_is_written_at_creation_and_every_transition_keeps_it` |
+  | C1-M8 | phase two's `candidate()` clears it | `phase_two_transfer_keeps_the_writer_profile` |
+- **Validation.** `cargo fmt --check` passed. `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passed (the first run flagged `result_large_err` on a test closure, now fixed). The full lib (`cargo test --locked --features server --lib --no-fail-fast`): 3057 passed, 0 failed, 10 ignored.
+
+### CR-S5-1 commit 2: the production classifier
+
+- **Change.**
+  - `failover.rs`:
+    - `AuthorityProfiles::profile` makes one `AuthorityStore::read` of the target and writes nothing. That read parses and validates the record. It answers:
+      - no marker: `Legacy`; `disposable-v1`: `Managed`;
+      - `AuthorityError::Missing`: `ProfileUnavailable::Missing`;
+      - `AuthorityError::Invalid` (unparseable, too large or failing validation, an unknown profile included): `ProfileUnavailable::Invalid`;
+      - any other error: `ProfileUnavailable::Unreadable`.
+    - `ProfileUnavailable` is an enum of those three. `admit_shortcut` maps them to `failover_profile_unavailable`, `failover_authority_missing` and `failover_authority_invalid`. It logs `failover_refused` only for a managed or unreadable target. For a missing or invalid record, `run` logs the one event `build_report` used to log, and the tick logs none, as before.
+    - `failover_command` passes `&AuthorityProfiles`. `NoManagedTargets` is now `#[cfg(test)]`, so wiring it back into either command fails the non-test build (C2-W1, C2-W2).
+    - The phase-two receipt DTO, `api::AuthorityRecord`, gains `writer_profile` with `#[serde(default, skip_serializing_if = "Option::is_none")]`, and `From<&Record>` copies it. A legacy receipt has no key, so its bytes are unchanged.
+  - `auto_failover.rs`:
+    - `auto_command` passes `Box::new(AuthorityProfiles)`.
+    - `Supervisor::tick` does not admit a missing or invalid record (`None`) and goes on to its policy check, which decides as before: `Disabled` or `Held("policy_unavailable")`. With the policy on, it resets the failure count and holds `authority_unavailable`, what its own authority read returned before. A managed or unreadable target holds as in G1. The tick reads nothing new.
+- **Behaviour changes** (both from the approved mapping; nothing else moves):
+  - A marked target is refused `failover_managed_target` before any effect (G1), now in production.
+  - A store or read failure on the authority record is `failover_profile_unavailable`. The manual commands used to answer `failover_authority_unavailable`. The tick used to hold `authority_unavailable` with the policy on and return `Disabled` with it off; it now holds `failover_profile_unavailable` either way, because admission comes before the policy read (G1's order).
+- **Why one classification read suffices.** The classifier's read is not the read a shortcut acts on (its report, probe, fence and transfer CAS read again). That is safe because a record's profile is fixed for its life:
+  - only `create_profiled` writes a profile, and creation is create-only;
+  - every authority transition keeps it (commit 1's tests, C1-M4 to C1-M8);
+  - no product code deletes `authority.json`: every non-test `ObjectStore::delete` call removes another object (reader pins, backup-set data, an invalid auto-failover policy).
+
+  So every record a shortcut later reads, fences on or swaps has the profile the classifier read. A raw store writer is outside property P: it could as well rewrite a marked record as unmarked.
+- **Tests.** Selector: `cargo test --locked --features server --lib -- dd009_ phase_two_transfer_keeps_the_writer_profile`.
+  - `failover::tests::dd009_authority_profiles_classify_from_one_read_of_the_record`. Nine rows:
+    - managed;
+    - managed after a transfer;
+    - legacy;
+    - legacy and serving;
+    - missing;
+    - unreadable (`Fault::Refuse`);
+    - an unknown read outcome (`Fault::Before`);
+    - invalid (`{}`);
+    - an unknown profile (`"disposable-v2"`).
+
+    Each row checks the answer, that the store saw exactly one call (`get`), and that the record's bytes are unchanged.
+  - `failover::tests::dd009_the_production_classifier_refuses_a_marked_target_before_any_effect`: report and execute against a marked, serving target refuse `failover_managed_target` with no put, and the record is unchanged. A legacy target still reports and transfers.
+  - `failover::tests::dd009_a_missing_or_invalid_record_keeps_its_legacy_codes` (differential): for a missing, an invalid and an unknown-profile record, report and execute give the same legacy code, with no write, through `AuthorityProfiles` as through the pre-change `NoManagedTargets`.
+  - `failover::tests::dd009_a_missing_or_invalid_record_keeps_its_one_manual_event`: both classifiers emit exactly `[warn failover_authority_missing, warn failover_authority_invalid]`. It runs in a child process (`VLITE_DD009_LEGACY_EVENT_CHILD`), because the log buffer is process-wide.
+  - `auto_failover::tests::dd009_the_production_classifier_holds_a_marked_target`: the supervisor holds `failover_managed_target` on every tick, ready or down, with no fence, promotion or write. A legacy target is still promoted.
+  - `auto_failover::tests::dd009_the_tick_keeps_its_legacy_outcomes_for_a_missing_or_invalid_record` (differential): for a missing, an invalid and an unknown-profile record, with the policy off, on and unreadable, three ticks give what `NoManagedTargets` gives: `Disabled`, `Held("authority_unavailable")` and `Held("policy_unavailable")`, with no fence, promotion or write.
+  - `auto_failover::tests::dd009_the_tick_logs_no_refusal_for_a_missing_or_invalid_record`: no `failover_refused` event. It runs in a child process (`VLITE_DD009_TICK_EVENT_CHILD`).
+  - `auto_failover::tests::dd009_a_missing_or_invalid_record_restarts_the_failure_count` (differential, threshold 2): a record that is missing or invalid for one tick and then comes back is not promoted on the failure counted before. Both classifiers give `[Suspected(1), Held("authority_unavailable"), Suspected(1)]`.
+  - `failover_phase_two::tests::phase_two_transfer_keeps_the_writer_profile`, now for a legacy and a managed record: the T receipt names the profile, and a legacy receipt serializes with no `writer_profile` key.
+- **Red.** The scaffold had the `ProfileUnavailable` enum, the admission mapping and the logging split. But `AuthorityProfiles` answered `Ok(Legacy)` without reading, both commands still passed `NoManagedTargets`, and the DTO mapped `writer_profile: None`. With the selector above: 46 passed, 4 failed.
+  - `dd009_authority_profiles_classify_from_one_read_of_the_record`: row `managed`, left `Ok(Legacy)`.
+  - `dd009_the_production_classifier_refuses_a_marked_target_before_any_effect`: ``called `Result::unwrap_err()` on an `Ok` value``. The marked target's report was produced.
+  - `dd009_the_production_classifier_holds_a_marked_target`: left `Healthy`.
+  - `phase_two_transfer_keeps_the_writer_profile`: "the receipt names the profile", left `None`.
+
+  The four legacy pins passed on the scaffold, as pins must: the two manual legacy-code and event tests, and the two tick outcome and log tests. The restart test and the legacy-receipt check were added after the fix. Each is differential against the pre-change adapter or bytes, and each is shown failing under its mutant (C2-T2, C2-M14).
+- **Green.** Selector above: 51 passed. `server::failover server::auto_failover`: 188 passed.
+- **Mutants.** Selector `server::failover server::auto_failover` (188 tests). C2-W1 and C2-W2 run the non-test build instead (`cargo check --locked --features server --lib`, `mutate.ps1 -Check`), because no test can run the commands' cloud connection. 20 of 21 are killed; C2-M15 is equivalent.
+
+  | ID | Mutation | Failing tests |
+  |---|---|---|
+  | C2-M1 | classifier: a read error is `Legacy` | the classify test |
+  | C2-M2 | classifier: `disposable-v1` is `Legacy` | the classify test and both production-classifier tests |
+  | C2-M3 | classifier: missing is `Legacy` | the classify test (the report step still refuses `failover_authority_missing`) |
+  | C2-M4 | classifier: missing is `Unreadable` | 6: the classify test, the two manual legacy tests and the three tick tests (outcomes, no log, restart) |
+  | C2-M5 | classifier: invalid is `Unreadable` | the same 6 |
+  | C2-M6 | classifier: invalid is `Legacy` | the classify test |
+  | C2-M7 | classifier: an unmarked record is `Managed` | 4: the classify test, both production-classifier tests and the restart test |
+  | C2-M8 | the classifier reads twice | the classify test (`["get"]`) |
+  | C2-M9 | admission: missing becomes `failover_profile_unavailable` | 5: the two manual legacy tests and the three tick tests |
+  | C2-M10 | admission: invalid becomes `failover_profile_unavailable` | the same 5 |
+  | C2-M11 | admission logs every refusal | the tick log test and the manual event test (two events) |
+  | C2-M12 | `run` drops the legacy event | the manual event test |
+  | C2-M13 | the receipt DTO drops the profile | `phase_two_transfer_keeps_the_writer_profile` |
+  | C2-M14 | the receipt DTO drops `skip_serializing_if` | `phase_two_transfer_keeps_the_writer_profile`: a legacy receipt gains `"writer_profile":null` |
+  | C2-M15 | the receipt DTO drops `default` | none. **Equivalent**: serde reads a missing `Option` field as `None` without `default`. The authority `Record` needs `default` only because of its `deserialize_with` (C1-M1b) |
+  | C2-T1 | tick: no deferral, so a missing record holds `failover_authority_missing` | the three tick tests |
+  | C2-T2 | tick: the deferred branch keeps the failure count | the restart test: the record that comes back is fenced and promoted |
+  | C2-T3 | tick: the deferred branch returns `Disabled` | the three tick tests |
+  | C2-T4 | tick: the deferred branch holds before the policy check | the tick outcomes test (policy off or unreadable) |
+  | C2-W1 | `failover_command` passes `&NoManagedTargets` | non-test build: ``error[E0425]: cannot find value `NoManagedTargets` in this scope`` |
+  | C2-W2 | `auto_command` passes `Box::new(super::failover::NoManagedTargets)` | non-test build: ``error[E0425]: cannot find value `NoManagedTargets` in module `super::failover` `` |
+- **Validation.**
+  - `cargo fmt --check` passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passed.
+  - The full lib: 3065 passed, 0 failed, 10 ignored.
+  - `tests/server_guard_differential.rs`: 23 passed.
+  - The non-test `cargo check --locked --features server --lib` builds without warnings. The `dead_code` allows on `Profile::Managed`, `ProfileUnavailable::Missing` and `ProfileUnavailable::Invalid` are gone, because production now constructs them.
+
+### CR-S5-L3: the journal fence wording
+
+- **Change.** In `tenant_provisioning.rs`, the doc comment of `Journal.fence` said "The resource-side fence generation". It now says "The journal fence generation (not a storage or resource-side fence: it fences journal mutations by compliant actuators only)", which is the frozen contract's boundary (gap report T14). The rest of the comment is unchanged.
+- **Evidence.** The change is to a comment only, so no test or mutant can observe it, and the compiled code is identical to `9677e133`, whose full lib and clippy results carry over. `cargo fmt --check` passed.
+
+## Decision 23 design note: a production managed transfer and the seeded-install bootstrap
+
+- **Status.** This is a design for coordinator decision 23, written under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval."). Nothing in it is implemented, and no gate changes until the coordinator decides. Line numbers are at `a76efb14` unless a citation says otherwise.
+- **Inputs.**
+  - The coordinator's request (HA-COORD 2026-12-02).
+  - The frozen identity and ordering contract (design PRD).
+  - `dd009-s2-interface.md`, sections 3, 9 and 11.
+  - The S8 readiness report `69ad042a` (gaps G4 and G5).
+  - The S8 protocol `94d8a25a:reports/dc400879937541a8a88bfce144083391/196991b7946a4608a816ec21d926151a.md`, section 5.
+  - The S6 wiring plan, pool report `1a63162b:reports/f9e4b526cde645e2bc1541ba6f257b32/f84b598b645a4328a5b7bb2c24d426d6.md`, preserved as `dd009-s6-wiring.md` on `mahpate-ha-docs` (`eaebb98e`). It provides section 5.1 (the integrated call order) and section 6 (slice E). Decision 24(m) assigns slice E to this slice, after decision 23 and L1.
+- **Constraints kept.** These come from section 5.1 and decisions 24(k)-(m).
+  - The entry point ends at T with a sealed receipt.
+  - The suffix (slice E) later binds the S2c, S3, S4 and S6 receipts.
+  - While the suffix is pending, the slot stays held.
+  - The operation is sealed, then released, by exact generation.
+  - There is no new transfer shortcut, and production `NoManagedTargets` stays test-only.
+  - The production suffix stays blocked until a trusted reader-closure producer exists (CR-S4-1).
+  - Safety beats availability.
+
+### 23.1 Findings
+
+- **F1. No production verb reaches T on a managed target.**
+  - `failover report|execute` and the supervisor refuse a managed target before any effect, through `admit_shortcut` (`failover.rs:301`, code `failover_managed_target` at `:455`). That is G1, by design.
+  - The managed path has only a test constructor: `own` (`failover_lifecycle.rs:134`), then `Managed` and the phase-two driver (`:164`).
+  - The S7 control host's real `prepare_transfer` dispatch (`writer_authority/barrier/control.rs:468-511`) compiles only under `any(test, feature = "ha-fault-barriers")` (`barrier.rs:15-16`). Decision 20(b) keeps that build out of live images.
+- **F2. A production constructor alone would still refuse at step 4.**
+  - `check_safety` (`failover_phase_two.rs:686`) requires three proofs: `no_new_mutations`, that the platform cannot reactivate the old writer (`:696`); `stopped` (`:705`); and `prior_operations`, every earlier admission terminal (`:714`).
+  - `stopped` is a `WriterFenceProof`, an ARM inventory of the old writer's revisions. Only a test can build one (`failover_proof.rs:308-309`). Its port says "intentionally no production implementation, credentials, or network client" (`:61-62`). Even a real one is "necessary, never proof against reactivation" (`:81`).
+  - None of the three proofs has a production source. A transfer while the old writer runs (decision 20(b); S8-06 and S8-08) can never show a stopped inventory, by construction.
+  - So decision 23 must also say what step 4 requires of a managed target (23.2).
+- **F3. The legacy stop evidence is an operator assertion.** The legacy `transfer` accepts `--old-replicas 0` as its stop evidence (`failover.rs:579`). The request rules that out for the managed path, and this design keeps it out.
+- **F4. Decisions 20(a) and 20(h) cannot both hold.**
+  - 20(h) writes the `disposable-v1` marker at `authority init` (CR-S5-S2b).
+  - A legacy writer then refuses the record (CR-S5-S2a, `writer_profile_mismatch`). A binary that predates the marker refuses it as an unknown field, which the CR-S5-1 commit 1 test pins.
+  - A disposable writer refuses a record with no base (`writer_image_base_missing`, `dd009-s2-interface.md:31`).
+  - So nothing can publish the E=1 base of a marked record, and 20(a)'s "a legacy writer publishes the E=1 HA base" cannot happen.
+- **F5. Production provisioning cannot create the S8 tenant.**
+  - `preflight` needs `Qualification`, `QuotaProof` and `BudgetApproval`. Only tests construct them (`tenant_provisioning/aca.rs:1555-1584`), and production runs with none and refuses (`tenant_provisioning/worker.rs:65-74`).
+  - The seed engine has no production caller (`seed.rs:24-25`).
+  - So S8-03 cannot use `tenant-deployment create`. S8 is itself the evidence those gates wait for.
+- **F6. In production, only the invocation that claimed an operation can finish it.**
+  - Every `work` invocation mints a fresh attempt (`worker.rs:140-160`, called at `admin.rs:1643`).
+  - `Operations::claim` (`tenant_provisioning.rs:1140`) lets the same attempt resume. Any other attempt needs `ActuatorStopped`, whose only production constructor always refuses `actuator_fence_unproven` (`:428-432`). Decision 13 kept that.
+  - So a lifecycle operation cannot wait for a human between two `work` invocations. A crash after the claim leaves its slot held, failing closed.
+  - No production operation has ever claimed, because `preflight` refuses before the claim. This also binds slice E (23.5).
+
+### 23.2 (a) The production entry point: a `transfer` lifecycle operation
+
+- **Recommendation.** Add a new lifecycle kind, `OperationKind::Transfer` (`"transfer"`), to the existing `tenant-deployment` CLI. It reuses the operation journal, the global slot, `status` and `cancel` that exist today, plus L1 and the coordinator for steps 1-6 (`failover_lifecycle.rs`).
+- **Who invokes it, and how it authenticates.** An operator, or a run-owned job such as the S8 driver. It uses the existing flags `--target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]` (or a managed identity), plus the writer's authority flags `--authority-target-file <json> [--authority-shared-key-file <path>]`. Those must name the bound store and prefix.
+  - There is no new authentication mechanism, and no HTTPS accept route in this slice (23.4).
+  - The caller needs write access to the control-state object (the slot), the operations objects (the journals and the binding record) and the tenant's authority prefix (the barrier and the T compare-and-swap). It needs no ARM, archive or data rights.
+- **Verbs.**
+
+  | Step | Verb | Effect |
+  |---|---|---|
+  | 0 | `tenant-deployment transfer-report --tenant <id>` | Read-only. One `AuthorityStore::read`, then `failover::report_from(&observed, None, None)`, the same report phase two builds (`failover_phase_two.rs:781`; it refuses caller diagnostics, `:768`). The report gives the archived position, E, the revision, the phase and the writer prefix, and its loss is always `Unknown` (`failover.rs:523-535`). It has no profile field (`:345-361`), so the verb prints the same observation's writer profile beside the report, outside it and its digest. Prints `report_id` and writes nothing. |
+  | 1 | `tenant-deployment transfer --tenant <id> --request-file <file>` | Accepts the operation. The request is `{tenant, target: TargetBinding, acknowledgement: {report_id, expected_epoch, expected_revision}}`; its digest is the slot's `request_digest`. Reserves the slot through the control-state compare-and-swap, `reserve(.., Transfer, ..)`, then writes L1's create-only binding record (`bind_target`). The authority is not touched. |
+  | 2 | `tenant-deployment work --operation <id>` | One invocation runs steps 1-6 to T. First `own`: the slot check, `Operations::claim` and `Guards::hold_bound`. Then, in phase two: reserve, the barrier, the managed safety check (below), the report from one observation (G5), the acknowledgement taken from the request, prepare, dispatch (`Reconciling` is journaled before the CAS), the CAS, and the reconcile seal `TransferPrepared`. `transferred(id)` (`failover_lifecycle.rs:323`) returns the `TransferReceipt`. The invocation then hands the target to its successor and waits (below). |
+  | - | `tenant-deployment status --operation <id>` | Shows the report, the acknowledgement, the receipt and the reason the operation is Pending. |
+  | - | `tenant-deployment cancel --operation <id> --request-file <file>` | Uses the existing path (`admin.rs:916-928`): it requests cancellation, then seals and releases (`Operations::release`, `tenant_provisioning.rs:1500-1523`). For a transfer, the seal reads phase two's `history` (G4) first. Only `NotDispatched`, or a phase-two journal already `Cancelled`, may seal `Cancelled`. A dispatched or landed T never seals `Cancelled` and never releases through cancel (decision 13: nothing goes back past T). |
+
+- **Binding.**
+  - **Target.** The request's exact `TargetBinding`. `bind_target` checks it against the slot (operation, request digest and generation) and against the observation (installation, scope, lineage, store and prefix). Every acting step checks it again through `check_slot` (`lifecycle_target_mismatch`).
+  - **Observation.** Phase two's single `Observed`, read after the operation's own barrier (G5).
+  - **Acknowledgement.** Its `report_id` must equal the digest phase two computes from that observation. A barrier changes only the ETag, so it does not invalidate the acknowledgement. The controller fills in the acknowledgement's generation fields (`failover.rs:858-866`) from its own journal: they are bindings, not knowledge the operator supplies.
+- **Stale reports.** If the head moved between `transfer-report` and `work`, phase two refuses the acknowledgement before any dispatch. Because nothing was dispatched, `cancel` finishes; the operator then reruns `transfer-report` and accepts a new operation. There is no second acknowledgement round within one operation (F6).
+- **The managed step-4 evidence (decision item 23(b)).**
+  - **What it requires.** For a target the production classifier reads as `Managed` from that same single observation, step 4 requires all of the following, and not `stopped`, `no_new_mutations` or `prior_operations`.
+    1. Lifecycle ownership, read again at every acting step: the slot, the full journal fence and the guard, through `check_owner_transfer`. This exists already.
+    2. The phase-two reservation claim, read again (G3), and the barrier taken after it (step 3).
+    3. The `disposable-v1` marker in the very record the report describes and the transfer CAS is conditioned on. This evidence is typed, has no `Deserialize`, and is minted only from an `Observed`, never from the request.
+    4. The report's archived position is that observation's head, or its base when there is no head (property P, outcome 3).
+  - **Why the marker is enough.** It makes P apply:
+    - every process that can claim or publish under the record runs the DD-009 protocol (CR-S5-S2a, the unknown-field refusal and the S3 latch);
+    - after T, the old writer is fenced by E+1, whether it is running, paused or crashed (S1 tests (a)-(d));
+    - the successor derives only from the frozen base (S2 section 9).
+  - **Why each dropped proof is not needed for a managed target.**
+
+    | Proof | The hazard it guards on a legacy shared-file target | Why P covers that hazard on a managed target |
+    |---|---|---|
+    | `stopped` | Two writers on one database file. | Each attempt has a private image (S2 section 4). A running old writer cannot change the successor's image (P outcome 2), and its next head CAS or commit check refuses it (P outcome 1). |
+    | `no_new_mutations` | The platform reactivates the old revision on the shared file. | A reactivated revision starts a fresh attempt. It restores the frozen base and contends for the E+1 claim through its compare-and-swap, so at most one attempt claims; the rest refuse. It never reopens an old image. |
+    | `prior_operations` | A delayed ARM effect later starts an old-configuration writer. | The same as reactivation: any later start binds to the E it then observes. |
+
+  - **Residuals the decision accepts.** All are disclosed, none hidden.
+    - r1: acknowledged writes not yet archived when T lands are lost, up to the old writer's S3 budget (`archive_admission.rs:20-27`). The report states this suffix as Unknown, as S8-12 requires.
+    - r2: the old writer may acknowledge a write whose final authority check passed before T (S8-08).
+    - r3: the old writer serves stale reads until its recheck observes E+1.
+    - r4: principals with raw or retained credentials remain outside P (decision 2a).
+  - **Prerequisite.** CR-S5-S2a must be in the binary first. Today's legacy writer parses the marker (CR-S5-1 commit 1) but does not refuse it yet, so until S2a lands a current legacy writer could claim a marked record.
+  - **Legacy targets are unchanged.** `transfer` refuses them before any effect with a new code, `transfer_target_not_managed`. Legacy `failover execute` keeps `--old-replicas 0` and its own gates.
+  - **Unchanged gates.** Takeover still refuses `actuator_fence_unproven`. GATE-005 still covers automatic failover. T14's rule ("a nonce, fence, stop status or elapsed time is never a proof") still holds.
+  - **This is a gate-semantics change.** It narrows the frozen contract's sentence "Step 4 still refuses in production (`actuator_fence_unproven` and the phase-two proofs)" to legacy targets. That decision belongs to the coordinator and the owner; this slice does not make it.
+- **The operation ends at T, hands the target over, then waits.**
+  - **The guard handoff.** Writer startup refuses a claim while the guard is `Held` (`check_write_enable`, `guard.rs:162-168`, called just before the claim at `writer_authority.rs:424-429`). Without a handoff, no successor could ever claim.
+    - So after `transferred` returns the receipt, the same invocation runs `Managed::check` once more, then moves the guard from `Held` to `WriteEnabled` (`Guards::enable_writes`, `guard.rs:271-277`).
+    - `WriteEnabled` keeps custody. The guard only moves forward and can never return to `Held` (`lifecycle_guard_backwards`). Only its holder can advance or release it (`move_to`, `guard.rs:375-414`). `check_transfer` still refuses every other transfer (`:153-160`).
+    - It admits only claims. At E+1 every claimant must restore the frozen base and win the one claim compare-and-swap, so at most one attempt succeeds.
+    - It must be part of this entry point, not the suffix, because 24(k) blocks the suffix and the successor must be able to claim before then.
+  - **A post-transfer owner check.** `check_owner_transfer` refuses `WriteEnabled` (`lifecycle_transfer_write_enabled`, `guard.rs:207-214`), and `transferred` and `after_transfer` call it through `Managed::check` (`failover_lifecycle.rs:188-202,326,352`).
+    - So the steps after T use a new read-only grant in `guard.rs`. It admits the guard only when `Held` or `WriteEnabled` by exactly this operation, under its target, at its current fence, with the same double read of the guard version.
+    - Every step up to and including T keeps `check_owner_transfer`, so T can never run once writes are enabled.
+  - **Then the invocation exits.** It records the receipt digest in its operation journal (a fenced step) and exits. The slot, the guard's custody and the reservation stay held (section 5.1, step 8).
+  - **The successor.** It restores the frozen base and claims at E+1 on its own (S2c).
+  - **A crash between T and `enable_writes`** leaves the guard `Held`, so the successor cannot claim. That fails closed (F6).
+  - **The suffix is slice E:** steps 7-10, then seal and release by exact generation (section 5.1, step 10). Under 24(k) it stays blocked until CR-S4-1. Until then, production holds the slot after T, which is safe, and the route stays at E (G9 floor).
+  - **A retry never runs T again:** `transferred` reads the sealed receipt.
+- **Alternatives considered.**
+  - A2, `failover managed report|execute`. Rejected: it duplicates the slot, journal and status machinery outside the lifecycle surface.
+  - A3, an HTTPS accept route now. Deferred: it needs OpenAPI, REG-008, an `api.html` row and dashboard hints, and S8 drives a CLI.
+  - A4, an automatic supervisor. Out of scope: GATE-005, and 24(l).
+
+### 23.3 (b) The seeded-install bootstrap for a `disposable-v1` authority
+
+- **B1 (recommended): a one-shot `seed-publish`, then a bootstrap `transfer`.** This is the owner's leaning (`dd009-s2-interface.md:136`), split the way the request names.
+  1. `authority seed-publish` is a new verb. Its logic lives in a facade I own (`tenant_provisioning/seed/bootstrap.rs`); S2 adds only the flag parsing.
+     - **Inputs.** The writer's existing authority and archive target flags, the installation and scope, a staging directory, a 32-hex seed ID (the `operation_id` of `seed::seed`), the seed configuration (dimensions and encryption) and a writer ID.
+     - **Behaviour.** It is idempotent and create-only, and runs in this order:
+       1. **The seed comes first.** It runs the offline seed, or verifies an existing one (`seed::seed`, which verifies when an artifact exists, `seed.rs:326-327`), with the create-only receipt `vlite.tenant-seed-receipt/1`. The seed's lineage is random (`format::new_lineage`, `lib.rs:1456`), so the authority record must be created from it, not before it.
+       2. **The record.** It creates the record with the seed's lineage and the `disposable-v1` marker (`create_profiled`, create-only). An existing record must match the installation, scope, lineage and marker, or it is refused `authority_identity_mismatch`. A matching record that is `Serving` with a head and no base goes straight to the receipt recovery (the last row of the crash table). Otherwise it must be `Recovering` with no writer, no base and no head, at any E, or it is refused `seed_publish_claimed` (a writer) or `seed_publish_base_present` (a base or a head).
+          - This mirrors the existing create's `establish_authority` (`tenant_provisioning.rs:1965-2022`). That function creates the record from the seed's lineage (`:2004`), refuses `authority_identity_mismatch`, and enables writes on its guard before the writer claims (`:2020`).
+          - So a later DD-009 `create` can run this facade under its own guard, enabling writes first just as the existing create does.
+       3. **The claim.** It checks `Guards::check_write_enable` exactly as writer startup does, then makes one `AuthorityStore::claim` (`authority.rs:329`). An unknown outcome counts only on an exact-bytes readback, and an unconfirmed one is refused `seed_publish_claimed`.
+       4. **The first head.** It publishes the verified bytes as the first HA baseline through the writer's own path, `Sets::publish_ha` (`cloud_backup.rs:1312`; its production caller is `backup_policy.rs:1932-1942`). That moves the record from `Recovering` to `Serving` (`cloud_backup.rs:3065`).
+       5. **The receipt.** It writes a create-only receipt `{seed receipt digest, writer_id, epoch, head tuple}` and exits. It never binds a listener and never serves. The receipt has no claim revision: `advance_head` replaces the revision (`authority.rs:400`) and the HA manifest does not keep it (`cloud_backup.rs:651-656`), so a receipt written after a crash could not carry it.
+  2. `transfer-report`, `transfer` and `work` then move E to E+1 with the seed set as the base. This is an ordinary transfer on an unrouted tenant, admitted by the same managed step-4 evidence (23.2). It needs no bootstrap-specific admission.
+  3. After the guard handoff, the disposable writer restores the seed base at E+1 and claims it (S2c). A true fresh install, with no seed, still refuses `writer_image_base_missing` (decision 16c).
+- **The loss report stays `Unknown`.** `report_from(.., None, None)` never states zero loss (`failover.rs:523-535`), and changing the bootstrap report alone would change its digest, so the acknowledgement would no longer match. In fact nothing can have been acknowledged at that E. The only possible claimant of a marked record without a base is the non-serving seed-publisher:
+  - a disposable writer refuses a record without a base before it claims (`dd009-s2-interface.md:31`);
+  - a legacy writer refuses the marker (CR-S5-S2a);
+  - an older binary refuses the unknown field.
+
+  `status` may say so, but the acknowledgement never relies on it.
+- **Crash recovery, by the point of interruption.**
+
+  | Interrupted | State left | Recovery |
+  |---|---|---|
+  | During the seed | A partial database, or a database without its receipt. A rerun refuses `seed_artifact_unverified` and keeps both (`seed.rs:326-327,337`). | Seed again under a fresh staging directory or seed ID, which gives a new lineage. Nothing else exists yet, because the record is created from the seed. |
+  | After the seed, around the record's creation | A verified seed, and the record either absent or created. | Run again: the seed verifies, and the record is created, or verified if it exists. |
+  | After the record, before the claim | An unclaimed record. | Run again. |
+  | After the claim, before the head | A record with a writer but no head and no base. A rerun refuses `seed_publish_claimed`, because only T clears a claim. | A headless transfer (below), then seed-publish again at E+1. |
+  | After the head, before the receipt | The seed head, published: the record is `Serving` with a writer and a head, and no base. | Run again. The rerun reads the head set's HA manifest. It checks that the manifest's identity names the record's writer and E and the seed's scope and lineage, and that its database summary has the seed's format and dimensions and no records (`cloud_backup.rs:572-581,651-656`). It then writes the missing receipt from the record, and makes no claim. This is enough without comparing bytes: the lineage binds the seed, because each seed's lineage is random and the record was created from it, and only the seed-publisher can claim a marked record without a base. |
+
+- **The headless transfer completes at T.**
+  - **When it applies.** A `transfer` whose single observation has a writer, no head and no base, on a tenant that was never activated (no route and no receipt). The marker is required, as for every managed transfer.
+  - **Why it is valid.** T moves E to E+1 with no base, and `Record::validate` accepts that: a claimed record without a head is `Recovering` (`authority.rs:120-121`), and `prepare_transfer` keeps `base = None` (`:457`).
+  - **Why it can complete at once.** There is no image to restore, no route, no reader and no acknowledged write, because the only possible claimant was the non-serving seed-publisher. So the operation seals, reads the seal back and then releases the guard and the slot by exact generation, all in the same invocation (section 5.1, step 10's order).
+  - **Why S6 has nothing to classify (decision 24(f)).** No attempt root can exist for the tenant.
+    - A disposable writer refuses a record without a base when it observes it, before it allocates (`dd009-s2-interface.md:31`; the startup order of decision 24(e)).
+    - A disposable writer also refuses an already-claimed record before allocating (decision 24(f), R02).
+    - The seed-publisher works in its own staging directory, not in an attempt root.
+  - **Why this matters.** A headless operation that held the slot after T would deadlock the bootstrap. The next seed-publish needs the guard released, and the bootstrap transfer that follows needs the slot.
+  - **A crash before the release** leaves the slot and the guard held, and seed-publish refuses on the held guard. That fails closed (F6) until the 23(e) resume exists.
+  - **Its place in slice E.** It is the first use of slice E's seal-then-release. It needs no S2c, S3, S4 or S6 receipt, so 24(k) does not block it.
+- **B2: init with a base (rejected).** `authority init --seed ...` would upload a seed set first and then create the first record with that set as `base`.
+  - `Record::validate` refuses any base on an E=1 record (`authority.rs:113-116`). So the record would have to be created at E=2 or later, claiming a T that never happened.
+  - It needs a new authority create path that writes a base, and a set publication with no claim, which is a new `cloud_backup` mode. Both are outside the transitions S1 tested, and the base would come from neither a claim nor a T.
+  - The first lifecycle would have no T receipt. Slice E and S6 would then need a first-install special case (an "init receipt" instead of a `TransferReceipt`).
+  - The upload and the create are not atomic, so a failure leaves an orphan set. Collection on disposable targets is refused (S6 slice B), so that set would stay.
+- **Also rejected.**
+  - B0: a legacy writer publishes first and the marker is added afterwards. That breaks create-only profiles and the no-migration rule.
+  - B3: seed-publish performs the T itself. That is a new transfer shortcut.
+- **The fix for 20(a) and 20(h).** No legacy writer ever runs on a marked record.
+  - **Amend 20(a) to:** "The seed-publish verb (a one-shot, non-serving claimant bound to the seed receipt) creates the record with the seed's lineage and publishes the E=1 HA base. A bootstrap `transfer` moves it to E=2, and a disposable-v1 writer restores and claims."
+  - **Amend 20(h) to:** "The writer profile comes from the authority-record marker (CR-S5-1), written once at creation by `create_profiled`. `authority seed-publish` writes it for a seeded install. `authority init --writer-profile disposable-v1` writes it otherwise, and that install then refuses `writer_image_base_missing`, the fresh-install boundary."
+- **The target binding of a never-activated tenant.** `TargetBinding.route_receipt_digest` is a required string (`failover.rs:670-681`), and a tenant that was never activated has no activation receipt.
+  - For a bootstrap or a headless transfer, the field carries the SHA-256 of `"vlite.not-activated/1\n"` followed by the seed receipt's digest. The seed receipt exists in every state after the seed.
+  - That domain-separated digest can never equal an activation receipt digest, and the journal shape is unchanged.
+
+### 23.4 (c) Owner split, tests, mutants and surfaces
+
+- **Split.**
+  - **This slice (S5 child), after decision 23.**
+    - L1: `ControlSlots` and the binding record.
+    - `OperationKind::Transfer` (`control_state.rs:133`). `reserve`'s routing rule (`:1227`) admits it whether or not the tenant is routed.
+    - The production phase-two adapter over `AuthorityStore` (authority read, barrier, CAS, managed safety) and its constructor.
+    - The guard handoff: the post-transfer owner grant in `guard.rs`, and `enable_writes` after the receipt in `failover_lifecycle.rs`.
+    - `transfer-report`, `transfer` and the `work` dispatch in `tenant_provisioning`, including the transfer seal reading `history` and the headless completion.
+    - The seed-publish facade (`tenant_provisioning/seed/bootstrap.rs`) and its receipts.
+    - The runbook (`docs/HA-ACA.md`) and this file.
+  - **S2 session (snippets from me).**
+    - `authority_command` in `writer_authority.rs` gains `seed-publish`: flag parsing plus a call to the facade.
+    - `AUTHORITY_USAGE` (`writer_authority.rs:20`), the `vlite-server.rs` usage line and `tests/server_cli.rs`.
+    - CR-S5-S2a and S2b stay with S2.
+    - S2c needs nothing new: the seed set is an ordinary HA set.
+  - **S3 or slice B owner.** A `pub(super)` extraction of the manifest builder at `backup_policy.rs:1932`, only if seed-publish cannot reach it through an existing helper.
+  - **S8 harness owner.**
+    - Driver steps for S8-03, S8-05, S8-06 and S8-12 on these verbs.
+    - The driver identity's grants: control state, operations and authority, plus archive data for seed-publish.
+    - Never fault the controller job (F6).
+
+- **Red-first tests.** Each is behavioural, on the fake store.
+  1. `reserve` admits `Transfer` whether or not the tenant is routed. It refuses while the slot is held, and refuses an operation that already released the slot.
+  2. **Managed step 4.**
+     - A marked observation passes without any ARM proof.
+     - A legacy observation refuses `transfer_target_not_managed`, with zero writes.
+     - If a raw rewrite removes the marker between the report and dispatch, the operation refuses and nothing lands.
+  3. **End to end.**
+     - The operation reaches `TransferPrepared` with a receipt.
+     - The slot and the reservation stay held, and the guard is `WriteEnabled` by this operation.
+     - A writer claim at E+1 passes `check_write_enable`, and another transfer still refuses through `check_transfer`.
+     - `transferred` still returns the receipt, through the post-transfer grant.
+     - A second `work` invocation refuses `actuator_fence_unproven`.
+     - The claiming attempt's retry returns the same receipt, and no second T happens.
+     - A failure injected between T and `enable_writes` leaves the guard `Held`, and a writer claim refuses.
+  4. **Head advance.**
+     - A head advance after `transfer-report` refuses the acknowledgement, and no dispatch is journaled.
+     - `cancel` then seals and releases by exact generation.
+     - `cancel` after a dispatch refuses to seal or release.
+  5. **Old writer.** A running old writer's head CAS after T is fenced, and the base equals the acknowledged archived position.
+  6. **Bootstrap.**
+     - `seed-publish` then `transfer` end at E=2 with the seed set as base, and the record's lineage is the seed's.
+     - The seed-publish receipt binds the seed receipt and the lineage.
+     - Each of the five interruption points in 23.3 recovers as its row says.
+     - The headless transfer seals and releases at T. Seed-publish at the new E and a second transfer then end with the seed as base.
+     - The headless rule refuses an observation that has a head, and refuses a routed tenant.
+  7. **Unchanged paths.** Legacy `failover report|execute` and the tick behave as before (the G1 tests stay green), and production `NoManagedTargets` stays `cfg(test)`.
+- **Mutants to run.** Each should die:
+  - a legacy record accepted as managed;
+  - the managed evidence minted from the request;
+  - no check of the acknowledgement's `report_id`;
+  - no barrier;
+  - a second dispatch after `TransferPrepared`;
+  - the slot released at the receipt;
+  - a transfer seal that ignores `history`;
+  - `reserve` ignoring a held slot;
+  - seed-publish accepting another lineage or a record that has a base;
+  - seed-publish creating the record before the seed, or skipping `check_write_enable`;
+  - the receipt recovery accepting a head set whose identity names another writer, E or lineage;
+  - `enable_writes` before T (T must then refuse);
+  - the post-transfer grant accepting another operation's `WriteEnabled` guard, or a stale fence;
+  - the headless completion admitted with a head present, or on a routed tenant;
+  - `NoManagedTargets` in production (a non-test build check, as C2-W1).
+- **Surfaces.**
+  - **CLI.** `tenant-deployment transfer-report|transfer` (the usage line, `admin.rs:1295`) and `authority seed-publish` (S2). No CLI family has rows in `site/api.html`, and REG-008 pins only the served OpenAPI and MCP surfaces, so neither needs approval.
+  - **REST.** No new route, but one approved OpenAPI edit is needed. The HTTPS status and list routes are generic, and the served OpenAPI lists the operation kinds as `"enum":["create","set_readers","migrate","retire"]`. A transfer visible through them therefore needs `transfer` added to that enum: one `APPROVED_OPENAPI_EDITS` entry (REG-008), plus the OpenAPI contract test. Before any `src/dashboard` change, check whether the panel's kind rendering has a fallback (tour hashes).
+  - **New codes.** They go into the runbook and into `NOT_FROM_PANEL_ROUTES`, because no panel route raises them: `transfer_target_not_managed`, `seed_publish_claimed`, `seed_publish_base_present` and `seed_publish_receipt_mismatch`. A record whose identity or profile differs reuses `authority_identity_mismatch`.
+
+### 23.5 (d) Effect on S8 and S7
+
+- **What every row needs first.** CR-S5-S2a and S2b in the binary, and the decision-23 implementation: L1, the entry point, the guard handoff and seed-publish.
+- **Until slice E, one managed transfer with a head per tenant.**
+  - The lifecycle slot is per tenant (`control_state.rs:140-148`). After a T whose observation had a head, the slot stays held until slice E seals and releases it, and slice E is blocked until CR-S4-1 (24(k)).
+  - A headless transfer releases at T (23.3), so it does not count.
+  - A serving writer exists only after the bootstrap transfer. Every row that needs a serving writer and then a transfer therefore needs a second transfer of the same tenant. In production that waits for slice E; until then the row runs in S7.
+  - The protocol's "one fresh synthetic tenant/incarnation per destructive case" does not avoid this. The bootstrap transfer and the scenario's transfer are on the same tenant.
+
+| Row | With decision 23 | A production run also needs |
+|---|---|---|
+| S8-03 | A seeded install. `seed-publish` runs the seed, creates the record with the seed's lineage and the marker, claims and publishes the first head. Then `transfer-report`, `transfer` and `work` move E=1 to E=2, with a receipt. After the guard handoff, the disposable writer restores and claims (S2c). The protocol's interruption points are rows of the crash table in 23.3: before the seed receipt, after the seed but before the claim, and after the claim but before the first head (the headless transfer). A true fresh install still refuses. | S2c, for the successor's restore and claim. Slice E, for the route activation that ends "one exact approved first install". The refusals, the interruption points, seed-publish, the headless transfer and the bootstrap T need neither. |
+| S8-05 | Crash only the writer, then run `transfer-report`, `transfer` and `work`. There is no stop assertion: the lifecycle owner is the slot, the journal and the guard. | S2c, and slice E, because this is the tenant's second transfer. |
+| S8-06 | Case A runs live, with w0 alive. Case B, and "transfer or hold between restore and claim", need barriers, so they run only in the S7 harness (20(b)). | Case A: S2c and slice E (the second transfer). |
+| S8-08 | The residual of a paused acknowledgement needs barriers, so it runs in S7. The live part uses the production verb: partition the authority and watch the recheck observe E+1. | The live part: S2c and slice E (the second transfer). |
+| S8-10 | An unknown T outcome is settled by phase two's exact readback within the same invocation. A controller crash between T and the guard handoff leaves the guard `Held` and the slot held, failing closed (F6). | Suppressing a real response needs the S7 fault transport, so the row runs in S7. |
+| S8-12 | The loss report is the output of `transfer-report`: authority-only, with the unarchived suffix Unknown. The `transfer` request acknowledges it, and T requires that exact acknowledgement. | S2c and slice E. A nonempty acknowledged suffix needs a serving writer, so this is the second transfer. |
+
+- **Routing during S8.** After T the slot stays held until slice E, so legacy control-state edits cannot move the tenant's route (`lifecycle_reserved`, `keep_reservations`, `control_state.rs:1933-1951`). CR-S5-L5, now in validation, also refuses them for every managed tenant (`lifecycle_managed_tenant`). Until slice E lands, S8 observes the successor directly, through its witnesses and internal endpoint, not through a re-routed gateway.
+- **S7.**
+  - The harness keeps its test-only control-host T. It calls `prepare_transfer` directly after an exact epoch, revision and ETag match (`control.rs:467-511`), with no slot and no guard, so the per-tenant slot does not limit it.
+  - It covers the barrier-precise cases, and every row above that needs a second transfer before slice E.
+  - One two-process Azurite test should also drive the production verbs end to end, without barriers, so CI exercises the live path: seed-publish, the bootstrap transfer, the guard handoff and, once S2c lands, the successor's claim.
+- **What F6 means for slice E (decision item 23(e)).**
+  - **The problem.** The entry point exits after the guard handoff, because 24(k) blocks the suffix. Under F6, no later invocation can take the operation over: `Operations::claim` needs `ActuatorStopped` (`tenant_provisioning.rs:1140`), which always refuses.
+    - So without a decision here, every interim transfer keeps its tenant's slot held for good, even after slice E lands. That is safe (24(l)), but it strands the tenant.
+    - Only S8's synthetic tenants transfer before slice E, so stranding them is acceptable now. Slice E must not inherit it. Section 5.1 step 8 ("retry classification") also assumes that a later invocation can resume.
+  - **Option (i): one long-running invocation.** Slice E keeps the claiming invocation alive until the suffix completes. A crash strands the tenant. While 24(k) holds, no invocation can wait that long.
+  - **Option (ii), recommended: a narrow resume after T.**
+    - A new attempt may take over a transfer operation only when the operation's journal holds the sealed `TransferPrepared` receipt, read back.
+    - The evidence is a typed `TransferLanded`, read from the journal, not `ActuatorStopped`.
+    - It grants the suffix steps only, never steps 1-6. T can never run again: `transferred` returns the sealed receipt, and the guard cannot return to `Held`.
+    - It recovers a crash after the receipt is sealed, including one before the handoff: the resuming attempt finds the receipt and makes the handoff.
+    - A crash between the T compare-and-swap and the seal leaves the journal `Reconciling`: the CAS is dispatched first and sealed later by `reconcile` (`failover_phase_two.rs:915-923,963-973`). This gate refuses that state. Covering it needs the resume to settle first through G4's read-only `history`, and to mint `TransferLanded` only from an exact `Landed`. That extension is part of this decision.
+  - **The condition for (ii).** Each suffix effect must be fenced at the resource, not only in the journal. The effect must be one of:
+    - a create-only write;
+    - a compare-and-swap conditioned on state that the takeover changes;
+    - an exactly idempotent effect whose late arrival equals the current attempt's.
+
+    A fenced journal entry alone does not stop an attempt that passed it and then paused. A fence read "admits a write that follows it" (`tenant_provisioning.rs:1175-1181`). A suffix step that acts through ARM (for example an S4 reader replacement, if it does) still needs `ActuatorStopped` after a takeover, so that step would keep failing closed.
+  - **When to decide.** Before slice E. The decision-23 implementation does not depend on it.
+
+### 23.6 Decisions requested
+
+1. **23(a): the entry point.**
+   - It is `OperationKind::Transfer` on the `tenant-deployment` CLI. The loss is acknowledged in the request, and one `work` invocation runs to T. There is no HTTPS accept route.
+   - It ends with the guard handoff: `Held` to `WriteEnabled` by the same operation, plus a post-transfer owner grant for the steps after T.
+   - In section 5.1 step 8, "keep the guard held" then means custody: only this operation can advance or release the guard, and no other transfer passes it. It does not mean the `Held` state, which would refuse the successor's claim.
+2. **23(b): managed step 4.** Adopt the managed step-4 evidence of 23.2, accepting residuals r1-r4. This narrows "step 4 refuses in production" to legacy targets, and needs CR-S5-S2a first.
+3. **23(c): the bootstrap.** Adopt B1: seed first, then seed-publish creates the record and publishes the E=1 head, then a bootstrap transfer. Amend 20(a) and 20(h) as 23.3 says. The headless transfer seals and releases at T.
+4. **23(d): never-activated targets.** Use the domain-separated `route_receipt_digest` for targets that were never activated.
+5. **23(e): resuming after T.** Before slice E, choose between a narrow resume after T, gated on the sealed receipt (recommended), and one long-running invocation.

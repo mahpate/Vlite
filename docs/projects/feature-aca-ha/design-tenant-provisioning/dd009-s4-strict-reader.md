@@ -26,6 +26,13 @@ S3 admission, successor writer-only/reader-free route, parent-held reader stage,
 independent evidence, then parent settlement. Authority rechecks are not atomic
 resource-side fencing.
 
+Coordinator decision 26 adopts the [CR-S4-1 design](dd009-s4-cr1-design.md).
+Its Q5 amends the same-baseline rule for enrollment only: a v2 target is
+claim-scoped, anchored at the first new-E head, and may enroll from later
+Published baseline sets of the same claim with a manifest naming W and E and
+sequence >= anchor. In-process follow across sets still reseeds. This is an
+adopted design, not new implementation evidence for the historical results below.
+
 Exact immutable patches inspected with `git show`, including their assertions:
 
 | Input | Commit | Changed paths |
@@ -225,11 +232,11 @@ These are explicit evidence gaps, not invented REDs or mutation kills.
 
 | CR | Exact evidence | Required disposition |
 |---|---|---|
-| CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. |
-| CR-S4-2 | Core `strict.rs::validate` is `pub(super) fn validate(&self, file: &Path)`. Profile `generate_dd009` returns `Err(enrollment_unproven())` even with a target; strict `files` also unconditionally returns that error after digest/prefix checks. The regression explicitly expects `reader_enrollment_unproven`. | Expose/reuse a pure server-visible validator over exact projected bytes, then wire trusted validation. Valid-looking DD-009 profiles cannot currently succeed; retain refusal meanwhile. |
+| CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. Decision 26 adopts the [trusted dispatch and authenticated enrollment design](dd009-s4-cr1-design.md), slices K1-K3; implementation waits for the specified authentic receipts and prerequisites. |
+| CR-S4-2 | Core `strict.rs::validate` is `pub(super) fn validate(&self, file: &Path)`. Profile `generate_dd009` returns `Err(enrollment_unproven())` even with a target; strict `files` also unconditionally returns that error after digest/prefix checks. The regression explicitly expects `reader_enrollment_unproven`. | **RESOLVED:** pure server-visible `validate_bytes` is shared with projected-file validation; file-wrapper parity and bounds are covered below. Trusted dispatch remains CR-S4-1; generation/resolution still refuse `reader_enrollment_unproven`. |
 | CR-S4-3 | This checkout's HEAD is base and five-path base comparison exits 0. No prerequisite code is present. | Parent must apply the exact pinned results under its code ownership, then rerun all required gates. Documentation-only ownership prevents this peer from repairing the integration substrate. |
 | CR-S4-4 | L expanded run is 9 passed/6 failed with generic pre-core config rejection; C's final CLI run contains only four tests. | Expanded core+profile+CLI startup suite has no integrated GREEN. Do not combine counts from separate trees into a success claim. |
-| CR-S4-5 | T9 asserts applied sequence 8/data `p8` after predecessor sequence 4; no same-sequence control or in-flight response exists in that added test. T1-T8 gaps are enumerated above. | Complete missing accepted-design interleavings before claiming full S4 test specification coverage. Existing passing names alone are insufficient. |
+| CR-S4-5 | T9 asserts applied sequence 8/data `p8` after predecessor sequence 4; no same-sequence control or in-flight response exists in that added test. T1-T8 gaps are enumerated above. | **RESOLVED:** the follow-up below adds the missing local interleavings, same-sequence distinct-content control, and response barrier, with a named compiling one-line fault killed by every new test. Receipt authentication remains explicitly outside this local-reader boundary. |
 
 No out-of-ownership fixes were attempted.
 
@@ -300,3 +307,154 @@ Azure/Azurite, live fleet attestation, Unix-only symlink behavior on this Window
 host, and encrypted-reader implementation/qualification are not exercised.
 Parent-held handoff, evidence binding, and route CAS remain **NOT done**;
 D1 production freshness remains refused irrespective of local test results.
+
+## Independent review follow-up
+
+Added two test-only regressions at base
+`6005c9dfe93ad5409de536b1d7a1db6d020ffe19`; production code is unchanged.
+`strict_serving_rejects_sequence_below_receipt` directly checks the private
+`serving()` guard with an otherwise identical Serving head at receipt sequence
+minus one, equal, and plus one. The tests include the same `strict.rs` source in
+a test-local module rather than widening production visibility. Call sites also
+refuse rollback through `check_extension` or head equality, so this guard is
+defence in depth.
+
+`strict_enroll_refuses_non_published_head_record_without_applying` changes only
+the selected set record's state to DeletePending, then separately Staging.
+The fake-store hook changes state at resolve's final record read, after the
+authority read and three archive-record reads: changing it earlier is already
+refused by the archive opener with `cloud_set_corrupt`, masking the S4-C guard.
+Both cases require `reader_apply_reseed_required` and the exact message
+`strict enrollment Published record differs`, preserve both old follower slots
+and the existing reader pin, and return no enrolled/stamped reader.
+
+Each initial fault ran in its own external `git clone --shared`, detached at the
+base above, with a separate `CARGO_TARGET_DIR` and `cargo clean -p vlite` first
+(`Removed 0 files` for each). Neither was caught by the existing full library or
+CLI suites. Exact pre-regression result lines:
+
+```text
+S4-A: cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3044 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 164.63s
+S4-A: cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.66s
+S4-C: cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3044 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 660.02s
+S4-C: cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
+```
+
+Final checks on the unmodified production code plus the two regressions:
+
+```text
+cargo fmt --all -- --check
+FMT_EXIT=0
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 10s
+CLIPPY_EXIT=0
+cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3046 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 98.59s
+cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+```
+
+With the final test file copied into each isolated fault checkout,
+`cargo test --locked --features server --lib -- reader_apply` detects each fault
+(exit 101), with no other failures:
+
+```text
+S4-A:
+test server::reader_apply::tests::strict_serving_rejects_sequence_below_receipt ... FAILED
+test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 3007 filtered out; finished in 1.32s
+S4-C:
+test server::reader_apply::tests::strict_enroll_refuses_non_published_head_record_without_applying ... FAILED
+test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 3007 filtered out; finished in 0.99s
+```
+
+All requested commands were executed. The ten opt-in library tests remained
+ignored; live Azure/Azurite and Unix-only behavior were **NOT EXECUTED** here.
+
+## CR-S4-2/CR-S4-5 follow-up
+
+Both requests are resolved for the local-reader scope. `EnrollmentTarget::validate_bytes`
+is server-visible and filesystem-free. The bounded file wrapper delegates to it,
+preserving identity-before-I/O ordering, error codes/messages and the 64 KiB cap.
+The parity table exercises every existing semantic refusal, malformed/invalid
+archive targets, digest/locator mismatches, valid input, the exact size boundary,
+and wrapper-only read failure. Strict projected files reuse the validator;
+`generate_dd009` and valid strict files still refuse `reader_enrollment_unproven`.
+**CR-S4-1 remains open:** neither byte validation nor reapproval authenticates
+receipt/nonce/claim/binding-generation linkage or authorizes managed dispatch.
+
+The added interleavings use the existing strict fixtures: T1 explicitly checks
+the retained Published legacy envelope and preserves both slots/the old pin;
+T2 retries Recovering enrollment at three restart times; T3 distinguishes invalid
+linkage from syntactically valid forged linkage that remains unproven; T5 covers
+corrupt manifest/database and a legacy envelope whose replacement digest is
+consistently bound by record, authority and target. Early manifest refusals
+preserve slots/pins; a corrupt downloaded database is cleaned, not served.
+T6 removes authority or advances two claims during enrollment and follow fetches.
+T8 actually publishes the next-epoch successor baseline after Recovering.
+T9 uses two replicas' follower directories and a response barrier: predecessor
+and successor both have sequence **8**, but only the predecessor has `p12` and
+only the successor has `p8`. The old target refuses even at equal sequence; a
+predecessor response paused across replacement returns `p12` with its old epoch.
+Existing T4/T7 controls remain unchanged.
+
+Tests were added before extraction; the initial parity build reported E0599
+(`validate_bytes` absent) and E0624 (private wrapper), not a behavioral RED.
+The following are subsequent **compiling behavioral REDs**, each exit 101.
+Each fault changes/inserts one line in an external source copy, restored between
+faults, with its own external `CARGO_TARGET_DIR` (`CARGO_PROFILE_TEST_DEBUG=0`).
+
+| Fault | One-line change in the external copy | Exact harness result |
+|---|---|---|
+| M1 | Remove digest equality from `validate_bytes`' size/digest condition | `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3091 filtered out; finished in 0.09s` |
+| M2 | Insert `let config = ReaderApplyConfig { enrollment_target: None, ..config };` at enrollment entry | `test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 3089 filtered out; finished in 0.06s` |
+| M3 | Prefix `recheck`'s selected-head comparison with `false &&` | `test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 3090 filtered out; finished in 0.07s` |
+| M4 | Return `Step::Confirmed`, not `Step::Retry`, for strict Recovering follow | `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3091 filtered out; finished in 0.38s` |
+| M5 | Stamp `(epoch + 1).to_string()` instead of `epoch.to_string()` in response headers | `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3091 filtered out; finished in 0.07s` |
+| M6 | Profile validation passes `&[]`, not the exact projected `&bytes` | `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3091 filtered out; finished in 0.01s` |
+
+Exact RED lines, in M1-M6 order (M2 kills three tests; M3 kills two):
+
+```text
+test server::reader_apply::tests::strict_projected_bytes_and_file_validation_agree ... FAILED
+test server::reader_apply::tests::strict_missing_authority_preserves_pins_with_explicit_legacy_candidate ... FAILED
+test server::reader_apply::tests::strict_recovering_restarts_never_refresh_or_replace_slots ... FAILED
+test server::reader_apply::tests::strict_corrupt_manifest_database_and_legacy_head_never_enroll ... FAILED
+test server::reader_apply::tests::strict_fetch_rechecks_missing_authority_and_two_claim_advances ... FAILED
+test server::reader_apply::tests::strict_follow_rechecks_missing_authority_and_two_claim_advances ... FAILED
+test server::reader_apply::tests::strict_recovering_then_published_successor_requires_replacement ... FAILED
+test server::reader_apply::tests::strict_same_sequence_replacement_keeps_inflight_predecessor_stamp ... FAILED
+test server::tenant_provisioning::reader_inputs::tests::dd009_linkage_validation_is_not_receipt_authentication ... FAILED
+```
+
+Final unmutated checkout results:
+
+```text
+cargo fmt --all -- --check
+FMT_EXIT=0
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 01s
+CLIPPY_EXIT=0
+cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3082 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 94.20s
+LIB_EXIT=0
+cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.50s
+CLI_EXIT=0
+python tests/api_reference.py
+OK: api.html documents all 952 public API items (Python 85, Node.js 83, Rust 390, C ABI 93, WASM 19, REST 189, gRPC 41, MCP 37, CLI 15).
+API_EXIT=0
+```
+
+An earlier experiment incorrectly shared build artifacts with the checkout and
+contaminated a library run (3080 passed/2 failed); it is not qualification
+evidence. That attempt was stopped, its source copy removed, and `cargo clean -p
+vlite` preceded the isolated reruns above. Both external source copies and the
+isolated fault build directory were removed. Raw final logs and the mutation
+runner remain in session artifacts under `files/s4-follow-up/`.
+No requested command was skipped. The ten opt-in/ignored library tests, live
+Azure/Azurite and Unix-only checks were **NOT EXECUTED**. Legacy production reader
+logic is unchanged; the full library and existing 15-test CLI suites pass.

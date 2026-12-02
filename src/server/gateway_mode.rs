@@ -316,33 +316,14 @@ pub async fn run_gateway(
             );
             tokio::time::sleep(Duration::from_millis(file.readiness_propagation_ms)).await;
             let _ = stop_tx.send(true);
-            match tokio::time::timeout(Duration::from_millis(file.drain_timeout_ms), &mut server)
-                .await
-            {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => outcome = Err(format!("gateway_serve_failed: {error}")),
-                Ok(Err(error)) => outcome = Err(format!("gateway_serve_failed: {error}")),
-                Err(_) => {
-                    let settled = cancel_and_settle(
-                        &mut server,
-                        &gateway.cancel,
-                        SHUTDOWN_SETTLE,
-                    ).await;
-                    match &settled {
-                        Some(Ok(Ok(()))) | None => {}
-                        Some(Ok(Err(error))) => outcome = Err(format!("gateway_serve_failed: {error}")),
-                        Some(Err(error)) => outcome = Err(format!("gateway_serve_failed: {error}")),
-                    }
-                    log_stderr(
-                        "warn",
-                        "gateway",
-                        json!({"event":"drain_timeout","drain_timeout_ms":file.drain_timeout_ms,
-                            "settled":matches!(settled, Some(Ok(Ok(()))))})
-                        .to_string(),
-                    );
-                }
+            if let Err(error) = drain_server(
+                &mut server,
+                &gateway.cancel,
+                Duration::from_millis(file.drain_timeout_ms),
+                SHUTDOWN_SETTLE,
+            ).await {
+                outcome = Err(error);
             }
-            gateway.cancel.send_replace(true);
         }
         served = &mut server => {
             outcome = Err(match served {
@@ -359,6 +340,35 @@ pub async fn run_gateway(
         json!({"event":"server_shutdown"}).to_string(),
     );
     outcome
+}
+
+async fn drain_server(
+    server: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    cancel: &tokio::sync::watch::Sender<bool>,
+    drain: Duration,
+    settle: Duration,
+) -> Result<(), String> {
+    let result = match tokio::time::timeout(drain, &mut *server).await {
+        Ok(result) => Some(result),
+        Err(_) => {
+            let settled = cancel_and_settle(server, cancel, settle).await;
+            log_stderr(
+                "warn",
+                "gateway",
+                json!({"event":"drain_timeout","drain_timeout_ms":drain.as_millis(),
+                    "settled":matches!(settled, Some(Ok(Ok(()))))})
+                .to_string(),
+            );
+            settled
+        }
+    };
+    // A clean HTTP drain can precede a pump delivering End. Do not cancel it:
+    // a dropped relay ends its send, and each upstream/send wait is idle-bound.
+    match result {
+        Some(Ok(Ok(()))) | None => Ok(()),
+        Some(Ok(Err(error))) => Err(format!("gateway_serve_failed: {error}")),
+        Some(Err(error)) => Err(format!("gateway_serve_failed: {error}")),
+    }
 }
 
 async fn cancel_and_settle(
@@ -2336,6 +2346,90 @@ mod tests {
         assert!(next_piece(&mut relay).await.unwrap().is_err());
         assert!(next_piece(&mut relay).await.is_none());
         released(&in_flight, 1, Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn a_clean_drain_does_not_cancel_a_pump_waiting_to_deliver_end() {
+        let upstream = reqwest::Response::from(axum::http::Response::new("abcd"));
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Piece>(1);
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let in_flight = Arc::new(Semaphore::new(1));
+        let copy = pump(
+            upstream,
+            sender,
+            Duration::from_secs(5),
+            cancel_rx,
+            in_flight.clone().try_acquire_owned().unwrap(),
+            Operation::Write,
+        );
+        tokio::pin!(copy);
+        // Fill the relay with the complete Content-Length body, then suspend
+        // the pump while it is trying to enqueue End into the full channel.
+        std::future::poll_fn(|cx| {
+            assert!(copy.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut server = tokio::spawn(async { Ok(()) });
+        drain_server(
+            &mut server,
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let mut relay = Relay::new(receiver);
+        assert_eq!(next_piece(&mut relay).await.unwrap().unwrap(), "abcd");
+        copy.await;
+        assert!(
+            next_piece(&mut relay).await.is_none(),
+            "a clean drain must let the suspended pump deliver End"
+        );
+        assert!(
+            !*cancel.borrow(),
+            "only a drain timeout signals cancellation"
+        );
+        assert_eq!(in_flight.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_drain_timeout_logs_cancellation_and_truncates_the_body() {
+        let upstream = reqwest::Response::from(axum::http::Response::new("abcd"));
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Piece>(1);
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let copy = pump(
+            upstream,
+            sender,
+            Duration::from_secs(5),
+            cancel_rx,
+            permit(),
+            Operation::Write,
+        );
+        tokio::pin!(copy);
+        std::future::poll_fn(|cx| {
+            assert!(copy.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let since = super::super::logs::buffer().stats().2;
+        let mut server = tokio::spawn(std::future::pending::<std::io::Result<()>>());
+        drain_server(&mut server, &cancel, Duration::ZERO, Duration::ZERO)
+            .await
+            .unwrap();
+        copy.await;
+        let mut relay = Relay::new(receiver);
+        assert_eq!(next_piece(&mut relay).await.unwrap().unwrap(), "abcd");
+        assert!(next_piece(&mut relay).await.unwrap().is_err());
+        assert!(next_piece(&mut relay).await.is_none());
+        let events = super::super::logs::buffer().snapshot().0;
+        assert!(events.iter().any(|entry| {
+            entry.seq > since
+                && entry.fields["event"] == "drain_cancelled"
+                && entry.fields["phase"] == "response_body"
+                && entry.fields["operation"] == "write"
+        }));
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

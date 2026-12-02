@@ -2,6 +2,9 @@
 # Offline companion only: validates integrity/bindings, never grants qualification.
 # Both *.sha256 manifests are JSON arrays of {relativePath, byteLength, sha256},
 # sorted using StringComparer.Ordinal. The final digest is supplied out of band.
+# It also reads the decision-20 live sources: `vlite-server authority show` output for the
+# writer profile marker (h), S2's writer_image_* log events as attempt witnesses (c), and
+# budget samples with write outcomes, where a zero budget is valid (G1, g).
 
 function ConvertFrom-VLiteS8Json([string]$Json) {
     # ConvertFrom-Json otherwise silently accepts repeated keys on some editions.
@@ -216,17 +219,24 @@ function Test-VLiteS8Evidence {
     }
     if (($binding.E -isnot [int] -and $binding.E -isnot [long]) -or $binding.E -lt 0 -or
         ($Expected.s8Binding.E -isnot [int] -and $Expected.s8Binding.E -isnot [long])) { throw 's8 binding E must be an integer epoch' }
-    foreach ($field in 'sourceSha', 'harnessSha', 'profileSha256', 'planSha256', 'runId', 'tenantId',
-        'incarnationId', 'rawManifestSha256', 'replicaId', 'attemptId', 'E', 'head') {
+    # Decision 20(h): the profile is the authority marker read from `authority show`, so the
+    # binding names it; a digest of a profile file is no longer an input.
+    $bindingFields = @('sourceSha', 'harnessSha', 'writerProfile', 'planSha256', 'runId', 'tenantId',
+        'incarnationId', 'rawManifestSha256', 'replicaId', 'attemptId', 'E', 'head')
+    foreach ($key in @($binding.Keys)) {
+        if ([string]$key -cnotin $bindingFields) { throw "unknown s8 binding field: $key" }
+    }
+    foreach ($field in $bindingFields) {
         if ($null -eq $Expected.s8Binding[$field] -or [string]::IsNullOrWhiteSpace([string]$Expected.s8Binding[$field]) -or
             $null -eq $binding[$field] -or [string]$binding[$field] -cne [string]$Expected.s8Binding[$field]) {
             throw "s8 binding mismatch: $field"
         }
     }
+    if ($binding.writerProfile -cne 'disposable-v1') { throw 's8 binding writerProfile must be disposable-v1 (decision 20h)' }
     foreach ($field in 'sourceSha', 'harnessSha') {
         if ($binding[$field] -cnotmatch '\A[0-9a-f]{40}\z') { throw "malformed binding $field" }
     }
-    foreach ($field in 'profileSha256', 'planSha256', 'rawManifestSha256') { Assert-VLiteS8Hash $binding[$field] "binding $field" }
+    foreach ($field in 'planSha256', 'rawManifestSha256') { Assert-VLiteS8Hash $binding[$field] "binding $field" }
     if ($binding.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw 'malformed binding runId' }
     if ($binding.rawManifestSha256 -cne (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($rawPath)))) {
         throw 'raw manifest binding mismatch'
@@ -245,7 +255,26 @@ function Test-VLiteS8Evidence {
         manifestSha256 = $ManifestSha256; qualification = 'INCOMPLETE'; integrity = 'Verified' }
 }
 
-function Test-VLiteS8Budget([object[]]$Samples) {
+# Decision 20(c): the live witness path is S2's structured log events, writer_image_receipt
+# (info) and writer_image_quarantined (warn). S2 has not frozen its AttemptView projection,
+# so these lists are the collector's proposal: witness.rs AttemptRecord without its storage
+# target, then each event's own fields, with only the 8-character writer_id prefix. Any
+# other field is refused, so a change in S2 fails closed until the lists are updated.
+$script:VLiteS8WitnessAttemptFields = @('installation_id', 'scope_id', 'lineage', 'epoch', 'nonce', 'revision', 'etag', 'base')
+$script:VLiteS8WitnessEventFields = @{
+    writer_image_receipt = @('writer_id_prefix', 'claim_epoch', 'claim_revision', 'claimed_unix_ms')
+    writer_image_quarantined = @('reason', 'stage', 'quarantined_unix_ms')
+}
+# Decision 20(h): `vlite-server authority show` output, writer_authority.rs summary plus the
+# CR-S5-S2b writer_profile marker.
+$script:VLiteS8AuthorityShowFields = @('schema', 'installation_id', 'scope_id', 'lineage', 'epoch', 'revision',
+    'phase', 'writer_present', 'base', 'head', 'writer_profile')
+$script:VLiteS8HeadFields = @('epoch', 'set_id', 'manifest_sha256', 'index_sha256', 'sequence', 'chain_sha256')
+$script:VLiteS8BudgetRefusal = 'writer_unarchived_budget_exceeded'
+
+function Test-VLiteS8Budget([object[]]$Samples, [object[]]$Writes) {
+    # Writes are the trial's write outcomes: @{ outcome = 'admitted' } or
+    # @{ outcome = 'refused'; code = '<error code>' }.
     if ($null -eq $Samples -or $Samples.Count -eq 0) { throw 'budget samples required' }
     $inFlight = $false
     $limits = $null
@@ -260,13 +289,256 @@ function Test-VLiteS8Budget([object[]]$Samples) {
                 throw "budget $field must be a nonnegative integer"
             }
         }
-        if ($sample.Bc -le 0 -or $sample.Bb -le 0) { throw 'explicit positive budget limits required' }
         if ($null -eq $limits) { $limits = @($sample.Bc, $sample.Bb) }
         if ($sample.Bc -ne $limits[0] -or $sample.Bb -ne $limits[1]) { throw 'budget limit changed during trial' }
         if ([decimal]$sample.Uc + [decimal]$sample.Rc -gt [decimal]$sample.Bc -or
             [decimal]$sample.Ub + [decimal]$sample.Rb -gt [decimal]$sample.Bb) { throw 'budget hard-cap overshoot' }
         if ($sample.Rc -gt 0 -and $sample.Rb -gt 0) { $inFlight = $true }
     }
+    $outcomes = @(if ($null -ne $Writes) { $Writes })
+    foreach ($write in $outcomes) {
+        if ($write -isnot [Collections.IDictionary] -or $write.outcome -cnotin @('admitted', 'refused') -or
+            ($write.outcome -ceq 'refused' -and ($write.code -isnot [string] -or $write.code -cnotmatch '\A[a-z][a-z0-9_]{0,63}\z'))) {
+            throw 'each write outcome must be admitted, or refused with an error code'
+        }
+    }
+    if ($limits[0] -eq 0 -or $limits[1] -eq 0) {
+        # G1, decision 20(g): an explicit zero is valid. Admission refuses a write once U >= B
+        # (archive_admission.rs), so a zero budget never holds an unarchived or reserved frame
+        # and refuses every write with the budget code.
+        foreach ($sample in $Samples) {
+            if ($sample.Uc -ne 0 -or $sample.Rc -ne 0 -or $sample.Ub -ne 0 -or $sample.Rb -ne 0) {
+                throw 'zero budget overshoot: a zero budget holds no unarchived or reserved frame'
+            }
+        }
+        if ($outcomes.Count -eq 0) { throw 'zero budget trial needs at least one refused write' }
+        foreach ($write in $outcomes) {
+            if ($write.outcome -cne 'refused' -or $write.code -cne $script:VLiteS8BudgetRefusal) {
+                throw "zero budget write must be refused with $script:VLiteS8BudgetRefusal, got $($write.outcome) $($write.code)"
+            }
+        }
+        return $true
+    }
     if (-not $inFlight) { throw 'no in-flight accounting exercised in sample series' }
     return $true
+}
+
+function Test-VLiteS8Natural($Value, [long]$Minimum) {
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Minimum)
+}
+
+function Test-VLiteS8Hex($Value, [int]$Length) {
+    return ($Value -is [string] -and $Value -cmatch "\A[0-9a-f]{$Length}\z")
+}
+
+function Test-VLiteS8SetId($Value) {
+    # cloud_backup.rs valid_set_id: yyyymmddThhmmssZ-<16 lowercase hex>.
+    return ($Value -is [string] -and $Value -cmatch '\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}\z')
+}
+
+function Assert-VLiteS8RunIdentity($Identity) {
+    $id = '\A[A-Za-z0-9._-]{1,128}\z'
+    if ($Identity -isnot [Collections.IDictionary] -or
+        $Identity.installationId -isnot [string] -or $Identity.installationId -cnotmatch $id -or
+        $Identity.scopeId -isnot [string] -or $Identity.scopeId -cnotmatch $id -or
+        -not (Test-VLiteS8Hex $Identity.lineage 16)) {
+        throw 'run identity (installationId, scopeId, lineage) required'
+    }
+}
+
+function Find-VLiteS8SecretField($Value, [string]$Path) {
+    if ($Value -is [Collections.IDictionary]) {
+        foreach ($key in @($Value.Keys)) {
+            if ([string]$key -match 'key|secret|token|password|passwd|credential|signature|sas|connection_?string') { return "$Path$key" }
+            $found = Find-VLiteS8SecretField $Value[$key] "$Path$key."
+            if ($found) { return $found }
+        }
+    } elseif ($Value -is [array]) {
+        foreach ($item in $Value) {
+            $found = Find-VLiteS8SecretField $item $Path
+            if ($found) { return $found }
+        }
+    }
+    return $null
+}
+
+function Test-VLiteS8HeadRef($Head, [string]$Label) {
+    # authority.rs HeadRef as `authority show` prints it; index_sha256 may be null.
+    if ($Head -isnot [Collections.IDictionary]) { throw "authority $Label must be an object" }
+    foreach ($key in @($Head.Keys)) {
+        if ([string]$key -cnotin $script:VLiteS8HeadFields) { throw "unknown authority $Label field: $key" }
+    }
+    foreach ($field in $script:VLiteS8HeadFields) {
+        if (-not $Head.Contains($field)) { throw "authority $Label missing $field" }
+    }
+    if (-not (Test-VLiteS8Natural $Head.epoch 1) -or -not (Test-VLiteS8Natural $Head.sequence 0) -or
+        -not (Test-VLiteS8SetId $Head.set_id) -or -not (Test-VLiteS8Hex $Head.manifest_sha256 64) -or
+        ($null -ne $Head.index_sha256 -and -not (Test-VLiteS8Hex $Head.index_sha256 64)) -or
+        -not (Test-VLiteS8Hex $Head.chain_sha256 64)) {
+        throw "malformed authority $Label"
+    }
+}
+
+function Test-VLiteS8AuthorityShow([string]$Text, $Identity) {
+    # Decision 20(h): the profile is the authority marker. Without writer_profile (CR-S5-S2b)
+    # the image cannot prove its profile, so the reading is refused.
+    Assert-VLiteS8RunIdentity $Identity
+    if (-not $Text.TrimStart().StartsWith('{')) { throw 'authority show must print one JSON object' }
+    $parsed = @(ConvertFrom-VLiteS8Json $Text)
+    if ($parsed.Count -ne 1 -or $parsed[0] -isnot [Collections.IDictionary]) { throw 'authority show must print one JSON object' }
+    $show = $parsed[0]
+    foreach ($key in @($show.Keys)) {
+        if ([string]$key -cnotin $script:VLiteS8AuthorityShowFields) { throw "unknown authority field: $key" }
+    }
+    if (-not $show.Contains('writer_profile')) { throw 'authority show has no writer_profile: the image predates CR-S5-S2b' }
+    foreach ($field in $script:VLiteS8AuthorityShowFields) {
+        if (-not $show.Contains($field)) { throw "authority show missing $field" }
+    }
+    if ($show.schema -cne 'vlite.writer-authority/1') { throw 'unknown authority schema' }
+    if ($show.writer_profile -cne 'disposable-v1') { throw 'authority writer_profile must be disposable-v1' }
+    foreach ($pair in @(@('installation_id', 'installationId'), @('scope_id', 'scopeId'), @('lineage', 'lineage'))) {
+        if ($show[$pair[0]] -isnot [string] -or $show[$pair[0]] -cne $Identity[$pair[1]]) {
+            throw "authority $($pair[0]) does not match the run identity"
+        }
+    }
+    if (-not (Test-VLiteS8Natural $show.epoch 1)) { throw 'authority epoch must be a positive integer' }
+    if (-not (Test-VLiteS8Hex $show.revision 32)) { throw 'malformed authority revision' }
+    if ($show.writer_present -isnot [bool]) { throw 'authority writer_present must be a boolean' }
+    if ($null -ne $show.base) {
+        Test-VLiteS8HeadRef $show.base 'base'
+        if ($show.base.epoch -ge $show.epoch) { throw 'authority base must come from an earlier epoch' }
+    }
+    # authority.rs Record::validate: recovering has no head; serving has a writer and a head at E.
+    if ($show.phase -ceq 'recovering') {
+        if ($null -ne $show.head) { throw 'a recovering authority has no head' }
+    } elseif ($show.phase -ceq 'serving') {
+        if ($show.writer_present -ne $true -or $null -eq $show.head) { throw 'a serving authority needs a writer and a head' }
+        Test-VLiteS8HeadRef $show.head 'head'
+        if ($show.head.epoch -ne $show.epoch) { throw 'authority head epoch must equal the authority epoch' }
+    } else {
+        throw "unknown authority phase: $($show.phase)"
+    }
+    return [ordered]@{ writerProfile = $show.writer_profile; epoch = $show.epoch; revision = $show.revision
+        phase = $show.phase; writerPresent = $show.writer_present; base = $show.base; head = $show.head }
+}
+
+function ConvertFrom-VLiteS8WitnessEvent([string]$Json, [string]$ReplicaId, [string]$AcaRevision, $Identity) {
+    try { $parsed = @(ConvertFrom-VLiteS8Json $Json) } catch { throw "malformed writer_image witness event: $($_.Exception.Message)" }
+    if ($parsed.Count -ne 1 -or $parsed[0] -isnot [Collections.IDictionary] -or $parsed[0].event -isnot [string] -or
+        -not $parsed[0].event.StartsWith('writer_image_', [StringComparison]::Ordinal)) {
+        throw 'malformed writer_image witness event'
+    }
+    $event = $parsed[0]
+    $secret = Find-VLiteS8SecretField $event ''
+    if ($secret) { throw "witness event carries a key or secret field: $secret" }
+    if ($event.Contains('writer_id')) { throw 'a witness event carries only the 8-character writer_id_prefix, never writer_id' }
+    $name = $event.event
+    if ($name -cnotin @($script:VLiteS8WitnessEventFields.Keys)) {
+        # Shown to the reviewer but never counted: decision 20(c) names two witness events.
+        return [ordered]@{ event = $name; interpreted = $false; replicaId = $ReplicaId; acaRevision = $AcaRevision }
+    }
+    $allowed = @('event') + $script:VLiteS8WitnessAttemptFields + $script:VLiteS8WitnessEventFields[$name]
+    foreach ($key in @($event.Keys)) {
+        if ([string]$key -cnotin $allowed) { throw "unknown witness field: $key" }
+    }
+    foreach ($field in $allowed) {
+        if (-not $event.Contains($field)) { throw "witness event missing $field" }
+    }
+    foreach ($pair in @(@('installation_id', 'installationId'), @('scope_id', 'scopeId'), @('lineage', 'lineage'))) {
+        if ($event[$pair[0]] -isnot [string] -or $event[$pair[0]] -cne $Identity[$pair[1]]) {
+            throw "witness $($pair[0]) does not match the run identity"
+        }
+    }
+    # witness.rs AttemptRecord::validate, Receipt::check and Quarantine::check.
+    if (-not (Test-VLiteS8Natural $event.epoch 1)) { throw 'witness epoch must be a positive integer' }
+    if (-not (Test-VLiteS8Hex $event.nonce 32) -or $event.nonce -cmatch '\A0+\z') { throw 'witness nonce must be 32 lowercase hex and not all zero' }
+    if (-not (Test-VLiteS8Hex $event.revision 32)) { throw 'witness revision must be 32 lowercase hex' }
+    if ($event.etag -isnot [string] -or $event.etag.Length -lt 1 -or $event.etag.Length -gt 256 -or $event.etag -match '\p{Cc}') {
+        throw 'witness etag must be 1-256 characters without control characters'
+    }
+    $base = $event.base
+    if ($base -isnot [Collections.IDictionary]) { throw 'witness base must be an object' }
+    foreach ($key in @($base.Keys)) {
+        if ([string]$key -cnotin @('set_id', 'epoch', 'sequence', 'manifest_sha256')) { throw "unknown witness base field: $key" }
+    }
+    if (-not (Test-VLiteS8SetId $base.set_id) -or -not (Test-VLiteS8Natural $base.epoch 1) -or $base.epoch -ge $event.epoch -or
+        -not (Test-VLiteS8Natural $base.sequence 0) -or -not (Test-VLiteS8Hex $base.manifest_sha256 64)) {
+        throw 'witness base must be a valid set from an earlier epoch'
+    }
+    # attemptId follows S2's image root layout: e-<E:020>/a-<nonce>.
+    $result = [ordered]@{ event = $name; interpreted = $true; replicaId = $ReplicaId; acaRevision = $AcaRevision
+        installationId = $event.installation_id; scopeId = $event.scope_id; lineage = $event.lineage
+        E = $event.epoch; nonce = $event.nonce; attemptId = ('e-{0:D20}/a-{1}' -f [long]$event.epoch, $event.nonce)
+        authorityRevision = $event.revision; etag = $event.etag; base = $base }
+    if ($name -ceq 'writer_image_receipt') {
+        if (-not (Test-VLiteS8Hex $event.writer_id_prefix 8)) { throw 'writer_id_prefix must be exactly 8 lowercase hex' }
+        if (-not (Test-VLiteS8Natural $event.claim_epoch 1) -or $event.claim_epoch -ne $event.epoch) {
+            throw 'receipt claim_epoch must equal the attempt epoch'
+        }
+        if (-not (Test-VLiteS8Hex $event.claim_revision 32)) { throw 'receipt claim_revision must be 32 lowercase hex' }
+        if (-not (Test-VLiteS8Natural $event.claimed_unix_ms 1)) { throw 'receipt claimed_unix_ms must be a positive integer' }
+        $result['writerIdPrefix'] = $event.writer_id_prefix
+        $result['claimEpoch'] = $event.claim_epoch
+        $result['claimRevision'] = $event.claim_revision
+        $result['claimedUnixMs'] = $event.claimed_unix_ms
+    } else {
+        if ($event.reason -isnot [string] -or $event.reason -cnotmatch '\A[a-z0-9_]{1,64}\z') {
+            throw 'quarantine reason must be a 1-64 character lowercase code'
+        }
+        if ($event.stage -cnotin @('intent', 'restored', 'claimed')) { throw 'quarantine stage must be intent, restored or claimed' }
+        if (-not (Test-VLiteS8Natural $event.quarantined_unix_ms 1)) { throw 'quarantined_unix_ms must be a positive integer' }
+        $result['reason'] = $event.reason
+        $result['stage'] = $event.stage
+        $result['quarantinedUnixMs'] = $event.quarantined_unix_ms
+    }
+    return $result
+}
+
+function ConvertFrom-VLiteS8WitnessLog([object[]]$Lines, [string]$ReplicaId, $Identity, [string]$AcaRevision = '') {
+    # Console lines from `az containerapp logs show` (text, or --format json objects whose Log
+    # holds the line), or Log_s values. The server prints each event as one compact JSON
+    # object with sorted keys, so an event is found by its exact compact name pair.
+    if ([string]::IsNullOrWhiteSpace($ReplicaId)) { throw 'witness lines need the replica (container group) that printed them' }
+    Assert-VLiteS8RunIdentity $Identity
+    foreach ($line in @($Lines)) {
+        if ($line -isnot [string]) { throw 'witness log lines must be strings' }
+        $text = $line
+        $trimmed = $text.Trim()
+        if ($trimmed.StartsWith('{') -and $trimmed.Contains('"Log"')) {
+            $wrapper = $null
+            try { $wrapper = @(ConvertFrom-VLiteS8Json $trimmed) } catch { $wrapper = $null }
+            if ($null -ne $wrapper -and $wrapper.Count -eq 1 -and $wrapper[0] -is [Collections.IDictionary] -and
+                -not $wrapper[0].Contains('event') -and $wrapper[0].Log -is [string]) { $text = $wrapper[0].Log }
+        }
+        if ($text.IndexOf('"event":"writer_image_', [StringComparison]::Ordinal) -lt 0) { continue }
+        $start = $text.IndexOf('{')
+        if ($start -lt 0) { throw 'malformed writer_image witness event: no JSON object' }
+        ConvertFrom-VLiteS8WitnessEvent $text.Substring($start).Trim() $ReplicaId $AcaRevision $Identity
+    }
+}
+
+function ConvertFrom-VLiteS8WitnessRows($Result, $Identity) {
+    # Log Analytics ContainerAppConsoleLogs_CL: `az monitor log-analytics query` returns row
+    # objects, the query API returns tables of columns and rows. ContainerGroupName_s is the
+    # replica that printed Log_s.
+    if ($Result -is [Collections.IDictionary] -and $Result.Contains('tables')) {
+        $rows = @(foreach ($table in @($Result.tables)) {
+            $names = @(foreach ($column in @($table.columns)) { [string]$column.name })
+            foreach ($row in @($table.rows)) {
+                $map = @{}
+                for ($i = 0; $i -lt $names.Count; $i++) { $map[$names[$i]] = $row[$i] }
+                $map
+            }
+        })
+    } else {
+        $rows = @($Result)
+    }
+    foreach ($row in $rows) {
+        if ($row -isnot [Collections.IDictionary] -or $row.ContainerGroupName_s -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($row.ContainerGroupName_s) -or $row.RevisionName_s -isnot [string] -or
+            $row.Log_s -isnot [string]) {
+            throw 'Log Analytics rows need string ContainerGroupName_s, RevisionName_s and Log_s (ContainerAppConsoleLogs_CL)'
+        }
+        ConvertFrom-VLiteS8WitnessLog @($row.Log_s) $row.ContainerGroupName_s $Identity $row.RevisionName_s
+    }
 }
