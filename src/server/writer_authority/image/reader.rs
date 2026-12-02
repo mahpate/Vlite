@@ -3,7 +3,7 @@
 use std::{
     fs::{self, Metadata},
     io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::Path,
 };
 
 use super::{
@@ -63,7 +63,7 @@ pub fn read_attempt(
     let epoch_dir = root
         .join(fingerprint(installation_id, scope_id, lineage))
         .join(epoch_name(epoch));
-    if !directories(&epoch_dir.join(INTENTS))? {
+    if !directories(root, &epoch_dir.join(INTENTS))? {
         return Err(invalid("the attempt intent is missing"));
     }
     let intent: Intent =
@@ -80,7 +80,7 @@ pub fn read_attempt(
     }
     let dir = epoch_dir.join(format!("a-{nonce}"));
     let (image, receipt, quarantine): (Option<Image>, Option<Receipt>, Option<Quarantine>) =
-        if directories(&dir)? {
+        if directories(root, &dir)? {
             (
                 optional_witness(&dir.join(IMAGE_FILE))?,
                 optional_witness(&dir.join(RECEIPT_FILE))?,
@@ -174,7 +174,7 @@ pub fn read_attempts(
         .join(fingerprint(installation_id, scope_id, lineage))
         .join(epoch_name(epoch))
         .join(INTENTS);
-    if !directories(&intents)? {
+    if !directories(root, &intents)? {
         return Ok(Vec::new());
     }
     let mut nonces = Vec::new();
@@ -252,21 +252,24 @@ fn linked(metadata: &Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn directories(path: &Path) -> Result<bool, String> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component);
-        if matches!(component, Component::Prefix(_)) {
-            continue;
-        }
+fn directories(root: &Path, path: &Path) -> Result<bool, String> {
+    let mut current = root.to_path_buf();
+    let mut components = path
+        .strip_prefix(root)
+        .expect("attempt paths are below the supplied root")
+        .components();
+    loop {
         let Some(metadata) = metadata(&current)? else {
             return Ok(false);
         };
         if linked(&metadata) || !metadata.is_dir() {
             return Err(invalid("an attempt path is not a real directory"));
         }
+        let Some(component) = components.next() else {
+            return Ok(true);
+        };
+        current.push(component);
     }
-    Ok(true)
 }
 
 fn optional_witness<T: Witness>(path: &Path) -> Result<Option<T>, String> {
@@ -308,6 +311,7 @@ mod tests {
 
     struct Layout {
         temp: tempfile::TempDir,
+        root: PathBuf,
         epoch: PathBuf,
         dir: PathBuf,
         intent: Intent,
@@ -316,8 +320,12 @@ mod tests {
     impl Layout {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let epoch = temp
-                .path()
+            let root = temp.path().to_path_buf();
+            Self::with_root(temp, root)
+        }
+
+        fn with_root(temp: tempfile::TempDir, root: PathBuf) -> Self {
+            let epoch = root
                 .join(fingerprint(INSTALL, SCOPE, LINEAGE))
                 .join(epoch_name(2));
             let dir = epoch.join(format!("a-{NONCE}"));
@@ -349,6 +357,7 @@ mod tests {
             };
             let layout = Self {
                 temp,
+                root,
                 epoch,
                 dir,
                 intent,
@@ -405,7 +414,7 @@ mod tests {
         }
 
         fn read(&self) -> Result<AttemptView, String> {
-            read_attempt(self.temp.path(), INSTALL, SCOPE, LINEAGE, 2, NONCE)
+            read_attempt(&self.root, INSTALL, SCOPE, LINEAGE, 2, NONCE)
         }
     }
 
@@ -657,6 +666,14 @@ mod tests {
         }
         refuses(read_attempt(&root, INSTALL, SCOPE, LINEAGE, 0, NONCE));
         refuses(read_attempts(&root, INSTALL, SCOPE, LINEAGE, 0));
+        assert_eq!(
+            read_attempt(&root, INSTALL, SCOPE, LINEAGE, 2, NONCE).unwrap_err(),
+            "invalid_input: the attempt intent is missing"
+        );
+        assert_eq!(
+            read_attempts(&root, INSTALL, SCOPE, LINEAGE, 2).unwrap(),
+            Vec::new()
+        );
         assert!(!root.exists());
     }
 
@@ -680,32 +697,71 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    #[test]
-    fn refuses_linked_directories_and_witnesses() {
-        fn link(source: &Path, destination: &Path, directory: bool) -> bool {
-            #[cfg(unix)]
-            {
-                let _ = directory;
-                std::os::unix::fs::symlink(source, destination).unwrap();
-                true
-            }
-            #[cfg(windows)]
-            {
-                let result = if directory {
-                    std::os::windows::fs::symlink_dir(source, destination)
-                } else {
-                    std::os::windows::fs::symlink_file(source, destination)
-                };
-                match result {
-                    Ok(()) => true,
-                    Err(error) if error.raw_os_error() == Some(1314) => {
-                        eprintln!("SKIP symlink test: Windows symlink privilege unavailable");
-                        false
-                    }
-                    Err(error) => panic!("{error}"),
+    fn link(source: &Path, destination: &Path, directory: bool) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = directory;
+            std::os::unix::fs::symlink(source, destination).unwrap();
+            true
+        }
+        #[cfg(windows)]
+        {
+            let result = if directory {
+                std::os::windows::fs::symlink_dir(source, destination)
+            } else {
+                std::os::windows::fs::symlink_file(source, destination)
+            };
+            match result {
+                Ok(()) => true,
+                Err(error) if error.raw_os_error() == Some(1314) => {
+                    eprintln!("SKIP symlink test: Windows symlink privilege unavailable");
+                    false
                 }
+                Err(error) => panic!("{error}"),
             }
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn accepts_linked_ancestors_above_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let ancestor = temp.path().join("link");
+        if !link(&real, &ancestor, true) {
+            return;
+        }
+        let root = ancestor.join("root");
+        let linked = Layout::with_root(temp, root);
+        let unlinked = Layout::new();
+        for claimed in [false, true] {
+            if claimed {
+                for layout in [&linked, &unlinked] {
+                    layout.put(IMAGE_FILE, &layout.image(Stage::Claimed));
+                    layout.put(RECEIPT_FILE, &layout.receipt());
+                }
+            }
+            let expected = unlinked.read().unwrap();
+            assert_eq!(
+                expected.outcome,
+                if claimed {
+                    AttemptOutcome::Claimed(expected_claim())
+                } else {
+                    AttemptOutcome::Unresolved { stage: None }
+                }
+            );
+            assert_eq!(linked.read().unwrap(), expected);
+            assert_eq!(
+                read_attempts(&linked.root, INSTALL, SCOPE, LINEAGE, 2).unwrap(),
+                read_attempts(&unlinked.root, INSTALL, SCOPE, LINEAGE, 2).unwrap()
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn refuses_linked_directories_and_witnesses() {
         for component in 0..5 {
             let l = Layout::new();
             let path = match component {
