@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
+. (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
     $script:Checks++
@@ -390,16 +391,32 @@ try {
     Refuses { Invoke-VLiteS8Transport ValidateInputs $deny @{ action = 'Inventory' } } 'offline'
     Refuses { Invoke-VLiteS8Transport Plan $deny @{ action = 'Inventory' } } 'offline'
     Assert ($script:Calls.Count -eq 0) 'Offline dispatcher reached injected transport'
-    $run = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
-    Assert ($run.reasons -contains 'scenario driver not implemented (needs S2-S7 barrier interface)') 'Run did not refuse'
-    Assert ($script:Calls.Count -eq 0 -and $run.azureCalls -eq 0 -and $run.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
+    foreach ($mode in 'Run', 'Image') {
+        $live = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
+        Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) "$mode did not refuse the live campaign"
+        Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') "$mode touched transport or did not refuse"
+    }
+    Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
     $hostExecutable = (Get-Process -Id $PID).Path
     $entryPoint = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
-    $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Run)
-    $cliExit = $LASTEXITCODE
-    Assert ($cliExit -eq 1) 'CLI refusal did not exit nonzero'
-    Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI refusal format changed'
-    Assert (($cliLines -join "`n").Contains('scenario driver not implemented (needs S2-S7 barrier interface)')) 'CLI Run hid missing driver'
+    # No CLI child can reach Azure: an empty Azure CLI profile has no token to give.
+    $savedAzureConfig = $env:AZURE_CONFIG_DIR
+    $env:AZURE_CONFIG_DIR = Join-Path $scratch 'no-azure-profile'
+    $null = New-Item -ItemType Directory $env:AZURE_CONFIG_DIR
+    try {
+        foreach ($mode in 'Run', 'Image') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode)
+            Assert ($LASTEXITCODE -eq 1) "CLI $mode refusal did not exit nonzero"
+            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $mode refusal format changed"
+            Assert (($cliLines -join "`n").Contains('live campaign not authorized')) "CLI $mode hid the missing authorization"
+        }
+        $manifestPath = Join-Path $scratch 'cli-manifest.json'
+        [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Postflight -Manifest $manifestPath)
+        Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
+        Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
+        Assert (($cliLines -join "`n").Contains('missing required input: ledger')) 'CLI Postflight hid the missing ledger'
+    } finally { $env:AZURE_CONFIG_DIR = $savedAzureConfig }
     $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')
     $refusal = Invoke-VLiteS8Qualification ValidateInputs $bad $scratch $local $deny
     $lines = @(Format-VLiteS8Result $refusal)
@@ -453,23 +470,34 @@ try {
         & $mutation
         Refuses { Read-VLiteS8Baseline $plan $transport } 'baseline|inventory|original|tag|grant|duplicate|route|managed'
     }
+    # Decision 20(e): only grants at or under the group are in scope; an inherited grant in the
+    # inventory means the transport broke that contract.
+    foreach ($scope in @("/subscriptions/$subscription", '/', '/providers/Microsoft.Management/managementGroups/mg-fake')) {
+        $script:Inventory = Copy-Doc $cleanInventory
+        $script:Inventory.assignments = @(@{ scope = $scope
+            id = "$($scope.TrimEnd('/'))/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid $scope)" })
+        Refuses { Read-VLiteS8Baseline $plan $transport } 'inventory grant outside the group \(decision 20e'
+    }
+    # One canonical spelling on both editions, so hashes and ledger lines never depend on the shell.
+    Assert ((ConvertTo-VLiteS8Canonical @{ b = "x<y>'&z"; a = $null; c = @($null, 1, $true); d = "q`"b\s`n`t"; "k<`n" = 1 }) -ceq
+        '{"a":null,"b":"x<y>''&z","c":[null,1,true],"d":"q\"b\\s\u000a\u0009","k<\u000a":1}') 'Canonical JSON differs from the edition-independent form'
+    Assert ((ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical @{ d = "q`"b\s`n`t<&$([char]0x2028)" })).d -ceq
+        "q`"b\s`n`t<&$([char]0x2028)") 'Canonical JSON does not round-trip'
+    Assert ((ConvertTo-VLiteS8Canonical $null) -ceq 'null') 'Canonical null is not null'
     $script:Inventory = Copy-Doc $cleanInventory
     $ledger = [Collections.Generic.List[object]]::new()
     $journal = Join-Path $scratch 'ledger.jsonl'
-    $persist = {
-        param($entry)
-        $stream = [IO.File]::Open($journal, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        try {
-            $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $entry) + "`n")
-            $stream.Write($bytes, 0, $bytes.Length)
-            $stream.Flush($true)
-        } finally { $stream.Dispose() }
-    }
+    $persist = New-VLiteS8LedgerWriter $journal
     Refuses { Add-VLiteS8LedgerIntent $plan $ledger $w0 'unflushed' ('f' * 64) $transport } 'flush|persist'
     Assert ($ledger.Count -eq 0) 'Unflushed intent entered ledger'
     $intent = Add-VLiteS8LedgerIntent $plan $ledger $w0 'op-1' ('f' * 64) $transport $persist
     Assert ($intent.result -ceq 'Planned' -and $ledger.Count -eq 1) 'Intent not recorded'
     Assert ((Get-Content -LiteralPath $journal).Length -gt 0) 'Intent not persisted'
+    $fields = [string[]]@($intent.Keys)
+    [Array]::Sort($fields, [StringComparer]::Ordinal)
+    $schemaFields = [string[]]@($script:VLiteS8LedgerFields)
+    [Array]::Sort($schemaFields, [StringComparer]::Ordinal)
+    Assert (($fields -join ',') -ceq ($schemaFields -join ',')) 'Ledger intent fields and the ledger record schema diverged'
     $script:GuardCalls = [Collections.Generic.List[object]]::new()
     $recordOnly = {
         param($request)
@@ -537,7 +565,8 @@ try {
     $script:Remote[$intent.resourceId].id = $intent.resourceId
     Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist
     Assert ($intent.result -ceq 'Absent') 'Deletion not read-verified'
-    Assert (Test-VLiteS8Postflight $plan $baseline $ledger $transport) 'Exact restoration refused'
+    $counts = Test-VLiteS8Postflight $plan $baseline $ledger $transport
+    Assert ((ConvertTo-VLiteS8Canonical $counts) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'Postflight did not report 7/0/1/0'
     $unledgered = $w0 + '-unledgered'
     $plan.resources += @{ id = $unledgered; type = 'Microsoft.App/containerApps'; name = 'unledgered'; parentId = $rg }
     $script:Remote[$unledgered] = @{ status = 'Present'; id = $unledgered; settled = $true }
@@ -548,6 +577,13 @@ try {
     $script:Inventory = Copy-Doc $cleanInventory
     $script:Inventory.resources += @{ id = "$provider/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} }
     Refuses { Test-VLiteS8Postflight $plan $baseline $ledger $transport } 'original|baseline'
+    # Planned resources are checked even with an empty ledger (a crash before the first intent).
+    $script:Inventory = Copy-Doc $cleanInventory
+    $emptyLedger = [Collections.Generic.List[object]]::new()
+    $script:Remote[$appId.gw] = @{ status = 'Present'; id = $appId.gw; settled = $true }
+    Refuses { Test-VLiteS8Postflight $plan $baseline $emptyLedger $transport } 'planned/unledgered resource or assignment not absent'
+    $script:Remote.Remove($appId.gw)
+    Assert ((Test-VLiteS8Postflight $plan $baseline $emptyLedger $transport).resources -eq 7) 'Clean postflight with an empty ledger refused'
     foreach ($call in $script:Calls) {
         Assert ($call.action -cin @('Inventory', 'GetExact', 'DeleteExact')) 'Broad operation dispatched'
         if ($call.action -ceq 'DeleteExact') { Assert ($call.id -ceq $w0) 'Broad or foreign delete' }
@@ -580,6 +616,51 @@ try {
     } 'cleanup dependent not confirmed absent; parent retained'
     Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'GetExact' -and $_.id -ceq $grantId }).Count -gt 0) 'Cleanup did not observe the present dependent grant'
     Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'DeleteExact' -and $_.id -ceq $containerId }).Count -eq 0) 'Deleted parent container while dependent grant remained present'
+
+    # Postflight mode: read-only over the ARM transport (the fake ARM here), after the input
+    # window, with ledger and baseline files bound to the plan.
+    $postPlan = New-VLiteS8Plan $manifest $scratch
+    $fakeArm = New-VLiteS8FakeArm
+    $postOwned = @(foreach ($entry in @($postPlan.resources) + @($postPlan.grants)) { $entry.id })
+    $armTransport = New-VLiteS8ArmTransport -Send $fakeArm.Send -OwnedIds $postOwned -RunTokens @($runId) `
+        -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 5
+    $postBaseline = Join-Path $scratch 'post-baseline.json'
+    $null = Save-VLiteS8Baseline $postBaseline $postPlan (Read-VLiteS8Baseline $postPlan $armTransport)
+    $postLedger = Join-Path $scratch 'post-ledger.jsonl'
+    [IO.File]::WriteAllText($postLedger, '', $utf8)
+    $clean = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Assert ($clean.status -ceq 'S8_POSTFLIGHT_CLEAN') "Clean postflight refused: $($clean.reasons -join '; ')"
+    Assert ($clean.azureCalls -eq $postOwned.Count + 1) "Postflight should read one inventory and GET each planned ID once, made $($clean.azureCalls) calls"
+    $postLines = @(Format-VLiteS8Result $clean)
+    Assert (($postLines -join "`n") -ceq ("S8_POSTFLIGHT_CLEAN`nqualification=INCOMPLETE`nazureCalls=$($clean.azureCalls)`nreasons=[]`n" +
+        'postflight={"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}')) "Postflight output wrong: $($postLines -join ' | ')"
+    $old = Copy-Doc $manifest
+    $old.createdAt = [DateTimeOffset]::UtcNow.AddDays(-2).ToString('o')
+    Assert (-not (Test-VLiteS8Inputs $old $scratch $local).Valid) 'A two-day-old manifest passed input validation'
+    $oldPlan = New-VLiteS8Plan $old $scratch
+    $oldBaseline = Join-Path $scratch 'post-baseline-old.json'
+    $null = Save-VLiteS8Baseline $oldBaseline $oldPlan (Read-VLiteS8Baseline $oldPlan $armTransport)
+    $late = Invoke-VLiteS8Qualification Postflight $old $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $oldBaseline
+    Assert ($late.status -ceq 'S8_POSTFLIGHT_CLEAN') "Postflight applied the input window: $($late.reasons -join '; ')"
+    foreach ($case in @(
+        @(@{ BaselinePath = $postBaseline }, 'missing required input: ledger'),
+        @(@{ LedgerPath = $postLedger }, 'missing required input: baseline'),
+        @(@{ LedgerPath = $postLedger; BaselinePath = $oldBaseline }, 'baseline file is bound to another plan'),
+        @(@{ LedgerPath = (Join-Path $scratch 'absent.jsonl'); BaselinePath = $postBaseline }, 'missing ledger file')
+    )) {
+        $parameters = $case[0]
+        $refused = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport @parameters
+        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Postflight did not refuse before Azure: $($case[1])"
+    }
+    $pendingLedger = Join-Path $scratch 'post-pending.jsonl'
+    $pendingIntents = [Collections.Generic.List[object]]::new()
+    $null = Add-VLiteS8LedgerIntent $postPlan $pendingIntents $appId.w0 'post-op-1' ('f' * 64) $armTransport (New-VLiteS8LedgerWriter $pendingLedger)
+    $pending = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $pendingLedger -BaselinePath $postBaseline
+    Assert ($pending.status -ceq 'S8_REFUSED' -and ($pending.reasons -join '; ') -match 'cleanup ledger not confirmed absent') 'An unresolved ledger passed postflight'
+    Add-VLiteS8FakeArmItem $fakeArm $appId.gw 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-gw"; location = 'westus2'; tags = @{}; properties = @{} }
+    $leftover = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Assert ($leftover.status -ceq 'S8_REFUSED' -and ($leftover.reasons -join '; ') -match 'not absent' -and $leftover.azureCalls -gt 0) 'A leftover run app passed postflight'
+    Assert (@($fakeArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'Postflight wrote to ARM'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
