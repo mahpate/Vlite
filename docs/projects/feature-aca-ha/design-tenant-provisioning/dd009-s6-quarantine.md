@@ -314,3 +314,191 @@ at a new final commit was **NOT EXECUTED** because this task prohibits commits.
 | `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS, exit 0. |
 | Four isolated mutant runs of the quarantine command | All compiled and were killed by their respective new test, as above. |
 | `cargo test --locked --features server --lib --no-fail-fast` | PASS, exit 0: 3020 passed, 0 failed, 10 ignored, 0 filtered out. |
+
+## Slice A
+
+Base `354a7bb4`; implements coordinator decision 24 and slice A of the S6 wiring
+report at `1a63162b`. This section supersedes the earlier unwired-backend/type
+handoffs above, **not** their production-qualification limitations. No production
+caller, image deletion/rename capability, dependency, commit or push was added.
+Classification and assessment still report `destructive_effects = 0`.
+
+### Frozen adapter contract
+
+Historical `Attempt`/`PreparedBinding` remain the v1 observation shape, for exact
+history replay. New producers use roster schema 2 and `RegisteredAttempt` schema 2.
+Its `ProvisionalKey` contains context, E, the 16-byte nonce and the exact root.
+`AttemptEvidence` is the versioned roster's sum type:
+`PreparationFailed`, `ClaimNotStarted`, `ClaimOutcomeUnknown`, `Prepared`, `Claimed`.
+Only the latter two contain `RestoreBinding`; only `Claimed` contains a confirmed
+writer. The restore binding is nested under the registered key/root, not a
+manufactured full writer key. Early failure/not-started retention requires
+nonempty settled-no-work evidence, settled effects, permanent no-resume history,
+terminal disposition and the usual coherent inventory/process/protection/capacity
+evidence. Unknown claim outcome always withholds completion and cannot be live.
+The v1 pending-claim/live bug is also fixed.
+
+`ProcessWitness::provisional_owner` observes the registered provisional identity,
+not the successor or an invented writer; its default is explicit Missing evidence.
+`Item.provisional` retains that identity in the classification even without a
+confirmed writer. `Item.key` is absent until a confirmed claim exists. A no-resume
+attempt cannot be revived by later confirmed claim evidence.
+
+`Context.incarnation` is **exactly authority installation_id**, including exact
+string matching. Scope and lineage are independent fields. Recreating a tenant
+with a new lineage creates a different context and a different ledger head even
+when installation_id is unchanged. Adapters must project these fields from one
+validated authority observation; E, process-start and lifecycle fence are not
+installation identities.
+
+`Context.writer_profile` and `CapacitySample.writer_profile` are separate from
+`MeasurementProfile { measurement_profile_id, capacity_profile_digest }`.
+Schema 2 requires that measurement binding, including empty rosters; classification
+and `reserve(port, &Context, volume, peak)` compare it exactly with the sample
+before accepting evidence/reserving capacity. Adapters still owe approval,
+platform/volume/build/lifetime validation of the measured manifest. Test fixture
+strings and numbers are test-only, never an approved measurement or production
+fallback. There is no production capacity adapter in this slice.
+
+Unchanged schema-1 records retain their original Rust Debug SHA-256 byte encoding.
+The explicit Context/CapacitySample/Item Debug implementations preserve the old
+field names/order and omit absent amended fields. The owned mode string has the
+same Debug bytes as the former static string. Amended classifications use
+`dd009-s6-v2:`; amended attempt evidence uses `attempt-v2:`.
+`golden_v1` pins the pre-amendment digest
+`a7e5041dccad3d36daf25a20d603340b58cb8f31c8e92ad189f7118a49d9758b`.
+The v2 golden/replay tests pin all five sum variants (including the Pending-only
+unknown-claim evidence) and replay every complete variant through the backend.
+Debug text is hashed, **never deserialized**.
+
+### Durable backend and remaining boundary obligations
+
+`records::ObjectRecordStore::new(store, authority_prefix, context, ownership)`
+implements `DurableRecordStore` using the existing coordination `ObjectStore`.
+The prefix must be nonempty and slash-terminated; all objects are below
+`{authority_prefix}image-quarantine/v1/`. Payloads and commits are immutable,
+SHA-256-addressed JSON DTOs; every structure rejects unknown fields. Incomplete
+Unknown evidence is not deserializable as a complete record.
+
+The head is scoped by installation/scope/lineage/logical-store identity. Each
+immutable commit carries generation, prior_commit, record_digest, payload_digest,
+operation, fence, reservation_generation and round. Payload and commit are
+create-only. Head publication uses `Cond::Create`, then exact-ETag `Cond::Match`.
+One head publication exposes the entire classification and all no-resume
+dispositions together. Neither uncommitted payloads nor orphan commit objects
+are receipts, and they are retained rather than swept.
+
+`RecordOwnership::check(&Lifecycle)` must validate the current **full** operation,
+owner, fence, reservation generation and round on each invocation. The backend
+invokes it before writing and immediately before head CAS, rejects regressing
+ledger ownership and cannot replace an acknowledged no-resume disposition with
+Live. This is a trusted adapter obligation, not a claim that two independent
+coordination objects form a multi-object transaction. The future coordinator
+must preserve lifecycle ownership across publication and still perform the
+core's dependency revalidation before/after persistence.
+
+`read_back` traverses only the committed head and its complete immutable chain.
+It verifies every object hash, DTO version, record digest, identity/commit
+bindings, positive consecutive generation and prior linkage, including older
+records when resolving a newer one. Revision is the commit generation, never an
+ETag-derived counter. A lost head-CAS acknowledgement succeeds only after that
+exact commit/content is found in the verified chain; conflict is Changed and an
+unapplied/uncertain append stays Persistence. Existing addressed objects must
+match the exact intended bytes. `no_resume(&ProvisionalKey)` resolves historical
+quarantine through that same chain, even if a newer classification omits the item.
+
+Every stored object/read is capped at **1 MiB**; a larger classification is
+Persistence before publication. **Chunking is deferred**: no truncated success
+or partial descriptor/chunk readback is supported. A hash-consistent unsupported
+descriptor referring to a missing chunk is explicitly refused. Full-chain replay
+is additionally bounded to 4096 commits and refuses rather than truncating or
+pruning history; checkpointing/scaling and profile migration remain integration
+work. The backend requires exact configured context throughout the chain.
+
+### Executed failing-first evidence
+
+Before fixing current-claim classification:
+
+```text
+cargo test --locked --features server --lib -- image_quarantine::contract_tests
+unresolved_claim_never_becomes_live ... FAILED
+assertion `left != right` failed
+  left: Live
+ right: Live
+test result: FAILED. 0 passed; 1 failed; 3134 filtered out
+```
+
+The compiling initial backend scaffold acknowledged append without storing data.
+The first backend regression run produced:
+
+```text
+ledger_membership_and_missing_or_corrupt_content ... FAILED
+stale_owner_wrong_digest_and_size_refused ... FAILED
+durable_append_restart_and_lost_ack ... FAILED
+append_history_is_monotonic_and_binds_fence_round ... FAILED
+test result: FAILED. 2 passed; 4 failed; 3134 filtered out
+```
+
+The stale-owner failure was `left: Ok(())`, `right: Err(Changed)`; durable replay
+failed with `Err(Persistence)` instead of an acknowledged record. The later
+empty amended-roster measurement regression first failed against the candidate
+in the isolated actual-source harness: **33 passed, 1 failed**, with
+`validate(...).is_err()` false. Moving the required measurement check to roster
+validation fixed that gap. Golden constants were captured separately; a
+placeholder golden mismatch is not counted as a behavioral RED.
+
+Acceptance coverage is in `contract_tests.rs`, with the existing exact-content
+and digest-only seal regressions retained in `tests.rs`:
+
+| Slice A case | Executed test |
+|---|---|
+| Lost applied/unapplied append, create conflict, restart replay | `durable_append_restart_and_lost_ack` |
+| Lost applied/unapplied exact-ETag append, CAS conflict, owner superseded between writes and CAS | `match_append_faults_and_stale_owner_before_commit` |
+| Uncommitted blob/commit, missing payload, wrong content, zero/corrupt commit, corrupt prior link | `ledger_membership_and_missing_or_corrupt_content` |
+| Existing same-address/wrong-content blob | `existing_payload_must_match_exact_content` |
+| Digest-only mismatch; content mismatch | `dd009_s6_seal_refuses_digest_only_readback_mismatch`; `dd009_s6_receipt_waits_for_durable_coverage` |
+| Zero readback revision | `zero_revision_is_not_a_receipt` |
+| Missing chunk / unsupported descriptor | `unsupported_descriptor_with_missing_chunk_never_resolves` |
+| Missing older ledger commit; omitted old no-resume remains effective | `corrupt_prior_and_omitted_no_resume_history_are_not_forgotten` |
+| Stale owner, wrong supplied digest, greater-than-1-MiB record | `stale_owner_wrong_digest_and_size_refused` |
+| Monotonic no-resume, positive generations, fence/round digest binding | `append_history_is_monotonic_and_binds_fence_round` |
+| Truthful intent-only/restore-failed attempts and missing settled-no-work refusal | `truthful_early_failure_and_intent_only_evidence` |
+| Unknown/unstarted/prepared cannot become live; confirmed claim can | `unresolved_claim_never_becomes_live`; `amended_claim_states_never_invent_confirmed_writer` |
+| Exact installation, independent recreated lineage, profile ID/digest binding | `exact_installation_lineage_and_measurement_binding`; `recreated_tenant_cannot_resolve_prior_lineage`; `capacity_reservation_binds_measurement_before_allocation`; `amended_roster_requires_measurement_even_without_registered_attempts` |
+| v1 golden; all amended sum shapes and durable JSON replay | `golden_v1`; `golden_v2_and_json_restart_replay`; `golden_v2_all_attempt_shapes_replay` |
+
+### Executed slice A mutants
+
+Each mutant used its own source copy **outside the checkout**, with unchanged
+tests, actual S6 modules, the existing coordination trait/error declarations and
+Cargo-built sha2/serde/serde_json libraries. The isolated `rustc --test` harness
+avoids rebuilding the unrelated server for each mutation. All seven compiled,
+exited 101 on behavioral assertions, and were killed; **zero survived**.
+
+| Mutant | Exact change | Killing evidence | Final pass/fail |
+|---|---|---|---|
+| M1: accept any existing blob | Disable immutable-create reconciliation's exact-byte mismatch check. | `existing_payload_must_match_exact_content` | 35 / 1 |
+| M2: skip ledger membership | Let read_back resolve an orphan immutable commit when the head has no committed chain. | Lost-unapplied append, head-removal and superseded-owner tests | 33 / 3 |
+| M3: skip digest/content comparison | Remove both readback digest and full-classification comparisons in seal. | Digest-only and content-mismatch seal tests | 34 / 2 |
+| M4: accept revision 0 | Remove seal's zero-revision refusal. | `zero_revision_is_not_a_receipt` | 35 / 1 |
+| M5: overwrite no-resume | Disable the historical quarantined-item filter in no-resume transition validation. | `append_history_is_monotonic_and_binds_fence_round` | 35 / 1 |
+| M6: fabricate successful restore | Replace failed-preparation evidence with a synthetic successful RestoreBinding before classification. | Settled-no-work refusal and all-shapes golden | 34 / 2 |
+| M7: omit fence/round | Normalize lifecycle fence to 0 and round to empty before hashing. | Both version goldens, all-shapes replay and explicit fence/round binding | 31 / 5 |
+
+### Final requested checks
+
+| Command | Result |
+|---|---|
+| `cargo fmt --check` | PASS, exit 0. |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS, exit 0, no warnings/errors. |
+| `cargo test --locked --features server --lib -- image_quarantine` | PASS, exit 0: 36 passed, 0 failed, 3117 filtered out. |
+| `cargo test --locked --features server --lib --no-fail-fast` | PASS, exit 0: 3143 passed, 0 failed, 10 ignored, 0 filtered out; 88.08 seconds. |
+| Final isolated unmutated actual-source harness | PASS: 36 passed, 0 failed, no ignored/filtered tests. |
+
+No requested command was blocked or omitted. The repository's 10 ignored tests
+were not executed. Only the six slice-A-owned paths are changed; no branch
+switch, commit or push was performed. Mutation executables are disposable local
+artifacts, not repository changes.
+
+These are unit/backend protocol results, not Azure durability, production wiring,
+Linux root/handle evidence, approved capacity measurements, S7 or S8 qualification.
