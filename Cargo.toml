@@ -23,6 +23,9 @@ server = ["json", "dep:axum", "dep:base64", "dep:tokio", "dep:subtle", "dep:toki
 # Test-only fault points and the relaxed test profile of managed compaction.
 # Never enabled by release or container builds.
 compaction-test-hooks = ["server"]
+# DD-009 test-only named fault barriers for the S8 qualification image.
+# Never enabled by release or container builds.
+ha-fault-barriers = ["server"]
 grpc = [
     "server",
     "dep:tonic",
