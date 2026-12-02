@@ -9,10 +9,10 @@ pub(in crate::server::tenant_provisioning) fn assert_dd009_binding_dispatch(
     managed: bool,
 ) {
     let baseline = reader_inputs::with_legacy_classifier(|| {
-        Binding::for_reader(ops, objects, intent, attempt).unwrap()
+        Binding::for_reader(ops, objects, intent, attempt, None).unwrap()
     });
     reader_inputs::RESOLVE_CALLS.set(0);
-    let actual = Binding::for_reader(ops, objects, intent, attempt);
+    let actual = Binding::for_reader(ops, objects, intent, attempt, None);
     if managed {
         let error = actual.unwrap_err();
         assert_eq!(error.code, "reader_enrollment_unproven");
