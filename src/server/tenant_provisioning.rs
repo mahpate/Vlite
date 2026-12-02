@@ -330,11 +330,12 @@ pub(super) struct Journal {
     pub(super) generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attempt: Option<String>,
-    /// The resource-side fence generation: every change of owner raises it
-    /// by exactly one (the first claim holds 1). A fenced mutation naming
-    /// an earlier generation is refused by this journal's CAS, whatever the
-    /// caller's identity or token lifetime. A journal written before the
-    /// fence existed reads as 0.
+    /// The journal fence generation (not a storage or resource-side fence:
+    /// it fences journal mutations by compliant actuators only): every
+    /// change of owner raises it by exactly one (the first claim holds 1).
+    /// A fenced mutation naming an earlier generation is refused by this
+    /// journal's CAS, whatever the caller's identity or token lifetime. A
+    /// journal written before the fence existed reads as 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) fence: u64,
     pub(super) steps: Vec<Step>,
@@ -1959,8 +1960,11 @@ impl Operations {
 /// ITEM-010: holds the target's lifecycle guard, creates (or finds) its
 /// authority record bound to the recorded seed lineage, verifies it and
 /// enables the writer's claim. An existing record with any other
-/// identity is refused, never reset. The route stays absent, so no
-/// client write is admitted until [`activate_create`].
+/// identity is refused, never reset. DD-009 CR-S5-L5: the writer profile
+/// the control state marked at the tenant's create is part of that
+/// identity, so the authority record and the control state agree. The
+/// route stays absent, so no client write is admitted until
+/// [`activate_create`].
 pub(super) fn establish_authority(
     ops: &Operations,
     objects: &Objects,
@@ -1998,22 +2002,26 @@ pub(super) fn establish_authority(
         guards.hold(&intent.tenant_id, &intent.operation_id)?;
     }
     let lineage = format!("{:016x}", seed.lineage);
+    let profile = snapshot.writer_profile(&intent.tenant_id);
     let observed = match authority.read() {
         Ok(observed) => observed,
-        Err(AuthorityError::Missing) => match authority.create(installation, scope, &lineage) {
-            Err(AuthorityError::Exists) => authority.read()?,
-            created => created?,
-        },
+        Err(AuthorityError::Missing) => {
+            match authority.create_profiled(installation, scope, &lineage, profile) {
+                Err(AuthorityError::Exists) => authority.read()?,
+                created => created?,
+            }
+        }
         Err(error) => return Err(error.into()),
     };
     let record = &observed.record;
     if record.installation_id != installation
         || record.scope_id != scope
         || record.lineage != lineage
+        || record.writer_profile != profile
     {
         return Err(conflict(
             "authority_identity_mismatch",
-            "the target's authority belongs to another installation, scope or lineage",
+            "the target's authority belongs to another installation, scope, lineage or writer profile",
         ));
     }
     guards.enable_writes(&intent.tenant_id, &intent.operation_id)?;
@@ -2769,6 +2777,7 @@ mod aca;
 mod admin;
 mod archive_target;
 mod arm;
+mod binding;
 mod digest;
 pub(super) mod guard;
 pub(super) mod projection;
@@ -2777,8 +2786,10 @@ mod resource_id;
 mod seed;
 mod worker;
 
-pub(super) use admin::Deployments;
+pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
+#[cfg(test)]
+pub(in crate::server) use binding::Binding;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {

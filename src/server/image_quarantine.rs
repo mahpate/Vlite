@@ -2,15 +2,19 @@
 // H-Integrator owns production adapters and wiring; this module is not called yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
+#[cfg(test)]
+mod contract_tests;
 mod inventory;
+pub(super) mod records;
 #[cfg(test)]
 mod tests;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(super) use inventory::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) enum Unknown {
     Missing(&'static str),
     Unreadable(&'static str),
@@ -20,9 +24,18 @@ pub(super) enum Unknown {
     Capacity,
 }
 
+impl<'de> Deserialize<'de> for Unknown {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "incomplete evidence is not a classification",
+        ))
+    }
+}
+
 pub(super) type Evidence<T> = Result<T, Unknown>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Authority {
     pub context: Context,
     pub attempt: AttemptKey,
@@ -32,7 +45,7 @@ pub(super) struct Authority {
     pub base: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ProtectionKind {
     Reader,
     Restore,
@@ -45,13 +58,15 @@ pub(super) enum ProtectionKind {
     ReaderReplacement,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Protection {
     pub set: String,
     pub kind: ProtectionKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Dependencies {
     pub authority_etag: String,
     pub roster_revision: u64,
@@ -65,7 +80,8 @@ pub(super) struct Dependencies {
     pub evidence_digest: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Lifecycle {
     pub context: Context,
     pub operation: String,
@@ -81,7 +97,7 @@ pub(super) struct Lifecycle {
     pub round: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ReaderRequirement {
     Handoff(String),
     NoReadersRequired(String),
@@ -108,11 +124,15 @@ pub(super) enum OwnerWitness {
 
 pub(super) trait ProcessWitness {
     fn owner(&self, key: &AttemptKey) -> Evidence<OwnerWitness>;
+    fn provisional_owner(&self, _: &ProvisionalKey) -> Evidence<OwnerWitness> {
+        Err(Unknown::Missing("provisional process witness"))
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CapacitySample {
-    pub profile: String,
+    pub writer_profile: String,
     pub volume: String,
     pub used: u64,
     pub reserved: u64,
@@ -123,6 +143,29 @@ pub(super) struct CapacitySample {
     pub reserved_inodes: u64,
     pub free_reserve: u64,
     pub revision: u64,
+    #[serde(default)]
+    pub measurement: Option<MeasurementProfile>,
+}
+
+impl std::fmt::Debug for CapacitySample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("CapacitySample");
+        d.field("profile", &self.writer_profile)
+            .field("volume", &self.volume)
+            .field("used", &self.used)
+            .field("reserved", &self.reserved)
+            .field("overhead", &self.overhead)
+            .field("budget", &self.budget)
+            .field("available_bytes", &self.available_bytes)
+            .field("available_inodes", &self.available_inodes)
+            .field("reserved_inodes", &self.reserved_inodes)
+            .field("free_reserve", &self.free_reserve)
+            .field("revision", &self.revision);
+        if let Some(measurement) = &self.measurement {
+            d.field("measurement", measurement);
+        }
+        d.finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,12 +189,15 @@ pub(super) trait CapacityReservation {
 
 pub(super) fn reserve(
     port: &impl CapacityReservation,
-    profile: &str,
+    context: &Context,
     volume: &str,
     peak: Peak,
 ) -> Evidence<Reservation> {
     let sample = port.sample()?;
-    check_capacity(&sample, profile, volume, &peak)?;
+    if !context.valid() || sample.measurement != context.measurement {
+        return Err(Unknown::Capacity);
+    }
+    check_capacity(&sample, &context.writer_profile, volume, &peak)?;
     let reservation = port.reserve_atomic(&sample, &peak)?;
     if reservation.id.is_empty()
         || reservation.sample_revision != sample.revision
@@ -185,7 +231,7 @@ fn check_capacity(
         .ok_or(Unknown::Capacity)?;
     if profile.is_empty()
         || volume.is_empty()
-        || sample.profile != profile
+        || sample.writer_profile != profile
         || sample.volume != volume
         || sample.revision == 0
         || total > sample.budget
@@ -197,14 +243,15 @@ fn check_capacity(
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Disposition {
     Live,
     Quarantined,
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Item {
     pub key: Option<AttemptKey>,
     pub root: RootLocator,
@@ -217,9 +264,32 @@ pub(super) struct Item {
     pub charged_bytes: Evidence<u64>,
     pub cleanup_debt: bool,
     pub exclusions: Vec<Exclusion>,
+    #[serde(default)]
+    pub provisional: Option<ProvisionalKey>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Item");
+        d.field("key", &self.key)
+            .field("root", &self.root)
+            .field("set_ids", &self.set_ids)
+            .field("evidence_digest", &self.evidence_digest)
+            .field("disposition", &self.disposition)
+            .field("would_be_eligible", &self.would_be_eligible)
+            .field("reasons", &self.reasons)
+            .field("protections", &self.protections)
+            .field("charged_bytes", &self.charged_bytes)
+            .field("cleanup_debt", &self.cleanup_debt)
+            .field("exclusions", &self.exclusions);
+        if let Some(provisional) = &self.provisional {
+            d.field("provisional", provisional);
+        }
+        d.finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Exclusion {
     CurrentClaim,
     Head,
@@ -229,7 +299,8 @@ pub(super) enum Exclusion {
     LateUpload,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Classification {
     pub schema: u32,
     pub lifecycle: Lifecycle,
@@ -238,7 +309,7 @@ pub(super) struct Classification {
     pub dependencies: Dependencies,
     pub capacity: CapacitySample,
     pub items: Vec<Item>,
-    pub mode: &'static str,
+    pub mode: String,
     pub destructive_effects: u64,
 }
 
@@ -365,8 +436,26 @@ pub(super) fn assess(
                 owner,
             ));
         }
+        for attempt in &roster.registered {
+            let observation = roster
+                .observations
+                .iter()
+                .find(|o| o.root == attempt.key.root);
+            items.push(classify_registered(
+                attempt,
+                observation,
+                authority.as_ref(),
+                protections.as_deref(),
+                ports.witness,
+            ));
+        }
         for observation in &roster.observations {
-            if !roster.attempts.iter().any(|a| a.root == observation.root) {
+            if !roster.attempts.iter().any(|a| a.root == observation.root)
+                && !roster
+                    .registered
+                    .iter()
+                    .any(|a| a.key.root == observation.root)
+            {
                 items.push(Item {
                     key: None,
                     root: observation.root.clone(),
@@ -379,15 +468,19 @@ pub(super) fn assess(
                     charged_bytes: observation.allocated_bytes.clone(),
                     cleanup_debt: false,
                     exclusions: Vec::new(),
+                    provisional: None,
                 });
             }
         }
     }
     if let Some(capacity) = &capacity {
+        if capacity.measurement != lifecycle.context.measurement {
+            errors.push(Unknown::Invalid("capacity measurement binding"));
+        }
         observe(
             check_capacity(
                 capacity,
-                &lifecycle.context.profile,
+                &lifecycle.context.writer_profile,
                 &capacity.volume,
                 &Peak {
                     additional_bytes: 0,
@@ -421,14 +514,20 @@ pub(super) fn assess(
         match (dependencies, capacity, authority, protections) {
             (Some(dependencies), Some(capacity), Some(authority), Some(protections)) => {
                 let record = Classification {
-                    schema: 1,
+                    schema: if lifecycle.context.measurement.is_some()
+                        || roster.as_ref().is_some_and(|r| r.schema == 2)
+                    {
+                        2
+                    } else {
+                        1
+                    },
                     lifecycle: lifecycle.clone(),
                     authority,
                     protections,
                     dependencies,
                     capacity,
                     items: items.clone(),
-                    mode: "quarantine_only",
+                    mode: "quarantine_only".into(),
                     destructive_effects: 0,
                 };
                 match seal(&record, ports.records, ports.authority) {
@@ -503,8 +602,15 @@ fn classify(
 ) -> Item {
     let mut reasons = Vec::new();
     let mut exclusions = Vec::new();
-    let evidence_digest =
-        Sha256::digest(format!("attempt-v1:{attempt:?}:{observation:?}:{owner:?}")).into();
+    let version = if attempt.key.context.measurement.is_some() {
+        2
+    } else {
+        1
+    };
+    let evidence_digest = Sha256::digest(format!(
+        "attempt-v{version}:{attempt:?}:{observation:?}:{owner:?}"
+    ))
+    .into();
     let owner = observe(owner, &mut reasons);
     let charged_bytes = match observation {
         Some(observation) => {
@@ -533,7 +639,7 @@ fn classify(
     let disposition = if attempt.no_resume {
         Disposition::Quarantined
     } else if current
-        && matches!(attempt.claim, Claim::Applied | Claim::Pending)
+        && matches!(attempt.claim, Claim::Applied)
         && owner == Some(OwnerWitness::Active)
     {
         exclusions.push(Exclusion::CurrentClaim);
@@ -591,6 +697,7 @@ fn classify(
         charged_bytes,
         cleanup_debt: attempt.late_upload,
         exclusions,
+        provisional: None,
     }
 }
 
@@ -599,6 +706,121 @@ fn revalidate(authority: &impl AuthorityView, expected: &Dependencies) -> Eviden
         return Err(Unknown::Changed);
     }
     Ok(())
+}
+
+fn classify_registered(
+    attempt: &RegisteredAttempt,
+    observation: Option<&RootObservation>,
+    authority: Option<&Authority>,
+    protections: Option<&[Protection]>,
+    witness: &impl ProcessWitness,
+) -> Item {
+    let key = match &attempt.evidence {
+        AttemptEvidence::Claimed { writer, .. } => Some(AttemptKey {
+            context: attempt.key.context.clone(),
+            epoch: attempt.key.epoch,
+            nonce: attempt.key.nonce.clone(),
+            writer: writer.clone(),
+        }),
+        _ => None,
+    };
+    let mut reasons = Vec::new();
+    let owner = observe(
+        match &key {
+            Some(key) => witness.owner(key),
+            None => witness.provisional_owner(&attempt.key),
+        },
+        &mut reasons,
+    );
+    match &attempt.evidence {
+        AttemptEvidence::PreparationFailed { settled_no_work }
+        | AttemptEvidence::ClaimNotStarted { settled_no_work } => {
+            observe(nonempty(settled_no_work), &mut reasons);
+        }
+        AttemptEvidence::ClaimOutcomeUnknown => reasons.push(Unknown::Missing("claim readback")),
+        _ => {}
+    }
+    if attempt.effects_settled != Ok(true) {
+        reasons.push(Unknown::Missing("unresolved mutating work"));
+    }
+    observe(nonempty(&attempt.objects_digest), &mut reasons);
+    if !matches!(attempt.tombstone_revision, Ok(n) if n > 0) {
+        reasons.push(Unknown::Missing("no-resume history"));
+    }
+    let charged_bytes = match observation {
+        Some(o) => {
+            if o.provenance != Provenance::ExactPrivateChild {
+                reasons.push(Unknown::Invalid("provenance"));
+            }
+            o.allocated_bytes.clone()
+        }
+        None => Err(Unknown::Missing("root; platform disposal unverified")),
+    };
+    let mut exclusions = Vec::new();
+    let disposition = if attempt.no_resume {
+        Disposition::Quarantined
+    } else if key
+        .as_ref()
+        .is_some_and(|key| authority.is_some_and(|a| a.attempt == *key))
+        && owner == Some(OwnerWitness::Active)
+    {
+        exclusions.push(Exclusion::CurrentClaim);
+        Disposition::Live
+    } else {
+        reasons.push(Unknown::Missing("permanent no-resume acknowledgement"));
+        Disposition::Unknown
+    };
+    if attempt.stage != Stage::Disposed && disposition != Disposition::Live {
+        reasons.push(Unknown::Missing("terminal attempt disposition"));
+    }
+    let protected = protections
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| attempt.set_ids.contains(&p.set))
+        .map(|p| p.kind.clone())
+        .collect::<Vec<_>>();
+    if let Some(a) = authority {
+        if attempt.set_ids.contains(&a.head) {
+            exclusions.push(Exclusion::Head);
+        }
+        if attempt.set_ids.contains(&a.base) {
+            exclusions.push(Exclusion::Base);
+        }
+        if attempt.key.epoch >= a.epoch {
+            exclusions.push(Exclusion::EpochNotRetired);
+        }
+    }
+    if owner != Some(OwnerWitness::Closed) {
+        exclusions.push(Exclusion::OwnerNotClosed);
+        if owner == Some(OwnerWitness::Active) && disposition != Disposition::Live {
+            reasons.push(Unknown::Invalid("active owner not isolated"));
+        }
+    }
+    if attempt.late_upload {
+        exclusions.push(Exclusion::LateUpload);
+    }
+    Item {
+        key,
+        provisional: Some(attempt.key.clone()),
+        root: attempt.key.root.clone(),
+        set_ids: attempt.set_ids.clone(),
+        evidence_digest: Sha256::digest(format!(
+            "attempt-v2:{attempt:?}:{observation:?}:{owner:?}"
+        ))
+        .into(),
+        would_be_eligible: disposition == Disposition::Quarantined
+            && authority.is_some()
+            && protections.is_some()
+            && reasons.is_empty()
+            && exclusions.is_empty()
+            && protected.is_empty(),
+        disposition,
+        reasons,
+        protections: protected,
+        charged_bytes,
+        cleanup_debt: attempt.late_upload,
+        exclusions,
+    }
 }
 
 fn seal(
@@ -629,5 +851,9 @@ fn seal(
 fn digest(record: &Classification) -> [u8; 32] {
     // Internal v1 encoding: fixed field order, escaped strings, no unordered maps.
     // Changing these types requires a new encoding version, not reinterpretation of history.
-    Sha256::digest(format!("dd009-s6-v1:{record:?}").as_bytes()).into()
+    if record.schema == 1 {
+        Sha256::digest(format!("dd009-s6-v1:{record:?}").as_bytes()).into()
+    } else {
+        Sha256::digest(format!("dd009-s6-v2:{record:?}").as_bytes()).into()
+    }
 }

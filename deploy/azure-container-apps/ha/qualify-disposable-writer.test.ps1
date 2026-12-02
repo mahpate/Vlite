@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
+. (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
     $script:Checks++
@@ -16,37 +17,115 @@ $null = New-Item -ItemType Directory $scratch
 try {
     $sha = (& git rev-parse HEAD).Trim()
     $artifactPath = 'deploy/azure-container-apps/ha/measure-gateway.ps1'
-    $record = Join-Path $scratch 'record.txt'
-    [IO.File]::WriteAllText($record, 'offline fixture only')
-    $hash = (Get-FileHash $record -Algorithm SHA256).Hash.ToLowerInvariant()
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    function Write-Record([string]$Name, [string]$Text) {
+        $path = Join-Path $scratch $Name
+        [IO.File]::WriteAllText($path, $Text, $utf8)
+        @{ path = $Name; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+    }
+    function Write-JsonRecord([string]$Name, $Value) { Write-Record $Name (ConvertTo-Json -InputObject $Value -Depth 50) }
+    function New-Name([string]$Prefix) { "$Prefix-" + [guid]::NewGuid().ToString('N') + '.json' }
+    $record = Write-Record 'record.txt' 'offline fixture only'
+    $hash = $record.sha256
     $artifactHash = Get-VLiteS8GitHash $sha $artifactPath
-    $rg = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126'
-    $types = @('Microsoft.App/containerApps', 'Microsoft.App/managedEnvironments', 'Microsoft.App/managedEnvironments',
-        'Microsoft.Network/networkSecurityGroups', 'Microsoft.Network/networkSecurityGroups',
-        'Microsoft.Network/virtualNetworks', 'Microsoft.OperationalInsights/workspaces')
-    $originals = @(for ($i = 0; $i -lt 7; $i++) {
-        @{ id = "$rg/providers/$($types[$i])/original$i"; type = $types[$i]; name = "original$i"; tags = @{} }
-    })
-    $managed = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/ME_reviewed'
+    $subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
+    $rg = "/subscriptions/$subscription/resourceGroups/vlite-ha-test-20261126"
+    $provider = "$rg/providers"
+    # Decision 20(e): the coordinator's baseline at 2026-12-02T09:14:46Z.
+    $originals = @(foreach ($pair in @(
+        @('Microsoft.App/containerApps', 'vlite-ha-test-20261126'),
+        @('Microsoft.App/managedEnvironments', 'vlite-ha-qual-env-20261128'),
+        @('Microsoft.App/managedEnvironments', 'vlite-ha-test-env-20261126'),
+        @('Microsoft.Network/networkSecurityGroups', 'NRMS-b6nepfafdkujkvlitehaqualvnet1128'),
+        @('Microsoft.Network/networkSecurityGroups', 'NRMS-zflor2ukn6vm4vlitehaqualvnet1128-aca-infra'),
+        @('Microsoft.Network/virtualNetworks', 'vlitehaqualvnet1128'),
+        @('Microsoft.OperationalInsights/workspaces', 'workspace-vlitehatest202611267IQS')
+    )) { @{ id = "$provider/$($pair[0])/$($pair[1])"; type = $pair[0]; name = $pair[1]; tags = @{} } })
+    $managedName = 'ME_vlite-ha-qual-env-20261128_vlite-ha-test-20261126_westus2'
+    $managed = "/subscriptions/$subscription/resourceGroups/$managedName"
+    $environmentId = $originals[1].id
+    $runId = '123456abcdef'
+    $login = "vhas8${runId}acr.azurecr.io"
+    $digest = "sha256:$('b' * 64)"
+    $imageReference = "$login/vlite-s8@$digest"
+    $registryId = "$provider/Microsoft.ContainerRegistry/registries/vhas8${runId}acr"
+    $accountId = "$provider/Microsoft.Storage/storageAccounts/vhas8$runId"
+    $containerIds = @{}
+    foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') {
+        $containerIds[$container] = "$accountId/blobServices/default/containers/$container"
+    }
+    $identityId = @{}
+    $appId = @{}
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        $identityId[$role] = "$provider/Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-$runId-id-$role"
+    }
+    foreach ($role in 'w0', 'w1', 'rd', 'gw') { $appId[$role] = "$provider/Microsoft.App/containerApps/vha-s8-$runId-$role" }
+    $jobId = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv"
+    function New-TestBody([string]$Role) {
+        $assigned = @{}
+        $assigned[$identityId[$Role]] = @{}
+        $writer = @('--serve-mode', 'writer', '--bind', '0.0.0.0:8080', '--allow-remote', '--gateway-trust-file',
+            '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
+            '--archive-policy-file', '/run/vlite/archive-policy.json')
+        $arguments = switch ($Role) {
+            'w0' { @('/data/vectors.vlite') + $writer }
+            'w1' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
+            'rd' { @('/data/reader-a/database.vlite', '--serve-mode', 'reader', '--reader-apply-file', '/run/vlite/reader.json') }
+            'gw' { @('gateway', '--config', '/run/vlite/gateway.json') }
+            'drv' { @('authority', 'show', '--target-file', '/run/vlite/archive-target.json') }
+        }
+        $container = @{ name = 'vlite'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); args = $arguments
+            env = @(@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $Role }); resources = @{ cpu = 0.5; memory = '1Gi' }
+            volumeMounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }, @{ volumeName = 'vlite-data'; mountPath = '/data' }) }
+        $template = @{ containers = @($container); volumes = @(
+            @{ name = 'vlite-config'; storageType = 'Secret'; secrets = @(@{ secretRef = 'verify-g1'; path = 'public-keys.json' }) },
+            @{ name = 'vlite-data'; storageType = 'EmptyDir' }) }
+        $configuration = @{ secrets = @(@{ name = 'verify-g1' }) }
+        if ($Role -ceq 'drv') {
+            $configuration.triggerType = 'Manual'; $configuration.replicaTimeout = 1800; $configuration.replicaRetryLimit = 0
+            $configuration.manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
+            $properties = @{ environmentId = $environmentId; workloadProfileName = 'Consumption'
+                configuration = $configuration; template = $template }
+            $name = "vha-s8-$runId-drv"
+        } else {
+            $configuration.activeRevisionsMode = 'Single'
+            $configuration.ingress = @{ external = $false; targetPort = 8080; transport = 'http' }
+            $template.scale = @{ minReplicas = 1; maxReplicas = $(if ($Role -ceq 'gw') { 2 } else { 1 }) }
+            $properties = @{ managedEnvironmentId = $environmentId; workloadProfileName = 'Consumption'
+                configuration = $configuration; template = $template }
+            $name = "vha-s8-$runId-$Role"
+        }
+        @{ name = $name; location = 'westus2'; tags = @{ vliteHaRole = $Role }
+            identity = @{ type = 'UserAssigned'; userAssignedIdentities = $assigned }; properties = $properties }
+    }
+    $helpText = "usage: vlite-server [<db>] [--serve-mode writer|reader] [--gateway-trust-file <json>] [--reader-apply-file <json>]`n" +
+        'Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] (explicit files only); ' +
+        '[--archive-policy-file <json>] (enabled backup and archive policy); ' +
+        "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`n"
+    $policy = @{ target = @{ account = "vhas8$runId" }; enabled = $true; interval_secs = 3600; retention_enabled = $false
+        keep_sets = 3; keep_days = 30; orphan_grace_hours = 24; drill_every = 0; archive = @{ enabled = $true; interval_secs = 300 }
+        disposable_writer = @{ max_unarchived_commits = 8; max_unarchived_bytes = 1024 } }
+    $readerConfig = @{ target_file = '/run/vlite/archive-target.json'; follower_dir = '/data'; capacity_bytes = 1073741824
+        staleness_bound_ms = 60000; poll_interval_ms = 1000; isolated_pins = $true }
+    $receipt = @{ schema = 'vlite.s8-image-receipt/1'; runId = $runId; candidateSha = $sha; registryId = $registryId
+        loginServer = $login; repository = 'vlite-s8'; tag = $sha; digest = $digest; platform = 'linux/amd64'
+        dockerfile = 'Dockerfile'; target = 'api'; buildArgs = @(); buildRunId = 'ca1'
+        builtAt = [DateTimeOffset]::UtcNow.AddMinutes(-30).ToString('o'); phase1PlanSha256 = ('c' * 64)
+        registryOperationId = 'image-registry'; registryBodySha256 = ('d' * 64)
+        registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = '2026-12-03T09:00:00Z' } }
     $manifest = @{
-        schema = 's8-inputs'; version = 1; runId = '123456abcdef'; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 2; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
-        image = @{ reference = "example.invalid/vlite@sha256:$('b' * 64)"; platform = 'linux/amd64'
-            provenance = @{ path = 'record.txt'; sha256 = $hash }; buildContextSha256 = $hash }
+        image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-JsonRecord 'receipt.json' $receipt) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
-        protocolVersion = 'p/1'; profileVersion = 'private/1'
-        flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file')
-        slices = @{}; configurations = @{}
+        protocolVersion = 'p/1'
+        flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file',
+            '--writer-profile', '--writer-image-root')
+        slices = @{}; configurations = @{}; bodies = @{}
         identity = @{ deploymentId = 'deployment-1'; tenantId = 'synthetic-1'; incarnationId = 'incarnation-1'
-            authorityId = 'authority-1'; lineage = 'lineage-1'; profileSha256 = $hash }
-        testHook = @{ path = $artifactPath; symbol = 'approved-test-seam'; sha = $sha; sha256 = $artifactHash
-            isolated = $true; productionMutation = $false; mintsStoppedProof = $false }
-        infrastructure = @{ subscriptionId = '82506e98-9fdb-41f5-ab67-031005041a26'
-            resourceGroup = 'vlite-ha-test-20261126'; originals = $originals; managedGroupId = $managed
-            environmentId = $originals[1].id; resources = @(
-                @{ id = "$rg/providers/Microsoft.App/containerApps/vha-s8-123456abcdef-w0"
-                    type = 'Microsoft.App/containerApps'; name = 'vha-s8-123456abcdef-w0'; parentId = $rg }
-            ); grants = @() }
+            installationId = 'installation-1'; scopeId = 'scope-1'; lineage = '0123456789abcdef'; writerProfile = 'disposable-v1' }
+        infrastructure = @{ subscriptionId = $subscription; resourceGroup = 'vlite-ha-test-20261126'; originals = $originals
+            managedGroupId = $managed; environmentId = $environmentId }
         limits = @{ commitBudget = 8; byteBudget = 1024; reserveBytes = 512; maxReplicas = 2
             costUsd = 50; activeSeconds = 28800; cleanupSeconds = 7200 }
         retention = @{ location = 'external-reviewed-store'; durationDays = 30; acl = 'private'; reviewer = 'reviewer-1' }
@@ -54,12 +133,12 @@ try {
     }
     $requiredArtifacts = @{
         S1 = @('property', 'interleavings')
-        S2 = @('preparedImage', 'privateRoot', 'profileDescriptor', 'bootstrapReceipt', 'cli')
+        S2 = @('preparedImage', 'privateRoot', 'bootstrapReceipt', 'cli', 'witnessLog')
         S3 = @('archiveAuthorization', 'dataAdmission', 'budgetAccounting')
         S4 = @('readerEnrollment', 'routing')
-        S5 = @('lifecycleHold', 'operationReconciliation', 'regressions')
+        S5 = @('lifecycleHold', 'operationReconciliation', 'regressions', 'profileMarker', 'managedTransfer')
         S6 = @('quarantine')
-        S7 = @('twoProcess', 'template', 'integration')
+        S7 = @('twoProcess', 'template', 'integration', 'barrierMatrix')
     }
     foreach ($slice in 1..7) {
         $artifactIds = $requiredArtifacts["S$slice"]
@@ -71,68 +150,285 @@ try {
             record = @{ path = 'record.txt'; sha256 = $hash } })
             failingFirst = @{ path = 'record.txt'; sha256 = $hash } }
     }
-    foreach ($name in 'profile', 'writer', 'archiveAuthority', 'trustGateway', 'reader', 'lifecycleFault', 'capacity', 'budget', 'localImageHelp') {
+    foreach ($name in 'writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault', 'capacity') {
         $manifest.configurations[$name] = @{ path = 'record.txt'; sha256 = $hash }
+    }
+    $manifest.configurations.budget = Write-JsonRecord 'archive-policy.json' $policy
+    $manifest.configurations.localImageHelp = Write-Record 'help.txt' $helpText
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $manifest.bodies[$role] = Write-JsonRecord "body-$role.json" (New-TestBody $role) }
+    function Set-Body($Manifest, [string]$Role, [scriptblock]$Change) {
+        $body = New-TestBody $Role
+        & $Change $body | Out-Null
+        $Manifest.bodies[$Role] = Write-JsonRecord (New-Name "body-$Role") $body
+    }
+    function Set-Receipt($Manifest, [scriptblock]$Change) {
+        $copy = Copy-Doc $receipt
+        & $Change $copy | Out-Null
+        $Manifest.image.receipt = Write-JsonRecord (New-Name 'receipt') $copy
+    }
+    function Set-Policy($Manifest, [scriptblock]$Change) {
+        $copy = Copy-Doc $policy
+        & $Change $copy | Out-Null
+        $Manifest.configurations.budget = Write-JsonRecord (New-Name 'policy') $copy
+    }
+    function Remove-Artifact($Manifest, [string]$Slice, [string]$Id) {
+        $row = $Manifest.slices[$Slice]
+        $row.artifacts = @($row.artifacts | Where-Object { $_.id -cne $Id })
+        foreach ($test in $row.tests) { $test.artifactIds = @($test.artifactIds | Where-Object { $_ -cne $Id }) }
     }
     $local = @{ head = $sha; dirty = $false }
     $valid = Test-VLiteS8Inputs $manifest $scratch $local
     Assert $valid.Valid ($valid.Reasons -join '; ')
     $roundTrip = Test-VLiteS8Inputs (Copy-Doc $manifest) $scratch $local
     Assert $roundTrip.Valid ("JSON round trip invalid: " + ($roundTrip.Reasons -join '; '))
-    foreach ($mutation in @(
-        { param($m) $m.Remove('slices') },
-        { param($m) $m.slices.Remove('S7') },
-        { param($m) $m.version = 2 },
-        { param($m) $m.candidateSha = 'main' },
-        { param($m) $m.harnessSha = 'abc' },
-        { param($m) $m.image.reference = "repo:tag" },
-        { param($m) $m.image.reference = "https://repo/image@sha256:$('b' * 64)" },
-        { param($m) $m.image.reference = "repo//image@sha256:$('b' * 64)" },
-        { param($m) $m.image.reference = "repo:tag@sha256:$('b' * 64)" },
-        { param($m) $m.image.reference = "repo@sha256:$('B' * 64)" },
-        { param($m) $m.collector.sha256 = 'TODO' },
-        { param($m) $m.identity.tenantId = '<tenant>' },
-        { param($m) $m.testHook.isolated = $false },
-        { param($m) $m.testHook.mintsStoppedProof = $true },
-        { param($m) $m.flags = @('--serve-mode') },
-        { param($m) $m.configurations.profile.sha256 = 'c' * 64 },
-        { param($m) $m.slices.S2.artifacts[0].sha = 'd' * 40 },
-        { param($m) $m.slices.S3.tests[0].ignored = 1 },
-        { param($m) $m.slices.S2.artifacts = @($m.slices.S2.artifacts[0]) },
-        { param($m) $m.slices.S2.tests[0].artifactIds = @('preparedImage') },
-        { param($m) $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o') },
-        { param($m) $m.createdAt = [DateTimeOffset]::UtcNow.AddMinutes(6).ToString('o') },
-        { param($m) $m.createdAt = '2026-12-01T00:00:00' },
-        { param($m) $m.collector.sha256 = 'c' * 64 },
-        { param($m) $m.infrastructure.originals = @($m.infrastructure.originals[0..5]) },
-        { param($m) $m.limits.Remove('byteBudget') }
+    foreach ($variant in @(
+        @('zero unarchived budgets (decision 20g)', {
+            param($m)
+            $m.limits.commitBudget = 0; $m.limits.byteBudget = 0
+            Set-Policy $m { param($p) $p.disposable_writer.max_unarchived_commits = 0; $p.disposable_writer.max_unarchived_bytes = 0 }
+        }),
+        @('originals listed in another order', {
+            param($m)
+            $reversed = @($m.infrastructure.originals)
+            [Array]::Reverse($reversed)
+            $m.infrastructure.originals = $reversed
+        })
     )) {
         $copy = Copy-Doc $manifest
-        & $mutation $copy | Out-Null
-        Assert (-not (Test-VLiteS8Inputs $copy $scratch $local).Valid) 'Manifest mutation admitted'
+        & $variant[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert $result.Valid "$($variant[0]) refused: $($result.Reasons -join '; ')"
+    }
+    foreach ($mutation in @(
+        @('missing slices', { param($m) $m.Remove('slices') }, 'missing required input: s8-inputs.slices'),
+        @('missing S7', { param($m) $m.slices.Remove('S7') }, 'S7'),
+        @('version 1 manifest', { param($m) $m.version = 1 }, 'schema/version'),
+        @('unknown top-level field', { param($m) $m.testHook = @{ isolated = $true } }, 'unknown input field: s8-inputs\.testHook'),
+        @('symbolic candidate', { param($m) $m.candidateSha = 'main' }, 'candidateSha'),
+        @('short harness SHA', { param($m) $m.harnessSha = 'abc' }, 'harnessSha'),
+        @('tagged image', { param($m) $m.image.reference = 'repo:tag' }, 'repository@sha256'),
+        @('URL image', { param($m) $m.image.reference = "https://repo/image@sha256:$('b' * 64)" }, 'repository@sha256'),
+        @('empty path component', { param($m) $m.image.reference = "repo//image@sha256:$('b' * 64)" }, 'repository@sha256'),
+        @('tag and digest', { param($m) $m.image.reference = "repo:tag@sha256:$('b' * 64)" }, 'repository@sha256'),
+        @('uppercase digest', { param($m) $m.image.reference = "repo@sha256:$('B' * 64)" }, 'repository@sha256'),
+        @('placeholder collector hash', { param($m) $m.collector.sha256 = 'TODO' }, 'placeholder'),
+        @('placeholder tenant', { param($m) $m.identity.tenantId = '<tenant>' }, 'placeholder'),
+        @('changed collector bytes', { param($m) $m.collector.sha256 = 'c' * 64 }, 'collector hash mismatch'),
+        @('changed configuration bytes', { param($m) $m.configurations.writer.sha256 = 'c' * 64 }, 'configurations\.writer hash mismatch'),
+        @('artifact from another commit', { param($m) $m.slices.S2.artifacts[0].sha = 'd' * 40 }, 'source SHA mismatch'),
+        @('ignored test', { param($m) $m.slices.S3.tests[0].ignored = 1 }, 'count mismatch'),
+        @('S2 artifacts trimmed', { param($m) $m.slices.S2.artifacts = @($m.slices.S2.artifacts[0]) }, 'S2 (test refers to unknown|missing logical)'),
+        @('S2 tests trimmed', { param($m) $m.slices.S2.tests[0].artifactIds = @('preparedImage') }, 'S2 missing mapped tests'),
+        @('stale createdAt', { param($m) $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o') }, 'stale/future'),
+        @('future createdAt', { param($m) $m.createdAt = [DateTimeOffset]::UtcNow.AddMinutes(6).ToString('o') }, 'stale/future'),
+        @('createdAt without offset', { param($m) $m.createdAt = '2026-12-01T00:00:00' }, 'offset'),
+        @('missing byte budget', { param($m) $m.limits.Remove('byteBudget') }, 'limits\.byteBudget'),
+        # G1 and decision 20(g): budgets are nonnegative integers bound to the archive policy.
+        @('negative budget', { param($m) $m.limits.commitBudget = -1 }, 'nonnegative integer budget required: commitBudget'),
+        @('fractional budget', { param($m) $m.limits.byteBudget = 10.5 }, 'nonnegative integer budget required: byteBudget'),
+        @('zero replica cap', { param($m) $m.limits.maxReplicas = 0 }, 'positive limit required: maxReplicas'),
+        @('budget differs from the policy', { param($m) $m.limits.commitBudget = 7 }, 'commitBudget must equal archive policy'),
+        @('byte budget differs from the policy', { param($m) Set-Policy $m { param($p) $p.disposable_writer.max_unarchived_bytes = 1025 } }, 'byteBudget must equal archive policy'),
+        @('legacy policy without budgets', { param($m) Set-Policy $m { param($p) $p.Remove('disposable_writer') } }, 'disposable_writer'),
+        @('policy with backup drills', { param($m) Set-Policy $m { param($p) $p.drill_every = 24 } }, 'drill_every 0'),
+        @('policy with retention', { param($m) Set-Policy $m { param($p) $p.retention_enabled = $true } }, 'retention_enabled false'),
+        # G2: the S2 flags and the frozen help line.
+        @('missing --writer-profile', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-profile' }) }, 'missing runtime flag: --writer-profile'),
+        @('missing --writer-image-root', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-image-root' }) }, 'missing runtime flag: --writer-image-root'),
+        @('only the old flag set', { param($m) $m.flags = @('--serve-mode') }, 'missing runtime flag'),
+        @('help without the frozen line', { param($m) $m.configurations.localImageHelp = Write-Record (New-Name 'help') ($helpText.Replace('(disposable-v1 only)', '(disposable only)')) }, 'frozen S2 help line'),
+        @('flag absent from the help', { param($m) $m.flags += '--writer-budget' }, 'runtime flag absent from image help: --writer-budget'),
+        # G3 and decision 20(h): the profile comes from the authority marker.
+        @('legacy writer profile', { param($m) $m.identity.writerProfile = 'legacy' }, 'writerProfile must be disposable-v1'),
+        @('profile file configuration', { param($m) $m.configurations.profile = @{ path = 'record.txt'; sha256 = $hash } }, 'unknown input field: configurations\.profile'),
+        @('profile digest identity', { param($m) $m.identity.profileSha256 = $hash }, 'unknown input field: identity\.profileSha256'),
+        @('lineage not 16 hex', { param($m) $m.identity.lineage = 'lineage-1' }, 'identity\.lineage'),
+        @('installation ID with a slash', { param($m) $m.identity.installationId = 'a/b' }, 'identity\.installationId'),
+        @('S5 without the profile marker', { param($m) Remove-Artifact $m 'S5' 'profileMarker' }, 'S5 missing logical artifact mapping: profileMarker'),
+        @('S5 without the managed transfer', { param($m) Remove-Artifact $m 'S5' 'managedTransfer' }, 'S5 missing logical artifact mapping: managedTransfer'),
+        @('S2 without the witness log', { param($m) Remove-Artifact $m 'S2' 'witnessLog' }, 'S2 missing logical artifact mapping: witnessLog'),
+        @('S7 without the barrier matrix', { param($m) Remove-Artifact $m 'S7' 'barrierMatrix' }, 'S7 missing logical artifact mapping: barrierMatrix'),
+        # G13 and decisions 20(e) and (i): the frozen baseline and the reused environment.
+        @('six originals', { param($m) $m.infrastructure.originals = @($m.infrastructure.originals[0..5]) }, 'seven'),
+        @('renamed original', { param($m) $m.infrastructure.originals[0].name += 'x'; $m.infrastructure.originals[0].id += 'x' }, 'original'),
+        @('original name not matching its ID', { param($m) $m.infrastructure.originals[3].name = 'NRMS-other' }, 'original'),
+        @('original with another type', { param($m) $m.infrastructure.originals[6].type = 'Microsoft.App/jobs' }, 'original'),
+        @('duplicate original', { param($m) $m.infrastructure.originals[2] = $m.infrastructure.originals[1] }, 'original'),
+        @('another ME_ group', { param($m) $m.infrastructure.managedGroupId = "/subscriptions/$subscription/resourceGroups/ME_other" }, 'ME_'),
+        @('the test environment', { param($m) $m.infrastructure.environmentId = $originals[2].id }, 'qual environment'),
+        @('manifest-listed resources', { param($m) $m.infrastructure.resources = @() }, 'unknown input field: infrastructure\.resources'),
+        @('manifest-listed grants', { param($m) $m.infrastructure.grants = @() }, 'unknown input field: infrastructure\.grants'),
+        # Decision 26 (amends 20f): no reader input at all. A disposable-v1 reader is strict v2,
+        # generated in-run from a VerifiedEnrollment; legacy and v1 configs are refused.
+        @('legacy reader config', { param($m) $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $readerConfig }, 'configurations\.reader is retired \(decision 26\)'),
+        @('strict reader config', { param($m) $copy = Copy-Doc $readerConfig; $copy.enrollment_target = @{ prefix = 'x' }; $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $copy }, 'configurations\.reader is retired \(decision 26\)'),
+        @('reader config by reference only', { param($m) $m.configurations.reader = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.reader is retired \(decision 26\)'),
+        # Decisions 20(b) and (d): the phase-1 receipt of the production build.
+        @('image not the receipt digest', { param($m) $m.image.reference = "$login/vlite-s8@sha256:$('e' * 64)" }, 'receipt digest'),
+        @('image outside the run ACR', { param($m) $m.image.reference = "example.invalid/vlite@sha256:$('b' * 64)" }, 'receipt digest'),
+        @('barrier build target', { param($m) Set-Receipt $m { param($r) $r.target = 'gateway-measure' } }, 'production api build'),
+        @('build arguments', { param($m) Set-Receipt $m { param($r) $r.buildArgs = @('VLITE_IMAGE_BINS=all') } }, 'production api build'),
+        @('another Dockerfile', { param($m) Set-Receipt $m { param($r) $r.dockerfile = 'bindings/manylinux.Dockerfile' } }, 'production api build'),
+        @('receipt for another run', { param($m) Set-Receipt $m { param($r) $r.runId = 'aaaaaaaaaaaa' } }, 'not for this run'),
+        @('receipt for another candidate', { param($m) Set-Receipt $m { param($r) $r.candidateSha = 'e' * 40 } }, 'not for this run'),
+        @('receipt registry outside the run', { param($m) Set-Receipt $m { param($r) $r.registryId = $registryId.Replace("vhas8${runId}acr", 'foreignacr') } }, 'run-owned ACR'),
+        @('receipt with an extra tag', { param($m) Set-Receipt $m { param($r) $r.registryTags.extra = 'x' } }, 'measurement tags'),
+        @('receipt for another owner', { param($m) Set-Receipt $m { param($r) $r.registryTags.vliteMeasurementOwner = 'someone' } }, 'measurement tags'),
+        @('receipt with an unknown field', { param($m) Set-Receipt $m { param($r) $r.features = 'ha-fault-barriers' } }, 'unknown image receipt field'),
+        @('receipt schema', { param($m) Set-Receipt $m { param($r) $r.schema = 'vlite.s8-image-receipt/2' } }, 'image receipt schema'),
+        @('receipt without a plan binding', { param($m) Set-Receipt $m { param($r) $r.phase1PlanSha256 = 'x' } }, 'phase1PlanSha256'),
+        # Body admission: run apps stay inside the plan and the rulings.
+        @('missing gateway body', { param($m) $m.bodies.Remove('gw') }, 'bodies\.gw'),
+        @('body in the test environment', { param($m) Set-Body $m 'w1' { param($b) $b.properties.managedEnvironmentId = $originals[2].id } }, 'qual environment'),
+        @('body naming both environment fields', { param($m) Set-Body $m 'w1' { param($b) $b.properties.environmentId = $environmentId } }, 'qual environment'),
+        @('body with a tag image', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].image = "$login/vlite-s8:latest" } }, 'phase-1 digest'),
+        @('body with the S7 hook capability', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_HA_CONTROL'; value = '/run/vlite/control' } } }, 'VLITE_HA_CONTROL'),
+        @('body with a file share', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1] = @{ name = 'vlite-data'; storageType = 'AzureFile'; storageName = 'share' } } }, 'no file shares'),
+        @('body with a secret value', { param($m) Set-Body $m 'rd' { param($b) $b.properties.configuration.secrets[0].value = 'x' } }, 'names only'),
+        @('body with a Key Vault secret', { param($m) Set-Body $m 'rd' { param($b) $b.properties.configuration.secrets[0].keyVaultUrl = 'https://vault.invalid/secrets/x' } }, 'names only'),
+        @('volume with an undeclared secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].secretRef = 'other-g1' } }, 'undeclared secret'),
+        @('body with public ingress', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.external = $true } }, 'internal'),
+        @('disposable writer without its profile', { param($m) Set-Body $m 'w1' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[4..($a.Count - 1)]) } }, 'disposable-v1'),
+        @('disposable writer with the legacy profile', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args[1] = 'legacy' } }, 'disposable-v1'),
+        @('disposable writer root outside /data', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args[3] = '/tmp/writer-images' } }, 'disposable-v1'),
+        @('env with an undeclared secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_TOKEN'; secretRef = 'other-g1' } } }, 'undeclared secret'),
+        @('body on another workload profile', { param($m) Set-Body $m 'rd' { param($b) $b.properties.workloadProfileName = 'D4' } }, 'Consumption'),
+        @('seed writer with the disposable profile', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + @($a[1..($a.Count - 1)]) } }, 'legacy'),
+        @('reader outside reader mode', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'reader'),
+        @('gateway outside gateway mode', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'gateway'),
+        @('reader with two replicas', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
+        @('gateway above the replica cap', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.maxReplicas = 3 } }, 'maxReplicas'),
+        @('body using another role identity', { param($m) Set-Body $m 'gw' { param($b) $assigned = @{}; $assigned[$identityId.w0] = @{}; $b.identity.userAssignedIdentities = $assigned } }, 'run identity'),
+        @('body with its own measurement tag', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteMeasurement = $runId } }, 'measurement tags'),
+        @('body with its own registry', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.registries = @(@{ server = $login; identity = $identityId.w0 }) } }, 'registries'),
+        @('driver job with retries', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.replicaRetryLimit = 1 } }, 'one manual execution'),
+        @('driver job with ingress', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.ingress = @{ external = $false } } }, 'one manual execution'),
+        @('second container', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers += @{ name = 'sidecar'; image = $imageReference } } }, 'single vlite container'),
+        @('body in another region', { param($m) Set-Body $m 'w0' { param($b) $b.location = 'eastus' } }, 'location'),
+        @('body for another app name', { param($m) Set-Body $m 'w0' { param($b) $b.name = 'vlite-ha-test-20261126' } }, 'planned resource'),
+        @('body with an unknown field', { param($m) Set-Body $m 'w0' { param($b) $b.kind = 'workflowapp' } }, 'unsupported field')
+    )) {
+        $copy = Copy-Doc $manifest
+        & $mutation[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
+        Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
     }
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = $sha; dirty = $true }).Valid) 'Dirty checkout admitted'
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = ('e' * 40); dirty = $false }).Valid) 'Wrong HEAD admitted'
+
+    # The plan is derived from runId alone (decisions 20(e), (f) and (i)).
+    $plan = New-VLiteS8Plan $manifest $scratch
+    Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
+    $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') { $containerIds[$container] }) +
+        @(foreach ($role in 'w0', 'w1', 'rd', 'gw') { $appId[$role] }) + @($jobId)
+    Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
+    Assert ($plan.environmentId -ceq $environmentId -and $plan.managedGroupId -ceq $managed) 'Plan does not reuse the frozen environment and ME_ group'
+    Assert ($plan.imports[$registryId].planSha256 -ceq ('c' * 64) -and $plan.imports[$registryId].operationId -ceq 'image-registry' -and
+        $plan.imports[$registryId].bodySha256 -ceq ('d' * 64)) 'Registry is not bound to its phase-1 creation'
+    $builtIn = @{ '7f951dda-4ed3-4680-a7ca-43fe172d538d' = 'AcrPull'; 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = 'Contributor'
+        '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = 'Reader' }
+    Assert ($plan.grants.Count -eq 19) 'Grant matrix size changed'
+    $grantIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($grant in $plan.grants) {
+        $guid = $grant.roleDefinitionId.Substring($grant.roleDefinitionId.LastIndexOf('/') + 1)
+        Assert ($builtIn.ContainsKey($guid) -and $grant.roleDefinitionId -ceq
+            "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/$guid") 'Custom or malformed role (decision 20f)'
+        Assert (@($grant.Keys | Where-Object { $_ -like 'condition*' }).Count -eq 0) 'Grant carries a condition'
+        Assert ($grantIds.Add($grant.id) -and $grant.id -cmatch ('\A' + [regex]::Escape($grant.scope) +
+            '/providers/Microsoft\.Authorization/roleAssignments/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z')) 'Grant ID not exact or duplicated'
+        $scopeType = @($plan.resources | Where-Object { $_.id -ceq $grant.scope })[0].type
+        if ($builtIn[$guid] -ceq 'AcrPull') { Assert ($scopeType -ceq 'Microsoft.ContainerRegistry/registries') 'AcrPull outside the run ACR' }
+        else { Assert ($scopeType -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') 'Blob role outside a run container' }
+        Assert ($grant.assigneeId -cin @($identityId.Values)) 'Grant to a principal outside the plan'
+    }
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId[$role] -and $builtIn[$_.roleDefinitionId.Substring($_.roleDefinitionId.LastIndexOf('/') + 1)] -ceq 'AcrPull' }).Count -eq 1) "$role cannot pull the run image"
+    }
+    $contributor = '/ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+    $readerRole = '/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+    # Decision 26 Q9: the product keeps reader pins under {prefix}reader-pins/ in the coordination
+    # container (s8-authority), so that is the reader's one write grant; there is no pins container.
+    $readerWrites = @($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.rd -and $_.roleDefinitionId.EndsWith($contributor) })
+    Assert ($readerWrites.Count -eq 1 -and $readerWrites[0].scope -ceq $containerIds['s8-authority']) 'Reader does not write exactly the coordination container (decision 26 Q9)'
+    $readerReads = @($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.rd -and $_.roleDefinitionId.EndsWith($readerRole) } | ForEach-Object { $_.scope } | Sort-Object)
+    Assert (($readerReads -join "`n") -ceq ((@($containerIds['s8-data'], $containerIds['s8-reader-control']) | Sort-Object) -join "`n")) 'Reader read grants are not the data container and its control projection'
+    Assert (@($plan.resources | Where-Object { $_.name -clike '*pins*' }).Count -eq 0) 'Plan creates a pins container the product never uses'
+    # Decisions 23 and 25(b): the driver writes the control state and operations (s8-control), the
+    # authority (s8-authority), the reader projection, and archive data for seed-publish. It gets no
+    # ARM right (decision on the reader app, option a): every grant is on a run container or the ACR.
+    $driverWrites = @($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.drv -and $_.roleDefinitionId.EndsWith($contributor) } | ForEach-Object { $_.scope } | Sort-Object)
+    Assert (($driverWrites -join "`n") -ceq ((@('s8-data', 's8-authority', 's8-control', 's8-reader-control') | ForEach-Object { $containerIds[$_] } | Sort-Object) -join "`n")) 'Driver writes are not the decision-23 control, authority, projection and seed-publish data containers'
+    Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.gw -and $_.roleDefinitionId.EndsWith($contributor) }).Count -eq 0) 'Gateway can write Blob data'
+    $otherRun = Copy-Doc $manifest
+    $otherRun.runId = 'fedcba654321'
+    Refuses { New-VLiteS8Plan $otherRun $scratch } 'not for this run'
+    # The derived plan is also checked directly, so a future matrix edit cannot widen it.
+    foreach ($shape in @(
+        { $g = Copy-Doc $plan.grants; $g[0].scope = $rg; $g[0].id = "$rg/providers/Microsoft.Authorization/roleAssignments/$($g[0].name)"; $g },
+        { $g = Copy-Doc $plan.grants; $g[0].roleDefinitionId = $g[0].roleDefinitionId.Replace('7f951dda-4ed3-4680-a7ca-43fe172d538d', '8e3af657-a8ff-443c-a75c-2fe8c4bcb635'); $g },
+        { $g = Copy-Doc $plan.grants; $g[0].roleName = 'Storage Blob Data Reader'; $g },
+        { $g = Copy-Doc $plan.grants; $g[1] = $g[0]; $g },
+        { $g = Copy-Doc $plan.grants; $g[0].scope = $accountId; $g[0].id = "$accountId/providers/Microsoft.Authorization/roleAssignments/$($g[0].name)"; $g }
+    )) {
+        $badGrants = & $shape
+        Refuses { Assert-VLiteS8PlanShape $plan.resources $badGrants $originals } 'built-in role|duplicate'
+    }
+    # A non-AcrPull grant isolates the scope rule from the AcrPull-registry coupling.
+    Assert ($plan.grants[5].roleName -cne 'AcrPull') 'Grant matrix order changed: index 5 must not be AcrPull'
+    foreach ($wide in $accountId, $rg) {
+        $g = Copy-Doc $plan.grants
+        $g[5].scope = $wide; $g[5].parentId = $wide
+        $g[5].id = "$wide/providers/Microsoft.Authorization/roleAssignments/$($g[5].name)"
+        Refuses { Assert-VLiteS8PlanShape $plan.resources $g $originals } 'exact run container or registry scope'
+    }
+    # An unknown original without a type or name must not compare equal through a missing entry.
+    $unknownOriginals = @(Copy-Doc $originals)
+    $unknownOriginals[0] = @{ id = "$provider/Microsoft.App/containerApps/not-an-original" }
+    Refuses { Assert-VLiteS8Originals $unknownOriginals $managed } 'original ID/type/name'
+    $withOriginal = @($plan.resources) + @(@{ id = $originals[0].id; type = $originals[0].type; name = $originals[0].name; parentId = $rg })
+    Refuses { Assert-VLiteS8PlanShape $withOriginal $plan.grants $originals } 'original'
+    $outside = @($plan.resources) + @(@{ id = "/subscriptions/$subscription/resourceGroups/other/providers/Microsoft.App/jobs/x"; type = 'Microsoft.App/jobs'; name = 'x' })
+    Refuses { Assert-VLiteS8PlanShape $outside $plan.grants $originals } 'out-of-group'
+
     $script:Calls = [Collections.Generic.List[object]]::new()
     $deny = { param($request) $script:Calls.Add($request); throw 'transport forbidden' }
     foreach ($mode in 'ValidateInputs', 'Plan') {
         $result = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
         Assert ($result.azureCalls -eq 0 -and $result.qualification -ceq 'INCOMPLETE') "$mode claimed qualification"
+        Assert ($result.status -ceq $(if ($mode -ceq 'Plan') { 'S8_PLAN' } else { 'S8_INPUTS_VALID' })) "$mode refused valid inputs: $($result.reasons -join '; ')"
     }
     Assert ($script:Calls.Count -eq 0) 'Offline mode called transport'
     Refuses { Invoke-VLiteS8Transport ValidateInputs $deny @{ action = 'Inventory' } } 'offline'
     Refuses { Invoke-VLiteS8Transport Plan $deny @{ action = 'Inventory' } } 'offline'
     Assert ($script:Calls.Count -eq 0) 'Offline dispatcher reached injected transport'
-    $run = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
-    Assert ($run.reasons -contains 'scenario driver not implemented (needs S2-S7 barrier interface)') 'Run did not refuse'
-    Assert ($script:Calls.Count -eq 0 -and $run.azureCalls -eq 0 -and $run.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
+    foreach ($mode in 'Run', 'Image') {
+        $live = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
+        Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) "$mode did not refuse the live campaign"
+        Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') "$mode touched transport or did not refuse"
+    }
+    Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
     $hostExecutable = (Get-Process -Id $PID).Path
     $entryPoint = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
-    $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Run)
-    $cliExit = $LASTEXITCODE
-    Assert ($cliExit -eq 1) 'CLI refusal did not exit nonzero'
-    Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI refusal format changed'
-    Assert (($cliLines -join "`n").Contains('scenario driver not implemented (needs S2-S7 barrier interface)')) 'CLI Run hid missing driver'
+    # No CLI child can reach Azure: an empty Azure CLI profile has no token to give.
+    $savedAzureConfig = $env:AZURE_CONFIG_DIR
+    $env:AZURE_CONFIG_DIR = Join-Path $scratch 'no-azure-profile'
+    $null = New-Item -ItemType Directory $env:AZURE_CONFIG_DIR
+    try {
+        foreach ($mode in 'Run', 'Image') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode)
+            Assert ($LASTEXITCODE -eq 1) "CLI $mode refusal did not exit nonzero"
+            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $mode refusal format changed"
+            Assert (($cliLines -join "`n").Contains('live campaign not authorized')) "CLI $mode hid the missing authorization"
+        }
+        $manifestPath = Join-Path $scratch 'cli-manifest.json'
+        [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Postflight -Manifest $manifestPath)
+        Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
+        Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
+        Assert (($cliLines -join "`n").Contains('missing required input: ledger')) 'CLI Postflight hid the missing ledger'
+    } finally { $env:AZURE_CONFIG_DIR = $savedAzureConfig }
     $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')
     $refusal = Invoke-VLiteS8Qualification ValidateInputs $bad $scratch $local $deny
     $lines = @(Format-VLiteS8Result $refusal)
@@ -140,7 +436,7 @@ try {
     Assert ($lines[3] -match '^reasons=\[.*candidateSha.*\]$') 'No explicit refusal reason'
 
     $script:Inventory = @{ complete = $true; resources = $originals
-        groups = @(@{ id = $managed; name = 'ME_reviewed'; tags = @{} }, @{ id = $rg; name = 'vlite-ha-test-20261126'; tags = @{} })
+        groups = @(@{ id = $managed; name = $managedName; tags = @{} }, @{ id = $rg; name = 'vlite-ha-test-20261126'; tags = @{} })
         assignments = @(); routes = @(); safety = @{ environment = 'unchanged' }; sharedReferences = @() }
     $script:Remote = @{}
     $script:DeleteFails = $false
@@ -162,25 +458,7 @@ try {
             default { throw "Unexpected operation $($request.action)" }
         }
     }
-    $plan = New-VLiteS8Plan $manifest
-    Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest))) 'Plan not deterministic'
-    $accountId = "$rg/providers/Microsoft.Storage/storageAccounts/vhas8$($plan.runId)"
-    $containerId = "$accountId/blobServices/default/containers/s8-data"
-    $withContainer = Copy-Doc $manifest
-    $withContainer.infrastructure.resources += @(
-        @{ id = $accountId; type = 'Microsoft.Storage/storageAccounts'; name = "vhas8$($plan.runId)"; parentId = $rg },
-        @{ id = $containerId; type = 'Microsoft.Storage/storageAccounts/blobServices/containers'
-            name = "vhas8$($plan.runId)/default/s8-data"; parentId = "$accountId/blobServices/default" }
-    )
-    $withContainer.infrastructure.grants = @(@{
-        id = "$containerId/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-000000000001"
-        scope = $containerId; principalId = '00000000-0000-0000-0000-000000000002'
-        roleDefinitionId = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-0000-0000-000000000003'
-        conditionSha256 = $hash
-    })
-    Assert ((New-VLiteS8Plan $withContainer).resources.Count -eq 3) 'Exact child-container plan refused'
-    $withContainer.infrastructure.grants[0].scope = $rg
-    Refuses { New-VLiteS8Plan $withContainer } 'grant|scope'
+    $w0 = $appId.w0
     Refuses { Invoke-VLiteS8Transport Transport $transport @{ action = 'DeleteExact'; id = $originals[0].id } } 'ledger|owned'
     Refuses { Invoke-VLiteS8Transport Transport $transport @{ action = 'DeleteGroup'; id = $rg } } 'broad|unsupported'
     $baseline = Read-VLiteS8Baseline $plan $transport
@@ -188,7 +466,7 @@ try {
     $cleanInventory = Copy-Doc $script:Inventory
     foreach ($mutation in @(
         { $script:Inventory.resources = @($script:Inventory.resources[0..5]) },
-        { $script:Inventory.resources += @{ id = "$rg/providers/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} } },
+        { $script:Inventory.resources += @{ id = "$provider/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} } },
         { $script:Inventory.resources[0].id += '-foreign'; $script:Inventory.resources[0].name += '-foreign' },
         { $script:Inventory.groups[0].id += '-foreign' },
         { $script:Inventory.resources[0].tags.vliteMeasurement = '' },
@@ -204,23 +482,34 @@ try {
         & $mutation
         Refuses { Read-VLiteS8Baseline $plan $transport } 'baseline|inventory|original|tag|grant|duplicate|route|managed'
     }
+    # Decision 20(e): only grants at or under the group are in scope; an inherited grant in the
+    # inventory means the transport broke that contract.
+    foreach ($scope in @("/subscriptions/$subscription", '/', '/providers/Microsoft.Management/managementGroups/mg-fake')) {
+        $script:Inventory = Copy-Doc $cleanInventory
+        $script:Inventory.assignments = @(@{ scope = $scope
+            id = "$($scope.TrimEnd('/'))/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid $scope)" })
+        Refuses { Read-VLiteS8Baseline $plan $transport } 'inventory grant outside the group \(decision 20e'
+    }
+    # One canonical spelling on both editions, so hashes and ledger lines never depend on the shell.
+    Assert ((ConvertTo-VLiteS8Canonical @{ b = "x<y>'&z"; a = $null; c = @($null, 1, $true); d = "q`"b\s`n`t"; "k<`n" = 1 }) -ceq
+        '{"a":null,"b":"x<y>''&z","c":[null,1,true],"d":"q\"b\\s\u000a\u0009","k<\u000a":1}') 'Canonical JSON differs from the edition-independent form'
+    Assert ((ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical @{ d = "q`"b\s`n`t<&$([char]0x2028)" })).d -ceq
+        "q`"b\s`n`t<&$([char]0x2028)") 'Canonical JSON does not round-trip'
+    Assert ((ConvertTo-VLiteS8Canonical $null) -ceq 'null') 'Canonical null is not null'
     $script:Inventory = Copy-Doc $cleanInventory
     $ledger = [Collections.Generic.List[object]]::new()
     $journal = Join-Path $scratch 'ledger.jsonl'
-    $persist = {
-        param($entry)
-        $stream = [IO.File]::Open($journal, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        try {
-            $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $entry) + "`n")
-            $stream.Write($bytes, 0, $bytes.Length)
-            $stream.Flush($true)
-        } finally { $stream.Dispose() }
-    }
-    Refuses { Add-VLiteS8LedgerIntent $plan $ledger $plan.resources[0].id 'unflushed' ('f' * 64) $transport } 'flush|persist'
+    $persist = New-VLiteS8LedgerWriter $journal
+    Refuses { Add-VLiteS8LedgerIntent $plan $ledger $w0 'unflushed' ('f' * 64) $transport } 'flush|persist'
     Assert ($ledger.Count -eq 0) 'Unflushed intent entered ledger'
-    $intent = Add-VLiteS8LedgerIntent $plan $ledger $plan.resources[0].id 'op-1' ('f' * 64) $transport $persist
+    $intent = Add-VLiteS8LedgerIntent $plan $ledger $w0 'op-1' ('f' * 64) $transport $persist
     Assert ($intent.result -ceq 'Planned' -and $ledger.Count -eq 1) 'Intent not recorded'
     Assert ((Get-Content -LiteralPath $journal).Length -gt 0) 'Intent not persisted'
+    $fields = [string[]]@($intent.Keys)
+    [Array]::Sort($fields, [StringComparer]::Ordinal)
+    $schemaFields = [string[]]@($script:VLiteS8LedgerFields)
+    [Array]::Sort($schemaFields, [StringComparer]::Ordinal)
+    Assert (($fields -join ',') -ceq ($schemaFields -join ',')) 'Ledger intent fields and the ledger record schema diverged'
     $script:GuardCalls = [Collections.Generic.List[object]]::new()
     $recordOnly = {
         param($request)
@@ -264,7 +553,7 @@ try {
         $badCleanup = Copy-Doc $cleanup; $badCleanup[$field] = $false
         Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $badCleanup $persist } 'cleanup.*precondition|export'
     }
-    $script:Inventory.resources += @{ id = "$rg/providers/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} }
+    $script:Inventory.resources += @{ id = "$provider/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} }
     Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'foreign'
     $script:Inventory = Copy-Doc $cleanInventory
     $script:Inventory.safety.environment = 'changed'
@@ -272,7 +561,7 @@ try {
     Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'safety|projection'
     Assert (@($script:Calls | Where-Object { $_.action -ceq 'DeleteExact' }).Count -eq $beforeDeletes) 'Deleted through baseline drift'
     $script:Inventory = Copy-Doc $cleanInventory
-    $script:Inventory.groups += @{ id = "$managed-foreign"; name = 'ME_reviewed-foreign'; tags = @{} }
+    $script:Inventory.groups += @{ id = "$managed-foreign"; name = "$managedName-foreign"; tags = @{} }
     Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'managed|group'
     $script:Inventory = Copy-Doc $cleanInventory
     $script:DeleteFails = $true
@@ -288,24 +577,30 @@ try {
     $script:Remote[$intent.resourceId].id = $intent.resourceId
     Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist
     Assert ($intent.result -ceq 'Absent') 'Deletion not read-verified'
-    Assert (Test-VLiteS8Postflight $plan $baseline $ledger $transport) 'Exact restoration refused'
-    $unledgered = $plan.resources[0].id + '-unledgered'
+    $counts = Test-VLiteS8Postflight $plan $baseline $ledger $transport
+    Assert ((ConvertTo-VLiteS8Canonical $counts) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'Postflight did not report 7/0/1/0'
+    $unledgered = $w0 + '-unledgered'
     $plan.resources += @{ id = $unledgered; type = 'Microsoft.App/containerApps'; name = 'unledgered'; parentId = $rg }
     $script:Remote[$unledgered] = @{ status = 'Present'; id = $unledgered; settled = $true }
     Refuses { Test-VLiteS8Postflight $plan $baseline $ledger $transport } 'absent|unledgered'
-    $plan.resources = @($plan.resources[0]); $script:Remote.Remove($unledgered)
+    $plan.resources = @($plan.resources | Where-Object { $_.id -cne $unledgered }); $script:Remote.Remove($unledgered)
     $script:Inventory.safety.environment = 'changed'
     Refuses { Test-VLiteS8Postflight $plan $baseline $ledger $transport } 'safety|projection'
     $script:Inventory = Copy-Doc $cleanInventory
-    $script:Inventory.resources += @{ id = "$rg/providers/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} }
+    $script:Inventory.resources += @{ id = "$provider/Microsoft.App/jobs/foreign"; type = 'Microsoft.App/jobs'; name = 'foreign'; tags = @{} }
     Refuses { Test-VLiteS8Postflight $plan $baseline $ledger $transport } 'original|baseline'
+    # Planned resources are checked even with an empty ledger (a crash before the first intent).
+    $script:Inventory = Copy-Doc $cleanInventory
+    $emptyLedger = [Collections.Generic.List[object]]::new()
+    $script:Remote[$appId.gw] = @{ status = 'Present'; id = $appId.gw; settled = $true }
+    Refuses { Test-VLiteS8Postflight $plan $baseline $emptyLedger $transport } 'planned/unledgered resource or assignment not absent'
+    $script:Remote.Remove($appId.gw)
+    Assert ((Test-VLiteS8Postflight $plan $baseline $emptyLedger $transport).resources -eq 7) 'Clean postflight with an empty ledger refused'
     foreach ($call in $script:Calls) {
         Assert ($call.action -cin @('Inventory', 'GetExact', 'DeleteExact')) 'Broad operation dispatched'
-        if ($call.action -ceq 'DeleteExact') { Assert ($call.id -ceq $plan.resources[0].id) 'Broad or foreign delete' }
+        if ($call.action -ceq 'DeleteExact') { Assert ($call.id -ceq $w0) 'Broad or foreign delete' }
     }
-    $dependentManifest = Copy-Doc $withContainer
-    $dependentManifest.infrastructure.grants[0].scope = $containerId
-    $dependentPlan = New-VLiteS8Plan $dependentManifest
+    $dependentPlan = New-VLiteS8Plan $manifest $scratch
     $dependentLedger = [Collections.Generic.List[object]]::new()
     $dependentCleanup = Copy-Doc $cleanup
     $dependentCleanup.planSha256 = $dependentPlan.planSha256
@@ -318,6 +613,7 @@ try {
         $script:DependentCalls.Add($request)
         & $script:DependentInnerTransport $request
     }
+    $containerId = $containerIds['s8-data']
     foreach ($id in $accountId, $containerId) {
         $parentIntent = Add-VLiteS8LedgerIntent $dependentPlan $dependentLedger $id ("dependent-" + $dependentLedger.Count) $hash $dependentTransport $persist
         $script:Remote[$id] = @{ status = 'Present'; id = $id; settled = $true
@@ -325,13 +621,407 @@ try {
             bodySha256 = $hash; tags = Copy-Doc $parentIntent.tagsExpected }
         $null = Resolve-VLiteS8Operation $dependentPlan $parentIntent $dependentTransport $persist
     }
-    $grantId = $dependentPlan.grants[0].id
+    $grantId = @($dependentPlan.grants | Where-Object { $_.scope -ceq $containerId })[0].id
     $script:Remote[$grantId] = @{ status = 'Present'; id = $grantId; settled = $true }
     Refuses {
         Remove-VLiteS8Run $dependentPlan $dependentLedger $baseline $dependentTransport $dependentCleanup $persist
     } 'cleanup dependent not confirmed absent; parent retained'
     Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'GetExact' -and $_.id -ceq $grantId }).Count -gt 0) 'Cleanup did not observe the present dependent grant'
     Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'DeleteExact' -and $_.id -ceq $containerId }).Count -eq 0) 'Deleted parent container while dependent grant remained present'
+
+    # Postflight mode: read-only over the ARM transport (the fake ARM here), after the input
+    # window, with ledger and baseline files bound to the plan.
+    $postPlan = New-VLiteS8Plan $manifest $scratch
+    $fakeArm = New-VLiteS8FakeArm
+    $postOwned = @(foreach ($entry in @($postPlan.resources) + @($postPlan.grants)) { $entry.id })
+    $armTransport = New-VLiteS8ArmTransport -Send $fakeArm.Send -OwnedIds $postOwned -RunTokens @($runId) `
+        -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 5
+    $postBaseline = Join-Path $scratch 'post-baseline.json'
+    $null = Save-VLiteS8Baseline $postBaseline $postPlan (Read-VLiteS8Baseline $postPlan $armTransport)
+    $postLedger = Join-Path $scratch 'post-ledger.jsonl'
+    [IO.File]::WriteAllText($postLedger, '', $utf8)
+    $clean = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Assert ($clean.status -ceq 'S8_POSTFLIGHT_CLEAN') "Clean postflight refused: $($clean.reasons -join '; ')"
+    Assert ($clean.azureCalls -eq $postOwned.Count + 1) "Postflight should read one inventory and GET each planned ID once, made $($clean.azureCalls) calls"
+    $postLines = @(Format-VLiteS8Result $clean)
+    Assert (($postLines -join "`n") -ceq ("S8_POSTFLIGHT_CLEAN`nqualification=INCOMPLETE`nazureCalls=$($clean.azureCalls)`nreasons=[]`n" +
+        'postflight={"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}')) "Postflight output wrong: $($postLines -join ' | ')"
+    $old = Copy-Doc $manifest
+    $old.createdAt = [DateTimeOffset]::UtcNow.AddDays(-2).ToString('o')
+    Assert (-not (Test-VLiteS8Inputs $old $scratch $local).Valid) 'A two-day-old manifest passed input validation'
+    $oldPlan = New-VLiteS8Plan $old $scratch
+    $oldBaseline = Join-Path $scratch 'post-baseline-old.json'
+    $null = Save-VLiteS8Baseline $oldBaseline $oldPlan (Read-VLiteS8Baseline $oldPlan $armTransport)
+    $late = Invoke-VLiteS8Qualification Postflight $old $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $oldBaseline
+    Assert ($late.status -ceq 'S8_POSTFLIGHT_CLEAN') "Postflight applied the input window: $($late.reasons -join '; ')"
+    foreach ($case in @(
+        @(@{ BaselinePath = $postBaseline }, 'missing required input: ledger'),
+        @(@{ LedgerPath = $postLedger }, 'missing required input: baseline'),
+        @(@{ LedgerPath = $postLedger; BaselinePath = $oldBaseline }, 'baseline file is bound to another plan'),
+        @(@{ LedgerPath = (Join-Path $scratch 'absent.jsonl'); BaselinePath = $postBaseline }, 'missing ledger file')
+    )) {
+        $parameters = $case[0]
+        $refused = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport @parameters
+        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Postflight did not refuse before Azure: $($case[1])"
+    }
+    $pendingLedger = Join-Path $scratch 'post-pending.jsonl'
+    $pendingIntents = [Collections.Generic.List[object]]::new()
+    $null = Add-VLiteS8LedgerIntent $postPlan $pendingIntents $appId.w0 'post-op-1' ('f' * 64) $armTransport (New-VLiteS8LedgerWriter $pendingLedger)
+    $pending = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $pendingLedger -BaselinePath $postBaseline
+    Assert ($pending.status -ceq 'S8_REFUSED' -and ($pending.reasons -join '; ') -match 'cleanup ledger not confirmed absent') 'An unresolved ledger passed postflight'
+    Add-VLiteS8FakeArmItem $fakeArm $appId.gw 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-gw"; location = 'westus2'; tags = @{}; properties = @{} }
+    $leftover = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Assert ($leftover.status -ceq 'S8_REFUSED' -and ($leftover.reasons -join '; ') -match 'not absent' -and $leftover.azureCalls -gt 0) 'A leftover run app passed postflight'
+    Assert (@($fakeArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'Postflight wrote to ARM'
+
+    # Slice D2 (G10, decisions 23 and 25(b)): the create dispatcher over the fake ARM. Phase 1 took
+    # the run's one baseline before creating its ACR; phase 2 imports that ACR and creates the
+    # identities, storage, containers and grants. Each PUT follows a flushed Planned and Dispatched
+    # record, its body is derived from the plan alone, and nothing is replayed after a failure.
+    $d2Plan = New-VLiteS8Plan $manifest $scratch
+    $d2Import = $d2Plan.imports[$registryId]
+    $d2Owned = @(foreach ($entry in @($d2Plan.resources) + @($d2Plan.grants)) { $entry.id })
+    function New-D2Run([string]$Name) {
+        $arm = New-VLiteS8FakeArm
+        $path = Join-Path $scratch "$Name.jsonl"
+        $puts = [Collections.Generic.List[string]]::new()
+        $send = {
+            param($Method, $ArmPath, $Body)
+            # The ledger file, read before the request leaves; the parameter avoids $path, which
+            # PowerShell would resolve case-insensitively to the ARM path.
+            if ($Method -ceq 'PUT') {
+                $last = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllLines($path)[-1])
+                $puts.Add("$($last.result)|$($last.resourceId)|$($ArmPath.Substring(0, $ArmPath.IndexOf('?')))")
+            }
+            & $arm.Send $Method $ArmPath $Body
+        }.GetNewClosure()
+        $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $d2Owned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        $baseline = Read-VLiteS8Baseline $d2Plan $transport
+        $tags = @{ vliteMeasurementOperation = $d2Import.operationId; vliteMeasurementPlan = $d2Import.planSha256
+            vliteMeasurementBody = $d2Import.bodySha256 }
+        foreach ($key in @($d2Import.tagsExpected.Keys)) { $tags[$key] = $d2Import.tagsExpected[$key] }
+        Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $tags; properties = @{ loginServer = $login } }
+        return @{ Arm = $arm; Path = $path; Puts = $puts; Transport = $transport; Baseline = $baseline
+            Persist = (New-VLiteS8LedgerWriter $path); Ledger = [Collections.Generic.List[object]]::new() }
+    }
+    function Get-D2Op($Run, [string]$Id) { @($Run.Ledger | Where-Object { $_.resourceId -ceq $Id })[0] }
+    $d2 = New-D2Run 'd2-provision'
+    Invoke-VLiteS8Provision $d2Plan $d2.Ledger $d2.Transport $d2.Persist
+    $d2Created = @(foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') { $containerIds[$container] }) +
+        @($d2Plan.grants | ForEach-Object { $_.id })
+    Assert ((@($d2.Ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq ((@($registryId) + $d2Created) -join "`n")) 'Provisioning order differs from the plan (registry import, identities, storage, grants)'
+    Assert (@($d2.Ledger | Where-Object { $_.result -cne 'Confirmed' -or $_.cleanupState -cne 'NotStarted' }).Count -eq 0) 'Provisioning left an unconfirmed operation'
+    Assert (@($d2.Ledger | Where-Object { $_.resourceId -cin @($appId.Values) + @($jobId) }).Count -eq 0) 'D2 created an app or the job (slice D3)'
+    Assert (($d2.Puts -join "`n") -ceq (@($d2Created | ForEach-Object { "Dispatched|$_|$_" }) -join "`n")) 'A PUT went out without its flushed Dispatched record, out of order, or twice'
+    Assert (@($d2.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq $d2Created.Count) 'Provisioning sent a write other than one PUT per created resource'
+    $d2History = @{}
+    foreach ($line in [IO.File]::ReadAllLines($d2.Path)) {
+        $entry = ConvertFrom-VLiteS8Json $line
+        $d2History[$entry.resourceId] = @($d2History[$entry.resourceId] | Where-Object { $_ }) + @($entry.result)
+    }
+    Assert (($d2History[$registryId] -join ',') -ceq 'Planned,Confirmed') 'The registry import is not Planned then Confirmed'
+    foreach ($id in $d2Created) { Assert (($d2History[$id] -join ',') -ceq 'Planned,Dispatched,Confirmed') "Ledger history of $id is not Planned, Dispatched, Confirmed" }
+    $d2Reread = Read-VLiteS8Ledger $d2.Path $d2Plan
+    Assert ((ConvertTo-VLiteS8Canonical @($d2Reread)) -ceq (ConvertTo-VLiteS8Canonical @($d2.Ledger))) 'Ledger file differs from the provisioning ledger'
+    Assert (@($d2.Ledger | Where-Object { [string]::IsNullOrEmpty([string]$_.endedAtUtc) }).Count -eq 0) 'A confirmed operation has no end time'
+    # The ledger never changes an operation's binding: role, scope and method are fixed, and a
+    # recorded principal, client or API version stays as recorded.
+    $d2Lines = [IO.File]::ReadAllLines($d2.Path)
+    foreach ($case in @(
+        @($identityId.w0, 'principalId', (New-VLiteS8FakeArmGuid 'principal|tamper')),
+        @($identityId.w0, 'clientId', (New-VLiteS8FakeArmGuid 'client|tamper')),
+        @($identityId.w0, 'apiVersion', '2099-01-01'),
+        @($identityId.w0, 'requestMethod', 'POST'),
+        @($d2Plan.grants[0].id, 'principalId', (New-VLiteS8FakeArmGuid 'principal|tamper')),
+        @($d2Plan.grants[0].id, 'roleDefinitionId', "$($d2Plan.grants[0].roleDefinitionId)-other"),
+        @($d2Plan.grants[0].id, 'scope', "$($d2Plan.grants[0].scope)-other")
+    )) {
+        $tampered = ConvertFrom-VLiteS8Json (@($d2Lines | Where-Object { (ConvertFrom-VLiteS8Json $_).resourceId -ceq $case[0] })[-1])
+        $tampered[$case[1]] = $case[2]
+        $tamperPath = Join-Path $scratch ('d2-tamper-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        [IO.File]::WriteAllText($tamperPath, ((@($d2Lines) + @(ConvertTo-VLiteS8Canonical $tampered)) -join "`n") + "`n", $utf8)
+        Refuses { Read-VLiteS8Ledger $tamperPath $d2Plan } "changes the operation's $($case[1])"
+    }
+    Assert ((Get-D2Op $d2 $registryId).requestMethod -ceq 'IMPORT' -and (Get-D2Op $d2 $registryId).operationId -ceq $d2Import.operationId -and
+        (Get-D2Op $d2 $registryId).desiredBodySha256 -ceq $d2Import.bodySha256) 'Registry import not bound to its phase-1 identity'
+    $principalOf = @{}
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        $op = Get-D2Op $d2 $identityId[$role]
+        Assert ($op.principalId -ceq (New-VLiteS8FakeArmGuid "principal|vha-s8-$runId-id-$role") -and
+            $op.clientId -ceq (New-VLiteS8FakeArmGuid "client|vha-s8-$runId-id-$role")) "Identity $role principal and client IDs not recorded"
+        $principalOf[$identityId[$role]] = $op.principalId
+    }
+    $markerKeys = @('vliteMeasurementBody', 'vliteMeasurementOperation', 'vliteMeasurementPlan')
+    $runTagKeys = 'vliteMeasurement,vliteMeasurementExpires,vliteMeasurementOwner'
+    foreach ($request in @($d2.Arm.Requests | Where-Object { $_.method -ceq 'PUT' })) {
+        $id = $request.path.Substring(0, $request.path.IndexOf('?'))
+        $op = Get-D2Op $d2 $id
+        Assert (-not [string]::IsNullOrEmpty([string]$op.apiVersion) -and $request.path -ceq "$($id)?api-version=$($op.apiVersion)") "Ledger API version is not the PUT's: $id"
+        $body = ConvertFrom-VLiteS8Json $request.body
+        $unmarked = Copy-Doc $body
+        switch ($op.resourceType) {
+            'Microsoft.Authorization/roleAssignments' {
+                $grant = @($d2Plan.grants | Where-Object { $_.id -ceq $id })[0]
+                Assert ((@($body.Keys) -join ',') -ceq 'properties' -and
+                    ((@($body.properties.Keys) | Sort-Object) -join ',') -ceq 'description,principalId,principalType,roleDefinitionId') "Grant body shape differs: $id"
+                Assert ($body.properties.roleDefinitionId -ceq $grant.roleDefinitionId -and $body.properties.principalType -ceq 'ServicePrincipal' -and
+                    $body.properties.principalId -ceq $principalOf[$grant.assigneeId] -and $op.principalId -ceq $principalOf[$grant.assigneeId] -and
+                    $op.roleDefinitionId -ceq $grant.roleDefinitionId -and $op.scope -ceq $grant.scope) "Grant $id is not bound to its assignee principal"
+                Assert ($body.properties.description -ceq "vlite-s8 operation=$($op.operationId) plan=$($d2Plan.planSha256) body=$($op.desiredBodySha256)") "Grant marker differs: $id"
+                $unmarked.properties.Remove('description')
+            }
+            'Microsoft.Storage/storageAccounts/blobServices/containers' {
+                Assert ((@($body.Keys) -join ',') -ceq 'properties' -and $body.properties.publicAccess -ceq 'None' -and
+                    ((@($body.properties.Keys) | Sort-Object) -join ',') -ceq 'metadata,publicAccess') "Container body shape differs: $id"
+                Assert ($body.properties.metadata.vliteMeasurementOperation -ceq $op.operationId -and
+                    $body.properties.metadata.vliteMeasurementPlan -ceq $d2Plan.planSha256 -and
+                    $body.properties.metadata.vliteMeasurementBody -ceq $op.desiredBodySha256 -and @($body.properties.metadata.Keys).Count -eq 3) "Container marker differs: $id"
+                $unmarked.properties.Remove('metadata')
+            }
+            default {
+                Assert ((((@($body.tags.Keys) | Sort-Object) -join ',') -ceq ((@($markerKeys) + $runTagKeys.Split(',') | Sort-Object) -join ','))) "Tags differ: $id"
+                Assert ($body.tags.vliteMeasurement -ceq $runId -and $body.tags.vliteMeasurementOwner -ceq 'ha-harness' -and
+                    $body.tags.vliteMeasurementExpires -ceq $d2Plan.expires -and $body.tags.vliteMeasurementOperation -ceq $op.operationId -and
+                    $body.tags.vliteMeasurementPlan -ceq $d2Plan.planSha256 -and $body.tags.vliteMeasurementBody -ceq $op.desiredBodySha256) "Tag values differ: $id"
+                Assert ($body.location -ceq 'westus2') "Location differs: $id"
+                if ($op.resourceType -ceq 'Microsoft.Storage/storageAccounts') {
+                    Assert ((((@($body.Keys) | Sort-Object) -join ',') -ceq 'kind,location,properties,sku,tags') -and $body.kind -ceq 'StorageV2' -and
+                        $body.sku.name -ceq 'Standard_ZRS' -and @($body.sku.Keys).Count -eq 1) 'Storage account kind or SKU differs'
+                    Assert ((ConvertTo-VLiteS8Canonical $body.properties) -ceq
+                        '{"allowBlobPublicAccess":false,"allowSharedKeyAccess":false,"minimumTlsVersion":"TLS1_2","supportsHttpsTrafficOnly":true}') 'Storage account hardening differs'
+                } else {
+                    Assert (((@($body.Keys) | Sort-Object) -join ',') -ceq 'location,tags') "Identity body shape differs: $id"
+                }
+                foreach ($key in $markerKeys) { $unmarked.tags.Remove($key) }
+            }
+        }
+        Assert ($request.body -ceq (ConvertTo-VLiteS8Canonical $body)) "PUT body is not canonical JSON: $id"
+        Assert ((Get-VLiteS8Sha256 ($utf8.GetBytes((ConvertTo-VLiteS8Canonical $unmarked)))) -ceq $op.desiredBodySha256) "Ledger body hash is not the unmarked PUT body: $id"
+    }
+    $d2Cleanup = Copy-Doc $cleanup
+    $d2Cleanup.planSha256 = $d2Plan.planSha256
+    Remove-VLiteS8Run $d2Plan $d2.Ledger $d2.Baseline $d2.Transport $d2Cleanup $d2.Persist
+    Assert (@($d2.Ledger | Where-Object { $_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' }).Count -eq 0) 'Cleanup left a provisioned resource'
+    Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $d2Plan $d2.Baseline $d2.Ledger $d2.Transport)) -ceq
+        '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'Provisioned run did not clean up to 7/0/1/0'
+    Assert (@($d2.Arm.Items.Keys | Where-Object { $_ -cin $d2Owned }).Count -eq 0) 'A run resource remains in the fake ARM'
+
+    # A failed create is Unknown and ends provisioning; nothing replays it, from memory or from the file.
+    $d2Fault = New-D2Run 'd2-fault'
+    $d2Fault.Arm.Faults.Add(@{ method = 'PUT'; path = "$($identityId.rd)?*"; status = 500; body = '{"error":{"code":"InternalServerError"}}'; times = 1 })
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Fault.Ledger $d2Fault.Transport $d2Fault.Persist } 'is Unknown; no retry: CreateExact failed: HTTP 500 InternalServerError'
+    Assert ((Get-D2Op $d2Fault $identityId.rd).result -ceq 'Unknown' -and
+        -not [string]::IsNullOrEmpty([string](Get-D2Op $d2Fault $identityId.rd).endedAtUtc) -and
+        (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllLines($d2Fault.Path)[-1])).result -ceq 'Unknown') 'Failed create not recorded Unknown'
+    Assert (($d2Fault.Puts -join ',') -ceq ((@('w0', 'w1', 'rd') | ForEach-Object { "Dispatched|$($identityId[$_])|$($identityId[$_])" }) -join ',')) 'Provisioning continued after an unknown create'
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Fault.Ledger $d2Fault.Transport $d2Fault.Persist } 'never replays'
+    Refuses { Invoke-VLiteS8Provision $d2Plan (Read-VLiteS8Ledger $d2Fault.Path $d2Plan) $d2Fault.Transport $d2Fault.Persist } 'never replays'
+    Assert ($d2Fault.Puts.Count -eq 3) 'An unknown create was replayed'
+    # A create whose readback is gone afterwards is Unknown (a 404 cannot exclude a delayed create).
+    $d2Gone = New-D2Run 'd2-gone'
+    $goneGets = [Collections.Generic.List[object]]::new()
+    $goneInner = $d2Gone.Transport
+    $goneTransport = {
+        param($request)
+        if ($request.action -ceq 'GetExact' -and $request.id -ceq $identityId.w0) {
+            $goneGets.Add($request)
+            if ($goneGets.Count -eq 2) { return [ordered]@{ id = $request.id; status = 'Absent'; settled = $true } }
+        }
+        & $goneInner $request
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Gone.Ledger $goneTransport $d2Gone.Persist } 'is Unknown; no retry'
+    Assert ((Get-D2Op $d2Gone $identityId.w0).result -ceq 'Unknown' -and $d2Gone.Puts.Count -eq 1 -and
+        (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllLines($d2Gone.Path)[-1])).result -ceq 'Unknown') 'A create without its readback was not recorded Unknown, or the run went on'
+    # The phase-1 registry, gone between admission and confirmation, stops the run before any create.
+    $d2Vanish = New-D2Run 'd2-vanish'
+    $vanishGets = [Collections.Generic.List[object]]::new()
+    $vanishInner = $d2Vanish.Transport
+    $vanishTransport = {
+        param($request)
+        if ($request.action -ceq 'GetExact' -and $request.id -ceq $registryId) {
+            $vanishGets.Add($request)
+            if ($vanishGets.Count -eq 2) { return [ordered]@{ id = $request.id; status = 'Absent'; settled = $true } }
+        }
+        & $vanishInner $request
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Vanish.Ledger $vanishTransport $d2Vanish.Persist } 'registry import not confirmed'
+    Assert ($d2Vanish.Ledger.Count -eq 1 -and $d2Vanish.Ledger[0].result -ceq 'Unknown' -and $d2Vanish.Puts.Count -eq 0) 'A vanished registry import went on provisioning'
+    # A run stopped between operations resumes from its ledger file: confirmed operations are never
+    # sent again, and the rest follow in plan order.
+    $d2Resume = New-D2Run 'd2-resume'
+    $null = Import-VLiteS8Registry $d2Plan $d2Resume.Ledger $d2Resume.Transport $d2Resume.Persist
+    $null = Invoke-VLiteS8Create $d2Plan $d2Resume.Ledger (Get-VLiteS8OwnedEntry $d2Plan $identityId.w0) $d2Resume.Transport $d2Resume.Persist
+    Refuses { Import-VLiteS8Registry $d2Plan $d2Resume.Ledger $d2Resume.Transport $d2Resume.Persist } 'already ledgered'
+    Invoke-VLiteS8Provision $d2Plan (Read-VLiteS8Ledger $d2Resume.Path $d2Plan) $d2Resume.Transport $d2Resume.Persist
+    $d2Resumed = Read-VLiteS8Ledger $d2Resume.Path $d2Plan
+    Assert ((@($d2Resumed | ForEach-Object { "$($_.resourceId)|$($_.result)" }) -join "`n") -ceq
+        (@(@($registryId) + $d2Created | ForEach-Object { "$_|Confirmed" }) -join "`n")) 'A resumed run did not finish the plan in order'
+    Assert (($d2Resume.Puts -join "`n") -ceq (@($d2Created | ForEach-Object { "Dispatched|$_|$_" }) -join "`n")) 'A resumed run sent a confirmed create again'
+    # Nothing is provisioned beside an operation whose cleanup has started.
+    $d2Cleaning = Read-VLiteS8Ledger $d2Resume.Path $d2Plan
+    $d2Cleaning[1].cleanupState = 'Dispatched'
+    $resumeWrites = @($d2Resume.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Cleaning $d2Resume.Transport $d2Resume.Persist } 'never replays'
+    Assert (@($d2Resume.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq $resumeWrites) 'Provisioning wrote beside an operation under cleanup'
+    # A resource that provisions Failed is ours (Confirmed, so cleanup deletes it) and stops the run.
+    $d2Failed = New-D2Run 'd2-failed'
+    $d2Failed.Arm.Outcome = 'Failed'
+    Refuses { Invoke-VLiteS8Provision $d2Plan $d2Failed.Ledger $d2Failed.Transport $d2Failed.Persist } 'provisioned Failed'
+    Assert ((Get-D2Op $d2Failed $accountId).result -ceq 'Confirmed' -and
+        @($d2Failed.Puts | Where-Object { $_ -clike '*/blobServices/*' }).Count -eq 0) 'A failed storage account did not stop provisioning'
+    Remove-VLiteS8Run $d2Plan $d2Failed.Ledger $d2Failed.Baseline $d2Failed.Transport $d2Cleanup $d2Failed.Persist
+    Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $d2Plan $d2Failed.Baseline $d2Failed.Ledger $d2Failed.Transport)) -ceq
+        '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'A stopped run did not clean up to 7/0/1/0'
+    # Phase 2 imports only the receipt's registry, exactly as phase 1 left it.
+    foreach ($case in @(
+        @('absent', { param($item, $arm) $null = $arm.Items.Remove($registryId) }, 'not the phase-1 receipt registry'),
+        @('another plan', { param($item) $item.doc.tags.vliteMeasurementPlan = 'e' * 64 }, 'not the phase-1 receipt registry'),
+        @('another operation', { param($item) $item.doc.tags.vliteMeasurementOperation = 'other-op' }, 'not the phase-1 receipt registry'),
+        @('another body', { param($item) $item.doc.tags.vliteMeasurementBody = 'e' * 64 }, 'not the phase-1 receipt registry'),
+        @('failed', { param($item) $item.outcome = 'Failed' }, 'not the phase-1 receipt registry'),
+        @('another expiry', { param($item) $item.doc.tags.vliteMeasurementExpires = '2026-12-04T09:00:00Z' }, 'phase-1 receipt tags')
+    )) {
+        $d2Import1 = New-D2Run ('d2-import-' + [guid]::NewGuid().ToString('N'))
+        & $case[1] $d2Import1.Arm.Items[$registryId] $d2Import1.Arm
+        Refuses { Invoke-VLiteS8Provision $d2Plan $d2Import1.Ledger $d2Import1.Transport $d2Import1.Persist } $case[2]
+        Assert ($d2Import1.Ledger.Count -eq 0 -and @($d2Import1.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) "Registry import ($($case[0])) wrote or entered the ledger"
+    }
+    # The import admits only a settled, present readback of the registry itself (scripted readbacks).
+    $importOk = [ordered]@{ id = $registryId; status = 'Present'; settled = $true; provisioningState = 'Succeeded'
+        operationId = $d2Import.operationId; planSha256 = $d2Import.planSha256; bodySha256 = $d2Import.bodySha256
+        tags = (Copy-Doc $d2Import.tagsExpected); principalId = $null; clientId = $null; roleDefinitionId = $null; scope = $null }
+    $importPersisted = [Collections.Generic.List[object]]::new()
+    $importPersist = { param($entry) $importPersisted.Add($entry) }.GetNewClosure()
+    $importScripted = { param($request) $importOk }.GetNewClosure()
+    $importLedger = [Collections.Generic.List[object]]::new()
+    Assert ((Import-VLiteS8Registry $d2Plan $importLedger $importScripted $importPersist).result -ceq 'Confirmed' -and
+        $importPersisted.Count -eq 2) 'The scripted receipt registry was not imported'
+    foreach ($case in @(@{ settled = $false }, @{ settled = 'True' }, @{ status = 'Absent' }, @{ id = $identityId.w0 })) {
+        $importReadback = Copy-Doc $importOk
+        foreach ($key in @($case.Keys)) { $importReadback[$key] = $case[$key] }
+        $importScripted = { param($request) $importReadback }.GetNewClosure()
+        $importLedger = [Collections.Generic.List[object]]::new()
+        Refuses { Import-VLiteS8Registry $d2Plan $importLedger $importScripted $importPersist } 'not the phase-1 receipt registry'
+        Assert ($importLedger.Count -eq 0 -and $importPersisted.Count -eq 2) "A scripted registry readback was imported: $(ConvertTo-VLiteS8Canonical $case)"
+    }
+    # The create gate: only a flushed Dispatched intent for that exact ID, with the plan's own body.
+    $gateCalls = [Collections.Generic.List[object]]::new()
+    $gateRecord = { param($request) $gateCalls.Add($request); @{ id = $request.id; status = 'Present'; settled = $true } }.GetNewClosure()
+    $gateIntent = @{ runId = $runId; planSha256 = $d2Plan.planSha256; resourceId = $identityId.w0; operationId = 'gate-op'; baseline = $false
+        result = 'Dispatched'; cleanupState = 'NotStarted'; principalId = $null
+        desiredBodySha256 = (Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $identityId.w0) $null)) }
+    $null = Invoke-VLiteS8Transport Transport $gateRecord @{ action = 'CreateExact'; id = $identityId.w0; body = '{"location":"eastus"}' } $d2Plan $gateIntent
+    Assert ($gateCalls.Count -eq 1 -and $gateCalls[0].body -is [string] -and
+        (ConvertFrom-VLiteS8Json $gateCalls[0].body).tags.vliteMeasurementOperation -ceq 'gate-op' -and
+        (ConvertFrom-VLiteS8Json $gateCalls[0].body).location -ceq 'westus2') 'The gate did not send the marked plan body (or kept the caller body)'
+    $gateCalls.Clear()
+    $grantZero = $d2Plan.grants[0]
+    foreach ($case in @(
+        @('no ledger intent', $identityId.w0, @{}, 'ledger-owned create authorization required'),
+        @('a Planned intent', $identityId.w0, @{ result = 'Planned' }, 'not a dispatched ledger-owned exact ID'),
+        @('an Unknown intent', $identityId.w0, @{ result = 'Unknown' }, 'not a dispatched ledger-owned exact ID'),
+        @('a cleaned intent', $identityId.w0, @{ cleanupState = 'Dispatched' }, 'not a dispatched ledger-owned exact ID'),
+        @('another resource', $identityId.w1, @{}, 'not a dispatched ledger-owned exact ID'),
+        @('another plan', $identityId.w0, @{ planSha256 = 'e' * 64 }, 'not a dispatched ledger-owned exact ID'),
+        @('another run', $identityId.w0, @{ runId = 'other-run' }, 'not a dispatched ledger-owned exact ID'),
+        @('a baseline intent', $identityId.w0, @{ baseline = $true }, 'not a dispatched ledger-owned exact ID'),
+        @('an untyped baseline flag', $identityId.w0, @{ baseline = $null }, 'not a dispatched ledger-owned exact ID'),
+        @('another body', $identityId.w0, @{ desiredBodySha256 = 'e' * 64 }, 'differs from the ledger desired body'),
+        @('a grant without its principal', $grantZero.id, @{ resourceId = $grantZero.id }, 'assignee principal'),
+        @('an app', $appId.w0, @{ resourceId = $appId.w0 }, 'per-run secret injection'),
+        @('the driver job', $jobId, @{ resourceId = $jobId }, 'per-run secret injection'),
+        @('the registry', $registryId, @{ resourceId = $registryId }, 'imported from phase 1'),
+        @('an original', $originals[0].id, @{ resourceId = $originals[0].id }, 'not exact plan-owned'),
+        @('the environment', $environmentId, @{ resourceId = $environmentId }, 'not exact plan-owned')
+    )) {
+        $caseIntent = Copy-Doc $gateIntent
+        foreach ($key in @($case[2].Keys)) { $caseIntent[$key] = $case[2][$key] }
+        if ($case[0] -ceq 'no ledger intent') { $caseIntent = $null }
+        Refuses { Invoke-VLiteS8Transport Transport $gateRecord @{ action = 'CreateExact'; id = $case[1] } $d2Plan $caseIntent } $case[3]
+    }
+    Assert ($gateCalls.Count -eq 0) 'A refused create reached the transport'
+    # Slice D2 derives bodies for identities, storage and grants only, and binds a principal to grants only.
+    foreach ($case in @(
+        @($appId.w0, $null, 'no slice-D2 body'),
+        @($jobId, $null, 'no slice-D2 body'),
+        @($registryId, $null, 'no slice-D2 body'),
+        @($identityId.w0, (New-VLiteS8FakeArmGuid 'principal|body'), 'only a grant body binds a principal'),
+        @($grantZero.id, $null, 'grant body needs the assignee principal'),
+        @($grantZero.id, 'not-a-guid', 'grant body needs the assignee principal')
+    )) {
+        Refuses { Get-VLiteS8DesiredBody $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $case[0]) $case[1] } $case[2]
+    }
+    # A grant binds only to its own assignee identity, confirmed with a principal and not being cleaned up.
+    $grantW0 = @($d2Plan.grants | Where-Object { $_.assigneeId -ceq $identityId.w0 })[0]
+    $principalW0 = New-VLiteS8FakeArmGuid 'principal|direct-w0'
+    $d2Persisted = [Collections.Generic.List[object]]::new()
+    $recordPersist = { param($entry) $d2Persisted.Add($entry) }.GetNewClosure()
+    foreach ($identityRecord in @(
+        $null,
+        @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'Dispatched'; principalId = $principalW0 },
+        @{ resourceId = $identityId.w0; result = 'Unknown'; cleanupState = 'NotStarted'; principalId = $principalW0 },
+        @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = $null },
+        @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = 'not-a-guid' },
+        @{ resourceId = $identityId.w1; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = $principalW0 }
+    )) {
+        $identityLedger = [Collections.Generic.List[object]]::new()
+        if ($null -ne $identityRecord) { $identityLedger.Add($identityRecord) }
+        Refuses { Invoke-VLiteS8Create $d2Plan $identityLedger $grantW0 $gateRecord $recordPersist } 'assignee identity not ledger-confirmed'
+    }
+    Assert ($gateCalls.Count -eq 0 -and $d2Persisted.Count -eq 0) 'A grant without its confirmed identity reached the transport or the ledger'
+    # Intents bind a principal for grants only, before any transport call.
+    $intentLedger = [Collections.Generic.List[object]]::new()
+    Refuses { Add-VLiteS8LedgerIntent $d2Plan $intentLedger $grantZero.id 'grant-op' ('f' * 64) $gateRecord $recordPersist } 'grant intent needs the assignee principal'
+    Refuses { Add-VLiteS8LedgerIntent $d2Plan $intentLedger $grantZero.id 'grant-op' ('f' * 64) $gateRecord $recordPersist -PrincipalId 'not-a-guid' } 'grant intent needs the assignee principal'
+    Refuses { Add-VLiteS8LedgerIntent $d2Plan $intentLedger $identityId.w0 'id-op' ('f' * 64) $gateRecord $recordPersist -PrincipalId (New-VLiteS8Guid 'p') } 'only a grant intent binds a principal'
+    Assert ($gateCalls.Count -eq 0 -and $intentLedger.Count -eq 0 -and $d2Persisted.Count -eq 0) 'A refused intent reached the transport or the ledger'
+    # Resolve binds what ARM reports: an identity's principal and client (recorded once, never
+    # changed) and a grant's principal, role and scope (ARM IDs compare case-insensitively).
+    $resolvePersisted = [Collections.Generic.List[object]]::new()
+    $resolvePersist = { param($entry) $resolvePersisted.Add($entry) }.GetNewClosure()
+    function New-D2Resolve([string]$Id, [string]$Type, [Collections.IDictionary]$IntentFields, [Collections.IDictionary]$ReadbackFields) {
+        $intent = @{ runId = $runId; planSha256 = $d2Plan.planSha256; resourceId = $Id; resourceType = $Type; operationId = 'resolve-op'
+            baseline = $false; result = 'Dispatched'; cleanupState = 'NotStarted'; desiredBodySha256 = ('d' * 64); tagsExpected = @{}
+            principalId = $null; clientId = $null; roleDefinitionId = $null; scope = $null; endedAtUtc = $null }
+        foreach ($key in @($IntentFields.Keys)) { $intent[$key] = $IntentFields[$key] }
+        $readback = [ordered]@{ id = $Id; status = 'Present'; settled = $true; provisioningState = ''; operationId = 'resolve-op'
+            planSha256 = $d2Plan.planSha256; bodySha256 = ('d' * 64); tags = @{}; principalId = $null; clientId = $null
+            roleDefinitionId = $null; scope = $null }
+        foreach ($key in @($ReadbackFields.Keys)) { $readback[$key] = $ReadbackFields[$key] }
+        return @{ Intent = $intent; Transport = { param($request) $readback }.GetNewClosure() }
+    }
+    $uamiType = 'Microsoft.ManagedIdentity/userAssignedIdentities'
+    $grantType = 'Microsoft.Authorization/roleAssignments'
+    $p1 = New-VLiteS8FakeArmGuid 'principal|resolve-1'
+    $p2 = New-VLiteS8FakeArmGuid 'principal|resolve-2'
+    $c1 = New-VLiteS8FakeArmGuid 'client|resolve-1'
+    $bound = @{ principalId = $p1; roleDefinitionId = $grantW0.roleDefinitionId; scope = $grantW0.scope }
+    $resolved = New-D2Resolve $identityId.w0 $uamiType @{} @{ principalId = $p1; clientId = $c1 }
+    $null = Resolve-VLiteS8Operation $d2Plan $resolved.Intent $resolved.Transport $resolvePersist
+    Assert ($resolved.Intent.result -ceq 'Confirmed' -and $resolved.Intent.principalId -ceq $p1 -and $resolved.Intent.clientId -ceq $c1 -and
+        $resolvePersisted[-1].principalId -ceq $p1 -and $resolvePersisted[-1].clientId -ceq $c1) 'Resolve did not record the identity principal and client'
+    $resolved = New-D2Resolve $grantW0.id $grantType $bound @{ principalId = $p1
+        roleDefinitionId = $grantW0.roleDefinitionId.ToUpperInvariant(); scope = $grantW0.scope.ToLowerInvariant() }
+    $null = Resolve-VLiteS8Operation $d2Plan $resolved.Intent $resolved.Transport $resolvePersist
+    Assert ($resolved.Intent.result -ceq 'Confirmed') 'ARM ID casing refused a bound grant readback'
+    foreach ($case in @(
+        @('identity without client', $identityId.w0, $uamiType, @{}, @{ principalId = $p1 }, 'identity readback lacks its clientId'),
+        @('identity without principal', $identityId.w0, $uamiType, @{}, @{ clientId = $c1 }, 'identity readback lacks its principalId'),
+        @('identity principal changed', $identityId.w0, $uamiType, @{ principalId = $p2 }, @{ principalId = $p1; clientId = $c1 }, 'identity principalId changed'),
+        @('identity client changed', $identityId.w0, $uamiType, @{ clientId = $p2 }, @{ principalId = $p1; clientId = $c1 }, 'identity clientId changed'),
+        @('phase-1 plan on a phase-2 create', $identityId.w0, $uamiType, @{}, @{ principalId = $p1; clientId = $c1; planSha256 = $d2Import.planSha256 }, 'foreign/conflicting readback'),
+        @('phase-2 plan on the import', $registryId, 'Microsoft.ContainerRegistry/registries', @{}, @{}, 'foreign/conflicting readback'),
+        @('grant to another principal', $grantW0.id, $grantType, $bound, @{ principalId = $p2; roleDefinitionId = $grantW0.roleDefinitionId; scope = $grantW0.scope }, 'role assignment principal, role or scope'),
+        @('grant of another role', $grantW0.id, $grantType, $bound, @{ principalId = $p1; roleDefinitionId = "$($grantW0.roleDefinitionId)-other"; scope = $grantW0.scope }, 'role assignment principal, role or scope'),
+        @('grant at another scope', $grantW0.id, $grantType, $bound, @{ principalId = $p1; roleDefinitionId = $grantW0.roleDefinitionId; scope = "$($grantW0.scope)-other" }, 'role assignment principal, role or scope')
+    )) {
+        $resolved = New-D2Resolve $case[1] $case[2] $case[3] $case[4]
+        $before = $resolvePersisted.Count
+        Refuses { Resolve-VLiteS8Operation $d2Plan $resolved.Intent $resolved.Transport $resolvePersist } $case[5]
+        Assert ($resolvePersisted.Count -eq $before -and $resolved.Intent.result -ceq 'Dispatched') "Resolve recorded a refused readback: $($case[0])"
+    }
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

@@ -112,9 +112,13 @@ impl ReaderApplyConfig {
             return Err(invalid("served path must be slot A"));
         }
         if let Some(target) = &config.enrollment_target {
-            target
-                .validate(&config.target_file)
-                .map_err(|_| invalid("invalid strict enrollment target"))?;
+            target.validate(&config.target_file).map_err(|error| {
+                invalid(if error.message == "unsupported strict enrollment target" {
+                    &error.message
+                } else {
+                    "invalid strict enrollment target"
+                })
+            })?;
         }
         Ok(())
     }
@@ -311,6 +315,17 @@ impl ReaderApply {
         // and copy below consumes the staleness bound.
         let anchor = progress.sample().ok_or_else(clock_invalid)?;
         let authority = sets.read_authority()?;
+        if config.enrollment_target.is_none()
+            && authority.as_ref().is_some_and(|observed| {
+                observed.record.writer_profile
+                    == Some(crate::server::authority::WriterProfile::DisposableV1)
+            })
+        {
+            return Err(error(
+                "reader_enrollment_required",
+                "the disposable-v1 reader profile requires a strict enrollment target",
+            ));
+        }
         let strict_record = config
             .enrollment_target
             .as_ref()

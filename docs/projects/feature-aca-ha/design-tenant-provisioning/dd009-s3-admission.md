@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -408,6 +408,242 @@
   - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 222 passed, 0 failed, 5 ignored.
   - `cargo test --locked --features "server compaction-test-hooks" --test server_compaction`: 9 passed. The compaction restart that calls `successor` is unchanged for a plain service.
 
+## (d) The runtime carries cuts and receipts, and places the first-head and set-protocol barriers (design 3.2 and 3.3; coordinator decision 22)
+
+- **Base.** `82622b1b` (CR-S3-4). Coordinator decision 22 (the S7 harness contracts) arrived during this slice and is folded in: the A01 oracle (22a), the frozen barrier sites (22d) and the post-bind first-head worker (22e). Decision 24(h) then lent this slice `cloud_backup.rs` and `cloud_backup/archive.rs` for (d) and (g), so the two set-protocol sites are placed here and no CR is needed for them.
+- **Finding.**
+  - Through (c), nothing in the archive runtime cut the ledger or confirmed a receipt, so only an explicit `confirm_snapshot` opened the latch or released budget. A disposable writer started by S2 would stay closed for good.
+  - `Runtime::publish` discarded `publish_ha`'s `Observed`: the exact observation of its head CAS, which is the snapshot receipt.
+  - `append_checkpoint_ha` returns its `HaCheckpoint` only after `advance_head` succeeded or was read back exactly, but discards that observation.
+  - `initial_base` skipped on the runtime directory's `published > 0`.
+  - `archive_cycle` answered `pitr_baseline_missing` while an authority had no head and no base, and otherwise appended checkpoints whatever the archived position.
+  - No barrier was placed anywhere yet.
+- **Decision: cuts and receipts.**
+  - **Snapshot** (`Runtime::publish`).
+    - Under the same owner write lock as `ops::snapshot`, a disposable writer cuts the ledger at `db.sequence` (`cut_snapshot`). The staged copy holds exactly the frames up to the cut, and its `inspection.commits` is that sequence, which `publish_ha` puts in the head.
+    - After the existing check that the selected head is this run's set, `confirm_snapshot` takes `SnapshotReceipt { observed, set_id, database_sha256 }`. `observed` is `publish_ha`'s returned observation, and `database_sha256` the database object's hash, which is the head's `chain_sha256`.
+    - A refused confirmation fails the run. The latch and position stay as they were, or become unknown on a mismatch.
+  - **Checkpoint** (`Runtime::archive_once`).
+    - Under the read lock that exports the segment, `cut_checkpoint(db.sequence, &segment)` accepts the segment only if:
+      - it continues the archived position H exactly;
+      - it is not truncated (`last_sequence == head_sequence`);
+      - the database is still at the ledger's C;
+      - `B_H + frames == B_C` holds exactly. Since frames have positive length, only the whole tail after H can carry exactly the reserved bytes.
+    - Otherwise the position becomes unknown, with reason `archive_diverged`, `segment_truncated` or `ledger_diverged`, and the next archive cycle takes a snapshot. The cut is at (C, B_C) and records the base H it continues.
+    - After `append_checkpoint_ha` returns, `confirm_checkpoint` takes `CheckpointReceipt { set_id, checkpoint }`.
+      - It revalidates ownership (`verify_then`). In the same critical section it checks that the authority record that check read is still this attempt's: epoch, writer, installation, scope and lineage.
+      - The record's head must be exactly this checkpoint: E, an index, the set, the cut's sequence and the checkpoint's chain hash.
+      - The receipt must continue H (`base_sequence`) and end at the cut.
+    - A snapshot cut, a foreign or stale cut, or a position moved since the cut confirms nothing. Any other mismatch also makes the position unknown.
+  - **Startup and the scheduler.**
+    - A disposable writer's `initial_base` never skips: only this attempt's own confirmed baseline opens its latch. The legacy skip on `published > 0` is unchanged.
+    - `archive_cycle` takes a snapshot instead of a checkpoint while `WriterFence::needs_snapshot()`, that is, while a disposable writer has no known archived position (before its first baseline, or after an unknown mark). A failed first baseline is retried every archive interval with a fresh capture, and an unknown position recovers through a new confirmed snapshot. Legacy writers are unchanged.
+  - **Fence.** `verify_then` hands its closure the authority observation it read. Existing callers ignore it, so their behaviour is unchanged.
+  - **`CutToken.continues`** is `None` for a snapshot cut and `Some(H)` for a checkpoint cut, so neither kind confirms as the other.
+  - **Test fixture.** `setup_disposable` now starts the writer as S2 will: serve mode writer, and `install_meter` before it serves. `setup_disposable_as` and `configured_as` take the attempt nonce, so tests that arm a barrier or read the process-wide log own their site. The (b2) and (c) tests that use the fixture stay green.
+- **Decision: barriers** (D-S8-1; decision 22(d); `dd009-s2-interface.md` section 9 steps 11-13).
+  - **Site.** `AttemptIdentity::barrier_site` is the S2 interface's barrier event identity (section 7): tenant = `scope_id`, attempt = the nonce's 32 hex characters, epoch = E, and no request id.
+    - `WriterFence::barrier_site` returns it for a disposable writer.
+    - `WriterFence::first_head_site` returns it only while the attempt's baseline is unconfirmed.
+    - Both return `None` for every other writer.
+  - **`after-claim-before-first-head`.** The first statement of `Runtime::initial_base`, the startup first-head path, while the baseline is unconfirmed. This is before `run_now` takes the run slot.
+    - So while the startup worker is parked there, an exact `POST /v1/admin/cloud-backup/run` can still publish the first head and answer 201 (A01).
+    - A run that holds the slot answers 409 `cloud_backup_busy`, as before.
+  - **`after-first-head-before-ready`.** `Runtime::publish`, after `publish_ha` and the selected-head check, immediately before `confirm_snapshot` applies the first receipt to the latch, while the baseline is unconfirmed.
+  - **`after-upload-before-response`.** The payload is uploaded, nothing is published, and no further authorization has run.
+    - In `Sets::publish_ha`, after the upload loop and before the manifest's authorization.
+    - In `Sets::append_checkpoint_ha`, after the segment, bundle and index uploads and before `open_archive_ha_at` and the final authorization.
+  - **`before-head-cas`.** In both functions, after the final `authorize()?`, immediately before `advance_head` with the observation captured before the uploads, which is never re-read.
+  - **How the set protocol learns the site.** A thread-local context, in the new `src/server/archive_barrier.rs` (`writer_fence::barrier_site`).
+    - The runtime enters the disposable writer's site around exactly one `publish_ha` or `append_checkpoint_ha` call. A guard restores the enclosing site, so a blocking-pool thread carries none into its next job.
+    - No signature changed. Cloud recovery, reader apply and every legacy writer enter no site and reach nothing.
+  - **Gating.** Every call site, the site construction, the accessors and the module are gated `#[cfg(any(test, feature = "ha-fault-barriers"))]`. Ordinary builds compile none of it, and `barrier.rs` is not edited.
+- **Decision 22(a), A01.** The A01 behaviour was already built in (b2), (c) and the cuts above, and is now pinned through the whole router with the runtime installed; see the A01 test below.
+  - The exact trigger is admitted on ownership and answers 201 once its first head is confirmed.
+  - The exact status view answers 200.
+  - Data routes, the set listing and `/ready` answer 503 `writer_archive_not_ready` with `x-vlite-epoch`.
+  - A wrong method or path matches no exemption: an unmatched path's route is `unmatched`.
+  - A 409 `admin_directory_disabled` appears only in router fixtures without a runtime.
+- **Decision 22(e), the post-bind first-head worker.**
+  - Nothing in S3 blocks it. `initial_base` needs archive authorization only (`check_authority` and `authorize` use `archive_authorized`), never the data latch, and holds the run slot only while it runs.
+  - It is safe on S2d's post-bind worker. `disposable_no_data_before_the_runtimes_confirmed_first_head` runs it on its own thread while HTTP requests are served.
+  - Today `vlite-server.rs:1303` awaits `initialize_archive_base` before `serve`, so HTTP is not observable until the first publication ends. Moving it to a task after bind is S2d's change.
+- **Scaffolds for the red stage.**
+  - Cuts and receipts: `CheckpointReceipt`, `CutToken.continues` and the fence wrappers existed. `Admission::cut_checkpoint` cut without any check, `confirm_checkpoint` confirmed nothing and `needs_snapshot` was always false. The runtime had none of the wiring.
+  - Barriers: `barrier_site`, `first_head_site` and the `archive_barrier` module existed, and nothing called them.
+- **Tests: cuts and receipts** (all new).
+  - `server::backup_policy::s3_tests` (`backup_policy_s3_tests.rs`), runtime against the `Memory` stores:
+    - `disposable_no_data_before_the_runtimes_confirmed_first_head` (design 4.1 row 2), through the real router.
+      - The first publication runs on its own thread and waits in a hook just before its head CAS.
+      - Meanwhile a tenant `PUT`, a tenant `GET` and `/ready` answer 503 `writer_archive_not_ready`; there is no head and no commit.
+      - After the release the head is the baseline at C0 with no index, and the same service admits all three.
+    - `disposable_initial_base_never_skips_and_retries_until_confirmed` (design 3.2 step 2; 4.1 rows 3, 4 and 12).
+      - The runtime directory claims `published` 3 and a `last_set`.
+      - One definite object upload refusal makes `initial_base` record its error, keeping no head, a closed latch and `ready()` false.
+      - The next `initial_base` publishes, sets `published` 4 and `last_set` to the head's set, and opens the latch.
+    - `disposable_first_head_opens_only_on_its_exact_confirmation` (design 4.1 rows 7-9):
+      - A same-owner CAS conflict (`AuthorityStore::barrier` in a hook just before the head CAS) answers `writer_rebase_required` with no head and a closed latch. The retry publishes a set that did not exist before and opens it.
+      - A lost CAS response (`Fault::After`) read back exactly opens it.
+      - A transfer during the object upload fences the writer with no head. That leg is a regression guard: the latch never opened before this slice.
+    - `disposable_archive_cycle_takes_a_snapshot_until_the_position_is_known`.
+      - Before any baseline, the archive cycle publishes the baseline at C0 and opens the latch.
+      - After a write and an unknown mark, it publishes a new set (no index, at C0+1) instead of a checkpoint, and the position is known again.
+    - `disposable_cut_receipt_releases_only_captured_bytes` (design 4.2 row 307), for a checkpoint and for a later snapshot.
+      - On a 2-commit budget, one write follows the baseline.
+      - A hook on the first object upload, after the cut and before the head CAS, commits a second write through the meter.
+      - The head lands at C0+1, the cut, so exactly one frame stays charged: one more write fits and the next is refused (`UnarchivedBudgetExceeded`).
+  - `server::writer_fence::tests::disposable_checkpoint_advances_only_to_its_exact_cut`, at the fence against a real authority record (baseline at 4, then frames of 100 and 50 bytes):
+    - Each cut rule refuses and makes the position unknown with its own reason: a segment from 5 (`archive_diverged`), 149 and 151 frame bytes (`ledger_diverged`), a segment truncated at 5 (`segment_truncated`), and a database at 7 (`ledger_diverged`).
+    - Receipt and head mismatches are refused and make the position unknown:
+      - receipt: set, chain, sequence 5, base 5;
+      - head: set, chain, sequence 7, a snapshot head with no index;
+      - an authority record with another installation, scope or lineage.
+    - These confirm nothing:
+      - a snapshot cut, which confirms no checkpoint;
+      - a cut older than an unknown mark, still refused after a new baseline;
+      - a cut whose base the position has left, after which the new position stays known;
+      - a checkpoint cut that another attempt (same claim, nonce 8) minted for the same tail. This case was added after the mutation batch, to kill Md15. The position stays known, and the real cut then confirms.
+    - The exact receipt moves the position to (6, 150), the cut. A frame reserved after the cut stays charged: two more fit the 3-commit cap and the third is refused.
+- **Tests: barriers and A01** (all new; `server::backup_policy::s3_tests` unless named).
+  - `disposable_first_head_barriers_pause_exactly_on_the_first_head_path` (nonce `d7`).
+    - The site is tenant `runtime`, attempt `d7`x16, E and no request.
+    - Parked at `after-claim-before-first-head`: there is no head, data answers `writer_archive_not_ready`, and the run slot is free (`try_busy` succeeds).
+    - Parked at `after-first-head-before-ready`: the head is at the authority (E, no index), but data still answers `writer_archive_not_ready`, `ready()` is false, the run slot is held (`cloud_backup_busy`) and no baseline-confirmed event is logged.
+    - Released, the latch opens with exactly one `writer_archive_baseline_confirmed` event for the attempt.
+    - Afterwards `first_head_site()` is `None`, and a second `initial_base` with both barriers armed reaches neither and publishes a new set.
+  - `disposable_first_head_receipt_after_a_transfer_never_opens_the_latch` (decision 22(d) and decision 9 condition 3; nonce `d8`).
+    - Parked at `after-first-head-before-ready` with the head landed, the authority is moved to E+1 (`prepare_transfer`).
+    - Released: the confirmation fails its authority check, and the writer is `Fenced`.
+    - `ready()` is false, and writes and reads answer `writer_authority_unavailable`, which is also the status's last error.
+    - The log holds no `writer_archive_baseline_confirmed` event for the attempt.
+  - `disposable_set_protocol_barriers_pause_before_the_head_moves` (nonce `d9`).
+    - First head, at `after-upload-before-response`: two objects are uploaded, there is no manifest and no head, and data is refused.
+    - First head, at `before-head-cas`: the manifest exists and there is no head.
+      - A same-owner authority rewrite during the pause (`AuthorityStore::barrier`) makes the CAS fail with `writer_rebase_required`, because the CAS keeps its captured observation.
+      - After the pause exactly one ownership check runs, `Handle::ha_error`'s. The final authorization had already run, so none runs between the barrier and the CAS.
+      - The next run publishes and opens.
+    - Checkpoint: paused after its three uploads (the head is still the baseline), then before its CAS (still the baseline).
+      - Exactly one ownership check runs between the two pauses (the final authorization), and one after the CAS (the receipt's revalidation).
+      - The head then moves to the checkpoint (index, sequence +1).
+  - `disposable_a01_admits_only_the_exact_run_and_status_before_its_receipt` (decision 22(a); nonce `a1`). Through `configured_routes` with the runtime installed as an archive policy installs it (no admin directory):
+    - Before any baseline:
+      - `GET /v1/admin/cloud-backup` answers 200 with the disposable budget and `published` 0.
+      - `PUT`/`GET /v1/vectors`, `POST /v1/search`, `GET /v1/database`, `GET /v1/admin/cloud-backup/sets` and `/ready` answer 503 `writer_archive_not_ready` with `x-vlite-epoch` E.
+      - So do `GET` and `PUT` on the run route, `POST /v1/admin/cloud-backup/run/`, `POST /v1/admin/cloud-backup` and `GET /v1/admin/cloud-backup/`.
+      - `/health`, `/metrics` and `/v1/admin/serve-status` answer 200 with E.
+    - The exact `POST .../run` is admitted. While it is parked at `after-first-head-before-ready` with its head landed:
+      - the status view still answers 200;
+      - every data probe still answers `writer_archive_not_ready`;
+      - nothing commits.
+    - Released, it answers 201 with the head's set, and the data probes succeed (one commit).
+  - `server::writer_fence::barrier_site::tests::an_entered_site_ends_with_its_guard`. A nested guard restores the enclosing site, and once the outer guard drops the thread reaches no site.
+  - Each barrier test arms through `Armed`, which disarms its barrier when dropped, so a failing assertion never leaves a thread parked at a barrier.
+- **Red: cuts and receipts** (`82622b1b` plus the scaffold and tests): `test result: FAILED. 4 passed; 6 failed; 0 ignored; 0 measured; 3070 filtered out`.
+  - `disposable_checkpoint_advances_only_to_its_exact_cut`, `writer_fence.rs:1758`: `another base`. The scaffold cut a segment that does not continue H.
+    - After the red run, its cases were relabelled with their unknown reasons and assert them.
+    - The record, stale-base, second-stale and foreign-attempt cases were added later. Their failing-first evidence is the mutants they kill.
+  - `disposable_archive_cycle_takes_a_snapshot_until_the_position_is_known`, `backup_policy_s3_tests.rs:527`: ``called `Result::unwrap()` on an `Err` value: ApiError { status: 409, code: "pitr_baseline_missing", .. }``.
+  - `disposable_initial_base_never_skips_and_retries_until_confirmed`, `:436`: the status had `"last_error":null` and `"published":3`; the initial base skipped.
+  - `disposable_first_head_opens_only_on_its_exact_confirmation`, `:486`: the retry after the conflict published, but `admit_mutation` answered `ApiError { status: 503, code: "writer_archive_not_ready", .. }`.
+  - `disposable_cut_receipt_releases_only_captured_bytes`, `:558`: `Io(Custom { kind: Other, error: ArchiveNotReady })` on the first write after the initial base. That is earlier than the property under test, which the mutants pin (Md2, Md7, Md24).
+  - `disposable_no_data_before_the_runtimes_confirmed_first_head`, `:410`: `PUT /v1/vectors/10: 503 Service Unavailable Some("writer_archive_not_ready")` after the release. The probes during the pause had passed.
+  - Already green, as regression guards: the four earlier S3 runtime tests on the new `setup_disposable`, and the transfer leg above.
+- **Red: barriers** (the implementation above plus the barrier scaffold and tests, no `reach` or `enter` call).
+  - `test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 3080 filtered out`. Each failed with ``called `Result::unwrap()` on an `Err` value: "ha_fault_barrier_not_arrived: the armed barrier was not reached"``:
+    - `disposable_first_head_receipt_after_a_transfer_never_opens_the_latch` at `backup_policy_s3_tests.rs:728:89`;
+    - `disposable_first_head_barriers_pause_exactly_on_the_first_head_path` at `:666:62`;
+    - `disposable_a01_admits_only_the_exact_run_and_status_before_its_receipt` at `:867:6`.
+  - `disposable_set_protocol_barriers_pause_before_the_head_moves`, run on its own: `test result: FAILED. 0 passed; 1 failed`, the same error at `:784:62`.
+  - A01's probes before its pause passed in the red run: status 200, data 503 with E, the wrong methods and paths, health and diagnostics. They are guards for (b2), (c) and the cuts above, not failing-first evidence. So are the transfer test's assertions after its pause: the property held before the barrier existed, and the barrier only makes the window reachable.
+  - `an_entered_site_ends_with_its_guard` was written with the module. Its evidence is the mutants it kills (Md41, Md42).
+- **Green.**
+  - Cuts and receipts: `-- server::backup_policy::s3_tests disposable_checkpoint_advances_only_to_its_exact_cut runtime_ha_ initial_base_runs_only`: 17 of 17, including the seven legacy HA runtime tests. With `server::writer_fence` added: 74 passed, 0 failed, 3 ignored.
+  - Everything: `-- server::backup_policy::s3_tests server::writer_fence`: 72 passed, 0 failed, 3 ignored. With `server::backup_policy server::writer_fence server::cloud_backup`: 211 passed, 0 failed, 5 ignored.
+- **Mutations.**
+  - Md1-Md25: selector `server::backup_policy::s3_tests server::writer_fence runtime_ha_ initial_base_runs_only` (74 tests), batch `d-mutations.ps1`. They ran before the barrier code existed; the logic they mutate is unchanged since.
+  - Md26-Md45: selector `server::backup_policy::s3_tests server::writer_fence`, batch `d22-mutations.ps1`.
+  - Both batches drive `mutate.ps1`, and every file was restored and its SHA-256 re-checked.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | Md1 | `publish`: the snapshot cut `if handle.writer_fence.is_disposable() {` -> `if false {` | 69 passed, 5 failed | the five runtime tests (D1-D5) |
+  | Md2 | `publish`: `if let Some(cut) = &cut {` -> `cut.as_ref().filter(\|_\| false)` (no `confirm_snapshot`) | 69 passed, 5 failed | D1-D5 |
+  | Md3 | snapshot receipt `database_sha256` -> `uploads[1].sha256.clone()` (the bundle's hash) | 69 passed, 5 failed | D1-D5 |
+  | Md4 | `initial_base`: `if !handle.writer_fence.is_disposable() && lock(..)?.status.published > 0` -> `if lock(..)?.status.published > 0` | 73 passed, 1 failed | `initial_base_never_skips_and_retries_until_confirmed` |
+  | Md5 | `archive_cycle`: `if handle.writer_fence.needs_snapshot()` -> `if false` | 73 passed, 1 failed | `archive_cycle_takes_a_snapshot_until_the_position_is_known` |
+  | Md6 | `archive_once`: the checkpoint cut `if handle.writer_fence.is_disposable() {` -> `if false {` | 73 passed, 1 failed | `cut_receipt_releases_only_captured_bytes` |
+  | Md7 | `archive_once`: no `confirm_checkpoint` (`cut.as_ref().filter(\|_\| false)`) | 73 passed, 1 failed | `cut_receipt_releases_only_captured_bytes` |
+  | Md8 | checkpoint receipt `set_id: archive.set_id.clone()` -> `String::new()` | 73 passed, 1 failed | `cut_receipt_releases_only_captured_bytes` |
+  | Md9 | `needs_snapshot`: `!admission.position_known()` -> `admission.position_known()` | 72 passed, 2 failed | `archive_cycle_takes_a_snapshot_..`, `cut_receipt_releases_only_..` |
+  | Md10 | `cut_checkpoint`: `if segment.base_sequence != sequence {` -> `if false {` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md11 | `cut_checkpoint`: `} else if segment.last_sequence != segment.head_sequence {` -> `} else if false {` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md12 | `cut_checkpoint`: `ledger.sequence != database_sequence` -> `false` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md13 | `cut_checkpoint`: the byte equality -> `false` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md14 | `cut_checkpoint`: the byte equality `!=` -> `>` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md15 | `confirm_checkpoint`: `self.check_cut(cut)?;` removed | first 74 passed (survived); after the foreign-attempt case was added, 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` (`writer_fence.rs:1915`, `confirm_checkpoint(&other, ..).is_err()`) |
+  | Md16 | `confirm_checkpoint`: the stale-base check removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md17 | `confirm_checkpoint`: `if !named \|\| !exact` -> `if !exact` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md18 | `confirm_checkpoint`: `checkpoint.base_sequence == base &&` removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md19 | `confirm_checkpoint`: `checkpoint.sequence == cut.sequence &&` removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md20 | `confirm_checkpoint`: `head.index_sha256.is_some() &&` removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md21 | `confirm_checkpoint`: `head.set_id == receipt.set_id &&` removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md22 | `confirm_checkpoint`: `head.sequence == cut.sequence &&` removed | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md23 | `confirm_checkpoint`: `head.chain_sha256 == checkpoint.chain_sha256` -> `!head.chain_sha256.is_empty()` | 73 passed, 1 failed | `checkpoint_advances_only_to_its_exact_cut` |
+  | Md24 | `confirm_checkpoint`: the position advances to the live ledger instead of the cut | 72 passed, 2 failed | `cut_receipt_releases_only_..`, `checkpoint_advances_only_..` |
+  | Md25 | `cut_checkpoint`: `continues: Some(sequence)` -> `None` | 72 passed, 2 failed | `cut_receipt_releases_only_..`, `checkpoint_advances_only_..` |
+  | Md26 | `initial_base`: `barrier::reach(Barrier::AfterClaimBeforeFirstHead, &site);` -> `let _ = site;` | 71 passed, 1 failed | `first_head_barriers_pause_exactly_on_the_first_head_path` (D7) |
+  | Md27 | `initial_base`: the site from `first_head_site()` -> `barrier_site()`, so a later `initial_base` reaches it too | 71 passed, 1 failed | D7 |
+  | Md28 | `Admission::first_head_site`: `(!self.baseline).then(\|\| self.barrier_site())` -> `Some(self.barrier_site())` | 71 passed, 1 failed | D7 |
+  | Md29 | `publish`: `barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);` -> `let _ = site;` | 69 passed, 3 failed | D7, `first_head_receipt_after_a_transfer_..` (D8), A01 |
+  | Md30 | `publish`: `after-first-head-before-ready` moved after `confirm_snapshot` | first run: D7 and D8 failed, then A01 hung (see below); rerun with the `Armed` guard: 69 passed, 3 failed | D7, D8, A01 |
+  | Md31 | `WriterFence::confirm_snapshot`: the receipt applied under the gate mutex without `verify_then` (no ownership revalidation) | 69 passed, 3 failed | D8, `disposable_recheck_fences_a_transfer_before_the_first_head`, `disposable_recheck_or_late_receipt_never_reopens_terminal_gate` |
+  | Md32 | `publish_ha`: the `after-upload-before-response` reach removed | 71 passed, 1 failed | `set_protocol_barriers_pause_before_the_head_moves` (D10) |
+  | Md33 | `publish_ha`: the `before-head-cas` reach removed | 71 passed, 1 failed | D10 |
+  | Md34 | `publish_ha`: `before-head-cas` moved before the final `authorize()?` | 71 passed, 1 failed | D10 (an ownership check now runs between the pause and the CAS) |
+  | Md35 | `append_checkpoint_ha`: the `after-upload-before-response` reach removed | 71 passed, 1 failed | D10 |
+  | Md36 | `append_checkpoint_ha`: the `before-head-cas` reach removed | 71 passed, 1 failed | D10 |
+  | Md37 | `append_checkpoint_ha`: `before-head-cas` moved before the final `authorize()?` | 71 passed, 1 failed | D10 |
+  | Md38 | `append_checkpoint_ha`: `after-upload-before-response` moved after `open_archive_ha_at` and the final `authorize()?` | 71 passed, 1 failed | D10 |
+  | Md39 | `publish`: `enter(handle.writer_fence.barrier_site())` -> `enter(None)` around `publish_ha` | 71 passed, 1 failed | D10 |
+  | Md40 | `archive_once`: `enter(..)` -> `enter(None)` around `append_checkpoint_ha` | 71 passed, 1 failed | D10 |
+  | Md41 | `Entered::drop`: the enclosing site is not restored (`let _ = previous;`) | 71 passed, 1 failed | `an_entered_site_ends_with_its_guard` |
+  | Md42 | `Entered::drop`: the site is cleared instead of restored | 71 passed, 1 failed | `an_entered_site_ends_with_its_guard` |
+  | Md43 | `AttemptIdentity::barrier_site`: attempt = the writer id instead of the nonce | 71 passed, 1 failed | D7 |
+  | Md44 | `AttemptIdentity::barrier_site`: tenant = the installation id instead of the scope | 71 passed, 1 failed | D7 |
+  | Md45 | `AttemptIdentity::barrier_site`: epoch E+1 | 70 passed, 2 failed | D7, D8 |
+
+  - All 45 are killed. Md15 needed the foreign-attempt case above, and Md30 needed the guard below.
+  - **Batch incident (Md30-Md34).**
+    - Md30's first run armed `after-first-head-before-ready`, which the mutant reaches after the confirmation. D7 and D8 failed. In A01 the assertion failed while the POST's blocking thread was parked at the barrier, so dropping the tokio runtime waited for it forever. I stopped that test process by PID, and `mutate.ps1` restored the file.
+    - Then the shared Q: volume filled (0 bytes free; another process was writing). The first runs of Md31-Md34 failed to compile and are not counted. The restore of `cloud_backup.rs` truncated the file, so I rebuilt it from `git show` plus the two barrier edits and matched its SHA-256 to the pre-batch hash (`D477D7C313D5748B…`).
+    - The fix: the barrier tests now arm through `Armed`, a guard that disarms its barrier when dropped. A failing assertion can no longer leave a thread parked.
+    - Md30-Md45 were rerun with build output on C: (`CARGO_TARGET_DIR`). Every restored file was re-hashed against the pre-batch tree.
+- **Validation** (at the commit below, after the Md26-Md45 batch and the `Armed` guard).
+  - `cargo fmt --check` passes.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes. With all features, the barrier code is compiled.
+  - `cargo check --locked --features server --lib` (no barriers compiled) and `--features "server ha-fault-barriers" --lib` both finish with no warning. They ran before the batch; the `Armed` guard since then is test-only.
+  - `cargo test --locked --features server --lib --no-fail-fast`: 3075 passed, 0 failed, 10 ignored. That is 3064 plus 11 new: the five runtime tests, the fence test, four barrier and A01 tests, and the guard test.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged.
+  - `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged.
+  - `python tests/graph_build_boundary.py`: 10 tests OK. The feature stays test-only.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 233 passed, 0 failed, 5 ignored (222 plus the 11 new).
+  - `cargo test --locked --features "server compaction-test-hooks" --test server_compaction`: 9 passed.
+- **Interface for S2** (CR-S3-1, now binding on order).
+  - `install_meter` must run before the runtime's first publication, `Service::initialize_archive_base` (`initial_base`). A disposable cut needs the ledger, so a publication before it fails closed with 503 `writer_archive_position_unknown`, and the latch stays closed.
+  - `initialize_archive_base` may run on a post-bind worker (22e).
+  - No signature changed.
+- **What this does not do.**
+  - Unresolved head outcomes (`Fault::Before`, or an unreadable readback, `writer_authority_unresolved`) and inconsistent receipts at the runtime fail the run but do not yet mark the position unknown. That is slice (e).
+  - A truncated segment (more than one 64 MiB HA segment unarchived) makes the position unknown, so a snapshot follows and writes wait for it. S8 should keep `max_unarchived_bytes` below the segment limit.
+  - The checkpoint receipt is the authority record read by the ownership revalidation, because `append_checkpoint_ha` discards its CAS observation (CR-S3-5).
+  - Still to place, in later slices:
+    - `before-new-write-admission`: the fence's admission, before the budget reservation;
+    - the group-commit leg of `after-commit-check-before-local-mutation`;
+    - `before-local-flush`;
+    - `before-backup-state-write`: status and receipt persistence after a real archive outcome.
+  - S7's deterministic test-only archive trigger is the pool hook core's, as the S2 interface section 9 says. `Runtime::run_now`/`initial_base` is the call it needs; no 60-second timer is involved.
+  - Coordinator decision 26 (CR-S4-1b, I-5 to I-7) is the next commit of this slice: the `vlite.writer-first-head/1` receipt, published create-only before the latch opens. It adds the S2 claim linkage (the claim receipt's SHA-256 and the memory-binding generation) as a parameter of `WriterFence::disposable`.
+
 ## Change requests
 
 Raised by this slice series for files outside its write scope. Each names its owner, the exact change, and the S3 test that proves the S3 side.
@@ -415,9 +651,10 @@ Raised by this slice series for files outside its write scope. Each names its ow
 - **CR-S3-1 (owner: `writer_authority.rs`, `src/bin/vlite-server.rs`). Startup wiring of a `disposable-v1` writer.**
   1. After S2's one-shot claim (`dd009-s2-interface.md` section 9 step 8), build `writer_fence::attempt::AttemptIdentity` from `PreparedImage` (section 6 table) and call `writer_fence::admission::bind(Some(identity), Some(&policy))`. Refuse startup on its error, before any data path exists. A legacy start calls `bind(None, policy)`, which must return `Profile::Legacy`, and keeps `WriterFence::new`.
   2. For `Profile::Disposable { identity, budget }`, build the fence with `WriterFence::disposable(store, claim, identity, budget)` instead of `WriterFence::new(..).with_target(..)` (the target comes from the identity). Then make the same `Claiming`, `Recovering`, `Serving` transitions as today (decision 9: ownership serves at the claim; the latch keeps data closed).
-  3. Once the restored database is open, and before the handle serves, call `fence.install_meter(&mut database)` (slice c). It begins the ledger at the database's sequence C0 and installs the engine meter. Do not also call `begin_ledger`: the ledger begins once, so the second call refuses.
-  4. Never call `confirm_snapshot` from startup. The latch opens only through the runtime's first confirmed baseline (slice d), after the barrier `after-claim-before-first-head`.
-  - S3 side: `disposable_claim_authorizes_archive_but_not_data`, `disposable_router_serves_no_data_before_its_first_baseline` and `disposable_recheck_fences_a_transfer_before_the_first_head`.
+  3. Once the restored database is open, and before the handle serves, call `fence.install_meter(&mut database)` (slice c). It begins the ledger at the database's sequence C0 and installs the engine meter. Do not also call `begin_ledger`: the ledger begins once, so the second call refuses. It must run before the runtime's first publication (`Service::initialize_archive_base`): without the ledger a disposable cut fails closed with 503 `writer_archive_position_unknown` (slice d).
+  4. Never call `confirm_snapshot` from startup. The latch opens only through the runtime's first confirmed baseline (slice d). The barrier `after-claim-before-first-head` is the first statement of `Runtime::initial_base` (slice d).
+  5. Coordinator decision 22(e): run `Service::initialize_archive_base` on a worker started after the data listener binds, not awaited before `serve` as `vlite-server.rs:1303` does today. It needs archive authorization only, never the data latch (slice d).
+  - S3 side: `disposable_claim_authorizes_archive_but_not_data`, `disposable_router_serves_no_data_before_its_first_baseline`, `disposable_recheck_fences_a_transfer_before_the_first_head`, and slice (d)'s `disposable_no_data_before_the_runtimes_confirmed_first_head` and `disposable_first_head_barriers_pause_exactly_on_the_first_head_path`.
 - **CR-S3-2 (resolved by coordinator decision 12; implemented in slice (b2) inside `WriterFence::admit`, no integrator change). Archive-control admin routes on a disposable writer.**
   - Decision 12a admits exactly `POST /v1/admin/cloud-backup/run` on ownership alone. Decision 12b exempts no drill: a disposable policy needs `drill_every` 0, and the manual drill route is refused in slice (c).
   - Original request: every non-read route is a data mutation for `WriterFence::admit`. So on a disposable writer, an operator cannot force a snapshot (`POST /v1/admin/cloud-backup/run`, routed in `backup_policy.rs:2285`) while the latch is closed, the position is unknown or the budget is exhausted, which is exactly when an archive is wanted. The scheduled archive cycle is not an HTTP request, so it still runs and recovers the latch and the budget without the operator.
@@ -430,3 +667,8 @@ Raised by this slice series for files outside its write scope. Each names its ow
 - **CR-S3-4 (integrator: `src/server.rs`). Engine refusals and the compaction successor. Done in S3 at the coordinator's direction (2026-12-02), at these two `server.rs` sites only; part 2 refuses and does not reinstall the meter. See the CR-S3-4 section above.**
   1. `impl From<Error> for ApiError`: before the final `error => internal(error)` arm, map `crate::commit_refusal(&error)` to `ApiError::from(refusal)`, exactly as `writer_fence::admission::engine_error` does. Without it, a frame the meter refuses after its request was admitted answers 500 `internal` instead of its 503 (`writer_unarchived_budget_exceeded`, `writer_archive_position_unknown`, or `writer_authority_unavailable` for `WriterClosed`). That is the queued or grouped race the meter exists for. Nothing is appended either way. Test to add with the change: a router-level version of `disposable_group_and_queued_writes_cannot_oversubscribe` that asserts the 503 on the refused requests.
   2. `Service::successor` (`server.rs:674`) clones the fence onto a new database without the meter. A disposable writer cannot reach it today (managed compaction needs the admin directory, CR-S3-3). Still, the successor must refuse a disposable fence (`writer_fence.is_disposable()`) until compaction is designed for it; alternatively it can call `install_meter` on the new database and mark the archived position unknown. Test to add: `successor` of a disposable service refuses, or the successor's first frame is metered.
+- **CR-S3-5 (owner: `cloud_backup/archive.rs`; lent to S3 for slices (d) and (g) by decision 24(h), so S3 can make it if the coordinator wants it). The checkpoint receipt should be the exact CAS observation.**
+  - `Sets::append_checkpoint_ha` discards the `Observed` that `advance_head` returns, unlike `Sets::publish_ha`. So slice (d) checks a checkpoint receipt against the authority record that `confirm_checkpoint`'s ownership revalidation reads.
+  - That is not a safety gap. The read is at least as recent as the CAS, and a head moved since then fails closed: the position becomes unknown and the next cycle snapshots.
+  - Request: return `(HaCheckpoint, Observed)`, or add a variant that does, and compare the receipt with that observation as `confirm_snapshot` does.
+  - Callers: `backup_policy.rs`, `cloud_recovery.rs:1108` (not S3's) and the tests in `cloud_backup/archive.rs`.

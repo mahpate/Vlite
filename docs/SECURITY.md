@@ -598,7 +598,12 @@ Tenant routes need a super admin and `VLITE_ADMIN_DIR`:
   otherwise). Deletion tombstones the immutable ID
   and immediately makes every bound credential fail closed (403
   `tenant_unavailable`). IDs are never reused. Unknown or deleted IDs return 404
-  `tenant_not_found` on the lifecycle routes.
+  `tenant_not_found` on the lifecycle routes. With managed tenant deployments
+  (`--tenant-deployments-file`), it first reads the published control state:
+  a DD-009 managed tenant is refused with 409 `lifecycle_managed_tenant`, and
+  an unreadable control state with 503 `control_state_unavailable` or
+  `control_state_invalid`. Nothing is deleted then; a managed tenant changes
+  only through its lifecycle operations ([HA operations](HA-ACA.md)).
 
 Apps reach a tenant with API keys bound to its ID. People use dashboard
 accounts bound to it; see

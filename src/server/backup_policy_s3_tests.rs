@@ -4,7 +4,10 @@
 //! `backup_policy.rs`, which this file does not change.
 use super::tests::{BASE, Env, archiving, code, setup};
 use super::*;
-use crate::server::authority::AuthorityStore;
+use crate::CommitRefusal;
+use crate::server::authority::{AuthorityStore, HeadRef};
+use crate::server::cloud_backup::fake::{Fault, Op};
+use crate::server::writer_authority::barrier::{self, Barrier, Site};
 use crate::server::writer_fence::admission::{
     Budget,
     tests::{budget, target},
@@ -149,9 +152,17 @@ fn disposable_policy_needs_drill_every_zero() {
 const INSTALLATION_ID: &str = "0123456789abcdef";
 
 /// A file-backed runtime whose service is a serving DD-009 disposable
-/// writer with `budget`, claimed on the runtime's target. The archive
-/// policy is not configured yet.
+/// writer with `budget`, claimed on the runtime's target and started as S2
+/// starts one: serve mode writer, and the commit meter installed on the
+/// database before it serves (CR-S3-1 step 3). The archive policy is not
+/// configured yet, and the data latch is closed.
 pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
+    setup_disposable_as(budget, 5)
+}
+
+/// `setup_disposable` for the startup attempt `[nonce; 16]`: tests that arm
+/// a barrier or read the process-wide log use their own attempt.
+fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
     let mut env = setup();
     env.runtime.seed_installation(INSTALLATION_ID).unwrap();
     let store = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
@@ -165,7 +176,7 @@ pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
         target: serde_json::from_value(target()).unwrap(),
         epoch: claim.epoch,
         writer_id: claim.writer_id.clone(),
-        attempt: AttemptNonce::new([5; 16]),
+        attempt: AttemptNonce::new([nonce; 16]),
     };
     let fence = WriterFence::disposable(
         AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
@@ -176,6 +187,10 @@ pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
     .unwrap();
     fence.transition(FenceState::Recovering).unwrap();
     fence.transition(FenceState::Serving).unwrap();
+    Arc::get_mut(&mut env.service.serve).unwrap().mode = crate::server::ServeMode::Writer;
+    fence
+        .install_meter(env.service.database.write().unwrap().as_mut().unwrap())
+        .unwrap();
     env.service.writer_fence = fence;
     (env, store)
 }
@@ -294,4 +309,688 @@ async fn disposable_writer_never_drills_or_restores() {
     let h = Handle::new(&legacy);
     assert_ne!(code(env.runtime.drill(&h, SET)), DRILL);
     assert_ne!(code(env.runtime.restore(&h, SET, admin.path())), RESTORE);
+}
+
+// ------------------------------------------- DD-009 S3 (d) runtime cuts
+
+/// `setup_disposable` with its archive policy configured, and a handle.
+fn configured(budget: Budget) -> (Env, AuthorityStore, Handle) {
+    configured_as(budget, 5)
+}
+
+fn configured_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore, Handle) {
+    let (env, store) = setup_disposable_as(budget, nonce);
+    let h = Handle::new(&env.service);
+    env.runtime
+        .configure(disposable_policy(budget.commits, budget.bytes), &h, BASE)
+        .unwrap();
+    (env, store, h)
+}
+
+fn head(store: &AuthorityStore) -> Option<HeadRef> {
+    store.read().unwrap().record.head
+}
+
+fn sequence(env: &Env) -> u64 {
+    env.service
+        .database
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .sequence
+}
+
+/// One record written straight to the engine, through its meter.
+fn write(env: &Env, id: u64) -> crate::Result<()> {
+    let mut owner = env.service.database.write().unwrap();
+    owner
+        .as_mut()
+        .unwrap()
+        .put(id, &[id as f32, 0.25, 1.0], b"s3")
+}
+
+#[track_caller]
+fn refused(result: crate::Result<()>, expected: CommitRefusal) {
+    let error = result.expect_err("the meter admitted the frame");
+    assert_eq!(crate::commit_refusal(&error), Some(expected), "{error:?}");
+}
+
+/// DD-009 S3 (d), design 4.1 row 2, through the real router: until the
+/// runtime confirms its first baseline head, the writer serves no data.
+/// While the publication waits just before its head CAS, a tenant write, a
+/// tenant read and `/ready` answer 503 `writer_archive_not_ready` and
+/// nothing commits. Once the CAS lands and the runtime confirms it, the
+/// same service admits all three.
+#[tokio::test]
+async fn disposable_no_data_before_the_runtimes_confirmed_first_head() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (env, store, h) = configured(Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    });
+    let router = crate::server::router(env.service.clone());
+    let call = |method: &str, path: &str, body: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, body["error"]["code"].as_str().map(str::to_owned))
+        }
+    };
+    let probes = [
+        ("PUT", "/v1/vectors/10", r#"{"vector":[1.0,0.5,-1.0]}"#),
+        ("GET", "/v1/vectors/1", ""),
+        ("GET", "/ready", ""),
+    ];
+    let c0 = sequence(&env);
+    let (arrived, arriving) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    env.meta
+        .hook(Op::Put, "vlite/prod/authority.json", move || {
+            arrived.send(()).unwrap();
+            released.recv().unwrap();
+        });
+    let publisher = {
+        let (runtime, h) = (env.runtime.clone(), h.clone());
+        std::thread::spawn(move || runtime.initial_base(&h))
+    };
+    arriving.recv().unwrap();
+    for (method, path, body) in probes {
+        assert_eq!(
+            call(method, path, body).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("writer_archive_not_ready".to_owned())
+            ),
+            "{method} {path}"
+        );
+    }
+    assert!(head(&store).is_none());
+    assert_eq!(sequence(&env), c0);
+    release.send(()).unwrap();
+    publisher.join().unwrap();
+    let baseline = head(&store).unwrap();
+    assert_eq!((baseline.sequence, baseline.index_sha256), (c0, None));
+    for (method, path, body) in probes {
+        let (status, code) = call(method, path, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {code:?}");
+    }
+    assert_eq!(sequence(&env), c0 + 1);
+}
+
+/// DD-009 S3 (d), design 3.2 step 2 and 4.1 rows 3, 4 and 12: a disposable
+/// writer's initial base never skips because this runtime directory
+/// published before; only this attempt's own confirmed baseline opens its
+/// latch. A definite upload refusal records its error and keeps the latch
+/// closed, and the next run by the same live claimant captures again and
+/// opens it.
+#[test]
+fn disposable_initial_base_never_skips_and_retries_until_confirmed() {
+    let (env, store, h) = configured(Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    });
+    env.runtime
+        .update(|loaded| {
+            loaded.status.published = 3;
+            loaded.status.last_set = Some("20250101T000000Z-0123456789abcdef".into());
+        })
+        .unwrap();
+    env.data.fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+    env.runtime.initial_base(&h);
+    let status = env.runtime.view().unwrap()["status"].clone();
+    assert!(status["last_error"]["code"].is_string(), "{status}");
+    assert_eq!(status["published"], 3);
+    assert!(head(&store).is_none());
+    assert_eq!(
+        code(env.service.writer_fence.admit_mutation()),
+        "writer_archive_not_ready"
+    );
+    assert!(!env.service.writer_fence.ready());
+    env.runtime.initial_base(&h);
+    let baseline = head(&store).unwrap();
+    let status = env.runtime.view().unwrap()["status"].clone();
+    assert_eq!(status["published"], 4);
+    assert_eq!(status["last_set"], baseline.set_id);
+    env.service.writer_fence.admit_mutation().unwrap();
+    assert!(env.service.writer_fence.ready());
+}
+
+/// DD-009 S3 (d), design 4.1 rows 7-9: the first head opens the latch only
+/// on its exact confirmation.
+/// - A same-owner CAS conflict answers `writer_rebase_required` and leaves
+///   the latch closed; the next run captures a new set, never replaying
+///   the old one.
+/// - A lost CAS response that reads back exactly opens it.
+/// - A transfer during the publication fences the writer and never opens
+///   it (a regression guard: the latch never opened before this slice).
+#[test]
+fn disposable_first_head_opens_only_on_its_exact_confirmation() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = configured(budget);
+    let competing = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+    env.meta
+        .hook(Op::Put, "vlite/prod/authority.json", move || {
+            competing.barrier().unwrap();
+        });
+    assert_eq!(code(env.runtime.run_now(&h)), "writer_rebase_required");
+    assert!(head(&store).is_none());
+    assert_eq!(
+        code(env.service.writer_fence.admit_mutation()),
+        "writer_archive_not_ready"
+    );
+    let before = env.meta.names();
+    let retry = env.runtime.run_now(&h).unwrap();
+    let baseline = head(&store).unwrap();
+    assert_eq!(retry["set_id"], baseline.set_id);
+    assert!(
+        !before.iter().any(|name| name.contains(&baseline.set_id)),
+        "the retry replayed an earlier set"
+    );
+    env.service.writer_fence.admit_mutation().unwrap();
+
+    let (env, store, h) = configured(budget);
+    env.meta
+        .fault(Op::Put, "vlite/prod/authority.json", Fault::After, 0, 1);
+    env.runtime.run_now(&h).unwrap();
+    assert!(head(&store).is_some());
+    env.service.writer_fence.admit_mutation().unwrap();
+    assert!(env.service.writer_fence.ready());
+
+    let (env, store, h) = configured(budget);
+    let transfer = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+    env.data.hook(Op::Put, "/objects/", move || {
+        let observed = transfer.read().unwrap();
+        transfer
+            .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+            .unwrap();
+    });
+    assert_eq!(
+        code(env.runtime.run_now(&h)),
+        "writer_authority_unavailable"
+    );
+    assert!(head(&store).is_none());
+    assert_eq!(env.service.writer_fence.state(), FenceState::Fenced);
+    assert!(!env.service.writer_fence.ready());
+    assert_eq!(
+        code(env.service.writer_fence.admit_mutation()),
+        "writer_authority_unavailable"
+    );
+}
+
+/// DD-009 S3 (d), design 3.2 and 3.3: a disposable writer without a known
+/// archived position archives only by a new confirmed snapshot. Before its
+/// first baseline the archive cycle publishes one, where a legacy HA
+/// writer answers `pitr_baseline_missing`. After an unknown mark it takes a
+/// new set instead of a checkpoint, and that set's receipt makes the
+/// position known again.
+#[test]
+fn disposable_archive_cycle_takes_a_snapshot_until_the_position_is_known() {
+    let (env, store, h) = configured(Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    });
+    let c0 = sequence(&env);
+    let first = env.runtime.archive_now(&h).unwrap();
+    let baseline = head(&store).unwrap();
+    assert_eq!(first["set_id"], baseline.set_id);
+    assert_eq!((baseline.sequence, baseline.index_sha256), (c0, None));
+    env.service.writer_fence.admit_mutation().unwrap();
+    write(&env, 10).unwrap();
+    env.service
+        .writer_fence
+        .mark_archive_unknown("test_unknown");
+    assert_eq!(
+        code(env.service.writer_fence.admit_mutation()),
+        "writer_archive_position_unknown"
+    );
+    env.runtime.archive_now(&h).unwrap();
+    let next = head(&store).unwrap();
+    assert_ne!(next.set_id, baseline.set_id);
+    assert_eq!((next.sequence, next.index_sha256), (c0 + 1, None));
+    env.service.writer_fence.admit_mutation().unwrap();
+}
+
+/// DD-009 S3 (d), design 4.2 row 307: a receipt releases exactly its cut,
+/// never the live position. A write the meter admits after the cut (here
+/// while the first object uploads, before the head CAS) stays charged, for
+/// a checkpoint and for a later snapshot alike.
+#[test]
+fn disposable_cut_receipt_releases_only_captured_bytes() {
+    for snapshot in [false, true] {
+        let (env, store, h) = configured(Budget {
+            commits: 2,
+            bytes: 1 << 30,
+        });
+        env.runtime.initial_base(&h);
+        let c0 = sequence(&env);
+        write(&env, 10).unwrap();
+        let database = env.service.database.clone();
+        env.data.hook(Op::Put, "/objects/", move || {
+            let mut owner = database.write().unwrap();
+            owner
+                .as_mut()
+                .unwrap()
+                .put(11, &[11.0, 0.25, 1.0], b"after-cut")
+                .unwrap();
+        });
+        if snapshot {
+            env.runtime.run_now(&h).unwrap();
+        } else {
+            env.runtime.archive_now(&h).unwrap();
+        }
+        let archived = head(&store).unwrap();
+        assert_eq!(archived.sequence, c0 + 1, "{snapshot}");
+        assert_eq!(archived.index_sha256.is_none(), snapshot);
+        write(&env, 12).unwrap();
+        refused(write(&env, 13), CommitRefusal::UnarchivedBudgetExceeded);
+        assert_eq!(sequence(&env), c0 + 3, "{snapshot}");
+    }
+}
+
+// ------------------------------- DD-009 S3 (d) first-head fault barriers
+
+const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Arms `barrier` at `site` for one arrival and disarms it when dropped, so
+/// a failing assertion never leaves a run parked (a parked blocking task
+/// would also stall the test runtime's shutdown).
+struct Armed(&'static str, Barrier, Site);
+
+impl Armed {
+    fn new(run: &'static str, barrier: Barrier, site: &Site) -> Self {
+        barrier::arm(run, barrier, site.clone(), 1).unwrap();
+        Self(run, barrier, site.clone())
+    }
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        barrier::disarm(self.0, self.1, &self.2);
+    }
+}
+
+/// `initial_base` on its own thread, as S2d's post-bind first-head worker
+/// runs it.
+fn first_head_worker(env: &Env, h: &Handle) -> std::thread::JoinHandle<()> {
+    let (runtime, h) = (env.runtime.clone(), h.clone());
+    std::thread::spawn(move || runtime.initial_base(&h))
+}
+
+/// The baseline-confirmed events the process-wide log holds for `attempt`
+/// (its nonce in hex) after the entry `since`.
+fn baseline_events(attempt: &str, since: u64) -> usize {
+    let (entries, ..) = logs::buffer().snapshot();
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.seq > since
+                && entry.fields["event"] == "writer_archive_baseline_confirmed"
+                && entry.fields["attempt_prefix"] == attempt[..8]
+        })
+        .count()
+}
+
+/// DD-009 S3 (d), D-S8-1 and coordinator decision 22(d), S2 interface
+/// section 9 steps 11-13. The runtime's first-head path pauses at
+/// `after-claim-before-first-head` before it takes the run slot: no head is
+/// at the authority, data is refused and the slot is free for an exact
+/// archive trigger. It pauses at `after-first-head-before-ready` once this
+/// attempt's first head is at the authority but before its receipt reaches
+/// the latch: data is still refused, `/ready` is false and nothing was
+/// confirmed. Released, the latch opens with one baseline-confirmed event,
+/// and later heads reach neither barrier.
+#[test]
+fn disposable_first_head_barriers_pause_exactly_on_the_first_head_path() {
+    const RUN: &str = "s3-d-first-head";
+    let both = [
+        Barrier::AfterClaimBeforeFirstHead,
+        Barrier::AfterFirstHeadBeforeReady,
+    ];
+    let (env, store, h) = configured_as(
+        Budget {
+            commits: 5,
+            bytes: 1 << 20,
+        },
+        0xd7,
+    );
+    let fence = &env.service.writer_fence;
+    let site = fence.first_head_site().unwrap();
+    assert_eq!(
+        (site.tenant.as_str(), site.epoch, site.request.as_deref()),
+        ("runtime", fence.epoch().unwrap(), None)
+    );
+    assert_eq!(site.attempt, "d7".repeat(16));
+    let (_, _, _, since) = logs::buffer().snapshot();
+    let armed = both.map(|barrier| Armed::new(RUN, barrier, &site));
+    let worker = first_head_worker(&env, &h);
+    barrier::wait_arrival(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    assert!(head(&store).is_none());
+    assert_eq!(code(fence.admit_mutation()), "writer_archive_not_ready");
+    drop(env.runtime.try_busy().unwrap());
+    barrier::release(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    barrier::wait_arrival(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    let first = head(&store).unwrap();
+    assert_eq!(
+        (first.epoch, first.index_sha256.as_deref()),
+        (site.epoch, None)
+    );
+    assert_eq!(code(fence.admit_mutation()), "writer_archive_not_ready");
+    assert!(!fence.ready());
+    assert_eq!(code(env.runtime.try_busy().map(drop)), "cloud_backup_busy");
+    assert_eq!(baseline_events(&site.attempt, since), 0);
+    barrier::release(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    worker.join().unwrap();
+    fence.admit_mutation().unwrap();
+    assert!(fence.ready());
+    assert_eq!(baseline_events(&site.attempt, since), 1);
+    // The latch is open: a later head reaches neither barrier.
+    assert!(fence.first_head_site().is_none());
+    drop(armed);
+    let _armed = both.map(|barrier| Armed::new(RUN, barrier, &site));
+    let worker = first_head_worker(&env, &h);
+    for barrier in both {
+        let short = std::time::Duration::from_millis(200);
+        if barrier::wait_arrival(RUN, barrier, &site, short).is_ok() {
+            barrier::disarm(RUN, barrier, &site);
+            panic!("{barrier:?} paused a later head");
+        }
+    }
+    worker.join().unwrap();
+    for barrier in both {
+        assert!(barrier::disarm(RUN, barrier, &site), "{barrier:?}");
+    }
+    assert_ne!(head(&store).unwrap().set_id, first.set_id);
+}
+
+/// DD-009 S3 (d), coordinator decisions 22(d) and 9.3: a receipt confirms
+/// only this exact attempt's ownership. When the authority moves to E+1
+/// after this attempt's first head landed but before its receipt reached
+/// the latch, the confirmation fails its authority check: the writer is
+/// fenced, the latch never opens and no baseline-confirmed event appears
+/// for the attempt.
+#[test]
+fn disposable_first_head_receipt_after_a_transfer_never_opens_the_latch() {
+    const RUN: &str = "s3-d-transfer";
+    let (env, store, h) = configured_as(
+        Budget {
+            commits: 5,
+            bytes: 1 << 20,
+        },
+        0xd8,
+    );
+    let fence = &env.service.writer_fence;
+    let site = fence.first_head_site().unwrap();
+    let (_, _, _, since) = logs::buffer().snapshot();
+    let _armed = Armed::new(RUN, Barrier::AfterFirstHeadBeforeReady, &site);
+    let worker = first_head_worker(&env, &h);
+    barrier::wait_arrival(RUN, Barrier::AfterFirstHeadBeforeReady, &site, BARRIER_WAIT).unwrap();
+    assert_eq!(head(&store).unwrap().epoch, site.epoch);
+    let observed = store.read().unwrap();
+    store
+        .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+        .unwrap();
+    barrier::release(RUN, Barrier::AfterFirstHeadBeforeReady, &site, BARRIER_WAIT).unwrap();
+    worker.join().unwrap();
+    assert_eq!(fence.state(), FenceState::Fenced);
+    assert!(!fence.ready());
+    for refused in [fence.admit_mutation(), fence.admit_read()] {
+        assert_eq!(code(refused), "writer_authority_unavailable");
+    }
+    assert_eq!(
+        env.runtime.view().unwrap()["status"]["last_error"]["code"],
+        "writer_authority_unavailable"
+    );
+    assert_eq!(baseline_events(&site.attempt, since), 0);
+}
+
+/// DD-009 S3 (d), D-S8-1 and coordinator decision 22(d): the set protocol's
+/// frozen barriers at a disposable writer's site, for its first head and
+/// for a checkpoint alike.
+/// - `after-upload-before-response` pauses once the payload is uploaded,
+///   before publication is authorized again: nothing is published, and the
+///   head, the latch and the archived position are unchanged.
+/// - `before-head-cas` pauses immediately before the conditional head write.
+///   That write keeps the observation captured before the uploads, so an
+///   authority write during the pause makes it fail
+///   (`writer_rebase_required`) instead of being retried with a newer
+///   observation, and the latch stays closed.
+#[test]
+fn disposable_set_protocol_barriers_pause_before_the_head_moves() {
+    const RUN: &str = "s3-d-set-protocol";
+    let both = [Barrier::AfterUploadBeforeResponse, Barrier::BeforeHeadCas];
+    let (env, store, h) = configured_as(
+        Budget {
+            commits: 5,
+            bytes: 1 << 20,
+        },
+        0xd9,
+    );
+    let fence = &env.service.writer_fence;
+    let site = fence.barrier_site().unwrap();
+    let names = |part: &str| {
+        env.data
+            .names()
+            .into_iter()
+            .filter(|name| name.contains(part))
+            .count()
+    };
+    let armed = both.map(|barrier| Armed::new(RUN, barrier, &site));
+    let worker = first_head_worker(&env, &h);
+    barrier::wait_arrival(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    assert!(head(&store).is_none());
+    assert_eq!((names("/objects/"), names("manifest.json")), (2, 0));
+    assert_eq!(code(fence.admit_mutation()), "writer_archive_not_ready");
+    barrier::release(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    barrier::wait_arrival(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    assert!(head(&store).is_none());
+    assert_eq!(names("manifest.json"), 1);
+    // The final ownership check already ran: after the pause only the CAS
+    // and the failure's own revalidation (`Handle::ha_error`) run.
+    let checks = fence.measurements().count;
+    store.barrier().unwrap();
+    barrier::release(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    worker.join().unwrap();
+    assert_eq!(fence.measurements().count, checks + 1);
+    assert!(head(&store).is_none());
+    assert_eq!(
+        env.runtime.view().unwrap()["status"]["last_error"]["code"],
+        "writer_rebase_required"
+    );
+    assert_eq!(code(fence.admit_mutation()), "writer_archive_not_ready");
+    env.runtime.initial_base(&h);
+    let baseline = head(&store).unwrap();
+    fence.admit_mutation().unwrap();
+    // A checkpoint pauses after its segment, bundle and index uploads, then
+    // before its CAS; the head and the archived position move only after.
+    write(&env, 10).unwrap();
+    let objects = names("/objects/");
+    drop(armed);
+    let _armed = both.map(|barrier| Armed::new(RUN, barrier, &site));
+    let worker = {
+        let (runtime, h) = (env.runtime.clone(), h.clone());
+        std::thread::spawn(move || runtime.archive_now(&h).map(drop))
+    };
+    barrier::wait_arrival(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    assert_eq!(head(&store).unwrap(), baseline);
+    assert_eq!(names("/objects/"), objects + 3);
+    let uploaded = fence.measurements().count;
+    barrier::release(RUN, both[0], &site, BARRIER_WAIT).unwrap();
+    barrier::wait_arrival(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    assert_eq!(head(&store).unwrap(), baseline);
+    // One ownership check (the final authorization) between the two pauses,
+    // and after the CAS only the receipt's revalidation.
+    let checks = fence.measurements().count;
+    assert_eq!(checks, uploaded + 1);
+    barrier::release(RUN, both[1], &site, BARRIER_WAIT).unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(fence.measurements().count, checks + 1);
+    let checkpoint = head(&store).unwrap();
+    assert_eq!(
+        (
+            checkpoint.set_id.as_str(),
+            checkpoint.sequence,
+            checkpoint.index_sha256.is_some()
+        ),
+        (baseline.set_id.as_str(), baseline.sequence + 1, true)
+    );
+}
+
+/// DD-009 S3 (d), coordinator decision 22(a): the S7 A01 oracle through the
+/// whole router, with the cloud runtime installed as an archive policy
+/// installs it (no admin directory), for a disposable writer claimed at E
+/// before its own receipt.
+/// - The exact `GET /v1/admin/cloud-backup` answers 200 with its status.
+/// - Tenant reads and writes, search, the database view, the set listing
+///   and `/ready` answer 503 `writer_archive_not_ready` with the E header;
+///   health and diagnostics answer 200.
+/// - A wrong method or path gets neither exemption.
+/// - The exact `POST /v1/admin/cloud-backup/run` is admitted on ownership.
+///   While its first head waits to reach the latch nothing opens; it answers
+///   201 once that head is confirmed, and data is served from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disposable_a01_admits_only_the_exact_run_and_status_before_its_receipt() {
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request},
+    };
+    use tower::ServiceExt;
+    const RUN: &str = "/v1/admin/cloud-backup/run";
+    const STATUS: &str = "/v1/admin/cloud-backup";
+    const BARRIER_RUN: &str = "s3-d-a01";
+    let (env, store, _) = configured_as(
+        Budget {
+            commits: 5,
+            bytes: 1 << 20,
+        },
+        0xa1,
+    );
+    let epoch = env.service.writer_fence.epoch().unwrap().to_string();
+    let site = env.service.writer_fence.first_head_site().unwrap();
+    let mut service = env.service.clone();
+    let state = admin::AdminState::default();
+    let _ = state.cloud.set(env.runtime.clone());
+    service.admin = Arc::new(state);
+    let router = crate::server::configured_routes(service);
+    let call = |method: &str, path: &str, body: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, headers, body)
+        }
+    };
+    let refused = |(status, headers, body): (StatusCode, HeaderMap, Value), what: &str| {
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("writer_archive_not_ready")
+            ),
+            "{what}: {body}"
+        );
+        assert_eq!(headers["x-vlite-epoch"], epoch.as_str(), "{what}");
+    };
+    let status_view = |(status, _, body): (StatusCode, HeaderMap, Value)| {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["policy"]["disposable_writer"], budget(5, 1 << 20));
+        body
+    };
+    let data = [
+        ("PUT", "/v1/vectors/10", r#"{"vector":[1.0,0.5,-1.0]}"#),
+        ("GET", "/v1/vectors/1", ""),
+        ("POST", "/v1/search", r#"{"vector":[1.0,0.5,-1.0],"k":1}"#),
+        ("GET", "/v1/database", ""),
+        ("GET", "/v1/admin/cloud-backup/sets", ""),
+        ("GET", "/ready", ""),
+    ];
+    let wrong = [
+        ("GET", RUN),
+        ("PUT", RUN),
+        ("POST", "/v1/admin/cloud-backup/run/"),
+        ("POST", STATUS),
+        ("GET", "/v1/admin/cloud-backup/"),
+    ];
+    let c0 = sequence(&env);
+    let view = status_view(call("GET", STATUS, "").await);
+    assert_eq!(view["status"]["published"], 0);
+    for (method, path, body) in data.into_iter().chain(wrong.map(|(m, p)| (m, p, ""))) {
+        refused(call(method, path, body).await, &format!("{method} {path}"));
+    }
+    for path in ["/health", "/metrics", "/v1/admin/serve-status"] {
+        let (status, headers, body) = call("GET", path, "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(headers["x-vlite-epoch"], epoch.as_str(), "{path}");
+    }
+    // The exact trigger is admitted; while its first head waits for the
+    // latch, nothing opens.
+    let _armed = Armed::new(BARRIER_RUN, Barrier::AfterFirstHeadBeforeReady, &site);
+    let pending = tokio::spawn(call("POST", RUN, ""));
+    let parked = site.clone();
+    tokio::task::spawn_blocking(move || {
+        barrier::wait_arrival(
+            BARRIER_RUN,
+            Barrier::AfterFirstHeadBeforeReady,
+            &parked,
+            BARRIER_WAIT,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let first = head(&store).unwrap();
+    status_view(call("GET", STATUS, "").await);
+    for (method, path, body) in data {
+        refused(
+            call(method, path, body).await,
+            &format!("pending: {method} {path}"),
+        );
+    }
+    assert_eq!(sequence(&env), c0);
+    let parked = site.clone();
+    tokio::task::spawn_blocking(move || {
+        barrier::release(
+            BARRIER_RUN,
+            Barrier::AfterFirstHeadBeforeReady,
+            &parked,
+            BARRIER_WAIT,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["set_id"], first.set_id.as_str());
+    for (method, path, body) in data {
+        let (status, _, response) = call(method, path, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {response}");
+    }
+    assert_eq!(sequence(&env), c0 + 1);
 }

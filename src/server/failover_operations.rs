@@ -280,7 +280,7 @@ fn validate_record(record: &OperationRecord, operation_id: &str) -> Result<(), O
 }
 
 #[path = "failover_phase_two.rs"]
-mod phase_two;
+pub(in crate::server) mod phase_two;
 
 fn map_intent_error(error: api::IntentError) -> OperationError {
     match error {

@@ -3167,6 +3167,66 @@ mod epic_004 {
         assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
     }
 
+    /// DD-009 CR-S5-L5: the authority record takes the writer profile the
+    /// control state marked at the tenant's create, so both markers agree.
+    /// An unmarked tenant gets a legacy record, as before. An existing
+    /// record with the other profile, either way, is refused
+    /// `authority_identity_mismatch` and never rewritten.
+    #[test]
+    fn dd009_authority_takes_the_tenant_writer_profile() {
+        use crate::server::authority::WriterProfile;
+        let profile = WriterProfile::DisposableV1;
+        let mark = |w: &World, intent: &Intent| {
+            w.objects
+                .update(NOW, |current| {
+                    current.mark_writer_profile(T, &intent.operation_id, profile)
+                })
+                .unwrap();
+        };
+        let raw = |w: &World| w.memory.raw(&format!("{TARGET}authority.json"));
+
+        let w = world();
+        let intent = seeded(&w);
+        mark(&w, &intent);
+        let store = authority(&w);
+        let observed = establish(&w, &store, &intent).unwrap();
+        assert_eq!(observed.record.writer_profile, Some(profile));
+        assert_eq!(
+            establish(&w, &store, &intent).unwrap().record,
+            observed.record
+        );
+
+        let w = world();
+        let intent = seeded(&w);
+        let store = authority(&w);
+        let observed = establish(&w, &store, &intent).unwrap();
+        assert_eq!(observed.record.writer_profile, None);
+
+        for marked in [true, false] {
+            let w = world();
+            let intent = seeded(&w);
+            if marked {
+                mark(&w, &intent);
+            }
+            let store = authority(&w);
+            store
+                .create_profiled(
+                    "install-1",
+                    "scope-1",
+                    &format!("{LINEAGE:016x}"),
+                    (!marked).then_some(profile),
+                )
+                .unwrap();
+            let before = raw(&w);
+            assert_eq!(
+                establish(&w, &store, &intent).unwrap_err().code,
+                "authority_identity_mismatch",
+                "marked: {marked}"
+            );
+            assert_eq!(raw(&w), before, "marked: {marked}");
+        }
+    }
+
     /// ITEM-010 install boundary, both installer designs: establishing
     /// authority does not install the seed, and nothing else has to stop
     /// a writer that opened anything but the seeded database. Its real

@@ -105,6 +105,14 @@ const APPROVED_OPENAPI_EDITS: &[(&str, &str)] = &[
         r##""responses":{"200":{"description":"Synced atomic batch"},"429":"##,
         r##""responses":{"204":{"description":"Entire batch durably committed, or empty no-op"},"401":{"$ref":"#/components/responses/Unauthorized"},"400":{"$ref":"#/components/responses/BadRequest"},"403":{"description":"read_only or forbidden_scope: the token or credential may not write to this collection (operation, tenant or collection grant refused).","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},"404":{"description":"collection_not_found: the collection does not exist or is not visible to this caller.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},"409":{"$ref":"#/components/responses/Upgrade"},"413":{"$ref":"#/components/responses/TooLarge"},"415":{"$ref":"#/components/responses/MediaType"},"422":{"$ref":"#/components/responses/InvalidInput"},"503":{"$ref":"#/components/responses/Unavailable"},"429":"##,
     ),
+    // DD-009 CR-S5-L5 (coordinator decision 17, approved 2026-12-02 under the
+    // user's delegation): with tenant deployments configured, the legacy
+    // tenant deletion refuses a DD-009 managed tenant, or a control state it
+    // cannot read, before it deletes anything.
+    (
+        r##""409":{"description":"tenant_not_empty or tenants_disabled"},"503":{"description":"tenants_commit_indeterminate: deletion is visible but durability is unconfirmed"}"##,
+        r##""409":{"description":"tenant_not_empty, tenants_disabled or lifecycle_managed_tenant (with --tenant-deployments-file: the published control state marks the tenant as a DD-009 managed tenant, which only its lifecycle operations change; nothing is deleted)"},"503":{"description":"tenants_commit_indeterminate: deletion is visible but durability is unconfirmed; control_state_unavailable or control_state_invalid (with --tenant-deployments-file: the control state could not be read; nothing is deleted)"}"##,
+    ),
 ];
 
 /// Short reviewed wording changes on the already-approved KV route additions.

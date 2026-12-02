@@ -20,6 +20,8 @@
 //! `restore-*.vlite` copy with a new lineage that the existing restore
 //! selection activates at the next start.
 use super::cloud_backup::{self as cloud, Manifest, Publication, Retention, Sets, Target, Upload};
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+use super::writer_authority::barrier::{self, Barrier};
 use super::*;
 use crate::maintenance;
 use serde::{Serialize, de::DeserializeOwned};
@@ -1414,8 +1416,18 @@ impl Runtime {
     }
 
     pub(super) fn initial_base(&self, handle: &Handle) {
+        // DD-009 D-S8-1, S2 interface section 9 step 11: claimed, before the
+        // first head and before the run slot, so an exact archive trigger
+        // can still publish that head while the worker is parked here.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if let Some(site) = handle.writer_fence.first_head_site() {
+            barrier::reach(Barrier::AfterClaimBeforeFirstHead, &site);
+        }
         let result: Result<bool, ApiError> = (|| {
-            if lock(&self.state)?.status.published > 0 {
+            // DD-009 S3: a disposable writer's data latch opens only on this
+            // attempt's own confirmed baseline, whatever this runtime
+            // directory published before.
+            if !handle.writer_fence.is_disposable() && lock(&self.state)?.status.published > 0 {
                 return Ok(false);
             }
             self.run_now(handle)?;
@@ -1477,13 +1489,15 @@ impl Runtime {
         })?;
         let admitted = admitted.ok_or_else(not_configured)?;
         let outcome = (|| {
-            if handle
-                .check_authority(&admitted.policy.target, Some(&installation))?
-                .is_some_and(|observed| {
+            let observed = handle.check_authority(&admitted.policy.target, Some(&installation))?;
+            // A transferred epoch cannot extend its predecessor's archive,
+            // and a disposable writer without a known archived position
+            // archives only by a new confirmed snapshot (DD-009 S3).
+            if handle.writer_fence.needs_snapshot()
+                || observed.is_some_and(|observed| {
                     observed.record.head.is_none() && observed.record.base.is_some()
                 })
             {
-                // A transferred epoch cannot extend its predecessor's archive.
                 return self.cycle(handle, true);
             }
             self.archive_once(handle, &admitted, &installation, baseline, started)
@@ -1622,7 +1636,7 @@ impl Runtime {
         // As for a snapshot: the configuration is read before and after the
         // cut, and a change between the two fails this checkpoint.
         let before = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
-        let (segment, memory) = {
+        let (segment, memory, cut) = {
             let Ok(_permit) = handle.workers.clone().try_acquire_owned() else {
                 return Err(busy_queue());
             };
@@ -1649,7 +1663,14 @@ impl Runtime {
                     ),
                     error => error.into(),
                 })?;
-            (segment, memory)
+            // DD-009 S3: a disposable writer's ledger is cut with the
+            // segment, under the same lock.
+            let cut = if handle.writer_fence.is_disposable() {
+                Some(handle.writer_fence.cut_checkpoint(db.sequence, &segment)?)
+            } else {
+                None
+            };
+            (segment, memory, cut)
         };
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
@@ -1684,9 +1705,26 @@ impl Runtime {
             }
             OpenArchive::Ha(archive) => {
                 let (store, claim) = handle.writer_fence.authority().ok_or_else(unavailable)?;
-                sets.append_checkpoint_ha(archive, &segment, &bundle, now, &authorize, store, claim)
-                    .map_err(|error| handle.ha_error(error))?
-                    .checkpoint
+                let appended = {
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    let _site =
+                        writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
+                    sets.append_checkpoint_ha(
+                        archive, &segment, &bundle, now, &authorize, store, claim,
+                    )
+                }
+                .map_err(|error| handle.ha_error(error))?;
+                // DD-009 S3: the checkpoint releases exactly its cut.
+                if let Some(cut) = &cut {
+                    handle.writer_fence.confirm_checkpoint(
+                        cut,
+                        &writer_fence::admission::CheckpointReceipt {
+                            set_id: archive.set_id.clone(),
+                            checkpoint: appended.checkpoint.clone(),
+                        },
+                    )?;
+                }
+                appended.checkpoint
             }
         };
         Ok(json!({"set_id":baseline,"checkpoint":checkpoint,"checkpoints":count + 1}))
@@ -1876,7 +1914,7 @@ impl Runtime {
         // database lock, so no lock order is introduced); a change between
         // the two fails the set instead of pairing mismatched states.
         let before = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
-        let (staged, memory) = {
+        let (staged, memory, cut) = {
             let Ok(_permit) = handle.workers.clone().try_acquire_owned() else {
                 return Err(busy_queue());
             };
@@ -1888,7 +1926,15 @@ impl Runtime {
             // copied here matches the binding records in the snapshot.
             let current = handle.served.current();
             let memory = current.is_configured().then(|| current.set().clone());
-            (ops::snapshot(db, &self.staging())?.1, memory)
+            // DD-009 S3: a disposable writer's ledger is cut under the same
+            // lock as the copy, so its receipt releases exactly the frames
+            // the snapshot holds.
+            let cut = if handle.writer_fence.is_disposable() {
+                Some(handle.writer_fence.cut_snapshot(db.sequence)?)
+            } else {
+                None
+            };
+            (ops::snapshot(db, &self.staging())?.1, memory, cut)
         };
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
@@ -1897,6 +1943,7 @@ impl Runtime {
         let detail = maintenance::inspect_detail(staged.path())?;
         let database =
             Upload::file(cloud::ROLE_DATABASE, staged.path().to_path_buf()).map_err(internal)?;
+        let database_sha256 = database.sha256.clone();
         // The bundle names this exact database object and admitted policy.
         let bundle = recovery_bundle::bundle(
             after,
@@ -1939,8 +1986,12 @@ impl Runtime {
                 },
                 manifest,
             };
-            sets.publish_ha(store, claim, &ha, &uploads, now, &authorize)
-                .map_err(|error| handle.ha_error(error))?;
+            let committed = {
+                #[cfg(any(test, feature = "ha-fault-barriers"))]
+                let _site = writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
+                sets.publish_ha(store, claim, &ha, &uploads, now, &authorize)
+            }
+            .map_err(|error| handle.ha_error(error))?;
             let (_, record, _) = sets
                 .resolve_ha_baseline(store)
                 .map_err(|error| handle.ha_error(error))?
@@ -1951,6 +2002,24 @@ impl Runtime {
                         "the authority head moved after publication; take a new snapshot",
                     )
                 })?;
+            // DD-009 S3: only this attempt's exact head CAS for this cut
+            // confirms the baseline, opening the data latch the first time.
+            if let Some(cut) = &cut {
+                // D-S8-1, S2 interface section 9 step 13: the first head is
+                // at the authority, its receipt not yet applied to the latch.
+                #[cfg(any(test, feature = "ha-fault-barriers"))]
+                if let Some(site) = handle.writer_fence.first_head_site() {
+                    barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
+                }
+                handle.writer_fence.confirm_snapshot(
+                    cut,
+                    &writer_fence::admission::SnapshotReceipt {
+                        observed: committed,
+                        set_id,
+                        database_sha256,
+                    },
+                )?;
+            }
             return Ok((sets, record, settled));
         }
         let publication = sets.publish(&manifest, &uploads, now, &authorize)?;

@@ -34,6 +34,10 @@ use std::path::{Path as FilePath, PathBuf};
 
 pub(super) mod archive;
 pub(super) mod azure;
+/// DD-009 decision 22: restore payload writes that fail with a real
+/// `StorageFull`, in test and fault-barrier builds only.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(super) mod inject;
 
 pub(super) const RECORD_SCHEMA: &str = "vlite.cloud-backup-record/1";
 pub(super) const MANIFEST_SCHEMA: &str = "vlite.cloud-backup-manifest/1";
@@ -452,7 +456,8 @@ impl<W: Write> Write for Hashing<W> {
     }
 }
 
-fn hash_file(path: &FilePath) -> std::io::Result<(String, u64)> {
+/// The lowercase hex SHA-256 and length of the file at `path`.
+pub(super) fn hash_file(path: &FilePath) -> std::io::Result<(String, u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut writer = Hashing::new(std::io::sink());
     std::io::copy(&mut file, &mut writer)?;
@@ -1361,6 +1366,11 @@ impl Sets {
             authorize()?;
             self.upload(id, upload)?;
         }
+        // DD-009 D-S8-1: the payload is uploaded and nothing is published.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        super::writer_fence::barrier_site::reach(
+            super::writer_authority::barrier::Barrier::AfterUploadBeforeResponse,
+        );
         authorize()?;
         let key = self.manifest_key(id);
         create_verified(&*self.data, &key, &manifest_bytes)?;
@@ -1382,6 +1392,12 @@ impl Sets {
             return Err(publication_lost().into());
         }
         authorize()?;
+        // DD-009 D-S8-1: immediately before the conditional head write, which
+        // uses the observation captured before the uploads.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        super::writer_fence::barrier_site::reach(
+            super::writer_authority::barrier::Barrier::BeforeHeadCas,
+        );
         // Never retry with a newer observation, even for this same writer.
         authority
             .advance_head(
@@ -2031,9 +2047,16 @@ impl Sets {
         let database = dir.join("database.vlite");
         let file = create_private_file(&database).map_err(internal)?;
         let mut writer = Hashing::new(BufWriter::new(file));
-        self.data
-            .download(&self.object_key(id, &db.sha256), &mut writer, db.bytes)
-            .map_err(missing)?;
+        let key = self.object_key(id, &db.sha256);
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        let downloaded = self.data.download(
+            &key,
+            &mut inject::DownloadWriter::new(&mut writer, dir),
+            db.bytes,
+        );
+        #[cfg(not(any(test, feature = "ha-fault-barriers")))]
+        let downloaded = self.data.download(&key, &mut writer, db.bytes);
+        downloaded.map_err(missing)?;
         let (buffered, sha, bytes) = writer.finish();
         let file = buffered.into_inner().map_err(internal)?;
         file.sync_all().map_err(internal)?;
