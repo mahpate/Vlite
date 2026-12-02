@@ -241,7 +241,7 @@ fn cancelled_status(operation: &OperationIntent) -> Status {
     }
 }
 
-fn valid_prefix(prefix: &str) -> bool {
+pub(super) fn valid_prefix(prefix: &str) -> bool {
     if prefix.is_empty() {
         return true;
     }

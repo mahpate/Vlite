@@ -1829,7 +1829,12 @@ async function tenantDeploymentWriteTests() {
     assert.ok(body, `enum ${name} not found`);
     return [...body.replace(/\/\/.*$/gm, "").replace(/#\[[^\]]*\]/g, "").matchAll(/^\s*([A-Z][A-Za-z]*)\s*(?:[,{(]|$)/gm)].map((m) => camel(m[1]));
   };
-  assert.deepEqual(Object.keys(DEPLOY_KINDS).sort(), variants(sourceOf("src/server/control_state.rs"), "OperationKind").sort());
+  // DD-009 decision 23(a) addendum: `transfer` is CLI-only (`tenant-deployment transfer-report|transfer|work`) and the
+  // panel has no label for it yet. The final UI task adds a plain label to DEPLOY_KINDS, removes it here and recaptures
+  // the tours. Any other kind the panel does not label still fails below, and so does a kind listed in both.
+  const CLI_ONLY_KINDS = new Set(["transfer"]);
+  for (const kind of CLI_ONLY_KINDS) assert.ok(!Object.hasOwn(DEPLOY_KINDS, kind), `${kind} is labelled in DEPLOY_KINDS and listed in CLI_ONLY_KINDS`);
+  assert.deepEqual([...Object.keys(DEPLOY_KINDS), ...CLI_ONLY_KINDS].sort(), variants(sourceOf("src/server/control_state.rs"), "OperationKind").sort());
   const terminal = variants(sourceOf("src/server/tenant_provisioning.rs"), "TerminalOutcome").sort();
   assert.deepEqual(terminal, ["cancelled", "retired", "succeeded"]);
   for (const phase of terminal) assert.equal(deploymentTerminal({ phase, observed: {} }), true, phase);
