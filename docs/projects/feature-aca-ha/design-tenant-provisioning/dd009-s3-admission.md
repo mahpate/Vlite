@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. Slice (g) adds `src/server/cloud_backup/tests/quarantine.rs`, a child of `cloud_backup`'s test module. At the coordinator's request it also edits `docs/HA-ACA.md` (the retention paragraph and the refusal codes), and, as an approved REG-008 opt-in edit, the collect route in `src/openapi.json` with two `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. Slice (g) adds `src/server/cloud_backup/tests/quarantine.rs`, a child of `cloud_backup`'s test module. At the coordinator's request it also edits `docs/HA-ACA.md` (the retention paragraph and the refusal codes), and, as an approved REG-008 opt-in edit, the collect route in `src/openapi.json` with two `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`; later, the same way, the drill and restore routes' 409 codes. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -972,6 +972,114 @@
     - The three Python checks: unchanged (952 items; 69 method/actions across 58 paths; OK). The 409 is a documented response, not a new route or API item.
   - The runtime golden is a true regression guard: on `d7060fe3` (before slice B) with only the test and its helpers added, `a_legacy_collection_keeps_its_report_status_and_audit_bytes` passes (1 passed, 3174 filtered out).
   - `cloud_backup.rs`, the quarantine tests, `writer_first_head.rs`, `openapi.json` and `graph_surface_parity.rs` are byte-identical between `3bf2e1bc` and `260bd715` (`git diff --stat` is empty), so Mg1-Mg19 ran against the collector code that ships.
+
+## Hook item 5: the harness's archive poll (coordinator decision 22(d), S2d routing)
+
+- **Base.** `df3a8aeb`: slice (g) part 2 with its validation block.
+- **Source.**
+  - The coordinator's routing of two 22(d) hook placements in S3's files. Item 5 is `poll_ha_archive` in `backup_policy.rs` plus its poll in the `ops.rs` run loop:
+    - the guards come before the consume, so a busy runtime leaves the trigger pending;
+    - errors go through the existing archive error path;
+    - nothing runs under the ops or database lock;
+    - the run loop breaks only when something is due, so the poll must run on every wake (500 ms or less) while a control is active.
+  - `dd009-s7-hook-core.md`, "Owner-applied wiring" item 5 (its unapplied snippet).
+  - The coordinator approved this design: a spawned cycle like `start_claimed`, consecutive identical control errors recorded once, and an injected trigger in tests.
+  - The other placement, `before-backup-state-write`, shipped in (g) part 1.
+- **Decision.**
+  - **The trigger source.** `ArchiveTrigger::consume(&Site) -> Result<bool, String>` takes the trigger pending at the attempt's site, once.
+    - `barrier::control::Control` implements it with `consume_archive_trigger`.
+    - Tests stand in for the control through `Runtime::with_trigger`, which is test-only. The process-wide control (`control::active()`) is set only by `control::start()` from `VLITE_HA_CONTROL`, which fails closed off Unix, so the test binary cannot bind one.
+    - The trait, the stand-in and the dedupe field compile only for tests and the `ha-fault-barriers` feature.
+  - **Who polls.** `Runtime::polls_ha_archive` holds only for a runtime with a barrier site (a disposable writer attempt's runtime, from `open_attempt`) and with a trigger (an active control or a stand-in). A legacy runtime, or any runtime without a control, never polls.
+  - **The poll.** `Runtime::poll_ha_archive(self: &Arc<Self>, &Handle) -> bool` takes the runtime's active guard (`enter`) and its run slot (`try_busy`) before it consumes. So a closed or busy runtime leaves the trigger pending for a later poll.
+    - Consumed: the poll hands the run slot (`Busy::hand_over`) and the active guard to `spawn_claimed(.., archive = true)`. That is the thread `start_claimed` uses for a scheduled archive checkpoint, factored out of it.
+      - The cycle is the ordinary `archive_cycle`, with its own admission and fence checks, and it records its own outcome.
+      - Before the first baseline it publishes that baseline (the position is unknown, so it snapshots), and the latch opens only on its confirmed receipt.
+      - It holds the run slot until it ends.
+    - Nothing pending: nothing happens.
+    - A control error: the slot is released and `ha_control_failed` takes `archive_failed`. That is the archive cycle's own error arm, factored out of it: a counted archive run and failure, the archive's last error, the `cloud_backup_archive_failed` audit event and log line.
+      - An error equal to the previous poll's is not recorded again, because a poisoned control fails every poll.
+      - Any successful consume clears that memory.
+  - **The ops worker.** After every `wait_timeout` wake, `run_loop` asks `ha_archive_poll(&inner)` for the cloud runtime and handle when the runtime polls. It never does so once the worker is stopped.
+    - The inner loop breaks with the pair as a fourth element. The outer loop calls `poll_ha_archive` after the ops lock is released, beside `start_claimed`. The worker never holds the database lock there.
+    - The wait is at most 500 ms, so with a control active the worker polls at least that often, due work or not.
+    - Ordinary builds: `ha_archive_poll` is `None` and `poll_ha_archive` is a no-op. With no polling runtime, the loop is unchanged.
+  - **Why a spawned cycle.** The worker never blocks on a long upload or on a cycle parked at a barrier (`before-head-cas`, `after-upload-before-response`, `after-first-head-before-ready`, `before-backup-state-write`). `Runtime::shutdown` waits for the cycle a bounded time, and `Ops::shutdown` joins only the worker.
+  - **Refactors.** `start_claimed` keeps its claim handling and calls `spawn_claimed`; `archive_cycle`'s error arm calls `archive_failed`. Both are behavior-preserving.
+- **For S2d and the harness.** Nothing to wire: `open_attempt` captures the site.
+  - The control's `start` and the attempt's `announce_attempt` (hook core items 2 and 3) must run before the runtime polls. Otherwise each poll fails `attempt_mismatch`, recorded once.
+  - An `archive-trigger` is consumed by the next poll (within 500 ms) of an idle runtime, and the control journals `archive_trigger_consumed`. A busy runtime keeps the trigger pending.
+  - The outcome appears in `status.archive` (`GET /v1/admin/cloud-backup`, decision 12c) and at the authority.
+- **Not covered in this binary.** The `Control` adapter and `trigger`'s `control::active()` arm run only with a real control, which only the S7 harness binds (A01, on Unix). A mutant that never consults the real control cannot be killed here.
+- **Scaffold for the red stage.** Real: the trait and its `Control` adapter, the stand-in and dedupe fields, `with_trigger`, and the test-only `Ops::lock_free` (`Ops::stopped` came after green, with the worker test's stop check). Stubbed: `polls_ha_archive` and `poll_ha_archive` returned false, and `run_loop` was unchanged.
+- **Tests** (new, `server::backup_policy::s3_tests`). A stand-in `Trigger` records every consume: its site and, through the test-only `Ops::lock_free` and `Ops::stopped`, whether the ops worker's lock and the database lock were free and whether the worker was already stopped. `attempt_runtime` builds the runtime S2d builds (`open_attempt`) on the env's stores, configured at the current time so nothing is due for a minute.
+  - `disposable_archive_trigger_runs_one_real_archive_cycle`:
+    - an idle poll consults the trigger and starts nothing;
+    - a fired trigger is consumed once;
+    - parked at `after-first-head-before-ready`, the triggered cycle holds the run slot (`cloud_backup_busy`), a poll does not consult the trigger, and the latch is closed;
+    - released, the first baseline is at C0, the latch opens and one archive run is counted;
+    - the next poll finds nothing; every consume was at the attempt's site;
+    - an attempt runtime without a control does not poll, and a legacy runtime with a fired stand-in never consults it.
+  - `a_busy_or_closed_runtime_leaves_the_archive_trigger_pending`: while the test holds the run slot, the trigger is not consulted and stays pending; a later poll consumes it and the cycle publishes; after `shutdown` a fired trigger is never consumed.
+  - `a_control_error_takes_the_archive_error_path_once`:
+    - a poisoned-control error counts one archive failure with code `ha_control_failed` and its message, and logs one `cloud_backup_archive_failed`; the run slot is free;
+    - the same error again records nothing;
+    - a different error records one more;
+    - a successful poll then runs the still-pending trigger;
+    - after it, a repeat of the last error is recorded again.
+  - `the_ops_worker_polls_the_archive_trigger_on_every_wake_outside_its_locks`:
+    - through the real worker (`configure_cloud`), with nothing due, at least three polls happen within 10 s;
+    - no scheduled archive was claimed (`status.archive` is null);
+    - a fired trigger is consumed by the worker and its cycle opens the latch;
+    - every consume was at the attempt's site with both locks free;
+    - stopped (`Ops::shutdown`) 100 ms after an idle poll, while it waits for the next wake, the worker polls no more. `Service::close` stops the worker before the archive runtime, so a late poll could otherwise start a cycle during shutdown. Ten repeated runs of the four tests all passed.
+- **Red** (`df3a8aeb` plus the scaffold and tests; the four tests by name): `test result: FAILED. 0 passed; 4 failed`.
+  - `disposable_archive_trigger_runs_one_real_archive_cycle`, `backup_policy_s3_tests.rs:1572`: `the trigger was not consumed`.
+  - `a_busy_or_closed_runtime_leaves_the_archive_trigger_pending`, `:1620`: `a later poll did not consume it`.
+  - `a_control_error_takes_the_archive_error_path_once`, `:1669`: `assertion left == right failed: null`, left `(0, 0)`, right `(1, 1)`. No failure was recorded or logged.
+  - `the_ops_worker_polls_the_archive_trigger_on_every_wake_outside_its_locks`, `:1713`, after 10 s: `fewer than three idle polls`.
+  - After green, the first test gained the parked-cycle and no-control checks; its red is shown again by `S0` below, which puts the scaffold's stubs back. The worker test gained its stop check after its scaffold failure point, which is unchanged.
+- **Green.** The four tests: 4 passed, 0 failed (2.8 s with the final tests). Selectors `server::backup_policy server::ops server::cloud_backup server::writer_fence server::writer_authority`: 277 passed, 0 failed, 5 ignored.
+- **Mutations** (`Mi`). Run through `mutate-multi.ps1` in two lanes (two worktrees with separate target directories), selector `server::backup_policy server::ops`: 80 tests run, 1 ignored. All 18 are killed.
+  - The worker test gained its stop check after the first run, and `Mi13`, `Mi14`, `Mi15` and `Mi18` ran again on the final tests. The others ran on the earlier tests, whose assertions the final tests all keep.
+  - `S0` puts the scaffold's runtime stubs back (`polls_ha_archive` false; `poll_ha_archive` returns false first) to show the red of the strengthened first test: 0 passed, 1 failed, `disposable_archive_trigger_runs_one_real_archive_cycle`: `the trigger was not consumed`.
+
+  | ID | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|
+  | Mi1 | The consume moved before the active and busy guards | 78 passed, 2 failed | `a_busy_or_closed_..`: `trigger.pending()` (consumed while busy, then lost); `disposable_archive_trigger_..`: four consumes, not three (the poll during the parked cycle consumed) |
+  | Mi2 | No run slot taken: `let busy = Busy(&self.busy);` without the swap | 78 passed, 2 failed | `disposable_archive_trigger_..`: the slot was free while the cycle was parked (`expected an error`); `a_busy_or_closed_..`: `consumed while busy` |
+  | Mi3 | No active guard: the count taken without the shutdown check | 79 passed, 1 failed | `a_busy_or_closed_..`: `consumed after shutdown` |
+  | Mi4 | A consumed trigger starts no cycle | 76 passed, 4 failed | all four: `no archive cycle was started`, `ha_fault_barrier_not_arrived`, `the trigger never published the first baseline` |
+  | Mi5 | The run slot released before the cycle runs (`drop(busy)` for `hand_over`) | 79 passed, 1 failed | `disposable_archive_trigger_..`: the slot was free while the cycle was parked (`expected an error`) |
+  | Mi6 | A control error discarded | 79 passed, 1 failed | `a_control_error_..`: left `(0, 0)`, right `(1, 1)` |
+  | Mi7 | Every control error recorded (`if true`) | 79 passed, 1 failed | `a_control_error_..`: `the repeated error was recorded`, left `(2, 2)` |
+  | Mi8 | The last error kept across a successful consume | 79 passed, 1 failed | `a_control_error_..`: `the error after a success`, left `(2, 2)`, right `(3, 3)` |
+  | Mi9 | Any error after any error taken as a repeat (`last.is_some()`) | 79 passed, 1 failed | `a_control_error_..`: left `(1, 1)`, right `(2, 2)` |
+  | Mi10 | `polls_ha_archive` without the site check | 79 passed, 1 failed | `disposable_archive_trigger_..`: `!legacy.polls_ha_archive()` |
+  | Mi11 | `polls_ha_archive` without the trigger check | 79 passed, 1 failed | `disposable_archive_trigger_..`: `!plain.polls_ha_archive()` |
+  | Mi12 | The worker polls only when something is due | 79 passed, 1 failed | `the_ops_worker_..`: `fewer than three idle polls` |
+  | Mi13 | The poll run inside the inner loop, under the ops lock | 79 passed, 1 failed | `the_ops_worker_..`: consumes with `ops_free: false` |
+  | Mi14 | The poll run under the database lock (`with_database`) | 79 passed, 1 failed | `the_ops_worker_..`: consumes with `database_free: false` |
+  | Mi15 | The trigger consumed at another site (request `poll`) | 78 passed, 2 failed | `disposable_archive_trigger_..` and `the_ops_worker_..`: consumes at `request: Some("poll")` |
+  | Mi16 | The run slot kept after an idle poll | 78 passed, 2 failed | `disposable_archive_trigger_..`: `the trigger was not consumed`; `the_ops_worker_..`: `fewer than three idle polls` |
+  | Mi17 | The run slot kept after a control error | 79 passed, 1 failed | `a_control_error_..`: `the run slot was kept: .. cloud_backup_busy` |
+  | Mi18 | `ha_archive_poll` without its `stopped` check | first run: 80 passed (no test observed it); final tests: 79 passed, 1 failed | `the_ops_worker_..`: `a stopped worker polled` |
+
+  - Not run: a mutant in the `Control` adapter or `trigger`'s `control::active()` arm (see "Not covered in this binary").
+- **Validation**, at `175d6e5d`. This section's code commit is `4b818ac9`; `175d6e5d` adds only the OpenAPI edit below, and the commit after it only adds the validation blocks.
+  - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass. Both `cargo check` builds (`--features server --lib`, `--features "server ha-fault-barriers" --lib`) finish with no warning.
+  - Full lib: 3178 passed, 0 failed, 10 ignored. That is (g) part 2's 3174 plus the four poll tests.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 275 passed, 0 failed, 5 ignored (part 2's 271 plus the four).
+  - `graph_surface_parity`: 7 passed, 0 failed. The three Python checks: unchanged (952 items; 69 method/actions across 58 paths; OK).
+  - Clippy 1.100 first failed with `type_complexity` on the stand-in's `locks` field, `Option<(Weak<ops::Ops>, Weak<RwLock<Option<Database>>>)>`. It became `struct Locks { ops, database }`, folded into `4b818ac9`. That fixup changes only `backup_policy_s3_tests.rs` (`git diff --stat 5f9b6173 4b818ac9`), so `Mi1`-`Mi18`, which ran before it, mutated exactly the production code that ships. Before the fixup the same full-lib, legacy and parity counts passed.
+
+## OpenAPI: the drill and restore refusal codes (REG-008; coordinator approval, 2026-12-02)
+
+- **Change.** The 409 lists of `POST /v1/admin/cloud-backup/sets/{id}/drill` and `POST .../restore` now name `cloud_backup_drill_disabled` and `cloud_backup_restore_disabled`. A DD-009 disposable writer answers them (decision 12b and slice (c), `Handle::refuse_disposable`). `docs/HA-ACA.md` already lists both codes (slice (g)). No route, schema or API item changes.
+- **REG-008.** Two more `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`, each matching once in the approved cloud-backup additions.
+  - Red, with the two entries removed: `reg008_served_openapi_matches_baseline_except_approved_additions` FAILED: `served /openapi.json differs from the baseline capture beyond the approved additions (first difference at line 76 after removing them)`. 6 passed, 1 failed.
+  - Green: `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed, 0 failed.
+- **Validation.** Commit `175d6e5d`, validated with hook item 5 above (same run and counts). `openapi.json` is compiled into the lib (`include_str!`), so the full lib ran with it.
 
 ## Change requests
 

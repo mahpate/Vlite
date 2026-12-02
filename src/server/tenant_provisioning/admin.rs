@@ -491,6 +491,71 @@ pub(super) fn can_finish_cancel(outcome: Option<&TerminalOutcome>, slot: Option<
     )
 }
 
+/// Where an operation stands, as `render` reads it from its payload, its
+/// slot and the control state's withdrawals.
+#[derive(Clone, Copy, Debug)]
+struct Standing {
+    /// The payload creates a tenant.
+    create: bool,
+    /// The payload would run readers, which pin sets (ITEM-008).
+    pins_sets: bool,
+    reserved: bool,
+    cancelling: bool,
+    activated: bool,
+    withdrawn: bool,
+    release_pending: bool,
+}
+
+/// The phase and the next step `render` shows: the terminal outcome first,
+/// then the standing. The served OpenAPI names exactly these phases
+/// (`the_served_operation_phases_are_exactly_those_rendered`).
+fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str, &'static str) {
+    let s = standing;
+    match outcome {
+        Some(TerminalOutcome::Succeeded { .. }) => ("succeeded", "none: the operation ended"),
+        Some(TerminalOutcome::Cancelled) if s.release_pending => {
+            ("cancelled", "cancel again to release the reservation")
+        }
+        Some(TerminalOutcome::Cancelled) => ("cancelled", "none: the operation ended"),
+        Some(TerminalOutcome::Retired) => (
+            "retired",
+            "none: the route is removed, the apps are stopped and all data is retained",
+        ),
+        None if s.activated => (
+            "activated",
+            "retire the tenant to undo; delivery and release handlers are not available yet",
+        ),
+        None if s.cancelling => (
+            "cancelling",
+            "cancel again to seal and release the reservation",
+        ),
+        None if s.withdrawn => (
+            "cancelling",
+            "cancel again to seal the withdrawal; nothing is reserved",
+        ),
+        None if s.reserved && s.pins_sets => (
+            "reserved",
+            "reader fleets are blocked until reader pin scope is proven (ITEM-008); cancel to release the reservation",
+        ),
+        None if s.reserved => (
+            "reserved",
+            "cloud execution is blocked (OD-002); cancel to release the reservation",
+        ),
+        None if !s.create && s.pins_sets => (
+            "accepted",
+            "nothing is reserved: only the plan-anchored actuator reserves, and reader fleets are blocked until reader pin scope is proven (ITEM-008)",
+        ),
+        None if !s.create => (
+            "accepted",
+            "nothing is reserved: only the plan-anchored actuator reserves, and cloud execution is blocked (OD-002)",
+        ),
+        None => (
+            "accepted",
+            "resubmit the same request to reserve the tenant",
+        ),
+    }
+}
+
 /// The redacted status view: never the idempotency key or its digest,
 /// retained content, tokens or secret version names.
 fn render(
@@ -512,51 +577,18 @@ fn render(
     let withdrawn = snapshot.withdrawn(&intent.tenant_id, &intent.operation_id);
     let outcome = terminal.map(|t| &t.outcome);
     let release_pending = can_finish_cancel(outcome, slot);
-    let (phase, next_step) = match outcome {
-        Some(TerminalOutcome::Succeeded { .. }) => ("succeeded", "none: the operation ended"),
-        Some(TerminalOutcome::Cancelled) if release_pending => {
-            ("cancelled", "cancel again to release the reservation")
-        }
-        Some(TerminalOutcome::Cancelled) => ("cancelled", "none: the operation ended"),
-        Some(TerminalOutcome::Retired) => (
-            "retired",
-            "none: the route is removed, the apps are stopped and all data is retained",
-        ),
-        None if activated => (
-            "activated",
-            "retire the tenant to undo; delivery and release handlers are not available yet",
-        ),
-        None if cancelling => (
-            "cancelling",
-            "cancel again to seal and release the reservation",
-        ),
-        None if withdrawn => (
-            "cancelling",
-            "cancel again to seal the withdrawal; nothing is reserved",
-        ),
-        None if reserved && pins_sets(&intent.payload) => (
-            "reserved",
-            "reader fleets are blocked until reader pin scope is proven (ITEM-008); cancel to release the reservation",
-        ),
-        None if reserved => (
-            "reserved",
-            "cloud execution is blocked (OD-002); cancel to release the reservation",
-        ),
-        None if !matches!(intent.payload, Payload::Create { .. }) && pins_sets(&intent.payload) => {
-            (
-                "accepted",
-                "nothing is reserved: only the plan-anchored actuator reserves, and reader fleets are blocked until reader pin scope is proven (ITEM-008)",
-            )
-        }
-        None if !matches!(intent.payload, Payload::Create { .. }) => (
-            "accepted",
-            "nothing is reserved: only the plan-anchored actuator reserves, and cloud execution is blocked (OD-002)",
-        ),
-        None => (
-            "accepted",
-            "resubmit the same request to reserve the tenant",
-        ),
-    };
+    let (phase, next_step) = shown(
+        outcome,
+        Standing {
+            create: matches!(intent.payload, Payload::Create { .. }),
+            pins_sets: pins_sets(&intent.payload),
+            reserved,
+            cancelling,
+            activated,
+            withdrawn,
+            release_pending,
+        },
+    );
     let tokens = tokens(intent, snapshot, journal, terminal);
     let uncertain = journal
         .steps
@@ -2353,6 +2385,62 @@ mod tests {
                 available(Verb::Cancel, &request, &payload, terminal, slot.as_ref()).unwrap_err();
             assert_eq!(error.code, "operation_terminal");
         }
+    }
+
+    /// REG-008 (coordinator, 2026-12-02): the served OpenAPI names exactly
+    /// the phases the status view can show, so a client can rely on its
+    /// enum. `shown` is enumerated over every input: no terminal outcome
+    /// and one of each (`listed` is exhaustive, so a new outcome does not
+    /// compile until it is listed here), with every combination of the
+    /// standing's seven flags.
+    #[test]
+    fn the_served_operation_phases_are_exactly_those_rendered() {
+        let receipt = crate::server::control_state::Receipt {
+            operation_id: "a".repeat(32),
+            request_digest: "b".repeat(64),
+            generation: 2,
+            route_digest: "c".repeat(64),
+            lineage: 1,
+            epoch: 1,
+            proof_digest: "d".repeat(64),
+        };
+        let outcomes = [
+            None,
+            Some(TerminalOutcome::Succeeded { receipt }),
+            Some(TerminalOutcome::Cancelled),
+            Some(TerminalOutcome::Retired),
+        ];
+        let listed = |outcome: &TerminalOutcome| match outcome {
+            TerminalOutcome::Succeeded { .. }
+            | TerminalOutcome::Cancelled
+            | TerminalOutcome::Retired => {}
+        };
+        outcomes.iter().flatten().for_each(listed);
+        let mut rendered = std::collections::BTreeSet::new();
+        for outcome in &outcomes {
+            for bits in 0..1u8 << 7 {
+                let flag = |n: u8| bits & (1 << n) != 0;
+                let standing = Standing {
+                    create: flag(0),
+                    pins_sets: flag(1),
+                    reserved: flag(2),
+                    cancelling: flag(3),
+                    activated: flag(4),
+                    withdrawn: flag(5),
+                    release_pending: flag(6),
+                };
+                rendered.insert(shown(outcome.as_ref(), standing).0);
+            }
+        }
+        let openapi: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
+        let served: std::collections::BTreeSet<&str> = openapi["components"]["schemas"]
+            ["TenantDeploymentOperation"]["properties"]["phase"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|phase| phase.as_str().unwrap())
+            .collect();
+        assert_eq!(served, rendered);
     }
 
     /// ITEM-024: the release-recovery contract the dashboard test and the

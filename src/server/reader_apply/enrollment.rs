@@ -256,7 +256,7 @@ pub(super) fn verify_observed(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::server) mod tests {
     use super::*;
     use crate::server::{
         cloud_backup::{Cond, ObjectStore, Upload, fake},
@@ -265,8 +265,8 @@ pub(super) mod tests {
         writer_fence::first_head::{FirstHead, first_head_name},
     };
 
-    pub(in crate::server::reader_apply) fn setup_strict_ha()
-    -> (Env, authority::AuthorityStore, authority::Claim) {
+    pub(in crate::server) fn setup_strict_ha() -> (Env, authority::AuthorityStore, authority::Claim)
+    {
         let (mut env, authority, _) =
             setup_ha_profiled(Some(authority::WriterProfile::DisposableV1));
         let current = authority.read().unwrap();
@@ -309,7 +309,7 @@ pub(super) mod tests {
         (env, authority, claim)
     }
 
-    fn fixture() -> (Env, authority::AuthorityStore, Vec<u8>) {
+    pub(in crate::server) fn fixture() -> (Env, authority::AuthorityStore, Vec<u8>) {
         let (env, authority, _) = setup_strict_ha();
         let bytes = serde_json::to_vec(&serde_json::json!({
             "account":"archive", "container":"data", "coordination_container":"coordination",
@@ -320,7 +320,7 @@ pub(super) mod tests {
         (env, authority, bytes)
     }
 
-    pub(in crate::server::reader_apply) fn publish(env: &Env, bytes: &[u8]) {
+    pub(in crate::server) fn publish(env: &Env, bytes: &[u8]) {
         let observed = env.sets.read_authority().unwrap().unwrap();
         let record = &observed.record;
         let base = record.base.as_ref().unwrap();

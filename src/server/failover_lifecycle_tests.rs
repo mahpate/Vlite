@@ -4,18 +4,20 @@
 use std::{sync::Mutex, time::Duration};
 
 use super::super::lifecycle::{
-    LifecycleSlots, Managed, Owned, Owner, Slot, SlotUnavailable, Suffix, TransferReceipt, own,
+    AuthorityAdapter, LifecycleSlots, Managed, Owned, Owner, Slot, SlotUnavailable, Suffix,
+    TransferReceipt, own,
 };
 use super::*;
 use crate::server::{
     ApiError,
+    authority::WriterProfile,
     auto_failover::{Actions, PolicyStore, Probe, Supervisor, Tick},
     control_state::{Edit, Objects, OperationKind, Route, Snapshot as ControlState},
     credentials,
     failover::{FailoverAck, NoManagedTargets, Profile, ProfileUnavailable},
     tenant_provisioning::{
         ActuatorStopped, Binding, Deployments, NonFenceEvidence, Operations,
-        guard::{OwnerTransfer, State},
+        guard::{OwnerTransfer, Refusal, State},
     },
     tenants,
 };
@@ -1509,4 +1511,689 @@ fn dd009_a_binding_records_its_guard_version_and_the_first_writer_wins() {
             );
         }
     }
+}
+
+/// The fixture's authority record, read through its store.
+fn authority(lab: &Lab) -> Observed {
+    AuthorityStore::new(lab.world.memory.clone(), PREFIX.into())
+        .read()
+        .unwrap()
+}
+
+impl Lab {
+    /// Marks the authority record `disposable-v1` (a managed target).
+    fn mark(&self) {
+        self.set_profile(Some(WriterProfile::DisposableV1));
+    }
+
+    /// Rewrites the authority record with `profile`, raw: no transition
+    /// writes or removes a profile.
+    fn set_profile(&self, profile: Option<WriterProfile>) {
+        let mut record = authority(self).record;
+        record.writer_profile = profile;
+        self.world.memory.set_raw(
+            &format!("{PREFIX}authority.json"),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+    }
+
+    /// The production adapter over the fixture's authority store, bound to
+    /// the fixture target's store ID and prefix.
+    fn authority_adapter(&self) -> AuthorityAdapter {
+        let target = &self.world.accepted.intent.intent.target;
+        AuthorityAdapter::new(
+            self.world.memory.clone(),
+            &target.authority_store_id,
+            &target.authority_prefix,
+        )
+    }
+
+    /// `owned`'s phase-two driver over the lifecycle adapter wrapping the
+    /// production adapter.
+    fn production(&self, owned: &Owned) -> Driver<'_, Managed<AuthorityAdapter, Slots>> {
+        let managed = Managed::new(
+            self.authority_adapter(),
+            self.slots.clone(),
+            self.operations(),
+            self.world.memory.clone(),
+            owned.clone(),
+        );
+        Driver::recording(&self.world.journal, managed)
+    }
+}
+
+/// Drives the operation over `driver` to just before `step` (not reserve).
+fn drive<A: OfflineAdapter>(lab: &Lab, driver: &mut Driver<'_, A>, step: Step) -> Status {
+    let reserved = driver.reserve(&lab.world.accepted, LIFECYCLE).unwrap();
+    if step == Step::Report {
+        return reserved;
+    }
+    let ready = driver
+        .publish_report(lab.id(), LIFECYCLE, reserved.operation_generation.0)
+        .unwrap();
+    if step == Step::Acknowledge {
+        return ready;
+    }
+    let acknowledged = driver
+        .acknowledge(lab.id(), LIFECYCLE, acknowledgement(&ready))
+        .unwrap();
+    if step == Step::Prepare {
+        return acknowledged;
+    }
+    driver
+        .prepare(lab.id(), LIFECYCLE, acknowledged.operation_generation.0)
+        .unwrap()
+}
+
+/// DD-009 decision 23(b): a managed target's step 4 is the disposable-v1
+/// marker in the exact authority observation the report describes and the
+/// transfer CAS is conditioned on. No stop, exclusion or prior-operation
+/// proof exists anywhere here. Over the production adapter, steps 2-6 run
+/// to T. The reservation's barrier retires the record's version without
+/// changing the record. T writes E+1 with the head as its base, no writer
+/// and the marker kept. The receipt reads back, and a retry never runs T
+/// again.
+#[test]
+fn dd009_a_managed_target_transfers_on_its_marker_without_any_arm_proof() {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let before = authority(&lab);
+    let mut driver = lab.production(&owned);
+    let reserved = driver.reserve(&lab.world.accepted, LIFECYCLE).unwrap();
+    let barrier = authority(&lab);
+    assert_eq!(barrier.record, before.record);
+    assert_ne!(barrier.etag, before.etag, "the barrier retired the version");
+    let ready = driver
+        .publish_report(lab.id(), LIFECYCLE, reserved.operation_generation.0)
+        .unwrap();
+    assert_eq!(ready.phase, OperationPhase::ReportReady);
+    let acknowledged = driver
+        .acknowledge(lab.id(), LIFECYCLE, acknowledgement(&ready))
+        .unwrap();
+    let pending = driver
+        .prepare(lab.id(), LIFECYCLE, acknowledged.operation_generation.0)
+        .unwrap();
+    let done = driver
+        .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+        .unwrap();
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    let landed = authority(&lab);
+    assert_eq!(landed.record.epoch, before.record.epoch + 1);
+    assert_eq!(landed.record.base, before.record.head);
+    assert!(landed.record.head.is_none() && landed.record.writer_id.is_none());
+    assert_eq!(landed.record.phase, Phase::Recovering);
+    assert_eq!(
+        landed.record.writer_profile,
+        Some(WriterProfile::DisposableV1)
+    );
+    let receipt = driver.transferred(lab.id()).unwrap();
+    assert_eq!(receipt.record(), &landed.record);
+    assert_eq!(
+        driver.dispatch(lab.id(), LIFECYCLE, done.operation_generation.0),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(driver.transferred(lab.id()).unwrap(), receipt);
+    assert_eq!(authority(&lab), landed, "one T");
+}
+
+/// DD-009 decision 23(b): only a managed observation takes the managed step
+/// 4. Over the production adapter a legacy record has none of the legacy
+/// proofs, so its report is refused and nothing is reported or lands. A
+/// marked record rewritten without its marker after the report (a raw
+/// write: no transition removes a profile) is no longer the version the
+/// transfer CAS is conditioned on, so prepare and dispatch refuse and
+/// nothing lands.
+#[test]
+fn dd009_only_a_managed_observation_takes_the_managed_step_four() {
+    let lab = Lab::new();
+    let owned = lab.own(OWNER, None).unwrap();
+    let mut driver = lab.production(&owned);
+    let reserved = drive(&lab, &mut driver, Step::Report);
+    let before = authority(&lab);
+    assert_eq!(
+        driver.publish_report(lab.id(), LIFECYCLE, reserved.operation_generation.0),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(lab.world.status(), reserved, "nothing was reported");
+    assert_eq!(authority(&lab), before, "nothing landed");
+    for step in [Step::Prepare, Step::Dispatch] {
+        let lab = Lab::new();
+        lab.mark();
+        let owned = lab.own(OWNER, None).unwrap();
+        let mut driver = lab.production(&owned);
+        let status = drive(&lab, &mut driver, step);
+        lab.set_profile(None);
+        let unmarked = authority(&lab);
+        let generation = status.operation_generation.0;
+        let result = match step {
+            Step::Prepare => driver.prepare(lab.id(), LIFECYCLE, generation),
+            _ => driver.dispatch(lab.id(), LIFECYCLE, generation),
+        };
+        assert_eq!(result, Err(Error::Stale), "{step:?}");
+        assert_eq!(lab.world.status(), status, "{step:?}: no step recorded");
+        assert_eq!(authority(&lab), unmarked, "{step:?}: nothing landed");
+    }
+}
+
+/// DD-009 decision 23: the production adapter observes and acts on exactly
+/// the authority store and prefix it was built for. A target that binds
+/// another store or prefix is refused (`Binding`) before any read or
+/// write.
+#[test]
+fn dd009_the_production_adapter_acts_only_on_its_store_and_prefix() {
+    let lab = Lab::new();
+    lab.mark();
+    let target = lab.world.accepted.intent.intent.target.clone();
+    let mut adapter = lab.authority_adapter();
+    let snapshot = adapter.authority(&target).unwrap();
+    let mut candidate = snapshot.record.clone();
+    candidate.epoch += 1;
+    candidate.base = candidate.head.take().or(candidate.base);
+    candidate.writer_id = None;
+    candidate.phase = Phase::Recovering;
+    candidate.claimed_unix_ms = None;
+    type Rebind = fn(&mut TargetBinding);
+    let rows: [(&str, Rebind); 2] = [
+        ("another store", |t| t.authority_store_id.push_str("-other")),
+        ("another prefix", |t| t.authority_prefix = "other/".into()),
+    ];
+    for (name, rebind) in rows {
+        let mut other = target.clone();
+        rebind(&mut other);
+        let before = lab.world.memory.names();
+        let bytes = lab.world.memory.raw("authority/authority.json");
+        lab.world
+            .memory
+            .fault(Op::Get, "authority.json", Fault::Refuse, 0, 1);
+        assert_eq!(adapter.authority(&other), Err(Error::Binding), "{name}");
+        assert_eq!(
+            adapter.retire_authority(&other),
+            Err(Error::Binding),
+            "{name}"
+        );
+        assert_eq!(
+            adapter.compare_exchange(&other, &snapshot, &candidate),
+            Err(Error::Binding),
+            "{name}"
+        );
+        assert_eq!(lab.world.memory.names(), before, "{name}");
+        assert_eq!(
+            lab.world.memory.raw("authority/authority.json"),
+            bytes,
+            "{name}: nothing written"
+        );
+        // The armed refusal is still unconsumed: nothing read either.
+        assert_eq!(
+            adapter.authority(&target),
+            Err(Error::Indeterminate),
+            "{name}"
+        );
+    }
+}
+
+/// DD-009 decision 23: the production adapter alone grants nothing that
+/// needs a lifecycle owner. It never reserves, never owns and never passes
+/// the guard check: only the lifecycle adapter (`Managed`) supplies those,
+/// from the tenant's slot, the operation's fence and the guard it holds.
+#[test]
+fn dd009_the_production_adapter_alone_never_reserves_owns_or_guards() {
+    let lab = Lab::new();
+    lab.mark();
+    let target = lab.world.accepted.intent.intent.target.clone();
+    let mut adapter = lab.authority_adapter();
+    assert_eq!(
+        adapter.reservation(&lab.world.accepted.intent, LIFECYCLE),
+        Err(Error::Ownership)
+    );
+    let reservation = Reservation {
+        operation_id: lab.id().into(),
+        owner: LIFECYCLE.into(),
+        tenant: TENANT.into(),
+        generation: 8,
+        target: target.clone(),
+    };
+    for settling in [false, true] {
+        assert_eq!(
+            adapter.check_owner(&reservation, settling),
+            Err(Error::Ownership),
+            "{settling}"
+        );
+        assert_eq!(
+            adapter.check_guard(&target, settling),
+            Err(Error::Ownership),
+            "{settling}"
+        );
+    }
+    let before = authority(&lab);
+    let mut driver = Driver::recording(&lab.world.journal, adapter);
+    assert_eq!(
+        driver.reserve(&lab.world.accepted, LIFECYCLE),
+        Err(Error::Ownership)
+    );
+    assert!(lab.unreserved());
+    assert_eq!(authority(&lab), before);
+}
+
+/// DD-009 decision 23(b): the managed step 4 drops the ARM proofs, never
+/// the lifecycle owner. Over the production adapter, every step that takes
+/// it (report, prepare and dispatch) re-reads the slot, the actuator fence
+/// and the guard. A refusal writes nothing, and nothing lands.
+#[test]
+fn dd009_the_managed_step_four_rechecks_the_lifecycle_owner() {
+    type Tamper = fn(&Lab);
+    let tampers: [(&str, Tamper, &str); 4] = [
+        (
+            "slot released",
+            |lab| lab.slots.set(Ok(None)),
+            "lifecycle_slot_not_held",
+        ),
+        (
+            "cancellation requested",
+            |lab| lab.slots.edit(|slot| slot.cancellation_requested = true),
+            "lifecycle_cancellation_requested",
+        ),
+        (
+            "taken over by another attempt",
+            |lab| {
+                let stopped = ActuatorStopped::proven_for_test(OWNER, 1);
+                lab.operations()
+                    .claim(LIFECYCLE, ATTEMPT_B, Some(&stopped))
+                    .unwrap();
+            },
+            "actuator_fence_stale",
+        ),
+        (
+            "guard released",
+            |lab| {
+                lab.guards().release(TENANT, LIFECYCLE).unwrap();
+            },
+            "operation_terminal",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for step in [Step::Report, Step::Prepare, Step::Dispatch] {
+        for (case, tamper, code) in tampers {
+            let lab = Lab::new();
+            lab.mark();
+            let owned = lab.own(OWNER, None).unwrap();
+            let status = drive(&lab, &mut lab.production(&owned), step);
+            tamper(&lab);
+            let before = objects(&lab.world);
+            let mut driver = lab.production(&owned);
+            let generation = status.operation_generation.0;
+            let got = match step {
+                Step::Report => driver.publish_report(lab.id(), LIFECYCLE, generation),
+                Step::Prepare => driver.prepare(lab.id(), LIFECYCLE, generation),
+                _ => driver.dispatch(lab.id(), LIFECYCLE, generation),
+            }
+            .map(|status| status.phase);
+            if got != Err(Error::Lifecycle(code)) {
+                wrong.push(format!("{step:?}, {case}: got {got:?}"));
+            }
+            if objects(&lab.world) != before {
+                wrong.push(format!("{step:?}, {case}: a refused step wrote"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// DD-009 decision 23(b), FR-006: the managed step 4 settles a landed T
+/// under a requested cancellation, and refuses new work under one. A
+/// request that lands between the dispatch's last check and its CAS lets T
+/// land, and the holder still seals `TransferPrepared` with its receipt. A
+/// request that lands once the dispatch is journaled, before its last
+/// check, stops T: nothing lands and the journal stays `Reconciling`.
+#[test]
+fn dd009_a_managed_transfer_settles_under_a_requested_cancellation() {
+    for (needle, lands) in [
+        ("authority/authority.json", true),
+        ("failover-operations/", false),
+    ] {
+        let lab = Lab::new();
+        lab.mark();
+        let owned = lab.own(OWNER, None).unwrap();
+        let pending = drive(&lab, &mut lab.production(&owned), Step::Dispatch);
+        let before = authority(&lab);
+        let slots = lab.slots.clone();
+        lab.world.memory.hook(Op::Put, needle, move || {
+            slots.edit(|slot| slot.cancellation_requested = true);
+        });
+        let mut driver = lab.production(&owned);
+        let dispatched = driver
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .map(|status| status.phase);
+        assert!(lab.slots.get().unwrap().unwrap().cancellation_requested);
+        if lands {
+            assert_eq!(dispatched, Ok(OperationPhase::TransferPrepared));
+            let receipt = driver.transferred(lab.id()).unwrap();
+            assert_eq!(receipt.record(), &authority(&lab).record);
+            assert_eq!(receipt.record().epoch, before.record.epoch + 1);
+        } else {
+            assert_eq!(
+                dispatched,
+                Err(Error::Lifecycle("lifecycle_cancellation_requested"))
+            );
+            assert_eq!(lab.world.status().phase, OperationPhase::Reconciling);
+            assert_eq!(authority(&lab), before, "T landed");
+        }
+    }
+}
+
+/// DD-009 decision 23(b): the marker is evidence only in a record of this
+/// target's identity, the one its report describes. A marked record of
+/// another installation, scope or lineage takes the legacy step 4, so over
+/// the production adapter its report refuses `MissingProof` (the legacy
+/// proofs it lacks), and nothing is reported or lands.
+#[test]
+fn dd009_a_marker_of_another_identity_is_no_managed_evidence() {
+    type Change = fn(&mut Record);
+    let rows: [(&str, Change); 3] = [
+        ("another installation", |r| {
+            r.installation_id = "other".into()
+        }),
+        ("another scope", |r| r.scope_id = "other".into()),
+        ("another lineage", |r| r.lineage = "fedcba9876543210".into()),
+    ];
+    for (name, change) in rows {
+        let lab = Lab::new();
+        let owned = lab.own(OWNER, None).unwrap();
+        let mut record = authority(&lab).record;
+        record.writer_profile = Some(WriterProfile::DisposableV1);
+        change(&mut record);
+        lab.world.memory.set_raw(
+            &format!("{PREFIX}authority.json"),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+        let mut driver = lab.production(&owned);
+        let reserved = drive(&lab, &mut driver, Step::Report);
+        let before = authority(&lab);
+        assert_eq!(before.record, record, "{name}");
+        assert_eq!(
+            driver.publish_report(lab.id(), LIFECYCLE, reserved.operation_generation.0),
+            Err(Error::MissingProof),
+            "{name}"
+        );
+        assert_eq!(lab.world.status(), reserved, "{name}: reported");
+        assert_eq!(authority(&lab), before, "{name}: landed");
+    }
+}
+
+/// DD-009 decision 23: the production adapter's store outcomes. A read of
+/// a missing record is `MissingProof`, of an invalid one `Invalid`, and one
+/// it cannot complete `Indeterminate`. The barrier of a missing record is
+/// `MissingProof`, and one it cannot complete or prove `Indeterminate`. The
+/// CAS on a retired version is `Conflict`, which dispatch settles through
+/// reconcile, and so is an unknown outcome that did not land; one that did
+/// land counts. A record other than the exact successor is `Invalid`, which
+/// dispatch does not treat as a race, before any write.
+#[test]
+fn dd009_the_production_adapter_maps_each_store_outcome() {
+    let lab = Lab::new();
+    lab.mark();
+    let memory = &lab.world.memory;
+    let key = format!("{PREFIX}authority.json");
+    let target = lab.world.accepted.intent.intent.target.clone();
+    let mut adapter = lab.authority_adapter();
+    for fault in [Fault::Refuse, Fault::Before] {
+        memory.fault(Op::Get, "authority.json", fault, 0, 1);
+        assert_eq!(adapter.authority(&target), Err(Error::Indeterminate));
+        memory.fault(Op::Get, "authority.json", fault, 0, 1);
+        assert_eq!(adapter.retire_authority(&target), Err(Error::Indeterminate));
+    }
+    let bytes = memory.raw(&key).unwrap();
+    memory.set_raw(&key, b"{}");
+    assert_eq!(adapter.authority(&target), Err(Error::Invalid));
+    assert_eq!(adapter.retire_authority(&target), Err(Error::Indeterminate));
+    memory.remove(&key);
+    assert_eq!(adapter.authority(&target), Err(Error::MissingProof));
+    assert_eq!(adapter.retire_authority(&target), Err(Error::MissingProof));
+    assert_eq!(memory.raw(&key), None, "the barrier created a record");
+    memory.set_raw(&key, &bytes);
+    let before = adapter.authority(&target).unwrap();
+    memory.fault(Op::Put, "authority.json", Fault::Refuse, 0, 1);
+    assert_eq!(adapter.retire_authority(&target), Err(Error::Indeterminate));
+    assert_eq!(adapter.authority(&target).unwrap(), before);
+    assert_eq!(adapter.retire_authority(&target), Ok(()));
+    let retired = adapter.authority(&target).unwrap();
+    assert_eq!(retired.record, before.record);
+    assert_ne!(retired.etag, before.etag);
+    let successor = |current: &Snapshot| {
+        let mut record = current.record.clone();
+        record.epoch += 1;
+        record.base = record.head.take().or(record.base);
+        record.writer_id = None;
+        record.phase = Phase::Recovering;
+        record.claimed_unix_ms = None;
+        record.revision = "d".repeat(32);
+        record
+    };
+    let good = successor(&retired);
+    assert_eq!(
+        adapter.compare_exchange(&target, &before, &successor(&before)),
+        Err(Error::Conflict),
+        "a retired version"
+    );
+    let mut other = good.clone();
+    other.epoch += 1;
+    assert_eq!(
+        adapter.compare_exchange(&target, &retired, &other),
+        Err(Error::Invalid)
+    );
+    memory.fault(Op::Put, "authority.json", Fault::Refuse, 0, 1);
+    assert_eq!(
+        adapter.compare_exchange(&target, &retired, &good),
+        Err(Error::Indeterminate)
+    );
+    memory.fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        adapter.compare_exchange(&target, &retired, &good),
+        Err(Error::Conflict)
+    );
+    assert_eq!(adapter.authority(&target).unwrap(), retired, "written");
+    memory.fault(Op::Put, "authority.json", Fault::After, 0, 1);
+    assert_eq!(adapter.compare_exchange(&target, &retired, &good), Ok(()));
+    assert_eq!(adapter.authority(&target).unwrap().record, good);
+}
+
+/// A managed target's operation driven over the production adapter to a
+/// sealed T: the lab, the operation's step-1 ownership, its driver, and
+/// the sealed status.
+fn transferred_lab() -> (Lab, Owned, Status) {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let done = {
+        let mut driver = lab.production(&owned);
+        let pending = drive(&lab, &mut driver, Step::Dispatch);
+        driver
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .unwrap()
+    };
+    assert_eq!(done.phase, OperationPhase::TransferPrepared);
+    (lab, owned, done)
+}
+
+/// DD-009 decision 23(a): the guard handoff ends the entry point. Before
+/// it, no writer may claim (the guard is `Held`). It moves the guard to
+/// `WriteEnabled` by this operation, so the successor's claim at E+1
+/// passes, while every other transfer still refuses and so does this
+/// operation's own transfer grant: T never runs again. The slot, the
+/// reservation and custody of the guard stay held. Through the custody
+/// grant the receipt still reads back, a retried handoff writes nothing,
+/// and the suffix is reached.
+#[test]
+fn dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody() {
+    struct Counted(usize);
+    impl Suffix for Counted {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    let (lab, owned, done) = transferred_lab();
+    let landed = authority(&lab);
+    assert_eq!(
+        lab.guards().check_write_enable(),
+        Err(Refusal::WriteDisabled),
+        "a claim before the handoff"
+    );
+    let mut driver = lab.production(&owned);
+    let receipt = driver.hand_over(lab.id()).unwrap();
+    assert_eq!(receipt.record(), &landed.record);
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, LIFECYCLE.into())));
+    assert_eq!(lab.guards().check_write_enable(), Ok(()), "the successor");
+    assert_eq!(lab.guards().check_transfer(), Err(Refusal::Reserved));
+    assert_eq!(
+        lab.guards()
+            .check_owner_transfer(
+                &lab.operations(),
+                &OwnerTransfer {
+                    target: PREFIX,
+                    tenant: TENANT,
+                    operation_id: LIFECYCLE,
+                    fence: owned.fence(),
+                },
+            )
+            .map_err(|error| error.code),
+        Err("lifecycle_transfer_write_enabled"),
+        "this operation's own transfer"
+    );
+    assert_eq!(lab.slots.get().unwrap().unwrap().operation_id, LIFECYCLE);
+    assert!(!lab.unreserved());
+    let version = lab.guards().version().unwrap();
+    assert_eq!(driver.transferred(lab.id()).unwrap(), receipt);
+    assert_eq!(driver.hand_over(lab.id()).unwrap(), receipt);
+    assert_eq!(lab.guards().version().unwrap(), version, "a retry wrote");
+    let mut suffix = Counted(0);
+    driver.after_transfer(lab.id(), &mut suffix).unwrap();
+    assert_eq!(suffix.0, 1);
+    assert_eq!(
+        driver.dispatch(lab.id(), LIFECYCLE, done.operation_generation.0),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(authority(&lab), landed, "one T");
+}
+
+/// DD-009 decision 23(a): a handoff that fails leaves the guard `Held`, so
+/// no writer claims (fail closed), and a retry hands over. A write whose
+/// outcome is unknown but landed is reported, and the retry finds it.
+#[test]
+fn dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims() {
+    for (fault, code, landed) in [
+        (Fault::Refuse, "lifecycle_guard_unavailable", false),
+        (Fault::Before, "lifecycle_guard_indeterminate", false),
+        (Fault::After, "lifecycle_guard_indeterminate", true),
+    ] {
+        let (lab, owned, _) = transferred_lab();
+        let mut driver = lab.production(&owned);
+        lab.world
+            .memory
+            .fault(Op::Put, "lifecycle-guard.json", fault, 0, 1);
+        assert_eq!(
+            driver.hand_over(lab.id()).map(drop),
+            Err(Error::Lifecycle(code)),
+            "{fault:?}"
+        );
+        let state = if landed {
+            State::WriteEnabled
+        } else {
+            State::Held
+        };
+        assert_eq!(lab.guard(), Some((state, LIFECYCLE.into())), "{fault:?}");
+        assert_eq!(
+            lab.guards().check_write_enable().is_ok(),
+            landed,
+            "{fault:?}"
+        );
+        driver.hand_over(lab.id()).unwrap();
+        assert_eq!(
+            lab.guard(),
+            Some((State::WriteEnabled, LIFECYCLE.into())),
+            "{fault:?}"
+        );
+    }
+}
+
+/// DD-009 decision 23(a): the handoff is new work. It needs the lifecycle
+/// owner (the slot, the fence and the guard) and no requested
+/// cancellation. A refusal writes nothing, so the guard stays as it was.
+#[test]
+fn dd009_the_handoff_needs_its_owner_and_no_cancellation_request() {
+    type Tamper = fn(&Lab);
+    let tampers: [(&str, Tamper, &str); 4] = [
+        (
+            "slot released",
+            |lab| lab.slots.set(Ok(None)),
+            "lifecycle_slot_not_held",
+        ),
+        (
+            "cancellation requested",
+            |lab| lab.slots.edit(|slot| slot.cancellation_requested = true),
+            "lifecycle_cancellation_requested",
+        ),
+        (
+            "taken over by another attempt",
+            |lab| {
+                let stopped = ActuatorStopped::proven_for_test(OWNER, 1);
+                lab.operations()
+                    .claim(LIFECYCLE, ATTEMPT_B, Some(&stopped))
+                    .unwrap();
+            },
+            "actuator_fence_stale",
+        ),
+        (
+            "guard released",
+            |lab| {
+                lab.guards().release(TENANT, LIFECYCLE).unwrap();
+            },
+            "operation_terminal",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, tamper, code) in tampers {
+        let (lab, owned, _) = transferred_lab();
+        tamper(&lab);
+        let before = objects(&lab.world);
+        let got = lab.production(&owned).hand_over(lab.id()).map(drop);
+        if got != Err(Error::Lifecycle(code)) {
+            wrong.push(format!("{case}: got {got:?}"));
+        }
+        if objects(&lab.world) != before {
+            wrong.push(format!("{case}: a refused handoff wrote"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// DD-009 decision 23(a): writes are never enabled before T, and T never
+/// runs once they are. A handoff before T finds no sealed receipt and
+/// writes nothing. A guard write-enabled before T (by its holder, out of
+/// order) makes the dispatch refuse before anything is journaled, and
+/// nothing lands.
+#[test]
+fn dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are() {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let mut driver = lab.production(&owned);
+    let pending = drive(&lab, &mut driver, Step::Dispatch);
+    let before = objects(&lab.world);
+    assert_eq!(
+        driver.hand_over(lab.id()).map(drop),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(objects(&lab.world), before, "a handoff before T wrote");
+    assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
+    lab.guards().enable_writes(TENANT, LIFECYCLE).unwrap();
+    let unchanged = authority(&lab);
+    assert_eq!(
+        driver
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .map(|status| status.phase),
+        Err(Error::Lifecycle("lifecycle_transfer_write_enabled"))
+    );
+    assert_eq!(authority(&lab), unchanged, "T landed");
+    assert_eq!(lab.world.status(), pending, "the dispatch was journaled");
 }

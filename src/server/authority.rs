@@ -473,6 +473,52 @@ impl AuthorityStore {
             Err(_) => Err(AuthorityError::Unavailable),
         }
     }
+
+    /// DD-009 decision 23: phase two's T on a managed target. Like
+    /// [`Self::prepare_transfer`], but under the caller's revision (phase
+    /// two digests it, so its read-only history recognises its own T).
+    /// `candidate` must be exactly `current`'s transfer successor: E+1, the
+    /// head (else the base) frozen as the base, no writer, `Recovering`, no
+    /// claim time, and every other field (identity and writer profile
+    /// included) unchanged. Anything else is `Invalid` before any write.
+    /// Conditioned on `current`'s version; an unknown outcome counts only
+    /// on the exact bytes read back.
+    pub fn transfer_exact(
+        &self,
+        current: &Observed,
+        candidate: &Record,
+    ) -> Result<Observed, AuthorityError> {
+        current.record.validate()?;
+        let mut successor = current.record.clone();
+        successor.epoch = successor
+            .epoch
+            .checked_add(1)
+            .ok_or(AuthorityError::Invalid)?;
+        successor.base = successor.head.take().or(successor.base);
+        successor.writer_id = None;
+        successor.phase = Phase::Recovering;
+        successor.claimed_unix_ms = None;
+        successor.revision.clone_from(&candidate.revision);
+        if *candidate != successor {
+            return Err(AuthorityError::Invalid);
+        }
+        let bytes = Self::encode(candidate)?;
+        match self
+            .store
+            .put(&self.key, &bytes, Cond::Match(&current.etag))
+        {
+            Ok(etag) => Ok(Observed {
+                record: candidate.clone(),
+                etag,
+            }),
+            Err(StoreError::Conflict) => Err(AuthorityError::Lost),
+            Err(StoreError::Unknown(_)) => match self.readback(&bytes)? {
+                (observed, true) => Ok(observed),
+                (_, false) => Err(AuthorityError::Lost),
+            },
+            Err(_) => Err(AuthorityError::Unavailable),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1219,5 +1265,96 @@ mod tests {
             error.to_string().contains("unknown field `writer_profile`"),
             "{error}"
         );
+    }
+
+    /// The transfer successor of `current`, with revision `d…d`.
+    fn successor(current: &Observed) -> Record {
+        let mut record = current.record.clone();
+        record.epoch += 1;
+        record.base = record.head.take().or(record.base);
+        record.writer_id = None;
+        record.phase = Phase::Recovering;
+        record.claimed_unix_ms = None;
+        record.revision = "d".repeat(32);
+        record
+    }
+
+    /// DD-009 decision 23: `transfer_exact` is T with the caller's revision
+    /// (phase two digests it, so its history can recognise its own T). It
+    /// writes only the exact transfer successor of the version it is
+    /// conditioned on: E+1, the head (or else the base) as the base, no
+    /// writer, `Recovering`, no claim time, and the same identity and
+    /// writer profile. Any other record is refused before any write, even a
+    /// valid one. A lost race is `Lost`, and an unknown outcome counts only
+    /// on an exact readback.
+    #[test]
+    fn transfer_exact_writes_only_the_exact_successor() {
+        for profile in [None, Some(WriterProfile::DisposableV1)] {
+            let (memory, store) = setup();
+            let prepared = store
+                .create_profiled("installation", "scope", "0123456789abcdef", profile)
+                .unwrap();
+            let (claim, claimed) = store.claim(&prepared, 42).unwrap();
+            let current = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+            let good = successor(&current);
+            good.validate().unwrap();
+            let before = memory.raw(KEY).unwrap();
+            type Change = fn(&mut Record);
+            let rows: [(&str, Change); 10] = [
+                ("epoch + 2", |r| r.epoch += 1),
+                ("no base", |r| r.base = None),
+                ("another base", |r| r.base = Some(head(1, 9))),
+                ("a writer", |r| r.writer_id = Some("a".repeat(32))),
+                ("a claim time", |r| r.claimed_unix_ms = Some(1)),
+                ("another installation", |r| {
+                    r.installation_id = "other".into()
+                }),
+                ("another scope", |r| r.scope_id = "other".into()),
+                ("another lineage", |r| r.lineage = "fedcba9876543210".into()),
+                ("another profile", |r| {
+                    r.writer_profile = match r.writer_profile {
+                        None => Some(WriterProfile::DisposableV1),
+                        Some(_) => None,
+                    }
+                }),
+                ("an invalid revision", |r| r.revision = "x".into()),
+            ];
+            for (name, change) in rows {
+                let mut candidate = good.clone();
+                change(&mut candidate);
+                assert!(
+                    matches!(
+                        store.transfer_exact(&current, &candidate),
+                        Err(AuthorityError::Invalid)
+                    ),
+                    "{name}"
+                );
+                assert_eq!(memory.raw(KEY).unwrap(), before, "{name}: written");
+            }
+            assert!(matches!(
+                store.transfer_exact(&claimed, &successor(&claimed)),
+                Err(AuthorityError::Lost)
+            ));
+            assert_eq!(memory.raw(KEY).unwrap(), before);
+            let landed = store.transfer_exact(&current, &good).unwrap();
+            assert_eq!(landed.record, good);
+            assert_eq!(store.read().unwrap(), landed);
+            assert_eq!(landed.record.writer_profile, profile);
+        }
+        // An unknown outcome: landed bytes count, a write that did not land
+        // is `Lost` (phase two then reconciles from the authority).
+        for (fault, lands) in [(Fault::After, true), (Fault::Before, false)] {
+            let (memory, store) = setup();
+            let (_, current) = serving(&store);
+            let good = successor(&current);
+            memory.fault(Op::Put, "authority.json", fault, 0, 1);
+            match store.transfer_exact(&current, &good) {
+                Ok(landed) if lands => assert_eq!(landed.record, good),
+                Err(AuthorityError::Lost) if !lands => {
+                    assert_eq!(store.read().unwrap(), current)
+                }
+                other => panic!("{lands}: {other:?}"),
+            }
+        }
     }
 }
