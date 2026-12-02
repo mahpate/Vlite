@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-26, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-27, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2886,7 +2886,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Q1 dispatch: classify from the CR-S5-L5 control-state twin, read from `startable`'s single snapshot. Managed tenants also need agreement with the authority marker. Typed tokens: `resolve` needs `Legacy`; `resolve_dd009`/`generate_dd009` need a `VerifiedEnrollment`. There is no legacy fallback, and the reader process has a backstop. Same-commit rule. `aca/evidence.rs:85` uses the same dispatch.
   - Q2: S2c publishes `claim.json` (the exact receipt bytes) create-only at `{prefix}writer-attempts/v1/e-{E:020}/`, confirmed by exact-bytes readback. A failure quarantines before the first head. This amends S2 interface section 7 and decision 16b: it is an authority-store object, not a network route. Items I-1 to I-4, owner S2.
   - Q3: S3 (d) publishes `first-head.json` (`vlite.writer-first-head/1`, no timestamps) before the latch opens: check, then publish, then open; a failure keeps the latch closed. Items I-5 to I-7, owner S3.
-  - Q4: the binding generation is the writer's memory-binding digest (0 when there are no bindings). It must equal the route value and the reader Service's own value.
+  - Q4: the binding generation is the writer's memory-binding digest (0 when there are no bindings). It must equal the route value and the reader Service's own value. Decision 27 adopts the 0 fallback for `disposable-v1`.
   - Q5: the v2 target is claim-scoped. Its anchor is the first new-E head. Enrollment accepts later Published baseline sets of the same claim, with a manifest naming W and E and sequence >= anchor. This amends S4's same-baseline rule for enrollment only.
   - Q6: admin approval of exact bytes stays per epoch. Derived-field approval is decided separately, before any automated takeover.
   - Q7: 20(f) is amended. After CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the backstop lands with CR-S4-1.
@@ -2904,6 +2904,18 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - the reader backstop: a marked authority with a legacy config refuses `reader_enrollment_required` before any listing, pin or slot I/O.
   - K1b follows after S2c2 (`claim.json`) and S3 (d) (`first-head.json`) land. It adds the `verify`/`reverify` body, authentication of both objects before pins and slots, claim-scoped later-baseline acceptance (Q5), and the binding-generation check.
   - This matches [design section 5, K1](dd009-s4-cr1-design.md), where the first commit is a facade/scaffold. "Owners: the pool, after the receipts land" now applies to K1b, K2 and K3.
+- **Decision 27 (2026-12-02, disposable-v1 memory bindings; the CR-S4-1 Q4 fallback):**
+  - Finding (S2, S2c2 item I-4; line numbers at S2's base): the binary claims at `vlite-server.rs:~1330` (`with_writer_authority`) and binds the listener. Only then does `configured_service` install the bindings file (`admin.rs:376-377`) and record its reload source (`admin.rs:408`). A claim-time `Bindings::binding_generation()` is therefore 0 even with a bindings file.
+  - (a) A `disposable-v1` writer start refuses `--memory-bindings-file` and `VLITE_MEMORY_BINDINGS_FILE` with a typed 22(c) refusal line.
+    - It happens at decision 24's first (policy/budget precheck) step, before root validation, the authority read, the nonce or allocation, and writes nothing.
+    - The code is S2's choice (suggested `writer_memory_bindings_unsupported`, 409). Legacy writers are unchanged.
+  - (b) `ClaimLinkage{claim_receipt_sha256, memory_binding_generation}` keeps its shape.
+    - S2 hands over the claim-time generation, which is 0 under (a). Orphan reservations keep it (`reserved.rs:215-231`).
+    - S3 writes it into `first-head.json` unchanged.
+    - Option (C), a post-bind re-read, is rejected: it isn't bound to the claim, and the reload path could move it mid-epoch.
+  - (c) Boundary: DD-009 v1 tenants are not memory tenants. This is the Q4 fallback ("0 and still checked").
+    - Lifting it needs option (A): read the bindings before the claim, install them at the claim, and give `disposable-v1` no reload source. That is a recorded follow-up outside HA delivery, with its own red-first tests.
+    - Readers get no new refusal. K1b's check that the reader Service generation equals the first-head and route value covers them.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
