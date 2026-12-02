@@ -20,7 +20,7 @@ use serde_json::json;
 use super::{ApiError, Service, log_stderr};
 use crate::Database;
 
-mod closure;
+pub(in crate::server) mod closure;
 pub(in crate::server) mod enrollment;
 mod follower;
 pub(in crate::server) use follower::pin_reason;
