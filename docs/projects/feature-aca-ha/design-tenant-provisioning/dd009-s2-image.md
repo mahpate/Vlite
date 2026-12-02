@@ -162,7 +162,7 @@ Agent decisions (S2c), for confirmation:
 
 Red (a scaffold with `prepare_image`, `restore_plan`, the injector, `full_volume` and `refusal_line` stubbed; Windows `ha-fault-barriers`, filters `server::writer_authority::` and `server::cloud_backup::inject`): `54 passed; 17 failed`, every new S2c test. The CLI test `writer_profile_is_validated_before_any_side_effect` failed on the untyped line (`tests/server_writer_authority_cli.rs:371`). `a_legacy_writer_refuses_a_disposable_budget_before_the_authority_read` held on the scaffold, since it exercises `prepare_database`; mutant W5 is its evidence.
 
-Green: Windows default 55 passed and `ha-fault-barriers` 71 passed (same filters); Linux 73 passed for both builds; `server_cli` 30 and `server_writer_authority_cli` 5 passed on Windows and Linux; Windows full lib 3118 passed, 0 failed, 10 ignored.
+Green: at the S2c commit `947659b9`, Windows default 55 passed and `ha-fault-barriers` 71 passed (same filters), and the Windows full lib 3118 passed, 0 failed, 10 ignored. At the merged head `ec4f917d` (with HA `354a7bb4`): Windows `ha-fault-barriers` 71 passed, `server_cli` 30 and `server_writer_authority_cli` 5 passed; Linux default and `ha-fault-barriers` 73 passed each, `server_cli` 30 and `server_writer_authority_cli` 5 passed.
 
 Mutants (Windows `ha-fault-barriers`, the same filters, or the CLI test where noted), killed unless stated:
 
@@ -191,6 +191,22 @@ Mutants (Windows `ha-fault-barriers`, the same filters, or the CLI test where no
 | D17 | the engine meter is not installed |
 | D18 | the opened database is not checked against the restored image |
 | D19, D20, D21 | barrier `after-restore-before-claim`, `after-claim-before-first-head` or `during-restore-replay` removed |
+| I5, I6, I7 | the receipt event carries the full writer ID, is renamed, or the quarantine event is not emitted |
+| I8 to I12 | the events carry the storage target, omit the observed ETag or the base's manifest digest, the receipt event carries an extra field, or the quarantine event's time is not the witness's |
 | W1 to W4 | space refusals are not 507; `writer_image_base_missing` has no status; the typed line omits its status or its code |
+| W5 | CR-S3-1: a legacy start does not refuse a disposable budget |
+| W6 | a legacy preparation after a prepared image is not refused |
 | B1 (CLI) | the binary prints the untyped line |
 | B2 (CLI) | the archive runtime directory is not the attempt's `backup-state/`: **survived**. No end-to-end start of the binary runs without a coordination store; S7's two-process Azurite harness covers it (B10 hashes `backup-state/`), and `image_paths()` is pinned by the flow test |
+
+The lanes ran the S2c commit's code with 48 mutants. The event mutants (I5 to I12, after decision 25(c) reshaped the events), W5 and W6, and D5 and D13 again (the merge brought CR-S5-1 commit 2) ran on the merged head `ec4f917d`, each lane after a passing unmutated baseline. The scaffold reds (lib and CLI) are recorded above.
+
+## Validation (CR-S5 + S2c, merged head `ec4f917d`)
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean. The first run flagged `inject::arm` and `disarm` as dead in non-test `ha-fault-barriers` builds (only tests arm an injection until S2d's control command); they carry `cfg_attr(not(test), allow(dead_code))`, as elsewhere in the crate.
+- `cargo +1.89.0 check --locked --features server,ha-fault-barriers --lib --bins --tests` (MSRV): clean at the S2c code.
+- `cargo test --locked --features server --lib --no-fail-fast`: Windows 3141 passed, 0 failed, 10 ignored; Linux 3183 passed, 0 failed, 10 ignored.
+- `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 5 passed, on Windows and Linux.
+- `python tests/api_reference.py`: OK, 952 public API items (unchanged).
+- `python tests/graph_build_boundary.py` (in a detached worktree at `ec4f917d`): OK, 10 tests.
