@@ -1240,6 +1240,218 @@
   - At `ecc7f621`, before the merge: fmt and clippy 1.100 pass, and both `cargo check` builds finish with no warning. Full lib 3258/0/10 (3254 at `9e33be5c`, plus this slice's four tests). Legacy selectors 306/0/5 (302 plus the four). Parity 7/0, and the Python checks unchanged.
   - At `d0e3be13`, where the three tests and `Mf1`-`Mr4` ran: full lib 3257/0/10; legacy selectors 305/0/5; parity 7/0; the Python checks unchanged.
 
+## B2 ↔ C port (S6 slice B2; agreed with S2 for slice C)
+
+- **Status.** Agreed, 2026-12-02. The coordinator's ruling starts B2 now against this port, so B2 does not wait for S2's queue. B2 implements it test-first against a fake port; the real port plugs in when C lands, and production wiring follows C. No production gate changes. The proposal (4aa22cb7) changed as follows:
+  - **Coordinator rulings on the proposal.** (a) The interim port-less disposable runtime is accepted, with conditions (item 6). (b) The zero-delete spies are accepted, with one exact allowed replacement (item 5).
+  - **S2's review.** S2 accepted, with amendments A1-A3 and conditions C1-C2, all taken. The coordinator accepted A1 and A2, and made both of the permit's space checks strict (item 3).
+    - A1: the permit binds the pre-claim attempt (nonce and E), not `AttemptIdentity`. The restore precedes the claim, and only the claim carries the writer (24(a)).
+    - A2: the check before the replay tests the plan's remaining peak.
+    - A3: the permit also refuses a reservation with no inode.
+    - C1: the permit shares the legacy download and replay code.
+    - C2: the runbook gives both meanings of `writer_image_space_insufficient`.
+  - **B2's own amendment.** The spool's reservation follows the ledger cut (item 1), so neither refusal strands the other.
+- **Source.**
+  - Decision 24(d), (e) and (j), and the decision 24 addendum's B2 scope: the retained attempt-owned snapshot spool, the upload and work-registry hooks, and the metadata-only plan and fetch permits.
+  - `dd009-s6-wiring.md`: section 3 (the snapshot staging, `fetch_with`/replay and HA upload rows), section 4.1 steps 4-6, and the slice B and C rows of section 6.
+- **Where.**
+  - A new file `src/server/cloud_backup/work.rs`, module `cloud_backup::work`, with `pub(in crate::server)` items. S3 owns it.
+  - C implements the trait in its own files and mints `RestorePermit`.
+  - It reuses S6 slice A's `image_quarantine::{Evidence, Unknown, Reservation}`, S2c's `cloud_backup::archive::RestorePlan` and S3's `writer_fence::attempt::{AttemptIdentity, AttemptNonce}`. Every other type below is new.
+
+### The port
+
+```rust
+/// One attempt's work: C's capacity ledger on the attempt's private volume
+/// and its durable work journal. Implemented by C, called by B2. Every
+/// method blocks for a bounded time and fails closed.
+pub(in crate::server) trait AttemptWork: Send + Sync {
+    /// The attempt this port accounts for.
+    fn attempt(&self) -> &AttemptIdentity;
+    /// Local work, before the spool file exists: register it and reserve
+    /// its peak on the attempt's volume.
+    fn reserve_spool(&self, spool: &Spool) -> Evidence<Reservation>;
+    /// After the copy: charge the spool, or keep its reservation charged.
+    fn settle_spool(&self, spool: &Spool, reservation: &Reservation, outcome: SpoolOutcome)
+        -> Evidence<()>;
+    /// Shared work, before the first store write of one HA baseline or checkpoint.
+    fn register_uploads(&self, batch: &UploadBatch) -> Evidence<UploadTicket>;
+    /// After that step ends, whatever its outcome.
+    fn settle_uploads(&self, ticket: &UploadTicket, settled: &Settlement) -> Evidence<()>;
+}
+
+pub(in crate::server) struct Spool {
+    /// `snapshot-{32 lowercase hex}.vlite`: 16 fresh random bytes, the work id.
+    pub name: String,
+    /// `{backup-state}/staging/{name}`, the attempt's own runtime directory.
+    pub path: PathBuf,
+    /// The database length read under the write lock: exactly the bytes copied.
+    pub source_bytes: u64,
+}
+
+pub(in crate::server) enum SpoolOutcome {
+    /// Created, copied and synced, `bytes` long.
+    Materialized { bytes: u64 },
+    /// Not created, not completed, or of unknown outcome.
+    Unsettled { reason: &'static str },
+}
+
+pub(in crate::server) struct UploadBatch {
+    pub set_id: String,
+    pub kind: UploadKind,
+    /// Every data-store object the step can create.
+    pub objects: Vec<UploadEntry>,
+}
+pub(in crate::server) enum UploadKind { Baseline, Checkpoint }
+pub(in crate::server) struct UploadEntry {
+    pub name: String, // the full object key
+    pub role: &'static str,
+    pub sha256: String,
+    pub bytes: u64, // exact, so also the byte ceiling
+}
+pub(in crate::server) struct UploadTicket(pub String);
+pub(in crate::server) struct Settlement {
+    /// Objects whose exact bytes were read back.
+    pub confirmed: Vec<String>,
+    pub head: HeadOutcome,
+}
+pub(in crate::server) enum HeadOutcome { Advanced(HeadRef), NotAdvanced, Unknown }
+
+/// C's committed restore reservation for one attempt's exact base. Minted
+/// before the claim, so it binds the pre-claim attempt: its nonce and E.
+pub(in crate::server) struct RestorePermit { /* private: attempt, epoch, base, plan, reservation, destination */ }
+impl RestorePermit {
+    /// Refuses `Unknown::Invalid` for an all-zero nonce, E = 0, a base that
+    /// does not precede E, an empty reservation id, sample revision 0 or no
+    /// inode; and `Unknown::Capacity` for a peak below `plan.needed()`.
+    pub(in crate::server) fn new(attempt: AttemptNonce, epoch: u64, base: HeadRef,
+        plan: RestorePlan, reservation: Reservation, destination: PathBuf) -> Evidence<Self>;
+}
+impl Sets {
+    /// The only disposable download and replay entrypoint. Consumes the permit.
+    pub(in crate::server) fn restore_permitted(&self, permit: RestorePermit, pin_id: &str)
+        -> Result<(Fetched, Option<Replayed>), ApiError>;
+    /// This `Sets` publishes for the port's attempt: HA baselines and
+    /// checkpoints register their uploads.
+    pub(in crate::server) fn with_attempt_work(self, work: Arc<dyn AttemptWork>) -> Self;
+}
+impl Runtime {
+    /// C installs the port on a disposable writer's runtime before it is shared.
+    pub(super) fn with_attempt_work(self, work: Arc<dyn AttemptWork>) -> Self;
+}
+```
+
+### Semantics (decision 24(d), (e) and (j))
+
+1. **The retained snapshot spool (local work).** It applies to every disposable writer snapshot: the first head, an unknown position and a transferred epoch. Checkpoints spool nothing (their segment is in memory).
+   - Under the database write lock, B2 reads the database length L and cuts the ledger. A successful cut changes nothing: `Admission::cut_snapshot` marks the position unknown only when it refuses. Then B2 draws a fresh name and calls `reserve_spool`, after the cut, before the file exists and before any byte is copied. So a refused cut leaves no reservation, and a refused reservation leaves no state.
+   - C registers the spool as this attempt's work and reserves its peak by sample CAS on the volume ledger, durably, before it returns. C rounds L up to the volume's allocation and adds one inode. Decision 24(d)'s checked arithmetic applies, with equality admitted.
+     - B2 calls it under the database write lock, so C's cross-process lock wait is bounded and refuses `Changed` (503).
+     - C refuses a spool path outside this attempt's `backup-state/staging` with `Unknown::Invalid`.
+   - B2 then refuses a reservation that does not bind: an empty id, sample revision 0, fewer than L bytes or no inode. Nothing is created.
+   - Then `create_new` (owner-only), the copy and the sync, and `settle_spool(Materialized { bytes })`. C charges the allocated bytes to U and may release the unmaterialized rest of that reservation, never more. That is the only release.
+   - A failure after the reservation (a name that exists, a copy or sync error) calls `settle_spool(Unsettled)`. The whole reservation stays charged, and whatever exists stays.
+   - An unwind runs no settle. An unsettled reservation stays charged by C's default.
+   - The spool is retained, and charged, for the attempt's whole life, on success, error and unwind. Nothing unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
+   - The legacy snapshot keeps its `NamedTempFile` byte for byte.
+2. **Uploads (shared work).**
+   - `register_uploads` runs before the first store write of one step, with every data-store object the step can create: its exact name, role, SHA-256 and bytes (the byte ceiling).
+     - An HA baseline (`Sets::publish_ha`): its database and bundle objects and its manifest.
+     - An HA checkpoint (`append_checkpoint_ha`): its segment, bundle and index objects.
+     - Coordination-store records (the set record) and the authority head are protocol metadata, not uploads, and are not registered.
+   - `settle_uploads` runs after the step ends, whatever its outcome: the objects read back exactly (`confirmed`), and the head outcome.
+     - `Advanced` means the head CAS returned this head.
+     - `Unknown` means only an unresolved head CAS.
+     - `NotAdvanced` covers everything else, including a lost CAS and a set record that was never confirmed (no CAS was tried).
+   - A registered object that is not confirmed is possibly-late debt, as is every object of a ticket that is never settled (an unwind). An old writer's late bytes never settle anything.
+   - Registration belongs to the `Sets` that the runtime connects for its attempt. A `Sets` without a port (legacy, readers, recovery, tests) registers nothing and is unchanged.
+3. **The plan and fetch permits (restore).**
+   - C's startup order (24(e), with G6):
+     1. one observation;
+     2. `Sets::restore_plan(&base)`, which reads metadata only (no pin, no payload);
+     3. the nonce and the paths;
+     4. the injection registration;
+     5. the announcement and its continue gate;
+     6. the plan's reservation on the ledger;
+     7. `Attempt::allocate`;
+     8. the empty `download/`;
+     9. `RestorePermit::new`;
+     10. `restore_permitted`.
+   - C checks the restore envelope before it reserves: a peak of at least `plan.needed()`, and sizes within the capacity file's `restore_envelope`. So the permit's own capacity check is a backstop.
+   - `RestorePermit::new` binds the pre-claim attempt (A1): its nonce and E, never `AttemptIdentity`, which needs the claim's writer. After the claim, C builds the `AttemptWork` port on the same ledger handle, and its `attempt().attempt` equals the permit's nonce. It refuses:
+     - `Unknown::Invalid` for an all-zero nonce, E = 0, a base whose epoch is not below E, an empty reservation id, sample revision 0, or no inode (A3);
+     - `Unknown::Capacity` for a reservation peak below `plan.needed()` (equality admitted).
+   - Before creating anything, `restore_permitted` checks:
+     - the destination is an existing, real, empty directory;
+     - the plan, re-derived from the base's metadata, equals the permit's exactly. The record must also name the base's manifest, and its database and bundle must have the plan's sizes;
+     - the free space there is measurable and covers `plan.needed()`.
+   - Then it downloads and replays to the exact head. Only a head with checkpoints replays. Before the replay extends the file, the free space must again be measurable and cover the plan's remaining peak (A2): `plan.needed()` less the bytes already allocated under the destination, saturating.
+     - The legacy replay formula, `restore_space_needed(D + S, 0)` = 2(D + S) + M, would refuse a permit admitted at exact equality whenever the database is larger than the bundle: after the download the free space is 2(D + S) + B + M − D.
+     - The replay is in place, so the plan already covers it.
+   - Both checks are strict (the coordinator's condition). Neither reuses `check_restore_space`, which admits unmeasurable free space (the legacy skip). Unmeasurable or short space refuses 507 `writer_image_space_insufficient` before the effect.
+   - It shares the legacy code (C1): the one download body of `fetch_with`, and the one `replay_checkpoints`, `apply_segments` and `seal`. The space check is their only parameter. So S2d's seams stay as they are and apply to it:
+     - the download writer's inject seam, keyed by the download path (the permit's destination is the attempt's registered download);
+     - `during-restore-replay`, once per checkpoint;
+     - F5's local and engine write reports, when they land.
+   - It never deletes, renames or truncates. On failure the bytes stay, for C to keep charged.
+   - It consumes the permit, so reusing one does not compile.
+   - The legacy `fetch`, `fetch_with` and `restore_ha_head` are unchanged.
+4. **Errors**, using S6 slice A's `Unknown`.
+   - **Before an effect**, every error refuses the effect, and nothing starts.
+     - `Capacity` answers 507 `writer_image_space_insufficient`, S2's startup code (`dd009-s2-interface.md` sections 8 and 10). A running writer can now answer it as well. B2 adds its `docs/HA-ACA.md` row, which gives both meanings (C2): S2's startup refusal (before the intent, or quarantined at stage `intent`) and the running writer's. C adds no separate row.
+     - Every other variant answers 503 `writer_attempt_work_unavailable`, a new code whose `docs/HA-ACA.md` row lands with B2. These are:
+       - `Changed`, after C's bounded retry;
+       - `Persistence`, for an ambiguous commit;
+       - `Missing`, `Unreadable` and `Invalid`, where exclusivity or durability is unproven.
+     - An ambiguous reservation or registration stays charged or open in C (24(e)). B2 never asks for a refund.
+     - A port whose `attempt()` differs from the fence's attempt refuses with the same 503.
+   - **After an effect**, a failed settle never changes the step's outcome, because the head may already have moved. B2 logs it (`writer_attempt_work_unsettled`), and the item stays charged or open, which is the safe default.
+   - **Permit refusals:**
+     - a missing, symlinked or non-empty destination: 500 `internal_error`;
+     - a plan that differs: 502 `cloud_set_corrupt`;
+     - unmeasurable or short free space: 507 `writer_image_space_insufficient`;
+     - everything else, as `fetch_with` answers.
+5. **Zero-delete (24(j)), verified by IO spies at the real entrypoints** (`run_now`, the archive cycle's checkpoint and `restore_permitted`).
+   - **The coordinator's rule (ruling (b)).** The only replacement allowed is the runtime's atomic write of exactly `{backup-state}/state.json`: a create-new temp in the same directory, then a rename over it. Any other rename, truncation or unlink refuses, including one of that temp. `state.json` is S3's current-attempt metadata, as `image.json` is S2's.
+   - **An attempt runtime's state writes.** An attempt runtime (`Runtime::open_attempt`) writes its state without `NamedTempFile`, whose drop unlinks the temp after a failed write. It creates `.state.json.{32 hex}.tmp` (create-new, owner-only), writes and syncs it, renames it over `state.json`, and syncs the directory. A failure leaves the temp in place. A legacy runtime keeps `NamedTempFile`.
+   - **An event spy, where the kernel reports events** (Linux inotify, on the attempt's `backup-state`, its `staging` and the restore destination). It refuses:
+     - any unlink;
+     - any rename other than a step-created temp onto `state.json` in `backup-state`;
+     - any change to a file that existed before the step.
+     Inotify cannot tell a truncation from a write on a file the step created, so the tree spy pins those files' final bytes.
+   - **A tree spy, on every platform.** It records each entry's path, length, SHA-256 and identity before and after: the Unix device and inode, or the Windows volume serial and file index. Every earlier entry except `state.json` must keep its identity and bytes, and each spool must hold exactly the database's bytes. A file created and removed within the step is invisible to it, which is why the event spy runs where it can.
+   - **Recording stores.** No Delete, and every data-store Put is a `Create` of a new name.
+6. **Until C** (the coordinator's ruling (a)).
+   - A disposable runtime with no port keeps its spools, retained but not charged, and registers no uploads. So S2's disposable tests and the binary keep working.
+   - **Its disk exposure:** one retained spool, as large as the database, for every disposable snapshot (each scheduled or manual run, including the first baseline). Only two things bound it:
+     - S2a's startup free-space check;
+     - the fail-closed storage-full refusal. A copy that fills the volume fails the snapshot, and the partial spool stays.
+   - **The port-mandatory flip** lands in the same batch as C's CR-S3-7 wiring, with a test that pins it. A port-less disposable snapshot then refuses 503 `writer_attempt_work_unavailable` before any effect: no spool file, no reservation and no Put.
+   - The interim never reaches a release: the coordinator holds any HA fast-forward that would separate the flip from C.
+7. **B2's tests and mutants** (planned).
+   - Tests:
+     - the spool, retained and charged on success, error and unwind;
+     - a refused or unbound reservation, which creates nothing;
+     - registration before every data Put, exactly the objects written;
+     - settlement and head outcomes;
+     - permit refusals before any file, and permit consumption;
+     - the permit's refusals of a zero nonce, E = 0, a base not below E, an unbound reservation, no inode and a short peak;
+     - both permit space checks at exact equality (including a database larger than the bundle at the replay check), one byte short, and unmeasurable;
+     - the IO spies;
+     - the (f) legacy golden, unchanged;
+     - with C, the port-mandatory flip.
+   - Mutants:
+     - the spool retained only on success (the slice B row's "TempDir retained only on success");
+     - the reservation after the copy;
+     - an error settling the spool as `Materialized`, which lets C release its reservation;
+     - the segment or the index missing from the registry (the slice B row's mutant);
+     - registration after the first Put;
+     - the permit's plan check, emptiness check or fail-closed space check skipped;
+     - unmeasurable free space admitted (`None`) at either permit check;
+     - the legacy replay formula used at the replay check;
+     - the permit accepting no inode or a zero nonce;
+     - a failed settle failing a published step.
+
 ## Change requests
 
 Raised by this slice series for files outside its write scope. Each names its owner, the exact change, and the S3 test that proves the S3 side.
@@ -1272,3 +1484,9 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Build a `disposable-v1` writer's archive runtime with `backup_policy::Runtime::open_attempt(dir, &attempt)` on this attempt's own `backup-state` directory (`dd009-s2-interface.md` section 4), never with `Runtime::open`. `attempt` is the same `AttemptIdentity` handed to `WriterFence::disposable`; the runtime takes its `before-backup-state-write` site from it. It refuses startup with `writer_archive_state_not_fresh` when the directory holds anything, and never clears it. A legacy start keeps `Runtime::open`. Available since part 1, `bfffc7e5`.
   2. Publish `claim.json` under the namespace the collector probes: `{prefix}{cloud_backup::WRITER_ATTEMPTS}v1/e-{E:020}/claim.json` in the coordination store, beside `writer_fence::first_head::first_head_name`. Build the name from that constant rather than a literal, so the probe and the publication cannot drift. HA `63197e0f` has no claim publication yet.
   - S3 side: `disposable_runtime_opens_only_a_fresh_attempt_directory`, `disposable_backup_state_write_pauses_before_the_state_file_is_replaced` and `managed_writer_history_refuses_a_missing_or_unmarked_record` (its `claim.json` case).
+- **CR-S3-7 (owner, S2 slice C: `writer_authority.rs`, `writer_authority/image*`, `src/server/admin.rs`, `src/bin/vlite-server.rs`). Wire the B2 ↔ C port** (see the port section above).
+  1. Implement `cloud_backup::work::AttemptWork` for one attempt on the private-volume ledger and the work journal: process-safe serialization, sample CAS, durable before returning. An ambiguous outcome stays charged or open, and unproven exclusivity is an error (24(e)).
+  2. Install it on every disposable writer's runtime with `Runtime::with_attempt_work`, right after `Runtime::open_attempt` (`admin.rs:444`), before the runtime is shared.
+  3. In `restore_base`'s disposable path, follow the order in the port section, item 3: reserve the plan's peak before `Attempt::allocate`, then mint `RestorePermit::new(nonce, E, base, plan, reservation, download/)` for the empty `download/`, and call `Sets::restore_permitted` instead of `fetch_with` and `restore_ha_head`. Keep the operation pin and its release around it, and map its 507 as today's startup refusal.
+  4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that.
+  - S3 side: B2's tests, listed in the port section, item 7.
