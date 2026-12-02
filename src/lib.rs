@@ -909,6 +909,10 @@ pub struct Database {
     poisoned: bool,
     /// Internal server-only durability scope; never exposed to embedded callers.
     group_active: bool,
+    /// DD-009 S3: a disposable writer's commit meter; `None` for every other
+    /// database, which then appends exactly as before.
+    #[cfg(feature = "server")]
+    commit_meter: Option<Box<dyn CommitMeter>>,
     snapshot_readers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     snapshot_retained_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
@@ -955,6 +959,9 @@ pub(crate) enum CommitRefusal {
     ArchivePositionUnknown,
     /// The frame would exceed the unarchived commit or byte budget.
     UnarchivedBudgetExceeded,
+    /// The writer no longer serves: fenced, draining, stopped or its
+    /// authority unavailable.
+    WriterClosed,
 }
 
 #[cfg(feature = "server")]
@@ -964,12 +971,38 @@ impl fmt::Display for CommitRefusal {
             Self::ArchiveNotReady => "commit refused: the first archive baseline is not confirmed",
             Self::ArchivePositionUnknown => "commit refused: the archived position is unknown",
             Self::UnarchivedBudgetExceeded => "commit refused: the unarchived budget is exhausted",
+            Self::WriterClosed => "commit refused: this writer no longer serves",
         })
     }
 }
 
 #[cfg(feature = "server")]
 impl std::error::Error for CommitRefusal {}
+
+/// DD-009 S3: a disposable writer's per-frame commit meter. The database
+/// consults it once per frame, under its owner (write) lock, after the
+/// frame's exact output (time anchor and encryption included) is built and
+/// before any byte of it is appended. Crate-private and server-only.
+#[cfg(feature = "server")]
+pub(crate) trait CommitMeter: Send + Sync {
+    /// Reserves the frame at `sequence` of exactly `bytes` output bytes. A
+    /// refusal appends nothing and leaves the handle healthy.
+    fn admit(&self, sequence: u64, bytes: u64) -> std::result::Result<(), CommitRefusal>;
+    /// An admitted frame's append or sync failed, so it may or may not be
+    /// durable. Never a refund.
+    fn indeterminate(&self);
+}
+
+/// The meter refusal an engine error carries. A refusal travels as
+/// `Error::Io` wrapping the `CommitRefusal`, so the public error type gains
+/// no variant.
+#[cfg(feature = "server")]
+pub(crate) fn commit_refusal(error: &Error) -> Option<CommitRefusal> {
+    match error {
+        Error::Io(error) => error.get_ref()?.downcast_ref().copied(),
+        _ => None,
+    }
+}
 
 /// Optional features for `Database::create_with_options`.
 #[derive(Debug, Default)]
@@ -1440,6 +1473,8 @@ impl Database {
             end: header.len() as u64,
             poisoned: false,
             group_active: false,
+            #[cfg(feature = "server")]
+            commit_meter: None,
             snapshot_readers: Default::default(),
             snapshot_retained_bytes: Default::default(),
             #[cfg(test)]
@@ -1594,6 +1629,8 @@ impl Database {
             end: loaded.end,
             poisoned: false,
             group_active: false,
+            #[cfg(feature = "server")]
+            commit_meter: None,
             snapshot_readers: Default::default(),
             snapshot_retained_bytes: Default::default(),
             #[cfg(test)]
@@ -2445,6 +2482,17 @@ impl Database {
         Ok(())
     }
 
+    /// Installs a disposable writer's commit meter, once, before the handle
+    /// serves (DD-009 S3). Every later frame is reserved against it.
+    #[cfg(feature = "server")]
+    pub(crate) fn install_commit_meter(&mut self, meter: Box<dyn CommitMeter>) -> Result<()> {
+        if self.commit_meter.is_some() {
+            return Err(Error::InvalidQuery("a commit meter is already installed"));
+        }
+        self.commit_meter = Some(meter);
+        Ok(())
+    }
+
     /// Internal owner-locked group of record mutations. Only put, delete,
     /// metadata update and batch operations may run inside this scope. The
     /// server must not release the owner lock or acknowledge any result until
@@ -2494,6 +2542,10 @@ impl Database {
             && let Err(error) = sync(&self.file)
         {
             self.poisoned = true;
+            #[cfg(feature = "server")]
+            if let Some(meter) = &self.commit_meter {
+                meter.indeterminate();
+            }
             return Err(Error::CommitIndeterminate(error));
         }
         self.checkpoint_after_commit();
@@ -2533,9 +2585,21 @@ impl Database {
         } else {
             &bytes
         };
+        // DD-009 S3, D-S8-2: the exact output is known and nothing is
+        // appended yet; a refusal leaves the handle healthy.
+        #[cfg(feature = "server")]
+        if let Some(meter) = &self.commit_meter {
+            meter
+                .admit(sequence, output.len() as u64)
+                .map_err(|refusal| Error::Io(io::Error::other(refusal)))?;
+        }
         let result = append_and_sync(&mut self.file, self.end, output, sync);
         if let Err(error) = result {
             self.poisoned = true;
+            #[cfg(feature = "server")]
+            if let Some(meter) = &self.commit_meter {
+                meter.indeterminate();
+            }
             return Err(Error::CommitIndeterminate(error));
         }
         self.sequence = sequence;
@@ -2634,6 +2698,13 @@ impl Database {
         expected_last: u64,
         key: Option<&EncryptionKey>,
     ) -> Result<()> {
+        // DD-009 S3: a metered writer's log grows only through the meter.
+        #[cfg(feature = "server")]
+        if self.commit_meter.is_some() {
+            return Err(Error::InvalidQuery(
+                "replica apply cannot extend a metered writer log",
+            ));
+        }
         for state in self.collections.values() {
             state.records.resident()?;
         }
@@ -5194,6 +5265,250 @@ mod tests {
         .unwrap();
         assert_eq!(sync_count.get(), 1);
         assert_eq!(writer.into_inner(), frame);
+    }
+
+    // -------------------------------------------- DD-009 S3 (c) commit meter
+
+    /// Records each frame the database reserves and refuses the one a test
+    /// names.
+    #[cfg(feature = "server")]
+    #[derive(Default)]
+    struct TestMeter {
+        reserved: std::sync::Mutex<Vec<(u64, u64)>>,
+        refuse: std::sync::Mutex<Option<(u64, CommitRefusal)>>,
+        indeterminate_calls: std::sync::atomic::AtomicU64,
+    }
+
+    #[cfg(feature = "server")]
+    impl CommitMeter for std::sync::Arc<TestMeter> {
+        fn admit(&self, sequence: u64, bytes: u64) -> std::result::Result<(), CommitRefusal> {
+            match *self.refuse.lock().unwrap() {
+                Some((at, refusal)) if at == sequence => Err(refusal),
+                _ => {
+                    self.reserved.lock().unwrap().push((sequence, bytes));
+                    Ok(())
+                }
+            }
+        }
+
+        fn indeterminate(&self) {
+            self.indeterminate_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn metered(db: &mut Database) -> std::sync::Arc<TestMeter> {
+        let meter = std::sync::Arc::new(TestMeter::default());
+        db.install_commit_meter(Box::new(meter.clone())).unwrap();
+        assert!(db.install_commit_meter(Box::new(meter.clone())).is_err());
+        meter
+    }
+
+    #[cfg(feature = "server")]
+    fn indeterminate(meter: &TestMeter) -> u64 {
+        meter
+            .indeterminate_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The sequence and exact appended length of the frame `write` commits.
+    #[cfg(feature = "server")]
+    fn appended(db: &mut Database, write: impl FnOnce(&mut Database)) -> (u64, u64) {
+        let end = db.end;
+        write(db);
+        (db.sequence, db.end - end)
+    }
+
+    /// DD-009 S3 (c), design 4.2 rows 304 and 310: the meter sees every frame
+    /// once, before its append, with its exact output length (time anchor
+    /// and encryption included). A validation failure reserves nothing, and
+    /// grouped frames reserve one by one.
+    #[cfg(feature = "server")]
+    #[test]
+    fn commit_meter_reserves_each_frames_exact_output_before_append() {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, timestamps, encrypted) in [
+            ("plain", false, false),
+            ("timestamps", true, false),
+            ("encrypted", false, true),
+        ] {
+            let options = CreateOptions {
+                commit_timestamps: timestamps,
+                encryption: encrypted.then(|| EncryptionKey::from_bytes([0x61; 32])),
+                ..CreateOptions::default()
+            };
+            let path = directory.path().join(format!("{name}.vlite"));
+            let mut db = Database::create_with_options(&path, 2, options).unwrap();
+            if timestamps {
+                db.set_commit_clock(Box::new(|| 1_700_000_000_000));
+            }
+            let meter = metered(&mut db);
+            let mut expected = vec![
+                appended(&mut db, |db| db.put(1, &[1.0, 2.0], b"one").unwrap()),
+                appended(&mut db, |db| db.put(2, &[3.0, 4.0], &[9; 300]).unwrap()),
+                appended(&mut db, |db| {
+                    db.write_batch(&[
+                        Mutation::Put {
+                            id: 3,
+                            vector: vec![5.0, 6.0],
+                            payload: Vec::new(),
+                        },
+                        Mutation::Delete { id: 1 },
+                    ])
+                    .unwrap()
+                }),
+                appended(&mut db, |db| assert!(db.delete(2).unwrap())),
+                appended(&mut db, |db| {
+                    db.create_collection(
+                        "metered",
+                        CollectionSpec {
+                            dimensions: 2,
+                            settings: Default::default(),
+                        },
+                    )
+                    .unwrap();
+                }),
+                appended(&mut db, |db| {
+                    db.create_graph("metered").unwrap();
+                }),
+            ];
+            let before = (db.sequence, db.end);
+            assert!(db.put(9, &[1.0], b"").is_err(), "{name}");
+            assert_eq!((db.sequence, db.end), before, "{name}");
+            db.durable_group(|db| {
+                expected.push(appended(db, |db| db.put(10, &[1.0, 1.0], b"").unwrap()));
+                expected.push(appended(db, |db| db.put(11, &[1.0, 1.0], b"").unwrap()));
+            })
+            .unwrap();
+            assert_eq!(*meter.reserved.lock().unwrap(), expected, "{name}");
+            assert!(
+                expected.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+                "{name}"
+            );
+            assert_eq!(indeterminate(&meter), 0, "{name}");
+        }
+    }
+
+    /// DD-009 S3 (c), design 4.2 row 309: a refused frame appends nothing,
+    /// keeps the handle healthy and is not indeterminate; the next admitted
+    /// frame takes the same sequence. In a group, a refusal is that job's
+    /// own result.
+    #[cfg(feature = "server")]
+    #[test]
+    fn commit_meter_refusal_appends_nothing_and_keeps_the_handle_healthy() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("refused.vlite");
+        let mut db = Database::create(&path, 1).unwrap();
+        db.put(1, &[1.0], b"kept").unwrap();
+        let meter = metered(&mut db);
+        let length = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+        let before = (db.sequence, db.end, length(&path));
+        *meter.refuse.lock().unwrap() =
+            Some((before.0 + 1, CommitRefusal::UnarchivedBudgetExceeded));
+        let error = db.put(2, &[2.0], b"refused").unwrap_err();
+        assert_eq!(
+            commit_refusal(&error),
+            Some(CommitRefusal::UnarchivedBudgetExceeded)
+        );
+        assert_eq!((db.sequence, db.end, length(&path)), before);
+        assert!(db.get(2).unwrap().is_none());
+        *meter.refuse.lock().unwrap() = Some((before.0 + 2, CommitRefusal::ArchivePositionUnknown));
+        let (first, second) = db
+            .durable_group(|db| (db.put(3, &[3.0], b"grouped"), db.put(4, &[4.0], b"refused")))
+            .unwrap();
+        first.unwrap();
+        assert_eq!(
+            commit_refusal(&second.unwrap_err()),
+            Some(CommitRefusal::ArchivePositionUnknown)
+        );
+        assert_eq!(db.sequence, before.0 + 1);
+        *meter.refuse.lock().unwrap() = None;
+        db.put(5, &[5.0], b"next").unwrap();
+        assert_eq!(db.sequence, before.0 + 2);
+        assert_eq!(indeterminate(&meter), 0);
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert!(db.get(2).unwrap().is_none());
+        assert!(db.get(4).unwrap().is_none());
+        for (id, payload) in [(1, b"kept".as_slice()), (3, b"grouped"), (5, b"next")] {
+            assert_eq!(db.get(id).unwrap().unwrap().payload, payload);
+        }
+    }
+
+    /// DD-009 S3 (c), design 4.2 row 309: an append, or a shared group sync,
+    /// that fails after admission reports exactly one indeterminate outcome
+    /// (never a refund) and poisons the handle as before.
+    #[cfg(feature = "server")]
+    #[test]
+    fn commit_meter_reports_an_indeterminate_append_or_group_sync_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = Database::create(directory.path().join("append.vlite"), 1).unwrap();
+        let meter = metered(&mut db);
+        let record = Record {
+            vector: vec![1.0],
+            payload: Vec::new(),
+            metadata: Metadata::new(),
+        };
+        let frame = format::frame(1, 1, Some(&record));
+        let result = db.commit_frame_with_sync(1, &frame, |_| {
+            Err(io::Error::other("injected failure after flush"))
+        });
+        assert!(matches!(result, Err(Error::CommitIndeterminate(_))));
+        assert_eq!(*meter.reserved.lock().unwrap(), [(1, frame.len() as u64)]);
+        assert_eq!(indeterminate(&meter), 1);
+        assert!(matches!(db.put(2, &[2.0], b""), Err(Error::Poisoned)));
+        assert_eq!(indeterminate(&meter), 1);
+
+        let mut db = Database::create(directory.path().join("group.vlite"), 1)
+            .unwrap()
+            .with_durability(Durability::Full)
+            .unwrap();
+        let meter = metered(&mut db);
+        db.fail_next_group_sync = true;
+        let result = db.durable_group(|db| {
+            db.put(1, &[1.0], b"").unwrap();
+            db.put(2, &[2.0], b"").unwrap();
+        });
+        assert!(matches!(result, Err(Error::CommitIndeterminate(_))));
+        assert_eq!(meter.reserved.lock().unwrap().len(), 2);
+        assert_eq!(indeterminate(&meter), 1);
+    }
+
+    /// DD-009 S3 (c), design 3.4: a metered writer never takes the replica
+    /// append path, which would extend its log outside the meter. The same
+    /// segment still applies to an unmetered follower.
+    #[cfg(feature = "server")]
+    #[test]
+    fn metered_database_refuses_replica_apply() {
+        let directory = tempfile::tempdir().unwrap();
+        let primary_path = directory.path().join("primary.vlite");
+        let mut primary = Database::create(&primary_path, 1).unwrap();
+        primary.put(1, &[1.0], b"one").unwrap();
+        drop(primary);
+        let copy = |name: &str| {
+            let path = directory.path().join(name);
+            std::fs::copy(&primary_path, &path).unwrap();
+            path
+        };
+        let (metered_path, plain_path) = (copy("metered.vlite"), copy("plain.vlite"));
+        let mut primary = Database::open(&primary_path).unwrap();
+        primary.put(2, &[2.0], b"two").unwrap();
+        let segment = primary.export_log(1, 1 << 20).unwrap();
+        let mut follower = Database::open(&metered_path).unwrap();
+        let meter = metered(&mut follower);
+        let error = follower
+            .replica_extend(&segment.frames, segment.last_sequence, None)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidQuery(_)), "{error:?}");
+        assert_eq!(follower.sequence, 1);
+        assert!(follower.get(2).unwrap().is_none());
+        assert!(meter.reserved.lock().unwrap().is_empty());
+        let mut plain = Database::open(&plain_path).unwrap();
+        plain
+            .replica_extend(&segment.frames, segment.last_sequence, None)
+            .unwrap();
+        assert_eq!(plain.get(2).unwrap().unwrap().payload, b"two");
     }
 }
 
