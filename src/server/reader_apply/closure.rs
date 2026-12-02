@@ -5,6 +5,13 @@ use super::enrollment::VerifiedEnrollment;
 use crate::server::{authority::HeadRef, cloud_backup as cloud};
 use serde::{Deserialize, Serialize};
 
+mod journal;
+mod replay;
+#[allow(unused_imports)] // Adapter-facing API; production wiring is a later slice.
+pub(in crate::server) use journal::{ClosureIndex, Entry, Event, Owner};
+#[allow(unused_imports)]
+pub(in crate::server) use replay::{Resumed, resume};
+
 type Result<T> = std::result::Result<T, ClosureError>;
 const MAX_BYTES: usize = 1_048_576;
 const SCHEMA: &str = "vlite.reader-reference-closure/1";
@@ -198,9 +205,12 @@ pub(in crate::server) trait ClosurePort {
     fn pin_object(&self, name: &str) -> Result<(Vec<u8>, String)>;
     /// Authenticate manifest bytes, complete segment membership, index and archive head.
     fn closure(&self, head: &HeadRef) -> Result<ReferenceClosure>;
-    fn hold(&self, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference>;
+    /// Create-only at the supplied ID; adopt only identical existing content.
+    fn hold(&self, id: &str, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference>;
     fn held(&self, id: &str) -> Result<Option<HeldReference>>;
-    fn release(&self, reference: &HeldReference) -> Result<()>;
+    /// Atomically reject stale owners using the same fence as ClosureIndex.
+    /// IDs are never recycled, and a release must compare the exact content.
+    fn release(&self, reference: &HeldReference, binding: &Binding, owner: &Owner) -> Result<()>;
     fn serving(&self, reader: &str) -> Result<Serving>;
     fn route(&self) -> Result<Route>;
     /// Positively settle the closed old selection/work roster, not just a local counter.
@@ -212,15 +222,23 @@ pub(in crate::server) trait ClosurePort {
 }
 
 pub(in crate::server) struct ParentHeld {
-    receipt: ReaderReferenceClosureReceipt,
+    receipt: Box<ReaderReferenceClosureReceipt>,
+    owner: Owner,
+    checkpoint: String,
 }
 
 pub(in crate::server) fn begin(
     port: &impl ClosurePort,
+    index: &impl ClosureIndex,
     sets: &cloud::Sets,
     verified: &VerifiedEnrollment,
     expected: &Binding,
+    owner: &Owner,
 ) -> Result<ParentHeld> {
+    let history = journal::load(port, index, expected, owner)?;
+    if history.receipt.is_some() {
+        return Err(ClosureError::Changed("closure already started; resume"));
+    }
     let plan = port.plan()?;
     if &plan.binding != expected {
         return Err(ClosureError::Changed("lifecycle binding"));
@@ -234,13 +252,19 @@ pub(in crate::server) fn begin(
     // No Drop releases references: errors/unknown outcomes retain all protection.
     let mut old_holds = Vec::new();
     let mut replacement_holds = Vec::new();
-    for (closures, holds) in [
-        (&plan.inventory.current, &mut old_holds),
-        (&plan.inventory.replacement, &mut replacement_holds),
+    for (role, closures, holds) in [
+        ("old", &plan.inventory.current, &mut old_holds),
+        (
+            "replacement",
+            &plan.inventory.replacement,
+            &mut replacement_holds,
+        ),
     ] {
         for closure in closures {
-            let held = port.hold(closure, &reason)?;
-            if held.id.is_empty() || held.reason != reason || &held.closure != closure {
+            journal::check_owner(index, expected, owner)?;
+            let id = hold_id(expected, role, closure, &reason)?;
+            let held = port.hold(&id, closure, &reason)?;
+            if held.id != id || held.reason != reason || &held.closure != closure {
                 return Err(ClosureError::Invalid("parent-held reference"));
             }
             require_held(port, &held)?;
@@ -270,9 +294,12 @@ pub(in crate::server) fn begin(
     validate_holds(&receipt)?;
     check_sources(port, sets, verified, &receipt)?;
     // A durable prepared checkpoint precedes permission to change routing.
-    let bytes = encode(&receipt)?;
-    persist(port, &bytes)?;
-    Ok(ParentHeld { receipt })
+    let checkpoint = journal::checkpoint(port, index, owner, &history.entries, &receipt)?;
+    Ok(ParentHeld {
+        receipt: Box::new(receipt),
+        owner: owner.clone(),
+        checkpoint,
+    })
 }
 
 impl ParentHeld {
@@ -280,9 +307,16 @@ impl ParentHeld {
     pub(in crate::server) fn finish(
         mut self,
         port: &impl ClosurePort,
+        index: &impl ClosureIndex,
         sets: &cloud::Sets,
         verified: &VerifiedEnrollment,
     ) -> Result<ResolvedClosure> {
+        let history = journal::load(port, index, &self.receipt.plan.binding, &self.owner)?;
+        if history.digest.as_deref() != Some(&self.checkpoint)
+            || history.receipt.as_ref() != Some(self.receipt.as_ref())
+        {
+            return Err(ClosureError::Changed("prepared checkpoint"));
+        }
         check_sources(port, sets, verified, &self.receipt)?;
         for held in self
             .receipt
@@ -300,61 +334,93 @@ impl ParentHeld {
         check_readback(port, &self.receipt)?;
         // Persist the settled boundary as well; interruption never authorizes early release.
         self.receipt.phase = Phase::Drained;
-        persist(port, &encode(&self.receipt)?)?;
-        for held in &self.receipt.old_holds {
-            check_sources(port, sets, verified, &self.receipt)?;
-            check_readback(port, &self.receipt)?;
-            for replacement in &self.receipt.replacement_holds {
-                require_held(port, replacement)?;
-            }
-            require_held(port, held)?;
-            port.release(held)?;
-            if port.held(&held.id)?.is_some() {
-                return Err(ClosureError::Changed("old reference release"));
-            }
-        }
-        // Only a committed terminal record plus fresh resolution is a closure capability.
-        self.receipt.phase = Phase::Closed;
-        let bytes = encode(&self.receipt)?;
-        let digest = persist(port, &bytes)?;
-        reresolve(port, sets, verified, &self.receipt.plan.binding, &digest)
+        journal::checkpoint(port, index, &self.owner, &history.entries, &self.receipt)?;
+        replay::finish_drained(
+            port,
+            index,
+            sets,
+            verified,
+            &self.receipt.plan.binding,
+            &self.owner,
+        )
     }
 }
 
 impl ReaderReferenceClosureReceipt {
+    /// Nonterminal decoding never constructs a Closed receipt or capability.
+    pub(in crate::server) fn decode_checkpoint(bytes: &[u8]) -> Result<Self> {
+        let receipt: Self = decode(bytes)?;
+        if receipt.phase == Phase::Closed {
+            return Err(ClosureError::Invalid("nonterminal closure phase"));
+        }
+        receipt.validate()?;
+        Ok(receipt)
+    }
+
     pub(in crate::server) fn decode(bytes: &[u8]) -> Result<Self> {
         let receipt: Self = decode(bytes)?;
-        if receipt.schema != SCHEMA || receipt.phase != Phase::Closed {
+        if receipt.phase != Phase::Closed {
             return Err(ClosureError::Invalid("closure schema"));
         }
-        validate_plan(&receipt.plan)?;
-        validate_holds(&receipt)?;
-        check_drain(&receipt.plan.inventory, &receipt.drain)?;
-        if receipt.kind != kind(&receipt.plan.inventory, &receipt.pins)?
-            || receipt.serving.len() != receipt.plan.inventory.successors.len()
-        {
+        receipt.validate()?;
+        Ok(receipt)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA {
+            return Err(ClosureError::Invalid("closure schema"));
+        }
+        validate_plan(&self.plan)?;
+        validate_holds(self)?;
+        if self.kind != kind(&self.plan.inventory, &self.pins)? {
+            return Err(ClosureError::Invalid("closure kind"));
+        }
+        if self.phase == Phase::Prepared {
+            let expected = DrainProof {
+                inventory_revision: self.plan.inventory.revision.clone(),
+                settled: vec![],
+                outstanding: self
+                    .plan
+                    .inventory
+                    .inflight
+                    .iter()
+                    .map(|w| w.id.clone())
+                    .collect(),
+            };
+            if !self.serving.is_empty() || self.drain != expected {
+                return Err(ClosureError::Invalid("prepared proof"));
+            }
+            return Ok(());
+        }
+        check_drain(&self.plan.inventory, &self.drain)?;
+        if self.serving.len() != self.plan.inventory.successors.len() {
             return Err(ClosureError::Invalid("closure proof"));
         }
-        for (reader, serving) in receipt
-            .plan
-            .inventory
-            .successors
-            .iter()
-            .zip(&receipt.serving)
-        {
-            check_serving(&receipt.plan.binding, reader, serving)?;
+        for (reader, serving) in self.plan.inventory.successors.iter().zip(&self.serving) {
+            check_serving(&self.plan.binding, reader, serving)?;
         }
-        Ok(receipt)
+        Ok(())
     }
 }
 
 pub(in crate::server) fn reresolve(
     port: &impl ClosurePort,
+    index: &impl ClosureIndex,
     sets: &cloud::Sets,
     verified: &VerifiedEnrollment,
     expected: &Binding,
+    owner: &Owner,
     digest: &str,
 ) -> Result<ResolvedClosure> {
+    let history = journal::load(port, index, expected, owner)?;
+    if history.digest.as_deref() != Some(digest)
+        || history
+            .receipt
+            .as_ref()
+            .is_none_or(|r| r.phase != Phase::Closed)
+    {
+        return Err(ClosureError::Changed("unindexed Closed checkpoint"));
+    }
     let bytes = port.read_journal(digest)?;
     if cloud::sha_hex(&bytes) != digest {
         return Err(ClosureError::Invalid("closure journal digest"));
@@ -374,6 +440,7 @@ pub(in crate::server) fn reresolve(
         require_held(port, held)?;
     }
     check_sources(port, sets, verified, &receipt)?;
+    journal::check_owner(index, expected, owner)?;
     Ok(ResolvedClosure {
         digest: digest.into(),
         kind: receipt.kind,
@@ -397,9 +464,11 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 fn persist(port: &impl ClosurePort, bytes: &[u8]) -> Result<String> {
     let digest = cloud::sha_hex(bytes);
-    port.journal(&digest, bytes)?;
+    let write = port.journal(&digest, bytes);
     if port.read_journal(&digest)? != bytes {
-        return Err(ClosureError::Changed("journal readback"));
+        return Err(write
+            .err()
+            .unwrap_or(ClosureError::Changed("journal readback")));
     }
     Ok(digest)
 }
@@ -730,23 +799,40 @@ fn validate_holds(receipt: &ReaderReferenceClosureReceipt) -> Result<()> {
         return Err(ClosureError::Invalid("aliased reference handles"));
     }
     let reason = format!("lifecycle:{}", receipt.plan.binding.operation);
-    for (closures, holds) in [
-        (&receipt.plan.inventory.current, &receipt.old_holds),
+    for (role, closures, holds) in [
+        ("old", &receipt.plan.inventory.current, &receipt.old_holds),
         (
+            "replacement",
             &receipt.plan.inventory.replacement,
             &receipt.replacement_holds,
         ),
     ] {
         if holds.len() != closures.len()
-            || closures
-                .iter()
-                .zip(holds)
-                .any(|(c, h)| &h.closure != c || h.reason != reason)
+            || closures.iter().zip(holds).any(|(c, h)| {
+                &h.closure != c
+                    || h.reason != reason
+                    || hold_id(&receipt.plan.binding, role, c, &reason).as_ref() != Ok(&h.id)
+            })
         {
             return Err(ClosureError::Invalid("incomplete parent-held closure"));
         }
     }
     Ok(())
+}
+
+fn hold_id(
+    binding: &Binding,
+    role: &str,
+    closure: &ReferenceClosure,
+    reason: &str,
+) -> Result<String> {
+    Ok(cloud::sha_hex(&encode(&(
+        "vlite.reader-reference-hold/1",
+        binding,
+        role,
+        closure,
+        reason,
+    ))?))
 }
 
 fn require_held(port: &impl ClosurePort, held: &HeldReference) -> Result<()> {
