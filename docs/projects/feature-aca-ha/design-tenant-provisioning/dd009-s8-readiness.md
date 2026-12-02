@@ -373,7 +373,7 @@
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
-- **Ruling.** Coordinator ruling (b) on the E1 residual (2026-12-02): the harness's own `vlite-server` build (`s8-build.ps1`, run by `-Mode Tool`) fails closed on cargo configuration and environment that the pinned command doesn't set. This section describes the code in the commit that adds it. Sections 1-4 stay the decision-19 snapshot until slice F.
+- **Ruling.** Coordinator ruling (b) on the E1 residual (2026-12-02): the harness's own `vlite-server` build (`s8-build.ps1`, run by `-Mode Tool`) fails closed on cargo configuration and environment that the pinned command doesn't set. A second coordinator ruling (2026-12-02) extends it to the C toolchain. This section describes the code in the two commits that add them (`3e41592e` and the C toolchain commit). Sections 1-4 stay the decision-19 snapshot until slice F.
 - **Config discovery.** `Get-VLiteS8CargoConfigPaths` lists cargo's own set, in cargo's order:
   - `.cargo\config` and `.cargo\config.toml` in the build's working directory (the candidate worktree) and in every ancestor up to the root;
   - then `config` and `config.toml` in the effective `CARGO_HOME`.
@@ -399,22 +399,42 @@
 - **Environment.** For `rustc -V`, `cargo -V` and the build, `Test-VLiteS8BuildClearedName` selects the variables to delete:
   - every `CARGO_*` except `CARGO_HOME` and the `CARGO_NET_*`, `CARGO_HTTP_*`, `CARGO_REGISTRIES_*`, `CARGO_REGISTRY_*` and `CARGO_TERM_*` families. So `CARGO_INCREMENTAL`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`, `CARGO_TARGET_*` and `CARGO_ENCODED_RUSTFLAGS` are now cleared;
   - `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, as in E1;
-  - two additions beyond the ruling, for coordinator review: `RUSTC`, because cargo runs it instead of the `rustc` that `rustc -V` reports; and `RUSTC_BOOTSTRAP`, because it enables unstable features on a stable toolchain.
+  - `RUSTC`, because cargo runs it instead of the `rustc` that `rustc -V` reports; `RUSTC_BOOTSTRAP`, because it enables unstable features on a stable toolchain; and `RUSTDOC`. The coordinator kept the first two, which the ruling (b) commit added, and asked for `RUSTDOC`;
+  - the C toolchain's variables, below.
   - Each variable is deleted, never emptied. PowerShell 7 passes `$null` to `SetEnvironmentVariable` as `""`, so the runner deletes with `[NullString]::Value` and restores an absent variable as absent (fix A, `537f445a`).
-- **Receipt** `vlite.s8-tool-build/2` adds two fields:
+- **C toolchain** (coordinator ruling, 2026-12-02). `ring` 0.17.14 (a direct dependency, and through rustls) is the only crate in this build that compiles C: its build script uses `cc` 1.9.0. (`iana-time-zone-haiku` builds only for Haiku.)
+  - Deleted like `CARGO_*`, with the names recorded in `environmentCleared`:
+    - the ruling's bases `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `ASMFLAGS` and `ARFLAGS`, plus `RANLIBFLAGS`, `CXXSTDLIB` and `NVCC`, which `cc` 1.9.0 also reads with target prefixes;
+    - each base plain, as `HOST_<base>` and `TARGET_<base>`, and as `<base>_<target>`, with the target as written or with its `-` and `.` as `_` (`cc`'s `target_envs`). The `<base>_` form also covers `cc`'s own switches, such as `CC_FORCE_DISABLE` and `CC_ENABLE_DEBUG_OUTPUT`. Only these forms may hold lower case, `-` and `.`; on Windows, names are upper-cased like the others;
+    - `CRATE_CC_NO_DEFAULTS`, from the ruling;
+    - additions for coordinator review: `CROSS_COMPILE` (`cc`'s tool-name prefix), `CL` and `_CL_` (options added to every cl.exe run), `LINK` and `_LINK_` (options added to every link.exe run, including rustc's final link), and `CCC_OVERRIDE_OPTIONS` (clang's command-line override).
+  - Kept, as the ruling accepts: compiler and linker discovery, which is `PATH`, the Visual Studio variables, `INCLUDE`, `LIB`, `LIBPATH` and `EXTERNAL_INCLUDE`. On a Linux driver, gcc's and clang's search variables (`CPATH`, `C_INCLUDE_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`) are the same kind. All of them are the same trust class as `rustc` from `PATH`: identified, not pinned.
+  - Recorded: `binaryToolchain`, the compilers and linker the binary itself carries. It is read from the bytes alone, with nothing run and nothing built again:
+    - a PE from MSVC's link.exe has a Rich header, which lists `product`, `build` and `count` for each tool build that produced linked objects. The record keeps all of them plus the linker version. The C runtime's objects appear with Microsoft's builds, and ring's C appears as product 260 (cl.exe's C compiler) with the local build;
+    - an ELF records its `.comment` strings, where gcc and clang identify themselves;
+    - anything else records `none`. Only PE32+ and ELF64 are read, and a malformed header refuses the build.
+    - On this machine's E1 build of `7914665f`, the record names linker 14.51 and product 260 build 36263 for 12 objects (the linker's own build), next to the C runtime's entries.
+  - Admission re-derives `binaryToolchain` from the pinned binary's bytes and requires it to be equal, so a receipt can't claim another toolchain.
+  - Residual: the record holds a build number, not which cl.exe or cc ran (`cc` prints the compiler's path only in its debug output, which is deleted). Discovery stays trusted. The deployed image comes only from the phase-1 ACR build; this binary is the driver-side tool that runs `gateway-keygen`.
+- **Receipt** `vlite.s8-tool-build/3` (version 2 added `cargoHome` and `cargoConfig`; version 3 adds `binaryToolchain`):
   - `cargoHome`, the effective path;
-  - `cargoConfig`: for each file read, in cargo's order, its `path`, `bytes`, `sha256`, `roots` (sorted names, never values) and `inCandidate`.
+  - `cargoConfig`: for each file read, in cargo's order, its `path`, `bytes`, `sha256`, `roots` (sorted names, never values) and `inCandidate`;
+  - `binaryToolchain`, above.
   - `environmentCleared` still lists names only.
   - Admission (`Assert-VLiteS8ToolBuild`) re-checks all of it. Each path must be one of this build's config paths, in order and at most once, and `inCandidate` must match the path. Outside the candidate, every root must be classified and allowed.
-- **Residual outside the ruling: the C toolchain.**
-  - `ring` 0.17.14 (a direct dependency, and through rustls) compiles C and assembly in its build script through `cc` 1.9.0.
-  - `cc` reads `CC`, `CFLAGS`, `AR` and their `TARGET_`, `HOST_` and per-target forms, and `PATH` selects the C compiler and the linker. None of these is cleared or recorded; the receipt identifies only `rustc` and `cargo`.
-  - This binary is the driver-side tool: it runs `gateway-keygen` on the operator's machine. The deployed image comes from the Dockerfile build in the run ACR (phase 1).
-  - Coordinator decision needed: clear that family and record the C compiler's identity, or accept the residual for a driver-only tool.
-- **Evidence.** Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set:
+- **Evidence.** Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set. For ruling (b), `3e41592e`:
   - green: `qualify-disposable-writer.test.ps1` passes 1943 checks on both shells;
   - red first: the final suite, with its assertions made non-fatal, run against E2 `443b1707`. Both shells evaluated 1897 checks and failed 157. Pwsh threw 40 times and 5.1 41 times; the extra one is .NET Framework refusing a path ("not of a legal form") that .NET accepts;
   - mutants: 74 mutants of `s8-build.ps1` and its admission. Each is applied to a scratch copy and run against `qualify-disposable-writer.test.ps1` on pwsh. 73 are killed; the survivor is K00, the comment-only control. K02 (dropping `alias` from the allowlist) first survived because its definition was wrong: its replacement equalled the original text. With the definition fixed it is killed, and the mutant runner now rejects a mutant whose replacement equals its original;
+  - a fresh worktree of `f65460cb` (ruling (b) merged with HA `d386fc1b`): every HA PowerShell suite passes on pwsh, and the three suites CI runs on 5.1 pass there too (17 runs).
+- **Evidence for the C toolchain commit**, under the same conditions:
+  - green: `qualify-disposable-writer.test.ps1` passes 2133 checks on both shells;
+  - red first: the final suite, with its assertions made non-fatal, run against E3 `7dec9428`. Both shells evaluated 2025 checks: 119 failed and 16 threw. Most failures cascade from E3's admission refusing the version-3 receipt; the cc, `RUSTDOC` and `binaryToolchain` assertions fail directly;
+  - mutants: 54 mutants, at least one for each added name, base and form, the readers, the receipt and admission. Each runs against `qualify-disposable-writer.test.ps1` on pwsh. All are killed except two:
+    - C00, the comment-only control;
+    - C31, which drops the check that the Rich header has a `DanS` start. It is equivalent: with no `DanS` the start is -1, and the Rich offset is always a multiple of 4, so the entry-alignment check that follows refuses with the same message. The explicit check stays for clarity.
+
+    C38, which drops the PE reader's bounds check, first survived, because the suite's only short PE failed the signature check anyway. A PE with a valid signature and magic, cut off before the linker version, now kills it;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the three suites CI runs on 5.1 pass there too (17 runs).
 
 ## Not done

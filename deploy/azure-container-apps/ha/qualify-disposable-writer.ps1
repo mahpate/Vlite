@@ -695,7 +695,8 @@ function Test-VLiteS8Inputs {
         }
         # D3 ruling 1: the harness's own build of candidateSha, recorded beside the binary.
         Check-Exact $Inputs.tools.vliteServerBuild @('path', 'sha256') 'tools.vliteServerBuild'
-        Assert-VLiteS8ToolBuild (Read-VLiteS8RecordJson $InputRoot $Inputs.tools.vliteServerBuild 'tools.vliteServerBuild') $Inputs
+        Assert-VLiteS8ToolBuild (Read-VLiteS8RecordJson $InputRoot $Inputs.tools.vliteServerBuild 'tools.vliteServerBuild') $Inputs `
+            (Read-VLiteS8RecordBytes $InputRoot $Inputs.tools.vliteServer 'tools.vliteServer')
         $null = New-VLiteS8Plan $Inputs $InputRoot
         Check-Fields $Inputs.retention @('location', 'durationDays', 'acl', 'reviewer') 'retention'
         Check-Record $Inputs.approvals 'approvals'

@@ -190,13 +190,14 @@ try {
     # Ruling (b): the receipt names the effective CARGO_HOME and each cargo config file it read.
     $toolCargoHome = Join-Path ([IO.Path]::GetTempPath()) 'vlite-s8-fixture-home\.cargo'
     $toolHomeConfig = (Get-VLiteS8CargoConfigPaths (Join-Path (Split-Path -Parent $toolTarget) 'worktree') $toolCargoHome)[-1]
-    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/2'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
+    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/3'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
         command = @('cargo', 'build', '--locked', '--release', '--features', 'server', '--bin', 'vlite-server', '--target-dir', $toolTarget)
         targetDir = $toolTarget; rustc = 'rustc 1.99.1 (58cf8f9c3 2026-10-13)'; cargo = 'cargo 1.99.1 (5f94df478 2026-08-27)'
         environmentCleared = @(); cargoHome = $toolCargoHome
         cargoConfig = @([ordered]@{ path = $toolHomeConfig; bytes = 321; sha256 = ('c' * 64); roots = @('registries', 'source'); inCandidate = $false })
         binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
         binaryBytes = ([IO.File]::ReadAllBytes((Join-Path $scratch "$toolRelative/vlite-server.exe"))).Length
+        binaryToolchain = [ordered]@{ format = 'none' }
         startedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-40).ToString('o'); endedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-35).ToString('o') }
     $manifest.tools = @{ vliteServer = $toolRecord; vliteServerBuild = (Write-JsonRecord "$toolRelative/build.json" $toolBuild)
         vliteServerCandidateSha = $sha }
@@ -1571,6 +1572,11 @@ try {
     Test-ToolBuildMutation 'an unknown receipt field' { param($b) $b.rustflags = '-C opt-level=0' } 'must hold exactly'
     Test-ToolBuildMutation 'a missing receipt field' { param($b) $b.Remove('cargo') } 'must hold exactly'
     Test-ToolBuildMutation 'receipt schema 1' { param($b) $b.schema = 'vlite.s8-tool-build/1' } 'unknown tool build receipt schema'
+    Test-ToolBuildMutation 'receipt schema 2 (no binaryToolchain)' { param($b) $b.schema = 'vlite.s8-tool-build/2'; $b.Remove('binaryToolchain') } 'must hold exactly'
+    Test-ToolBuildMutation 'receipt schema 2' { param($b) $b.schema = 'vlite.s8-tool-build/2' } 'unknown tool build receipt schema'
+    # Ruling (b), C toolchain: the receipt's toolchain is the one the pinned binary carries.
+    Test-ToolBuildMutation 'a toolchain the pinned binary does not carry' { param($b) $b.binaryToolchain = [ordered]@{ format = 'pe'; linker = '14.51'; tools = @() } } 'binaryToolchain is not the toolchain the pinned binary carries'
+    Test-ToolBuildMutation 'a toolchain as text' { param($b) $b.binaryToolchain = 'none' } 'binaryToolchain is not the toolchain the pinned binary carries'
     Test-ToolBuildMutation 'another run' { param($b) $b.runId = 'aaaaaaaaaaaa' } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'another candidate' { param($b) $b.candidateSha = 'e' * 40 } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'a worktree at another commit' { param($b) $b.worktreeHead = 'e' * 40 } "not this run's build of candidateSha"
@@ -1596,6 +1602,13 @@ try {
     Test-ToolBuildMutation 'an end that is not a time' { param($b) $b.endedAtUtc = 'soon' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
     Test-ToolBuildMutation 'cleared names as one string' { param($b) $b.environmentCleared = 'RUSTFLAGS' } 'must name only cleared build variables'
     Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_INCREMENTAL', 'CARGO_PROFILE_RELEASE_LTO', 'RUSTC', 'RUSTC_WRAPPER') } '' -Admit
+    # Ruling (b), C toolchain: cc's variables in every form it reads (a target may hold - . and lower
+    # case), the option-injecting ones, and RUSTDOC; discovery variables are never recorded as cleared.
+    Test-ToolBuildMutation 'cleared C toolchain variables' { param($b) $b.environmentCleared = @('CC', 'CC_X86_64-PC-WINDOWS-MSVC', 'CC_x86_64-pc-windows-msvc',
+        'CFLAGS_THUMBV8M.MAIN-NONE-EABI', 'HOST_AR', 'TARGET_CXXFLAGS', 'CRATE_CC_NO_DEFAULTS', 'RUSTDOC', '_LINK_') } '' -Admit
+    foreach ($kept in 'INCLUDE', 'LIB', 'LIBPATH', 'PATH', 'VCINSTALLDIR', 'CCACHE_DIR', 'CC_', 'CC=cl.exe', 'CC_x86 64') {
+        Test-ToolBuildMutation "$kept recorded as cleared" { param($b) $b.environmentCleared = @($kept) } 'must name only cleared build variables'
+    }
     foreach ($kept in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR') {
         Test-ToolBuildMutation "kept $kept recorded as cleared" { param($b) $b.environmentCleared = @($kept) } 'must name only cleared build variables'
     }
@@ -1630,6 +1643,74 @@ try {
         $b.binary = 'vlite-server'
         $m.tools.vliteServer = Write-Record "$toolRelative/vlite-server" 'offline fixture: keygen runs through a fake runner'
     } '' -Admit
+    # Ruling (b), C toolchain: the receipt records the compilers and linker the binary carries, read
+    # from the binary alone: a PE's Rich header (key-XORed product/build/count words between "DanS"
+    # and "Rich") and linker version, an ELF's .comment strings, or none.
+    function New-TestPe([object[]]$Tools = @(), [switch]$NoRich, [switch]$NoDans, [switch]$BadPadding) {
+        $bytes = [byte[]]::new(0x200)
+        $bytes[0] = 0x4D; $bytes[1] = 0x5A
+        [BitConverter]::GetBytes([int]0x100).CopyTo($bytes, 0x3C)
+        $key = [uint32]0x1234ABCD
+        if (-not $NoRich) {
+            $words = [Collections.Generic.List[uint32]]::new()
+            $words.Add($(if ($NoDans) { [uint32]0 } else { [uint32](0x536E6144 -bxor $key) }))
+            $words.Add($key); $words.Add($key); $words.Add($(if ($BadPadding) { [uint32]($key -bxor 1) } else { $key }))
+            foreach ($tool in $Tools) {
+                $words.Add([uint32]((([long]$tool[0] -shl 16) -bor $tool[1]) -bxor $key)); $words.Add([uint32]($tool[2] -bxor $key))
+            }
+            $words.Add([uint32]0x68636952); $words.Add($key)
+            for ($index = 0; $index -lt $words.Count; $index++) { [BitConverter]::GetBytes($words[$index]).CopyTo($bytes, 0x80 + 4 * $index) }
+        }
+        [BitConverter]::GetBytes([uint32]0x00004550).CopyTo($bytes, 0x100)
+        [BitConverter]::GetBytes([uint16]0x20B).CopyTo($bytes, 0x118)
+        $bytes[0x11A] = 14; $bytes[0x11B] = 51
+        return ,$bytes
+    }
+    function New-TestElf([string[]]$Comments, [string]$Name = '.comment', [long]$Table = 0x300) {
+        # The names at 0x40, the comment at 0x60 (room for 0x2A0 bytes), the section table at 0x300.
+        $names = [Text.Encoding]::ASCII.GetBytes("`0.shstrtab`0$Name`0")
+        $comment = [Text.Encoding]::ASCII.GetBytes((@($Comments | ForEach-Object { "$_`0" }) -join ''))
+        $bytes = [byte[]]::new(0x400)
+        $bytes[0] = 0x7F; $bytes[1] = 0x45; $bytes[2] = 0x4C; $bytes[3] = 0x46; $bytes[4] = 2; $bytes[5] = 1; $bytes[6] = 1
+        $names.CopyTo($bytes, 0x40)
+        $comment.CopyTo($bytes, 0x60)
+        [BitConverter]::GetBytes($Table).CopyTo($bytes, 0x28)
+        [BitConverter]::GetBytes([uint16]0x40).CopyTo($bytes, 0x3A)
+        [BitConverter]::GetBytes([uint16]3).CopyTo($bytes, 0x3C)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($bytes, 0x3E)
+        foreach ($section in @(@(1, 1, 0x40, $names.Length), @(2, 11, 0x60, $comment.Length))) {
+            $at = 0x300 + 0x40 * $section[0]
+            [BitConverter]::GetBytes([uint32]$section[1]).CopyTo($bytes, $at)
+            [BitConverter]::GetBytes([long]$section[2]).CopyTo($bytes, $at + 0x18)
+            [BitConverter]::GetBytes([long]$section[3]).CopyTo($bytes, $at + 0x20)
+        }
+        return ,$bytes
+    }
+    $e1Pe = New-TestPe @(@(260, 36263, 12), @(258, 36263, 1), @(0, 0, 298))
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe)) -ceq '{"format":"pe","linker":"14.51","tools":[{"build":36263,"count":12,"product":260},{"build":36263,"count":1,"product":258},{"build":0,"count":298,"product":0}]}') "A Rich header was misread: $(ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe))"
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain (New-TestPe -NoRich))) -ceq '{"format":"pe","linker":"14.51","tools":[]}') 'A PE without a Rich header does not record its linker alone'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestPe @(, @(260, 1, 1)) -NoDans) } 'Rich header is malformed'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestPe @(, @(260, 1, 1)) -BadPadding) } 'Rich header is malformed'
+    $e1BadPe = New-TestPe; [BitConverter]::GetBytes([int]0x1FC).CopyTo($e1BadPe, 0x3C)
+    Refuses { Get-VLiteS8BinaryToolchain $e1BadPe } 'not a well-formed PE32\+ file'
+    $e1NoSignature = New-TestPe; $e1NoSignature[0x100] = 0
+    Refuses { Get-VLiteS8BinaryToolchain $e1NoSignature } 'not a well-formed PE32\+ file'
+    $e1Pe32 = New-TestPe; [BitConverter]::GetBytes([uint16]0x10B).CopyTo($e1Pe32, 0x118)
+    Refuses { Get-VLiteS8BinaryToolchain $e1Pe32 } 'not a well-formed PE32\+ file'
+    # Cut short after a valid signature and PE32+ magic, before the linker version: only the bounds
+    # check refuses it, since PowerShell reads a byte past the end as $null.
+    $e1ShortPe = New-TestPe; [Array]::Resize([ref]$e1ShortPe, 0x11A)
+    Refuses { Get-VLiteS8BinaryToolchain $e1ShortPe } 'not a well-formed PE32\+ file'
+    $e1Elf = New-TestElf @('GCC: (GNU) 13.2.0', 'rustc version 1.99.1 (58cf8f9c3 2026-10-13)', 'GCC: (GNU) 13.2.0')
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Elf)) -ceq '{"comments":["GCC: (GNU) 13.2.0","rustc version 1.99.1 (58cf8f9c3 2026-10-13)"],"format":"elf"}') "An ELF .comment was misread: $(ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Elf))"
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain (New-TestElf @('GCC: (GNU) 13.2.0') '.comments'))) -ceq '{"comments":[],"format":"elf"}') 'An ELF without .comment does not record no comments'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @('GCC: (GNU) 13.2.0') -Table 0x3F0) } 'ELF headers are malformed'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @("GCC:`t13.2.0")) } '\.comment holds an unexpected string'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @('x' * 257)) } '\.comment holds an unexpected string'
+    Assert ((Get-VLiteS8BinaryToolchain (New-TestElf @('x' * 256))).comments[0].Length -eq 256) 'A 256-character .comment string was refused'
+    $e1BigEndian = New-TestElf @('GCC: (GNU) 13.2.0'); $e1BigEndian[5] = 2
+    Refuses { Get-VLiteS8BinaryToolchain $e1BigEndian } 'not a 64-bit little-endian ELF file'
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain ([byte[]](1..64)))) -ceq '{"format":"none"}') 'A binary that is neither PE nor ELF does not record none'
     # The build itself, through a fake runner that does what git and cargo do.
     $toolOut = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-out-' + [guid]::NewGuid().ToString('N'))
     $toolBuildRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-build-' + [guid]::NewGuid().ToString('N'))
@@ -1680,13 +1761,22 @@ try {
         Invoke-VLiteS8ToolBuild @arguments
     }
     # Ruling (b): every CARGO_* but the home, network, HTTP, registry and terminal ones is cleared,
-    # and so are RUSTC and RUSTC_BOOTSTRAP; names that only look alike are left alone.
-    $e1Cleared = @('RUSTFLAGS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_BUILD_JOBS', 'CARGO_BUILDX_E1', 'CARGO_INCREMENTAL', 'RUSTC', 'RUSTC_BOOTSTRAP')
-    $e1Kept = @('CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_E1_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR', 'CARGOX_E1', 'RUSTX_E1')
+    # and so are RUSTC, RUSTC_BOOTSTRAP and RUSTDOC; names that only look alike are left alone. The C
+    # toolchain ruling adds cc's variables in every form cc reads and the option-injecting ones of
+    # cl.exe, link.exe and clang; compiler and linker discovery (INCLUDE, LIB, LIBPATH, VCINSTALLDIR)
+    # is kept.
+    $e1Cleared = @('RUSTFLAGS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_BUILD_JOBS', 'CARGO_BUILDX_E1', 'CARGO_INCREMENTAL', 'RUSTC', 'RUSTC_BOOTSTRAP', 'RUSTDOC',
+        'CC', 'CXX', 'AR', 'RANLIB', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'ASMFLAGS', 'ARFLAGS', 'RANLIBFLAGS', 'CXXSTDLIB', 'NVCC',
+        'HOST_CC', 'TARGET_CFLAGS', 'CFLAGS_X86_64_PC_WINDOWS_MSVC', 'CXXSTDLIB_STATIC', 'CC_FORCE_DISABLE',
+        'CRATE_CC_NO_DEFAULTS', 'CROSS_COMPILE', 'CL', '_CL_', 'LINK', '_LINK_', 'CCC_OVERRIDE_OPTIONS')
+    $e1Kept = @('CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_E1_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR', 'CARGOX_E1', 'RUSTX_E1',
+        'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'EXTERNAL_INCLUDE', 'CCACHE_DIR', 'ARCH', 'CLASSPATH', 'LINKER_E1', 'HOST_PATH_E1', 'CFLAGSX_E1', 'TARGET_CCX_E1')
+    # Per-target names as cc spells them: the target as written (lower case, - and .) or with _.
+    $e1Targets = @('CC_x86_64-pc-windows-msvc', 'CFLAGS_thumbv8m.main-none-eabi')
     $e1Home = Join-Path $toolOut 'e1-cargo-home'
     $e1SavedEnvironment = @{}
-    foreach ($name in $e1Cleared + $e1Kept) { $e1SavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
-    foreach ($name in $e1Cleared + $e1Kept) { [Environment]::SetEnvironmentVariable($name, "e1-sentinel-$name") }
+    foreach ($name in $e1Cleared + $e1Kept + $e1Targets) { $e1SavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in $e1Cleared + $e1Kept + $e1Targets) { [Environment]::SetEnvironmentVariable($name, "e1-sentinel-$name") }
     $env:CARGO_HOME = $e1Home
     $env:CARGO_BUILD_JOBS = $null
     $env:cargo_build_jobs = 'e1-sentinel-jobs'
@@ -1701,6 +1791,8 @@ try {
         }
     }
     Assert (@($e1Cleared | Where-Object { $expectedCleared -cnotcontains $_ }).Count -eq 0 -and @($e1Kept | Where-Object { $expectedCleared -ccontains $_ }).Count -eq 0) "The build would not clear exactly the ruling-(b) variables: $($expectedCleared -join ',')"
+    $e1TargetNames = @($e1Targets | ForEach-Object { if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $_.ToUpperInvariant() } else { $_ } })
+    Assert (@($e1TargetNames | Where-Object { $expectedCleared -cnotcontains $_ }).Count -eq 0) "The build would not clear cc's per-target names: $($expectedCleared -join ',')"
     Assert ($expectedHome -ceq $e1Home) "CARGO_HOME was not the variable's value: $expectedHome"
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         Assert ($expectedCleared -ccontains 'CARGO_BUILD_JOBS') 'A lower-case Windows name (cargo reads it) was not cleared'
@@ -1732,15 +1824,32 @@ try {
         vliteServer = [ordered]@{ path = "vlite-server-build-$sha/$e1BinaryName"; sha256 = $e1Sha }
         vliteServerBuild = [ordered]@{ path = "vlite-server-build-$sha/build.json"; sha256 = (Get-VLiteS8Sha256 $e1ReceiptBytes) }
         vliteServerCandidateSha = $sha }))) "The tools block differs: $(ConvertTo-VLiteS8Canonical $toolsBlock)"
-    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/2' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
+    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/3' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
         $e1Receipt.worktreeHead -ceq $sha -and ($e1Receipt.command -join ' ') -ceq "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target" -and
         $e1Receipt.targetDir -ceq $e1Target -and $e1Receipt.rustc -ceq 'rustc 1.99.1 (58cf8f9c3 2026-10-13)' -and
         $e1Receipt.cargo -ceq 'cargo 1.99.1 (5f94df478 2026-08-27)' -and (@($e1Receipt.environmentCleared) -join ',') -ceq ($expectedCleared -join ',') -and
         $e1Receipt.cargoHome -ceq $expectedHome -and $e1Receipt.cargoConfig -is [array] -and $e1Receipt.cargoConfig.Count -eq 0 -and
-        $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64) "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
+        $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64 -and
+        (ConvertTo-VLiteS8Canonical $e1Receipt.binaryToolchain) -ceq '{"format":"none"}') "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
     Assert (-not $utf8.GetString($e1ReceiptBytes).Contains('e1-sentinel')) 'The receipt carries a cleared value'
-    Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock }
+    Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } $script:E1Binary
+    Refuses { Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } } 'needs the pinned tools\.vliteServer bytes'
+    Refuses { Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } $e1Pe } 'needs the pinned tools\.vliteServer bytes'
     [IO.Directory]::Delete($e1OutDir, $true)
+    # Ruling (b), C toolchain: a PE build records the compilers and linker its Rich header names, and
+    # admission reads them again from the pinned binary. A malformed header refuses the build.
+    $e1SavedBinary = $script:E1Binary
+    $script:E1Binary = $e1Pe
+    try { $e1PeTools = Invoke-E1 } finally { $script:E1Binary = $e1SavedBinary }
+    $e1PeReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ((ConvertTo-VLiteS8Canonical $e1PeReceipt.binaryToolchain) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe))) "The receipt does not record the binary's toolchain: $(ConvertTo-VLiteS8Canonical $e1PeReceipt.binaryToolchain)"
+    Assert-VLiteS8ToolBuild $e1PeReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1PeTools } $e1Pe
+    $e1PeReceipt.binaryToolchain.tools[0].build = 36262
+    Refuses { Assert-VLiteS8ToolBuild $e1PeReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1PeTools } $e1Pe } 'binaryToolchain is not the toolchain the pinned binary carries'
+    [IO.Directory]::Delete($e1OutDir, $true)
+    $script:E1Binary = $e1BadPe
+    try { Refuses { Invoke-E1 } 'not a well-formed PE32\+ file' } finally { $script:E1Binary = $e1SavedBinary }
+    Assert (-not [IO.Directory]::Exists($e1OutDir) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A build with a malformed binary left output behind'
     # The default runner deletes the variables for the child process only (an empty variable is
     # still set, and cargo reads it), restores the parent's exactly (one that was absent stays
     # absent), and runs the child in the working directory (proven by a relative write: TEMP may
@@ -1749,18 +1858,27 @@ try {
     $probeFile = Join-Path $toolOut 'e1-cwd-probe.txt'
     $e1AbsentName = 'CARGO_PROFILE_E1_ABSENT'
     Assert ($null -eq [Environment]::GetEnvironmentVariable($e1AbsentName)) "$e1AbsentName is set before the runner probe"
+    # A cc per-target name (lower case, - and .) is deleted too, by the name the build records.
+    $e1TargetName = 'CFLAGS_thumbv8m.main-none-eabi'
+    $e1TargetUnset = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $e1TargetName.ToUpperInvariant() } else { $e1TargetName }
     $env:RUSTFLAGS = 'e1-sentinel-probe'
+    [Environment]::SetEnvironmentVariable($e1TargetName, 'e1-sentinel-cc')
     try {
         $probe = & $script:VLiteS8BuildRunner $shell @('-NoProfile', '-NonInteractive', '-Command',
-            ("`$state = foreach (`$n in 'RUSTFLAGS', '$e1AbsentName') { if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -eq `$n }).Count) { 'set' } else { 'absent' } }; " +
+            ("`$state = foreach (`$n in 'RUSTFLAGS', '$e1AbsentName', '$e1TargetName') { if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -eq `$n }).Count) { 'set' } else { 'absent' } }; " +
             "[IO.File]::WriteAllText([IO.Path]::GetFullPath('e1-cwd-probe.txt'), (`$state -join ',') + '|'); " +
-            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName)
+            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName, $e1TargetUnset)
         $restored = $env:RUSTFLAGS
+        $restoredTarget = [Environment]::GetEnvironmentVariable($e1TargetName)
         $absentAfter = [Environment]::GetEnvironmentVariable($e1AbsentName)
-    } finally { $env:RUSTFLAGS = $e1SavedEnvironment['RUSTFLAGS'] }
+    } finally {
+        $env:RUSTFLAGS = $e1SavedEnvironment['RUSTFLAGS']
+        if ($null -eq $e1SavedEnvironment[$e1TargetName]) { [Environment]::SetEnvironmentVariable($e1TargetName, [NullString]::Value) }
+        else { [Environment]::SetEnvironmentVariable($e1TargetName, $e1SavedEnvironment[$e1TargetName]) }
+    }
     $probeState = if ([IO.File]::Exists($probeFile)) { [IO.File]::ReadAllText($probeFile) } else { '<no probe file>' }
     Assert ($probe.ExitCode -eq 3 -and $probe.Stdout.Trim() -ceq 'probe-out' -and $probe.Stderr -match 'probe-error' -and $restored -ceq 'e1-sentinel-probe' -and
-        $probeState -ceq 'absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
+        $restoredTarget -ceq 'e1-sentinel-cc' -and $probeState -ceq 'absent,absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
     [IO.File]::Delete($probeFile)
     # Every refusal: which commands ran, and what is left. A refused build keeps no output of its
     # own, never removes a directory it did not create, and keeps the first refusal's reason.
@@ -1853,7 +1971,7 @@ try {
         [ordered]@{ path = (Join-Path $e1ConfigWorktree '.cargo\config.toml'); bytes = $e1Inside.Length; sha256 = (Get-VLiteS8Sha256 $e1Inside); roots = @('build'); inCandidate = $true },
         [ordered]@{ path = (Join-Path $e1RealHome 'config.toml'); bytes = $e1Intune.Length; sha256 = (Get-VLiteS8Sha256 $e1Intune); roots = @('registries', 'source'); inCandidate = $false }))) "The receipt's cargo config records differ: $(ConvertTo-VLiteS8Canonical $e1ConfigReceipt.cargoConfig)"
     Assert ($e1ConfigReceipt.cargoHome -ceq $e1RealHome -and -not $utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))).Contains('example.invalid')) 'The receipt carries a config value or another CARGO_HOME'
-    Assert-VLiteS8ToolBuild $e1ConfigReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1ConfigTools }
+    Assert-VLiteS8ToolBuild $e1ConfigReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1ConfigTools } $script:E1Binary
     [IO.Directory]::Delete($e1OutDir, $true)
     # A relative CARGO_HOME is cargo's: relative to the build's working directory, the worktree.
     $e1SavedHome = [Environment]::GetEnvironmentVariable('CARGO_HOME')
@@ -1895,7 +2013,7 @@ try {
         $script:E1Calls[0].arguments[-2].StartsWith("$toolBuildRoot\", [StringComparison]::Ordinal)) 'Tool mode did not build from the harness checkout in its build root'
     $toolReceipt = Read-VLiteS8RecordJson $toolOut $toolMode.tools.vliteServerBuild 'tools.vliteServerBuild'
     Assert ($toolReceipt.environmentCleared -is [array] -and $toolReceipt.environmentCleared.Count -eq 0) "No cleared variable was not recorded as []: recorded [$(@($toolReceipt.environmentCleared) -join ',')]"
-    Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools }
+    Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools } ([IO.File]::ReadAllBytes((Join-Path $toolOut $toolMode.tools.vliteServer.path)))
     [IO.Directory]::Delete((Join-Path $toolOut "vlite-server-build-$sha"), $true)
     foreach ($case in @(@(@(1, 2), 'must be a JSON object'), @(@{ runId = $runId }, 'candidateSha must be a full lowercase Git SHA'))) {
         $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe { param($Path) $null }
@@ -1916,11 +2034,11 @@ try {
     # cargo's (the working directory, every ancestor to the root, then CARGO_HOME), and the line
     # scanner refuses anything it cannot classify.
     foreach ($name in 'CARGO_INCREMENTAL', 'CARGO_BUILD_JOBS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_TARGET_DIR', 'CARGO_ENCODED_RUSTFLAGS',
-        'CARGO_UNSTABLE_BUILD_STD', 'CARGO_HOMEX', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP') {
+        'CARGO_UNSTABLE_BUILD_STD', 'CARGO_HOMEX', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP', 'RUSTDOC') {
         Assert (Test-VLiteS8BuildClearedName $name) "$name is not cleared"
     }
     foreach ($name in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_TOKEN', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR',
-        'CARGO', 'CARGOX', 'RUSTUP_TOOLCHAIN', 'RUSTDOC', 'PATH', 'cargo_incremental', 'CARGO_INCREMENTAL=0') {
+        'CARGO', 'CARGOX', 'RUSTUP_TOOLCHAIN', 'RUSTDOCX', 'PATH', 'cargo_incremental', 'CARGO_INCREMENTAL=0') {
         Assert (-not (Test-VLiteS8BuildClearedName $name)) "$name is cleared"
     }
     $cfgWorktree = 'Q:\b\s8\wt'
