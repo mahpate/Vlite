@@ -1259,6 +1259,9 @@ fn a_journal_written_before_the_fence_reads_as_generation_zero() {
     legacy.as_object_mut().unwrap().remove("fence");
     w.memory
         .set_raw(&name, &serde_json::to_vec(&legacy).unwrap());
+    // A journal from before the fence also predates its high-water mark.
+    w.memory
+        .remove(&format!("{PREFIX}/operations/{id}/fence.json"));
     assert_eq!(w.ops.journal(&id).unwrap().fence, 0);
     assert_eq!(
         w.ops.claim(&id, "worker-a", None).unwrap(),
@@ -1292,6 +1295,99 @@ fn a_journal_written_before_the_fence_reads_as_generation_zero() {
             .code,
         "actuator_fence_stale"
     );
+}
+
+/// Review R1: restoring older journal bytes under a fresh ETag must not
+/// revive a superseded fence. The high-water generation lives outside the
+/// journal, so a restored journal is refused to every caller.
+#[test]
+fn a_restored_journal_never_revives_a_superseded_fence() {
+    let w = world();
+    let id = accepted_id(&w);
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let first = w.ops.claim(&id, "worker-a", None).unwrap();
+    let saved = w.memory.raw(&name).unwrap();
+    w.ops
+        .claim(
+            &id,
+            "worker-b",
+            Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+        )
+        .unwrap();
+    let again = w
+        .ops
+        .claim(
+            &id,
+            "worker-a",
+            Some(&ActuatorStopped::proven_for_test("worker-b", 2)),
+        )
+        .unwrap();
+    assert_eq!(again.epoch, 3);
+    w.memory.set_raw(&name, &saved);
+    let create = action("create_app", false);
+    let code = |result: Result<Decision, ApiError>| result.unwrap_err().code;
+    assert_eq!(
+        code(w.ops.record_fenced(&id, &first, &create)),
+        "actuator_fence_stale"
+    );
+    assert_eq!(
+        w.ops.holds(&id, &first).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(
+        code(w.ops.record_fenced(&id, &again, &create)),
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(
+        code(w.ops.record(&id, "worker-a", &create)),
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(
+        w.ops.holds(&id, &again).unwrap_err().code,
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(
+        w.ops.claim(&id, "worker-a", None).unwrap_err().code,
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(
+        w.ops
+            .claim(
+                &id,
+                "worker-c",
+                Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+            )
+            .unwrap_err()
+            .code,
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(
+        w.ops.journal(&id).unwrap_err().code,
+        "operation_journal_rolled_back"
+    );
+    assert_eq!(w.memory.raw(&name).unwrap(), saved);
+}
+
+/// Review R1: the mark is raised after the journal write. If that write
+/// fails the claim reports an error, and a retry by the same attempt
+/// raises the mark without changing the journal again.
+#[test]
+fn a_claim_whose_mark_write_failed_is_repaired_by_its_retry() {
+    let w = world();
+    let id = accepted_id(&w);
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let mark = format!("{PREFIX}/operations/{id}/fence.json");
+    w.memory.fault(Op::Put, "fence.json", Fault::Refuse, 0, 1);
+    assert_eq!(
+        w.ops.claim(&id, "worker-a", None).unwrap_err().code,
+        "operation_store_unavailable"
+    );
+    assert!(w.memory.raw(&mark).is_none());
+    let written = w.memory.raw(&name).unwrap();
+    assert_eq!(w.ops.claim(&id, "worker-a", None).unwrap().epoch, 1);
+    assert_eq!(w.memory.raw(&name).unwrap(), written);
+    let stored: serde_json::Value = serde_json::from_slice(&w.memory.raw(&mark).unwrap()).unwrap();
+    assert_eq!(stored["fence"], 1);
 }
 
 #[test]

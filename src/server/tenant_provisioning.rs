@@ -360,6 +360,20 @@ impl Journal {
     }
 }
 
+/// Review R1: the highest fence generation ever claimed for an operation,
+/// kept in its own object (`fence.json`) beside the journal. It only rises,
+/// so journal bytes restored under a fresh ETag cannot bring back an
+/// earlier owner: a journal whose fence is below this mark is refused. A
+/// missing mark reads as 0 (an operation never claimed, or one claimed
+/// before the mark existed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceMark {
+    schema: String,
+    operation_id: String,
+    fence: u64,
+}
+
 /// The owner and fence generation an actuator claimed an operation at.
 /// Fenced journal mutations present it; once another attempt takes over,
 /// it is stale and every one of them is refused `actuator_fence_stale`.
@@ -575,6 +589,26 @@ fn fence_stale() -> ApiError {
         "actuator_fence_stale",
         "the actuator's fence generation was superseded",
     )
+}
+
+fn rolled_back() -> ApiError {
+    conflict(
+        "operation_journal_rolled_back",
+        "the operation journal is older than its fence high-water mark; it was restored or rolled back and is refused",
+    )
+}
+
+/// Review R1: checks a journal read against the fence high-water `mark`.
+/// A caller presenting an epoch below the mark is stale whatever the
+/// journal says; otherwise a journal fence below the mark is a rollback.
+fn current(journal: &Journal, mark: u64, epoch: Option<u64>) -> Result<(), ApiError> {
+    if epoch.is_some_and(|epoch| epoch < mark) {
+        return Err(fence_stale());
+    }
+    if journal.fence < mark {
+        return Err(rolled_back());
+    }
+    Ok(())
 }
 
 /// The journal is owned by `attempt` and, for a fenced caller, still at
@@ -966,15 +1000,26 @@ impl Operations {
     // ------------------------------------------------------- journal
 
     fn read_journal(&self, operation_id: &str) -> Result<(Journal, Option<String>), ApiError> {
-        match self.get(&self.name(operation_id, "journal.json"))? {
+        self.read_journal_at(operation_id, None)
+    }
+
+    /// The journal, refused if it is older than the fence high-water mark
+    /// (review R1). `epoch` is a fenced caller's generation: below the mark
+    /// it is refused `actuator_fence_stale` first.
+    fn read_journal_at(
+        &self,
+        operation_id: &str,
+        epoch: Option<u64>,
+    ) -> Result<(Journal, Option<String>), ApiError> {
+        let (journal, etag) = match self.get(&self.name(operation_id, "journal.json"))? {
             Some((bytes, etag)) => {
                 let journal: Journal = Self::parse(&bytes)?;
                 if journal.schema != SCHEMA || journal.operation_id != operation_id {
                     return Err(state_invalid());
                 }
-                Ok((journal, Some(etag)))
+                (journal, Some(etag))
             }
-            None => Ok((
+            None => (
                 Journal {
                     schema: SCHEMA.to_owned(),
                     operation_id: operation_id.to_owned(),
@@ -985,8 +1030,53 @@ impl Operations {
                     closed: false,
                 },
                 None,
-            )),
+            ),
+        };
+        let (mark, _) = self.read_mark(operation_id)?;
+        current(&journal, mark, epoch)?;
+        Ok((journal, etag))
+    }
+
+    /// The fence high-water mark (0 when absent) and its ETag.
+    fn read_mark(&self, operation_id: &str) -> Result<(u64, Option<String>), ApiError> {
+        match self.get(&self.name(operation_id, "fence.json"))? {
+            Some((bytes, etag)) => {
+                let mark: FenceMark = Self::parse(&bytes)?;
+                if mark.schema != SCHEMA || mark.operation_id != operation_id {
+                    return Err(state_invalid());
+                }
+                Ok((mark.fence, Some(etag)))
+            }
+            None => Ok((0, None)),
         }
+    }
+
+    /// Raises the fence high-water mark to at least `fence`; it never
+    /// lowers. An unknown write outcome is read back on the next attempt.
+    fn raise_mark(&self, operation_id: &str, fence: u64) -> Result<(), ApiError> {
+        let name = self.name(operation_id, "fence.json");
+        for _ in 0..CAS_ATTEMPTS {
+            let (mark, etag) = self.read_mark(operation_id)?;
+            if mark >= fence {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&FenceMark {
+                schema: SCHEMA.to_owned(),
+                operation_id: operation_id.to_owned(),
+                fence,
+            })
+            .map_err(|_| state_invalid())?;
+            let cond = match &etag {
+                Some(etag) => Cond::Match(etag),
+                None => Cond::Create,
+            };
+            match self.store.put(&name, &bytes, cond) {
+                Ok(_) => return Ok(()),
+                Err(StoreError::Conflict | StoreError::Unknown(_)) => continue,
+                Err(_) => return Err(unavailable()),
+            }
+        }
+        Err(indeterminate())
     }
 
     pub(super) fn journal(&self, operation_id: &str) -> Result<Journal, ApiError> {
@@ -999,11 +1089,22 @@ impl Operations {
     fn update_journal<R>(
         &self,
         operation_id: &str,
+        change: impl FnMut(&Journal) -> Result<(Option<Journal>, R), ApiError>,
+    ) -> Result<R, ApiError> {
+        self.update_journal_at(operation_id, None, change)
+    }
+
+    /// [`Self::update_journal`] for a fenced caller at generation `epoch`
+    /// (see [`Self::read_journal_at`]).
+    fn update_journal_at<R>(
+        &self,
+        operation_id: &str,
+        epoch: Option<u64>,
         mut change: impl FnMut(&Journal) -> Result<(Option<Journal>, R), ApiError>,
     ) -> Result<R, ApiError> {
         let name = self.name(operation_id, "journal.json");
         for _ in 0..CAS_ATTEMPTS {
-            let (current, etag) = self.read_journal(operation_id)?;
+            let (current, etag) = self.read_journal_at(operation_id, epoch)?;
             let (next, result) = change(&current)?;
             let Some(mut next) = next else {
                 return Ok(result);
@@ -1031,7 +1132,10 @@ impl Operations {
     /// holds. A first claim is free; replacing another attempt needs proof
     /// that it stopped at the journal's current fence generation. Every
     /// change of owner raises the generation, which fences the former
-    /// owner's later journal mutations whatever its identity or token.
+    /// owner's later journal mutations whatever its identity or token. The
+    /// fence high-water mark is raised after the journal write (review R1);
+    /// if that fails the claim reports an error and a retry by the same
+    /// attempt raises it without changing the journal.
     pub(super) fn claim(
         &self,
         operation_id: &str,
@@ -1045,22 +1149,26 @@ impl Operations {
             attempt: attempt.to_owned(),
             epoch,
         };
-        self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
-            Some(owner) if owner == attempt => Ok((None, fence(journal.claim_epoch(attempt)))),
-            Some(owner)
-                if prior
-                    .is_none_or(|proof| proof.attempt != owner || proof.fence != journal.fence) =>
-            {
-                Err(fence_unproven())
-            }
-            _ => {
-                let epoch = journal.claim_epoch(attempt);
-                let mut next = journal.clone();
-                next.attempt = Some(attempt.to_owned());
-                next.fence = epoch;
-                Ok((Some(next), fence(epoch)))
-            }
-        })
+        let held =
+            self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
+                Some(owner) if owner == attempt => Ok((None, fence(journal.claim_epoch(attempt)))),
+                Some(owner)
+                    if prior.is_none_or(|proof| {
+                        proof.attempt != owner || proof.fence != journal.fence
+                    }) =>
+                {
+                    Err(fence_unproven())
+                }
+                _ => {
+                    let epoch = journal.claim_epoch(attempt);
+                    let mut next = journal.clone();
+                    next.attempt = Some(attempt.to_owned());
+                    next.fence = epoch;
+                    Ok((Some(next), fence(epoch)))
+                }
+            })?;
+        self.raise_mark(operation_id, held.epoch)?;
+        Ok(held)
     }
 
     /// The operation is open and still held by `fence`: refused
@@ -1071,7 +1179,7 @@ impl Operations {
     /// the write); journal mutations stay fenced by their own compare-and-
     /// swap ([`Self::record_fenced`]).
     pub(super) fn holds(&self, operation_id: &str, fence: &Fence) -> Result<(), ApiError> {
-        let journal = self.journal(operation_id)?;
+        let (journal, _) = self.read_journal_at(operation_id, Some(fence.epoch))?;
         if journal.closed {
             return Err(ended());
         }
@@ -1113,7 +1221,7 @@ impl Operations {
         {
             return Err(invalid("action fields are invalid"));
         }
-        self.update_journal(operation_id, |journal| {
+        self.update_journal_at(operation_id, epoch, |journal| {
             if journal.closed {
                 return Err(ended());
             }
@@ -1189,7 +1297,7 @@ impl Operations {
         if !text(arm_operation) {
             return Err(invalid("cloud operation ID is invalid"));
         }
-        self.update_journal(operation_id, |journal| {
+        self.update_journal_at(operation_id, epoch, |journal| {
             owned(journal, attempt, epoch)?;
             let index = journal
                 .steps
@@ -1252,7 +1360,7 @@ impl Operations {
         if !text(observed) {
             return Err(invalid("observed result is invalid"));
         }
-        self.update_journal(operation_id, |journal| {
+        self.update_journal_at(operation_id, epoch, |journal| {
             owned(journal, attempt, epoch)?;
             let index = journal
                 .steps
