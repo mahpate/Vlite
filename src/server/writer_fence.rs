@@ -17,6 +17,13 @@ use super::{
     gateway, log_stderr,
 };
 
+/// DD-009 S3: the disposable-writer data latch and unarchived budget.
+#[path = "archive_admission.rs"]
+pub(super) mod admission;
+/// DD-009 S2 -> S3 handoff: one startup attempt's identity.
+#[path = "writer_attempt.rs"]
+pub(super) mod attempt;
+
 const SAMPLE_LIMIT: usize = 256;
 
 tokio::task_local! {

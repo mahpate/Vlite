@@ -69,6 +69,40 @@ pub(super) struct Snapshot {
     /// refuses a snapshot that carries it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     candidates: Vec<Publication>,
+    /// G9: authority epochs survive route removal and lifecycle release.
+    /// Absent (byte-identical) until authority has first been published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    route_epoch_floors: Vec<RouteEpochFloor>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteEpochFloor {
+    tenant: String,
+    lineage: u64,
+    epoch: u64,
+}
+
+impl RouteEpochFloor {
+    fn of(route: &Route) -> Option<Self> {
+        (route.kind == Kind::Dedicated && route.authority_mode.is_none())
+            .then_some(route.epoch)
+            .flatten()
+            .filter(|epoch| *epoch > 0)
+            .map(|epoch| Self {
+                tenant: route.tenant.clone(),
+                lineage: route.lineage,
+                epoch,
+            })
+    }
+
+    fn allows(&self, route: &Route) -> bool {
+        route.tenant != self.tenant
+            || route.lineage != self.lineage
+            || (route.kind == Kind::Dedicated
+                && route.authority_mode.is_none()
+                && route.epoch.is_some_and(|epoch| epoch >= self.epoch))
+    }
 }
 
 /// ITEM-010: the candidate credential a create published at its delivery
@@ -434,6 +468,7 @@ impl Snapshot {
             lifecycle: Vec::new(),
             withdrawn: Vec::new(),
             candidates: Vec::new(),
+            route_epoch_floors: Vec::new(),
         })
     }
 
@@ -471,6 +506,7 @@ impl Snapshot {
         next.lifecycle = self.lifecycle.clone();
         next.withdrawn = self.withdrawn.clone();
         next.candidates = self.candidates.clone();
+        next.route_epoch_floors = self.route_epoch_floors.clone();
         let imported_restrictions = next.credentials.clone();
         for migration in &self.migrations {
             if matches!(
@@ -737,10 +773,68 @@ impl Snapshot {
             || !snapshot.valid_lifecycle()
             || !snapshot.valid_withdrawn()
             || !snapshot.valid_candidates()
+            || !snapshot.valid_route_epoch_floors()
         {
             return Err(Self::invalid());
         }
         Ok(snapshot)
+    }
+
+    fn valid_route_epoch_floors(&self) -> bool {
+        let mut keys = std::collections::HashSet::new();
+        self.route_epoch_floors.iter().all(|floor| {
+            floor.tenant.len() == 32
+                && floor.tenant.bytes().all(|b| b.is_ascii_hexdigit())
+                && floor.epoch > 0
+                && keys.insert((floor.tenant.as_str(), floor.lineage))
+                && self
+                    .record_for(&floor.tenant)
+                    .is_none_or(|route| floor.allows(route))
+        })
+    }
+
+    fn epoch_floors(&self) -> impl Iterator<Item = RouteEpochFloor> + '_ {
+        self.route_epoch_floors
+            .iter()
+            .cloned()
+            // Legacy objects may carry an authoritative route but no floor.
+            .chain(self.directory.iter().filter_map(RouteEpochFloor::of))
+    }
+
+    fn check_route_epochs(&self, next: &Self) -> Result<(), ApiError> {
+        for floor in self.epoch_floors() {
+            if next
+                .record_for(&floor.tenant)
+                .is_some_and(|route| !floor.allows(route))
+            {
+                return Err(lifecycle_error(
+                    "route_epoch_regression",
+                    "a tenant lineage cannot lose authority or reduce its published route epoch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn raise_route_epoch_floor(&mut self, floor: RouteEpochFloor) {
+        match self
+            .route_epoch_floors
+            .iter_mut()
+            .find(|f| f.tenant == floor.tenant && f.lineage == floor.lineage)
+        {
+            Some(existing) => existing.epoch = existing.epoch.max(floor.epoch),
+            None => self.route_epoch_floors.push(floor),
+        }
+    }
+
+    fn keep_route_epochs(&mut self, current: &Self) -> Result<(), ApiError> {
+        current.check_route_epochs(self)?;
+        // A change closure may return an old snapshot or a fresh import.
+        // History comes from the CAS observation, never from that closure.
+        for floor in current.epoch_floors() {
+            self.raise_route_epoch_floor(floor);
+        }
+        Ok(())
     }
 }
 
@@ -1628,6 +1722,14 @@ impl Snapshot {
 impl Snapshot {
     /// `self` stamped as generation `generation`, serialized.
     fn publish(mut self, generation: u64, now: u64) -> Result<(Self, Vec<u8>), ApiError> {
+        for floor in self
+            .directory
+            .iter()
+            .filter_map(RouteEpochFloor::of)
+            .collect::<Vec<_>>()
+        {
+            self.raise_route_epoch_floor(floor);
+        }
         self.schema = SCHEMA.to_owned();
         self.generation = generation;
         self.written_unix_ms = now;
@@ -1751,7 +1853,9 @@ impl Objects {
                 .generation
                 .checked_add(1)
                 .ok_or_else(Snapshot::invalid)?;
-            let (next, bytes) = change(&current)?.publish(generation, now)?;
+            let mut next = change(&current)?;
+            next.keep_route_epochs(&current)?;
+            let (next, bytes) = next.publish(generation, now)?;
             #[cfg(test)]
             prepared_for_test();
             guard()?;
@@ -1811,6 +1915,8 @@ impl Objects {
                 Some(directory) => next.with_directory(directory.to_vec()),
                 None => next,
             };
+            // Report epoch regressions consistently, including reserved slots.
+            current.check_route_epochs(&next)?;
             keep_reservations(current, &next)?;
             Ok(next)
         })
@@ -2758,6 +2864,443 @@ mod tests {
         assert!(refreshed.authenticate(&w.tokens[2], 5).is_err());
     }
 
+    fn assert_epoch_refusal(w: &World, change: impl FnOnce() -> Result<Snapshot, ApiError>) {
+        let before = w.memory.raw(NAME).unwrap();
+        let error = change()
+            .err()
+            .expect("route epoch regression must be refused");
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "route_epoch_regression")
+        );
+        assert_eq!(w.memory.raw(NAME).unwrap(), before, "nothing published");
+    }
+
+    fn epoch_world(epoch: u64) -> World {
+        let w = world();
+        w.objects()
+            .create(
+                w.import()
+                    .with_directory(vec![Route::dedicated_for_test(T1, epoch)]),
+                1,
+            )
+            .unwrap();
+        w
+    }
+
+    #[test]
+    fn dd009_policy_generation_cannot_rollback_route_epoch() {
+        let w = world();
+        let objects = w.objects();
+        objects.create(w.import(), 1).unwrap();
+        let operation = "1".repeat(32);
+        objects
+            .update(2, |s| {
+                s.reserve(T1, &operation, OperationKind::Create, &"2".repeat(64))
+            })
+            .unwrap();
+        let mut route = Route::dedicated_for_test(T1, 8);
+        route.reader = None;
+        let activated = objects
+            .update(3, |s| s.activate(T1, &operation, &route, &"3".repeat(64)))
+            .unwrap();
+        let Slot::Reserved { receipt, .. } = &activated.lifecycle(T1).unwrap().slot else {
+            panic!("activation must retain the reservation");
+        };
+        assert_eq!(receipt.as_ref().unwrap().epoch, 8);
+        // The sealed journal belongs to provisioning; install its released
+        // slot shape here, retaining the route published with the receipt.
+        objects
+            .update(4, |s| {
+                let mut next = s.clone();
+                next.lifecycle[0].slot = Slot::Released {
+                    operation_id: operation.clone(),
+                    terminal_digest: "4".repeat(64),
+                };
+                Ok(next)
+            })
+            .unwrap();
+        route.epoch = Some(7);
+        assert_epoch_refusal(&w, || {
+            objects.apply(
+                5,
+                &Edit::Directory,
+                Some(std::slice::from_ref(&route)),
+                Some(4),
+            )
+        });
+        route.authority_mode = Some(AuthorityMode::Off);
+        route.epoch = None;
+        assert_epoch_refusal(&w, || {
+            objects.apply(
+                6,
+                &Edit::Directory,
+                Some(std::slice::from_ref(&route)),
+                Some(4),
+            )
+        });
+    }
+
+    #[test]
+    fn dd009_lower_epoch_is_refused_by_every_directory_write_path() {
+        for path in 0..4 {
+            let w = epoch_world(9);
+            let route = Route::dedicated_for_test(T1, 8);
+            assert_epoch_refusal(&w, || match path {
+                0 => w.objects().apply(
+                    2,
+                    &Edit::Directory,
+                    Some(std::slice::from_ref(&route)),
+                    None,
+                ),
+                1 => w
+                    .objects()
+                    .update(2, |s| Ok(s.clone().with_directory(vec![route.clone()]))),
+                2 => w.objects().update_guarded(
+                    2,
+                    |s| Ok(s.clone().with_directory(vec![route.clone()])),
+                    || Ok(()),
+                ),
+                _ => w
+                    .objects()
+                    .update(2, |_| Ok(w.import().with_directory(vec![route.clone()]))),
+            });
+        }
+    }
+
+    #[test]
+    fn dd009_epochless_and_shared_downgrades_are_conflicts_even_while_reserved() {
+        for reserved_slot in [false, true] {
+            for kind in 0..4 {
+                let w = epoch_world(9);
+                if reserved_slot {
+                    w.objects()
+                        .update(2, |s| {
+                            s.reserve(
+                                T1,
+                                &"1".repeat(32),
+                                OperationKind::SetReaders,
+                                &"2".repeat(64),
+                            )
+                        })
+                        .unwrap();
+                }
+                let mut route = Route::dedicated_for_test(T1, 9);
+                route.epoch = None;
+                route.reader = None;
+                if kind == 1 {
+                    route.authority_mode = Some(AuthorityMode::Off);
+                } else if kind == 2 {
+                    route = Route::shared_for_test(T1);
+                } else if kind == 3 {
+                    route.epoch = Some(8);
+                }
+                assert_epoch_refusal(&w, || {
+                    w.objects().apply(
+                        3,
+                        &Edit::Directory,
+                        Some(std::slice::from_ref(&route)),
+                        None,
+                    )
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn dd009_removal_reimport_and_readdition_retain_the_epoch_floor() {
+        let w = epoch_world(19);
+        w.objects()
+            .apply(2, &Edit::Directory, Some(&[]), None)
+            .unwrap();
+        w.objects()
+            .apply(3, &Edit::Reimport(&w.credentials, &w.tenants), None, None)
+            .unwrap();
+        // A fresh import returned by a writer must not erase the history.
+        w.objects().update(4, |_| Ok(w.import())).unwrap();
+        for kind in 0..4 {
+            let mut route = Route::dedicated_for_test(T1, 18);
+            if kind > 0 {
+                route.epoch = None;
+                route.reader = None;
+            }
+            if kind == 2 {
+                route.authority_mode = Some(AuthorityMode::Off);
+            } else if kind == 3 {
+                route = Route::shared_for_test(T1);
+            }
+            assert_epoch_refusal(&w, || {
+                w.objects().apply(
+                    5,
+                    &Edit::Directory,
+                    Some(std::slice::from_ref(&route)),
+                    None,
+                )
+            });
+        }
+        w.objects()
+            .apply(
+                6,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 19)]),
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn dd009_different_lineage_and_tenant_have_independent_floors() {
+        let w = epoch_world(50);
+        let mut other_lineage = Route::dedicated_for_test(T1, 1);
+        other_lineage.lineage += 1;
+        w.objects()
+            .apply(
+                2,
+                &Edit::Directory,
+                Some(&[other_lineage, Route::dedicated_for_test(T2, 1)]),
+                None,
+            )
+            .unwrap();
+        assert_epoch_refusal(&w, || {
+            w.objects().apply(
+                3,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 49)]),
+                None,
+            )
+        });
+    }
+
+    #[test]
+    fn dd009_same_epoch_edits_and_higher_epoch_are_not_policy_generations() {
+        let w = epoch_world(100);
+        let mut route = Route::dedicated_for_test(T1, 100);
+        route.reader = Some("https://replacement-reader.internal".to_owned());
+        route.read_routing = ReadRouting::Readers;
+        route.binding_generation += 1;
+        w.objects()
+            .apply(
+                2,
+                &Edit::Directory,
+                Some(std::slice::from_ref(&route)),
+                None,
+            )
+            .unwrap();
+        route.epoch = Some(101);
+        w.objects()
+            .apply(
+                3,
+                &Edit::Directory,
+                Some(std::slice::from_ref(&route)),
+                None,
+            )
+            .unwrap();
+        // A has now overtaken E: same-E edits must still work.
+        let w = epoch_world(1);
+        for now in 2..6 {
+            w.objects()
+                .apply(now, &Edit::Directory, None, None)
+                .unwrap();
+        }
+        assert_eq!(
+            w.objects().read().unwrap().0.record_for(T1).unwrap().epoch,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn dd009_floor_is_raised_and_cannot_be_lowered_by_a_stale_snapshot() {
+        let w = epoch_world(7);
+        let stale = w.objects().read().unwrap().0;
+        w.objects()
+            .apply(
+                2,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 8)]),
+                None,
+            )
+            .unwrap();
+        w.objects()
+            .update(3, |_| Ok(stale.clone().with_directory(Vec::new())))
+            .unwrap();
+        assert_epoch_refusal(&w, || {
+            w.objects().apply(
+                4,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 7)]),
+                None,
+            )
+        });
+    }
+
+    #[test]
+    fn dd009_restrictions_and_unrelated_edits_preserve_the_route() {
+        let w = epoch_world(9);
+        let objects = w.objects();
+        objects
+            .apply(2, &revoke("aaaaaaaaaaaa"), None, None)
+            .unwrap();
+        objects.apply(3, &suspend(T1, true), None, None).unwrap();
+        let (restricted, _) = objects.read().unwrap();
+        let mut entries = serde_json::to_value(&restricted.credentials).unwrap();
+        entries[1]["expires_unix_ms"] = json!(5);
+        let mut shorter = w.import();
+        shorter.credentials = serde_json::from_value(entries).unwrap();
+        objects
+            .update(4, |s| {
+                let mut next = s.clone();
+                next.credentials = shorter.credentials.clone();
+                Ok(next)
+            })
+            .unwrap();
+        let route = Route::dedicated_for_test(T1, 9);
+        objects
+            .apply(
+                5,
+                &Edit::Directory,
+                Some(&[route.clone(), Route::dedicated_for_test(T2, 1)]),
+                None,
+            )
+            .unwrap();
+        let snapshot = objects
+            .apply(6, &Edit::Reimport(&w.credentials, &w.tenants), None, None)
+            .unwrap();
+        assert_eq!(snapshot.record_for(T1), Some(&route));
+        assert_eq!(snapshot.admit(T1).err().unwrap().code, "tenant_suspended");
+        assert!(snapshot.authenticate(&w.tokens[0], 4).is_err());
+        assert!(snapshot.authenticate(&w.tokens[1], 6).is_err());
+    }
+
+    #[test]
+    fn dd009_shared_and_never_authoritative_routes_keep_legacy_behavior() {
+        let w = world();
+        let mut off = Route::dedicated_for_test(T1, 1);
+        off.authority_mode = Some(AuthorityMode::Off);
+        off.epoch = None;
+        off.reader = None;
+        w.objects()
+            .create(w.import().with_directory(vec![off.clone()]), 1)
+            .unwrap();
+        w.objects()
+            .apply(
+                2,
+                &Edit::Directory,
+                Some(&[Route::shared_for_test(T1)]),
+                None,
+            )
+            .unwrap();
+        w.objects()
+            .apply(3, &Edit::Directory, Some(&[off]), None)
+            .unwrap();
+        let raw: Value = serde_json::from_slice(&w.memory.raw(NAME).unwrap()).unwrap();
+        assert!(raw.get("route_epoch_floors").is_none());
+    }
+
+    #[test]
+    fn dd009_legacy_snapshot_seeds_the_floor_on_its_first_write() {
+        let w = epoch_world(12);
+        let mut raw: Value = serde_json::from_slice(&w.memory.raw(NAME).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().remove("route_epoch_floors");
+        let legacy: Snapshot = serde_json::from_value(raw).unwrap();
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&Snapshot::parse(&bytes).unwrap()).unwrap(),
+        );
+        w.memory.set_raw(NAME, &bytes);
+        assert_epoch_refusal(&w, || {
+            w.objects().apply(
+                2,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 11)]),
+                None,
+            )
+        });
+        w.objects()
+            .apply(3, &Edit::Directory, Some(&[]), None)
+            .unwrap();
+        assert_epoch_refusal(&w, || {
+            w.objects().apply(
+                4,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 11)]),
+                None,
+            )
+        });
+    }
+
+    #[test]
+    fn dd009_cas_retry_rechecks_the_winners_epoch_floor() {
+        let w = epoch_world(7);
+        let other = w.memory.clone();
+        w.memory.hook(Op::Put, NAME, move || {
+            Objects::new(other, NAME)
+                .apply(
+                    2,
+                    &Edit::Directory,
+                    Some(&[Route::dedicated_for_test(T1, 9)]),
+                    None,
+                )
+                .unwrap();
+        });
+        let error = w
+            .objects()
+            .apply(
+                3,
+                &Edit::Directory,
+                Some(&[Route::dedicated_for_test(T1, 8)]),
+                None,
+            )
+            .err()
+            .expect("retry must reject E=8 after the winner published E=9");
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "route_epoch_regression")
+        );
+        let (snapshot, _) = w.objects().read().unwrap();
+        assert_eq!(snapshot.generation(), 2);
+        assert_eq!(snapshot.record_for(T1).unwrap().epoch, Some(9));
+    }
+
+    #[test]
+    fn dd009_floor_wire_validation_and_retained_history_round_trip() {
+        let w = epoch_world(9);
+        let good: Value = serde_json::from_slice(&w.memory.raw(NAME).unwrap()).unwrap();
+        let floor = json!({"tenant": T1, "lineage": 0x1234, "epoch": 9});
+        assert_eq!(good["route_epoch_floors"], json!([floor]));
+        for invalid in [
+            json!([{"tenant": T1, "lineage": 0x1234, "epoch": 0}]),
+            json!([{"tenant": "bad", "lineage": 0x1234, "epoch": 9}]),
+            json!([{"tenant": T1, "lineage": 0x1234, "epoch": 10}]),
+            json!([{"tenant": T1, "lineage": 0x1234, "epoch": 9, "extra": true}]),
+            json!([floor, floor]),
+        ] {
+            let mut raw = good.clone();
+            raw["route_epoch_floors"] = invalid;
+            assert_eq!(
+                Snapshot::parse(&serde_json::to_vec(&raw).unwrap())
+                    .err()
+                    .unwrap()
+                    .code,
+                "control_state_invalid"
+            );
+        }
+        w.objects()
+            .apply(2, &Edit::Directory, Some(&[]), None)
+            .unwrap();
+        let only_t2 = tenants::Store::for_test(vec![tenants::Tenant::for_test(T2, None)]);
+        w.objects()
+            .apply(3, &Edit::Reimport(&w.credentials, &only_t2), None, None)
+            .unwrap();
+        let bytes = w.memory.raw(NAME).unwrap();
+        let snapshot = Snapshot::parse(&bytes).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&snapshot).unwrap());
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["route_epoch_floors"],
+            json!([floor])
+        );
+    }
+
     #[test]
     fn invalid_directory_records_are_refused() {
         let w = world();
@@ -3277,7 +3820,7 @@ mod tests {
         }
         let w = world();
         let objects = w.objects();
-        objects.create(routed(&w), 1).unwrap();
+        objects.create(w.import(), 1).unwrap();
         let bytes = w.memory.raw(NAME).unwrap();
         assert!(
             !String::from_utf8(bytes.clone())
