@@ -309,11 +309,13 @@ blindly repeat a potentially successful transfer.
 
 Both `report` and `execute` first classify the target from one read of its
 authority record, before they change anything. A managed DD-009 target (its
-record was created with the `disposable-v1` writer profile) is refused with
+record was created with the `disposable-v1` writer profile, for example by
+`authority init --writer-profile disposable-v1`) is refused with
 `failover_managed_target`: only its lifecycle operation may transfer its
-authority, so do not work around the refusal with a manual transfer. Until
-DD-009 creation is reachable no record carries a profile, so this code is not
-expected. Which unavailable code you get depends on which store call failed:
+authority. Move it with the
+[managed transfer verbs](#transfer-a-managed-targets-writer-dd-009-command-line-only)
+instead, and do not work around the refusal with a manual transfer. Which
+unavailable code you get depends on which store call failed:
 
 - `failover_profile_unavailable`: the classification read itself failed.
   Nothing was changed; restore access to the authority store before trying
@@ -805,6 +807,7 @@ procedures in this guide.
 | `cancel` | Seals and releases a reserved operation that has not activated (`retirement_required` once activated). Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
 | `readers`, `retire` | Recorded as intent only (`accepted`, `observed.reserved: false`). The actuators exist only in offline fixtures. | No |
 | `migrate`, `rollback`, `release` | Excluded (see below). | No |
+| `transfer-report`, `transfer` | Command line only, for a managed (`disposable-v1`) target: moves its writer authority to the next epoch (T), and nothing after T ([transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)). `work` and `cancel` of a transfer also need the target's store. No HTTPS route accepts a transfer. | No |
 | `issue-credentials`, `acknowledge-delivery`, `replace-credentials` | REST only for minting (the CLI refuses `issue-credentials` and `replace-credentials`). Deliver a reserved, seeded create's candidate credential once in the admin response, acknowledge it or replace a lost one ([API](API.md)). Production has no seed recorder yet, so issue answers `seed_unrecorded`; delivery never routes the tenant. | No |
 
 **Before you start.** REST is off by default. Without the flag, authenticated,
@@ -1044,7 +1047,8 @@ this surface:
 | `cargo test --features server --lib epic_005` | The reader/retirement subset, including stale plans, races, withdrawal-versus-reservation races, failed-to-healthy fleet observations and route drift | ACA replica replacement, reader-pin/RBAC policy-propagation lag (ITEM-008/019), reader routing or reader qualification (ITEM-021) |
 | `cargo test --features server --lib tenant_provisioning::worker` | The control worker: one claim and one attempt per invocation, every gate refusing in order before the claim and the adapter, production never building the adapter without proofs, one test-proof attempt provisioning a writer through `ArmClient` on a loopback fake (`tenant_provisioning::arm`), a lost claim race and a foreign claim refusing `actuator_fence_unproven`, a refused dispatch reported `failed`, an unknown dispatch kept uncertain and never retried, cancelled operations, unknown IDs and store faults failing closed, no control-state write | Real Azure ARM, `ActuatorStopped` proofs, polling pace, a Job execution on ACA |
 | `pwsh -NoProfile -File deploy/azure-container-apps/ha/test.ps1` | The worker Job template (TEST-014): manual trigger, parallelism 1, one completion, `replicaRetryLimit` 0, a dedicated identity that no serving role holds, only the control-target secret, the `work` invocation, never referenced by `deploy.ps1`, and the qualification gate still refusing | That the Job runs on ACA, the identity's RBAC grants, or that the projected `client_id` belongs to that identity |
-| `cargo test --features server --test server_cli tenant_deployment` | Routes are opt-in and refused before a database is created | Any served lifecycle |
+| `cargo test --features server --lib -- transfer_verbs tenant_provisioning::transfer::` | The [transfer verbs](#transfer-a-managed-targets-writer-dd-009-command-line-only) on in-memory stores: a managed target moved to its next epoch end to end; a legacy target, another store or prefix and a moved generation refused before anything is reserved; the managed mark set only by a transfer's reservation and never removed; a report the authority outran never acknowledged; a dispatched transfer never cancelled, including dispatches racing the cancel; HTTPS cancel and work without the store refused `transfer_cli_only`; one canonical store ID | Azure Blob behavior, a running old or successor writer, the steps after T, any ACA run |
+| `cargo test --features server --test server_cli tenant_deployment` | Routes are opt-in and refused before a database is created; the transfer verbs ignore the ambient backup key | Any served lifecycle |
 | `python tests/openapi_contract.py`, `python tests/admin_route_coverage.py` | Routes are registered with their OpenAPI contracts and are admin-only | Behavior |
 
 Every test should pass. A refusal listed above is the expected result, not a
@@ -1185,6 +1189,138 @@ Inputs are `WorkerJobName`, `WorkerIdentityId`, `WorkerCpu`, `WorkerMemory`,
 tests do not prove that the projected `client_id` belongs to
 `WorkerIdentityId`, the identity's RBAC grants (none are rendered), or how ACA
 runs the Job.
+
+### Transfer a managed target's writer (DD-009, command line only)
+
+A managed DD-009 target is one whose authority record carries the
+`disposable-v1` marker. For such a target these verbs are the only way to
+move the writer authority to its next epoch (T). `failover report` and
+`execute` and the automatic supervisor refuse it (`failover_managed_target`).
+**Not ACA-qualified.** The verbs stop at T: nothing here starts, stops or
+deploys a writer or routes the tenant, and the steps after T are not
+available yet, so a landed transfer stays reserved (its status says so).
+
+T moves the authority to epoch E+1, which fences the old writer whether or
+not it is still running. Nothing in this procedure claims that the old writer
+stopped, and no `--old-replicas` assertion is asked for or accepted.
+
+```sh
+vlite-server tenant-deployment transfer-report --tenant <id> \
+  --authority-target-file authority-target.json [--authority-shared-key-file <path>] \
+  --target-file target.json --object gateway/control-state.json --admin-dir /data/admin
+vlite-server tenant-deployment transfer --tenant <id> --request-file transfer.json \
+  --authority-target-file authority-target.json [--authority-shared-key-file <path>] \
+  --target-file ... --object ... --admin-dir ...
+vlite-server tenant-deployment work --operation <id> \
+  --authority-target-file authority-target.json [--authority-shared-key-file <path>] \
+  --target-file ... --object ... --admin-dir ...
+vlite-server tenant-deployment status --operation <id> --target-file ... --object ... --admin-dir ...
+vlite-server tenant-deployment cancel --operation <id> --request-file action.json \
+  --authority-target-file authority-target.json [--authority-shared-key-file <path>] \
+  --target-file ... --object ... --admin-dir ...
+```
+
+`--authority-target-file` names the target's own authority store, in the
+format of a writer's `--authority-target-file`; `--target-file` and
+`--object` still name the control state. The authority file's `auth` decides
+how to connect: a shared-key (emulator) target needs
+`--authority-shared-key-file`, and no environment variable stands in for it
+(`VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` is ignored). One store is named by one
+`authority_store_id`: lower-case scheme and host, no default port and no
+trailing slash, with `https://<account>.blob.core.windows.net` when the file
+names no endpoint, then the coordination container (else the container).
+Together with `authority_prefix` it names exactly one authority.
+
+1. **Report (read-only).** `transfer-report` reads the authority once and
+   prints `text` (the loss report, ending with what T does to the old
+   writer), `report` (`report_id`, `epoch`, `revision`), `profile`
+   (`disposable-v1`, or `legacy` with the refusal a transfer would get),
+   `target` (installation, scope, lineage, `authority_store_id`,
+   `authority_prefix` and the `lifecycle_generation` the transfer must
+   reserve), `tenant` (`routed`, `reserved`) and `next_step`.
+2. **Submit.** `transfer` takes this request file:
+
+   ```json
+   {"idempotency_key": "<key>",
+    "request": {"kind": "transfer", "tenant_id": "<tenant>",
+      "target": {"target_id": "...", "app_resource_id": "...", "environment_resource_id": "...",
+        "installation_id": "...", "scope_id": "...", "lineage": "...",
+        "authority_store_id": "...", "authority_prefix": "...",
+        "route_receipt_digest": "<64 hex>", "lifecycle_generation": "<n>"},
+      "acknowledgement": {"report_id": "...", "expected_epoch": "<E>", "expected_revision": "..."}}}
+   ```
+
+   Copy `target` and the acknowledgement from the report. The report does not
+   print `target_id`, `app_resource_id`, `environment_resource_id` or
+   `route_receipt_digest`: they name the successor writer and the tenant's
+   route, which only the steps after T use, but the binding records them for
+   good. Before anything is written, `transfer` reads the authority once more
+   and requires the marker (`transfer_target_not_managed`), the request's
+   installation, scope and lineage, and exactly the store and prefix the flags
+   name (`lifecycle_target_mismatch`). It then accepts the operation and, in
+   one control-state compare-and-swap, reserves the tenant at
+   `lifecycle_generation` and records the tenant as managed. That mark never
+   goes back: legacy control edits and admin deletion then refuse the tenant
+   (`lifecycle_managed_tenant`). Last, it binds the target to the
+   reservation, create-only. If the generation moved, it answers
+   `lifecycle_target_mismatch` and the operation stays accepted and unreserved:
+   cancel it and start again from a fresh report. Any error after acceptance
+   ends `; transfer operation <id> was accepted: read its status`, and an
+   exact resend continues.
+3. **Work.** `work --operation <id>` runs one attempt under a fresh
+   `worker-<hex>` ID. It checks that the operation holds the tenant's
+   reservation for exactly the bound target, claims the operation and holds
+   the target's lifecycle guard, then reads the authority, checks the
+   acknowledgement against that read, records the dispatch and sends T: one
+   compare-and-swap of the authority record to epoch E+1. It then enables
+   writes on the guard for this operation. Each attempt appends a
+   `tenant_deployment_attempt` audit event. Outcomes:
+
+   | Outcome | Exit | Meaning | What to do |
+   |---------|------|---------|------------|
+   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, and writes are enabled. `transfer.journal_recorded: false` only means the operation journal missed T's entry; T stands and status reads it from the transfer's own record. | The successor writer may claim the new epoch. The transfer stays reserved until the steps after T exist; do not cancel it (refused). |
+   | `transferred` | 1 | T landed, but this attempt failed after it (enabling writes), or a later attempt was refused (`actuator_fence_unproven`). T never runs twice. | Do not rerun. Read `status` and escalate. |
+   | `blocked` | 1 | T was not dispatched: the named check refused. | Resolve the code. A transfer another attempt claimed stays claimed (`actuator_fence_unproven`, OD-002): cancel it and submit a new one from a fresh report. |
+   | `unknown` | 1 | T was dispatched and its outcome is not settled, or the transfer's records could not be read. T may have landed. | Do not rerun or cancel. Read `status` and escalate. |
+
+4. **Status.** On the command line `status` adds `transfer`: the phase-two
+   operation, its `stage` (`absent`, `not_dispatched`, `dispatched` or
+   `landed`), `epoch`, `receipt_digest` and phase-two status, or
+   `transfer.error` if they cannot be read. The HTTPS status and the
+   dashboard show the phase and next step only.
+5. **Cancel, before T only.** A transfer is cancelled only from the command
+   line, with the authority flags; the HTTPS route and the dashboard answer
+   `transfer_cli_only`. The cancel checks that T was never dispatched, before
+   and after it requests cancellation, then fences the target's lifecycle
+   guard so no T of this transfer can land, seals `cancelled` and releases the
+   reservation. An accepted transfer that reserved nothing is withdrawn. Once
+   T was dispatched, or may have been, it answers `transfer_dispatched`:
+   nothing goes back past T. If an attempt recorded its dispatch while a
+   cancel ran, the reservation stays held, the guard fence still keeps that T
+   from landing, and status shows `cancelling` until the transfer is settled;
+   that settlement is not available yet, so escalate. A cancel never removes
+   the tenant's managed mark.
+
+| Code | HTTP | Meaning | What to do |
+|------|------|---------|------------|
+| `transfer_target_not_managed` | 409 | The target's authority record has no `disposable-v1` marker. Nothing was written. | Move a legacy target with `failover report` and `execute`. |
+| `transfer_cli_only` | 409 | A transfer's cancel was sent over HTTPS or from the dashboard, or its `work` lacked `--authority-target-file`. Nothing was written. | Run `tenant-deployment cancel` or `work` with `--authority-target-file` naming the target's store. |
+| `transfer_dispatched` | 409 | T was dispatched, or may have been, so the transfer cannot be cancelled. | Read `status`. Nothing goes back past T; escalate an unsettled dispatch. |
+| `transfer_acknowledgement_mismatch` | 409 | The acknowledged report no longer describes the authority (it changed after the report, or the request quotes another report). T was not sent. | If T was not dispatched, cancel the transfer and submit a new one from a fresh report. |
+| `transfer_indeterminate` | 503 | A transfer step's outcome is unknown or its store is unavailable. T may have been dispatched. | Read `status` before anything else. Do not rerun or cancel blindly. |
+| `transfer_refused` | 409 | A record T needs is missing, belongs to another operation or generation, changed concurrently or is invalid; the message says which. | Read `status`, then escalate. Do not edit records. |
+| `lifecycle_target_mismatch` | 409 | The request names another store, prefix, installation, scope or lineage than the authority read, or the reservation binds another target or lifecycle generation. | Run `transfer-report` against the right store and submit from its output; cancel an accepted transfer first. |
+| `lifecycle_slot_unavailable` | 503 | The tenant's lifecycle slot could not be read. | Retry once the control state is reachable. |
+| `lifecycle_slot_not_held` | 409 | The operation does not hold the tenant's lifecycle slot. | Read `status`; the operation may have ended. |
+| `lifecycle_slot_foreign` | 409 | Another operation holds the tenant's lifecycle slot. | Let that operation finish or cancel it. Never edit the control state. |
+| `lifecycle_cancellation_requested` | 409 | Cancellation was requested, so the transfer takes no new step and binds no target. | Finish the cancel. |
+| `lifecycle_guard_held` | 409 | Another operation holds the target's lifecycle guard, so the transfer cannot bind it. | Wait for that operation to end. |
+| `lifecycle_transfer_write_enabled` | 409 | Writes are already enabled on the target, so no transfer is admitted: T never runs twice. | Read `status`. |
+
+Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
+`src/server/failover_lifecycle.rs` and
+`src/server/tenant_provisioning/binding.rs`, with the
+[S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
 
 ## Recover control-state availability or publish a refresh
 

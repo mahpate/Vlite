@@ -1654,20 +1654,30 @@ async function tenantDeploymentWriteTests() {
   const sourceOf = (path) => { const text = fs.readFileSync(path, "utf8"); const cut = text.search(/#\[cfg\(test\)\]\s*mod tests/); return cut < 0 ? text : text.slice(0, cut); };
   const raising = /(?:ApiError::new\(\s*StatusCode::[A-Z_]+,\s*|\bconflict\(\s*|lifecycle_error\(\s*|\bunavailable\(\s*)"([a-z][a-z0-9_]*)"/g;
   const raised = new Set();
-  for (const path of ["src/server/tenant_provisioning.rs", "src/server/tenant_provisioning/admin.rs", "src/server/control_state.rs"])
+  // DD-009 decision 23(a): the transfer verbs run through admin.rs too, so their own codes are scanned as well.
+  for (const path of ["src/server/tenant_provisioning.rs", "src/server/tenant_provisioning/admin.rs", "src/server/control_state.rs",
+    "src/server/tenant_provisioning/transfer.rs", "src/server/tenant_provisioning/binding.rs", "src/server/failover_lifecycle.rs"])
     for (const match of sourceOf(path).matchAll(raising)) raised.add(match[1]);
   // Raised only by the cloud worker, actuators, migration and rollback, or control-state setup: never by the routes this panel calls.
   // (Credential delivery codes are raised by the delivery actions, which this panel now calls, so they need hints.)
   // actuator_fence_stale needs a fenced caller presenting its claim epoch; the panel's reads and actions never present one.
   // lifecycle_managed_tenant (DD-009 CR-S5-L5) refuses legacy control edits and the legacy admin tenant deletion, never a deployment route.
+  // The transfer and lifecycle codes (DD-009 decision 23(a)) come only from the command line's transfer verbs: no route accepts a
+  // transfer, and the cancel route refuses one with transfer_cli_only before anything else.
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
-    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_managed_tenant", "migration_source_released",
+    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_cancellation_requested", "lifecycle_guard_held",
+    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released",
     "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch",
-    "tenant_migration_ack_required"]);
+    "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_refused",
+    "transfer_target_not_managed"]);
+  // DD-009 decision 23(a) addendum (A): the panel's cancel of a transfer, a CLI-only kind (CLI_ONLY_KINDS below), answers
+  // transfer_cli_only. Its plain explanation comes with the transfer label in the final UI task, (B), which removes this exemption.
+  const CLI_ONLY_KIND_CODES = new Set(["transfer_cli_only"]);
+  for (const code of CLI_ONLY_KIND_CODES) assert.ok(!Object.hasOwn(DEPLOY_HINTS, code), `${code} is explained in DEPLOY_HINTS and listed in CLI_ONLY_KIND_CODES`);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
-  assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
+  assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code) && !CLI_ONLY_KIND_CODES.has(code)).sort(), [],
     "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS (tenant-deployments.js)");
-  assert.deepEqual([...NOT_FROM_PANEL_ROUTES].filter((code) => !raised.has(code)), [], "codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES");
+  assert.deepEqual([...NOT_FROM_PANEL_ROUTES, ...CLI_ONLY_KIND_CODES].filter((code) => !raised.has(code)), [], "codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES");
   const rustFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? rustFiles(`${dir}/${entry.name}`)
     : entry.name.endsWith(".rs") ? [`${dir}/${entry.name}`] : []);
   const server = rustFiles("src/server").map((path) => fs.readFileSync(path, "utf8")).join("\n");

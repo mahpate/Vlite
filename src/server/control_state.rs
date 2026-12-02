@@ -1218,7 +1218,15 @@ impl Snapshot {
     /// later write keeps the mark (`keep_writer_profiles`), so it is fixed
     /// for the tenant's life. Marking again with the same profile changes
     /// nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
+    ///
+    /// DD-009 decision 23 addendum: the transfer verb's reserve also marks,
+    /// for a seeded install no create ever reserved. `operation_id` must
+    /// then hold the slot for an uncancelled transfer, and the verb calls
+    /// this only in that reservation's compare-and-swap, after the same
+    /// invocation's single authority observation showed the
+    /// `disposable-v1` marker and the transfer's exact target. A tenant
+    /// already marked with `profile` keeps its bytes; one marked
+    /// otherwise refuses.
     pub(super) fn mark_writer_profile(
         &self,
         tenant: &str,
@@ -1226,18 +1234,23 @@ impl Snapshot {
         profile: WriterProfile,
     ) -> Result<Self, ApiError> {
         let index = self.slot_index(tenant, operation_id)?;
-        if !matches!(
-            self.lifecycle[index].slot,
+        let marks = match &self.lifecycle[index].slot {
             Slot::Reserved {
                 kind: OperationKind::Create,
                 cancellation_requested: false,
                 ..
-            }
-        ) || self.record_for(tenant).is_some()
-        {
+            } => self.record_for(tenant).is_none(),
+            Slot::Reserved {
+                kind: OperationKind::Transfer,
+                cancellation_requested: false,
+                ..
+            } => true,
+            _ => false,
+        };
+        if !marks {
             return Err(lifecycle_error(
                 "lifecycle_transition_unavailable",
-                "only an uncancelled create of an unrouted tenant marks its writer profile",
+                "only an uncancelled create of an unrouted tenant, or an uncancelled transfer, marks its writer profile",
             ));
         }
         match self.writer_profile(tenant) {

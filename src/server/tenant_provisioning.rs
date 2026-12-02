@@ -671,6 +671,7 @@ fn step_conflict() -> ApiError {
 }
 
 /// Durable operation records under `{prefix}/`.
+#[derive(Clone)]
 pub(super) struct Operations {
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -1490,6 +1491,13 @@ impl Operations {
             }
             _ => return Err(not_terminal()),
         };
+        // DD-009 decision 23(a): a transfer seals `Cancelled` only while
+        // its phase two never dispatched T, read after its cancellation was
+        // requested (or its withdrawal recorded), so no dispatch can follow
+        // the read: nothing goes back past T (decision 13).
+        if outcome == TerminalOutcome::Cancelled {
+            transfer::check_cancellable(self, intent)?;
+        }
         // Close the journal by CAS so no action can be recorded (and so
         // dispatched) between this check and the terminal write.
         self.update_journal(&intent.operation_id, |journal| {
@@ -1687,14 +1695,19 @@ fn reserve_with(
 /// [`reserve_after`] by the control-state CAS: exactly one of them wins.
 /// EPIC-005: a reader change or retirement that holds no slot is withdrawn
 /// in that same CAS (it can then never reserve); if its reservation wins,
-/// the retried CAS cancels it through that reservation instead.
+/// the retried CAS cancels it through that reservation instead. DD-009
+/// decision 23(a): so is a transfer, which reserves only when its verb
+/// submits it.
 pub(super) fn request_cancel(
     ops: &Operations,
     objects: &Objects,
     intent: &Intent,
     now: u64,
 ) -> Result<(), ApiError> {
-    let withdrawable = matches!(intent.kind(), Kind::SetReaders | Kind::Retire);
+    let withdrawable = matches!(
+        intent.kind(),
+        Kind::SetReaders | Kind::Retire | Kind::Transfer
+    );
     // ITEM-013: read before the CAS; the journal only grows, and the
     // update step is recorded before it is sent, after the withdrawal.
     let (endpoint, dispatched) = match intent.kind() {
@@ -2822,6 +2835,7 @@ pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+mod transfer;
 mod worker;
 
 pub(super) use admin::{Deployments, refuse_managed_tenant};
