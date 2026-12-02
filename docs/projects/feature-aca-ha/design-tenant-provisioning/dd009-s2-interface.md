@@ -1,6 +1,6 @@
 # DD-009 S2 interface freeze: disposable writer image
 
-Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet at `6005c9df`. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 8 and 11).
+Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet at `6005c9df`. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 7, 8, 10 and 11).
 
 Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11 and 16 (design PRD, "Coordinator decisions 3-16, D-S8-1/2, change requests and runbook codes").
 
@@ -86,6 +86,7 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - `image.json`, schema `vlite.writer-image/1`, rewritten atomically (temp file, fsync, rename, directory fsync) as `stage` advances `intent` to `restored` to `claimed` or `quarantined`. Fields: scope and lineage, store and prefix, E, nonce hex, observed revision and ETag, base tuple, restored commits and bytes, database SHA-256, stage, created time. No credentials or keys.
 - `receipt.json` (create_new after a confirmed claim): the `image.json` identity plus `writer_id`, claim epoch and claim revision.
 - `quarantine.json` (create_new): identity, reason code and stage reached. A quarantined attempt never serves.
+- External attempt presentation (decision 16): no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`).
 - Barrier event identity (D-S8-1, S7): run, tenant, attempt nonce, E, occurrence.
 
 ## 8. Free-space refusal
@@ -93,7 +94,7 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - Checked after the attempt directory exists and before any payload download, against `restore_space_needed(database, bundle)` from the manifest sizes. Failure: `writer_image_space_insufficient` (507), and the attempt is quarantined.
 - Unmeasurable free space fails closed on `disposable-v1` (legacy keeps its skip).
 - The injector is compiled only under `any(test, feature = "ha-fault-barriers")`, because S7 drives the real binary where `cfg(test)` is off.
-- Real ENOSPC during restore: settled by coordinator decision 16, which went directly to the S2 session (`0abc5f6b`). Its text is recorded with the S2 implementation, not here; until then consumers must not assume a behaviour beyond the refusal above.
+- Real ENOSPC (decision 16): an io `StorageFull` during download or replay maps to `writer_image_space_insufficient` (507) plus `quarantine.json`.
 
 ## 9. Startup ordering
 
@@ -125,15 +126,15 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 | `writer_image_unimplemented` | `disposable-v1` selected before its implementation lands |
 | `writer_image_base_missing` | the observed authority record has no base |
 | `writer_image_root_unverified` | root validation failed or is unavailable on this platform |
-| `writer_image_space_insufficient` | free space below the restore requirement, or unmeasurable |
+| `writer_image_space_insufficient` | free space below the restore requirement, unmeasurable, or io `StorageFull` during download or replay; 507 plus `quarantine.json` |
 | `writer_authority_claimed` | existing code: the record already has a writer |
 | `writer_authority_base_mismatch` | existing code: the restored image does not match the base |
 | `reader_capacity_exceeded` | existing code from `fetch_with` |
 
 ## 11. OPEN
 
-- Fresh-install receipt linkage (section 3).
-- `profile.json` semantics beyond the proposal (section 2).
+- Fresh-install receipt linkage (section 3), out of S2. Owner leaning, recorded and undecided: the provisioning operation publishes the verified seed as an E=1 HA set, then `prepare_transfer` moves it to E=2. No base still gives `writer_image_base_missing`.
+- `profile.json` semantics beyond the proposal (section 2), out of S2. Owner leaning, recorded and undecided: `profile.json` is create-only from the DD-009 creation path, for the CR-S5-1 classifier.
 - Naming of the measured-capacity input for the S7 template.
 
-Settled by coordinator decision 16 in the S2 session, and recorded there: how an externally started writer presents its attempt identity and one-shot result to the controller, and real ENOSPC behaviour (section 8).
+Decision 16 settles offline external attempt presentation (section 7) and real ENOSPC behaviour (section 8), but leaves fresh install and the creation-time profile record undecided and outside S2.
