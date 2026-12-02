@@ -324,8 +324,9 @@ concurrency rule, plans runtime `max_replicas` 4, labels the driver `scale`, and
 lists every app's replicas at each 10-second driver poll into
 `MEAS-004-replicas.json`, counting replicas that are still provisioning or
 terminating as settling. The default (or `-GatewayTrial fixed-two`) plan is
-unchanged. Its one live run, `m4sc01`, failed without scale evidence (see
-below); the settling handling is tested offline only. The mode keeps
+unchanged. Its first live run, `m4sc01`, failed without scale evidence; the
+second, `m4sc02`, collected load and replica evidence and exercised the settling
+handling live once (see below). The mode keeps
 `scale_out` unknown and `replica_seconds` null, and the pilot profile's four
 in-flight requests cannot trigger any allowed threshold. See
 [`measure-gateway-contract.md`](measure-gateway-contract.md).
@@ -630,6 +631,79 @@ resources, only the baseline `ME_` group, no resource or group tagged
 `vliteMeasurement=m4sc01` and no role assignment at or under the group scope.
 The run shows the scale-mode cleanup path restored the group once. It produced
 no scale, load or replica evidence and qualifies nothing.
+
+Scale pilot `m4sc02` (2026-12-01 22:37:40Z to 2026-12-02 00:18:09Z) reran the
+same `-GatewayProfile full -GatewayTrial scale -GatewayScaleThreshold 10` mode
+in the same existing group, from clean
+`819003fff2d2105a1a36e88532f6061ff5947aa7`, which includes the settling
+handling. The command exited 0. `summary.json` (sha256
+`62e07bcff2f8b4757108d5eb348833d1001b80791c97ca1e39cc4261f1c722b4`) recorded:
+
+- `status: Succeeded`, `measurementStatus: Incomplete`,
+  `incompleteReasons: [InventoryChanged]`, no failed step, failure reason or
+  diagnostic, and `driverStatus: Succeeded`.
+- Fixture `09706b0f40b8f49e7ff6d77a2515e6163db4938524aa1f2ffb0b9da648e9f61e`,
+  removed after distribution. Publish execution
+  `vlite-meas-m4sc02-pub-xi5wmtp`; driver execution
+  `vlite-meas-m4sc02-drv-u22iygh`.
+- A before-inventory of two gateway replicas (created 22:53:18) and one writer
+  (22:53:00), all with zero restarts. The after-inventory held four gateway
+  replicas of the same revision `vlite-meas-m4sc02-gw--1isaqb6`: one of the
+  originals, one created 23:00:25 and two created 23:13:20, all with zero
+  restarts. The other original was gone and the writer was unchanged, hence
+  `InventoryChanged`.
+- `MEAS-004-replicas.json` (sha256
+  `ebe0e733e0812330092b7ebce48ee645429ac4c5461fb4c2e085ad90c37044ea`): 133
+  samples from 22:55:49Z to 23:51:35Z, 23 to 78 s apart (mean 25 s, against
+  the nominal 10-second poll). The gateway count was 2 at the
+  start; 4, not ready, from 23:00:46Z; 4 and ready from 23:02:47Z; 2 at
+  23:12:32Z; 4 with two settling at 23:13:21Z; 4, not ready, at 23:13:44Z; and
+  4 and ready from 23:15:21Z to the end. The writer stayed at 1. Of the
+  samples, 112 were ready with 4 gateways, 11 ready with 2 and 10 not ready
+  with 4. `scale_out` is `unknown` and `replica_seconds` null, by design.
+- `MEAS-004-load.json` (sha256
+  `e90627413d68a2d33b4dcf38d687714c8ea0982358953b310be58a026b1799d6`): source
+  `819003ff` with no dirty paths; 50, 200, 800 and 1600 RPS; 180 s measure
+  windows after 30 s warm-ups; ABBA; 25 windows (the cap), the last a 50 RPS
+  gateway recovery window. Of 2,076,000 scheduled requests, 2,041,412 returned
+  200 and 75 returned 503, each counted as a semantic mismatch: 3 at 800 RPS
+  and 13 at 1600 RPS on the gateway path, and 59 at 1600 RPS on the direct
+  path. 34,358 were not sent because the driver fell behind schedule and 155
+  for lack of capacity; there were no transport errors. Direct p50 stayed at
+  2.7 to 3.2 ms at every rate. Gateway measure-window p50 was 5.5 to 7.0 ms
+  at 50 and 200 RPS and 47 to 48 ms at 800 and 1600 RPS; gateway p95 was
+  48.9 and 8.4 ms in the two 50 RPS measure windows and 51.4 and 50.0 ms in
+  the two 200 RPS ones. Differences of window means,
+  gateway minus direct: 5.87, 15.66, 31.03 and 38.79 ms at 50, 200, 800 and
+  1600 RPS; of window p95s: 24.41, 46.84, 47.75 and 49.15 ms.
+- `cleanupStatus: Restored`.
+
+Inference only, not evidence: the windows ran back to back for about 3,300 s
+against 3,345 s of sampling, so each window's start is known only to within
+about 45 s. On that alignment, the first increase falls in the first 50 RPS
+gateway measure window, the decrease about 400 s after gateway traffic gave way
+to direct windows, and the second increase at the start of the 200 RPS gateway
+windows. By Little's law on window means (successful rate times mean
+latency), total gateway in-flight requests were about 0.3 to 1.0 at 50 RPS and
+2.7 to 6.5 at 200 RPS, below the threshold of 10 even before dividing by
+replicas, and about 27 and 65 to 68 at 800 and 1600 RPS. Bursts were not
+measured, so these listings do not show that the HTTP concurrency rule caused
+either increase; the count staying at 4 through 800 and 1600 RPS is consistent
+with the rule but does not prove it. No platform scale event was captured. The
+47 to 48 ms gateway p50 at 800 and 1600 RPS persisted with four ready
+gateways, while both paths fell 0.8 to 2.4% behind schedule at those rates, so
+those windows are treated as driver-saturated, not as a gateway capacity
+result.
+
+An independent read-only check at 00:19:19Z found exactly the seven original
+resources, only the baseline `ME_` group, no resource tagged
+`vliteMeasurement` and no role assignment at or under the group scope.
+
+This is the first live scale-mode collection. The settling handling ran live
+once without failing the run, and the operator-side series shows the gateway
+reaching its configured maximum of 4 twice. The run does not attribute that to
+the rule, measure replica-seconds, or qualify serving, SLOs, scale-out, clocks
+or any gate; it is `proposal_evidence_only`.
 
 **No MEAS-005 evidence exists. Neither the pilot, either full-profile collection
 nor the local generator check qualifies serving, SLOs or gates.**

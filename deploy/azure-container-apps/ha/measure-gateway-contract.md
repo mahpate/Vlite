@@ -360,9 +360,11 @@ replica names. Before/after inventories stay strict, so a replica still settling
 when the before-inventory is read fails the run at `InventoryBefore` instead of
 being waited for. They accept 2..4 gateways as ready; a changed set still adds
 `InventoryChanged`. These are operator-side ARM listings, not independently
-timestamped platform evidence. The only live scale run, `m4sc01` (see
+timestamped platform evidence. The first live scale run, `m4sc01` (see
 `measure.md`), failed while sampling, before the settling handling existed,
-and produced no load or replica evidence.
+and produced no load or replica evidence. The rerun `m4sc02` collected both
+files: its series shows the gateway reaching 4 replicas twice and two settling
+replicas once, but the cause is unattributed and `scale_out` stays unknown.
 The pilot profile's at most 4 in-flight requests cannot exceed any allowed
 threshold, so only a full-profile scale trial can exercise the rule.
 `scale_out` stays **unknown** and
