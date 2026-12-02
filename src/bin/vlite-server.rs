@@ -753,6 +753,16 @@ fn config() -> Result<Config, Box<dyn Error>> {
         .as_deref()
         .map(|file| ReaderApplyConfig::load(file, Path::new(&path)))
         .transpose()?;
+    if memory_bindings_file.is_some()
+        && reader_apply
+            .as_ref()
+            .is_some_and(|config| config.enrollment_target.is_some())
+    {
+        return Err(
+            "reader_memory_bindings_unsupported: strict readers cannot configure a memory-bindings file"
+                .into(),
+        );
+    }
     if usize::from(encryption_key_file.is_some())
         + usize::from(env_key.is_some())
         + usize::from(env_hex.is_some())

@@ -216,6 +216,20 @@ pub(super) enum Profile {
     Managed,
 }
 
+impl Profile {
+    /// The profile a validated authority record names (CR-S5-1): a record
+    /// created with a writer profile is [`Self::Managed`], one without is
+    /// [`Self::Legacy`]. The production classifier ([`AuthorityProfiles`])
+    /// and phase two's managed step 4 (decision 23(b)) both read it from
+    /// one observation.
+    pub(super) fn of(record: &super::authority::Record) -> Self {
+        match record.writer_profile {
+            None => Self::Legacy,
+            Some(WriterProfile::DisposableV1) => Self::Managed,
+        }
+    }
+}
+
 /// Why the target's profile could not be established now (CR-S5-1). A
 /// missing or invalid record keeps its legacy failover code; only a store
 /// or read failure is `Unreadable` (`failover_profile_unavailable`).
@@ -266,10 +280,7 @@ pub(super) struct AuthorityProfiles;
 impl TargetProfiles for AuthorityProfiles {
     fn profile(&self, target: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
         match target.read() {
-            Ok(observed) => Ok(match observed.record.writer_profile {
-                None => Profile::Legacy,
-                Some(WriterProfile::DisposableV1) => Profile::Managed,
-            }),
+            Ok(observed) => Ok(Profile::of(&observed.record)),
             Err(AuthorityError::Missing) => Err(ProfileUnavailable::Missing),
             Err(AuthorityError::Invalid) => Err(ProfileUnavailable::Invalid),
             Err(_) => Err(ProfileUnavailable::Unreadable),

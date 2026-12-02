@@ -550,3 +550,146 @@ runner remain in session artifacts under `files/s4-follow-up/`.
 No requested command was skipped. The ten opt-in/ignored library tests, live
 Azure/Azurite and Unix-only checks were **NOT EXECUTED**. Legacy production reader
 logic is unchanged; the full library and existing 15-test CLI suites pass.
+
+## K1c: strict readers refuse memory bindings (decision 27 addendum 1)
+
+Source: pool plan `2c0fd1af`, run on 46psc. Result `dd6fb81d` on base
+`fe6f9287` (HA batch 16). The coordinator reviewed and accepted it and merged it
+locally into batch 17; it is not on HA until batch 17 lands. The evidence below
+was relayed by the coordinator. This documentation session checked the source
+lines and test names at `dd6fb81d` but did not rerun the tests or mutants.
+
+Change (five files: `src/bin/vlite-server.rs`, `src/server/reader_apply.rs`,
+`src/server/reader_apply/strict.rs`, `tests/server_reader_apply_cli.rs` and
+`docs/HA-ACA.md`):
+
+- `vlite-server.rs` `config()` refuses `reader_memory_bindings_unsupported`
+  when a memory-bindings file is set and the reader-apply config carries an
+  enrollment target (`vlite-server.rs:756-765`). The flag and
+  `VLITE_MEMORY_BINDINGS_FILE` feed one variable (`vlite-server.rs:301-302`).
+  The refusal happens at configuration validation, before any listener,
+  storage request, pin or slot.
+- `EnrollmentTarget::authenticate` keeps `reader_apply_reseed_required`, but its
+  message is now "strict enrollment receipts are unproven: <verifier code>"
+  (`strict.rs:86-91`). A head that moved during verification is therefore
+  distinguishable from forged receipts.
+- `docs/HA-ACA.md` gains the `reader_memory_bindings_unsupported` (409) runbook
+  row.
+
+Tests:
+
+| Test | Kind | Covers |
+|---|---|---|
+| `strict_reader_refuses_memory_bindings_before_any_effect` | CLI | Flag and variable; zero storage requests. |
+| `legacy_reader_with_memory_bindings_is_unchanged` | CLI | Reaches the authority read, then the marked-authority backstop (`reader_enrollment_required`). |
+| `strict_authenticate_preserves_verifier_error_code_in_message` | lib | Stale and unproven verifier codes survive in the message. |
+
+Worker evidence:
+
+- RED: 3 expected failures; the legacy case passed, as intended.
+- GREEN: lib 3221 passed, 0 failed, 10 ignored; reader CLI 19 passed.
+- Mutants, all killed:
+
+| Mutant | Fault |
+|---|---|
+| C1 | No refusal. |
+| C2 | Flag only (the variable is not refused). |
+| C3 | Refusal after enrollment. |
+| C4 | Legacy readers refused too. |
+| C5 | Verifier-code suffix dropped. |
+
+- Gates passed: `cargo fmt`, Clippy (all targets and all features) and
+  `api_reference`.
+
+Boundary: K1b's `with_reader_apply` binding-generation check remains the
+backstop. Legacy readers and writers are unchanged. CR-S4-1 still needs K2b and
+K3, and every gate stays NOT PASSED.
+
+## CR-S4-1 K2b evidence (2026-12-02; qualification base 1f9e957b)
+
+**GREEN gates PASS; mutation qualification incomplete only for out-of-scope
+K2-M9.** The checkout drive precheck found **95.48 GB free**, above the required
+30 GB. This qualification changes only `worker/readers.rs` and this evidence
+section; `reader_inputs.rs` is restored byte-for-byte after mutation testing.
+The historical GREEN results above are not results for this qualification.
+
+Managed worker dispatch and offline evidence binding share one helper. It uses
+the route binding generation from the classifier's existing snapshot, verifies
+the exact retained archive-target bytes through the injected `Sets`, then
+resolves with the non-deserializable `VerifiedEnrollment`. Missing ports remain
+`reader_enrollment_unproven`; unmarked/bad authorities retain the shared
+verifier's errors. There is no Managed-to-Legacy fallback.
+
+Resolution compares the entire derived target after validating its archive
+bytes, then continues through trust, public keys, control target, unused-file
+and delivery checks. Generation accepts only the verified capability and
+requires the generated archive-target digest to match it, including refusals
+for another locator, identity or byte encoding. The worker reverifies directly
+before claiming. Because the shared capability is epoch-stable, the controller
+also checks the original authority revision/ETag against a fresh observation;
+all reverification failures are `reader_enrollment_stale` before a new claim.
+
+After claiming, `Operations::holds` admits the create-only
+`reader-materializations/{tenant}/{app}/g{N}/enrollment.json` write before
+generation materialization, reservation or ARM effects. Its schema is
+`vlite.reader-enrollment-binding/1`, with `operation_id` and the complete
+`binding()` fields: E/W, both named object digests/ETags, authority revision/ETag
+and target digest. Exact readback reconciles a lost acknowledgement or an
+identical replay; conflicting or unconfirmed writes refuse. Legacy dispatch
+adds no coordination I/O or enrollment object.
+
+Five requested regression tests were added by K2b. This qualification fixes
+both first-head fixture edits to use `decode_first_head`, set
+`memory_binding_generation`, and write `first.encode().unwrap()`, preserving
+canonical bytes. The route-generation case now also asserts
+`strict enrollment lifecycle or route differs`, excluding a decode failure
+as its refusal reason. The tests cover forged non-digest target fields, every later file
+check, authority errors without fallback, same-byte ETag changes before the
+claim, create-only replay/lost acknowledgement, a superseded fence, and absence
+of enrollment records on a successful Legacy run. The existing forged table
+still checks refusal, now against an authentic but different capability.
+
+**Observed GREEN: 3,225 passed, 0 failed, 10 ignored** in the full server
+library suite, both before mutations and after restoring every mutation.
+The targeted `dd009` baseline passed **78/78**. Each RED/mutant below ran
+`cargo test --locked --features server --lib dd009 --no-fail-fast` against
+one isolated edit, restored before the next. Every executed mutation compiled
+and failed test assertions (not compilation); counts are passed/failed.
+
+| RED or mutation | Regression coverage / isolated change | Executed result |
+|---|---|---|
+| R1: Managed ignores coordination port | Stale-before-claim, enrollment record and profile-disagreement tests | RED: 75/3 |
+| R2: `files()` refuses after equality | Positive resolution, later-file checks, stale-before-claim and enrollment record tests | RED: 74/4 |
+| R3: `generate_dd009` always refuses | Positive generation/resolution and later-file-check tests | RED: 76/2 |
+| K2-M5: early `files()` success | Later-file-check test | KILLED: 77/1 |
+| K2-M6: equality on archive, claim and first-head digests only | Derived-target-only forged-field table | KILLED: 77/1 |
+| K2-M7: omit capability reverify, retain authority check | Stale-before-claim test | KILLED: 77/1 |
+| K2-M7b: retain reverify, omit authority ETag/revision check | Stale-before-claim test | KILLED: 77/1 |
+| K2-M8: `record_enrollment` without `ops.holds` | Superseded-fence enrollment absence assertion | KILLED: 77/1 |
+| K2-M9: `enrollment::verify` accepts unmarked authority | Profile-disagreement test passes in GREEN; exact mutation is outside the three-path write allowlist (`src/server/reader_apply/enrollment.rs`) | NOT EXECUTED; not claimed killed |
+| K2a-M1: twin DisposableV1 classified Legacy | Managed dispatch, binding, stale-before-claim, enrollment record and profile-disagreement tests | KILLED: 73/5 |
+
+No test exposed a production behavioral defect. Clippy exposed K2b's
+`startable` return-type complexity warning; a local `Startable` tuple alias
+fixes the warning without changing behavior. No production logic changed.
+
+| Gate | This change's result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo test --locked --features server --lib --no-fail-fast` | PASS: 3,225 passed, 0 failed, 10 ignored |
+| `python tests/api_reference.py` | PASS: all 952 public API items |
+| `git diff --check` | PASS |
+
+The ten ignored library tests, live Azure/Azurite and Unix-only checks were
+NOT EXECUTED. Exact K2-M9 remains blocked by the write allowlist, not disk.
+Cargo ran with `CARGO_NET_OFFLINE=true`; no dependency changes, installation,
+network/Azure access, commit, push or branch switch occurred. Production still
+uses `Evidence::none()`. A production provider must independently authenticate
+and open a read-capable `Sets` for the store-bound archive account, archive and
+coordination containers, and prefix, never a profile-selected credential or
+locator. It must support authority, immutable receipts, Published records and
+HA-manifest reads, pass that port to `Binding::for_reader`, and retain it through
+`Evidence::collect`. Existing authenticated pin-scope and fleet-observation
+providers and their qualification are still required; this injection point
+does not supply or qualify them.

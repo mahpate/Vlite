@@ -35,6 +35,11 @@
 //! admitted only by [`Guards::check_owner_transfer`], which needs the exact
 //! target, the holding operation and that operation's current actuator
 //! fence; `check_transfer` keeps refusing everyone, the holder included.
+//!
+//! DD-009 decision 23(a): after its T the holder hands the target over
+//! (`enable_writes`), so the successor can claim at E+1, and keeps custody
+//! through [`Guards::check_owner_after_transfer`], which also admits its
+//! write-enabled guard. No grant admits a transfer once writes are enabled.
 
 use super::*;
 use crate::server::authority::AuthorityStore;
@@ -186,6 +191,32 @@ impl Guards {
         operations: &Operations,
         owner: &OwnerTransfer<'_>,
     ) -> Result<(), ApiError> {
+        self.check_owner(operations, owner, false)
+    }
+
+    /// DD-009 decision 23(a): the holder's custody after its T, for the
+    /// steps that only follow a sealed T (reading its receipt, the guard
+    /// handoff and the suffix). It is [`Self::check_owner_transfer`], the
+    /// same exact target, holder, current fence and unchanged guard
+    /// version, except that it also admits the holder's write-enabled
+    /// guard, which the handoff makes so that the successor can claim at
+    /// E+1. It grants no transfer: every step up to and including T keeps
+    /// the transfer grant, which refuses a write-enabled guard.
+    pub(in crate::server) fn check_owner_after_transfer(
+        &self,
+        operations: &Operations,
+        owner: &OwnerTransfer<'_>,
+    ) -> Result<(), ApiError> {
+        self.check_owner(operations, owner, true)
+    }
+
+    /// The owner grants. `after_transfer` admits a write-enabled guard too.
+    fn check_owner(
+        &self,
+        operations: &Operations,
+        owner: &OwnerTransfer<'_>,
+        after_transfer: bool,
+    ) -> Result<(), ApiError> {
         if self.name != format!("{}{OBJECT}", owner.target) {
             return Err(conflict(
                 "lifecycle_transfer_target_mismatch",
@@ -206,6 +237,7 @@ impl Guards {
         }
         match current.state {
             State::Held => {}
+            State::WriteEnabled if after_transfer => {}
             State::WriteEnabled => {
                 return Err(conflict(
                     "lifecycle_transfer_write_enabled",
@@ -1079,5 +1111,192 @@ pub(in crate::server) mod tests {
             result.map_err(|error| error.code),
             Err("lifecycle_guard_conflict")
         );
+    }
+
+    /// DD-009 decision 23(a): after its T the holder keeps custody of its
+    /// guard through `check_owner_after_transfer`. It is the transfer grant
+    /// (the exact target, the holding tenant and operation, and the fence
+    /// that operation's journal holds now), except that it also admits the
+    /// holder's write-enabled guard, which the handoff makes. The transfer
+    /// grant still refuses that guard, so the holder never transfers once
+    /// writes are enabled, and the legacy check still refuses every
+    /// transfer while a writer may claim. Another operation's guard, held
+    /// or write-enabled, a released guard and a stale fence grant nothing,
+    /// and checking writes nothing.
+    #[test]
+    fn dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer() {
+        let (memory, _, _) = with_authority();
+        let guards = guards(&memory);
+        let ops = Operations::new(memory.clone(), OPS);
+        let a1 = ops.claim(OPERATION, "worker-a", None).unwrap();
+        let custody = |target: &str, tenant: &str, operation_id: &str, fence: &Fence| {
+            guards
+                .check_owner_after_transfer(
+                    &ops,
+                    &OwnerTransfer {
+                        target,
+                        tenant,
+                        operation_id,
+                        fence,
+                    },
+                )
+                .map_err(|error| error.code)
+        };
+        let fence = |attempt: &str, epoch| Fence {
+            attempt: attempt.into(),
+            epoch,
+        };
+        let mut wrong = Vec::new();
+        let mut expect = |case: &str, got: Result<(), &str>, want: Result<(), &str>| {
+            if got != want {
+                wrong.push(format!("{case}: got {got:?}, want {want:?}"));
+            }
+        };
+        expect(
+            "no guard",
+            custody("test/", TENANT, OPERATION, &a1),
+            Err("lifecycle_guard_not_held"),
+        );
+        guards.hold(TENANT, OPERATION).unwrap();
+        expect("held", custody("test/", TENANT, OPERATION, &a1), Ok(()));
+        guards.enable_writes(TENANT, OPERATION).unwrap();
+        let enabled = (memory.raw(NAME).unwrap(), guards.version().unwrap());
+        expect(
+            "write enabled",
+            custody("test/", TENANT, OPERATION, &a1),
+            Ok(()),
+        );
+        expect(
+            "the transfer grant, write enabled",
+            guards
+                .check_owner_transfer(
+                    &ops,
+                    &OwnerTransfer {
+                        target: "test/",
+                        tenant: TENANT,
+                        operation_id: OPERATION,
+                        fence: &a1,
+                    },
+                )
+                .map_err(|error| error.code),
+            Err("lifecycle_transfer_write_enabled"),
+        );
+        expect(
+            "the legacy transfer check, write enabled",
+            guards.check_transfer().map_err(Refusal::code),
+            Err("lifecycle_reserved"),
+        );
+        expect(
+            "a writer claim, write enabled",
+            guards.check_write_enable().map_err(Refusal::code),
+            Ok(()),
+        );
+        let foreign = ops.claim(OTHER, "worker-b", None).unwrap();
+        expect(
+            "another operation",
+            custody("test/", TENANT, OTHER, &foreign),
+            Err("lifecycle_guard_held"),
+        );
+        expect(
+            "another tenant",
+            custody("test/", OTHER, OPERATION, &a1),
+            Err("lifecycle_guard_held"),
+        );
+        expect(
+            "another target",
+            custody("other/", TENANT, OPERATION, &a1),
+            Err("lifecycle_transfer_target_mismatch"),
+        );
+        expect(
+            "another attempt",
+            custody("test/", TENANT, OPERATION, &fence("worker-b", 1)),
+            Err("actuator_not_owner"),
+        );
+        expect(
+            "an unclaimed generation",
+            custody("test/", TENANT, OPERATION, &fence("worker-a", 2)),
+            Err("actuator_fence_stale"),
+        );
+        let b2 = ops
+            .claim(
+                OPERATION,
+                "worker-b",
+                Some(&ActuatorStopped::proven_for_test("worker-a", 1)),
+            )
+            .unwrap();
+        expect(
+            "A/1 after B/2",
+            custody("test/", TENANT, OPERATION, &a1),
+            Err("actuator_fence_stale"),
+        );
+        expect("B/2", custody("test/", TENANT, OPERATION, &b2), Ok(()));
+        let unchanged = (memory.raw(NAME).unwrap(), guards.version().unwrap()) == enabled;
+        expect(
+            "guard unchanged by the checks",
+            if unchanged { Ok(()) } else { Err("changed") },
+            Ok(()),
+        );
+        guards.release(TENANT, OPERATION).unwrap();
+        expect(
+            "released",
+            custody("test/", TENANT, OPERATION, &b2),
+            Err("operation_terminal"),
+        );
+        guards.hold(TENANT, OTHER).unwrap();
+        guards.enable_writes(TENANT, OTHER).unwrap();
+        expect(
+            "another operation's write-enabled guard",
+            custody("test/", TENANT, OPERATION, &b2),
+            Err("lifecycle_guard_held"),
+        );
+        assert!(wrong.is_empty(), "custody grant: {wrong:#?}");
+    }
+
+    /// DD-009 decision 23(a): like the transfer grant, custody proves the
+    /// guard did not move across its fence check, held or write-enabled.
+    /// If the holder's guard is released (and possibly held by another
+    /// operation) or rewritten with the same bytes under a new version
+    /// while the journal is read, it grants nothing.
+    #[test]
+    fn dd009_custody_is_refused_if_the_guard_moves_during_its_fence_check() {
+        for write_enabled in [false, true] {
+            for race in ["release", "successor", "rewrite"] {
+                let (memory, _, _) = with_authority();
+                let ops = Operations::new(memory.clone(), OPS);
+                let fence = ops.claim(OPERATION, "worker-a", None).unwrap();
+                guards(&memory).hold(TENANT, OPERATION).unwrap();
+                if write_enabled {
+                    guards(&memory).enable_writes(TENANT, OPERATION).unwrap();
+                }
+                let racer = guards(&memory);
+                let raw = memory.clone();
+                let bytes = memory.raw(NAME).unwrap();
+                memory.hook(Op::Get, "ops/operations/", move || match race {
+                    "release" => {
+                        racer.release(TENANT, OPERATION).unwrap();
+                    }
+                    "successor" => {
+                        racer.release(TENANT, OPERATION).unwrap();
+                        racer.hold(TENANT, OTHER).unwrap();
+                    }
+                    _ => raw.set_raw(NAME, &bytes),
+                });
+                let refused = guards(&memory)
+                    .check_owner_after_transfer(
+                        &ops,
+                        &OwnerTransfer {
+                            target: "test/",
+                            tenant: TENANT,
+                            operation_id: OPERATION,
+                            fence: &fence,
+                        },
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    refused.code, "lifecycle_guard_conflict",
+                    "{write_enabled} {race}"
+                );
+            }
+        }
     }
 }
