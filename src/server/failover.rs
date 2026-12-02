@@ -1754,6 +1754,94 @@ mod tests {
         assert_eq!(output["result"]["record"]["epoch"], served.record.epoch + 1);
         assert_eq!(store.read().unwrap().record.phase, Phase::Recovering);
     }
+
+    /// DD-009 S5 review CR-S5-6: each admission refusal emits exactly one
+    /// warn `failover_refused` event with its code. The body runs in a child
+    /// process, alone: the log buffer is process-wide, and other tests emit
+    /// the same events in parallel.
+    #[test]
+    fn dd009_each_admission_refusal_emits_one_warn_event() {
+        const CHILD: &str = "VLITE_DD009_REFUSAL_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::failover::tests::dd009_each_admission_refusal_emits_one_warn_event",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let (memory, store, _, served) = setup();
+        let (_, _, _, since) = crate::server::logs::buffer().snapshot();
+        for (answer, refusal) in [
+            (Ok(Profile::Managed), FailoverError::ManagedTarget),
+            (Err(ProfileUnavailable), FailoverError::ProfileUnavailable),
+        ] {
+            memory.hook_nth(0, || {});
+            assert_eq!(admit_shortcut(&answer, &store).err(), Some(refusal));
+            assert!(
+                memory.disarm_nth(),
+                "{refusal}: admission touched the target"
+            );
+        }
+        assert_eq!(store.read().unwrap(), served);
+        let (entries, ..) = crate::server::logs::buffer().snapshot();
+        let refusals: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                entry.seq > since
+                    && entry.target == "failover"
+                    && entry.fields["event"] == "failover_refused"
+            })
+            .map(|entry| (entry.level, entry.fields["code"].clone()))
+            .collect();
+        assert_eq!(
+            refusals,
+            [
+                ("warn", json!("failover_managed_target")),
+                ("warn", json!("failover_profile_unavailable")),
+            ]
+        );
+    }
+
+    /// DD-009 S5 review CR-S5-7: one classification per admission. An
+    /// unavailable answer refuses the attempt, which does not ask again even
+    /// when a second answer would be legacy, and touches nothing.
+    #[test]
+    fn dd009_admission_does_not_retry_an_unavailable_profile() {
+        struct UnavailableOnce(std::cell::Cell<usize>);
+        impl TargetProfiles for UnavailableOnce {
+            fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+                self.0.set(self.0.get() + 1);
+                if self.0.get() == 1 {
+                    Err(ProfileUnavailable)
+                } else {
+                    Ok(Profile::Legacy)
+                }
+            }
+        }
+        let (memory, store, _, served) = setup();
+        let profiles = UnavailableOnce(std::cell::Cell::new(0));
+        memory.hook_nth(0, || {});
+        assert_eq!(
+            admit_shortcut(&profiles, &store).err(),
+            Some(FailoverError::ProfileUnavailable)
+        );
+        assert_eq!(profiles.0.get(), 1, "the admission asked again");
+        assert!(memory.disarm_nth(), "the admission touched the target");
+        assert_eq!(store.read().unwrap(), served);
+    }
+
     #[test]
     fn failover_error_codes_are_stable() {
         for (error, code) in [
