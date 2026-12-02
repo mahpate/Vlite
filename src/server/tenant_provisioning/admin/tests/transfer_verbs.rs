@@ -8,7 +8,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use super::*;
-use crate::server::authority::{AuthorityStore, Claim, HeadRef, Record, WriterProfile};
+use crate::server::authority::{
+    AuthorityError, AuthorityStore, Claim, HeadRef, Record, WriterProfile,
+};
 use crate::server::control_state::Edit;
 use crate::server::failover::{self, Profile};
 use crate::server::tenant_provisioning::{
@@ -192,6 +194,36 @@ impl Lab {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    /// Submits `request` of another kind for the seeded tenant; the
+    /// accepted operation's ID.
+    fn submit_kind(&self, kind: Kind, request: &Value) -> String {
+        run_on(
+            &self.control,
+            None,
+            Command::Submit {
+                kind,
+                tenant: Some(SEEDED.into()),
+                request: request.to_string().into_bytes(),
+            },
+        )
+        .unwrap()["operation"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Reserves the slot for `operation` through the published control
+    /// state, as its actuator would (the test fixture, unbound to a plan).
+    fn reserve(&self, operation: &str) -> Result<(), ApiError> {
+        let deployments = self.deployments();
+        super::super::super::reserve(
+            &deployments.ops,
+            &deployments.objects,
+            &self.intent(operation),
+            NOW,
+        )
     }
 
     fn work(&self, operation: &str, attempt: &str) -> Result<Value, ApiError> {
@@ -392,6 +424,10 @@ fn terminal_object(operation: &str) -> String {
 
 fn journal_object(operation: &str) -> String {
     format!("{PREFIX}/operations/{operation}/journal.json")
+}
+
+fn binding_object(operation: &str) -> String {
+    format!("{PREFIX}/operations/{operation}/binding.json")
 }
 
 /// The record of phase-two operation `phase_two` (`transfer::journal`).
@@ -820,6 +856,234 @@ fn dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant() {
     assert_eq!(worked["transfer"]["ended"], true);
     assert_eq!(lab.record().epoch, 3);
     assert_eq!(lab.guard(), Some((State::Released, next)));
+}
+
+/// Review ac151bd1 test 5 (in process): after the handoff, the successor's
+/// real claim of the transferred record (E=2) succeeds once, and the old
+/// writer is fenced. Writes are enabled for the successor; a competing
+/// claim of the same version is refused; the old claim no longer verifies;
+/// and the old writer's head compare-and-swap on the version it last read
+/// is refused, with nothing written.
+#[test]
+fn dd009_after_the_handoff_one_successor_claims_and_the_old_writer_is_fenced() {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    let old = store.read().unwrap();
+    lab.work(&id, "worker-1").unwrap();
+    assert_eq!(lab.guards().check_write_enable(), Ok(()));
+    let landed = store.read().unwrap();
+    assert_eq!((landed.record.epoch, &landed.record.writer_id), (2, &None));
+    let (successor, claimed) = store.claim(&landed, 43).unwrap();
+    assert_eq!(claimed.record.epoch, 2);
+    assert!(
+        store.claim(&landed, 44).is_err(),
+        "a competing claim of the same version"
+    );
+    assert!(
+        matches!(
+            store.verify_writer(&lab.writer),
+            Err(AuthorityError::Fenced { .. })
+        ),
+        "the old claim"
+    );
+    assert!(
+        store.advance_head(&lab.writer, &old, head(11)).is_err(),
+        "the old writer's head on the version it last read"
+    );
+    assert_eq!(store.read().unwrap(), claimed, "nothing written");
+    assert_eq!(store.verify_writer(&successor).unwrap(), claimed);
+}
+
+/// Review ac151bd1 test 4: one transfer through the production pieces
+/// together: the published control-state slot (`ControlSlots`), the
+/// request persisted with its binding, the authority adapter and the
+/// handoff. Unedited, the work lands T and hands over (writes enabled).
+/// Each other row edits the published slot or the persisted binding raw
+/// first, and the work is refused before anything is written (no T, no
+/// guard, no phase two): a successor lifecycle generation or another
+/// request digest on the slot no longer matches the binding
+/// (`lifecycle_slot_unavailable`); another prefix in the binding is not
+/// the request's target (`lifecycle_target_mismatch`); and a slot naming
+/// another operation is not this one's (`lifecycle_slot_foreign`).
+#[test]
+fn dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer() {
+    type Edit = fn(&Lab, &str);
+    let rows: [(&str, Edit, Option<&str>); 5] = [
+        ("unedited", |_, _| {}, None),
+        (
+            "a successor generation",
+            |lab, _| {
+                edit_json(&lab.control, CONTROL, |state| {
+                    state["lifecycle"][0]["generation"] = json!(2)
+                })
+            },
+            Some("lifecycle_slot_unavailable"),
+        ),
+        (
+            "another request digest",
+            |lab, _| {
+                edit_json(&lab.control, CONTROL, |state| {
+                    state["lifecycle"][0]["slot"]["request_digest"] = json!("d".repeat(64))
+                })
+            },
+            Some("lifecycle_slot_unavailable"),
+        ),
+        (
+            "another prefix",
+            |lab, id| {
+                edit_json(&lab.control, &binding_object(id), |binding| {
+                    binding["target"]["authority_prefix"] = json!("other/")
+                })
+            },
+            Some("lifecycle_target_mismatch"),
+        ),
+        (
+            "another operation",
+            |lab, _| {
+                edit_json(&lab.control, CONTROL, |state| {
+                    state["lifecycle"][0]["slot"]["operation_id"] = json!("f".repeat(32))
+                })
+            },
+            Some("lifecycle_slot_foreign"),
+        ),
+    ];
+    for (name, edit, refused) in rows {
+        let lab = Lab::managed();
+        let report = lab.report(SEEDED).unwrap();
+        let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+        edit(&lab, &id);
+        let before = lab.record();
+        match (lab.work(&id, "worker-1"), refused) {
+            (Ok(worked), None) => {
+                assert_eq!(worked["transfer"]["epoch"], 2, "{name}");
+                assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
+            }
+            (Err(error), Some(code)) => {
+                assert_eq!(error.code, code, "{name}: {}", error.message);
+                assert_eq!(lab.record(), before, "{name}: no T");
+                assert_eq!(lab.guard(), None, "{name}: no guard");
+                assert_eq!(lab.status(&id)["transfer"]["stage"], "absent", "{name}");
+            }
+            (other, _) => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// Review ac151bd1 test 6: a transfer competes for the tenant's lifecycle
+/// slot through the one published control state, against a reader change
+/// and a retirement of the routed tenant, in both orders. Whichever
+/// reserves first holds the slot and the other is refused
+/// (`lifecycle_reserved`). A refused reader change or retirement writes
+/// nothing, and the transfer holding the slot still lands T with the route
+/// untouched. A refused transfer stays accepted and unreserved: it binds
+/// no target, marks no twin and writes nothing to the target's store. When
+/// both reserve at once (the other's reservation lands between the
+/// transfer's read and its compare-and-swap), exactly one holds the slot.
+/// A second transfer of a tenant one already holds is refused the same
+/// way.
+#[test]
+fn dd009_a_transfer_competes_for_the_slot_with_a_reader_change_and_a_retirement() {
+    let route = Route::dedicated_for_test(SEEDED, 1);
+    let fresh = || {
+        Lab::build(
+            Some(WriterProfile::DisposableV1),
+            true,
+            Some(route.clone()),
+            false,
+        )
+    };
+    let competitors = [
+        (
+            Kind::SetReaders,
+            json!({"idempotency_key": "readers-1", "request": {"kind": "set_readers",
+                "tenant_id": SEEDED, "fleet": {"state": "absent"}}}),
+        ),
+        (
+            Kind::Retire,
+            json!({"idempotency_key": "retire-1", "request": {"kind": "retire",
+                "tenant_id": SEEDED, "expected_receipt": "a".repeat(64), "reason": "test",
+                "data_disposition": "retain"}}),
+        ),
+    ];
+    let holder = |lab: &Lab| match lab.slot(SEEDED) {
+        Some(Slot::Reserved { operation_id, .. }) => operation_id,
+        other => panic!("{other:?}"),
+    };
+    // The refused transfer `id`: accepted and unreserved, with no binding,
+    // no twin and nothing written to the target's store.
+    let unbound = |lab: &Lab, error: ApiError, targets: &[(String, Vec<u8>)]| {
+        assert_eq!(error.code, "lifecycle_reserved", "{}", error.message);
+        let id = error
+            .message
+            .split("transfer operation ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap()
+            .to_owned();
+        assert_eq!(lab.status(&id)["operation"]["phase"], "accepted");
+        assert_eq!(lab.control.raw(&binding_object(&id)), None);
+        assert_eq!(lab.snapshot().writer_profile(SEEDED), None);
+        assert_eq!(dump(&lab.target), targets);
+    };
+    for (kind, competing) in competitors {
+        // The transfer first.
+        let lab = fresh();
+        let report = lab.report(SEEDED).unwrap();
+        let transfer = lab.reserved(&request("transfer-1", SEEDED, &report));
+        let other = lab.submit_kind(kind, &competing);
+        let before = lab.objects();
+        assert_eq!(lab.reserve(&other).unwrap_err().code, "lifecycle_reserved");
+        assert_eq!(lab.objects(), before, "{kind:?}: nothing written");
+        assert_eq!(
+            lab.work(&transfer, "worker-1").unwrap()["transfer"]["epoch"],
+            2
+        );
+        assert_eq!(holder(&lab), transfer);
+        assert_eq!(lab.snapshot().record_for(SEEDED), Some(&route));
+
+        // The other first.
+        let lab = fresh();
+        let report = lab.report(SEEDED).unwrap();
+        let other = lab.submit_kind(kind, &competing);
+        lab.reserve(&other).unwrap();
+        let targets = dump(&lab.target);
+        let error = lab
+            .submit(&request("transfer-1", SEEDED, &report))
+            .unwrap_err();
+        unbound(&lab, error, &targets);
+        assert_eq!(holder(&lab), other, "{kind:?}");
+
+        // Both at once: the other reserves between the transfer's read and
+        // its compare-and-swap.
+        let lab = fresh();
+        let report = lab.report(SEEDED).unwrap();
+        let other = lab.submit_kind(kind, &competing);
+        let (control, racing) = (lab.control.clone(), lab.intent(&other));
+        lab.control.hook(Op::Put, CONTROL, move || {
+            let deployments = Deployments::new(control, CONTROL, PREFIX);
+            super::super::super::reserve(&deployments.ops, &deployments.objects, &racing, NOW)
+                .unwrap();
+        });
+        let targets = dump(&lab.target);
+        let error = lab
+            .submit(&request("transfer-1", SEEDED, &report))
+            .unwrap_err();
+        unbound(&lab, error, &targets);
+        assert_eq!(holder(&lab), other, "{kind:?}");
+    }
+    let lab = fresh();
+    let report = lab.report(SEEDED).unwrap();
+    let first = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let targets = dump(&lab.target);
+    let report = lab.report(SEEDED).unwrap();
+    let error = lab
+        .submit(&request("transfer-2", SEEDED, &report))
+        .unwrap_err();
+    assert_eq!(error.code, "lifecycle_reserved", "{}", error.message);
+    assert_eq!(dump(&lab.target), targets);
+    assert_eq!(holder(&lab), first);
 }
 /// DD-009 decision 23(a): an authority without the `disposable-v1` marker
 /// is a legacy target. Its report says so, with the legacy text unchanged
@@ -1259,6 +1523,51 @@ fn dd009_a_work_reports_blocked_only_when_no_t_can_follow() {
     ];
     for (name, stage, proven, outcome) in rows {
         assert_eq!(outcome_of(stage, || proven), outcome, "{name}");
+    }
+}
+
+/// Review ac151bd1 test 1: `work` acknowledges with the request's own
+/// acknowledgement, never one it reads again. Each row changes one field of
+/// an otherwise valid acknowledgement (another report ID, epoch or
+/// revision) while the authority stays as reported: the transfer is
+/// accepted and reserved, but its work is refused
+/// (`transfer_acknowledgement_mismatch`, `blocked`) with T not sent. A
+/// fresh report still describes the authority as reported, and a retry by
+/// the same attempt is refused the same way: nothing re-acknowledges it.
+#[test]
+fn dd009_work_acknowledges_with_the_requests_acknowledgement_only() {
+    type Change = fn(&mut Value);
+    let rows: [(&str, Change); 3] = [
+        ("another report", |ack| {
+            ack["report_id"] = json!("b".repeat(64))
+        }),
+        ("another epoch", |ack| ack["expected_epoch"] = json!("2")),
+        ("another revision", |ack| {
+            ack["expected_revision"] = json!("c".repeat(32))
+        }),
+    ];
+    for (name, change) in rows {
+        let lab = Lab::managed();
+        let report = lab.report(SEEDED).unwrap();
+        let mut request = request("transfer-1", SEEDED, &report);
+        change(&mut request["request"]["acknowledgement"]);
+        let id = lab.reserved(&request);
+        let before = lab.record();
+        for _ in 0..2 {
+            let error = lab.work(&id, "worker-1").unwrap_err();
+            assert_eq!(error.code, "transfer_acknowledgement_mismatch", "{name}");
+            assert!(
+                error.message.ends_with("attempt worker-1, outcome blocked"),
+                "{name}: {}",
+                error.message
+            );
+            assert_eq!(lab.record(), before, "{name}: no T");
+            assert_eq!(
+                lab.report(SEEDED).unwrap()["report"],
+                report["report"],
+                "{name}: the authority is still as reported"
+            );
+        }
     }
 }
 
@@ -2089,6 +2398,98 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
     })
     .unwrap_err();
     assert_eq!(error.code, "operation_request_invalid");
+}
+
+/// Review ac151bd1 test 2: the HTTPS cancel of a transfer changes nothing
+/// at any stage of its phase two: before T is dispatched (its
+/// acknowledgement refused), dispatched and unsettled (`Reconciling`), and
+/// landed (`TransferPrepared`, its slot held for the suffix). Each answers
+/// `transfer_cli_only` (409) with nothing written. Once T was dispatched,
+/// the command-line cancel answers `transfer_dispatched` with the slot, the
+/// guard and the authority unchanged.
+#[tokio::test]
+async fn dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage() {
+    for stage in ["not_dispatched", "dispatched", "landed"] {
+        let f = fixture();
+        let target = Arc::new(Memory::default());
+        let writer = served(&target, AUTHORITY, Some(WriterProfile::DisposableV1));
+        let report = run_on(
+            &f.memory,
+            None,
+            Command::TransferReport {
+                tenant: ROUTED.into(),
+                authority: authority(&target, AUTHORITY),
+            },
+        )
+        .unwrap();
+        let submitted = run_on(
+            &f.memory,
+            None,
+            Command::Transfer {
+                tenant: ROUTED.into(),
+                request: request("transfer-1", ROUTED, &report)
+                    .to_string()
+                    .into_bytes(),
+                authority: authority(&target, AUTHORITY),
+            },
+        )
+        .unwrap();
+        let id = submitted["operation"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let work = || work_on(&f.memory, &target, None, &id, "worker-1");
+        match stage {
+            "not_dispatched" => {
+                let store = AuthorityStore::new(target.clone(), AUTHORITY.into());
+                store
+                    .advance_head(&writer, &store.read().unwrap(), head(11))
+                    .unwrap();
+                assert_eq!(
+                    work().unwrap_err().code,
+                    "transfer_acknowledgement_mismatch"
+                );
+            }
+            "dispatched" => {
+                let store = target.clone();
+                before_dispatch(&f.memory, move || {
+                    store.fault(Op::Get, guard::OBJECT, Fault::Refuse, 0, 1);
+                });
+                assert_eq!(work().unwrap_err().code, "lifecycle_guard_unavailable");
+            }
+            _ => {
+                assert_eq!(work().unwrap()["transfer"]["ended"], false);
+            }
+        }
+        let status = run_on(
+            &f.memory,
+            None,
+            Command::Status {
+                operation: id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(status["transfer"]["stage"], stage);
+        let before = (dump(&f.memory), dump(&target));
+        let (code, body) = f
+            .action(&status["operation"], "cancel", "rest-cancel", json!({}))
+            .await;
+        assert_eq!(
+            (code, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("transfer_cli_only")),
+            "{stage}: {body}"
+        );
+        assert_eq!((dump(&f.memory), dump(&target)), before, "{stage}");
+        if stage != "not_dispatched" {
+            let error = cancel_on(&f.memory, &target, &id, "cli-cancel").unwrap_err();
+            assert_eq!(error.code, "transfer_dispatched", "{stage}");
+            assert_eq!(
+                (dump(&f.memory), dump(&target)),
+                before,
+                "{stage}: slot, guard and authority unchanged"
+            );
+        }
+    }
 }
 
 /// DD-009 decision 23(a): the transfer verbs take the target's store flags
