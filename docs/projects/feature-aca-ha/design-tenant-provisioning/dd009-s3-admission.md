@@ -1066,6 +1066,12 @@
   | Mi18 | `ha_archive_poll` without its `stopped` check | first run: 80 passed (no test observed it); final tests: 79 passed, 1 failed | `the_ops_worker_..`: `a stopped worker polled` |
 
   - Not run: a mutant in the `Control` adapter or `trigger`'s `control::active()` arm (see "Not covered in this binary").
+- **Validation**, at `175d6e5d`. This section's code commit is `4b818ac9`; `175d6e5d` adds only the OpenAPI edit below, and the commit after it only adds the validation blocks.
+  - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass. Both `cargo check` builds (`--features server --lib`, `--features "server ha-fault-barriers" --lib`) finish with no warning.
+  - Full lib: 3178 passed, 0 failed, 10 ignored. That is (g) part 2's 3174 plus the four poll tests.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 275 passed, 0 failed, 5 ignored (part 2's 271 plus the four).
+  - `graph_surface_parity`: 7 passed, 0 failed. The three Python checks: unchanged (952 items; 69 method/actions across 58 paths; OK).
+  - Clippy 1.100 first failed with `type_complexity` on the stand-in's `locks` field, `Option<(Weak<ops::Ops>, Weak<RwLock<Option<Database>>>)>`. It became `struct Locks { ops, database }`, folded into `4b818ac9`. That fixup changes only `backup_policy_s3_tests.rs` (`git diff --stat 5f9b6173 4b818ac9`), so `Mi1`-`Mi18`, which ran before it, mutated exactly the production code that ships. Before the fixup the same full-lib, legacy and parity counts passed.
 
 ## OpenAPI: the drill and restore refusal codes (REG-008; coordinator approval, 2026-12-02)
 
@@ -1073,6 +1079,7 @@
 - **REG-008.** Two more `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`, each matching once in the approved cloud-backup additions.
   - Red, with the two entries removed: `reg008_served_openapi_matches_baseline_except_approved_additions` FAILED: `served /openapi.json differs from the baseline capture beyond the approved additions (first difference at line 76 after removing them)`. 6 passed, 1 failed.
   - Green: `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed, 0 failed.
+- **Validation.** Commit `175d6e5d`, validated with hook item 5 above (same run and counts). `openapi.json` is compiled into the lib (`include_str!`), so the full lib ran with it.
 
 ## Change requests
 
