@@ -481,8 +481,10 @@ impl AuthorityStore {
     /// head (else the base) frozen as the base, no writer, `Recovering`, no
     /// claim time, and every other field (identity and writer profile
     /// included) unchanged. Anything else is `Invalid` before any write.
-    /// Conditioned on `current`'s version; an unknown outcome counts only
-    /// on the exact bytes read back.
+    /// Conditioned on `current`'s version. An unknown outcome counts only on
+    /// the exact bytes read back; while `current`'s version is still the
+    /// one read back, the request may yet land, so it is `Unresolved`
+    /// (review 69104bc4 F4), and only another version settles it as `Lost`.
     pub fn transfer_exact(
         &self,
         current: &Observed,
@@ -514,6 +516,9 @@ impl AuthorityStore {
             Err(StoreError::Conflict) => Err(AuthorityError::Lost),
             Err(StoreError::Unknown(_)) => match self.readback(&bytes)? {
                 (observed, true) => Ok(observed),
+                (observed, false) if observed.etag == current.etag => {
+                    Err(AuthorityError::Unresolved)
+                }
                 (_, false) => Err(AuthorityError::Lost),
             },
             Err(_) => Err(AuthorityError::Unavailable),
@@ -1285,8 +1290,10 @@ mod tests {
     /// conditioned on: E+1, the head (or else the base) as the base, no
     /// writer, `Recovering`, no claim time, and the same identity and
     /// writer profile. Any other record is refused before any write, even a
-    /// valid one. A lost race is `Lost`, and an unknown outcome counts only
-    /// on an exact readback.
+    /// valid one. A lost race is `Lost`. An unknown outcome counts only on
+    /// an exact readback; read back unchanged it is `Unresolved` (the
+    /// request may yet land, and here does), and `Lost` once another
+    /// version replaced the one it is conditioned on.
     #[test]
     fn transfer_exact_writes_only_the_exact_successor() {
         for profile in [None, Some(WriterProfile::DisposableV1)] {
@@ -1341,20 +1348,49 @@ mod tests {
             assert_eq!(store.read().unwrap(), landed);
             assert_eq!(landed.record.writer_profile, profile);
         }
-        // An unknown outcome: landed bytes count, a write that did not land
-        // is `Lost` (phase two then reconciles from the authority).
-        for (fault, lands) in [(Fault::After, true), (Fault::Before, false)] {
-            let (memory, store) = setup();
-            let (_, current) = serving(&store);
-            let good = successor(&current);
-            memory.fault(Op::Put, "authority.json", fault, 0, 1);
-            match store.transfer_exact(&current, &good) {
-                Ok(landed) if lands => assert_eq!(landed.record, good),
-                Err(AuthorityError::Lost) if !lands => {
-                    assert_eq!(store.read().unwrap(), current)
-                }
-                other => panic!("{lands}: {other:?}"),
-            }
-        }
+        // An unknown outcome: landed bytes count.
+        let (memory, store) = setup();
+        let (_, current) = serving(&store);
+        let good = successor(&current);
+        memory.fault(Op::Put, "authority.json", Fault::After, 0, 1);
+        assert_eq!(store.transfer_exact(&current, &good).unwrap().record, good);
+        // Review 69104bc4 F4, delayed completion: not landed when read
+        // back, and the version T is conditioned on is still current, so the
+        // request may yet land (`Unresolved`, never `Lost`). Here the
+        // pending request lands after the readback.
+        let (memory, store) = setup();
+        let (_, current) = serving(&store);
+        let good = successor(&current);
+        memory.fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+        assert!(matches!(
+            store.transfer_exact(&current, &good),
+            Err(AuthorityError::Unresolved)
+        ));
+        assert_eq!(store.read().unwrap(), current, "not landed yet");
+        let pending = AuthorityStore::encode(&good).unwrap();
+        memory
+            .put(KEY, &pending, Cond::Match(&current.etag))
+            .unwrap();
+        assert_eq!(store.read().unwrap().record, good, "it landed late");
+        // Another version replaced it before the readback (the old writer
+        // advanced its head): the request can no longer land, so `Lost`.
+        let (memory, store) = setup();
+        let (claim, current) = serving(&store);
+        let good = successor(&current);
+        memory.fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+        let (writer, served) = (store.clone(), current.clone());
+        memory.hook(Op::Get, "authority.json", move || {
+            writer.advance_head(&claim, &served, head(1, 11)).unwrap();
+        });
+        assert!(matches!(
+            store.transfer_exact(&current, &good),
+            Err(AuthorityError::Lost)
+        ));
+        let pending = AuthorityStore::encode(&good).unwrap();
+        assert!(matches!(
+            memory.put(KEY, &pending, Cond::Match(&current.etag)),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.read().unwrap().record.head, Some(head(1, 11)));
     }
 }

@@ -381,6 +381,25 @@ impl LossReport {
     }
 
     pub fn render(&self) -> String {
+        self.render_ending("Acknowledge this report only after the old writer has zero replicas.")
+    }
+
+    /// DD-009 decision 23(a): the report's text for a transfer of a
+    /// `profile` target. A managed transfer fences the old writer by the
+    /// next epoch whether or not it still runs, and nothing claims that it
+    /// stopped, so its text never asks for zero replicas. A legacy target's
+    /// text is [`Self::render`], unchanged.
+    pub(super) fn render_for(&self, profile: Profile) -> String {
+        match profile {
+            Profile::Legacy => self.render(),
+            Profile::Managed => self.render_ending(&format!(
+                "The transfer moves the authority to epoch {}, which fences the old writer whether or not it is still running. Acknowledge this report only if losing the commits above is acceptable.",
+                self.epoch.saturating_add(1)
+            )),
+        }
+    }
+
+    fn render_ending(&self, ending: &str) -> String {
         let sequence = self
             .archived
             .as_ref()
@@ -417,7 +436,7 @@ impl LossReport {
             })
             .unwrap_or_default();
         format!(
-            "Failover loss report: {}\nScope: {}; lineage: {}; epoch: {}; revision: {}; phase: {:?}\nArchived sequence: {sequence}\nArchived time (unix ms): {time}\n{observed}\nLoss: {loss}\n{warning}{unpublished}\nAcknowledge this report only after the old writer has zero replicas.\n",
+            "Failover loss report: {}\nScope: {}; lineage: {}; epoch: {}; revision: {}; phase: {:?}\nArchived sequence: {sequence}\nArchived time (unix ms): {time}\n{observed}\nLoss: {loss}\n{warning}{unpublished}\n{ending}\n",
             self.report_id, self.scope_id, self.lineage, self.epoch, self.revision, self.phase
         )
     }

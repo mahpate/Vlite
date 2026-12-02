@@ -1712,6 +1712,16 @@ only when the cancellation is sealed but the operation still holds its own
 cancelled, unreceipted reservation. A fresh `cancel` using the current
 generation tokens can finish that release. This flag is not an Azure status.
 
+**Transfers (DD-009, command line only).** List and status can return
+operations of kind `transfer`, which move a managed target's writer
+authority to its next epoch. No route accepts one: every submit route
+refuses a transfer request with 422 `operation_request_invalid`. Only
+`vlite-server tenant-deployment transfer` submits one, and only the
+command line works or cancels it, because both act on the target's own
+coordination store. The action route's `cancel` answers 409
+`transfer_cli_only`, and `resume` records its usual no-op. See
+[HA-ACA](HA-ACA.md#transfer-a-managed-targets-writer-dd-009-command-line-only).
+
 **Submission body:** `{"idempotency_key", "request": {"kind": ...},
 "contents": [...]}`, where `contents` holds the exact text of every
 referenced profile. Retry through the **same surface and principal**:
@@ -1759,7 +1769,9 @@ using tokens from the latest status. Results:
   once the change has progressed) and nothing is withdrawn. Withdrawals are
   never pruned; past 1,024 in the control state, cancel answers 409
   `withdrawal_capacity` and writes nothing. An unreserved `create` or
-  `migrate` answers 409 `transition_unavailable`.
+  `migrate` answers 409 `transition_unavailable`. The cancel of a
+  `transfer` answers 409 `transfer_cli_only` before anything is persisted
+  (see transfers below).
 * `rollback` and `release`: 409 `transition_unavailable`. `release` without
   `ack_irreversible: true` answers 422 `irreversible_ack_required` first.
 * Credential delivery (DD-002), for a `create` that holds an uncancelled,

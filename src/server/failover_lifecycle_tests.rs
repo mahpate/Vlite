@@ -1925,9 +1925,10 @@ fn dd009_a_marker_of_another_identity_is_no_managed_evidence() {
 /// it cannot complete `Indeterminate`. The barrier of a missing record is
 /// `MissingProof`, and one it cannot complete or prove `Indeterminate`. The
 /// CAS on a retired version is `Conflict`, which dispatch settles through
-/// reconcile, and so is an unknown outcome that did not land; one that did
-/// land counts. A record other than the exact successor is `Invalid`, which
-/// dispatch does not treat as a race, before any write.
+/// reconcile. An unknown outcome that landed counts; one read back as not
+/// landed while its version is unchanged is `Indeterminate` (review
+/// 69104bc4 F4: it may yet land). A record other than the exact successor
+/// is `Invalid`, which dispatch does not treat as a race, before any write.
 #[test]
 fn dd009_the_production_adapter_maps_each_store_outcome() {
     let lab = Lab::new();
@@ -1989,7 +1990,8 @@ fn dd009_the_production_adapter_maps_each_store_outcome() {
     memory.fault(Op::Put, "authority.json", Fault::Before, 0, 1);
     assert_eq!(
         adapter.compare_exchange(&target, &retired, &good),
-        Err(Error::Conflict)
+        Err(Error::Indeterminate),
+        "not landed, its version unchanged: it may yet land"
     );
     assert_eq!(adapter.authority(&target).unwrap(), retired, "written");
     memory.fault(Op::Put, "authority.json", Fault::After, 0, 1);
