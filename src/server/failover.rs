@@ -1,5 +1,11 @@
 //! Operator-acknowledged failover preparation; no election or automatic retry.
 //! The opt-in automatic supervisor (`auto_failover`) reuses these steps and makes one attempt.
+//!
+//! DD-009 S5 G1: both are shortcuts that a managed DD-009 target never
+//! takes. Each first asks the integrator's [`TargetProfiles`] port and
+//! refuses anything not positively classified legacy before it reads or
+//! writes the target, fences or promotes anything ([`admit_shortcut`]);
+//! the transfer itself needs that admission ([`transfer`]).
 
 use std::{ffi::OsString, io::Read, path::PathBuf};
 
@@ -135,6 +141,7 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
         let (meta, prefix) = sets.coordination();
         run(
             &AuthorityStore::new(meta, prefix),
+            &NoManagedTargets,
             Request {
                 status,
                 observation,
@@ -143,6 +150,12 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
         )
         .map_err(|error| {
             let description = match error {
+                FailoverError::ManagedTarget => {
+                    "this target is a managed DD-009 target; only its lifecycle operation may transfer its authority"
+                }
+                FailoverError::ProfileUnavailable => {
+                    "the target's profile could not be established; nothing was read or changed"
+                }
                 FailoverError::FenceUnconfirmed => "old writer must have zero replicas",
                 FailoverError::AckMismatch => "acknowledgement does not match the exact report",
                 FailoverError::ReportStale => "authority changed since the report",
@@ -168,14 +181,91 @@ pub fn failover_command(args: &[OsString]) -> Result<Value, String> {
     result
 }
 
-fn run(store: &AuthorityStore, request: Request) -> Result<Value, FailoverError> {
+fn run(
+    store: &AuthorityStore,
+    profiles: &dyn TargetProfiles,
+    request: Request,
+) -> Result<Value, FailoverError> {
+    let admitted = admit_shortcut(profiles, store)?;
     let report = build_report(store, request.status.as_ref(), request.observation)?;
     let mut output = json!({"report": report, "text": report.render()});
     if let Some(ack) = request.ack {
-        let result = execute(store, &report, &ack)?;
+        let result = transfer(&admitted, &report, &ack)?;
         output["result"] = json!({"record": result.record, "etag": result.etag});
     }
     Ok(output)
+}
+
+/// DD-009 S5 G1: the profile of one failover target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Profile {
+    /// Not a DD-009 target, including the legacy shared-SMB managed
+    /// profile: the manual and automatic shortcuts apply unchanged.
+    Legacy,
+    /// A DD-009 managed target. Its authority moves only through its
+    /// lifecycle operation (reservation, proofs and the owner-scoped
+    /// transfer grant), never through a shortcut. Only test adapters make
+    /// it until the integrator's classifier lands (CR-S5-1).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Managed,
+}
+
+/// The target's profile could not be established now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProfileUnavailable;
+
+/// DD-009 S5 G1, integrator port: classifies the exact target a shortcut
+/// would transfer, the coordination store and prefix of its authority
+/// record. A shortcut refuses anything not positively classified
+/// [`Profile::Legacy`], an error included, before it touches the target.
+/// Each manual command and each supervisor tick asks once.
+pub(super) trait TargetProfiles {
+    fn profile(&self, target: &AuthorityStore) -> Result<Profile, ProfileUnavailable>;
+}
+
+/// The production classifier until the integrator supplies one (S5 change
+/// request CR-S5-1): every target is [`Profile::Legacy`], the shortcuts'
+/// behaviour before DD-009. That is correct only while no DD-009 managed
+/// target exists; it must be replaced by a positive, fail-closed
+/// classifier before DD-009 creation is enabled. Target guards cannot
+/// classify: a legacy shared-SMB managed tenant holds them too.
+pub(super) struct NoManagedTargets;
+
+impl TargetProfiles for NoManagedTargets {
+    fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+        Ok(Profile::Legacy)
+    }
+}
+
+/// Test adapter: the same answer for every target.
+#[cfg(test)]
+impl TargetProfiles for Result<Profile, ProfileUnavailable> {
+    fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+        *self
+    }
+}
+
+/// DD-009 S5 G1: a target admitted to a shortcut. Only [`admit_shortcut`]
+/// makes one, from a [`Profile::Legacy`] classification, and [`transfer`]
+/// needs one, so no shortcut reaches the authority CAS of a target it did
+/// not classify first. It carries the target it was made for.
+pub(super) struct Admitted<'a> {
+    store: &'a AuthorityStore,
+}
+
+/// DD-009 S5 G1: the first step of every shortcut. Anything but a positive
+/// legacy classification refuses, before the shortcut reads or writes the
+/// target, fences or promotes anything.
+pub(super) fn admit_shortcut<'a>(
+    profiles: &dyn TargetProfiles,
+    store: &'a AuthorityStore,
+) -> Result<Admitted<'a>, FailoverError> {
+    match profiles.profile(store) {
+        Ok(Profile::Legacy) => Ok(Admitted { store }),
+        Ok(Profile::Managed) => Err(FailoverError::ManagedTarget),
+        Err(ProfileUnavailable) => Err(FailoverError::ProfileUnavailable),
+    }
+    .inspect_err(refused)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +382,11 @@ pub(super) enum FailoverError {
     /// design-tenant-provisioning ITEM-007: a managed lifecycle operation
     /// holds the target, or its guard cannot be read or parsed.
     Lifecycle(Refusal),
+    /// DD-009 S5 G1: a managed DD-009 target never takes a shortcut.
+    ManagedTarget,
+    /// DD-009 S5 G1: the target's profile is unknown, which refuses like
+    /// a managed one.
+    ProfileUnavailable,
 }
 
 impl FailoverError {
@@ -306,6 +401,8 @@ impl FailoverError {
             Self::Missing => "failover_authority_missing",
             Self::Invalid => "failover_authority_invalid",
             Self::Lifecycle(refusal) => refusal.code(),
+            Self::ManagedTarget => "failover_managed_target",
+            Self::ProfileUnavailable => "failover_profile_unavailable",
         }
     }
 }
@@ -346,65 +443,87 @@ pub(super) fn build_report(
     status: Option<&ArchiveStatus>,
     observation: Option<WriterObservation>,
 ) -> Result<LossReport, FailoverError> {
-    (|| {
-        let current = store.read()?;
-        current.record.validate()?;
-        let record = current.record;
-        let archived = record.head.or(record.base);
-        let sequence = archived.as_ref().map(|head| head.sequence);
-        let archive_status = status.map(|status| ArchiveCrossCheck {
-            last_checkpoint_sequence: status.last_checkpoint_sequence,
-            last_checkpoint_unix_ms: status.last_checkpoint_unix_ms,
-            failures: status.failures,
-            last_error_code: status.last_error.as_ref().map(|error| error.code.clone()),
-            unpublished_commits: status.last_checkpoint_sequence.zip(sequence).and_then(
-                |(checkpoint, archived)| (checkpoint > archived).then(|| checkpoint - archived),
-            ),
-        });
-        let loss = match (observation, sequence) {
-            (Some(observed), Some(archived))
-                if observed.sequence >= archived
-                    && status
-                        .and_then(|status| status.last_checkpoint_sequence)
-                        .is_none_or(|checkpoint| checkpoint <= observed.sequence) =>
-            {
-                Loss::Known {
-                    commits: observed.sequence - archived,
-                }
-            }
-            _ => Loss::Unknown,
-        };
-        let mut report = LossReport {
-            report_id: String::new(),
-            scope_id: record.scope_id,
-            lineage: record.lineage,
-            epoch: record.epoch,
-            revision: record.revision,
-            phase: record.phase,
-            writer_id_prefix: record
-                .writer_id
-                .map(|writer| writer.chars().take(8).collect()),
-            archived,
-            archived_unix_ms: status.and_then(|status| {
-                sequence
-                    .filter(|sequence| Some(*sequence) == status.last_checkpoint_sequence)
-                    .and(status.last_checkpoint_unix_ms)
-            }),
-            archive_status,
-            observation,
-            loss,
-        };
-        report.report_id = report.digest()?;
-        Ok(report)
-    })()
-    .inspect_err(refused)
+    (|| report_from(&store.read()?, status, observation))().inspect_err(refused)
 }
 
+/// DD-009 S5 G5: the loss report of exactly one validated authority
+/// observation. It reads nothing, so a caller that keeps `current` as the
+/// version its transfer CAS is conditioned on has the report and that
+/// version from the same read. The report carries no ETag: a barrier-only
+/// change (same record, new ETag) leaves it, and its ID, unchanged.
+pub(super) fn report_from(
+    current: &Observed,
+    status: Option<&ArchiveStatus>,
+    observation: Option<WriterObservation>,
+) -> Result<LossReport, FailoverError> {
+    current.record.validate()?;
+    let record = current.record.clone();
+    let archived = record.head.or(record.base);
+    let sequence = archived.as_ref().map(|head| head.sequence);
+    let archive_status = status.map(|status| ArchiveCrossCheck {
+        last_checkpoint_sequence: status.last_checkpoint_sequence,
+        last_checkpoint_unix_ms: status.last_checkpoint_unix_ms,
+        failures: status.failures,
+        last_error_code: status.last_error.as_ref().map(|error| error.code.clone()),
+        unpublished_commits: status.last_checkpoint_sequence.zip(sequence).and_then(
+            |(checkpoint, archived)| (checkpoint > archived).then(|| checkpoint - archived),
+        ),
+    });
+    let loss = match (observation, sequence) {
+        (Some(observed), Some(archived))
+            if observed.sequence >= archived
+                && status
+                    .and_then(|status| status.last_checkpoint_sequence)
+                    .is_none_or(|checkpoint| checkpoint <= observed.sequence) =>
+        {
+            Loss::Known {
+                commits: observed.sequence - archived,
+            }
+        }
+        _ => Loss::Unknown,
+    };
+    let mut report = LossReport {
+        report_id: String::new(),
+        scope_id: record.scope_id,
+        lineage: record.lineage,
+        epoch: record.epoch,
+        revision: record.revision,
+        phase: record.phase,
+        writer_id_prefix: record
+            .writer_id
+            .map(|writer| writer.chars().take(8).collect()),
+        archived,
+        archived_unix_ms: status.and_then(|status| {
+            sequence
+                .filter(|sequence| Some(*sequence) == status.last_checkpoint_sequence)
+                .and(status.last_checkpoint_unix_ms)
+        }),
+        archive_status,
+        observation,
+        loss,
+    };
+    report.report_id = report.digest()?;
+    Ok(report)
+}
+
+/// The pre-DD-009 transfer of a legacy target, for the tests and probes that
+/// predate target profiles: [`NoManagedTargets`] admits it.
+#[cfg(test)]
 pub(super) fn execute(
     store: &AuthorityStore,
     report: &LossReport,
     ack: &FailoverAck,
 ) -> Result<Observed, FailoverError> {
+    transfer(&admit_shortcut(&NoManagedTargets, store)?, report, ack)
+}
+
+/// The acknowledged transfer of an admitted target ([`admit_shortcut`]).
+pub(super) fn transfer(
+    admitted: &Admitted<'_>,
+    report: &LossReport,
+    ack: &FailoverAck,
+) -> Result<Observed, FailoverError> {
+    let store = admitted.store;
     (|| {
         if ack.old_replicas != 0 {
             return Err(FailoverError::FenceUnconfirmed);
@@ -1116,7 +1235,7 @@ mod tests {
             ..ArchiveStatus::default()
         });
         let report = build_report(&store, request.status.as_ref(), request.observation).unwrap();
-        let output = run(&store, request).unwrap();
+        let output = run(&store, &NoManagedTargets, request).unwrap();
         assert_eq!(output["report"]["report_id"], report.report_id);
         assert_eq!(output["text"], report.render());
         assert!(output.get("result").is_none());
@@ -1126,7 +1245,7 @@ mod tests {
     fn failover_run_execute_prepares_recovering_epoch() {
         let (_, store, _, served) = setup();
         let report = build_report(&store, None, Some(observation(15))).unwrap();
-        let output = run(&store, request(Some(ack(&report)))).unwrap();
+        let output = run(&store, &NoManagedTargets, request(Some(ack(&report)))).unwrap();
         assert_eq!(output["report"]["report_id"], report.report_id);
         assert_eq!(output["text"], report.render());
         assert_eq!(output["result"]["record"]["epoch"], served.record.epoch + 1);
@@ -1143,7 +1262,7 @@ mod tests {
         ack.old_replicas = 1;
         assert_no_put(
             &memory,
-            || run(&store, request(Some(ack))),
+            || run(&store, &NoManagedTargets, request(Some(ack))),
             FailoverError::FenceUnconfirmed,
         );
     }
@@ -1156,7 +1275,7 @@ mod tests {
         ack.report_id = "wrong".into();
         assert_no_put(
             &memory,
-            || run(&store, request(Some(ack))),
+            || run(&store, &NoManagedTargets, request(Some(ack))),
             FailoverError::AckMismatch,
         );
     }
@@ -1539,6 +1658,102 @@ mod tests {
             2
         );
     }
+
+    /// DD-009 S5 G5/T5, legacy path: `execute` conditions its CAS on the
+    /// observation it validated against the report, never on a version
+    /// read after its guard check. A barrier landing right after that check
+    /// makes the CAS lose. The barrier changed only the ETag, so the same
+    /// report and acknowledgement still apply: `execute` takes a fresh
+    /// observation, validates it against the report and transfers.
+    #[test]
+    fn failover_transfer_cas_uses_the_observation_it_validated() {
+        let (memory, store, _, served) = setup();
+        let report = build_report(&store, None, None).unwrap();
+        let armed = memory.clone();
+        memory.hook(Op::Get, "lifecycle-guard.json", move || {
+            let barrier = armed.clone();
+            armed.hook_nth(0, move || {
+                AuthorityStore::new(barrier, "test/".into())
+                    .barrier()
+                    .unwrap()
+                    .unwrap();
+            });
+        });
+        assert_eq!(
+            execute(&store, &report, &ack(&report)).unwrap_err(),
+            FailoverError::Conflict
+        );
+        assert!(!memory.disarm_nth(), "the barrier ran");
+        let after = store.read().unwrap();
+        assert_eq!(after.record, served.record, "nothing transferred");
+        assert_ne!(after.etag, served.etag);
+        assert_eq!(build_report(&store, None, None).unwrap(), report);
+        let transferred = execute(&store, &report, &ack(&report)).unwrap();
+        assert_eq!(transferred.record.epoch, served.record.epoch + 1);
+        assert_eq!(transferred.record.base, served.record.head);
+    }
+
+    /// DD-009 S5 G5: `report_from` is the report of one observation. It
+    /// reads nothing, ignores the ETag (a barrier-only change keeps the
+    /// report and its ID) and equals what `build_report` makes from the same
+    /// record.
+    #[test]
+    fn failover_report_from_is_the_report_of_one_observation() {
+        let (memory, store, _, served) = setup();
+        let built = build_report(&store, None, Some(observation(15))).unwrap();
+        memory.fault(Op::Get, KEY, Fault::Refuse, 0, 1);
+        let from = report_from(&served, None, Some(observation(15))).unwrap();
+        assert_eq!(from, built);
+        assert!(store.read().is_err(), "report_from read nothing");
+        let retired = Observed {
+            etag: format!("{}-retired", served.etag),
+            ..served.clone()
+        };
+        assert_eq!(
+            report_from(&retired, None, Some(observation(15))).unwrap(),
+            from
+        );
+        let mut invalid = served;
+        invalid.record.lineage.clear();
+        assert_eq!(
+            report_from(&invalid, None, None).unwrap_err(),
+            FailoverError::Invalid
+        );
+    }
+
+    /// DD-009 S5 G1/T1, manual part: a managed or unclassifiable target
+    /// refuses the manual shortcut, the report and execute verbs alike,
+    /// with a valid acknowledgement and before the command reads or writes
+    /// its store. A legacy target, classified by the same test adapter, is
+    /// the unchanged control.
+    #[test]
+    fn dd009_manual_shortcut_refuses_a_managed_target_before_any_effect() {
+        for (answer, refusal) in [
+            (Ok(Profile::Managed), FailoverError::ManagedTarget),
+            (Err(ProfileUnavailable), FailoverError::ProfileUnavailable),
+        ] {
+            let (memory, store, _, served) = setup();
+            let report = build_report(&store, None, Some(observation(15))).unwrap();
+            for ack in [Some(ack(&report)), None] {
+                memory.hook_nth(0, || {});
+                assert_eq!(run(&store, &answer, request(ack)).unwrap_err(), refusal);
+                assert!(
+                    memory.disarm_nth(),
+                    "{refusal}: the command touched the target"
+                );
+            }
+            assert_eq!(store.read().unwrap(), served, "{refusal}");
+            assert_eq!(admit_shortcut(&answer, &store).err(), Some(refusal));
+        }
+        let legacy: Result<Profile, ProfileUnavailable> = Ok(Profile::Legacy);
+        let (_, store, _, served) = setup();
+        let report = build_report(&store, None, Some(observation(15))).unwrap();
+        let output = run(&store, &legacy, request(None)).unwrap();
+        assert_eq!(output["report"]["report_id"], report.report_id);
+        let output = run(&store, &legacy, request(Some(ack(&report)))).unwrap();
+        assert_eq!(output["result"]["record"]["epoch"], served.record.epoch + 1);
+        assert_eq!(store.read().unwrap().record.phase, Phase::Recovering);
+    }
     #[test]
     fn failover_error_codes_are_stable() {
         for (error, code) in [
@@ -1553,6 +1768,11 @@ mod tests {
             (FailoverError::Unavailable, "failover_authority_unavailable"),
             (FailoverError::Missing, "failover_authority_missing"),
             (FailoverError::Invalid, "failover_authority_invalid"),
+            (FailoverError::ManagedTarget, "failover_managed_target"),
+            (
+                FailoverError::ProfileUnavailable,
+                "failover_profile_unavailable",
+            ),
         ] {
             assert_eq!(error.code(), code);
         }

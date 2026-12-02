@@ -27,7 +27,9 @@
 //! bytes, new ETag, conditioned on the version read) completes. An older CAS
 //! on a pre-barrier ETag then loses with `Conflict`; a CAS that won earlier is
 //! ordered before the newer reservation, whose report reads the post-barrier
-//! authority, and the older driver's reconcile refuses instead of sealing. If
+//! authority, and the older driver's reconcile refuses instead of sealing.
+//! Either way the older T is settled read-only by `history` (DD-009 S5 G4),
+//! which writes nothing and mints no ticket. If
 //! the barrier is missing or unproven, `reserve` refuses and the journal stays
 //! `Accepted`; a retry settles the existing claim on exact bytes and repeats
 //! the barrier.
@@ -44,7 +46,7 @@ use crate::server::{
     authority::{Observed, Phase, Record},
     cloud_backup::{Cond, StoreError},
     failover::{
-        LossReport,
+        self, LossReport,
         api::{
             Acknowledgement, OperationIntent, OperationPhase, Status, TargetBinding,
             TerminalOutcome,
@@ -114,6 +116,15 @@ impl From<Observed> for Snapshot {
     }
 }
 
+impl Snapshot {
+    fn observed(&self) -> Observed {
+        Observed {
+            record: self.record.clone(),
+            etag: self.etag.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Execution {
@@ -143,6 +154,28 @@ impl From<OperationError> for Error {
     fn from(error: OperationError) -> Self {
         Self::Journal(error)
     }
+}
+
+/// DD-009 S5 G4: what one operation's transfer T did, settled read-only.
+/// It is history, never a grant: no variant is or yields a dispatch, start
+/// or admission ticket, and `reconcile` keeps refusing superseded work (F2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferHistory {
+    /// No dispatch was journaled, so this operation never issued T (dispatch
+    /// persists `Reconciling` before its CAS).
+    NotDispatched,
+    /// T landed: the sealed `TransferPrepared` receipt, or this operation's
+    /// exact candidate record under a newer ETag. The candidate's revision
+    /// digests the operation, reservation, expected ETag and report, so no
+    /// other operation writes it.
+    Landed,
+    /// T did not land and never can: the authority is still at E, but the
+    /// version its CAS is conditioned on is retired (by a barrier or any
+    /// other write), and E only rises.
+    Lost,
+    /// The authority has moved past E. T can no longer land, but whether it
+    /// landed before the move is not recorded in the current authority.
+    Overtaken,
 }
 
 // These are typed source results, not deserializable request DTOs. Only the
@@ -201,7 +234,9 @@ trait OfflineAdapter {
         owner: &str,
     ) -> Result<Reservation, Error>;
     fn safety(&mut self, reservation: &Reservation) -> Result<Safety, Error>;
-    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error>;
+    /// One validated read of the exact authority record. The driver builds
+    /// a loss report and the snapshot its transfer CAS is conditioned on
+    /// from a single such read (DD-009 S5 G5), never from two.
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>;
     fn check_guard(&mut self, target: &TargetBinding) -> Result<(), Error>;
     /// Rewrites the exact authority record unchanged under a new ETag,
@@ -602,8 +637,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         }
     }
 
-    /// Every report/prepare/dispatch/reconcile step re-reads the claim. The
-    /// authenticated binding must equal it, at a generation nothing supersedes.
+    /// Every report/acknowledge/prepare/cancel/dispatch/reconcile step
+    /// re-reads the claim (F2, and S5 G3 for acknowledge and cancel). The
+    /// authenticated binding must equal it, at a generation nothing
+    /// supersedes.
     fn check_claim(&self, expected: &Reservation) -> Result<(), Error> {
         self.check_superseded(expected)?;
         let name = reservation_name(&self.journal.prefix, expected)?;
@@ -708,12 +745,23 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             return Err(Error::Indeterminate);
         }
         self.check_safety(current.record.execution.as_ref().ok_or(Error::Invalid)?)?;
-        let (report, authority) = self.adapter.report(&current.record.intent)?;
-        if !report_matches(&report, &authority, &current.record.intent.intent.target)
-            || self
-                .adapter
-                .authority(&current.record.intent.intent.target)?
-                != authority
+        let target = &current.record.intent.intent.target;
+        // Caller-supplied diagnostics are not evidence: no verified
+        // archive-status or writer-observation source exists, so the report
+        // is the authority observation's alone.
+        if current.record.intent.intent.diagnostics.is_some() {
+            return Err(Error::MissingProof);
+        }
+        // DD-009 S5 G5: the report and the expected snapshot come from this
+        // one observation, so the transfer CAS is conditioned on exactly the
+        // version the report describes. The second read only validates: any
+        // change since (a barrier included) refuses, and a retry observes
+        // again.
+        let observed = self.adapter.authority(target)?;
+        let report =
+            failover::report_from(&observed.observed(), None, None).map_err(|_| Error::Invalid)?;
+        if !report_matches(&report, &observed, target)
+            || self.adapter.authority(target)? != observed
         {
             return Err(Error::Stale);
         }
@@ -730,7 +778,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         next.status.text = Some(report.render());
         next.status.acknowledgement = None;
         let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
-        execution.expected = Some(authority);
+        execution.expected = Some(observed);
         execution.report = Some(report);
         execution.candidate = None;
         execution.evidence_digest = None;
@@ -747,6 +795,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         if current.record.status.phase != OperationPhase::ReportReady {
             return Err(Error::Acknowledgement);
         }
+        // DD-009 S5 G3: an acknowledgement is a transition of this
+        // reservation; it is never recorded once the claim stops proving it.
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        self.check_claim(&execution.reservation)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Acknowledged)?;
         next.status.acknowledgement = Some(ack);
@@ -781,6 +833,12 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         ) {
             return Err(Error::Indeterminate);
         }
+        // DD-009 S5 G3: cancelling seals this reservation's journal, so it
+        // re-reads the claim like every other step. A missing, superseded,
+        // corrupt or unreadable claim refuses and the operation stays where
+        // it was (an uncertain claim never releases anything).
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        self.check_claim(&execution.reservation)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Cancelled)?;
         next.status.acknowledgement = None;
@@ -887,6 +945,63 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
         execution.terminal_digest = Some(seal(&next.intent, &next.status, execution)?);
         Ok(self.persist(&current, next)?.record.status)
+    }
+
+    /// DD-009 S5 G4: settles an operation's T as history. It checks no
+    /// claim, owner or proof and writes nothing, so it still answers after a
+    /// newer reservation superseded the operation and F2 stopped `reconcile`
+    /// from answering ("an old operation whose authority CAS won before
+    /// step 3 is ordered before the new reservation and is reconciled, never
+    /// erased"). It returns [`TransferHistory`], never a `Status`.
+    fn history(&mut self, id: &str) -> Result<TransferHistory, Error> {
+        let current = self.load(id)?;
+        let Some(execution) = current.record.execution.as_ref() else {
+            return match current.record.status.phase {
+                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
+                _ => Err(Error::Invalid),
+            };
+        };
+        match current.record.status.phase {
+            OperationPhase::TransferPrepared => return Ok(TransferHistory::Landed),
+            OperationPhase::Reconciling => {}
+            OperationPhase::Reserved
+            | OperationPhase::ReportReady
+            | OperationPhase::Acknowledged
+            | OperationPhase::TransferPending
+            | OperationPhase::Cancelled => return Ok(TransferHistory::NotDispatched),
+            _ => return Err(Error::Invalid),
+        }
+        let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+        let candidate = execution.candidate.as_ref().ok_or(Error::Invalid)?;
+        let observed = self
+            .adapter
+            .authority(&current.record.intent.intent.target)?;
+        let (now, before) = (&observed.record, &expected.record);
+        if now.installation_id != before.installation_id
+            || now.scope_id != before.scope_id
+            || now.lineage != before.lineage
+        {
+            return Err(Error::Binding);
+        }
+        if observed.etag.is_empty() {
+            return Err(Error::Invalid);
+        }
+        if observed.etag == expected.etag {
+            // Not retired: a CAS in flight on this version could still land.
+            return Err(if observed == *expected {
+                Error::Indeterminate
+            } else {
+                Error::Invalid
+            });
+        }
+        if now == candidate {
+            return Ok(TransferHistory::Landed);
+        }
+        match now.epoch.cmp(&before.epoch) {
+            std::cmp::Ordering::Equal => Ok(TransferHistory::Lost),
+            std::cmp::Ordering::Greater => Ok(TransferHistory::Overtaken),
+            std::cmp::Ordering::Less => Err(Error::Invalid),
+        }
     }
 }
 

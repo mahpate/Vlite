@@ -166,18 +166,6 @@ impl OfflineAdapter for RecordingAdapter {
         Ok(safety)
     }
 
-    fn report(&mut self, operation: &OperationIntent) -> Result<(LossReport, Snapshot), Error> {
-        self.check_target(&operation.intent.target)?;
-        // The real CLI report builder supplies loss semantics and rendering.
-        // This fixture does not accept caller diagnostic/fence claims.
-        if operation.intent.diagnostics.is_some() {
-            return Err(Error::MissingProof);
-        }
-        let report =
-            failover::build_report(&self.store(), None, None).map_err(|_| Error::Indeterminate)?;
-        Ok((report, self.authority(&operation.intent.target)?))
-    }
-
     fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
         self.check_target(target)?;
         self.store()
@@ -1441,4 +1429,527 @@ fn phase_two_reconciling_checks_the_claim_before_reading_authority() {
             assert_eq!(world.count(), 1);
         }
     }
+}
+
+/// A phase the S5 tests drive a fresh world to before acting on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Reserved,
+    ReportReady,
+    Acknowledged,
+    TransferPending,
+    Reconciling,
+    TransferPrepared,
+}
+
+impl World {
+    /// Drives this world to `at` and returns the status there.
+    fn at(&self, at: At) -> Status {
+        match at {
+            At::Reserved => self.driver().reserve(&self.accepted, OWNER).unwrap(),
+            At::ReportReady => self.ready(),
+            At::Acknowledged => {
+                let ready = self.ready();
+                self.driver()
+                    .acknowledge(self.id(), OWNER, acknowledgement(&ready))
+                    .unwrap()
+            }
+            At::TransferPending => self.pending(),
+            At::Reconciling => {
+                self.pending();
+                self.memory
+                    .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+                assert_eq!(
+                    self.driver().dispatch(self.id(), OWNER, 5),
+                    Err(Error::Indeterminate)
+                );
+                self.status()
+            }
+            At::TransferPrepared => {
+                self.pending();
+                self.driver().dispatch(self.id(), OWNER, 5).unwrap()
+            }
+        }
+    }
+}
+
+type ClaimTamper = fn(&World);
+
+/// Each way the reservation claim can stop proving the reservation, and the
+/// refusal `check_claim` gives for it.
+fn claim_tampers() -> [(&'static str, ClaimTamper, Error); 7] {
+    [
+        (
+            "removed",
+            |w| w.memory.remove(&claim_name(w, 8)),
+            Error::MissingProof,
+        ),
+        (
+            "superseded",
+            |w| {
+                let mut successor = w.adapter().reservation;
+                successor.generation = 9;
+                successor.owner = "attempt-b".into();
+                w.memory
+                    .set_raw(&claim_name(w, 9), &claim_bytes(&successor));
+            },
+            Error::Stale,
+        ),
+        (
+            "corrupt",
+            |w| w.memory.set_raw(&claim_name(w, 8), b"{}"),
+            Error::Invalid,
+        ),
+        (
+            "list unknown",
+            |w| {
+                w.memory
+                    .fault(Op::List, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            "list refused",
+            |w| {
+                w.memory
+                    .fault(Op::List, "failover-reservations", Fault::Refuse, 0, 1)
+            },
+            Error::Journal(OperationError::Unavailable),
+        ),
+        (
+            "get unknown",
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            "get refused",
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Refuse, 0, 1)
+            },
+            Error::Journal(OperationError::Unavailable),
+        ),
+    ]
+}
+
+/// DD-009 S5 G3/T4: every acting transition re-reads the exact reservation
+/// claim before it writes anything, not only report, prepare, dispatch and
+/// reconcile (F2). Acknowledgement and cancellation are journal transitions
+/// of the reservation too: with the claim absent, superseded, corrupt or
+/// unreadable each one refuses with the journal, the authority and the
+/// dispatch count unchanged. An unknown read refuses like the rest, so an
+/// uncertain claim keeps the operation (and its slot) where it was.
+#[test]
+fn phase_two_every_acting_transition_rechecks_the_reservation_claim() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Report,
+        Acknowledge,
+        Prepare,
+        Cancel,
+        Dispatch,
+        Reconcile,
+    }
+    let cases = [
+        (At::Reserved, Step::Report),
+        (At::Reserved, Step::Cancel),
+        (At::ReportReady, Step::Report),
+        (At::ReportReady, Step::Acknowledge),
+        (At::ReportReady, Step::Cancel),
+        (At::Acknowledged, Step::Report),
+        (At::Acknowledged, Step::Prepare),
+        (At::Acknowledged, Step::Cancel),
+        (At::TransferPending, Step::Report),
+        (At::TransferPending, Step::Dispatch),
+        (At::TransferPending, Step::Cancel),
+        (At::Reconciling, Step::Reconcile),
+        (At::TransferPrepared, Step::Reconcile),
+    ];
+    let mut admitted = Vec::new();
+    for (at, step) in cases {
+        for (tamper_name, tamper, error) in claim_tampers() {
+            let world = World::new();
+            let status = world.at(at);
+            let name = world.journal.object_name(world.id()).unwrap();
+            let journal = world.memory.raw(&name).unwrap();
+            let authority = world.memory.raw("authority/authority.json").unwrap();
+            let count = world.count();
+            tamper(&world);
+            let generation = status.operation_generation.0;
+            let mut driver = world.driver();
+            let result = match step {
+                Step::Report => driver.publish_report(world.id(), OWNER, generation),
+                Step::Acknowledge => {
+                    driver.acknowledge(world.id(), OWNER, acknowledgement(&status))
+                }
+                Step::Prepare => driver.prepare(world.id(), OWNER, generation),
+                Step::Cancel => driver.cancel(world.id(), OWNER, generation),
+                Step::Dispatch => driver.dispatch(world.id(), OWNER, generation),
+                Step::Reconcile => driver.reconcile(world.id(), OWNER),
+            };
+            if result != Err(error)
+                || world.memory.raw(&name).unwrap() != journal
+                || world.memory.raw("authority/authority.json").unwrap() != authority
+                || world.count() != count
+            {
+                let result = result.map(|status| status.phase);
+                admitted.push(format!("{at:?} {step:?} {tamper_name}: {result:?}"));
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "not refused by the claim re-read: {admitted:#?}"
+    );
+}
+
+/// Runs `change` once, just before the second authority read of the next
+/// driver step: for `publish_report`, between the observation its report is
+/// built from and its validation read.
+fn before_second_authority_read(world: &World, change: impl FnOnce() + Send + 'static) {
+    let memory = world.memory.clone();
+    world
+        .memory
+        .hook(Op::Get, "authority/authority.json", move || {
+            memory.hook(Op::Get, "authority/authority.json", change);
+        });
+}
+
+type AuthorityChange = fn(&Arc<Memory>);
+
+/// Authority changes that land between two reads: a barrier (same record,
+/// new ETag), a head advance, and a rival transfer to the next epoch.
+fn authority_changes() -> [(&'static str, AuthorityChange); 3] {
+    [
+        ("barrier", |memory| {
+            AuthorityStore::new(memory.clone(), "authority/".into())
+                .barrier()
+                .unwrap()
+                .unwrap();
+        }),
+        ("head advance", |memory| {
+            let store = AuthorityStore::new(memory.clone(), "authority/".into());
+            let mut moved = store.read().unwrap().record;
+            moved.head.as_mut().unwrap().sequence += 1;
+            memory.set_raw(
+                "authority/authority.json",
+                &serde_json::to_vec(&moved).unwrap(),
+            );
+        }),
+        ("rival transfer", |memory| {
+            let store = AuthorityStore::new(memory.clone(), "authority/".into());
+            let current = store.read().unwrap();
+            store
+                .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                .unwrap();
+        }),
+    ]
+}
+
+/// DD-009 S5 G5/T5: the loss report and the expected snapshot the transfer
+/// CAS is later conditioned on come from one authority observation. A
+/// change landing between that observation and the validation read
+/// (barrier only, head advance or rival transfer) refuses `Stale` with the
+/// journal unchanged; a retry observes once more and both its report and
+/// its snapshot are that observation. A barrier-only change keeps the
+/// report's content and ID: the report has no ETag.
+#[test]
+fn phase_two_report_and_expected_snapshot_come_from_one_observation() {
+    let mut failures = Vec::new();
+    for (name, change) in authority_changes() {
+        let world = World::new();
+        world.driver().reserve(&world.accepted, OWNER).unwrap();
+        let before = failover::build_report(&world.adapter().store(), None, None).unwrap();
+        let journal_name = world.journal.object_name(world.id()).unwrap();
+        let journal = world.memory.raw(&journal_name).unwrap();
+        let memory = world.memory.clone();
+        before_second_authority_read(&world, move || change(&memory));
+        let first = world.driver().publish_report(world.id(), OWNER, 2);
+        if first != Err(Error::Stale) || world.memory.raw(&journal_name).unwrap() != journal {
+            failures.push(format!("{name}: {:?}", first.map(|status| status.phase)));
+            continue;
+        }
+        let ready = world.driver().publish_report(world.id(), OWNER, 2).unwrap();
+        let current = world.adapter().store().read().unwrap();
+        let execution = world
+            .driver()
+            .load(world.id())
+            .unwrap()
+            .record
+            .execution
+            .unwrap();
+        let report = failover::build_report(&world.adapter().store(), None, None).unwrap();
+        assert_eq!(ready.phase, OperationPhase::ReportReady, "{name}");
+        assert_eq!(execution.expected, Some(current.into()), "{name}");
+        assert_eq!(execution.report, Some(report.clone()), "{name}");
+        if name == "barrier" {
+            assert_eq!(report, before, "a barrier leaves the report unchanged");
+        }
+        assert_eq!(world.count(), 0, "{name}");
+    }
+    assert!(
+        failures.is_empty(),
+        "split report/snapshot observations admitted: {failures:#?}"
+    );
+}
+
+/// DD-009 S5 G5/T5: dispatch's CAS is conditioned on the retained expected
+/// snapshot, never on a version read after its last check. A barrier that
+/// lands right after dispatch's last validation read retires that version:
+/// the CAS loses, nothing transfers and the journal stays `Reconciling`.
+#[test]
+fn phase_two_transfer_cas_is_conditioned_on_the_retained_snapshot() {
+    let world = World::new();
+    world.pending();
+    let memory = world.memory.clone();
+    // Dispatch reads the authority before persisting its ticket and again
+    // after; the barrier runs just after that second read.
+    world
+        .memory
+        .hook(Op::Get, "authority/authority.json", move || {
+            let second = memory.clone();
+            memory.hook(Op::Get, "authority/authority.json", move || {
+                let barrier = second.clone();
+                second.hook_nth(0, move || {
+                    AuthorityStore::new(barrier, "authority/".into())
+                        .barrier()
+                        .unwrap()
+                        .unwrap();
+                });
+            });
+        });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Conflict)
+    );
+    assert!(!world.memory.disarm_nth(), "the barrier ran");
+    assert_eq!(world.count(), 1);
+    let status = world.status();
+    assert_eq!(status.phase, OperationPhase::Reconciling);
+    assert!(status.terminal.is_none());
+    assert_eq!(
+        world.adapter().store().read().unwrap().record,
+        world.initial
+    );
+}
+
+/// The report is the authority observation's alone: caller-supplied
+/// diagnostics in the intent are not verified evidence, so a report for
+/// such an intent is refused before anything is observed or written.
+#[test]
+fn phase_two_caller_diagnostics_never_enter_the_report() {
+    let world = World::new();
+    let mut intent = world.accepted.intent.intent.clone();
+    intent.diagnostics = Some(failover::api::Diagnostics {
+        provenance: "operator-supplied".into(),
+        content_digest: "a".repeat(64),
+        observation: None,
+        archive_status: None,
+    });
+    let accepted = world.journal.accept("operator", "key-d", &intent).unwrap();
+    let id = accepted.intent.operation_id.clone();
+    let driver = || {
+        let mut driver = world.driver();
+        driver.adapter.reservation.operation_id = id.clone();
+        driver
+    };
+    driver().reserve(&accepted, OWNER).unwrap();
+    let name = world.journal.object_name(&id).unwrap();
+    let journal = world.memory.raw(&name).unwrap();
+    assert_eq!(
+        driver().publish_report(&id, OWNER, 2),
+        Err(Error::MissingProof)
+    );
+    assert_eq!(world.memory.raw(&name).unwrap(), journal);
+}
+
+/// A successor failover of the same target one lifecycle generation later:
+/// reservation generation 9, owner `attempt-b`.
+fn successor(world: &World) -> (AcceptedOperation, RecordingAdapter) {
+    let mut intent = world.accepted.intent.intent.clone();
+    intent.target.lifecycle_generation = 8u64.into();
+    let accepted = world.journal.accept("operator", "key-b", &intent).unwrap();
+    let mut adapter = world.adapter();
+    adapter.target = intent.target.clone();
+    adapter.reservation = Reservation {
+        operation_id: accepted.intent.operation_id.clone(),
+        owner: "attempt-b".into(),
+        tenant: "tenant-a".into(),
+        generation: 9,
+        target: intent.target,
+    };
+    (accepted, adapter)
+}
+
+/// Every object in the store with its version, to prove a read wrote
+/// nothing: a barrier rewrites the same bytes and changes only the version.
+fn objects(world: &World) -> Vec<(String, Vec<u8>, String)> {
+    let names = world.memory.names();
+    names
+        .into_iter()
+        .map(|name| {
+            let blob = world.memory.get(&name, u64::MAX).unwrap();
+            (name, blob.bytes, blob.etag)
+        })
+        .collect()
+}
+
+/// The old operation is superseded: its history settles read-only and the
+/// current-permission path keeps refusing. Neither writes anything or
+/// issues another CAS.
+fn settled_as_history(world: &World, history: Result<TransferHistory, Error>) {
+    let before = objects(world);
+    let dispatches = world.count();
+    assert_eq!(world.driver().history(world.id()), history);
+    assert_eq!(
+        world.driver().reconcile(world.id(), OWNER),
+        Err(Error::Stale)
+    );
+    assert_eq!(objects(world), before, "history or reconcile wrote");
+    assert_eq!(world.count(), dispatches, "history or reconcile dispatched");
+}
+
+/// DD-009 S5 G4/T7: a newer reservation's barrier orders an old transfer T
+/// on one side or the other, and the old operation's T is settled as
+/// history either way: never erased, sealed, dispatched again or returned
+/// as a current grant (`reconcile` stays `Stale`, F2). The newer report
+/// reads whatever the authority is after the barrier.
+#[test]
+fn phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer() {
+    // Side 1: the newer claim and barrier land after the old dispatch's
+    // checks, just before its CAS, which then loses.
+    let world = World::new();
+    world.pending();
+    let (newer, adapter) = successor(&world);
+    let memory = world.memory.clone();
+    let accepted = newer.clone();
+    world
+        .memory
+        .hook(Op::Put, "authority/authority.json", move || {
+            let journal = OperationJournal::new(memory, "control/").unwrap();
+            Driver::recording(&journal, adapter)
+                .reserve(&accepted, "attempt-b")
+                .unwrap();
+        });
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Stale)
+    );
+    assert_eq!(world.count(), 1);
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+    settled_as_history(&world, Ok(TransferHistory::Lost));
+    assert_eq!(
+        world.adapter().store().read().unwrap().record,
+        world.initial
+    );
+
+    // Side 2: the old CAS lands first, then the newer reservation. Sealed
+    // and unsealed (the old reconcile lost its exclusion proof) alike.
+    for sealed in [true, false] {
+        let world = World::new();
+        world.pending();
+        let mut old = world.adapter();
+        if !sealed {
+            old.lose_proof_at = Some(3);
+        }
+        let dispatched = Driver::recording(&world.journal, old).dispatch(world.id(), OWNER, 5);
+        assert_eq!(
+            dispatched.map(|status| status.phase),
+            if sealed {
+                Ok(OperationPhase::TransferPrepared)
+            } else {
+                Err(Error::MissingProof)
+            }
+        );
+        let retained = world.driver().load(world.id()).unwrap().record;
+        let candidate = retained.execution.unwrap().candidate.unwrap();
+        assert_eq!(world.adapter().store().read().unwrap().record, candidate);
+        let (newer, adapter) = successor(&world);
+        let mut driver = Driver::recording(&world.journal, adapter);
+        driver.reserve(&newer, "attempt-b").unwrap();
+        driver
+            .publish_report(&newer.intent.operation_id, "attempt-b", 2)
+            .unwrap();
+        settled_as_history(&world, Ok(TransferHistory::Landed));
+        // The newer report reads E+1 with the old head frozen as its base;
+        // nothing was rolled back.
+        let execution = driver
+            .load(&newer.intent.operation_id)
+            .unwrap()
+            .record
+            .execution
+            .unwrap();
+        let expected = execution.expected.unwrap();
+        assert_eq!(expected.record, candidate, "sealed: {sealed}");
+        let report = execution.report.unwrap();
+        assert_eq!(report.epoch, world.initial.epoch + 1);
+        assert_eq!(report.phase, Phase::Recovering);
+        assert_eq!(report.archived, world.initial.head);
+        assert_eq!(world.count(), 1);
+    }
+}
+
+/// DD-009 S5 G4: the other histories. An operation that never dispatched
+/// (still `TransferPending`, or cancelled) settles `NotDispatched`. An
+/// uncertain CAS whose version is not yet retired stays `Indeterminate`
+/// until a barrier makes it `Lost`. A landed T that the authority then moved
+/// past is `Overtaken`, never `Landed` or `Lost`.
+#[test]
+fn phase_two_history_never_guesses_an_old_transfer() {
+    let supersede = |world: &World| {
+        let (newer, adapter) = successor(world);
+        Driver::recording(&world.journal, adapter)
+            .reserve(&newer, "attempt-b")
+            .unwrap();
+    };
+    for cancelled in [false, true] {
+        let world = World::new();
+        let pending = world.pending();
+        if cancelled {
+            world
+                .driver()
+                .cancel(world.id(), OWNER, pending.operation_generation.0)
+                .unwrap();
+        }
+        supersede(&world);
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().history(world.id()),
+            Ok(TransferHistory::NotDispatched)
+        );
+        assert_eq!(objects(&world), before);
+        assert_eq!(world.count(), 0);
+    }
+
+    let world = World::new();
+    world.pending();
+    world
+        .memory
+        .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_eq!(
+        world.driver().dispatch(world.id(), OWNER, 5),
+        Err(Error::Indeterminate)
+    );
+    assert_eq!(
+        world.driver().history(world.id()),
+        Err(Error::Indeterminate)
+    );
+    supersede(&world);
+    settled_as_history(&world, Ok(TransferHistory::Lost));
+
+    let world = World::new();
+    world.pending();
+    let mut old = world.adapter();
+    old.lose_proof_at = Some(3);
+    Driver::recording(&world.journal, old)
+        .dispatch(world.id(), OWNER, 5)
+        .unwrap_err();
+    supersede(&world);
+    let store = world.adapter().store();
+    let landed = store.read().unwrap();
+    store.claim(&landed, NOW).unwrap();
+    settled_as_history(&world, Ok(TransferHistory::Overtaken));
 }
