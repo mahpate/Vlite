@@ -1442,3 +1442,178 @@ fn phase_two_reconciling_checks_the_claim_before_reading_authority() {
         }
     }
 }
+
+/// A phase the S5 tests drive a fresh world to before acting on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Reserved,
+    ReportReady,
+    Acknowledged,
+    TransferPending,
+    Reconciling,
+    TransferPrepared,
+}
+
+impl World {
+    /// Drives this world to `at` and returns the status there.
+    fn at(&self, at: At) -> Status {
+        match at {
+            At::Reserved => self.driver().reserve(&self.accepted, OWNER).unwrap(),
+            At::ReportReady => self.ready(),
+            At::Acknowledged => {
+                let ready = self.ready();
+                self.driver()
+                    .acknowledge(self.id(), OWNER, acknowledgement(&ready))
+                    .unwrap()
+            }
+            At::TransferPending => self.pending(),
+            At::Reconciling => {
+                self.pending();
+                self.memory
+                    .fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+                assert_eq!(
+                    self.driver().dispatch(self.id(), OWNER, 5),
+                    Err(Error::Indeterminate)
+                );
+                self.status()
+            }
+            At::TransferPrepared => {
+                self.pending();
+                self.driver().dispatch(self.id(), OWNER, 5).unwrap()
+            }
+        }
+    }
+}
+
+type ClaimTamper = fn(&World);
+
+/// Each way the reservation claim can stop proving the reservation, and the
+/// refusal `check_claim` gives for it.
+fn claim_tampers() -> [(&'static str, ClaimTamper, Error); 7] {
+    [
+        (
+            "removed",
+            |w| w.memory.remove(&claim_name(w, 8)),
+            Error::MissingProof,
+        ),
+        (
+            "superseded",
+            |w| {
+                let mut successor = w.adapter().reservation;
+                successor.generation = 9;
+                successor.owner = "attempt-b".into();
+                w.memory
+                    .set_raw(&claim_name(w, 9), &claim_bytes(&successor));
+            },
+            Error::Stale,
+        ),
+        (
+            "corrupt",
+            |w| w.memory.set_raw(&claim_name(w, 8), b"{}"),
+            Error::Invalid,
+        ),
+        (
+            "list unknown",
+            |w| {
+                w.memory
+                    .fault(Op::List, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            "list refused",
+            |w| {
+                w.memory
+                    .fault(Op::List, "failover-reservations", Fault::Refuse, 0, 1)
+            },
+            Error::Journal(OperationError::Unavailable),
+        ),
+        (
+            "get unknown",
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Before, 0, 1)
+            },
+            Error::Indeterminate,
+        ),
+        (
+            "get refused",
+            |w| {
+                w.memory
+                    .fault(Op::Get, "failover-reservations", Fault::Refuse, 0, 1)
+            },
+            Error::Journal(OperationError::Unavailable),
+        ),
+    ]
+}
+
+/// DD-009 S5 G3/T4: every acting transition re-reads the exact reservation
+/// claim before it writes anything, not only report, prepare, dispatch and
+/// reconcile (F2). Acknowledgement and cancellation are journal transitions
+/// of the reservation too: with the claim absent, superseded, corrupt or
+/// unreadable each one refuses with the journal, the authority and the
+/// dispatch count unchanged. An unknown read refuses like the rest, so an
+/// uncertain claim keeps the operation (and its slot) where it was.
+#[test]
+fn phase_two_every_acting_transition_rechecks_the_reservation_claim() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Report,
+        Acknowledge,
+        Prepare,
+        Cancel,
+        Dispatch,
+        Reconcile,
+    }
+    let cases = [
+        (At::Reserved, Step::Report),
+        (At::Reserved, Step::Cancel),
+        (At::ReportReady, Step::Report),
+        (At::ReportReady, Step::Acknowledge),
+        (At::ReportReady, Step::Cancel),
+        (At::Acknowledged, Step::Report),
+        (At::Acknowledged, Step::Prepare),
+        (At::Acknowledged, Step::Cancel),
+        (At::TransferPending, Step::Report),
+        (At::TransferPending, Step::Dispatch),
+        (At::TransferPending, Step::Cancel),
+        (At::Reconciling, Step::Reconcile),
+        (At::TransferPrepared, Step::Reconcile),
+    ];
+    let mut admitted = Vec::new();
+    for (at, step) in cases {
+        for (tamper_name, tamper, error) in claim_tampers() {
+            let world = World::new();
+            let status = world.at(at);
+            let name = world.journal.object_name(world.id()).unwrap();
+            let journal = world.memory.raw(&name).unwrap();
+            let authority = world.memory.raw("authority/authority.json").unwrap();
+            let count = world.count();
+            tamper(&world);
+            let generation = status.operation_generation.0;
+            let mut driver = world.driver();
+            let result = match step {
+                Step::Report => driver.publish_report(world.id(), OWNER, generation),
+                Step::Acknowledge => {
+                    driver.acknowledge(world.id(), OWNER, acknowledgement(&status))
+                }
+                Step::Prepare => driver.prepare(world.id(), OWNER, generation),
+                Step::Cancel => driver.cancel(world.id(), OWNER, generation),
+                Step::Dispatch => driver.dispatch(world.id(), OWNER, generation),
+                Step::Reconcile => driver.reconcile(world.id(), OWNER),
+            };
+            if result != Err(error)
+                || world.memory.raw(&name).unwrap() != journal
+                || world.memory.raw("authority/authority.json").unwrap() != authority
+                || world.count() != count
+            {
+                let result = result.map(|status| status.phase);
+                admitted.push(format!("{at:?} {step:?} {tamper_name}: {result:?}"));
+            }
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "not refused by the claim re-read: {admitted:#?}"
+    );
+}

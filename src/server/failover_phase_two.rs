@@ -602,8 +602,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         }
     }
 
-    /// Every report/prepare/dispatch/reconcile step re-reads the claim. The
-    /// authenticated binding must equal it, at a generation nothing supersedes.
+    /// Every report/acknowledge/prepare/cancel/dispatch/reconcile step
+    /// re-reads the claim (F2, and S5 G3 for acknowledge and cancel). The
+    /// authenticated binding must equal it, at a generation nothing
+    /// supersedes.
     fn check_claim(&self, expected: &Reservation) -> Result<(), Error> {
         self.check_superseded(expected)?;
         let name = reservation_name(&self.journal.prefix, expected)?;
@@ -747,6 +749,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         if current.record.status.phase != OperationPhase::ReportReady {
             return Err(Error::Acknowledgement);
         }
+        // DD-009 S5 G3: an acknowledgement is a transition of this
+        // reservation; it is never recorded once the claim stops proving it.
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        self.check_claim(&execution.reservation)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Acknowledged)?;
         next.status.acknowledgement = Some(ack);
@@ -781,6 +787,12 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         ) {
             return Err(Error::Indeterminate);
         }
+        // DD-009 S5 G3: cancelling seals this reservation's journal, so it
+        // re-reads the claim like every other step. A missing, superseded,
+        // corrupt or unreadable claim refuses and the operation stays where
+        // it was (an uncertain claim never releases anything).
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
+        self.check_claim(&execution.reservation)?;
         let mut next = current.record.clone();
         Self::advance(&mut next, OperationPhase::Cancelled)?;
         next.status.acknowledgement = None;
