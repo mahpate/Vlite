@@ -847,12 +847,25 @@ impl Control {
     }
 
     fn fail(&self) {
-        self.shared
-            .state
-            .lock()
-            .expect("control state poisoned")
-            .failed = true;
+        let armed = {
+            let mut state = self.shared.state.lock().expect("control state poisoned");
+            if state.failed {
+                return;
+            }
+            state.failed = true;
+            std::mem::take(&mut state.armed)
+        };
         self.shared.changed.notify_all();
+        let count = armed.len();
+        for (barrier, site) in armed {
+            disarm(&self.shared.config.run, barrier, &site);
+        }
+        self.shared.journal(
+            "owned_barriers_disarmed",
+            None,
+            Value::Null,
+            json!({"count":count}),
+        );
     }
 
     pub(in crate::server) fn wait_go(&self, timeout: Duration) -> Result<(), Error> {

@@ -403,6 +403,131 @@ fn archive_signal_is_consumed_once_and_task_parking_only_delays() {
 }
 
 #[test]
+fn failure_disarms_owned_barriers_once_without_drop_and_preserves_foreign_run() {
+    if std::env::var_os("VLITE_CONTROL_FAILURE_TEST_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::writer_authority::barrier::control_tests::failure_disarms_owned_barriers_once_without_drop_and_preserves_foreign_run", "--nocapture"])
+            .env("VLITE_CONTROL_FAILURE_TEST_CHILD", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let events: Vec<Value> = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["schema"] == "vlite.ha-control/1")
+            .collect();
+        let disarmed: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "owned_barriers_disarmed")
+            .collect();
+        assert_eq!(disarmed.len(), 1, "{stderr}");
+        assert_eq!(disarmed[0]["run"], "hook-tests");
+        assert_eq!(disarmed[0]["detail"], json!({"count":1}));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["event"] == "park_point_completed" && event["detail"]["ok"] == false
+                })
+                .count(),
+            2,
+            "{stderr}"
+        );
+        return;
+    }
+
+    let control = Arc::new(
+        Control::bind(Config {
+            run: "hook-tests".into(),
+            token: [0xab; 32],
+            timeout: Duration::from_millis(250),
+        })
+        .unwrap(),
+    );
+    let site = Site {
+        tenant: "scope".into(),
+        attempt: new_attempt_nonce().unwrap(),
+        epoch: 1,
+        request: None,
+    };
+    request(&control, json!({"op":"go"})).unwrap();
+    std::thread::scope(|scope| {
+        let announced = scope.spawn(|| control.announce_attempt(&site));
+        request(&control, json!({"op":"wait-attempt","timeout_ms":250})).unwrap();
+        request(&control, json!({"op":"continue","site":wire(&site)})).unwrap();
+        announced.join().unwrap().unwrap();
+    });
+    let barrier = Barrier::BeforeBackupStateWrite;
+    request(
+        &control,
+        json!({"op":"arm","site":wire(&site),"barrier":barrier.name(),"occurrence":1}),
+    )
+    .unwrap();
+    let foreign_barrier = Barrier::BeforeLocalFlush;
+    super::arm("foreign-run", foreign_barrier, site.clone(), 1).unwrap();
+    let spawn_writer = |barrier| {
+        let (tx, rx) = mpsc::channel();
+        let site = site.clone();
+        let writer = std::thread::spawn(move || {
+            reach(barrier, &site);
+            tx.send(()).unwrap();
+        });
+        (writer, rx)
+    };
+    let (writer, resumed) = spawn_writer(barrier);
+    let (foreign_writer, foreign_resumed) = spawn_writer(foreign_barrier);
+    request(
+        &control,
+        json!({"op":"wait-arrival","site":wire(&site),"barrier":barrier.name(),"timeout_ms":250}),
+    )
+    .unwrap();
+    super::wait_arrival("foreign-run", foreign_barrier, &site, WAIT).unwrap();
+    request(&control, json!({"op":"park","task":"monitor"})).unwrap();
+    let failure = control.park_point(Task::Monitor).unwrap_err();
+    assert!(failure.to_string().starts_with("timeout:"), "{failure}");
+    let returned = resumed.recv_timeout(WAIT);
+    // Clean up even on RED, without relying on Control::drop to wake the writer.
+    super::disarm("hook-tests", barrier, &site);
+    writer.join().unwrap();
+    if returned.is_err() {
+        super::disarm("foreign-run", foreign_barrier, &site);
+        foreign_writer.join().unwrap();
+        panic!("failed control left its writer parked");
+    }
+    assert!(foreign_resumed.try_recv().is_err());
+
+    // A second failure must not disarm an entry the control no longer owns.
+    super::arm("hook-tests", barrier, site.clone(), 1).unwrap();
+    let (writer, resumed) = spawn_writer(barrier);
+    super::wait_arrival("hook-tests", barrier, &site, WAIT).unwrap();
+    assert!(control.park_point(Task::Monitor).is_err());
+    let still_parked = resumed.try_recv().is_err();
+    let refusals: Vec<_> = [
+        json!({"op":"arm","site":wire(&site),"barrier":barrier.name(),"occurrence":1}),
+        json!({"op":"release","site":wire(&site),"barrier":barrier.name(),"timeout_ms":250}),
+        json!({"op":"disarm","site":wire(&site),"barrier":barrier.name()}),
+    ]
+    .into_iter()
+    .map(|command| request(&control, command))
+    .collect();
+    let foreign_still_parked = foreign_resumed.try_recv().is_err();
+    let owned_removed = super::disarm("hook-tests", barrier, &site);
+    let foreign_removed = super::disarm("foreign-run", foreign_barrier, &site);
+    writer.join().unwrap();
+    foreign_writer.join().unwrap();
+    assert!(still_parked, "a second failure disarmed another entry");
+    for refusal in refusals {
+        let error = refusal.unwrap_err();
+        assert!(error.starts_with("ERR not_started "), "{error}");
+    }
+    assert!(owned_removed);
+    assert!(foreign_still_parked && foreign_removed);
+    assert_eq!(Arc::strong_count(&control), 1);
+    drop(control);
+}
+
+#[test]
 fn parking_timeout_fails_closed_and_drop_disarms_owned_barriers() {
     let control = Control::bind(Config {
         run: "hook-tests".into(),
