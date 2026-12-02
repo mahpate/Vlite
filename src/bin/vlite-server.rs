@@ -1073,12 +1073,14 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         Some(target) => {
             let key = config.authority_shared_key_file.take();
             let policy = config.archive_policy_file.clone();
+            let memory_bindings = config.memory_bindings_file.is_some();
             Some(
                 tokio::task::spawn_blocking(move || {
                     let mut authority = WriterAuthority::connect(&target, key.as_deref())?;
                     if let Some(policy) = policy {
                         authority.validate_archive_policy(&policy)?;
                     }
+                    authority.set_memory_bindings(memory_bindings);
                     Ok::<_, String>(authority)
                 })
                 .await

@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::super::{
-    Service,
+    ApiError, Service,
     authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::Policy,
-    cloud_backup::{MAX_DATABASE_BYTES, Target, create_private_subdir, hash_file},
+    cloud_backup::{
+        Cond, MAX_DATABASE_BYTES, ObjectStore, StoreError, Target, create_private_subdir, hash_file,
+    },
     cloud_recovery::{rename_no_replace, sync_directory},
     tenant_provisioning::guard::Guards,
     writer_fence::{
@@ -43,6 +45,16 @@ mod tests;
 /// a configuration error never registers an attempt.
 const NEEDS_POLICY: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs an archive policy file";
 const NEEDS_BUDGET: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs disposable_writer.max_unarchived_commits and max_unarchived_bytes";
+
+/// Decision 27: DD-009 v1 tenants are not memory tenants. A bindings file is
+/// installed only after the claim and the bind, so the claim could not bind
+/// its generation (decision 26 I-4); it is refused at the precheck.
+fn memory_bindings_unsupported() -> String {
+    base_refusal(
+        "writer_memory_bindings_unsupported",
+        "a DD-009 disposable writer serves no memory bindings; remove --memory-bindings-file and VLITE_MEMORY_BINDINGS_FILE",
+    )
+}
 
 fn now() -> u64 {
     super::super::admin::now_ms() as u64
@@ -74,13 +86,15 @@ impl Drop for PreparedImage {
 
 impl WriterAuthority {
     /// Section 9 for `--writer-profile disposable-v1`, before the database
-    /// is opened, in decision 24's order: validates `root` (creating it if
-    /// absent), reads the authority once and refuses a record this writer
-    /// cannot claim, plans the exact-base restore from metadata and refuses
-    /// it unless the measured free space at the root covers it, and only
-    /// then registers a fresh attempt (intent, then directory) and restores
-    /// the exact base into it. Returns the restore report. One shot: a
-    /// second call, or one after [`Self::prepare_database`], is refused.
+    /// is opened, in decision 24's order: refuses a missing policy or budget
+    /// (CR-S3-1) and a memory-bindings file (decision 27), validates `root`
+    /// (creating it if absent), reads the authority once and refuses a
+    /// record this writer cannot claim, plans the exact-base restore from
+    /// metadata and refuses it unless the measured free space at the root
+    /// covers it, and only then registers a fresh attempt (intent, then
+    /// directory) and restores the exact base into it. Returns the restore
+    /// report. One shot: a second call, or one after
+    /// [`Self::prepare_database`], is refused.
     #[doc(hidden)]
     pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
         if self.prepared.is_some() || self.image.is_some() {
@@ -93,6 +107,9 @@ impl WriterAuthority {
             None => return Err(NEEDS_POLICY.into()),
             Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),
             Some(_) => {}
+        }
+        if self.memory_bindings {
+            return Err(memory_bindings_unsupported());
         }
         let root = image::validate_root(root)?;
         let observed = self.store.read().map_err(|error| match error {
@@ -301,6 +318,11 @@ fn claim_steps(
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
     let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;
+    // Decision 26 I-1: encoded once, so `receipt.json` and the published
+    // `claim.json` hold the same bytes.
+    let receipt = image.attempt.receipt(&claim, now())?;
+    let objects = store.objects();
+    let published = image::coordination_name(store.prefix(), claim.epoch, image::CLAIM_FILE);
     let record = &image.observed.record;
     let identity = AttemptIdentity {
         installation_id: record.installation_id.clone(),
@@ -325,7 +347,7 @@ fn claim_steps(
             .transition(state)
             .map_err(|_| "internal_error: invalid writer startup transition".to_owned())?;
     }
-    image.attempt.claimed(&claim, now())?;
+    image.attempt.claimed(&receipt)?;
     super::super::log_stderr(
         "info",
         "authority",
@@ -333,6 +355,7 @@ fn claim_steps(
             "writer_id_prefix":&claim.writer_id[..8], "attempt":image.site.attempt})
         .to_string(),
     );
+    publish_claim(objects.as_ref(), &published, receipt.bytes())?;
     {
         let mut owner = service
             .database
@@ -345,4 +368,40 @@ fn claim_steps(
     }
     barrier::reach(Barrier::AfterClaimBeforeFirstHead, &image.site);
     Ok(fence)
+}
+
+/// Decision 26 I-1: publishes this attempt's claim receipt as `name` in the
+/// authority store, create-only, and confirms it by an exact-bytes readback
+/// whatever the write returned. Another object under the name is a
+/// conflict, a refused write leaves the store unavailable, and a write or
+/// readback that cannot be confirmed is unresolved. Each is final: the
+/// caller quarantines the attempt before its first head.
+fn publish_claim(objects: &dyn ObjectStore, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let refusal = |error: AuthorityError, message: String| {
+        format!("{}: {message}", ApiError::from(error).code)
+    };
+    let store = |error: StoreError| ApiError::from(error).message;
+    match objects.put(name, bytes, Cond::Create) {
+        Ok(_) | Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
+        Err(error) => {
+            return Err(refusal(
+                AuthorityError::Unavailable,
+                format!("the claim receipt {name} was not written: {}", store(error)),
+            ));
+        }
+    }
+    match objects.get(name, bytes.len() as u64) {
+        Ok(blob) if blob.bytes == bytes => Ok(()),
+        Ok(_) | Err(StoreError::TooLarge) => Err(refusal(
+            AuthorityError::Lost,
+            format!("{name} holds another claim receipt"),
+        )),
+        Err(error) => Err(refusal(
+            AuthorityError::Unresolved,
+            format!(
+                "the claim receipt {name} could not be confirmed: {}",
+                store(error)
+            ),
+        )),
+    }
 }
