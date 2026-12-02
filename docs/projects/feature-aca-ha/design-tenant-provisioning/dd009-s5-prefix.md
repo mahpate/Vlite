@@ -26,9 +26,11 @@
   | `32b5a959` | Decision 23 design note (no code) |
   | `20c37eff` | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
   | `dcfc57b1` | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
-  | (this commit) | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
+  | `c310caac` | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
+  | `220ac92d` | Decision 23 slice 1 (23(a)): the `transfer` operation kind |
+  | (this commit) | Decision 23 slice 1: its evidence (red, mutants, validation) |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`) and `7d6fe2eb` (`354a7bb4`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`) and `827d4d13` (`d9632aa0`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1769,3 +1771,56 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 3. **23(c): the bootstrap.** Adopt B1: seed first, then seed-publish creates the record and publishes the E=1 head, then a bootstrap transfer. Amend 20(a) and 20(h) as 23.3 says. The headless transfer seals and releases at T.
 4. **23(d): never-activated targets.** Use the domain-separated `route_receipt_digest` for targets that were never activated.
 5. **23(e): resuming after T.** Before slice E, choose between a narrow resume after T, gated on the sealed receipt (recommended), and one long-running invocation.
+
+## Decision 23 implementation
+
+- **Basis.** The approved rulings (a)-(f) of decision 23, the 23(a) addendum and decision 28 (all HA-COORD 2026-12-02, under the user's delegation). Each slice is test-first with a behavioural red, then mutants (`mutate2.ps1` in a side worktree, `Q:\...\VLite\s5-mutants`, detached at the slice's commit, target `C:\cargo-target\s5-mutants`, `-j 4`), then the full lib and clippy 1.100. The decision extends this file's write scope to the files each slice names.
+- **Landing condition (b).** CR-S5-S2a is on HA since the `63197e0f` merge (`eb159738`), in both directions: `writer_authority::tests::legacy_writer_refuses_a_disposable_profile_record_before_any_effect` and `writer_authority::disposable::tests::flow::refusals_of_the_observation_register_nothing_and_write_nothing` (its `writer_profile_mismatch` row). The managed step 4 (slice 2) is validated with both.
+
+### Slice 1 (23(a)): the `transfer` operation kind (`220ac92d`)
+
+- **Change.**
+  - `control_state.rs`: `OperationKind::Transfer` (`"transfer"`). `reserve` admits a transfer whether or not the tenant is routed: the bootstrap transfer moves a tenant that was never activated, a later one a routed tenant. Every other kind keeps its rule (`create` needs an unrouted tenant, the rest a routed one), and every other refusal applies to a transfer unchanged: a held slot, the operation's own released slot and a withdrawal.
+  - `tenant_provisioning.rs`: `Payload::Transfer { tenant_id, target, acknowledgement }`, where `target` is a `TargetBinding` and `acknowledgement` is `TransferAcknowledgement { report_id, expected_epoch, expected_revision }`. The request, the target and the acknowledgement refuse unknown fields. It references no content. `validate` checks the target's form, a 64-hex report ID, a nonzero epoch and a 32-hex revision, before anything is persisted.
+  - `failover.rs`: `TargetBinding::valid`, the target's form. Target, installation and scope IDs are 1-128 of `[A-Za-z0-9._-]`. The app and environment are ARM IDs: graphic ASCII, at most 1024 bytes, starting `/subscriptions/`. The lineage is 16 lowercase hex. The authority store ID is graphic ASCII, at most 512 bytes. The prefix follows `failover_operations::valid_prefix` (now `pub(super)`). The route receipt digest is 64 lowercase hex, and the lifecycle generation is above 0.
+  - The served OpenAPI: the `TenantDeploymentOperation.kind` enum gains `transfer`, because the list and status routes can return a transfer. This is the one REG-008 edit the ruling approved. It is recorded in `APPROVED_OPENAPI_ADDITION_EDITS` (`tests/graph_surface_parity.rs`), not `APPROVED_OPENAPI_EDITS`: the schema is itself an approved addition, absent from the baseline capture, and the parity test applies reviewed edits of additions from that list.
+  - The 23(a) addendum, option (A): `tests/admin_tools.test.cjs` names the exemption `CLI_ONLY_KINDS = new Set(["transfer"])`. The kind parity now compares the panel's labels plus `CLI_ONLY_KINDS` with the Rust variants, and fails if a kind is in both. There is no `src/dashboard` edit and no recapture.
+  - No HTTPS route accepts a transfer (A3 is deferred), and no verb creates one yet: `transfer-report`, `transfer` and `work` land in a later slice.
+- **Tests.**
+  - `control_state::tests::dd009_a_transfer_reserves_a_routed_or_unrouted_tenant`: a routed and an unrouted tenant both reserve, and the slot records the route found. A held slot (the transfer's own included), the operation's own released slot and a withdrawal refuse and change nothing. The other kinds keep their routing rule.
+  - `control_state::tests::dd009_the_served_operation_kinds_are_exactly_the_kinds`: the served enum names exactly the kinds, in declaration order. An exhaustive `match` makes a new kind fail to compile until it is named.
+  - `tenant_provisioning::tests::dd009_a_transfer_request_is_strict`: 24 invalid rows (the tenant, every target field and every acknowledgement field, including charset, case, length and traversal), plus unknown fields at all three levels. An empty prefix is valid.
+  - `tenant_provisioning::admin::tests::dd009_no_https_route_accepts_a_transfer`: a pin. Each of the four submit routes refuses a valid transfer request with `operation_request_invalid`, and nothing is persisted.
+  - `tests/admin_tools.test.cjs`: the kind parity with `CLI_ONLY_KINDS`.
+- **Red** (`d23-kind-red.txt`, `d23-kind-red-node.txt`). The scaffold had the variant and the payload but the old `reserve` rule, no target-form check and the old OpenAPI enum.
+  - `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant`: `refused lifecycle_transition_unavailable` (the old rule refused an unrouted transfer).
+  - `dd009_a_transfer_request_is_strict`: `target id: valid` (a request with an empty target ID validated).
+  - `dd009_the_served_operation_kinds_are_exactly_the_kinds`: `left: ["create","set_readers","migrate","retire"]`, `right: [..., "transfer"]`.
+  - The pin passed, as it should. Node: `fail 1` (the Rust kinds named `transfer`, the panel's labels did not).
+- **Green.** 5 passed, 0 failed (the four tests and the neighbouring `lifecycle_tests::dd009_a_transfer_receipt_is_not_lifecycle_success`). Node `pass 1`. `graph_surface_parity` 7/7.
+- **Mutants.** 31, all killed. The batch ran at `220ac92d` with `-- server::control_state server::tenant_provisioning`; N1-N3 ran `node --test tests/admin_tools.test.cjs` (`mutate-node.ps1`); O1-O2 ran the lib contract test and `cargo test --features server,mcp --test graph_surface_parity` (`mutate-openapi.ps1`). Every file was restored byte-exact (SHA-256 checked), including `src/dashboard/tenant-deployments.js` after N2.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | K1 | `reserve` treats a transfer like `create` (unrouted only) | `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` |
+  | K2 | `reserve` applies the old rule to a transfer (routed only) | the same |
+  | K3 | `reserve` skips the routing rule for every kind | the same, and `reservation_serializes_operations_per_tenant` |
+  | K4 | a held slot does not refuse a transfer | `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` |
+  | K5 | the operation's own released slot does not refuse a transfer | the same |
+  | K6 | a withdrawn transfer reserves | the same |
+  | V1-V4 | `validate` skips the target form, the report ID, the epoch or the revision (one each) | `dd009_a_transfer_request_is_strict` |
+  | T1-T10 | `TargetBinding::valid` drops one clause each: target ID, app, environment, installation, scope, lineage, store, prefix, receipt digest, generation | the same |
+  | T11 | an ARM ID need not start `/subscriptions/` | the same |
+  | T12 | a token admits any non-control byte (a space) | the same |
+  | T13 | a token may be empty | the same |
+  | T14 | an ID may be 129 bytes | the same |
+  | T15 | an ID admits any graphic byte | the same |
+  | T16 | hex admits uppercase | the same |
+  | N1 | `CLI_ONLY_KINDS` empty | node: the kind parity (`deepEqual`) |
+  | N2 | `transfer` also labelled in `DEPLOY_KINDS` | node: "transfer is labelled in DEPLOY_KINDS and listed in CLI_ONLY_KINDS" |
+  | N3 | an unlisted Rust kind (`Rebalance`) | node: the kind parity |
+  | O1 | the served enum without `transfer` | `dd009_the_served_operation_kinds_are_exactly_the_kinds`, and parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
+  | O2 | the approved parity edit dropped | parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
+
+- **Validation at `220ac92d`.** Full lib (`cargo test --locked --features server --lib -j 6 --no-fail-fast`): 3190 passed, 0 failed, 10 ignored (`d23-kind-fulllib.txt`). Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-kind-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py` (6 tests), `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass, with no `src/dashboard` or `site` change.
+- **Noted, not changed.** The served OpenAPI's operation phase enum lacks `retired`, which the routes can return today. That predates this slice; it is reported to the coordinator.
