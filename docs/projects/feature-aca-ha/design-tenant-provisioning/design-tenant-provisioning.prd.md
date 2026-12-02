@@ -2894,7 +2894,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Q9 residual (recorded): under the built-in role, reader principals can write the coordination container, so they could pre-create `writer-attempts` objects. That fails closed: the writer quarantines and readers refuse. No custom roles; revisit with a separate receipts container when permissions are hardened.
   - Slices:
     - K1: strict reader v2 and verifier (`reader_apply/*`, `tests/server_reader_apply_cli.rs`). Split into K1a and K1b by the addendum below; the authenticated verifier in K1b needs S2c2 and S3 (d).
-    - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d).
+    - K2: controller dispatch and the lift (`reader_inputs.rs`, `worker/readers.rs`, `aca/evidence.rs`). Needs K1's facade, the L5 twin, S2c and S3 (d). Split into K2a and K2b by addendum 2 below.
     - K3: S6 slice D reader closure (`reader_apply/closure*`). Needs S6 slice A, K1 and K2.
     - Owners: the pool. "After the receipts land" applies to K1b, K2 and K3; K1a starts now under the addendum below.
 - **Decision 26 addendum (2026-12-02, K1 split):**
@@ -2904,6 +2904,17 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - the reader backstop: a marked authority with a legacy config refuses `reader_enrollment_required` before any listing, pin or slot I/O.
   - K1b follows after S2c2 (`claim.json`) and S3 (d) (`first-head.json`) land. It adds the `verify`/`reverify` body, authentication of both objects before pins and slots, claim-scoped later-baseline acceptance (Q5), and the binding-generation check.
   - This matches [design section 5, K1](dd009-s4-cr1-design.md), where the first commit is a facade/scaffold. "Owners: the pool, after the receipts land" now applies to K1b, K2 and K3.
+- **Decision 26 addendum 2 (2026-12-02, K2 split):**
+  - K2a starts now in the pool (plan `d35db4e4`, base `63197e0f` = HA batch 12). It is the dispatch and refusal half:
+    - `ReaderClass {Legacy, Managed}`, made only by one classifier from `startable`'s single control-state snapshot, using the L5 twin `Snapshot::writer_profile` (`None` means Legacy, `DisposableV1` means Managed);
+    - one `reader_inputs::dispatch` helper, used by `worker/readers.rs` `run` and by `aca/evidence.rs` `Binding::for_reader`;
+    - a `Legacy` token required by `resolve`;
+    - Managed refuses `reader_enrollment_unproven` before `scope.check_reader`, preflight, the adapter and any claim;
+    - Legacy stays byte-for-byte unchanged (differential store-call log).
+    - Tests: `dd009_managed_change_never_reaches_ordinary_resolve_the_adapter_or_a_claim`, `dd009_legacy_reader_change_is_byte_for_byte_unchanged` and `dd009_evidence_binding_dispatches_like_the_worker`. Mutants: K2-M1, M2, M3, M4 and M10.
+  - K2b follows K1b. It covers the `enrollment::verify` call and `resolve_dd009`/`generate_dd009` taking `&VerifiedEnrollment`, the profile-disagreement and bad-authority refusals, `enrollment.json`, the remaining K2 tests and mutants M5-M9.
+  - Same-commit rule ([CR-S4-1 design section 2.2](dd009-s4-cr1-design.md)), clarified: the real twin classifier may land before DD-009 creation is reachable. No production code sets the twin yet, so every tenant still classifies Legacy, and the differential test proves that path unchanged. The prohibition stands: no interim always-Legacy adapter outside `cfg(test)`.
+  - "After the receipts land" now applies to K1b, K2b and K3.
 - **Decision 27 (2026-12-02, disposable-v1 memory bindings; the CR-S4-1 Q4 fallback):**
   - Finding (S2, S2c2 item I-4; line numbers at S2's base): the binary claims at `vlite-server.rs:~1330` (`with_writer_authority`) and binds the listener. Only then does `configured_service` install the bindings file (`admin.rs:376-377`) and record its reload source (`admin.rs:408`). A claim-time `Bindings::binding_generation()` is therefore 0 even with a bindings file.
   - (a) A `disposable-v1` writer start refuses `--memory-bindings-file` and `VLITE_MEMORY_BINDINGS_FILE` with a typed 22(c) refusal line.
