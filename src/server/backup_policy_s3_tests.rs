@@ -1018,3 +1018,150 @@ async fn disposable_a01_admits_only_the_exact_run_and_status_before_its_receipt(
     }
     assert_eq!(sequence(&env), c0 + 1);
 }
+
+// --------------------------- DD-009 S6 slice B: quarantine-only collection
+
+/// The startup attempt `[nonce; 16]` of a claim at epoch 1, as S2 hands it
+/// to the attempt's archive runtime.
+fn attempt_identity(nonce: u8) -> AttemptIdentity {
+    AttemptIdentity {
+        installation_id: INSTALLATION_ID.into(),
+        scope_id: "runtime".into(),
+        lineage: "0123456789abcdef".into(),
+        target: serde_json::from_value(target()).unwrap(),
+        epoch: 1,
+        writer_id: "ab".repeat(16),
+        attempt: AttemptNonce::new([nonce; 16]),
+    }
+}
+
+/// A connector for a runtime that must never reach a store.
+fn unconnected() -> Connector {
+    Box::new(|_: &Target| panic!("not connected"))
+}
+
+/// DD-009 S6 slice B: a disposable writer's archive runtime opens only on
+/// its startup attempt's own fresh `backup-state` directory (S2 interface
+/// section 4). An absent directory is created; an empty one is used. One
+/// holding anything, such as a retained predecessor's staging download,
+/// state or installation, refuses startup and is kept byte for byte, where
+/// the legacy opening clears leftover staging.
+#[test]
+fn disposable_runtime_opens_only_a_fresh_attempt_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let attempt = attempt_identity(0x6b);
+    let absent = root.path().join("absent");
+    let runtime = Runtime::open_attempt(absent.clone(), &attempt).unwrap();
+    assert!(runtime.staging().is_dir());
+    assert!(runtime.view().unwrap()["policy"].is_null());
+    let empty = root.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    Runtime::open_attempt_with(empty, &attempt, unconnected()).unwrap();
+    let retained: [(&str, &[u8]); 3] = [
+        ("staging/fetch-1/database.vlite", b"payload"),
+        ("state.json", b"{}"),
+        ("installation-id", b"0123456789abcdef"),
+    ];
+    for (n, (leaf, bytes)) in retained.into_iter().enumerate() {
+        let dir = root.path().join(format!("retained-{n}"));
+        let file = dir.join(leaf);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let error = Runtime::open_attempt_with(dir.clone(), &attempt, unconnected())
+            .err()
+            .unwrap_or_else(|| panic!("{leaf}: opened"));
+        assert!(
+            error.to_string().contains("writer_archive_state_not_fresh"),
+            "{leaf}: {error}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{leaf}");
+    }
+    let legacy = root.path().join("retained-0");
+    Runtime::open_with(legacy.clone(), unconnected()).unwrap();
+    assert!(!legacy.join("staging/fetch-1").exists());
+}
+
+/// Runs `operation` on its own thread with `barrier` armed at `site`, and
+/// fails if it pauses there. A paused thread is released by the disarm.
+fn never_pauses<T: Send + 'static>(
+    run: &'static str,
+    barrier: Barrier,
+    site: &Site,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let _armed = Armed::new(run, barrier, site);
+    let worker = std::thread::spawn(operation);
+    let deadline = std::time::Instant::now() + BARRIER_WAIT;
+    while !worker.is_finished() {
+        let poll = std::time::Duration::from_millis(20);
+        if barrier::wait_arrival(run, barrier, site, poll).is_ok() {
+            barrier::disarm(run, barrier, site);
+            let _ = worker.join();
+            panic!("{barrier:?} paused at {site:?}");
+        }
+        assert!(std::time::Instant::now() < deadline, "never finished");
+    }
+    worker.join().unwrap()
+}
+
+/// DD-009 D-S8-1 (decision 22(d), S2d routing): a disposable writer
+/// attempt's runtime pauses at `before-backup-state-write` after its status
+/// change is applied and encoded and before `state.json` is replaced. It
+/// holds the state lock while parked, so only status reads wait. Released,
+/// the file holds the change. A write that is refused (a status too large
+/// to encode, or a fenced runtime) reaches nothing, and a legacy runtime has
+/// no site.
+#[test]
+fn disposable_backup_state_write_pauses_before_the_state_file_is_replaced() {
+    const RUN: &str = "s3-g-backup-state";
+    const AT: Barrier = Barrier::BeforeBackupStateWrite;
+    let root = tempfile::tempdir().unwrap();
+    let attempt = attempt_identity(0x9b);
+    let site = attempt.barrier_site(None);
+    let dir = root.path().join("backup-state");
+    let runtime =
+        Arc::new(Runtime::open_attempt_with(dir.clone(), &attempt, unconnected()).unwrap());
+    let state = dir.join(STATE);
+    assert!(!state.exists());
+    let armed = Armed::new(RUN, AT, &site);
+    let writer = std::thread::spawn({
+        let runtime = runtime.clone();
+        move || runtime.update(|loaded| loaded.status.runs = 7)
+    });
+    barrier::wait_arrival(RUN, AT, &site, BARRIER_WAIT).unwrap();
+    assert!(
+        !state.exists(),
+        "state.json was replaced before the barrier"
+    );
+    assert!(runtime.state.try_lock().is_err(), "the state lock is free");
+    barrier::release(RUN, AT, &site, BARRIER_WAIT).unwrap();
+    writer.join().unwrap().unwrap();
+    drop(armed);
+    let written: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(written["status"]["runs"], 7);
+    let before = std::fs::read(&state).unwrap();
+    let too_large = never_pauses(RUN, AT, &site, {
+        let runtime = runtime.clone();
+        move || {
+            runtime.update(|loaded| {
+                loaded.status.last_error = Some(LastError {
+                    code: "x".into(),
+                    message: "y".repeat(MAX_FILE as usize),
+                })
+            })
+        }
+    });
+    assert_eq!(too_large.unwrap_err().code, state_too_large().code);
+    runtime.state.lock().unwrap().fenced = true;
+    let fenced = never_pauses(RUN, AT, &site, {
+        let runtime = runtime.clone();
+        move || runtime.update(|loaded| loaded.status.runs = 8)
+    });
+    assert_eq!(fenced.unwrap_err().code, closed().code);
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+    let legacy = Arc::new(Runtime::open_with(root.path().join("legacy"), unconnected()).unwrap());
+    never_pauses(RUN, AT, &site, move || {
+        legacy.update(|loaded| loaded.status.runs = 1)
+    })
+    .unwrap();
+}

@@ -388,6 +388,11 @@ pub(super) struct Runtime {
     /// checkpoint rather than a snapshot.
     archive_claim: AtomicBool,
     connector: Connector,
+    /// DD-009 D-S8-1: the barrier site of a disposable writer attempt's
+    /// runtime ([`Runtime::open_attempt`]); `None` for every other runtime,
+    /// which reaches no barrier.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    site: Option<barrier::Site>,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -959,6 +964,56 @@ impl Runtime {
         Self::open_with(dir, Box::new(connect))
     }
 
+    /// DD-009 S6 slice B: the archive runtime of a disposable writer's
+    /// startup attempt `attempt`, on that attempt's own `backup-state`
+    /// directory (S2 interface section 4). Its status writes reach
+    /// `before-backup-state-write` at the attempt's site (D-S8-1). Not wired
+    /// yet: S2d builds the disposable runtime through it (ruling 4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn open_attempt(
+        dir: PathBuf,
+        attempt: &writer_fence::attempt::AttemptIdentity,
+    ) -> std::io::Result<Self> {
+        Self::open_attempt_with(dir, attempt, Box::new(connect))
+    }
+
+    /// The attempt's directory must be fresh: absent (created here) or
+    /// empty. Anything in it, such as a retained predecessor's staging
+    /// download, state or installation, refuses startup and is kept: a
+    /// disposable writer never clears or reuses retained backup state.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn open_attempt_with(
+        dir: PathBuf,
+        attempt: &writer_fence::attempt::AttemptIdentity,
+        connector: Connector,
+    ) -> std::io::Result<Self> {
+        if real_directory(&dir)? {
+            if std::fs::read_dir(&dir)?.next().is_some() {
+                return Err(io_error(format!(
+                    "writer_archive_state_not_fresh: {} holds retained backup state; a disposable writer's attempt never clears or reuses it",
+                    dir.display()
+                )));
+            }
+        } else {
+            cloud::create_private_subdir(&dir)?;
+        }
+        Self::load(dir, connector).map(|runtime| runtime.at_site(attempt))
+    }
+
+    /// The attempt's barrier site: its tenant scope, nonce and epoch, with
+    /// no request id.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn at_site(mut self, attempt: &writer_fence::attempt::AttemptIdentity) -> Self {
+        self.site = Some(attempt.barrier_site(None));
+        self
+    }
+
+    /// Ordinary builds keep no barrier site.
+    #[cfg(not(any(test, feature = "ha-fault-barriers")))]
+    fn at_site(self, _: &writer_fence::attempt::AttemptIdentity) -> Self {
+        self
+    }
+
     /// Loads the policy and state; an invalid file fails startup rather than
     /// silently disabling backups. Leftover staging data is removed.
     pub(super) fn open_with(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
@@ -969,6 +1024,12 @@ impl Runtime {
         if real_directory(&staging)? {
             std::fs::remove_dir_all(&staging)?;
         }
+        Self::load(dir, connector)
+    }
+
+    /// Opens the runtime on `dir`, whose staging directory is absent.
+    fn load(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
+        let staging = dir.join(STAGING);
         cloud::create_private_subdir(&staging)?;
         let (policy, mut status) = match read_document(&dir)? {
             Some(document) => (document.policy, document.status),
@@ -1024,6 +1085,8 @@ impl Runtime {
             operation: Mutex::default(),
             archive_claim: AtomicBool::new(false),
             connector,
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            site: None,
         })
     }
 
@@ -1129,6 +1192,13 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // DD-009 D-S8-1 (decision 22(d)): a disposable writer attempt's
+        // status write parks here holding the state lock, so only status
+        // reads wait.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if let Some(site) = &self.site {
+            barrier::reach(Barrier::BeforeBackupStateWrite, site);
+        }
         write_atomic(&self.dir, STATE, &bytes)
     }
 
