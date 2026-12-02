@@ -309,7 +309,13 @@ mod tests {
         progress.fail("position 999 cannot be applied".into());
         let status = body(request(&service, "/v1/admin/serve-status").await).await;
         assert_eq!(status["reader"]["failed"], true);
-        assert!(!status.to_string().contains("999"));
+        // The failure text can name a log position, so it must not leak.
+        // Match its words, not "999": the random hex lineage in the same
+        // report contains "999" in about 0.3% of runs.
+        assert!(
+            !status.to_string().contains("cannot be applied"),
+            "{status}"
+        );
         let response = request(&service, "/ready").await;
         assert_eq!(body(response).await["error"]["code"], "reader_apply_failed");
     }
