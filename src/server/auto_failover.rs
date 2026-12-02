@@ -1527,17 +1527,20 @@ mod tests {
         assert_eq!(transferred.epoch, before.record.epoch + 1);
     }
 
+    /// DD-009 S5 G1: a classifier whose answer a test changes between ticks.
+    struct Switch(Arc<Mutex<Result<Profile, ProfileUnavailable>>>);
+
+    impl TargetProfiles for Switch {
+        fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
+            *self.0.lock().unwrap()
+        }
+    }
+
     /// DD-009 S5 G1: a profile hold is a hold like any other: it restarts
     /// the failure count, so a target classified legacy again is not
     /// promoted on failures counted before it.
     #[test]
     fn dd009_a_profile_hold_restarts_the_failure_count() {
-        struct Switch(Arc<Mutex<Result<Profile, ProfileUnavailable>>>);
-        impl TargetProfiles for Switch {
-            fn profile(&self, _: &AuthorityStore) -> Result<Profile, ProfileUnavailable> {
-                *self.0.lock().unwrap()
-            }
-        }
         let (memory, _, before) = setup();
         enable(&memory);
         let fake = Fake::down();
@@ -1555,6 +1558,30 @@ mod tests {
         assert_eq!(supervisor.tick(), Tick::Suspected(1));
         assert_eq!(fake.fences(), 0);
         assert_eq!(authority(&memory).read().unwrap().record, before.record);
+    }
+
+    /// DD-009 S5 review CR-S5-5: a managed-profile hold restarts the
+    /// failure count too. A target classified legacy again after it is not
+    /// promoted on the failure counted before it, although the fence would
+    /// confirm; the hold itself touches nothing.
+    #[test]
+    fn dd009_a_managed_profile_hold_restarts_the_failure_count() {
+        let (memory, _, before) = setup();
+        enable(&memory);
+        let fake = Fake::down();
+        let answer = Arc::new(Mutex::new(Ok(Profile::Legacy)));
+        let switch = Box::new(Switch(answer.clone()));
+        let mut supervisor = Supervisor::new(memory.clone(), "test/".into(), 2, &fake, switch);
+        seen_ready(&mut supervisor, &fake);
+        assert_eq!(supervisor.tick(), Tick::Suspected(1));
+        *answer.lock().unwrap() = Ok(Profile::Managed);
+        memory.hook_nth(0, || {});
+        assert_eq!(supervisor.tick(), Tick::Held("failover_managed_target"));
+        assert!(memory.disarm_nth(), "the managed hold touched the target");
+        *answer.lock().unwrap() = Ok(Profile::Legacy);
+        assert_eq!(supervisor.tick(), Tick::Suspected(1));
+        assert_eq!((fake.fences(), fake.promotes()), (0, 0));
+        assert_eq!(authority(&memory).read().unwrap(), before);
     }
 
     #[test]

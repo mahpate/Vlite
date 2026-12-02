@@ -1015,6 +1015,35 @@
   M-G9d is the behavioural red: without the floor's epoch comparison, restoring the pre-transfer route is published. M-G9a to M-G9c show that G9 has a further layer. Its publication records the E+1 floor and the parser checks every route against the stored floors, so without the 409 check the rollback still fails, with 503 `control_state_invalid`. The row requires the exact 409 code, the code the dashboard is hinted for (coordinator decision 8), so each such mutant also fails.
 - **What this does not do.** No step 1-6 path writes a route, so the row models step 9's publication with a direct `update`. It does not exercise S3's admission, the route's receipt digest, or the T11 composed failover.
 
+## Review CR-S5-5 to CR-S5-7: G1 admission test gaps
+
+- **Finding.** The independent G1 mutation rerun (pool `3d196c56`; report `2f8b6803:reports/3d196c56f48f4e799e6efc419127cca0/d75d6f67992d40c485756da269f7c42c.md`) ran six new mutants at `24200a3b`. It killed M1, M3 and M6. Three non-equivalent mutants survived the full lib:
+  - M2: the supervisor skips `detector.reset()` only for a managed-profile hold.
+  - M4: `admit_shortcut` loses `.inspect_err(refused)`, so its refusals are no longer logged.
+  - M5: an unavailable answer is retried within one admission, and a second legacy answer admits.
+
+  Production stays as it is. These are test-only additions, and the mutants are the report's exact diffs.
+- **Tests.**
+  - `server::auto_failover::tests::dd009_a_managed_profile_hold_restarts_the_failure_count` (CR-S5-5). The `Switch` classifier, which a test changes between ticks, moves from the existing unavailable-profile test to the test module, so both tests share it. The test uses an enabled policy, threshold 2, and a fence that would confirm (`Fake::down`). It runs:
+    1. Legacy, the writer seen ready, then down: `Suspected(1)`.
+    2. Managed: `Held("failover_managed_target")`, with no store operation during the tick (`hook_nth(0)` stays armed).
+    3. Legacy again, the writer still down: `Suspected(1)`, no fence and no promotion, and the authority observation (record and ETag) unchanged.
+  - `server::failover::tests::dd009_each_admission_refusal_emits_one_warn_event` (CR-S5-6). The log buffer is process-wide, and other tests emit `failover_refused` with these codes in parallel. So the test reruns itself in a child process: `current_exe()` with `--exact <this test> --nocapture --test-threads=1` and the marker `VLITE_DD009_REFUSAL_LOG_CHILD`, the pattern `providers/tests.rs` already uses. The parent asserts the child exited successfully with "1 passed".
+
+    In the child, after setup, it takes the buffer cursor, then refuses a managed and an unavailable answer through `admit_shortcut`, each touching nothing. Among entries after the cursor with target `failover` and event `failover_refused`, it requires exactly `[("warn", "failover_managed_target"), ("warn", "failover_profile_unavailable")]`, in order.
+  - `server::failover::tests::dd009_admission_does_not_retry_an_unavailable_profile` (CR-S5-7). A classifier counts its calls and answers unavailable on the first, legacy afterwards. `admit_shortcut` returns `ProfileUnavailable` after exactly one call, touches no store, and the authority is unchanged.
+  - Selector: `cargo test --locked --features server --lib -- server::failover::tests::dd009 server::auto_failover::tests::dd009`.
+- **Green on base.** The three tests pass with production unchanged: the mutation selector passes 194 and fails 0. The child-process test was stable over five repeated runs of `server::failover server::auto_failover` (179 passed each time).
+- **Red against each mutant** (mutation selector, 194 tests):
+
+  | ID | Exact mutation (report diff) | Result | Failing test |
+  |---|---|---|---|
+  | M2 | `auto_failover.rs`, the admission hold: `if error != FailoverError::ManagedTarget { self.detector.reset(); }` | 193 passed, 1 failed | `dd009_a_managed_profile_hold_restarts_the_failure_count`: step 3 is `Promoted { old_epoch: 1, new_epoch: 2, .. }`, not `Suspected(1)` |
+  | M4 | `failover.rs`, `admit_shortcut`: `.inspect_err(refused)` removed | 193 passed, 1 failed | `dd009_each_admission_refusal_emits_one_warn_event`: the child finds `[]`, not the two warn events, so the parent's child-success assertion fails |
+  | M5 | `failover.rs`, `admit_shortcut`: `Err(ProfileUnavailable) if matches!(profiles.profile(store), Ok(Profile::Legacy)) => Ok(Admitted { store }),` before the unavailable arm | 193 passed, 1 failed | `dd009_admission_does_not_retry_an_unavailable_profile`: `None`, not `Some(ProfileUnavailable)` |
+
+- **Validation.** `cargo fmt --check` passes; clippy 1.100 (all targets, all features, `-D warnings`) passes; the full lib passes 3034, fails 0, ignores 10.
+
 ## Change requests for the integrator
 
 These need files outside this slice's write scope, so they are proposed rather than made. CR-S5-1 and CR-S5-2 came with the G1 slice. The coordinator slice's requests are numbered CR-S5-L1 to L6, apart from the coordinator's review CRs to this slice, which continue from CR-S5-3. Routing per the coordinator: CR-S5-L1 and CR-S5-L3 to L5 go to the owner, and CR-S5-L6 goes to the S7 hook-core review.
