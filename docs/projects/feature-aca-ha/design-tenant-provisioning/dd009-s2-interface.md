@@ -1,6 +1,6 @@
 # DD-009 S2 interface freeze: disposable writer image
 
-Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). Nothing here is implemented yet at `6005c9df`. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation), 16 (sections 7, 8, 10 and 11) and 26 (sections 7 and 9, authority-store witnesses).
+Status: frozen interface, 2026-12-02. Agent implementation decisions under the user's delegation ("take your best judement in my absens"). S2a and S2b (`eaabcdec`) and S2c implement sections 1 and 4 to 10; `dd009-s2-image.md` records the evidence. S2 code, the S7 harness and the new-profile template branch code against this contract. Items marked **OPEN** are not decided and must not be assumed by consumers. Amended the same day by coordinator decisions 9 (section 9, step 9), 11 (section 5, root creation) and 16 (sections 7, 8, 10 and 11), then by CR-S3-3 (section 1), CR-S5-1 (section 2), decisions 20c and 25c (section 7) decisions 22 and 24 (sections 4, 8, 9, 10 and 11) and decision 26 (sections 7 and 9, authority-store witnesses; the `claim.json` publication lands in S2c2).
 
 Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen identity and ordering contract"), D-S8-1, D-S8-2, the S5 gap report (G7/T9, G8), the S6 report (H-S2), the S7 report (sections 3.2-3.4 and 4), the coordinator's pre-review of this freeze and coordinator decisions 9, 11, 16 and 26 (design PRD, "Coordinator decisions 3-26, D-S8-1/2, change requests and runbook codes").
 
@@ -21,10 +21,11 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - Both flags are added to `SERVER_FLAGS`, so `vlite-server --help` and `tests/server_cli.rs` list them.
 - Help text, appended to the existing "Writer authority:" usage line: `[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`. S7 matches help text exactly, so any later change to this string is an interface change.
 
-## 2. Creation-time profile record (CR-S5-1)
+## 2. Creation-time writer profile (CR-S5-1)
 
-- **OPEN (shape proposed).** `{prefix}profile.json` in the tenant's authority prefix, schema `vlite.writer-profile/1`, fields `profile` (`legacy` or `disposable-v1`), `scope_id`, `lineage`, `created_at`. Written with a create-only condition before the target becomes routable, and never rewritten.
-- Classifier semantics for S5: an absent record is Legacy; an unreadable, invalid or mismatched record is Unavailable (`failover_profile_unavailable`); `disposable-v1` is Managed (`failover_managed_target`).
+- Settled by CR-S5-1, replacing the `profile.json` proposal: the profile is the authority record's `writer_profile` field (`"disposable-v1"`). It is set only at creation (`AuthorityStore::create_profiled`, and `vlite-server authority init --writer-profile legacy|disposable-v1`, default `legacy`) and kept by every transition, `prepare_transfer` included. A legacy record has exactly one encoding, the field absent; `null` or an unknown value makes the record invalid. There is no `profile.json`.
+- CR-S5-S2a: before anything is allocated, a `disposable-v1` writer refuses a record whose `writer_profile` is not `disposable-v1`, and a legacy writer refuses a record that has one, both with `writer_profile_mismatch` (409).
+- Classifier semantics for S5: an absent field is Legacy; an unreadable or invalid record is Unavailable (`failover_profile_unavailable`); `disposable-v1` is Managed (`failover_managed_target`).
 - `NoManagedTargets` leaves production in the same commit that makes DD-009 creation reachable (CR-S5-1 acceptance 4).
 - Any new code in `tenant_provisioning*.rs` or `control_state.rs` needs DEPLOY_HINTS entries and a tour recapture (decision 8 lesson).
 
@@ -48,12 +49,13 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
         image.json                       restore-progress and opened-image witness
         receipt.json                     claim receipt, create_new, after the claim
         quarantine.json                  present only when the attempt is quarantined
-        backup-state/                    this attempt's private backup and archive state
+        backup-state/                    this attempt's private backup and archive state (decision 22a)
 ```
 
 - Nonce: 16 bytes from `getrandom::fill`, refused and redrawn if all zero. This supersedes the frozen contract's "existing random-ID helper" wording, because `random_hex` yields 8 bytes.
 - The intent is written and fsynced before the attempt directory is created, giving S6 a closed roster: an attempt directory without an intent is foreign; a crash before the intent implies no claim.
-- The root is not a `TempDir`, is not under `.vlite-cloud-restore-` (so the restore-staging janitor never sees it), and survives `Drop`.
+- The root is not a `TempDir`, is not under `.vlite-cloud-restore-` (so the restore-staging janitor never sees it), and survives `Drop`. The same holds for every attempt, `download/` and retained directory: no `TempDir`, no `cloud_recovery` staging and no owner that deletes on `Drop` (decision 24).
+- `backup-state/` is the archive runtime directory of the attempt's `--archive-policy-file` (decision 22a): the archive runtime is installed without `VLITE_ADMIN_DIR` and creates it owner-only when the writer binds. It is never a retained predecessor's directory, and S2 never runs a drill or a memory check over attempt data (decision 24).
 - One-shot: an attempt directory is never reopened, rediscovered, resumed or re-claimed. Every process start allocates a new nonce.
 - On ACA the root is `/data/writer-images` on the `vlite-data` EmptyDir (S7 template work). The template mounts `vlite-data` at `/data` and passes that subdirectory as `--writer-image-root`, never the mount point itself (decision 11).
 
@@ -88,25 +90,26 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - `image.json`, schema `vlite.writer-image/1`, rewritten atomically (temp file, fsync, rename, directory fsync) as `stage` advances `intent` to `restored` to `claimed` or `quarantined`. Fields: scope and lineage, store and prefix, E, nonce hex, observed revision and ETag, base tuple, restored commits and bytes, database SHA-256, stage, created time. No credentials or keys.
 - `receipt.json` (create_new after a confirmed claim): the `image.json` identity plus `writer_id`, claim epoch and claim revision.
 - `quarantine.json` (create_new): identity, reason code and stage reached. A quarantined attempt never serves.
-- External attempt presentation (decision 16): no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`).
+- External attempt presentation (decision 16): no network route. The controller or harness reads `receipt.json` / `quarantine.json` through an offline typed reader (`pub(crate)`, usable from `tests/support`): `read_attempt` and `read_attempts` in `writer_authority/image/reader.rs`.
+- Live presentation (decisions 20c and 25c), because ACA has no file read path: writing `receipt.json` emits the info event `writer_image_receipt`, and writing `quarantine.json` emits the warn event `writer_image_quarantined`, each one compact JSON line on stderr (target `writer_image`, also in the server log buffer). Both carry exactly `event` and the attempt record without its storage target: `installation_id`, `scope_id`, `lineage`, `epoch`, `nonce`, `revision`, `etag` (the single observation's) and `base` (`set_id`, `epoch`, `sequence`, `manifest_sha256`). `writer_image_receipt` adds exactly `writer_id_prefix` (the writer ID's first 8 characters), `claim_epoch`, `claim_revision` and `claimed_unix_ms`; `writer_image_quarantined` adds exactly `reason`, `stage` (the stage reached) and `quarantined_unix_ms`, and is emitted even when the witness could not be written. S8's collector refuses any other field. Neither event carries a key or the full writer ID.
 - Authority-store claim publication (decision 26 Q2, amending decision 16b): after the confirmed claim and before `after-claim-before-first-head`, S2c publishes the exact `receipt.json` bytes create-only as `{prefix}writer-attempts/v1/e-{E:020}/claim.json`, confirmed by exact-bytes readback. A conflict or unresolved write quarantines before the first head; the attempt never serves. This is an authority-store object, not a network route. S2 owns I-1 to I-4 in the [CR-S4-1 design, section 3.2](dd009-s4-cr1-design.md#32-interface-items-s2c-and-s3-d-must-expose), including the decoder/names, marker prerequisite and handoff of the claim digest and binding generation to S3.
 - First-head publication (decision 26 Q3): S3 (d) publishes `first-head.json` (`vlite.writer-first-head/1`, no timestamps), create-only in the same epoch namespace and confirmed by exact-bytes readback, before the latch opens: check, then publish, then open. A failure keeps the latch closed. S3 owns I-5 to I-7 in that design.
 - Barrier event identity (D-S8-1, S7): run, tenant, attempt nonce, E, occurrence.
 
 ## 8. Free-space refusal
 
-- Checked after the attempt directory exists and before any payload download, against `restore_space_needed(database, bundle)` from the manifest sizes. Failure: `writer_image_space_insufficient` (507), and the attempt is quarantined.
+- Capacity admission precedes the attempt (decision 24). After the one authority observation, a metadata-only restore plan reads the exact base's set record, manifest and HA index (no pin and no payload): the database, bundle and archived segment sizes. The free space measured at the validated root must cover `restore_space_needed(database + segments, bundle)`, the peak of the download and of the replay's growth. Failure: `writer_image_space_insufficient` (507) before the intent, so nothing is registered and nothing is quarantined. S6 slice C replaces this check with its reservation ledger at the same point.
 - Unmeasurable free space fails closed on `disposable-v1` (legacy keeps its skip).
 - The injector is compiled only under `any(test, feature = "ha-fault-barriers")`, because S7 drives the real binary where `cfg(test)` is off.
-- Real ENOSPC (decision 16): an io `StorageFull` during download or replay maps to `writer_image_space_insufficient` (507) plus `quarantine.json`.
+- Real ENOSPC (decisions 16 and 22): an io `StorageFull` (or the platform's full-volume error) during the download or the replay maps to `writer_image_space_insufficient` (507) plus `quarantine.json` at the last durable stage, `intent`, since the attempt was never restored. `cloud_backup::inject` (same gating) fails the Nth download or replay write under one attempt directory with a real `StorageFull` through the normal mapping; it is the seam for S2d's `inject-storage-full` control command.
 
 ## 9. Startup ordering
 
 1. Validate the root (section 5).
-2. One authority read: the single observation used for both restore and claim.
-3. Write and fsync the intent.
-4. Create the attempt directory.
-5. Free-space check (section 8).
+2. One authority read: the single observation used for both restore and claim. A record this writer cannot claim (profile mismatch, a writer already present, no base, a base not earlier than E) is refused here, before anything is allocated (decision 22f).
+3. Restore plan and capacity admission (section 8), from that observation; it is never refreshed.
+4. Write and fsync the intent.
+5. Create the attempt directory.
 6. Restore and verify the exact base into the attempt (barrier `during-restore-replay`).
 7. Barrier `after-restore-before-claim`.
 8. One-shot `claim` against the same observation.
@@ -122,23 +125,31 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 - A lost, unresolved or unavailable claim writes `quarantine.json`, and the process stays non-serving.
 - `LISTENING` on stdout is not readiness; readiness is the `/ready` route.
 - Restore and claim run before bind, so pre-bind barriers need the pool hook core's `CONTROL_READY` handshake. The test-only archive trigger and real `prepare_transfer` dispatch are gated `any(test, feature = "ha-fault-barriers")` (pool hook core).
+- A startup refusal never binds a listener (decision 22c).
+- S2c implements steps 1 to 11. It reaches `during-restore-replay` once per restore, just before the archived head is replayed; S2d moves it to once per applied frame, before the final restored witness, with the other site placements decision 22(d) froze and the post-bind first-head worker of decision 22(e). Steps 12 to 16 are S3 (d) and S2d.
 
 ## 10. Error codes
 
-| Code | Meaning |
-|---|---|
-| `writer_image_unimplemented` | `disposable-v1` selected before its implementation lands |
-| `writer_image_base_missing` | the observed authority record has no base |
-| `writer_image_root_unverified` | root validation failed or is unavailable on this platform |
-| `writer_image_space_insufficient` | free space below the restore requirement, unmeasurable, or io `StorageFull` during download or replay; 507 plus `quarantine.json` |
-| `writer_authority_claimed` | existing code: the record already has a writer |
-| `writer_authority_base_mismatch` | existing code: the restored image does not match the base |
-| `reader_capacity_exceeded` | existing code from `fetch_with` |
+Every typed startup refusal ends the process with one JSON line on stderr, `{"error": "<code>: <message>", "code": "<code>", "status": <HTTP status>}` (decision 22c), whether the profile came from the flag or from `VLITE_WRITER_PROFILE`; any other startup error prints `{"error": ...}` alone. `refusal_status` in `writer_authority.rs` is the status table, and a unit test checks each entry against the status its own constructor assigns.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `writer_image_base_missing` | 409 | the observed authority record has no base |
+| `writer_image_root_unverified` | 409 | root validation failed or is unavailable on this platform |
+| `writer_image_space_insufficient` | 507 | free space below the restore plan's peak, or unmeasurable (before the intent); or io `StorageFull` during download or replay (`quarantine.json` at stage `intent`) |
+| `writer_profile_mismatch` | 409 | CR-S5-S2a: the record's `writer_profile` is not this writer's profile |
+| `writer_authority_claimed` | 409 | existing code: the record already has a writer; refused before anything is allocated |
+| `writer_authority_conflict` | 409 | existing code: the claim was lost, or a startup was already prepared (one shot) |
+| `writer_authority_unavailable`, `writer_authority_unresolved` | 503 | existing codes: the store refused the claim, or its outcome could not be read back |
+| `writer_authority_base_mismatch` | 409 | existing code: the base or the restored image does not match the authority |
+| `lifecycle_write_disabled` | 409 | existing code: a managed lifecycle operation holds the target (checked just before the claim) |
+| `reader_capacity_exceeded` | 409 | existing code from `fetch_with` |
+
+S2c retires the interim `writer_image_unimplemented` refusal of S2b.
 
 ## 11. OPEN
 
 - Fresh-install receipt linkage (section 3), out of S2. Owner leaning, recorded and undecided: the provisioning operation publishes the verified seed as an E=1 HA set, then `prepare_transfer` moves it to E=2. No base still gives `writer_image_base_missing`.
-- `profile.json` semantics beyond the proposal (section 2), out of S2. Owner leaning, recorded and undecided: `profile.json` is create-only from the DD-009 creation path, for the CR-S5-1 classifier.
-- Naming of the measured-capacity input for the S7 template.
+- Decided (decision 24, closing G12): the measured-capacity input is the flag `--writer-image-capacity-file <json>` (no environment variable), schema `vlite.writer-image-capacity/1`, with the fields of the S6 wiring report's section 4.3. It is required for `disposable-v1` and refused for legacy; parsing is strict (unknown or duplicate fields refused), bounded and non-secret. Its parsing and the reservation ledger land in S6 slice C, which replaces section 8's free-space admission at the same startup point. Agent decision: S2c does not reserve the flag in the parser, because a reserved flag would need its own help line, which slice C would immediately rewrite; slice C adds the flag, its help text and its `SERVER_FLAGS` entry together.
 
-Decision 16 settles offline external attempt presentation (section 7) and real ENOSPC behaviour (section 8), but leaves fresh install and the creation-time profile record undecided and outside S2.
+Decision 16 settles offline external attempt presentation (section 7) and real ENOSPC behaviour (section 8), but leaves fresh install undecided and outside S2. CR-S5-1 settles the creation-time profile record (section 2).
