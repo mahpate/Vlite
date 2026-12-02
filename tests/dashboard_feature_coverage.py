@@ -283,14 +283,16 @@ chain("DELETE", "/v1/admin/cloud-backup/sets/{id}/pins/{pin}", "cloud-backup-unp
     (on("cloud-backup-unpin"), 'const path = `/v1/admin/cloud-backup/sets/${encodeURIComponent(item.id)}/pins/${encodeURIComponent(pin)}${force ? "?force=true" : ""}`'),
     (on("cloud-backup-unpin"), 'ctx.api("DELETE", path,'),
 ), "admin-tools.js")
-# Tenant deployments (EPIC-011): Load operations reads a page; Next page follows the cursor.
+# Tenant deployments (EPIC-011; tenant-deployments.js, whose `on` is admin-tools.js's, proven in main):
+# Load operations reads a page; Next page follows the cursor.
 chain("GET", "/v1/admin/tenant-deployment-operations", "tenant-deployment-refresh", (
     (on("tenant-deployment-refresh"), "tdLoad(mark, null)"),
     (on("tenant-deployment-next"), "tdLoad(mark, tdAfter)"),
     ("async function tdLoad(mark, after)", 'ctx.api("GET", deploymentListPath(after)'),
-    ("function deploymentListPath(after = null, limit = DEPLOY_PAGE)", 'return `${DEPLOY_OPERATIONS}?limit=${limit}${after === null ? "" : `&after=${after}`}`'),
+    # next_after is an opaque cursor (legacy operation IDs still accepted), so it is URL-encoded.
+    ("function deploymentListPath(after = null, limit = DEPLOY_PAGE)", 'return `${DEPLOY_OPERATIONS}?limit=${limit}${after === null ? "" : `&after=${encodeURIComponent(after)}`}`'),
     ("const DEPLOY_OPERATIONS =", '"/v1/admin/tenant-deployment-operations"'),
-), "admin-tools.js")
+), "tenant-deployments.js")
 # Create, readers and retire build a submission, confirm it and post it through tdSubmit with its idempotency key.
 SUBMIT = ("async function tdSubmit(mark, form, build)",
           'ctx.api("POST", submission.path, { idempotency_key: key, request, contents }, { data: false, inspectorSummary }')
@@ -299,24 +301,24 @@ chain("POST", "/v1/admin/tenant-deployments", "tenant-deployment-create", (
     SUBMIT,
     ("function deploymentCreateSubmission(form)", "path: DEPLOY_SUBMIT, request,"),
     ("const DEPLOY_SUBMIT =", '"/v1/admin/tenant-deployments"'),
-), "admin-tools.js")
+), "tenant-deployments.js")
 chain("POST", "/v1/admin/tenant-deployments/{tenant}/readers", "tenant-deployment-readers", (
     ('on(TD("readers"),', 'tdSubmit(mark, "tdReaders",'),
     ('on(TD("readers"),', "return deploymentReadersSubmission("),
     SUBMIT,
     ("function deploymentReadersSubmission(form)", "const path = `/v1/admin/tenant-deployments/${tenant}/readers`"),
-), "admin-tools.js")
+), "tenant-deployments.js")
 chain("POST", "/v1/admin/tenant-deployments/{tenant}/retire", "tenant-deployment-retire", (
     ('on(TD("retire"),', 'tdSubmit(mark, "tdRetire", async () => deploymentRetireSubmission('),
     SUBMIT,
     ("function deploymentRetireSubmission(form)", "path: `/v1/admin/tenant-deployments/${tenant}/retire`"),
-), "admin-tools.js")
+), "tenant-deployments.js")
 # Check status reads one operation; Cancel reads it again for fresh tokens before posting the cancel action.
 READ_OPERATION = ("async function tdRead(mark, id)", 'ctx.api("GET", `/v1/admin/tenant-deployment-operations/${id}`')
 chain("GET", "/v1/admin/tenant-deployment-operations/{operation}", "tenant-deployment-check", (
     ('on(TD("check"),', "const op = await tdRead(mark, id)"),
     READ_OPERATION,
-), "admin-tools.js")
+), "tenant-deployments.js")
 chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}", "tenant-deployment-cancel", (
     ('on(TD("cancel"),', "const op = await tdRead(mark, id)"),
     READ_OPERATION,
@@ -324,7 +326,7 @@ chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}", "te
     ('on(TD("cancel"),', 'ctx.api("POST", pending.path, pending.body'),
     ("function deploymentCancelRequest(op, key)", "path: `/v1/admin/tenant-deployment-operations/${op.operation_id}/cancel`"),
     ("function deploymentCancelRequest(op, key)", "expected_operation_generation: op.operation_generation"),
-), "admin-tools.js")
+), "tenant-deployments.js")
 
 # Collection management, resumable import and index lifecycle.
 for method, suffix, control in (
@@ -508,7 +510,7 @@ for (method, path), reason in ADMIN_BACKEND_ONLY.items():
 for asset in (
     "", "/admin-tools.js", "/ambience.js", "/app.js", "/console-tools.js",
     "/graph.css", "/graph.js", "/graph3d.js", "/navigation.js", "/observability.js",
-    "/style.css", "/theme.css", "/three.LICENSE", "/three.min.js",
+    "/style.css", "/tenant-deployments.js", "/theme.css", "/three.LICENSE", "/three.min.js",
     "/fonts/OFL-JetBrainsMono.txt", "/fonts/OFL-Outfit.txt",
     "/fonts/jetbrains-mono-latin-wght-normal.woff2",
     "/fonts/outfit-latin-wght-normal.woff2",
@@ -665,6 +667,14 @@ def main():
         "admin-tools.js": (
             ("const on = (name, area, action, describe = explain) =>", '$(name).addEventListener("click", () => ctx.run('),
             ("const on = (name, area, action, describe = explain) =>", 'await action(mark)'),
+            # The tenant deployment panel receives this `on` (and the page's ctx) from admin-tools.js.
+            ("const tenantDeploymentTools =", "window.VLiteTenantDeployments"),
+            ("const tenantDeploymentController =", "tenantDeploymentTools.init(ctx, { $, on,"),
+        ),
+        "tenant-deployments.js": (
+            ("function init(ctx, ui)", "const { $, on, show, current, need, cList, factRow, idempotencyKey, focusAfterRun, tenantGate } = ui"),
+            ("const api =", "{ init, utils }"),
+            ('if (typeof window !== "undefined") window.VLiteTenantDeployments =', "api"),
         ),
         "observability.js": (
             ("const connection = () =>", "window.VLiteObservabilityConnection"),

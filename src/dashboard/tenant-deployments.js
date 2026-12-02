@@ -95,6 +95,7 @@
     operation_terminal_conflict: "The operation's stored outcome does not match the tenant's lifecycle. Nothing changed; check the server log.",
     operation_not_provisionable: "This operation does not hold a reservation of an unrouted tenant, so it cannot run. Nothing changed.",
     operation_journal_conflict: "The operation's step record changed at the same moment. Check its status, then try again.",
+    operation_journal_rolled_back: "The server's step record for this operation was restored from an older copy (it is older than the server's record of who last ran it), so the server refuses to use it. Nothing changed. Do not edit operation records by hand; check the server log and report the operation ID to the server operator.",
     operation_step_conflict: "The operation's recorded step does not match. Check its status, then try again.",
     prior_action_unknown: "An earlier step's outcome is not known yet. Nothing new runs until it is settled; check the server log.",
     cleanup_pending: "An earlier step still needs cleaning up before the operation can end. Do not edit records by hand; check the server log.",

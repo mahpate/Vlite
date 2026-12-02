@@ -1658,13 +1658,14 @@ async function tenantDeploymentWriteTests() {
     for (const match of sourceOf(path).matchAll(raising)) raised.add(match[1]);
   // Raised only by the cloud worker, actuators, migration and rollback, or control-state setup: never by the routes this panel calls.
   // (Credential delivery codes are raised by the delivery actions, which this panel now calls, so they need hints.)
-  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
+  // actuator_fence_stale needs a fenced caller presenting its claim epoch; the panel's reads and actions never present one.
+  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
     "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "migration_source_released",
     "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch",
     "tenant_migration_ack_required"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
   assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
-    "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS (admin-tools.js)");
+    "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS (tenant-deployments.js)");
   assert.deepEqual([...NOT_FROM_PANEL_ROUTES].filter((code) => !raised.has(code)), [], "codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES");
   const rustFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? rustFiles(`${dir}/${entry.name}`)
     : entry.name.endsWith(".rs") ? [`${dir}/${entry.name}`] : []);

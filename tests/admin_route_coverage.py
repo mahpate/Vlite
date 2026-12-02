@@ -103,15 +103,16 @@ INVENTORY = {
     ("PUT", "/v1/admin/auto-failover"): ("admin-tools.js", "auto-failover-toggle"),
     # Users > Tenant deployments (design EPIC-011): list recorded operations, record create, readers and
     # retire requests, check one operation and cancel it. Nothing runs in Azure (cloud execution, OD-002).
-    ("GET", "/v1/admin/tenant-deployment-operations"): ("admin-tools.js", "tenant-deployment-refresh"),
-    ("POST", "/v1/admin/tenant-deployments"): ("admin-tools.js", "tenant-deployment-create"),
-    ("POST", "/v1/admin/tenant-deployments/{tenant}/readers"): ("admin-tools.js", "tenant-deployment-readers"),
-    ("POST", "/v1/admin/tenant-deployments/{tenant}/retire"): ("admin-tools.js", "tenant-deployment-retire"),
-    ("GET", "/v1/admin/tenant-deployment-operations/{operation}"): ("admin-tools.js", "tenant-deployment-check"),
+    # The panel lives in tenant-deployments.js (admin-tools.js hands it the shared `on` and helpers).
+    ("GET", "/v1/admin/tenant-deployment-operations"): ("tenant-deployments.js", "tenant-deployment-refresh"),
+    ("POST", "/v1/admin/tenant-deployments"): ("tenant-deployments.js", "tenant-deployment-create"),
+    ("POST", "/v1/admin/tenant-deployments/{tenant}/readers"): ("tenant-deployments.js", "tenant-deployment-readers"),
+    ("POST", "/v1/admin/tenant-deployments/{tenant}/retire"): ("tenant-deployments.js", "tenant-deployment-retire"),
+    ("GET", "/v1/admin/tenant-deployment-operations/{operation}"): ("tenant-deployments.js", "tenant-deployment-check"),
     # The dashboard sends cancel and the DD-002 first-credential delivery actions (tenant-deployment-issue,
     # -acknowledge and -replace; the one-time token is shown only on the page, never stored). Resume, rollback and
     # release stay API/CLI only.
-    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}"): ("admin-tools.js", "tenant-deployment-cancel"),
+    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}"): ("tenant-deployments.js", "tenant-deployment-cancel"),
     # Live monitor > Server role and replication panel, refreshed with the other observability reads.
     ("GET", "/v1/admin/serve-status"): ("observability.js", "obs-refresh"),
 }
@@ -129,6 +130,44 @@ BACKEND_ONLY = {
 # graph.js builds its own controls inside <section id="graph"> (the Graph workspace), so the control id is
 # checked in the script that creates it rather than in index.html.
 GRAPH_ONLY = {("GET", "/v1/admin/graph/stats"): ("graph.js", "graph-stats")}
+
+# Tenant deployment operation actions (POST .../tenant-deployment-operations/{operation}/{action}): the dashboard
+# sends cancel and the three DD-002 delivery actions; the server's other actions stay API/CLI only. Together they
+# must be exactly the server's action verbs, so a new server action has to be classified here first.
+DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "replace-credentials"}
+API_ONLY_ACTIONS = {"resume", "rollback", "release"}
+ACTION_PATH = re.compile(
+    r"tenant-deployment-operations/\$\{[^}]+\}/(?:([a-z-]+)|\$\{\s*([A-Za-z_$][\w$]*)\s*\})")
+
+
+def server_actions():
+    source = (ROOT / "src" / "server" / "tenant_provisioning" / "admin.rs").read_text(encoding="utf-8")
+    names = re.search(r"impl Verb \{.*?fn name\(self\) -> &'static str \{\s*match self \{(.*?)\n\s*\}", source, re.S)
+    assert names, "src/server/tenant_provisioning/admin.rs: Verb::name moved; update this parser"
+    return set(re.findall(r'Self::\w+ => "([a-z-]+)"', names.group(1)))
+
+
+def operation_actions(name, source):
+    """Every action a script can put after .../tenant-deployment-operations/${id}/: literal segments, and a
+    templated segment resolved through the literal allowlist its own function refuses everything outside of
+    before it builds the path (deliveryRequest's `/${action}`). A templated segment without one fails."""
+    actions = set()
+    for match in ACTION_PATH.finditer(source):
+        literal, variable = match.groups()
+        if literal:
+            actions.add(literal)
+            continue
+        start = source.rfind("function ", 0, match.start())
+        header = re.match(r"function\s+(\w+)\s*\(([^)]*)\)", source[start:]) if start >= 0 else None
+        assert header and re.search(rf"(?<![\w$]){re.escape(variable)}(?![\w$])", header.group(2)), (
+            f"{name}: a tenant deployment action path uses ${{{variable}}}, which is not a parameter of its function")
+        guard = re.search(
+            r'if\s*\(\s*!\s*\[((?:\s*"[a-z-]+"\s*,?)+)\]\.includes\(\s*' + re.escape(variable) + r'\s*\)\s*\)\s*throw\b',
+            source[start:match.start()])
+        assert guard, (f"{name}: {header.group(1)} builds a tenant deployment action path from ${{{variable}}} "
+                       "without first refusing every action outside a literal allowlist")
+        actions.update(re.findall(r'"([a-z-]+)"', guard.group(1)))
+    return actions
 
 
 def main():
@@ -156,7 +195,7 @@ def main():
     scripts = {name: (dashboard / name).read_text(encoding="utf-8") for name, _ in INVENTORY.values()}
     for (method, route), (script, control) in INVENTORY.items():
         assert f'id="{control}"' in markup, f"{method} {route}: missing UI #{control}"
-        # Tenant deployment controls are named through TD("...") in admin-tools.js.
+        # Tenant deployment controls are named through TD("...") in tenant-deployments.js.
         short = control.removeprefix("tenant-deployment-")
         assert f'"{control}"' in scripts[script] or (short != control and f'on(TD("{short}")' in scripts[script]), (
             f"{method} {route}: missing handler #{control}")
@@ -171,11 +210,18 @@ def main():
         probe = route.rsplit("}", 1)[-1] if any(other.startswith(prefix) for other in inventoried) else prefix
         assert probe and probe not in every_script + markup, (
             f"{method} {route}: the dashboard references a backend-only route; inventory its control instead")
-    admin = scripts["admin-tools.js"]
+    deployments = scripts["tenant-deployments.js"]
     for verb in ["readers", "retire", "cancel"]:
-        assert f"}}/{verb}`" in admin, f"Missing tenant deployment {verb} request path"
-    actions = set(re.findall(r"tenant-deployment-operations/\$\{[^}]+\}/([a-z-]+)", admin))
-    assert actions == {"cancel"}, f"The dashboard may only send the tenant deployment cancel action, found {sorted(actions)}"
+        assert f"}}/{verb}`" in deployments, f"Missing tenant deployment {verb} request path"
+    assert server_actions() == DASHBOARD_ACTIONS | API_ONLY_ACTIONS, (
+        f"Classify the server's tenant deployment actions: {sorted(server_actions() ^ (DASHBOARD_ACTIONS | API_ONLY_ACTIONS))}")
+    # Every dashboard script, so an action path cannot move to another script unseen.
+    actions = set().union(*(operation_actions(path.name, path.read_text(encoding="utf-8"))
+                            for path in sorted(dashboard.glob("*.js"))))
+    assert not actions & API_ONLY_ACTIONS, (
+        f"The dashboard must never send the tenant deployment {sorted(actions & API_ONLY_ACTIONS)} action")
+    assert actions == DASHBOARD_ACTIONS, (
+        f"The dashboard may only send the tenant deployment cancel and DD-002 delivery actions, found {sorted(actions)}")
     console = scripts["console-tools.js"]
     for control in ["pitr-run", "cred-tenant", "cred-rpm", "cred-max-vectors", "cred-max-vectors-per-collection"]:
         assert f'id="{control}"' in markup and f'"{control}"' in console, f"Missing admin input/control #{control}"
