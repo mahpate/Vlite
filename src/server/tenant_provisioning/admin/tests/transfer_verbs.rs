@@ -858,6 +858,76 @@ fn dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant() {
     assert_eq!(lab.guard(), Some((State::Released, next)));
 }
 
+/// Slice E ruling D5 on the headless path: a cancellation requested after
+/// T allows only settling, and the slot stays held. Here the request lands
+/// (raw) after the handoff's owner check and before its guard write, as a
+/// cancel whose reads all preceded the dispatch would. The work hands over
+/// and journals T, then does not end: the end needs an uncancelled slot.
+/// A later work is refused before it seals anything
+/// (`lifecycle_cancellation_requested`, outcome `transferred`), the cancel
+/// is refused (`transfer_dispatched`), and the status says the transfer
+/// stays reserved until it is settled. The guard stays write-enabled by
+/// this operation (the successor may claim), nothing is sealed or released,
+/// and T never runs again. Forward recovery is a separate decision.
+#[test]
+fn dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held() {
+    let lab = Lab::headless();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let (control, target) = (lab.control.clone(), lab.target.clone());
+    on_phase_two_write(&lab.control, "reconciling", move |_| {
+        target.hook(Op::Put, guard::OBJECT, move || {
+            edit_json(&control, CONTROL, |state| {
+                state["lifecycle"][0]["slot"]["cancellation_requested"] = json!(true)
+            })
+        });
+    });
+    let worked = lab.work(&id, "worker-1").unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    assert_eq!(worked["transfer"]["journal_recorded"], true);
+    assert_eq!(worked["transfer"]["ended"], false);
+    let landed = lab.record();
+    assert_eq!(landed.epoch, 2);
+    assert!(landed.head.is_none() && landed.base.is_none());
+    let unended = |lab: &Lab| {
+        assert_eq!(lab.terminal(&id), None, "nothing sealed");
+        assert!(
+            matches!(
+                lab.slot(SEEDED),
+                Some(Slot::Reserved { operation_id, cancellation_requested: true, .. })
+                    if operation_id == id
+            ),
+            "{:?}",
+            lab.slot(SEEDED)
+        );
+        assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
+    };
+    unended(&lab);
+    let objects = lab.objects();
+    for attempt in ["worker-1", "worker-2"] {
+        let error = lab.work(&id, attempt).unwrap_err();
+        assert_eq!(error.code, "lifecycle_cancellation_requested", "{attempt}");
+        assert!(
+            error.message.ends_with(&format!(
+                "; operation {id}, attempt {attempt}, outcome transferred"
+            )),
+            "{}",
+            error.message
+        );
+    }
+    let error = lab.cancel(&id, "cancel-1").unwrap_err();
+    assert_eq!(error.code, "transfer_dispatched");
+    assert_eq!(lab.objects(), objects, "T never runs again; nothing ends");
+    unended(&lab);
+    let status = lab.status(&id);
+    assert_eq!(status["operation"]["phase"], "cancelling");
+    assert_eq!(
+        status["operation"]["next_step"],
+        "T was dispatched before the cancellation took effect, so this transfer cannot be cancelled (nothing goes back past T); it stays reserved until its transfer is settled"
+    );
+    assert_eq!(status["transfer"]["stage"], "landed");
+}
+
 /// Review ac151bd1 test 5 (in process): after the handoff, the successor's
 /// real claim of the transferred record (E=2) succeeds once, and the old
 /// writer is fenced. Writes are enabled for the successor; a competing
