@@ -2482,6 +2482,7 @@ pub(super) mod fake {
     }
 
     type Hook = (Op, String, Box<dyn FnOnce() + Send>);
+    type NthHook = (usize, Box<dyn FnOnce() + Send>);
 
     #[derive(Default)]
     pub struct Memory {
@@ -2489,6 +2490,7 @@ pub(super) mod fake {
         counter: AtomicU64,
         rules: Mutex<Vec<Rule>>,
         hook: Mutex<Option<Hook>>,
+        nth: Mutex<Option<NthHook>>,
     }
 
     impl Memory {
@@ -2506,6 +2508,18 @@ pub(super) mod fake {
         /// Runs `f` once, just before the next matching operation.
         pub fn hook(&self, op: Op, needle: &str, f: impl FnOnce() + Send + 'static) {
             *self.hook.lock().unwrap() = Some((op, needle.into(), Box::new(f)));
+        }
+
+        /// Runs `f` once, just before the operation that has `n` operations
+        /// of any kind ahead of it. Operations `f` itself issues are not
+        /// counted, so a loop over `n` visits every step between two calls.
+        pub fn hook_nth(&self, n: usize, f: impl FnOnce() + Send + 'static) {
+            *self.nth.lock().unwrap() = Some((n, Box::new(f)));
+        }
+
+        /// Drops a pending `hook_nth` closure; true when it had not run.
+        pub fn disarm_nth(&self) -> bool {
+            self.nth.lock().unwrap().take().is_some()
         }
 
         pub fn names(&self) -> Vec<String> {
@@ -2533,6 +2547,20 @@ pub(super) mod fake {
         }
 
         fn check(&self, op: Op, name: &str) -> Option<Fault> {
+            let nth = {
+                let mut slot = self.nth.lock().unwrap();
+                match slot.as_mut() {
+                    Some((0, _)) => slot.take().map(|(_, f)| f),
+                    Some((n, _)) => {
+                        *n -= 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(f) = nth {
+                f();
+            }
             let hook = {
                 let mut slot = self.hook.lock().unwrap();
                 if slot
@@ -3145,6 +3173,142 @@ mod tests {
         let (resolved, _, manifest) = env.sets.resolve_ha_baseline(&authority).unwrap().unwrap();
         assert_eq!(resolved, committed);
         assert_eq!(manifest, first);
+    }
+
+    /// S1 (DD-009 property P), exhaustive over one interleaving family: a
+    /// successor transfers and claims just before each coordination-store
+    /// operation of an old writer's publication in turn. The old writer
+    /// never commits after it, the frozen base is the head the old writer
+    /// last committed, and no orphaned set is ever resolved.
+    #[test]
+    fn transfer_at_every_publication_step_freezes_last_committed_head() {
+        let mut steps = 0;
+        for n in 0.. {
+            let env = setup();
+            let (authority, claim) = setup_ha(&env);
+            let (first, uploads) = prepare_ha(&env, &authority, &claim, BASE);
+            let committed = env
+                .sets
+                .publish_ha(&authority, &claim, &first, &uploads, BASE, &open)
+                .unwrap();
+            let (second, uploads) = prepare_ha(&env, &authority, &claim, BASE + 1000);
+            let slot = Arc::new(std::sync::Mutex::new(None));
+            let (rival, successor) = (authority.clone(), slot.clone());
+            env.meta.hook_nth(n, move || {
+                let current = rival.read().unwrap();
+                let prepared = rival
+                    .prepare_transfer(&current, 1, &current.record.revision)
+                    .unwrap();
+                *successor.lock().unwrap() = Some(rival.claim(&prepared, BASE + 1).unwrap().0);
+            });
+            let result =
+                env.sets
+                    .publish_ha(&authority, &claim, &second, &uploads, BASE + 1000, &open);
+            if env.meta.disarm_nth() {
+                // Every step was visited: the publication committed alone,
+                // and a transfer from here freezes its new head.
+                assert!(slot.lock().unwrap().is_none());
+                let published = result.unwrap();
+                let current = authority.read().unwrap();
+                assert_eq!(current, published);
+                let prepared = authority
+                    .prepare_transfer(&current, 1, &current.record.revision)
+                    .unwrap();
+                assert_eq!(prepared.record.base, published.record.head);
+                assert_ne!(prepared.record.base, committed.record.head);
+                assert!(env.sets.resolve_ha_baseline(&authority).unwrap().is_none());
+                break;
+            }
+            steps += 1;
+            assert!(
+                matches!(
+                    &result,
+                    Err(HaPublicationError::Authority(error))
+                        if matches!(**error, AuthorityError::Fenced { observed_epoch: 2 })
+                ),
+                "step {n}: {result:?}"
+            );
+            let successor = slot.lock().unwrap().take().unwrap();
+            let current = authority.read().unwrap();
+            assert_eq!(current.record.epoch, 2, "step {n}");
+            assert_eq!(current.record.phase, Phase::Recovering, "step {n}");
+            assert_eq!(
+                current.record.writer_id,
+                Some(successor.writer_id),
+                "step {n}"
+            );
+            assert!(current.record.head.is_none(), "step {n}");
+            assert_eq!(current.record.base, committed.record.head, "step {n}");
+            assert!(env.sets.resolve_ha_baseline(&authority).unwrap().is_none());
+            assert!(matches!(
+                authority.verify_writer(&claim),
+                Err(AuthorityError::Fenced { observed_epoch: 2 })
+            ));
+        }
+        assert!(steps >= 4, "only {steps} steps were interleaved");
+    }
+
+    /// S1: an old writer delayed after its writer check uploads and
+    /// publishes a whole set after a transfer and the successor's claim. The
+    /// set is Published and listed newest, yet nothing resolves it: the
+    /// successor's base is exactly the head committed before the transfer,
+    /// and the successor's own baseline becomes the only head.
+    #[test]
+    fn delayed_old_publication_after_transfer_is_never_selected() {
+        let env = setup();
+        let (authority, claim) = setup_ha(&env);
+        let (first, uploads) = prepare_ha(&env, &authority, &claim, BASE);
+        let committed = env
+            .sets
+            .publish_ha(&authority, &claim, &first, &uploads, BASE, &open)
+            .unwrap();
+        let frozen = committed.record.head.clone().unwrap();
+        let (delayed, uploads) = prepare_ha(&env, &authority, &claim, BASE + 5000);
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let (rival, successor) = (authority.clone(), slot.clone());
+        env.meta.hook(Op::Put, &delayed.manifest.set_id, move || {
+            let current = rival.read().unwrap();
+            let prepared = rival
+                .prepare_transfer(&current, 1, &current.record.revision)
+                .unwrap();
+            *successor.lock().unwrap() = Some(rival.claim(&prepared, BASE + 1).unwrap().0);
+        });
+        let error = env
+            .sets
+            .publish_ha(&authority, &claim, &delayed, &uploads, BASE + 5000, &open)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HaPublicationError::Authority(error)
+                if matches!(*error, AuthorityError::Fenced { observed_epoch: 2 })
+        ));
+        let successor = slot.lock().unwrap().take().unwrap();
+        assert_eq!(
+            record(&env, &delayed.manifest.set_id).state,
+            SetState::Published
+        );
+        assert_eq!(
+            env.sets.list().unwrap().sets[0].set_id,
+            delayed.manifest.set_id
+        );
+        let current = authority.read().unwrap();
+        assert_eq!(current.record.base.as_ref(), Some(&frozen));
+        assert!(current.record.head.is_none());
+        assert!(env.sets.resolve_ha_baseline(&authority).unwrap().is_none());
+        let (own, uploads) = prepare_ha(&env, &authority, &successor, BASE + 2000);
+        let served = env
+            .sets
+            .publish_ha(&authority, &successor, &own, &uploads, BASE + 2000, &open)
+            .unwrap();
+        assert_eq!(served.record.epoch, 2);
+        assert_eq!(served.record.base.as_ref(), Some(&frozen));
+        let (resolved, _, manifest) = env.sets.resolve_ha_baseline(&authority).unwrap().unwrap();
+        assert_eq!(resolved, served);
+        assert_eq!(manifest, own);
+        assert_eq!(
+            env.sets.list().unwrap().sets[0].set_id,
+            delayed.manifest.set_id
+        );
     }
 
     #[test]

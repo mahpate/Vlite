@@ -2555,6 +2555,69 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
 - **Gates unchanged.** `ArmFleet` still has no production constructor, and `reader_evidence_unproven`, `replica_stop_unproven` and every other gate still refuse. No dependency was added.
 - **Validation (offline only).** `cargo fmt --check`, `cargo clippy --locked --features server --lib -- -D warnings` and `cargo test --locked --features server --lib` pass (2965 passed, 0 failed, 10 ignored). No Azure call was made, and the `ha/` suites were not touched.
 
+### DD-009 S1: property P and the interleaving model are frozen (offline, 2026-12-02; agent implementation decisions)
+
+- **Source.** Coordinator decision 1 (DD-009), the design study's section 1.1 (property P) and section 6 slice 1, and the gap synthesis (`4a222315`) section 5, row S1.
+- **Property P as frozen.** Let T be the successful `prepare_transfer` CAS on the exact tenant authority object, which advances epoch E to E+1 and freezes the then-selected head into `base`. After T:
+  1. a writer whose claim belongs to E cannot publish another authoritative head, including a publication prepared before T and evaluated afterwards;
+  2. its later writes, flushes, recovery attempts and backup-state writes cannot change the successor's image;
+  3. the successor derives only from the exact verified selected base.
+
+  S1 tests outcome 1 and the base-selection half of outcome 3 against the existing authority and HA publication code. Outcome 2 and the restore half of outcome 3 need private images, so they are S2 and S7 work.
+- **Verdict.** Outcome 1 holds in the model for writers that are crashed, paused, delayed or partitioned while running the approved protocol. In every tested interleaving, the old writer is refused `Fenced { observed_epoch: 2 }` after T, `base` is exactly the head it last committed, and no orphaned set resolves. P does not hold against a principal with raw or retained store credentials, who can roll the record back past T (test e). Decision 2a places that case outside P.
+- **Stop condition.** The design study's stop condition rejects the design if P must also cover raw requests while unrestricted stale authority remains. Under the recorded fault model (2a) it does not apply. It applies again if that model is ever widened.
+- **Tests (5 new).** They were written to the slice acceptance criteria and passed on their first run, because the existing authority CAS already enforces outcome 1. There was no failing-first stage; the mutation table below is the evidence that they are load-bearing.
+  - (a) `cloud_backup::tests::transfer_at_every_publication_step_freezes_last_committed_head` is exhaustive over one interleaving family. For each n, a successor transfers and claims just before the n-th coordination-store operation of the old writer's second publication, until the hook no longer fires. Every interleaved step (at least four) fences the old writer, freezes the first committed head into `base`, leaves `head` empty and resolves no baseline. The uninterrupted publication is then frozen by a later transfer.
+  - (b) `authority::tests::head_committed_before_transfer_cas_is_frozen_into_base`: an old head advance between a transfer's read and its CAS makes that transfer `Lost` without writing. A retry from a fresh read freezes exactly that head, and the old writer is fenced afterwards with no byte change.
+  - (c) `cloud_backup::tests::delayed_old_publication_after_transfer_is_never_selected`: an old writer delayed after its writer check uploads and publishes a whole set after T and the successor's claim. The set is `Published` and newest in the listing but never resolves. The successor's own baseline becomes the only head, on the frozen base.
+  - (d) `authority::tests::barrier_retires_head_observation_without_changing_record`: the authority barrier changes only the ETag. A pre-barrier observation can neither advance (`HeadMoved`) nor transfer (`Lost`), and the writer rebases from a fresh read.
+  - (e) `authority::tests::raw_rollback_by_retained_credentials_is_outside_property_p` is a negative boundary. Raw bytes restored past T make `verify_writer` accept the fenced writer again: ETag, epoch and revision fence only writers that run the protocol.
+- **Test support.** The test-only fake `Memory` store in `cloud_backup.rs` gains `hook_nth(n, f)`, which runs `f` once before the n-th operation of any kind (operations issued by `f` are not counted), and `disarm_nth()`, which reports whether the hook never fired.
+- **Mutation evidence.** Each mutation was applied to `src/server/authority.rs`, the server-lib tests were run, and the file was restored and hash-checked.
+
+  | Mutation | Failed | New S1 tests that failed | Existing tests that also failed |
+  |---|---|---|---|
+  | M1: `advance_head` CAS on a freshly read ETag | 7 | (a), (b), (c), (d) | `head_moved_same_writer_is_rebased_not_overwritten`, `head_epoch_bump_invalidates_old_etag`, `head_unknown_commit_requires_exact_reference` |
+  | M2: `prepare_transfer` drops the head instead of freezing it into `base` | 5 | (a), (b), (c) | `head_epoch_bump_invalidates_old_etag`, `head_cannot_escape_through_new_baseline` |
+  | M3: `prepare_transfer` CAS on a freshly read ETag | 5 | (b), (d) | `authority_create_and_transfer_unknown_outcomes`, `authority_claim_and_transfer_ignore_wall_clock_time`, `head_epoch_bump_invalidates_old_etag` |
+  | M4: `advance_head` without its `check_writer` calls | 5 | (a), (b), (c) | `head_epoch_bump_invalidates_old_etag`, `head_cannot_escape_through_new_baseline` |
+
+  Test (e) is a boundary test and is not expected to fail under these mutations.
+- **What this does not do.** No production code changed. There is no `PreparedImage`, private root, attempt nonce, admission budget, reader change or routing change yet (S2-S4). P is a compliant-protocol property: it does not revoke credentials or fence ARM, Blob or SMB requests.
+- **Gates unchanged.** `actuator_fence_unproven`, `projection_freshness_unproven`, `reader_evidence_unproven`, `replica_stop_unproven`, `ClockCalibrationUnavailable`, GATE-005 and every other refusal stay closed. No dependency was added.
+- **Validation (offline only).**
+  - `cargo fmt --check` passes.
+  - `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` reports no error in `authority.rs` or `cloud_backup.rs`. It still fails at `6e03488d` on five test-code errors that the separate "HA CI green" session owns: `failover_phase_two_tests.rs:1346` and `:1437`, `aca/evidence/tests.rs:270`, and `worker/readers.rs:997-998`.
+  - `cargo test --locked --features server --lib`: 2970 passed, 0 failed, 10 ignored.
+  - No Azure call.
+
+### DD-009 frozen identity and ordering contract (S1 output, 2026-12-02; later slices code against this)
+
+Coordinator decision 2 asked for this contract once S1 landed. Each identifier below is distinct; none substitutes for another.
+
+- **E (authority epoch).** The `epoch` of `authority.json` in the tenant's authority prefix, taken only from one validated `Observed` read (`AuthorityStore::read`). Only a successful `prepare_transfer` CAS raises it, from E to E+1. The route epoch is derived from E. E is not the journal fence, the journal mutation generation, the reservation generation, control-state generation `A`, the memory-binding generation or a secret generation.
+- **Startup attempt (S2 implements).** Each writer process start creates a fresh attempt under E: a 128-bit nonce from the existing random-ID helper, an exclusively created private directory, and a `PreparedImage` bound to the tenant, lineage, E, the observed authority revision and ETag, the base identity and the nonce. Two contenders at the same E get distinct attempts, and at most one claims. An attempt is never resumed, rediscovered or re-claimed; a lost or unknown claim leaves it non-serving and quarantined.
+- **Claim.** `AuthorityStore::claim(prepared, now)` accepts only a `Recovering` record with no writer. It writes a fresh `writer_id` and `revision` with `If-Match` on the prepared ETag and returns `Claim { writer_id, epoch, revision }`. `Conflict` is `Lost`, and an unknown outcome counts only on an exact-bytes readback. A writer is admitted only while the record's epoch and `writer_id` equal its claim (`check_writer`); otherwise it is `Fenced`.
+- **Head publication.** `advance_head` is conditioned on the ETag the writer itself observed, never on a fresh read (mutations M1 and M4). On `Conflict` it re-reads: another writer or epoch is `Fenced`, and the same writer gets `HeadMoved` and must rebase.
+- **Transfer T.** `prepare_transfer` is conditioned on the observed ETag and revision. It sets epoch E+1, moves the selected head into `base` (keeping the old base when there is no head), clears the writer, and sets `Recovering` with a new revision. `Conflict` is `Lost`. P is anchored at the successful T.
+- **Authority barrier.** `barrier()` rewrites the same bytes conditioned on the ETag it read. It retires every older ETag without changing epoch, revision, writer or head. It is not a transfer, writer exclusion or an image generation.
+- **Journal fence.** Provisioning `Journal.fence` rises by one on every actuator owner change and is mirrored by the create-or-raise high-water mark `{prefix}/operations/{operation_id}/fence.json` (R1). It fences journal mutations by compliant actuators only. `Journal.generation` is a mutation counter. Neither is a storage fence, and neither is E.
+- **Reservation.** The phase-two create-only claim `failover-reservations/<target scope digest>/<generation>.json` scopes one failover operation. It takes effect only after an authority barrier and is re-read before every step (F1, F2). It does not establish database ownership or exclude the old writer.
+- **Policy A.** Control-state generation `A` (`control_state.rs`) versions the credential, tenant and read-routing policy that gateways authorize from, and is advanced by ETag CAS. It is never derived from E, the journal fence or an attempt nonce, and a route epoch never rolls back with it.
+- **Required order for one failover.**
+  1. Claim lifecycle and operation ownership of the exact target (journal fence).
+  2. Persist the phase-two reservation claim.
+  3. Retire prior authority ETags with the authority barrier.
+  4. Obtain and revalidate every currently required safety proof.
+  5. Read the verified archive position and produce the acknowledged loss report.
+  6. T: the `prepare_transfer` CAS (E to E+1, base frozen).
+  7. Restore a fresh private attempt and claim against that same observation.
+  8. Publish the new-epoch baseline and head.
+  9. Enable data admission, then publish or reconcile the successor route (CAS on the control-state directory, no route-epoch rollback).
+  10. Replace readers and classify abandoned attempts (quarantine only).
+
+  An old operation whose authority CAS won before step 3 is ordered before the new reservation and is reconciled, never erased. Step 4 still refuses in production (`actuator_fence_unproven` and the phase-two proofs); this order does not replace infrastructure exclusion.
+
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 
 - **Status and scope.** FileREST observation `120127aa` is committed at `b1b46a7d1c2038364227b96616c05eceb2854f7e`; ACA actuator observation `238a9f2d` at `ac1d07e676456e74ceb5e00d712ca673aa6e03f9`. Neither completes HA qualification. This follow-up made read-only Azure queries and local checks only: no new clock/scale deployment or live MEAS-004/005 result. The remaining work is not waiting for routine user approval, and no unspecified "measurement design decision" is claimed as a blocker.

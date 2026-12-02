@@ -965,4 +965,98 @@ mod tests {
             assert!(!api.message.contains(&store.read().unwrap().etag));
         }
     }
+
+    /// S1 (DD-009 property P): an old head advance that lands between a
+    /// transfer's read and its CAS defeats that transfer. Retried from a
+    /// fresh read, the transfer freezes exactly the head the old writer
+    /// committed, and the old writer is fenced from then on.
+    #[test]
+    fn head_committed_before_transfer_cas_is_frozen_into_base() {
+        let (memory, store) = setup();
+        let (claim, served) = serving(&store);
+        let stale = store.read().unwrap();
+        assert_eq!(stale, served);
+        let advanced = store.advance_head(&claim, &served, head(1, 11)).unwrap();
+        let bytes = memory.raw(KEY).unwrap();
+        assert!(matches!(
+            store.prepare_transfer(&stale, 1, &stale.record.revision),
+            Err(AuthorityError::Lost)
+        ));
+        assert_eq!(memory.raw(KEY).unwrap(), bytes);
+        let fresh = store.read().unwrap();
+        assert_eq!(fresh, advanced);
+        assert!(matches!(
+            store.prepare_transfer(&fresh, 1, &stale.record.revision),
+            Err(AuthorityError::Invalid)
+        ));
+        let transferred = store
+            .prepare_transfer(&fresh, 1, &fresh.record.revision)
+            .unwrap();
+        assert_eq!(transferred.record.base, Some(head(1, 11)));
+        let frozen = memory.raw(KEY).unwrap();
+        assert!(matches!(
+            store.advance_head(&claim, &advanced, head(1, 12)),
+            Err(AuthorityError::Fenced { observed_epoch: 2 })
+        ));
+        assert_eq!(memory.raw(KEY).unwrap(), frozen);
+    }
+
+    /// S1: the barrier retires the observed journal version (the authority
+    /// ETag) without changing epoch, revision, writer or head. It is not the
+    /// tenant reservation generation and not a route snapshot; those are
+    /// separate counters (see the barrier tests in
+    /// `tenant_provisioning::guard`). A writer holding a pre-barrier
+    /// observation cannot advance from it, and must rebase on a fresh read.
+    #[test]
+    fn barrier_retires_head_observation_without_changing_record() {
+        let (memory, store) = setup();
+        let (claim, served) = serving(&store);
+        let bytes = memory.raw(KEY).unwrap();
+        let barriered = store.barrier().unwrap().unwrap();
+        assert_eq!(barriered.record, served.record);
+        assert_ne!(barriered.etag, served.etag);
+        assert_eq!(memory.raw(KEY).unwrap(), bytes);
+        assert!(matches!(
+            store.advance_head(&claim, &served, head(1, 11)),
+            Err(AuthorityError::HeadMoved(current)) if current == barriered
+        ));
+        assert!(matches!(
+            store.prepare_transfer(&served, 1, &served.record.revision),
+            Err(AuthorityError::Lost)
+        ));
+        assert_eq!(memory.raw(KEY).unwrap(), bytes);
+        assert_eq!(store.verify_writer(&claim).unwrap(), barriered);
+        assert_eq!(
+            store
+                .advance_head(&claim, &barriered, head(1, 11))
+                .unwrap()
+                .record
+                .head,
+            Some(head(1, 11))
+        );
+    }
+
+    /// S1 negative boundary, outside property P (DD-009 decision 2a): a
+    /// principal holding raw or retained store credentials can roll the
+    /// record back past a transfer, and the authority then accepts the
+    /// fenced writer again. ETag, epoch and revision fence only writers that
+    /// run this protocol; they are not a resource-side fence, so
+    /// `actuator_fence_unproven` stays closed.
+    #[test]
+    fn raw_rollback_by_retained_credentials_is_outside_property_p() {
+        let (memory, store) = setup();
+        let (claim, served) = serving(&store);
+        let old = memory.raw(KEY).unwrap();
+        store
+            .prepare_transfer(&served, 1, &served.record.revision)
+            .unwrap();
+        assert!(matches!(
+            store.verify_writer(&claim),
+            Err(AuthorityError::Fenced { observed_epoch: 2 })
+        ));
+        memory.set_raw(KEY, &old);
+        let readmitted = store.verify_writer(&claim).unwrap();
+        assert_eq!(readmitted.record, served.record);
+        assert_ne!(readmitted.etag, served.etag);
+    }
 }
