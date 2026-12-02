@@ -1,0 +1,1541 @@
+== legacy writer, authority false
+GET /ready -> 200 epoch -
+  body {"status":"ready"}
+GET /v1/admin/cloud-backup -> 200 epoch -
+  body {"configured":false,"installation_id":"<h16-1>","next_run_unix_ms":null,"policy":null,"policy_uncertain":false,"running":false,"status":{"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":null,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":null,"last_success_unix_ms":null,"pending":null,"policy_updated_unix_ms":null,"published":0,"runs":0,"skipped_busy":0}}
+PUT /v1/admin/cloud-backup -> 200 epoch -
+  body {"configured":true,"installation_id":"<h16-1>","next_run_unix_ms":<ms>,"policy":{"archive":{"enabled":true,"interval_secs":60},"drill_every":0,"enabled":true,"interval_secs":3600,"keep_days":30,"keep_sets":3,"orphan_grace_hours":24,"retention_enabled":false,"target":{"account":"vlitebackup","auth":"managed_identity","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}},"policy_uncertain":false,"running":true,"status":{"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":null,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":null,"last_success_unix_ms":null,"pending":null,"policy_updated_unix_ms":<ms>,"published":0,"runs":0,"skipped_busy":0}}
+archive_now
+  body error 409 pitr_baseline_missing no published snapshot to archive after; the next snapshot publishes the baseline
+initial_base
+  body null
+  io meta get vlite/prod/owner.json
+  io meta put(create) vlite/prod/owner.json
+  io meta put(create) vlite/prod/sets/<set1>/record.json
+  io data put_file(create) vlite/prod/sets/<set1>/objects/<h64-1>
+  io data download vlite/prod/sets/<set1>/objects/<h64-1>
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-2>
+  io data download vlite/prod/sets/<set1>/objects/<h64-2>
+  io data put(create) vlite/prod/sets/<set1>/manifest.json
+  io meta put(match "3") vlite/prod/sets/<set1>/record.json
+initial_base again
+  body null
+PUT /v1/vectors/5 -> 204 epoch -
+  body (empty)
+GET /v1/vectors/5 -> 200 epoch -
+  body {"id":"5","metadata":{},"payload_base64":"","revision":"5","vector":[5.0,0.5,-1.0]}
+POST /v1/search -> 200 epoch -
+  body {"hits":[{"distance":0.0,"id":"5"},{"distance":1.0,"id":"4"}]}
+archive_now
+  body {"checkpoint":{"base_sequence":4,"bundle_bytes":1748,"bundle_sha256":"<h64-3>","captured_unix_ms":<ms>,"chain_sha256":"<h64-4>","segment_bytes":180,"segment_sha256":"<h64-5>","sequence":5},"checkpoints":1,"set_id":"<set1>"}
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io data get vlite/prod/sets/<set1>/archive.json
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-5>
+  io data download vlite/prod/sets/<set1>/objects/<h64-5>
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-3>
+  io data download vlite/prod/sets/<set1>/objects/<h64-3>
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io data get vlite/prod/sets/<set1>/archive.json
+  io data put(create) vlite/prod/sets/<set1>/archive.json
+POST /v1/admin/cloud-backup/run -> 201 epoch -
+  body {"collection":null,"drill":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-6>","pins":[],"revision":"<h16-2>","schema":"vlite.cloud-backup-record/1","set_id":"<set2>","state":"published","updated_unix_ms":<ms>},"set_id":"<set2>","settled":null}
+  io meta get vlite/prod/owner.json
+  io meta put(create) vlite/prod/sets/<set2>/record.json
+  io data put_file(create) vlite/prod/sets/<set2>/objects/<h64-7>
+  io data download vlite/prod/sets/<set2>/objects/<h64-7>
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-8>
+  io data download vlite/prod/sets/<set2>/objects/<h64-8>
+  io data put(create) vlite/prod/sets/<set2>/manifest.json
+  io meta put(match "5") vlite/prod/sets/<set2>/record.json
+PUT /v1/vectors/6 -> 204 epoch -
+  body (empty)
+archive_now
+  body {"checkpoint":{"base_sequence":5,"bundle_bytes":1748,"bundle_sha256":"<h64-9>","captured_unix_ms":<ms>,"chain_sha256":"<h64-10>","segment_bytes":180,"segment_sha256":"<h64-11>","sequence":6},"checkpoints":1,"set_id":"<set2>"}
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io data get vlite/prod/sets/<set2>/archive.json
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-11>
+  io data download vlite/prod/sets/<set2>/objects/<h64-11>
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-9>
+  io data download vlite/prod/sets/<set2>/objects/<h64-9>
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io data get vlite/prod/sets/<set2>/archive.json
+  io data put(create) vlite/prod/sets/<set2>/archive.json
+GET /v1/admin/cloud-backup -> 200 epoch -
+  body {"configured":true,"installation_id":"<h16-1>","next_run_unix_ms":<ms>,"policy":{"archive":{"enabled":true,"interval_secs":60},"drill_every":0,"enabled":true,"interval_secs":3600,"keep_days":30,"keep_sets":3,"orphan_grace_hours":24,"retention_enabled":false,"target":{"account":"vlitebackup","auth":"managed_identity","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}},"policy_uncertain":false,"running":false,"status":{"archive":{"baseline_checkpoints":1,"baseline_set":"<set2>","checkpoints":2,"failures":1,"last_attempt_unix_ms":<ms>,"last_checkpoint_sequence":6,"last_checkpoint_unix_ms":<ms>,"last_error":null,"runs":3},"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":<ms>,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":"<set2>","last_success_unix_ms":<ms>,"pending":null,"policy_updated_unix_ms":<ms>,"published":2,"runs":2,"skipped_busy":0}}
+GET /v1/admin/cloud-backup/sets -> 200 epoch -
+  body {"installation_id":"<h16-1>","sets":[{"data_objects":6,"error":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-6>","pins":[],"revision":"<h16-2>","schema":"vlite.cloud-backup-record/1","set_id":"<set2>","state":"published","updated_unix_ms":<ms>},"set_id":"<set2>"},{"data_objects":6,"error":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-12>","pins":[],"revision":"<h16-3>","schema":"vlite.cloud-backup-record/1","set_id":"<set1>","state":"published","updated_unix_ms":<ms>},"set_id":"<set1>"}],"tombstoned":[]}
+  io meta list vlite/prod/sets/
+  io data list vlite/prod/sets/
+  io meta get vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/sets/<set1>/record.json
+GET /v1/admin/serve-status -> 200 epoch -
+  body {"archive":{"baseline_checkpoints":1,"baseline_set":"<set2>","checkpoints":2,"failures":1,"last_checkpoint_age_ms":<ms>,"last_checkpoint_sequence":6,"last_checkpoint_unix_ms":<ms>,"last_error":null},"binding_generation":0,"draining":false,"epoch":null,"format_version":5,"lineage":"<h16-4>","mode":"standalone","note":"writer/reader roles add no write capacity: one writer accepts every write; readers serve the state they opened","read_only":false,"reader":null,"sequence":6,"uptime_ms":<ms>}
+GET /ready -> 200 epoch -
+  body {"status":"ready"}
+runtime state.json
+  {
+    "format": 1,
+    "policy": {
+      "archive": {
+        "enabled": true,
+        "interval_secs": 60
+      },
+      "drill_every": 0,
+      "enabled": true,
+      "interval_secs": 3600,
+      "keep_days": 30,
+      "keep_sets": 3,
+      "orphan_grace_hours": 24,
+      "retention_enabled": false,
+      "target": {
+        "account": "vlitebackup",
+        "auth": "managed_identity",
+        "container": "vlite-data",
+        "coordination_container": "vlite-meta",
+        "prefix": "vlite/prod/"
+      }
+    },
+    "status": {
+      "archive": {
+        "baseline_checkpoints": 1,
+        "baseline_set": "<set2>",
+        "checkpoints": 2,
+        "failures": 1,
+        "last_attempt_unix_ms": <ms>,
+        "last_checkpoint_sequence": 6,
+        "last_checkpoint_unix_ms": <ms>,
+        "last_error": null,
+        "runs": 3
+      },
+      "clock_reset_unix_ms": null,
+      "drill_failures": 0,
+      "drills": 0,
+      "failures": 0,
+      "interrupted": 0,
+      "job": null,
+      "last_attempt_unix_ms": <ms>,
+      "last_collection": null,
+      "last_drill": null,
+      "last_error": null,
+      "last_failure_unix_ms": null,
+      "last_set": "<set2>",
+      "last_success_unix_ms": <ms>,
+      "pending": null,
+      "policy_updated_unix_ms": <ms>,
+      "published": 2,
+      "runs": 2,
+      "skipped_busy": 0
+    }
+  }
+runtime file installation-id
+runtime file staging/
+runtime file state.json
+object data vlite/prod/sets/<set1>/archive.json
+  {
+    "schema": "vlite.cloud-backup-archive/1",
+    "set_id": "<set1>",
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "header_sha256": "<h64-13>",
+    "baseline_sequence": 4,
+    "baseline_sha256": "<h64-1>",
+    "checkpoints": [
+      {
+        "sequence": 5,
+        "base_sequence": 4,
+        "segment_sha256": "<h64-5>",
+        "segment_bytes": 180,
+        "bundle_sha256": "<h64-3>",
+        "bundle_bytes": 1748,
+        "chain_sha256": "<h64-4>",
+        "captured_unix_ms": <ms>
+      }
+    ]
+  }
+object data vlite/prod/sets/<set1>/manifest.json
+  {
+    "schema": "vlite.cloud-backup-manifest/1",
+    "set_id": "<set1>",
+    "installation_id": "<h16-1>",
+    "created_unix_ms": <ms>,
+    "vlite_version": "0.7.12",
+    "source_lineage": "<h16-4>",
+    "encrypted": false,
+    "rekey_only": true,
+    "database": {
+      "format_version": 5,
+      "dimensions": 3,
+      "live_records": 4,
+      "commits": 4,
+      "collections": 1,
+      "open_imports": 0,
+      "bytes": 296,
+      "crc32": 1882961771
+    },
+    "objects": [
+      {
+        "role": "database",
+        "sha256": "<h64-1>",
+        "bytes": 296
+      },
+      {
+        "role": "recovery_bundle",
+        "sha256": "<h64-2>",
+        "bytes": 1748
+      }
+    ],
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-1>
+  296 bytes
+object data vlite/prod/sets/<set1>/objects/<h64-2>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-1>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-3>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-4>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-5>
+  180 bytes
+object data vlite/prod/sets/<set2>/archive.json
+  {
+    "schema": "vlite.cloud-backup-archive/1",
+    "set_id": "<set2>",
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "header_sha256": "<h64-13>",
+    "baseline_sequence": 5,
+    "baseline_sha256": "<h64-7>",
+    "checkpoints": [
+      {
+        "sequence": 6,
+        "base_sequence": 5,
+        "segment_sha256": "<h64-11>",
+        "segment_bytes": 180,
+        "bundle_sha256": "<h64-9>",
+        "bundle_bytes": 1748,
+        "chain_sha256": "<h64-10>",
+        "captured_unix_ms": <ms>
+      }
+    ]
+  }
+object data vlite/prod/sets/<set2>/manifest.json
+  {
+    "schema": "vlite.cloud-backup-manifest/1",
+    "set_id": "<set2>",
+    "installation_id": "<h16-1>",
+    "created_unix_ms": <ms>,
+    "vlite_version": "0.7.12",
+    "source_lineage": "<h16-4>",
+    "encrypted": false,
+    "rekey_only": true,
+    "database": {
+      "format_version": 5,
+      "dimensions": 3,
+      "live_records": 5,
+      "commits": 5,
+      "collections": 1,
+      "open_imports": 0,
+      "bytes": 360,
+      "crc32": 929276952
+    },
+    "objects": [
+      {
+        "role": "database",
+        "sha256": "<h64-7>",
+        "bytes": 360
+      },
+      {
+        "role": "recovery_bundle",
+        "sha256": "<h64-8>",
+        "bytes": 1748
+      }
+    ],
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    }
+  }
+object data vlite/prod/sets/<set2>/objects/<h64-11>
+  180 bytes
+object data vlite/prod/sets/<set2>/objects/<h64-7>
+  360 bytes
+object data vlite/prod/sets/<set2>/objects/<h64-8>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-7>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set2>/objects/<h64-9>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-10>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-14>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object meta vlite/prod/authority.json
+  23 bytes
+object meta vlite/prod/owner.json
+  {
+    "schema": "vlite.cloud-backup-owner/1",
+    "installation_id": "<h16-1>",
+    "created_unix_ms": <ms>
+  }
+object meta vlite/prod/sets/<set1>/record.json
+  {
+    "schema": "vlite.cloud-backup-record/1",
+    "set_id": "<set1>",
+    "installation_id": "<h16-1>",
+    "state": "published",
+    "created_unix_ms": <ms>,
+    "updated_unix_ms": <ms>,
+    "revision": "<h16-3>",
+    "manifest_sha256": "<h64-12>",
+    "pins": [],
+    "last_drill": null,
+    "delete_reason": null
+  }
+object meta vlite/prod/sets/<set2>/record.json
+  {
+    "schema": "vlite.cloud-backup-record/1",
+    "set_id": "<set2>",
+    "installation_id": "<h16-1>",
+    "state": "published",
+    "created_unix_ms": <ms>,
+    "updated_unix_ms": <ms>,
+    "revision": "<h16-2>",
+    "manifest_sha256": "<h64-6>",
+    "pins": [],
+    "last_drill": null,
+    "delete_reason": null
+  }
+== legacy writer, authority true
+GET /ready -> 200 epoch 1
+  body {"epoch":1,"mode":"writer","status":"ready"}
+GET /v1/admin/cloud-backup -> 200 epoch 1
+  body {"configured":false,"installation_id":"<h16-1>","next_run_unix_ms":null,"policy":null,"policy_uncertain":false,"running":false,"status":{"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":null,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":null,"last_success_unix_ms":null,"pending":null,"policy_updated_unix_ms":null,"published":0,"runs":0,"skipped_busy":0}}
+PUT /v1/admin/cloud-backup -> 200 epoch 1
+  body {"configured":true,"installation_id":"<h16-1>","next_run_unix_ms":<ms>,"policy":{"archive":{"enabled":true,"interval_secs":60},"drill_every":0,"enabled":true,"interval_secs":3600,"keep_days":30,"keep_sets":3,"orphan_grace_hours":24,"retention_enabled":false,"target":{"account":"vlitebackup","auth":"managed_identity","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}},"policy_uncertain":false,"running":true,"status":{"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":null,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":null,"last_success_unix_ms":null,"pending":null,"policy_updated_unix_ms":<ms>,"published":0,"runs":0,"skipped_busy":0}}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+archive_now
+  body error 409 pitr_baseline_missing no published snapshot to archive after; the next snapshot publishes the baseline
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta put(create) vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+initial_base
+  body null
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta put(create) vlite/prod/sets/<set1>/record.json
+  io meta get vlite/prod/authority.json
+  io data put_file(create) vlite/prod/sets/<set1>/objects/<h64-1>
+  io data download vlite/prod/sets/<set1>/objects/<h64-1>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-2>
+  io data download vlite/prod/sets/<set1>/objects/<h64-2>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set1>/manifest.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "4") vlite/prod/sets/<set1>/record.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "2") vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+initial_base again
+  body null
+PUT /v1/vectors/5 -> 204 epoch 1
+  body (empty)
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+GET /v1/vectors/5 -> 200 epoch 1
+  body {"id":"5","metadata":{},"payload_base64":"","revision":"5","vector":[5.0,0.5,-1.0]}
+POST /v1/search -> 200 epoch 1
+  body {"hits":[{"distance":0.0,"id":"5"},{"distance":1.0,"id":"4"}]}
+archive_now
+  body {"checkpoint":{"base_sequence":4,"bundle_bytes":1748,"bundle_sha256":"<h64-3>","captured_unix_ms":<ms>,"chain_sha256":"<h64-4>","segment_bytes":180,"segment_sha256":"<h64-5>","sequence":5},"checkpoints":1,"set_id":"<set1>"}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-5>
+  io data download vlite/prod/sets/<set1>/objects/<h64-5>
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-3>
+  io data download vlite/prod/sets/<set1>/objects/<h64-3>
+  io data put(create) vlite/prod/sets/<set1>/objects/<h64-6>
+  io data download vlite/prod/sets/<set1>/objects/<h64-6>
+  io meta get vlite/prod/sets/<set1>/record.json
+  io data get vlite/prod/sets/<set1>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "6") vlite/prod/authority.json
+POST /v1/admin/cloud-backup/run -> 201 epoch 1
+  body {"collection":null,"drill":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-7>","pins":[],"revision":"<h16-2>","schema":"vlite.cloud-backup-record/1","set_id":"<set2>","state":"published","updated_unix_ms":<ms>},"set_id":"<set2>","settled":null}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta put(create) vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/authority.json
+  io data put_file(create) vlite/prod/sets/<set2>/objects/<h64-8>
+  io data download vlite/prod/sets/<set2>/objects/<h64-8>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-9>
+  io data download vlite/prod/sets/<set2>/objects/<h64-9>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set2>/manifest.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "8") vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "7") vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io meta get vlite/prod/authority.json
+PUT /v1/vectors/6 -> 204 epoch 1
+  body (empty)
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+archive_now
+  body {"checkpoint":{"base_sequence":5,"bundle_bytes":1748,"bundle_sha256":"<h64-10>","captured_unix_ms":<ms>,"chain_sha256":"<h64-11>","segment_bytes":180,"segment_sha256":"<h64-12>","sequence":6},"checkpoints":1,"set_id":"<set2>"}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-12>
+  io data download vlite/prod/sets/<set2>/objects/<h64-12>
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-10>
+  io data download vlite/prod/sets/<set2>/objects/<h64-10>
+  io data put(create) vlite/prod/sets/<set2>/objects/<h64-13>
+  io data download vlite/prod/sets/<set2>/objects/<h64-13>
+  io meta get vlite/prod/sets/<set2>/record.json
+  io data get vlite/prod/sets/<set2>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "10") vlite/prod/authority.json
+GET /v1/admin/cloud-backup -> 200 epoch 1
+  body {"configured":true,"installation_id":"<h16-1>","next_run_unix_ms":<ms>,"policy":{"archive":{"enabled":true,"interval_secs":60},"drill_every":0,"enabled":true,"interval_secs":3600,"keep_days":30,"keep_sets":3,"orphan_grace_hours":24,"retention_enabled":false,"target":{"account":"vlitebackup","auth":"managed_identity","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}},"policy_uncertain":false,"running":false,"status":{"archive":{"baseline_checkpoints":1,"baseline_set":"<set2>","checkpoints":2,"failures":1,"last_attempt_unix_ms":<ms>,"last_checkpoint_sequence":6,"last_checkpoint_unix_ms":<ms>,"last_error":null,"runs":3},"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":0,"interrupted":0,"job":null,"last_attempt_unix_ms":<ms>,"last_collection":null,"last_drill":null,"last_error":null,"last_failure_unix_ms":null,"last_set":"<set2>","last_success_unix_ms":<ms>,"pending":null,"policy_updated_unix_ms":<ms>,"published":2,"runs":2,"skipped_busy":0}}
+GET /v1/admin/cloud-backup/sets -> 200 epoch 1
+  body {"installation_id":"<h16-1>","sets":[{"data_objects":6,"error":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-7>","pins":[],"revision":"<h16-2>","schema":"vlite.cloud-backup-record/1","set_id":"<set2>","state":"published","updated_unix_ms":<ms>},"set_id":"<set2>"},{"data_objects":6,"error":null,"record":{"created_unix_ms":<ms>,"delete_reason":null,"installation_id":"<h16-1>","last_drill":null,"manifest_sha256":"<h64-14>","pins":[],"revision":"<h16-3>","schema":"vlite.cloud-backup-record/1","set_id":"<set1>","state":"published","updated_unix_ms":<ms>},"set_id":"<set1>"}],"tombstoned":[]}
+  io meta list vlite/prod/sets/
+  io data list vlite/prod/sets/
+  io meta get vlite/prod/sets/<set2>/record.json
+  io meta get vlite/prod/sets/<set1>/record.json
+GET /v1/admin/serve-status -> 200 epoch 1
+  body {"archive":{"baseline_checkpoints":1,"baseline_set":"<set2>","checkpoints":2,"failures":1,"last_checkpoint_age_ms":<ms>,"last_checkpoint_sequence":6,"last_checkpoint_unix_ms":<ms>,"last_error":null},"binding_generation":0,"draining":false,"epoch":1,"format_version":5,"lineage":"<h16-4>","mode":"writer","note":"writer/reader roles add no write capacity: one writer accepts every write; readers serve the state they opened","read_only":false,"reader":null,"sequence":6,"uptime_ms":<ms>}
+GET /ready -> 200 epoch 1
+  body {"epoch":1,"mode":"writer","status":"ready"}
+POST /v1/admin/cloud-backup/run -> 503 epoch 1
+  body {"error":{"code":"writer_authority_unresolved","message":"the writer authority update could not be confirmed"}}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta put(create) vlite/prod/sets/<set3>/record.json
+  io meta get vlite/prod/authority.json
+  io data put_file(create) vlite/prod/sets/<set3>/objects/<h64-15>
+  io data download vlite/prod/sets/<set3>/objects/<h64-15>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set3>/objects/<h64-16>
+  io data download vlite/prod/sets/<set3>/objects/<h64-16>
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set3>/manifest.json
+  io data get vlite/prod/sets/<set3>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "12") vlite/prod/sets/<set3>/record.json
+  io meta get vlite/prod/sets/<set3>/record.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "11") vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+PUT /v1/vectors/7 -> 204 epoch 1
+  body (empty)
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+GET /ready -> 200 epoch 1
+  body {"epoch":1,"mode":"writer","status":"ready"}
+archive_now
+  body {"checkpoint":{"base_sequence":6,"bundle_bytes":1748,"bundle_sha256":"<h64-17>","captured_unix_ms":<ms>,"chain_sha256":"<h64-18>","segment_bytes":180,"segment_sha256":"<h64-19>","sequence":7},"checkpoints":1,"set_id":"<set3>"}
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/owner.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set3>/record.json
+  io meta get vlite/prod/sets/<set3>/record.json
+  io data get vlite/prod/sets/<set3>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/sets/<set3>/record.json
+  io data get vlite/prod/sets/<set3>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta get vlite/prod/authority.json
+  io data put(create) vlite/prod/sets/<set3>/objects/<h64-19>
+  io data download vlite/prod/sets/<set3>/objects/<h64-19>
+  io data put(create) vlite/prod/sets/<set3>/objects/<h64-17>
+  io data download vlite/prod/sets/<set3>/objects/<h64-17>
+  io data put(create) vlite/prod/sets/<set3>/objects/<h64-20>
+  io data download vlite/prod/sets/<set3>/objects/<h64-20>
+  io meta get vlite/prod/sets/<set3>/record.json
+  io data get vlite/prod/sets/<set3>/manifest.json
+  io meta get vlite/prod/authority.json
+  io meta put(match "14") vlite/prod/authority.json
+GET /v1/admin/cloud-backup -> 200 epoch 1
+  body {"configured":true,"installation_id":"<h16-1>","next_run_unix_ms":<ms>,"policy":{"archive":{"enabled":true,"interval_secs":60},"drill_every":0,"enabled":true,"interval_secs":3600,"keep_days":30,"keep_sets":3,"orphan_grace_hours":24,"retention_enabled":false,"target":{"account":"vlitebackup","auth":"managed_identity","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}},"policy_uncertain":false,"running":false,"status":{"archive":{"baseline_checkpoints":1,"baseline_set":"<set3>","checkpoints":3,"failures":1,"last_attempt_unix_ms":<ms>,"last_checkpoint_sequence":7,"last_checkpoint_unix_ms":<ms>,"last_error":null,"runs":4},"clock_reset_unix_ms":null,"drill_failures":0,"drills":0,"failures":1,"interrupted":0,"job":null,"last_attempt_unix_ms":<ms>,"last_collection":null,"last_drill":null,"last_error":{"code":"writer_authority_unresolved","message":"the writer authority update could not be confirmed"},"last_failure_unix_ms":<ms>,"last_set":"<set2>","last_success_unix_ms":<ms>,"pending":null,"policy_updated_unix_ms":<ms>,"published":2,"runs":3,"skipped_busy":0}}
+runtime state.json
+  {
+    "format": 1,
+    "policy": {
+      "archive": {
+        "enabled": true,
+        "interval_secs": 60
+      },
+      "drill_every": 0,
+      "enabled": true,
+      "interval_secs": 3600,
+      "keep_days": 30,
+      "keep_sets": 3,
+      "orphan_grace_hours": 24,
+      "retention_enabled": false,
+      "target": {
+        "account": "vlitebackup",
+        "auth": "managed_identity",
+        "container": "vlite-data",
+        "coordination_container": "vlite-meta",
+        "prefix": "vlite/prod/"
+      }
+    },
+    "status": {
+      "archive": {
+        "baseline_checkpoints": 1,
+        "baseline_set": "<set3>",
+        "checkpoints": 3,
+        "failures": 1,
+        "last_attempt_unix_ms": <ms>,
+        "last_checkpoint_sequence": 7,
+        "last_checkpoint_unix_ms": <ms>,
+        "last_error": null,
+        "runs": 4
+      },
+      "clock_reset_unix_ms": null,
+      "drill_failures": 0,
+      "drills": 0,
+      "failures": 1,
+      "interrupted": 0,
+      "job": null,
+      "last_attempt_unix_ms": <ms>,
+      "last_collection": null,
+      "last_drill": null,
+      "last_error": {
+        "code": "writer_authority_unresolved",
+        "message": "the writer authority update could not be confirmed"
+      },
+      "last_failure_unix_ms": <ms>,
+      "last_set": "<set2>",
+      "last_success_unix_ms": <ms>,
+      "pending": null,
+      "policy_updated_unix_ms": <ms>,
+      "published": 2,
+      "runs": 3,
+      "skipped_busy": 0
+    }
+  }
+runtime file installation-id
+runtime file staging/
+runtime file state.json
+object data vlite/prod/sets/<set1>/manifest.json
+  {
+    "schema": "vlite.cloud-backup-ha-manifest/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "manifest": {
+      "schema": "vlite.cloud-backup-manifest/1",
+      "set_id": "<set1>",
+      "installation_id": "<h16-1>",
+      "created_unix_ms": <ms>,
+      "vlite_version": "0.7.12",
+      "source_lineage": "<h16-4>",
+      "encrypted": false,
+      "rekey_only": true,
+      "database": {
+        "format_version": 5,
+        "dimensions": 3,
+        "live_records": 4,
+        "commits": 4,
+        "collections": 1,
+        "open_imports": 0,
+        "bytes": 296,
+        "crc32": 1882961771
+      },
+      "objects": [
+        {
+          "role": "database",
+          "sha256": "<h64-1>",
+          "bytes": 296
+        },
+        {
+          "role": "recovery_bundle",
+          "sha256": "<h64-2>",
+          "bytes": 1748
+        }
+      ],
+      "policy": {
+        "revision_unix_ms": <ms>,
+        "sha256": "<h64-21>",
+        "retention_enabled": false,
+        "keep_sets": 3,
+        "keep_days": 30
+      }
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-1>
+  296 bytes
+object data vlite/prod/sets/<set1>/objects/<h64-2>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-1>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-3>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-4>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set1>/objects/<h64-5>
+  180 bytes
+object data vlite/prod/sets/<set1>/objects/<h64-6>
+  {
+    "schema": "vlite.cloud-backup-ha-archive/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "prior_head_sha256": "<h64-22>",
+    "prior_head": {
+      "epoch": 1,
+      "set_id": "<set1>",
+      "manifest_sha256": "<h64-14>",
+      "index_sha256": null,
+      "sequence": 4,
+      "chain_sha256": "<h64-1>"
+    },
+    "set_id": "<set1>",
+    "installation_id": "<h16-1>",
+    "header_sha256": "<h64-23>",
+    "baseline_sequence": 4,
+    "baseline_sha256": "<h64-1>",
+    "checkpoints": [
+      {
+        "schema": "vlite.cloud-backup-ha-checkpoint/1",
+        "authority": {
+          "writer_id": "<h32-1>",
+          "epoch": 1,
+          "scope_id": "runtime",
+          "lineage": "<h16-4>"
+        },
+        "checkpoint": {
+          "sequence": 5,
+          "base_sequence": 4,
+          "segment_sha256": "<h64-5>",
+          "segment_bytes": 180,
+          "bundle_sha256": "<h64-3>",
+          "bundle_bytes": 1748,
+          "chain_sha256": "<h64-4>",
+          "captured_unix_ms": <ms>
+        }
+      }
+    ]
+  }
+object data vlite/prod/sets/<set2>/manifest.json
+  {
+    "schema": "vlite.cloud-backup-ha-manifest/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "manifest": {
+      "schema": "vlite.cloud-backup-manifest/1",
+      "set_id": "<set2>",
+      "installation_id": "<h16-1>",
+      "created_unix_ms": <ms>,
+      "vlite_version": "0.7.12",
+      "source_lineage": "<h16-4>",
+      "encrypted": false,
+      "rekey_only": true,
+      "database": {
+        "format_version": 5,
+        "dimensions": 3,
+        "live_records": 5,
+        "commits": 5,
+        "collections": 1,
+        "open_imports": 0,
+        "bytes": 360,
+        "crc32": 929276952
+      },
+      "objects": [
+        {
+          "role": "database",
+          "sha256": "<h64-8>",
+          "bytes": 360
+        },
+        {
+          "role": "recovery_bundle",
+          "sha256": "<h64-9>",
+          "bytes": 1748
+        }
+      ],
+      "policy": {
+        "revision_unix_ms": <ms>,
+        "sha256": "<h64-21>",
+        "retention_enabled": false,
+        "keep_sets": 3,
+        "keep_days": 30
+      }
+    }
+  }
+object data vlite/prod/sets/<set2>/objects/<h64-10>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-11>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set2>/objects/<h64-12>
+  180 bytes
+object data vlite/prod/sets/<set2>/objects/<h64-13>
+  {
+    "schema": "vlite.cloud-backup-ha-archive/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "prior_head_sha256": "<h64-24>",
+    "prior_head": {
+      "epoch": 1,
+      "set_id": "<set2>",
+      "manifest_sha256": "<h64-7>",
+      "index_sha256": null,
+      "sequence": 5,
+      "chain_sha256": "<h64-8>"
+    },
+    "set_id": "<set2>",
+    "installation_id": "<h16-1>",
+    "header_sha256": "<h64-23>",
+    "baseline_sequence": 5,
+    "baseline_sha256": "<h64-8>",
+    "checkpoints": [
+      {
+        "schema": "vlite.cloud-backup-ha-checkpoint/1",
+        "authority": {
+          "writer_id": "<h32-1>",
+          "epoch": 1,
+          "scope_id": "runtime",
+          "lineage": "<h16-4>"
+        },
+        "checkpoint": {
+          "sequence": 6,
+          "base_sequence": 5,
+          "segment_sha256": "<h64-12>",
+          "segment_bytes": 180,
+          "bundle_sha256": "<h64-10>",
+          "bundle_bytes": 1748,
+          "chain_sha256": "<h64-11>",
+          "captured_unix_ms": <ms>
+        }
+      }
+    ]
+  }
+object data vlite/prod/sets/<set2>/objects/<h64-8>
+  360 bytes
+object data vlite/prod/sets/<set2>/objects/<h64-9>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-8>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set3>/manifest.json
+  {
+    "schema": "vlite.cloud-backup-ha-manifest/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "manifest": {
+      "schema": "vlite.cloud-backup-manifest/1",
+      "set_id": "<set3>",
+      "installation_id": "<h16-1>",
+      "created_unix_ms": <ms>,
+      "vlite_version": "0.7.12",
+      "source_lineage": "<h16-4>",
+      "encrypted": false,
+      "rekey_only": true,
+      "database": {
+        "format_version": 5,
+        "dimensions": 3,
+        "live_records": 6,
+        "commits": 6,
+        "collections": 1,
+        "open_imports": 0,
+        "bytes": 424,
+        "crc32": 3765966777
+      },
+      "objects": [
+        {
+          "role": "database",
+          "sha256": "<h64-15>",
+          "bytes": 424
+        },
+        {
+          "role": "recovery_bundle",
+          "sha256": "<h64-16>",
+          "bytes": 1748
+        }
+      ],
+      "policy": {
+        "revision_unix_ms": <ms>,
+        "sha256": "<h64-21>",
+        "retention_enabled": false,
+        "keep_sets": 3,
+        "keep_days": 30
+      }
+    }
+  }
+object data vlite/prod/sets/<set3>/objects/<h64-15>
+  424 bytes
+object data vlite/prod/sets/<set3>/objects/<h64-16>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-15>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set3>/objects/<h64-17>
+  {
+    "schema": "vlite.recovery-bundle/1",
+    "created_unix_ms": <ms>,
+    "installation_id": "<h16-1>",
+    "source_lineage": "<h16-4>",
+    "database_sha256": "<h64-18>",
+    "policy": {
+      "revision_unix_ms": <ms>,
+      "sha256": "<h64-21>",
+      "retention_enabled": false,
+      "keep_sets": 3,
+      "keep_days": 30
+    },
+    "rekey_only": true,
+    "config": {
+      "tenants": [],
+      "accounts": [],
+      "credentials": [],
+      "webhook_subscriptions": 0,
+      "secret_references": [
+        {
+          "name": "admin_token",
+          "configured": false,
+          "action": "provision a new administration token on the restore target"
+        },
+        {
+          "name": "read_only_token",
+          "configured": false,
+          "action": "provision a new read-only token if it is still required"
+        },
+        {
+          "name": "dashboard_passwords",
+          "configured": false,
+          "action": "sign in with the fresh restore admin, then reset and enable each account"
+        },
+        {
+          "name": "scoped_credentials",
+          "configured": false,
+          "action": "issue new credentials; the restored database lineage rejects the old ones"
+        },
+        {
+          "name": "webhook_signing_secrets",
+          "configured": false,
+          "action": "recreate webhook subscriptions with new signing secrets"
+        }
+      ],
+      "excluded": [
+        "sessions",
+        "password_hashes",
+        "credential_secret_hashes",
+        "webhook_urls_and_signing_secrets",
+        "bearer_tokens",
+        "tls_material",
+        "audit_log",
+        "provider_configuration",
+        "filesystem_paths",
+        "host_identity"
+      ]
+    }
+  }
+object data vlite/prod/sets/<set3>/objects/<h64-19>
+  180 bytes
+object data vlite/prod/sets/<set3>/objects/<h64-20>
+  {
+    "schema": "vlite.cloud-backup-ha-archive/1",
+    "authority": {
+      "writer_id": "<h32-1>",
+      "epoch": 1,
+      "scope_id": "runtime",
+      "lineage": "<h16-4>"
+    },
+    "prior_head_sha256": "<h64-25>",
+    "prior_head": {
+      "epoch": 1,
+      "set_id": "<set3>",
+      "manifest_sha256": "<h64-26>",
+      "index_sha256": null,
+      "sequence": 6,
+      "chain_sha256": "<h64-15>"
+    },
+    "set_id": "<set3>",
+    "installation_id": "<h16-1>",
+    "header_sha256": "<h64-23>",
+    "baseline_sequence": 6,
+    "baseline_sha256": "<h64-15>",
+    "checkpoints": [
+      {
+        "schema": "vlite.cloud-backup-ha-checkpoint/1",
+        "authority": {
+          "writer_id": "<h32-1>",
+          "epoch": 1,
+          "scope_id": "runtime",
+          "lineage": "<h16-4>"
+        },
+        "checkpoint": {
+          "sequence": 7,
+          "base_sequence": 6,
+          "segment_sha256": "<h64-19>",
+          "segment_bytes": 180,
+          "bundle_sha256": "<h64-17>",
+          "bundle_bytes": 1748,
+          "chain_sha256": "<h64-18>",
+          "captured_unix_ms": <ms>
+        }
+      }
+    ]
+  }
+object meta vlite/prod/authority.json
+  {"schema":"vlite.writer-authority/1","installation_id":"<h16-1>","scope_id":"runtime","lineage":"<h16-4>","writer_id":"<h32-1>","epoch":1,"revision":"<h32-2>","phase":"serving","base":null,"head":{"epoch":1,"set_id":"<set3>","manifest_sha256":"<h64-26>","index_sha256":"<h64-20>","sequence":7,"chain_sha256":"<h64-18>"},"claimed_unix_ms":<ms>}
+object meta vlite/prod/owner.json
+  {
+    "schema": "vlite.cloud-backup-owner/1",
+    "installation_id": "<h16-1>",
+    "created_unix_ms": <ms>
+  }
+object meta vlite/prod/sets/<set1>/record.json
+  {
+    "schema": "vlite.cloud-backup-record/1",
+    "set_id": "<set1>",
+    "installation_id": "<h16-1>",
+    "state": "published",
+    "created_unix_ms": <ms>,
+    "updated_unix_ms": <ms>,
+    "revision": "<h16-3>",
+    "manifest_sha256": "<h64-14>",
+    "pins": [],
+    "last_drill": null,
+    "delete_reason": null
+  }
+object meta vlite/prod/sets/<set2>/record.json
+  {
+    "schema": "vlite.cloud-backup-record/1",
+    "set_id": "<set2>",
+    "installation_id": "<h16-1>",
+    "state": "published",
+    "created_unix_ms": <ms>,
+    "updated_unix_ms": <ms>,
+    "revision": "<h16-2>",
+    "manifest_sha256": "<h64-7>",
+    "pins": [],
+    "last_drill": null,
+    "delete_reason": null
+  }
+object meta vlite/prod/sets/<set3>/record.json
+  {
+    "schema": "vlite.cloud-backup-record/1",
+    "set_id": "<set3>",
+    "installation_id": "<h16-1>",
+    "state": "published",
+    "created_unix_ms": <ms>,
+    "updated_unix_ms": <ms>,
+    "revision": "<h16-5>",
+    "manifest_sha256": "<h64-26>",
+    "pins": [],
+    "last_drill": null,
+    "delete_reason": null
+  }
