@@ -10,8 +10,12 @@ Schema s8-inputs version 2 follows decision 20:
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId; a manifest cannot list or widen them.
-- (f) Grants use built-in roles only, with no conditions. The reader writes only its
-  pins container (Storage Blob Data Contributor), and its config must be legacy.
+- (f, decision 26) Grants use built-in roles only, with no conditions. The reader's one write
+  grant is Storage Blob Data Contributor on the coordination container s8-authority, where
+  the product keeps {prefix}reader-pins/; decision 26 Q9 records that it could also write
+  other coordination objects, which fails closed. There is no pins container and no reader
+  input: a disposable-v1 reader is strict enrollment v2, generated in-run from a
+  VerifiedEnrollment (K1/K2), so reader steps stay refused until K1/K2 land.
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
   of the production Dockerfile target, built without build arguments. The plan
   imports that ACR with its phase-1 creation identity.
@@ -92,13 +96,15 @@ $script:VLiteS8RequiredArtifacts = @{
 }
 $script:VLiteS8AppRoles = @('w0', 'w1', 'rd', 'gw')
 $script:VLiteS8IdentityRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
-$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-pins', 's8-control', 's8-reader-control')
+$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control', 's8-reader-control')
 $script:VLiteS8BuiltInRoles = @{
     'AcrPull' = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
     'Storage Blob Data Contributor' = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
     'Storage Blob Data Reader' = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 }
 # Decision 20(f) least privilege: built-in role, scope ('registry' or a run container), assignee.
+# s8-authority is the coordination container. Decision 26 Q9: the reader writes it because the
+# product keeps reader pins there (cloud_backup.rs reader-pins/); the target has no pins container.
 $script:VLiteS8GrantMatrix = @(
     @('AcrPull', 'registry', 'w0'), @('AcrPull', 'registry', 'w1'), @('AcrPull', 'registry', 'rd'),
     @('AcrPull', 'registry', 'gw'), @('AcrPull', 'registry', 'drv'),
@@ -108,7 +114,7 @@ $script:VLiteS8GrantMatrix = @(
     @('Storage Blob Data Reader', 's8-control', 'w0'), @('Storage Blob Data Reader', 's8-control', 'w1'),
     @('Storage Blob Data Reader', 's8-control', 'gw'), @('Storage Blob Data Contributor', 's8-control', 'drv'),
     @('Storage Blob Data Reader', 's8-data', 'rd'), @('Storage Blob Data Reader', 's8-data', 'drv'),
-    @('Storage Blob Data Reader', 's8-authority', 'rd'), @('Storage Blob Data Contributor', 's8-pins', 'rd'),
+    @('Storage Blob Data Contributor', 's8-authority', 'rd'),
     @('Storage Blob Data Reader', 's8-reader-control', 'rd'), @('Storage Blob Data Contributor', 's8-reader-control', 'drv')
 )
 
@@ -521,7 +527,13 @@ function Test-VLiteS8Inputs {
         Test-VLiteS8ImageReceipt (Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt') $Inputs
         Check-Exact $Inputs.collector @('name', 'version', 'path', 'sha256') 'collector'
         Check-Record $Inputs.collector 'collector'
-        Check-Exact $Inputs.configurations @('writer', 'archiveAuthority', 'trustGateway', 'reader', 'lifecycleFault',
+        # Decision 26 (amends 20f): no reader input. A disposable-v1 reader is strict enrollment v2,
+        # generated in-run from a VerifiedEnrollment; legacy configs and v1 targets are refused.
+        if ($Inputs.configurations -is [Collections.IDictionary] -and @($Inputs.configurations.Keys) -ccontains 'reader') {
+            throw ('configurations.reader is retired (decision 26): a disposable-v1 reader is strict enrollment v2, ' +
+                'generated in-run from a VerifiedEnrollment (K1/K2); a legacy config refuses reader_enrollment_required')
+        }
+        Check-Exact $Inputs.configurations @('writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault',
             'capacity', 'budget', 'localImageHelp') 'configurations'
         foreach ($name in @($Inputs.configurations.Keys)) { Check-Record $Inputs.configurations[$name] "configurations.$name" }
         # G2: the S2 flags and their frozen help line, from the image's own help output.
@@ -538,12 +550,6 @@ function Test-VLiteS8Inputs {
                 -not [regex]::IsMatch($help, '(?<![A-Za-z0-9-])' + [regex]::Escape($flag) + '(?![A-Za-z0-9-])')) {
                 throw "runtime flag absent from image help: $flag"
             }
-        }
-        # Decision 20(f): the reader uses the legacy profile until CR-S4-1.
-        $reader = Read-VLiteS8RecordJson $InputRoot $Inputs.configurations.reader 'configurations.reader'
-        if ($reader -isnot [Collections.IDictionary]) { throw 'configurations.reader must be a legacy reader-apply JSON object' }
-        if ($reader.Contains('enrollment_target')) {
-            throw 'strict reader enrollment is excluded until CR-S4-1 (decision 20f); the reader config must be legacy'
         }
         # Decision 20(h): the identity that `authority init --writer-profile` records.
         Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'lineage',

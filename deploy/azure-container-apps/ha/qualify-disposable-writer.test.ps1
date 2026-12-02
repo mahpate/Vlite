@@ -51,7 +51,7 @@ try {
     $registryId = "$provider/Microsoft.ContainerRegistry/registries/vhas8${runId}acr"
     $accountId = "$provider/Microsoft.Storage/storageAccounts/vhas8$runId"
     $containerIds = @{}
-    foreach ($container in 's8-data', 's8-authority', 's8-pins', 's8-control', 's8-reader-control') {
+    foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') {
         $containerIds[$container] = "$accountId/blobServices/default/containers/$container"
     }
     $identityId = @{}
@@ -153,7 +153,6 @@ try {
     foreach ($name in 'writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault', 'capacity') {
         $manifest.configurations[$name] = @{ path = 'record.txt'; sha256 = $hash }
     }
-    $manifest.configurations.reader = Write-JsonRecord 'reader.json' $readerConfig
     $manifest.configurations.budget = Write-JsonRecord 'archive-policy.json' $policy
     $manifest.configurations.localImageHelp = Write-Record 'help.txt' $helpText
     foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $manifest.bodies[$role] = Write-JsonRecord "body-$role.json" (New-TestBody $role) }
@@ -259,8 +258,11 @@ try {
         @('the test environment', { param($m) $m.infrastructure.environmentId = $originals[2].id }, 'qual environment'),
         @('manifest-listed resources', { param($m) $m.infrastructure.resources = @() }, 'unknown input field: infrastructure\.resources'),
         @('manifest-listed grants', { param($m) $m.infrastructure.grants = @() }, 'unknown input field: infrastructure\.grants'),
-        # Decision 20(f): no strict reader enrollment.
-        @('strict reader enrollment', { param($m) $copy = Copy-Doc $readerConfig; $copy.enrollment_target = @{ prefix = 'x' }; $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $copy }, 'CR-S4-1'),
+        # Decision 26 (amends 20f): no reader input at all. A disposable-v1 reader is strict v2,
+        # generated in-run from a VerifiedEnrollment; legacy and v1 configs are refused.
+        @('legacy reader config', { param($m) $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $readerConfig }, 'configurations\.reader is retired \(decision 26\)'),
+        @('strict reader config', { param($m) $copy = Copy-Doc $readerConfig; $copy.enrollment_target = @{ prefix = 'x' }; $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $copy }, 'configurations\.reader is retired \(decision 26\)'),
+        @('reader config by reference only', { param($m) $m.configurations.reader = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.reader is retired \(decision 26\)'),
         # Decisions 20(b) and (d): the phase-1 receipt of the production build.
         @('image not the receipt digest', { param($m) $m.image.reference = "$login/vlite-s8@sha256:$('e' * 64)" }, 'receipt digest'),
         @('image outside the run ACR', { param($m) $m.image.reference = "example.invalid/vlite@sha256:$('b' * 64)" }, 'receipt digest'),
@@ -319,7 +321,7 @@ try {
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
     $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
-        @(foreach ($container in 's8-data', 's8-authority', 's8-pins', 's8-control', 's8-reader-control') { $containerIds[$container] }) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') { $containerIds[$container] }) +
         @(foreach ($role in 'w0', 'w1', 'rd', 'gw') { $appId[$role] }) + @($jobId)
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
     Assert ($plan.environmentId -ceq $environmentId -and $plan.managedGroupId -ceq $managed) 'Plan does not reuse the frozen environment and ME_ group'
@@ -327,7 +329,7 @@ try {
         $plan.imports[$registryId].bodySha256 -ceq ('d' * 64)) 'Registry is not bound to its phase-1 creation'
     $builtIn = @{ '7f951dda-4ed3-4680-a7ca-43fe172d538d' = 'AcrPull'; 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = 'Contributor'
         '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = 'Reader' }
-    Assert ($plan.grants.Count -eq 20) 'Grant matrix size changed'
+    Assert ($plan.grants.Count -eq 19) 'Grant matrix size changed'
     $grantIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($grant in $plan.grants) {
         $guid = $grant.roleDefinitionId.Substring($grant.roleDefinitionId.LastIndexOf('/') + 1)
@@ -345,10 +347,15 @@ try {
         Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId[$role] -and $builtIn[$_.roleDefinitionId.Substring($_.roleDefinitionId.LastIndexOf('/') + 1)] -ceq 'AcrPull' }).Count -eq 1) "$role cannot pull the run image"
     }
     $contributor = '/ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+    $readerRole = '/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
+    # Decision 26 Q9: the product keeps reader pins under {prefix}reader-pins/ in the coordination
+    # container (s8-authority), so that is the reader's one write grant; there is no pins container.
     $readerWrites = @($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.rd -and $_.roleDefinitionId.EndsWith($contributor) })
-    Assert ($readerWrites.Count -eq 1 -and $readerWrites[0].scope -ceq $containerIds['s8-pins']) 'Reader writes beyond its pins container (decision 20f)'
+    Assert ($readerWrites.Count -eq 1 -and $readerWrites[0].scope -ceq $containerIds['s8-authority']) 'Reader does not write exactly the coordination container (decision 26 Q9)'
+    $readerReads = @($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.rd -and $_.roleDefinitionId.EndsWith($readerRole) } | ForEach-Object { $_.scope } | Sort-Object)
+    Assert (($readerReads -join "`n") -ceq ((@($containerIds['s8-data'], $containerIds['s8-reader-control']) | Sort-Object) -join "`n")) 'Reader read grants are not the data container and its control projection'
+    Assert (@($plan.resources | Where-Object { $_.name -clike '*pins*' }).Count -eq 0) 'Plan creates a pins container the product never uses'
     Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId.gw -and $_.roleDefinitionId.EndsWith($contributor) }).Count -eq 0) 'Gateway can write Blob data'
-    Assert (@($plan.grants | Where-Object { $_.scope -ceq $containerIds['s8-pins'] -and $_.roleDefinitionId.EndsWith($contributor) -and $_.assigneeId -cne $identityId.rd }).Count -eq 0) 'Another role can write reader pins'
     $otherRun = Copy-Doc $manifest
     $otherRun.runId = 'fedcba654321'
     Refuses { New-VLiteS8Plan $otherRun $scratch } 'not for this run'
