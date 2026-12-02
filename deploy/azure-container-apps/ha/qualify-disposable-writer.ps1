@@ -20,8 +20,10 @@ the harness's own tool build (D3 ruling 1):
   input: a disposable-v1 reader is strict enrollment v2, generated in-run from a
   VerifiedEnrollment (K1/K2), so reader steps stay refused until K1/K2 land.
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
-  of the production Dockerfile target, built without build arguments. The plan
-  imports that ACR with its phase-1 creation identity.
+  (vlite.s8-image-receipt/2, s8-image.ps1) of the production Dockerfile target, built without
+  build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
+  its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
+  never takes its own baseline, and starts only from that one plus exactly the run ACR.
 - (h) The writer profile comes from the authority marker: identity carries the
   installationId/scopeId/lineage/writerProfile for `authority init --writer-profile`,
   and S5 maps profileMarker and managedTransfer. There is no profile file.
@@ -54,6 +56,7 @@ append and fsync exact ledger records outside the checkout; failure blocks dispa
 Read-VLiteS8Ledger rebuilds the latest record of each operation.
 Creates (slice D2, Invoke-VLiteS8Provision): phase 2 imports the phase-1 ACR by its receipt
 identity, then creates the identities, storage account, containers and grants in plan order.
+Phase 1 (Invoke-VLiteS8ImagePhase) creates that ACR through the same path under its own plan.
 Each body is derived from the plan alone (Get-VLiteS8DesiredBody); a grant binds the principal
 its identity's readback recorded. Planned (after an exact-absence GET) and Dispatched are
 flushed before the PUT; a failed or unconfirmed create is Unknown and is never replayed.
@@ -77,6 +80,7 @@ param(
 . (Join-Path $PSScriptRoot 's8-arm-transport.ps1')
 . (Join-Path $PSScriptRoot 's8-secrets.ps1')
 . (Join-Path $PSScriptRoot 's8-build.ps1')
+. (Join-Path $PSScriptRoot 's8-image.ps1')
 $script:VLiteS8Subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
 $script:VLiteS8Group = 'vlite-ha-test-20261126'
 $script:VLiteS8Root = "/subscriptions/$script:VLiteS8Subscription/resourceGroups/$script:VLiteS8Group"
@@ -321,11 +325,11 @@ function Test-VLiteS8RunTags($Tags, [string]$RunId, [string]$Label) {
 function Test-VLiteS8ImageReceipt($Receipt, $Inputs) {
     $fields = @('schema', 'runId', 'candidateSha', 'registryId', 'loginServer', 'repository', 'tag', 'digest', 'platform',
         'dockerfile', 'target', 'buildArgs', 'buildRunId', 'builtAt', 'phase1PlanSha256', 'registryOperationId',
-        'registryBodySha256', 'registryTags')
+        'registryBodySha256', 'registryTags', 'baselineSha256')
     if ($Receipt -isnot [Collections.IDictionary]) { throw 'image receipt must be a JSON object' }
     foreach ($key in @($Receipt.Keys)) { if ($key -cnotin $fields) { throw "unknown image receipt field: $key" } }
     foreach ($field in $fields) { if (-not $Receipt.Contains($field)) { throw "image receipt missing $field" } }
-    if ($Receipt.schema -cne 'vlite.s8-image-receipt/1') { throw 'unknown image receipt schema' }
+    if ($Receipt.schema -cne $script:VLiteS8ImageReceiptSchema) { throw 'unknown image receipt schema' }
     if ($Receipt.runId -cne $Inputs.runId -or $Receipt.candidateSha -cne $Inputs.candidateSha -or
         $Receipt.tag -cne $Inputs.candidateSha) { throw 'image receipt is not for this run and candidate' }
     $ids = Get-VLiteS8RunIds $Inputs.runId
@@ -346,8 +350,9 @@ function Test-VLiteS8ImageReceipt($Receipt, $Inputs) {
     try { $null = ConvertTo-VLiteS8InputTime $Receipt.builtAt } catch { throw 'image receipt builtAt needs an offset-bearing time' }
     Assert-VLiteS8Hash $Receipt.phase1PlanSha256 'image receipt phase1PlanSha256'
     Assert-VLiteS8Hash $Receipt.registryBodySha256 'image receipt registryBodySha256'
-    if ($Receipt.registryOperationId -isnot [string] -or $Receipt.registryOperationId -cnotmatch '\A[A-Za-z0-9._-]{1,64}\z') {
-        throw 'image receipt registryOperationId malformed'
+    Assert-VLiteS8Hash $Receipt.baselineSha256 'image receipt baselineSha256'
+    if ($Receipt.registryOperationId -cne (Get-VLiteS8OperationId @{ type = 'Microsoft.ContainerRegistry/registries' })) {
+        throw 'image receipt registryOperationId is not the phase-1 registry create'
     }
     Test-VLiteS8RunTags $Receipt.registryTags $Inputs.runId 'image receipt registryTags'
 }
@@ -726,6 +731,8 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         resources = $resources; grants = $grants; imports = $imports; bodies = $bodies; documents = $documents; tools = $tools
         limits = $Inputs.limits
         image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
+        # Phase 2 never takes its own baseline: it admits phase 1's by the receipt's hashes.
+        baseline = @{ planSha256 = $receipt.phase1PlanSha256; sha256 = $receipt.baselineSha256 }
         expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
 }
 
@@ -1022,7 +1029,11 @@ function Save-VLiteS8Baseline([string]$Path, $Plan, $Baseline) {
 
 function Read-VLiteS8BaselineFile([string]$Path, $Plan) {
     $full = Assert-VLiteS8ExternalPath $Path 'baseline' -MustExist
-    $document = Read-VLiteS8Json $full
+    # One read: the bytes hashed are the bytes parsed.
+    $bytes = [IO.File]::ReadAllBytes($full)
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    if ($text.Length -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }
+    $document = ConvertFrom-VLiteS8Json $text
     if ($document -isnot [Collections.IDictionary]) { throw 'baseline file must be a JSON object' }
     $keys = [string[]]@($document.Keys)
     [Array]::Sort($keys, [StringComparer]::Ordinal)
@@ -1030,9 +1041,42 @@ function Read-VLiteS8BaselineFile([string]$Path, $Plan) {
         throw 'baseline file must hold exactly schema, runId, planSha256, capturedAtUtc and inventory'
     }
     if ($document.schema -cne 'vlite.s8-baseline/1') { throw 'unknown baseline file schema' }
-    if ($document.runId -cne $Plan.runId -or $document.planSha256 -cne $Plan.planSha256) { throw 'baseline file is bound to another plan' }
+    if ($document.runId -cne $Plan.runId) { throw 'baseline file is bound to another plan' }
+    if ($Plan.baseline -is [Collections.IDictionary]) {
+        # Phase 2: only the phase-1 baseline the image receipt binds, byte for byte.
+        if ($document.planSha256 -cne $Plan.baseline.planSha256 -or (Get-VLiteS8Sha256 $bytes) -cne $Plan.baseline.sha256) {
+            throw 'baseline file is not the phase-1 baseline the image receipt binds'
+        }
+    } elseif ($document.planSha256 -cne $Plan.planSha256) { throw 'baseline file is bound to another plan' }
     Assert-VLiteS8Inventory $Plan $document.inventory
     return $document.inventory
+}
+
+function Assert-VLiteS8PhaseTwoStart($Plan, $Baseline, [scriptblock]$Transport) {
+    # Phase 2 starts only from the phase-1 baseline plus exactly the run ACR; Import-VLiteS8Registry
+    # then checks the ACR's identity markers.
+    $now = Invoke-VLiteS8Transport Transport $Transport @{ action = 'Inventory'; environmentId = $Plan.environmentId }
+    if ($now -isnot [Collections.IDictionary] -or $now.complete -isnot [bool] -or -not $now.complete) {
+        throw 'incomplete/truncated inventory at the phase-2 start'
+    }
+    $registry = @(@($now.resources) | Where-Object { $_.id -ceq $Plan.image.registryId })
+    if ($registry.Count -ne 1 -or $registry[0].type -cne 'Microsoft.ContainerRegistry/registries' -or
+        $registry[0].tags -isnot [Collections.IDictionary] -or $registry[0].tags.vliteMeasurement -cne $Plan.runId) {
+        throw 'phase 2 needs the run ACR from phase 1'
+    }
+    $others = @(@($now.resources) | Where-Object { $_.id -cne $Plan.image.registryId })
+    $sorted = { param($Items) ConvertTo-VLiteS8Canonical @(@($Items) | Sort-Object -Property @{ Expression = { [string]$_.id } }) }
+    if ((& $sorted $others) -cne (& $sorted $Baseline.resources) -or (& $sorted $now.groups) -cne (& $sorted $Baseline.groups) -or
+        @($now.assignments).Count -ne 0 -or @($now.routes).Count -ne 0 -or @($now.sharedReferences).Count -ne 0 -or
+        (ConvertTo-VLiteS8Canonical $now.safety) -cne (ConvertTo-VLiteS8Canonical $Baseline.safety)) {
+        throw 'the group differs from the phase-1 baseline plus the run ACR; phase 2 does not start'
+    }
+}
+
+function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Transport) {
+    $baseline = Read-VLiteS8BaselineFile $BaselinePath $Plan
+    Assert-VLiteS8PhaseTwoStart $Plan $baseline $Transport
+    return $baseline
 }
 
 function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledger, [string]$ResourceId,
@@ -1134,6 +1178,7 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
 # Slice D2: one fixed operation ID per planned create, unique within the run.
 function Get-VLiteS8OperationId($Entry) {
     switch -CaseSensitive ($Entry.type) {
+        'Microsoft.ContainerRegistry/registries' { return 'create-registry' }
         'Microsoft.ManagedIdentity/userAssignedIdentities' { return "create-id-$($Entry.role)" }
         'Microsoft.Storage/storageAccounts' { return 'create-account' }
         'Microsoft.Storage/storageAccounts/blobServices/containers' { return 'create-' + $Entry.name.Substring($Entry.name.LastIndexOf('/') + 1) }
@@ -1154,6 +1199,13 @@ function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
     if (-not $isGrant -and $null -ne $PrincipalId) { throw 'only a grant body binds a principal' }
     $tags = [ordered]@{ vliteMeasurement = $Plan.runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Plan.expires }
     switch -CaseSensitive ($Entry.type) {
+        'Microsoft.ContainerRegistry/registries' {
+            # Phase 1 only (phase 2 imports it): the measured registry (measure-gateway.ps1:359-360),
+            # Basic with no admin user; every pull uses a role's own AcrPull identity.
+            if ($Plan.phase -cne 'image') { throw 'the registry is imported from phase 1; phase 2 never creates it' }
+            return [ordered]@{ location = $Plan.location; sku = [ordered]@{ name = 'Basic' }; tags = $tags
+                properties = [ordered]@{ adminUserEnabled = $false } }
+        }
         'Microsoft.ManagedIdentity/userAssignedIdentities' { return [ordered]@{ location = $Plan.location; tags = $tags } }
         'Microsoft.Storage/storageAccounts' {
             # The measured account (measure-gateway.ps1:382-385), zone-redundant (protocol section 4).
@@ -1168,7 +1220,7 @@ function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
                 principalType = 'ServicePrincipal' } }
         }
     }
-    throw "no slice-D2 body for $($Entry.type): apps and the job are slice D3, and the registry is imported"
+    throw "no slice-D2 body for $($Entry.type): apps and the job are slice D3"
 }
 
 function Get-VLiteS8AppBodies($Plan, $Entry, $Ledger, $Material) {
