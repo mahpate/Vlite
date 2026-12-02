@@ -116,7 +116,7 @@ try {
         registryOperationId = 'image-registry'; registryBodySha256 = ('d' * 64)
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = '2026-12-03T09:00:00Z' } }
     $manifest = @{
-        schema = 's8-inputs'; version = 3; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 4; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-JsonRecord 'receipt.json' $receipt) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
@@ -172,7 +172,18 @@ try {
     }
     $manifest.documents = @{}
     foreach ($name in @($documentValues.Keys)) { $manifest.documents[$name] = Write-JsonRecord "document-$name.json" $documentValues[$name] }
-    $manifest.tools = @{ vliteServer = (Write-Record 'vlite-server.fixture' 'offline fixture: keygen runs through a fake runner')
+    # D3 ruling 1: the harness's own build of candidateSha (Tool mode output layout).
+    $toolRelative = "vlite-server-build-$sha"
+    $null = New-Item -ItemType Directory (Join-Path $scratch $toolRelative)
+    $toolRecord = Write-Record "$toolRelative/vlite-server.exe" 'offline fixture: keygen runs through a fake runner'
+    $toolTarget = Join-Path ([IO.Path]::GetTempPath()) "vlite-s8-build-$runId-$('0' * 32)\target"
+    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/1'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
+        command = @('cargo', 'build', '--locked', '--release', '--features', 'server', '--bin', 'vlite-server', '--target-dir', $toolTarget)
+        targetDir = $toolTarget; rustc = 'rustc 1.99.1 (58cf8f9c3 2026-10-13)'; cargo = 'cargo 1.99.1 (5f94df478 2026-08-27)'
+        environmentCleared = @(); binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
+        binaryBytes = ([IO.File]::ReadAllBytes((Join-Path $scratch "$toolRelative/vlite-server.exe"))).Length
+        startedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-40).ToString('o'); endedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-35).ToString('o') }
+    $manifest.tools = @{ vliteServer = $toolRecord; vliteServerBuild = (Write-JsonRecord "$toolRelative/build.json" $toolBuild)
         vliteServerCandidateSha = $sha }
     function Set-Document($Manifest, [string]$Name, [scriptblock]$Change) {
         $copy = Copy-Doc $documentValues[$Name]
@@ -346,7 +357,8 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 3 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 4 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 4 required'),
         @('missing documents', { param($m) $m.Remove('documents') }, 'missing required input: s8-inputs\.documents'),
         @('missing document', { param($m) $m.documents.Remove('backend-trust') }, 'missing required input: documents\.backend-trust'),
         @('unknown document', { param($m) $m.documents['admin-token'] = $m.documents['backend-trust'] }, 'unknown input field: documents\.admin-token'),
@@ -383,6 +395,12 @@ try {
         @('keygen tool from another commit', { param($m) $m.tools.vliteServerCandidateSha = ('e' * 40) }, 'built from candidateSha'),
         @('keygen tool with a version claim', { param($m) $m.tools.vliteServer.version = '0.7.9' }, 'unknown input field: tools\.vliteServer\.version'),
         @('a second tool', { param($m) $m.tools.az = $m.tools.vliteServer }, 'unknown input field: tools\.az'),
+        # D3 ruling 1: the build receipt beside the harness-built binary.
+        @('missing build receipt', { param($m) $m.tools.Remove('vliteServerBuild') }, 'missing required input: tools\.vliteServerBuild'),
+        @('build receipt changed after hashing', { param($m) $m.tools.vliteServerBuild = @{ path = $m.tools.vliteServerBuild.path; sha256 = ('e' * 64) } }, 'tools\.vliteServerBuild hash mismatch'),
+        @('build receipt record with an extra field', { param($m) $m.tools.vliteServerBuild.signed = 'yes' }, 'unknown input field: tools\.vliteServerBuild\.signed'),
+        @('build receipt outside the build outputs', { param($m) $m.tools.vliteServerBuild = Write-JsonRecord (New-Name 'build') $toolBuild }, 'harness build outputs'),
+        @('tool outside the build outputs', { param($m) $m.tools.vliteServer = Write-Record (New-Name 'vlite-server') 'offline fixture: keygen runs through a fake runner' }, 'harness build outputs'),
         @('body on another workload profile', { param($m) Set-Body $m 'rd' { param($b) $b.properties.workloadProfileName = 'D4' } }, 'Consumption'),
         @('seed writer with the disposable profile', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + @($a[1..($a.Count - 1)]) } }, 'legacy'),
         @('reader outside reader mode', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'reader'),
@@ -1485,8 +1503,267 @@ try {
     Assert ((Get-D2Op $d3Fault $appId.gw).result -ceq 'Unknown' -and (Get-D2Op $d3Fault $appId.w0).result -ceq 'Confirmed') 'The gw fault was not recorded Unknown after a confirmed w0'
     Refuses { Invoke-VLiteS8ProvisionApps $d2Plan $d3Fault.Ledger @('gw') $faultMaterial $d3Fault.Transport $d3Fault.Persist } 'never replays'
     Assert (@($d3Fault.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.StartsWith("$($appId.gw)?", [StringComparison]::Ordinal) }).Count -eq 1) 'The unknown gw create was replayed'
+
+    # Slice E1 (D3 ruling 1): the harness builds vlite-server from candidateSha itself. Admission
+    # takes only its own receipt of this run's build, of exactly the pinned binary.
+    $toolBuildPath = Join-Path $scratch "$toolRelative/build.json"
+    function Test-ToolBuildMutation([string]$Name, [scriptblock]$Change, [string]$Pattern, [switch]$Admit) {
+        $copy = Copy-Doc $manifest
+        $build = Copy-Doc $toolBuild
+        & $Change $build $copy | Out-Null
+        $original = [IO.File]::ReadAllBytes($toolBuildPath)
+        try {
+            $copy.tools.vliteServerBuild = Write-JsonRecord "$toolRelative/build.json" $build
+            $result = Test-VLiteS8Inputs $copy $scratch $local
+        } finally { [IO.File]::WriteAllBytes($toolBuildPath, $original) }
+        if ($Admit) { Assert $result.Valid "$Name refused: $($result.Reasons -join '; ')"; return }
+        Assert (-not $result.Valid) "Tool build receipt admitted: $Name"
+        Assert (($result.Reasons -join '; ') -match $Pattern) "$Name refused for the wrong reason: $($result.Reasons -join '; ')"
+    }
+    Test-ToolBuildMutation 'an unknown receipt field' { param($b) $b.rustflags = '-C opt-level=0' } 'must hold exactly'
+    Test-ToolBuildMutation 'a missing receipt field' { param($b) $b.Remove('cargo') } 'must hold exactly'
+    Test-ToolBuildMutation 'receipt schema 2' { param($b) $b.schema = 'vlite.s8-tool-build/2' } 'unknown tool build receipt schema'
+    Test-ToolBuildMutation 'another run' { param($b) $b.runId = 'aaaaaaaaaaaa' } "not this run's build of candidateSha"
+    Test-ToolBuildMutation 'another candidate' { param($b) $b.candidateSha = 'e' * 40 } "not this run's build of candidateSha"
+    Test-ToolBuildMutation 'a worktree at another commit' { param($b) $b.worktreeHead = 'e' * 40 } "not this run's build of candidateSha"
+    Test-ToolBuildMutation 'a build without --locked' { param($b) $b.command = @($b.command | Where-Object { $_ -cne '--locked' }) } 'command is not the pinned build'
+    Test-ToolBuildMutation 'a debug build' { param($b) $b.command = @($b.command | Where-Object { $_ -cne '--release' }) } 'command is not the pinned build'
+    Test-ToolBuildMutation 'a barrier-feature build' { param($b) $b.command[5] = 'server,ha-fault-barriers' } 'command is not the pinned build'
+    Test-ToolBuildMutation 'a command into another target' { param($b) $b.command[9] = Join-Path $env:TEMP 'elsewhere\target' } 'command is not the pinned build'
+    Test-ToolBuildMutation 'a command that is one string' { param($b) $b.command = $b.command -join "`n" } 'command is not the pinned build'
+    Test-ToolBuildMutation 'another run''s target directory' { param($b) $b.targetDir = $b.targetDir.Replace("vlite-s8-build-$runId", 'vlite-s8-build-aaaaaaaaaaaa'); $b.command[9] = $b.targetDir } 'targetDir is not a fresh run-owned build directory'
+    Test-ToolBuildMutation 'a relative target directory' { param($b) $b.targetDir = "vlite-s8-build-$runId-$('0' * 32)\target"; $b.command[9] = $b.targetDir } 'targetDir is not a fresh run-owned build directory'
+    Test-ToolBuildMutation 'a shared target directory' { param($b) $b.targetDir = Join-Path $env:TEMP 'target'; $b.command[9] = $b.targetDir } 'targetDir is not a fresh run-owned build directory'
+    Test-ToolBuildMutation 'another directory of the build' { param($b) $b.targetDir = Join-Path (Split-Path -Parent $b.targetDir) 'worktree'; $b.command[9] = $b.targetDir } 'targetDir is not a fresh run-owned build directory'
+    Test-ToolBuildMutation 'no rustc version' { param($b) $b.rustc = 'rustc' } 'must record the toolchain'
+    Test-ToolBuildMutation 'no cargo version' { param($b) $b.cargo = 'cargo nightly' } 'must record the toolchain'
+    Test-ToolBuildMutation 'a cleared variable with its value' { param($b) $b.environmentCleared = @('RUSTFLAGS=-C opt-level=0') } 'must name only cleared build variables'
+    Test-ToolBuildMutation 'a cleared prefix with its value' { param($b) $b.environmentCleared = @('CARGO_PROFILE_RELEASE_LTO=false') } 'must name only cleared build variables'
+    Test-ToolBuildMutation 'a variable the build does not clear' { param($b) $b.environmentCleared = @('PATH') } 'must name only cleared build variables'
+    Test-ToolBuildMutation 'another binary' { param($b) $b.binarySha256 = 'e' * 64 } 'did not produce exactly the pinned tools\.vliteServer'
+    Test-ToolBuildMutation 'another binary name' { param($b) $b.binary = 'vlite-server-debug.exe' } 'did not produce exactly the pinned tools\.vliteServer'
+    Test-ToolBuildMutation 'an empty binary' { param($b) $b.binaryBytes = 0 } 'did not produce exactly the pinned tools\.vliteServer'
+    Test-ToolBuildMutation 'a build that ended before it started' { param($b) $b.endedAtUtc = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o') } 'ended before it started'
+    Test-ToolBuildMutation 'a start without an offset' { param($b) $b.startedAtUtc = '2026-12-02T10:00:00' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
+    Test-ToolBuildMutation 'an end that is not a time' { param($b) $b.endedAtUtc = 'soon' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
+    Test-ToolBuildMutation 'cleared names as one string' { param($b) $b.environmentCleared = 'RUSTFLAGS' } 'must name only cleared build variables'
+    Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_PROFILE_RELEASE_LTO', 'RUSTC_WRAPPER') } '' -Admit
+    Test-ToolBuildMutation 'a Linux build' {
+        param($b, $m)
+        $b.binary = 'vlite-server'
+        $m.tools.vliteServer = Write-Record "$toolRelative/vlite-server" 'offline fixture: keygen runs through a fake runner'
+    } '' -Admit
+    # The build itself, through a fake runner that does what git and cargo do.
+    $toolOut = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-out-' + [guid]::NewGuid().ToString('N'))
+    $toolBuildRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-build-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory $toolOut
+    $null = New-Item -ItemType Directory $toolBuildRoot
+    $e1BinaryName = 'vlite-server'
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $e1BinaryName = 'vlite-server.exe' }
+    $script:E1Calls = [Collections.Generic.List[object]]::new()
+    $script:E1Change = @{}
+    $script:E1Binary = [byte[]](1..64)
+    $e1Runner = {
+        param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
+        $line = "$File $($Arguments -join ' ')"
+        $script:E1Calls.Add(@{ file = $File; arguments = @($Arguments); directory = $WorkingDirectory; unset = @($Unset); line = $line })
+        foreach ($pattern in @($script:E1Change.Keys)) {
+            if ($line -clike $pattern) {
+                $change = $script:E1Change[$pattern]
+                if ($change -is [scriptblock]) { return (& $change $Arguments) }
+                return $change
+            }
+        }
+        $ok = @{ ExitCode = 0; Stdout = ''; Stderr = '' }
+        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[5]); return $ok }
+        if ($line -clike 'git -C * rev-parse HEAD') { return @{ ExitCode = 0; Stdout = "$sha`n"; Stderr = '' } }
+        if ($line -clike 'git -C * status --porcelain --untracked-files=all') { return $ok }
+        if ($line -clike 'git -C * worktree remove --force *') { [IO.Directory]::Delete($Arguments[5], $true); return $ok }
+        if ($line -clike 'git -C * worktree prune') { return $ok }
+        if ($line -ceq 'rustc -V') { return @{ ExitCode = 0; Stdout = "rustc 1.99.1 (58cf8f9c3 2026-10-13)`n"; Stderr = '' } }
+        if ($line -ceq 'cargo -V') { return @{ ExitCode = 0; Stdout = "cargo 1.99.1 (5f94df478 2026-08-27)`n"; Stderr = '' } }
+        if ($line -clike 'cargo build *') {
+            $release = Join-Path $Arguments[-1] 'release'
+            $null = [IO.Directory]::CreateDirectory($release)
+            [IO.File]::WriteAllBytes((Join-Path $release $e1BinaryName), $script:E1Binary)
+            return @{ ExitCode = 0; Stdout = ''; Stderr = '   Compiling vlite v0.7.9' }
+        }
+        throw "unexpected build command: $line"
+    }
+    function Invoke-E1([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
+        $script:E1Change = $Change
+        $script:E1Calls.Clear()
+        $arguments = @{ RunId = $runId; CandidateSha = $sha; OutputRoot = $toolOut; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e1Runner }
+        foreach ($key in @($Parameters.Keys)) { $arguments[$key] = $Parameters[$key] }
+        Invoke-VLiteS8ToolBuild @arguments
+    }
+    $savedRustFlags = $env:RUSTFLAGS
+    $savedLto = $env:CARGO_PROFILE_RELEASE_LTO
+    $savedJobs = $env:CARGO_BUILD_JOBS
+    $savedNear = $env:CARGO_BUILDX_E1
+    $env:RUSTFLAGS = 'e1-sentinel-rustflags'
+    $env:CARGO_PROFILE_RELEASE_LTO = 'e1-sentinel-lto'
+    $env:cargo_build_jobs = 'e1-sentinel-jobs'
+    $env:CARGO_BUILDX_E1 = 'e1-sentinel-near'
+    try {
+        $expectedCleared = Get-VLiteS8BuildClearedEnvironment
+        $toolsBlock = Invoke-E1
+    } finally {
+        $env:RUSTFLAGS = $savedRustFlags; $env:CARGO_PROFILE_RELEASE_LTO = $savedLto
+        $env:CARGO_BUILD_JOBS = $savedJobs; $env:CARGO_BUILDX_E1 = $savedNear
+    }
+    Assert ($expectedCleared -ccontains 'RUSTFLAGS' -and $expectedCleared -ccontains 'CARGO_PROFILE_RELEASE_LTO' -and
+        $expectedCleared -cnotcontains 'CARGO_BUILDX_E1') "The build would not clear exactly RUSTFLAGS and CARGO_PROFILE_*: $($expectedCleared -join ',')"
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        Assert ($expectedCleared -ccontains 'CARGO_BUILD_JOBS') 'A lower-case Windows name (cargo reads it) was not cleared'
+    }
+    $e1Worktree = $script:E1Calls[0].arguments[5]
+    $e1BuildDir = [IO.Path]::GetDirectoryName($e1Worktree)
+    $e1Target = Join-Path $e1BuildDir 'target'
+    Assert ((Split-Path -Leaf $e1Worktree) -ceq 'worktree' -and [IO.Path]::GetDirectoryName($e1BuildDir) -ceq $toolBuildRoot -and
+        (Split-Path -Leaf $e1BuildDir) -cmatch "\Avlite-s8-build-$runId-[0-9a-f]{32}\z") 'The build did not use a fresh run-owned directory in the build root'
+    $e1Expected = @("git -C $repoRoot worktree add --detach $e1Worktree $sha", "git -C $e1Worktree rev-parse HEAD",
+        "git -C $e1Worktree status --porcelain --untracked-files=all", 'rustc -V', 'cargo -V',
+        "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target",
+        "git -C $repoRoot worktree remove --force $e1Worktree", "git -C $repoRoot worktree prune")
+    Assert ((@($script:E1Calls | ForEach-Object { $_.line }) -join "`n") -ceq ($e1Expected -join "`n")) "Tool build commands differ:`n$(@($script:E1Calls | ForEach-Object { $_.line }) -join "`n")"
+    foreach ($call in $script:E1Calls) {
+        $toolchain = $call.file -cin @('rustc', 'cargo')
+        Assert ($call.directory -ceq $(if ($toolchain) { $e1Worktree } elseif ($call.line -clike "git -C $e1Worktree *") { $e1Worktree } else { $repoRoot })) "Wrong working directory: $($call.line)"
+        Assert ((@($call.unset) -join ',') -ceq $(if ($toolchain) { $expectedCleared -join ',' } else { '' })) "Wrong cleared environment: $($call.line)"
+    }
+    Assert (-not [IO.Directory]::Exists($e1BuildDir) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'The build directory was left behind'
+    $e1OutDir = Join-Path $toolOut "vlite-server-build-$sha"
+    $e1ReceiptBytes = [IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))
+    $e1Receipt = ConvertFrom-VLiteS8Json ($utf8.GetString($e1ReceiptBytes))
+    Assert ((@(Get-ChildItem -LiteralPath $e1OutDir -Force | ForEach-Object { $_.Name } | Sort-Object) -join ',') -ceq ((@('build.json', $e1BinaryName) | Sort-Object) -join ',') -and
+        ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $e1OutDir $e1BinaryName))) -ceq [Convert]::ToBase64String($script:E1Binary))) 'The build outputs are not exactly the built binary and its receipt'
+    $e1Sha = Get-VLiteS8Sha256 $script:E1Binary
+    Assert ((ConvertTo-VLiteS8Canonical $toolsBlock) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{
+        vliteServer = [ordered]@{ path = "vlite-server-build-$sha/$e1BinaryName"; sha256 = $e1Sha }
+        vliteServerBuild = [ordered]@{ path = "vlite-server-build-$sha/build.json"; sha256 = (Get-VLiteS8Sha256 $e1ReceiptBytes) }
+        vliteServerCandidateSha = $sha }))) "The tools block differs: $(ConvertTo-VLiteS8Canonical $toolsBlock)"
+    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/1' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
+        $e1Receipt.worktreeHead -ceq $sha -and ($e1Receipt.command -join ' ') -ceq "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target" -and
+        $e1Receipt.targetDir -ceq $e1Target -and $e1Receipt.rustc -ceq 'rustc 1.99.1 (58cf8f9c3 2026-10-13)' -and
+        $e1Receipt.cargo -ceq 'cargo 1.99.1 (5f94df478 2026-08-27)' -and (@($e1Receipt.environmentCleared) -join ',') -ceq ($expectedCleared -join ',') -and
+        $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64) "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
+    Assert (-not $utf8.GetString($e1ReceiptBytes).Contains('e1-sentinel')) 'The receipt carries a cleared value'
+    Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock }
+    [IO.Directory]::Delete($e1OutDir, $true)
+    # The default runner clears the variables for the child process only, and runs it in the
+    # working directory (proven by a relative write: TEMP may be an 8.3 path on CI).
+    $shell = (Get-Process -Id $PID).Path
+    $probeFile = Join-Path $toolOut 'e1-cwd-probe.txt'
+    $env:RUSTFLAGS = 'e1-sentinel-probe'
+    try {
+        $probe = & $script:VLiteS8BuildRunner $shell @('-NoProfile', '-NonInteractive', '-Command',
+            ("[IO.File]::WriteAllText([IO.Path]::GetFullPath('e1-cwd-probe.txt'), [string][Environment]::GetEnvironmentVariable('RUSTFLAGS') + '|'); " +
+            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS')
+        $restored = $env:RUSTFLAGS
+    } finally { $env:RUSTFLAGS = $savedRustFlags }
+    Assert ($probe.ExitCode -eq 3 -and $probe.Stdout.Trim() -ceq 'probe-out' -and $probe.Stderr -match 'probe-error' -and $restored -ceq 'e1-sentinel-probe' -and
+        [IO.File]::Exists($probeFile) -and [IO.File]::ReadAllText($probeFile) -ceq '|') "The default runner did not clear the child's environment only: $(ConvertTo-VLiteS8Canonical $probe)"
+    [IO.File]::Delete($probeFile)
+    # Every refusal: which commands ran, and what is left. A refused build keeps no output of its
+    # own, never removes a directory it did not create, and keeps the first refusal's reason.
+    $e1OutputDir = Join-Path $toolOut "vlite-server-build-$sha"
+    $e1RemoveFails = { param($Path) if ((Split-Path -Leaf $Path) -clike 'vlite-s8-build-*') { throw 'access denied' }; [IO.Directory]::Delete($Path, $true) }
+    $e1OutputLocked = { param($Path) if ((Split-Path -Leaf $Path) -clike 'vlite-server-build-*') { throw 'output locked' }; [IO.Directory]::Delete($Path, $true) }
+    $e1Corrupt = { param($Path, $Bytes) if ((Split-Path -Leaf $Path) -clike 'vlite-server*') { $Bytes = [byte[]]@($Bytes | ForEach-Object { $_ -bxor 1 }) }; Write-VLiteS8NewFile $Path $Bytes }
+    $e1DiskFull = { param($Path, $Bytes) if ((Split-Path -Leaf $Path) -ceq 'build.json') { throw 'disk full' }; Write-VLiteS8NewFile $Path $Bytes }
+    $e1Appears = {
+        param($Arguments)
+        $null = [IO.Directory]::CreateDirectory($e1OutputDir)
+        $release = Join-Path $Arguments[-1] 'release'
+        $null = [IO.Directory]::CreateDirectory($release)
+        [IO.File]::WriteAllBytes((Join-Path $release $e1BinaryName), $script:E1Binary)
+        @{ ExitCode = 0; Stdout = ''; Stderr = '' }
+    }
+    $e1RemoveFailed = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: cannot remove' }
+    $e1PruneFailed = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' }
+    $e1BuildFailed = @{ ExitCode = 101; Stdout = ''; Stderr = "   Compiling vlite v0.7.9`nerror[E0425]: cannot find value`nerror: could not compile vlite" }
+    $e1NotRemoved = 'the build directory or its worktree was not removed; the run refuses'
+    foreach ($case in @(
+        # name, runner changes, parameters, refusal, commands that ran, what is left
+        @('malformed runId', @{}, @{ RunId = 'ABCDEF123456' }, 'runId must be 12 lowercase hex characters', 'none', ''),
+        @('symbolic candidate', @{}, @{ CandidateSha = 'main' }, 'candidateSha must be a full lowercase Git SHA', 'none', ''),
+        @('output root in the checkout', @{}, @{ OutputRoot = (Join-Path $repoRoot 'deploy') }, 'must be outside the checkout', 'none', ''),
+        @('missing output root', @{}, @{ OutputRoot = (Join-Path $toolOut 'missing') }, 'external manifest directory\) is missing', 'none', ''),
+        @('existing output', @{}, @{}, 'already exists; a build never replaces one', 'none', 'output'),
+        @('build root in the checkout', @{}, @{ BuildRoot = (Join-Path $repoRoot 'target') }, 'outside the checkout and the manifest directory', 'none', ''),
+        @('build root in the manifest directory', @{}, @{ BuildRoot = $toolOut }, 'outside the checkout and the manifest directory', 'none', ''),
+        @('worktree add failure', @{ 'git -C * worktree add *' = @{ ExitCode = 128; Stdout = ''; Stderr = "fatal: invalid reference: $sha" } }, @{}, '\Agit worktree add failed \(exit 128\); the run refuses: fatal: invalid reference', 'unadded', ''),
+        @('worktree at another commit', @{ 'git -C * rev-parse HEAD' = @{ ExitCode = 0; Stdout = ('e' * 40); Stderr = '' } }, @{}, "is at e{40}, not candidateSha", 'added', ''),
+        @('dirty worktree', @{ 'git -C * status *' = @{ ExitCode = 0; Stdout = ' M Cargo.lock'; Stderr = '' } }, @{}, 'candidate worktree is not clean', 'added', ''),
+        @('missing rustc', @{ 'rustc -V' = @{ ExitCode = 1; Stdout = ''; Stderr = 'rustc: not found' } }, @{}, 'rustc -V failed \(exit 1\); the run refuses: rustc: not found', 'added', ''),
+        @('unidentified rustc', @{ 'rustc -V' = @{ ExitCode = 0; Stdout = 'rustup: no default toolchain'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
+        @('unidentified cargo', @{ 'cargo -V' = @{ ExitCode = 0; Stdout = 'cargo-nightly'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
+        @('build failure', @{ 'cargo build *' = $e1BuildFailed }, @{}, '\Athe vlite-server build failed \(exit 101\); the run refuses: .*error\[E0425\].*could not compile vlite\z', 'added', ''),
+        @('build without a binary', @{ 'cargo build *' = @{ ExitCode = 0; Stdout = ''; Stderr = '' } }, @{}, 'produced no binary', 'added', ''),
+        @('output that appeared during the build', @{ 'cargo build *' = $e1Appears }, @{}, '\Athe tool output directory appeared during the build; a build never replaces one\z', 'added', 'output'),
+        @('corrupted copy', @{}, @{ Write = $e1Corrupt }, '\Athe copied vlite-server differs from the build\z', 'added', ''),
+        @('receipt not written', @{}, @{ Write = $e1DiskFull }, '\Adisk full\z', 'added', ''),
+        @('receipt not written, then the output locked', @{}, @{ Write = $e1DiskFull; Remove = $e1OutputLocked },
+            "\Adisk full; the refused build's output was not removed; the run refuses: output locked\z", 'added', 'output'),
+        @('worktree not removed', @{ 'git -C * worktree remove *' = $e1RemoveFailed }, @{}, "\A$e1NotRemoved`: git worktree remove failed \(exit 1\); the run refuses: fatal: cannot remove\z", 'added', ''),
+        @('prune failure', @{ 'git -C * worktree prune' = $e1PruneFailed }, @{}, "\A$e1NotRemoved`: git worktree prune failed \(exit 1\); the run refuses: fatal: prune\z", 'added', ''),
+        @('build directory not removed', @{}, @{ Remove = $e1RemoveFails }, "\A$e1NotRemoved`: access denied\z", 'added', 'build'),
+        @('build failure, then the worktree not removed', @{ 'cargo build *' = $e1BuildFailed; 'git -C * worktree remove *' = $e1RemoveFailed }, @{},
+            "\Athe vlite-server build failed \(exit 101\); the run refuses: .*could not compile vlite; $e1NotRemoved`: git worktree remove failed", 'added', ''),
+        @('refused output not removed', @{ 'git -C * worktree prune' = $e1PruneFailed }, @{ Remove = $e1OutputLocked },
+            "\A$e1NotRemoved`: git worktree prune failed \(exit 1\); the run refuses: fatal: prune; the refused build's output was not removed; the run refuses: output locked\z", 'added', 'output')
+    )) {
+        Assert (-not [IO.Directory]::Exists($e1OutputDir)) "Tool build ($($case[0])) started with an output directory"
+        if ($case[0] -ceq 'existing output') { $null = New-Item -ItemType Directory $e1OutputDir }
+        Refuses { Invoke-E1 $case[1] $case[2] } $case[3]
+        $lines = @($script:E1Calls | ForEach-Object { $_.line })
+        switch ($case[4]) {
+            'none' { Assert ($lines.Count -eq 0) "Tool build ($($case[0])) ran a command: $($lines -join ' | ')" }
+            'unadded' {
+                Assert ($lines.Count -eq 2 -and $lines[0] -clike 'git -C * worktree add *' -and $lines[1] -clike 'git -C * worktree prune') "Tool build ($($case[0])) cleanup differs: $($lines -join ' | ')"
+            }
+            'added' {
+                Assert ($lines.Count -ge 3 -and $lines[-2] -clike 'git -C * worktree remove --force *' -and $lines[-1] -clike 'git -C * worktree prune') "Tool build ($($case[0])) did not remove its worktree: $($lines -join ' | ')"
+            }
+        }
+        $buildLeft = @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count
+        Assert ($buildLeft -eq $(if ($case[5] -ceq 'build') { 1 } else { 0 })) "Tool build ($($case[0])) build directory: $buildLeft left"
+        if ($buildLeft) { Get-ChildItem -LiteralPath $toolBuildRoot -Force | Remove-Item -Recurse -Force }
+        $outputLeft = [IO.Directory]::Exists($e1OutputDir)
+        Assert ($outputLeft -eq ($case[5] -ceq 'output')) "Tool build ($($case[0])) output left: $outputLeft"
+        if ($outputLeft) { [IO.Directory]::Delete($e1OutputDir, $true) }
+    }
+    # Tool mode: offline, from the manifest's runId and candidateSha, into the manifest directory.
+    # With no build variable set (as on the operator machine), the receipt records [] and is admitted.
+    $script:E1Change = @{}
+    $script:E1Calls.Clear()
+    $e1Saved = @{}
+    $e1Set = Get-VLiteS8BuildClearedEnvironment
+    foreach ($name in $e1Set) {
+        $e1Saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    try {
+        $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+    } finally { foreach ($name in @($e1Saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $e1Saved[$name]) } }
+    Assert ($toolMode.status -ceq 'S8_TOOL_BUILT' -and $toolMode.azureCalls -eq 0 -and @($toolMode.reasons).Count -eq 0) "Tool mode refused: $($toolMode.reasons -join '; ')"
+    Assert ((@(Format-VLiteS8Result $toolMode) -join "`n") -ceq ("S8_TOOL_BUILT`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[]`ntools=" +
+        (ConvertTo-VLiteS8Canonical $toolMode.tools))) 'Tool mode output differs'
+    Assert ($script:E1Calls[0].line -ceq "git -C $($script:VLiteS8Repo) worktree add --detach $($script:E1Calls[0].arguments[5]) $sha" -and
+        $script:E1Calls[0].arguments[5].StartsWith("$toolBuildRoot\", [StringComparison]::Ordinal)) 'Tool mode did not build from the harness checkout in its build root'
+    $toolReceipt = Read-VLiteS8RecordJson $toolOut $toolMode.tools.vliteServerBuild 'tools.vliteServerBuild'
+    Assert ($toolReceipt.environmentCleared -is [array] -and $toolReceipt.environmentCleared.Count -eq 0) 'No cleared variable was not recorded as []'
+    Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools }
+    [IO.Directory]::Delete((Join-Path $toolOut "vlite-server-build-$sha"), $true)
+    foreach ($case in @(@(@(1, 2), 'must be a JSON object'), @(@{ runId = $runId }, 'candidateSha must be a full lowercase Git SHA'))) {
+        $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Tool mode did not refuse: $($case[1])"
+    }
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
-    if ($d3Private -and (Test-Path -LiteralPath $d3Private)) { Remove-Item -LiteralPath $d3Private -Recurse -Force }
+    foreach ($leftover in @($d3Private, $toolOut, $toolBuildRoot)) {
+        if ($leftover -and (Test-Path -LiteralPath $leftover)) { Remove-Item -LiteralPath $leftover -Recurse -Force }
+    }
 }
