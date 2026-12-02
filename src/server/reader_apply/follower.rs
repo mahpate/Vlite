@@ -326,6 +326,9 @@ impl ReaderApply {
                 "the disposable-v1 reader profile requires a strict enrollment target",
             ));
         }
+        if let Some(target) = &config.enrollment_target {
+            target.authenticate(&sets, authority.as_ref(), &config.target_file)?;
+        }
         let strict_record = config
             .enrollment_target
             .as_ref()
@@ -536,15 +539,15 @@ impl ReaderApply {
                 "strict enrollment consumed its freshness bound",
             ));
         }
-        log_stderr(
-            "info",
-            "reader_apply",
-            json!({
-                "event":"reader_apply_enrolled","set_id":chosen.set_id,
-                "sequence":sequence,"pin_id":pin.id
-            })
-            .to_string(),
-        );
+        let mut event = json!({
+            "event":"reader_apply_enrolled","set_id":chosen.set_id,
+            "sequence":sequence,"pin_id":pin.id
+        });
+        if let Some(target) = &config.enrollment_target {
+            event["epoch"] = json!(target.epoch);
+            event["startup_attempt_nonce"] = json!(&target.startup_attempt_nonce[..8]);
+        }
+        log_stderr("info", "reader_apply", event.to_string());
         let strict_head = config.enrollment_target.as_ref().and(head).cloned();
         Ok(Self {
             inner: Arc::new(Follower {
@@ -568,6 +571,14 @@ impl ReaderApply {
 
     pub(in crate::server::reader_apply) fn progress(&self) -> Arc<Progress> {
         self.inner.progress.clone()
+    }
+
+    pub(super) fn binding_generation(&self) -> Option<u64> {
+        self.inner
+            .config
+            .enrollment_target
+            .as_ref()
+            .map(|target| target.memory_binding_generation)
     }
 
     pub fn step(&self, service: &Service, now: u64) -> Step {

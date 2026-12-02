@@ -406,9 +406,71 @@ fn reader_apply_legacy_config_on_marked_authority_refuses() {
     authority_refusal(fixture, Some(authority), "reader_enrollment_required:");
 }
 
-fn authority_refusal(
+fn authority_refusal(fixture: StrictFixture, authority: Option<serde_json::Value>, message: &str) {
+    linkage_refusal(fixture, authority, None, message);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReceiptHead {
+    epoch: u64,
+    set_id: String,
+    manifest_sha256: String,
+    index_sha256: Option<String>,
+    sequence: u64,
+    chain_sha256: String,
+}
+
+#[derive(serde::Serialize)]
+struct FirstHeadReceipt {
+    schema: &'static str,
+    epoch: u64,
+    writer_id: String,
+    attempt_nonce: String,
+    claim_receipt_sha256: String,
+    head: ReceiptHead,
+    head_revision: String,
+    head_etag: String,
+    memory_binding_generation: u64,
+}
+
+#[test]
+fn reader_apply_strict_v2_authenticates_real_claim_and_first_head_bytes() {
+    for case in [
+        "authentic",
+        "missing-claim",
+        "missing-first",
+        "nonce",
+        "chain",
+        "sequence",
+    ] {
+        let fixture = StrictFixture::new();
+        let target = &fixture.config["enrollment_target"];
+        let authority = serde_json::json!({
+            "schema": "vlite.writer-authority/1",
+            "installation_id": target["installation_id"],
+            "scope_id": target["scope_id"], "lineage": target["lineage"],
+            "writer_id": target["writer_id"], "epoch": 2, "revision": "8".repeat(32),
+            "phase":"serving", "base": {
+                "epoch":1, "set_id":"20251231T000000Z-0123456789abcdef",
+                "manifest_sha256":"a".repeat(64), "index_sha256":null,
+                "sequence":0, "chain_sha256":"6".repeat(64)
+            },
+            "head":target["selected_head"], "claimed_unix_ms":1000,
+            "writer_profile":"disposable-v1"
+        });
+        linkage_refusal(
+            fixture,
+            Some(authority),
+            Some(case),
+            "reader_apply_reseed_required:",
+        );
+    }
+}
+
+fn linkage_refusal(
     mut fixture: StrictFixture,
     authority: Option<serde_json::Value>,
+    linkage: Option<&str>,
     message: &str,
 ) {
     use std::{
@@ -435,6 +497,65 @@ fn authority_refusal(
     if let Some(target) = fixture.config.get_mut("enrollment_target") {
         target["archive_target_sha256"] = format!("{:x}", Sha256::digest(bytes.as_bytes())).into();
     }
+    let mut objects = std::collections::BTreeMap::new();
+    let mut expected =
+        vec!["GET /devstoreaccount1/backups/strict-cli/authority.json HTTP/1.1".to_owned()];
+    if let Some(case) = linkage {
+        let authority = authority.as_ref().unwrap();
+        let target = &mut fixture.config["enrollment_target"];
+        let base = &authority["base"];
+        let claim = serde_json::to_vec(&serde_json::json!({
+            "schema":"vlite.writer-image-receipt/1",
+            "attempt": {
+                "installation_id":target["installation_id"], "scope_id":target["scope_id"],
+                "lineage":target["lineage"], "target":serde_json::from_str::<serde_json::Value>(&bytes).unwrap(),
+                "epoch":2, "nonce":target["startup_attempt_nonce"],
+                "revision":target["source_revision"], "etag":target["source_etag"],
+                "base":{"set_id":base["set_id"], "epoch":1, "sequence":0, "manifest_sha256":base["manifest_sha256"]}
+            },
+            "writer_id":target["writer_id"], "claim_epoch":2,
+            "claim_revision":target["claim_revision"], "claimed_unix_ms":1000
+        })).unwrap();
+        let claim_sha = format!("{:x}", Sha256::digest(&claim));
+        let mut first = FirstHeadReceipt {
+            schema: "vlite.writer-first-head/1",
+            epoch: 2,
+            writer_id: target["writer_id"].as_str().unwrap().into(),
+            attempt_nonce: target["startup_attempt_nonce"].as_str().unwrap().into(),
+            claim_receipt_sha256: claim_sha.clone(),
+            head: serde_json::from_value(target["selected_head"].clone()).unwrap(),
+            head_revision: "8".repeat(32),
+            head_etag: "\"head-etag\"".into(),
+            memory_binding_generation: 0,
+        };
+        match case {
+            "nonce" => first.attempt_nonce = "f".repeat(32),
+            "chain" => first.claim_receipt_sha256 = "f".repeat(64),
+            "sequence" => first.head.sequence = 1,
+            _ => {}
+        }
+        let first = serde_json::to_vec(&first).unwrap();
+        target["receipt_sha256"] = claim_sha.into();
+        target["first_head_sha256"] = format!("{:x}", Sha256::digest(&first)).into();
+        let root = "/devstoreaccount1/backups/strict-cli/writer-attempts/v1/e-00000000000000000002";
+        expected.push(format!("GET {root}/claim.json HTTP/1.1"));
+        if case != "missing-claim" {
+            objects.insert(format!("{root}/claim.json"), (claim, "\"claim-etag\""));
+            expected.push(format!("GET {root}/first-head.json HTTP/1.1"));
+        }
+        if case != "missing-first" {
+            objects.insert(
+                format!("{root}/first-head.json"),
+                (first, "\"first-head-etag\""),
+            );
+        }
+        if case == "authentic" {
+            expected.push(format!(
+                "GET /devstoreaccount1/backups/strict-cli/sets/{}/record.json HTTP/1.1",
+                target["baseline_set_id"].as_str().unwrap()
+            ));
+        }
+    }
     std::fs::write(fixture.dir.path().join("missing-key"), "AQID").unwrap();
 
     let stopped = Arc::new(AtomicBool::new(false));
@@ -451,6 +572,9 @@ fn authority_refusal(
                 }
                 Err(error) => panic!("loopback accept failed: {error}"),
             };
+            // Windows accepts inherit the listener's nonblocking mode, and a nonblocking
+            // read_line fails WouldBlock whenever it runs ahead of the client's request.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -467,16 +591,30 @@ fn authority_refusal(
                     break;
                 }
             }
-            let response = match &authority {
-                Some(record) => {
-                    let body = record.to_string();
-                    format!(
-                        "HTTP/1.1 200 OK\r\nETag: \"authority-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
+            let path = request.split_whitespace().nth(1).unwrap();
+            let response = match objects.get(path) {
+                Some((body, etag)) => format!(
+                    "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    std::str::from_utf8(body).unwrap()
+                ),
+                None if !path.ends_with("/authority.json") => {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into()
                 }
-                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .into(),
+                None => match &authority {
+                    Some(record) => {
+                        let body = record.to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"authority-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .into()
+                    }
+                },
             };
             stream.write_all(response.as_bytes()).unwrap();
         }
@@ -487,8 +625,7 @@ fn authority_refusal(
     let requests = fake.join().unwrap();
     fixture.assert_refused(&output, message);
     assert_eq!(
-        requests,
-        ["GET /devstoreaccount1/backups/strict-cli/authority.json HTTP/1.1"],
+        requests, expected,
         "refused enrollment must not list Published sets or mutate pins"
     );
 }

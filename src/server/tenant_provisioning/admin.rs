@@ -3800,6 +3800,42 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    /// DD-009 decision 23(a): no HTTPS route accepts a transfer (the HTTPS
+    /// accept route, A3, is deferred; only `tenant-deployment transfer`
+    /// accepts one). Every submit route refuses a valid transfer request as
+    /// not its own kind, before anything is persisted.
+    #[tokio::test]
+    async fn dd009_no_https_route_accepts_a_transfer() {
+        let f = fixture();
+        let request = json!({
+            "idempotency_key": "transfer-1",
+            "request": {"kind": "transfer", "tenant_id": ROUTED,
+                "target": {"target_id": "dedicated",
+                    "app_resource_id": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/containerApps/writer",
+                    "environment_resource_id": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env",
+                    "installation_id": "installation", "scope_id": "scope",
+                    "lineage": "0123456789abcdef", "authority_store_id": "store",
+                    "authority_prefix": "authority/", "route_receipt_digest": "a".repeat(64),
+                    "lifecycle_generation": "2"},
+                "acknowledgement": {"report_id": "b".repeat(64), "expected_epoch": "1",
+                    "expected_revision": "c".repeat(32)}},
+        });
+        let payload: Payload = serde_json::from_value(request["request"].clone()).unwrap();
+        payload.validate().unwrap();
+        let before = f.memory.names();
+        for path in [
+            "/v1/admin/tenant-deployments".to_owned(),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/readers"),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/migrations"),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/retire"),
+        ] {
+            let (status, body) = f.call("POST", &path, Some(request.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "operation_request_invalid", "{path}");
+        }
+        assert_eq!(f.memory.names(), before, "nothing was persisted");
+    }
+
     /// ITEM-008: the legacy reader-pin path rewrites whole set records;
     /// isolated pins and an offline scoped-grant template exist, but
     /// production scope and mount enforcement remain unproven. R1: a reader

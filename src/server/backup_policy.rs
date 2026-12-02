@@ -388,6 +388,11 @@ pub(super) struct Runtime {
     /// checkpoint rather than a snapshot.
     archive_claim: AtomicBool,
     connector: Connector,
+    /// DD-009 D-S8-1: the barrier site of a disposable writer attempt's
+    /// runtime ([`Runtime::open_attempt`]); `None` for every other runtime,
+    /// which reaches no barrier.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    site: Option<barrier::Site>,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -959,6 +964,56 @@ impl Runtime {
         Self::open_with(dir, Box::new(connect))
     }
 
+    /// DD-009 S6 slice B: the archive runtime of a disposable writer's
+    /// startup attempt `attempt`, on that attempt's own `backup-state`
+    /// directory (S2 interface section 4). Its status writes reach
+    /// `before-backup-state-write` at the attempt's site (D-S8-1). Not wired
+    /// yet: S2d builds the disposable runtime through it (ruling 4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn open_attempt(
+        dir: PathBuf,
+        attempt: &writer_fence::attempt::AttemptIdentity,
+    ) -> std::io::Result<Self> {
+        Self::open_attempt_with(dir, attempt, Box::new(connect))
+    }
+
+    /// The attempt's directory must be fresh: absent (created here) or
+    /// empty. Anything in it, such as a retained predecessor's staging
+    /// download, state or installation, refuses startup and is kept: a
+    /// disposable writer never clears or reuses retained backup state.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn open_attempt_with(
+        dir: PathBuf,
+        attempt: &writer_fence::attempt::AttemptIdentity,
+        connector: Connector,
+    ) -> std::io::Result<Self> {
+        if real_directory(&dir)? {
+            if std::fs::read_dir(&dir)?.next().is_some() {
+                return Err(io_error(format!(
+                    "writer_archive_state_not_fresh: {} holds retained backup state; a disposable writer's attempt never clears or reuses it",
+                    dir.display()
+                )));
+            }
+        } else {
+            cloud::create_private_subdir(&dir)?;
+        }
+        Self::load(dir, connector).map(|runtime| runtime.at_site(attempt))
+    }
+
+    /// The attempt's barrier site: its tenant scope, nonce and epoch, with
+    /// no request id.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn at_site(mut self, attempt: &writer_fence::attempt::AttemptIdentity) -> Self {
+        self.site = Some(attempt.barrier_site(None));
+        self
+    }
+
+    /// Ordinary builds keep no barrier site.
+    #[cfg(not(any(test, feature = "ha-fault-barriers")))]
+    fn at_site(self, _: &writer_fence::attempt::AttemptIdentity) -> Self {
+        self
+    }
+
     /// Loads the policy and state; an invalid file fails startup rather than
     /// silently disabling backups. Leftover staging data is removed.
     pub(super) fn open_with(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
@@ -969,6 +1024,12 @@ impl Runtime {
         if real_directory(&staging)? {
             std::fs::remove_dir_all(&staging)?;
         }
+        Self::load(dir, connector)
+    }
+
+    /// Opens the runtime on `dir`, whose staging directory is absent.
+    fn load(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
+        let staging = dir.join(STAGING);
         cloud::create_private_subdir(&staging)?;
         let (policy, mut status) = match read_document(&dir)? {
             Some(document) => (document.policy, document.status),
@@ -1024,6 +1085,8 @@ impl Runtime {
             operation: Mutex::default(),
             archive_claim: AtomicBool::new(false),
             connector,
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            site: None,
         })
     }
 
@@ -1129,6 +1192,13 @@ impl Runtime {
                 return Err(error);
             }
         };
+        // DD-009 D-S8-1 (decision 22(d)): a disposable writer attempt's
+        // status write parks here holding the state lock, so only status
+        // reads wait.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if let Some(site) = &self.site {
+            barrier::reach(Barrier::BeforeBackupStateWrite, site);
+        }
         write_atomic(&self.dir, STATE, &bytes)
     }
 
@@ -1858,17 +1928,18 @@ impl Runtime {
                 "drill":null,"collection":null,"stopped_for_shutdown":true}),
             );
         }
-        let drill = (policy.drill_every > 0 && published % policy.drill_every == 0).then(|| {
-            match self.hold(&sets, &record.set_id, "drill") {
+        // DD-009 decision 12b and S6 slice B: a disposable writer neither
+        // drills nor collects, whatever its policy says.
+        let disposable = handle.writer_fence.is_disposable();
+        let drill = (!disposable && policy.drill_every > 0 && published % policy.drill_every == 0)
+            .then(|| match self.hold(&sets, &record.set_id, "drill") {
                 Ok(held) => {
                     self.drill_pinned(handle, &sets, &record.set_id, &held.pin)
                         .0
                 }
                 Err(error) => self.drilled(handle, &record.set_id, Err(error), false).0,
-            }
-        });
-        let collection = policy
-            .retention_enabled
+            });
+        let collection = (policy.retention_enabled && !disposable)
             .then(|| self.collect_with(handle, &sets, policy, installation).0);
         Ok(
             json!({"set_id":record.set_id,"record":record,"settled":settled,
@@ -2207,6 +2278,7 @@ impl Runtime {
     /// Janitor (staging orphans, interrupted deletions) plus retention when
     /// enabled. Needs the janitor role; refused while a run is active.
     pub(super) fn collect(&self, handle: &Handle) -> Result<Value, ApiError> {
+        handle.refuse_collection()?;
         let _active = self.enter()?;
         let _busy = self.try_busy()?;
         let (sets, policy, installation) = self.connect()?;
@@ -2364,6 +2436,19 @@ impl Handle {
                 format!(
                     "a DD-009 disposable writer does not {operation} a backup set: it would download the whole set onto its image volume; {operation} it from another server"
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// DD-009 S6 slice B (coordinator decision 24(h)): a disposable writer's
+    /// archive is quarantine-only. No collection runs for it, on request or
+    /// after a run, whatever its policy says. The target's own marker also
+    /// refuses every other collector ([`cloud::Sets::collect`]).
+    fn refuse_collection(&self) -> Result<(), ApiError> {
+        if self.writer_fence.is_disposable() {
+            return Err(cloud::collection_disabled(
+                "a DD-009 disposable writer never collects its archive: collection could delete a predecessor's late uploads, staging sets or pending deletions",
             ));
         }
         Ok(())

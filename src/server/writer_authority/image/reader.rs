@@ -830,8 +830,8 @@ mod tests {
                 stage: Some("restored".into())
             }
         );
-        attempt
-            .claimed(
+        let receipt = attempt
+            .receipt(
                 &crate::server::authority::Claim {
                     writer_id: "e".repeat(32),
                     epoch: 2,
@@ -840,6 +840,7 @@ mod tests {
                 20,
             )
             .unwrap();
+        attempt.claimed(&receipt).unwrap();
         assert_eq!(read(), AttemptOutcome::Claimed(expected_claim()));
         attempt.quarantine("writer_fenced: stopped".into(), 30);
         assert_eq!(

@@ -495,8 +495,9 @@ fn every_allocation_is_a_new_attempt_and_never_reuses_one() {
 }
 
 /// DD-009 S2 section 7: `image.json` advances with the stage, the receipt is
-/// written once after a claim, and quarantine records the reason code and the
-/// stage reached and is final.
+/// encoded once and written once after a claim (decision 26 I-1: exactly its
+/// bytes), and quarantine records the reason code and the stage reached and
+/// is final.
 #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
 #[test]
 fn image_advances_and_quarantine_records_the_reason_and_stage() {
@@ -504,7 +505,7 @@ fn image_advances_and_quarantine_records_the_reason_and_stage() {
     let mut attempt = Attempt::allocate(&root, record([3; 16]), 1).unwrap();
     let image = |attempt: &Attempt| read::<Image>(&attempt.dir().join("image.json")).unwrap();
     assert!(
-        attempt.claimed(&claim(2), 2).is_err(),
+        attempt.receipt(&claim(2), 2).is_err(),
         "claimed before restore"
     );
     assert!(!attempt.dir().join("receipt.json").exists());
@@ -512,9 +513,18 @@ fn image_advances_and_quarantine_records_the_reason_and_stage() {
     assert_eq!(image(&attempt).stage, Stage::Restored);
     assert_eq!(image(&attempt).restored, Some(restored()));
     assert!(attempt.restored(restored()).is_err(), "restored twice");
-    assert!(attempt.claimed(&claim(3), 2).is_err(), "claim at another E");
+    assert!(attempt.receipt(&claim(3), 2).is_err(), "claim at another E");
+    let mut other = Attempt::allocate(&root, record([5; 16]), 1).unwrap();
+    other.restored(restored()).unwrap();
+    let foreign = other.receipt(&claim(2), 2).unwrap();
+    assert!(
+        attempt.claimed(&foreign).is_err(),
+        "another attempt's receipt"
+    );
+    assert_eq!(attempt.stage(), Stage::Restored);
     assert!(!attempt.dir().join("receipt.json").exists());
-    attempt.claimed(&claim(2), 2).unwrap();
+    let encoded = attempt.receipt(&claim(2), 2).unwrap();
+    attempt.claimed(&encoded).unwrap();
     assert_eq!(attempt.stage(), Stage::Claimed);
     assert_eq!(image(&attempt).stage, Stage::Claimed);
     let receipt: Receipt = read(&attempt.dir().join("receipt.json")).unwrap();
@@ -530,7 +540,10 @@ fn image_advances_and_quarantine_records_the_reason_and_stage() {
         }
     );
     let receipt_bytes = std::fs::read(attempt.dir().join("receipt.json")).unwrap();
-    assert!(attempt.claimed(&claim(2), 3).is_err(), "claimed twice");
+    assert_eq!(receipt_bytes, encoded.bytes());
+    assert_eq!(decode_claim_receipt(encoded.bytes()), Ok(receipt));
+    assert!(attempt.receipt(&claim(2), 3).is_err(), "claimed twice");
+    assert!(attempt.claimed(&encoded).is_err(), "recorded twice");
     assert_eq!(
         std::fs::read(attempt.dir().join("receipt.json")).unwrap(),
         receipt_bytes
@@ -552,7 +565,8 @@ fn image_advances_and_quarantine_records_the_reason_and_stage() {
         quarantined
     );
     assert!(attempt.restored(restored()).is_err());
-    assert!(attempt.claimed(&claim(2), 6).is_err());
+    assert!(attempt.receipt(&claim(2), 6).is_err());
+    assert!(attempt.claimed(&encoded).is_err());
     assert_eq!(attempt.stage(), Stage::Quarantined);
 
     let mut early = Attempt::allocate(&root, record([4; 16]), 1).unwrap();

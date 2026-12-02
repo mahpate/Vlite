@@ -159,6 +159,8 @@ pub struct WriterAuthority {
     policy: Option<super::backup_policy::Policy>,
     /// DD-009 S2c: a disposable writer's restored attempt.
     image: Option<disposable::PreparedImage>,
+    /// Decision 27: whether this start configures a memory-bindings file.
+    memory_bindings: bool,
 }
 
 struct Prepared {
@@ -202,6 +204,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_authority_target_mismatch"
         | "writer_fenced"
         | "writer_profile_mismatch"
+        | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
         | "writer_image_base_missing"
         | "lifecycle_reserved"
@@ -250,6 +253,15 @@ impl WriterAuthority {
         Ok(())
     }
 
+    /// Decision 27: records whether this start configures a memory-bindings
+    /// file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). A
+    /// disposable-v1 writer refuses one before its root, its authority read
+    /// or any attempt; a legacy writer is unaffected.
+    #[doc(hidden)]
+    pub fn set_memory_bindings(&mut self, configured: bool) {
+        self.memory_bindings = configured;
+    }
+
     #[doc(hidden)]
     pub fn connect(target: &Path, key: Option<&Path>) -> Result<Self, String> {
         let invalid =
@@ -275,6 +287,7 @@ impl WriterAuthority {
             prepared: None,
             policy: None,
             image: None,
+            memory_bindings: false,
         })
     }
 
@@ -932,6 +945,7 @@ mod tests {
             prepared: None,
             policy: None,
             image: None,
+            memory_bindings: false,
         }
     }
 
@@ -1203,6 +1217,7 @@ mod tests {
                 prepared: None,
                 policy: None,
                 image: None,
+                memory_bindings: false,
             };
             let before = store.read().unwrap().record;
             let files = entries(env.dir.path());

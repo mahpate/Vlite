@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`. Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. Slice (g) adds `src/server/cloud_backup/tests/quarantine.rs`, a child of `cloud_backup`'s test module. At the coordinator's request it also edits `docs/HA-ACA.md` (the retention paragraph and the refusal codes), and, as an approved REG-008 opt-in edit, the collect route in `src/openapi.json` with two `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -449,6 +449,7 @@
   - **`after-claim-before-first-head`.** The first statement of `Runtime::initial_base`, the startup first-head path, while the baseline is unconfirmed. This is before `run_now` takes the run slot.
     - So while the startup worker is parked there, an exact `POST /v1/admin/cloud-backup/run` can still publish the first head and answer 201 (A01).
     - A run that holds the slot answers 409 `cloud_backup_busy`, as before.
+    - Decision 22(h): this is the second of the barrier's two occurrences. S2d places the first before the data listener binds, after its `claim.json` publication; B04, R01 and R02 arm it before go. This one is on the post-bind first-head worker, which A01 arms after bind, so the two never compete for one run's arming. Occurrences count since arming.
   - **`after-first-head-before-ready`.** `Runtime::publish`, after `publish_ha` and the selected-head check, immediately before `confirm_snapshot` applies the first receipt to the latch, while the baseline is unconfirmed.
   - **`after-upload-before-response`.** The payload is uploaded, nothing is published, and no further authorization has run.
     - In `Sets::publish_ha`, after the upload loop and before the manifest's authorization.
@@ -642,7 +643,335 @@
     - `before-local-flush`;
     - `before-backup-state-write`: status and receipt persistence after a real archive outcome.
   - S7's deterministic test-only archive trigger is the pool hook core's, as the S2 interface section 9 says. `Runtime::run_now`/`initial_base` is the call it needs; no 60-second timer is involved.
-  - Coordinator decision 26 (CR-S4-1b, I-5 to I-7) is the next commit of this slice: the `vlite.writer-first-head/1` receipt, published create-only before the latch opens. It adds the S2 claim linkage (the claim receipt's SHA-256 and the memory-binding generation) as a parameter of `WriterFence::disposable`.
+  - Coordinator decision 26 (CR-S4-1b, I-5 to I-7) follows as part 2 below: the `vlite.writer-first-head/1` receipt, published create-only before the latch opens.
+
+## (d) part 2: the first-head receipt (CR-S4-1b I-5 to I-7; coordinator decisions 26 and 27)
+
+- **Base.** `cf82a265`, slice (d). Source: the CR-S4-1 design (`cr-s4-1-design.md` section 3.2, items I-5 to I-7) and decision 26; decision 27 (the binding generation) arrived during the mutation batch.
+- **Finding.**
+  - A strict reader enrolls only from authentic records (CR-S4-1 section 3.1).
+  - Nothing remote named this attempt's first new-E head together with its nonce and claim. The `SnapshotReceipt` lived only in memory, and the next head CAS replaced the authority revision.
+  - So a writer could become ready with no record that a strict reader could verify.
+- **Decision.**
+  - **I-4, the input.**
+    - `writer_fence::attempt::ClaimLinkage { claim_receipt_sha256, memory_binding_generation }` is what S2 hands over beside `AttemptIdentity`, which does not change.
+    - `WriterFence::disposable(store, claim, identity, linkage, budget)` refuses a malformed linkage: a digest that is not 64 lowercase hexadecimal characters, or a generation above 2^53 - 1.
+  - **I-5, the receipt.** `FirstHead`, in the new `src/server/writer_first_head.rs` (`writer_fence::first_head`).
+    - Schema `vlite.writer-first-head/1`, with `deny_unknown_fields`.
+    - Fields, in this order: `schema`, `epoch`, `writer_id`, `attempt_nonce` (32 hex), `claim_receipt_sha256`, `head` (a `HeadRef`), `head_revision` and `head_etag` (the head CAS's `Observed`), and `memory_binding_generation`.
+    - No timestamp. Compact JSON in field order is its one encoding.
+    - Validation:
+      - E is at least 1;
+      - the writer, the nonce (never all zero) and the revision are 32 lowercase hex;
+      - the digests are SHA-256 hex;
+      - the head is a snapshot head of epoch E (`index_sha256` null) with a valid set id;
+      - the ETag is 1-256 printable ASCII characters without spaces;
+      - the generation is at most 2^53 - 1.
+  - **I-7, the exports.**
+    - `first_head_name(prefix, E)` is `{prefix}writer-attempts/v1/e-{E:020}/first-head.json`, under the authority record's prefix, beside S2's `claim.json`.
+    - `decode_first_head` is the strict decoder. It accepts at most 64 KiB, exactly the receipt's fields with valid values, and only the canonical bytes: it decodes, re-encodes and compares.
+  - **I-6, `WriterFence::confirm_snapshot` in three steps.**
+    1. **Check**, under the gate mutex.
+       - A gate that no longer serves (fenced, draining, stopped, or after an uncertain commit) answers `writer_authority_unavailable` before any I/O.
+       - `Admission::check_snapshot` applies the old confirmation's exact-receipt rule: a mismatch still makes the position unknown. It opens and advances nothing.
+       - Before the first baseline it returns the receipt bytes. The first receipt it accepts fixes them, so every retry gets the same bytes, whichever later baseline it confirms.
+    2. **Publish**, with the gate mutex released.
+       - `first_head::publish` writes create-only (`If-None-Match: *`) and reads back. Only the exact bytes confirm, including bytes an earlier lost response wrote.
+       - A definite refusal is `first_head_unpublished`. An outcome the readback cannot settle is `first_head_unresolved`. Other bytes at the name are `first_head_conflict`.
+       - Each answers 503 `writer_archive_position_unknown` with that reason, logs `writer_first_head_unpublished`, and keeps the latch closed.
+       - A conflict is final: the position becomes unknown, and no later snapshot cut is taken, so nothing more is uploaded.
+    3. **Open.** `verify_then` revalidates ownership, and `Admission::confirm_snapshot` opens the first baseline only once its receipt is `Published`. A fence, drain or uncertain commit since the check began opens nothing.
+  - **I-7, the invariants.**
+    - Every reservation before the first baseline is refused (`ArchiveNotReady`), so the first cut is at C0.
+    - When the receipt's authority record carries the claim's frozen `base`, the first head's sequence must equal the base's. Otherwise nothing is published (`first_head_not_at_base`) and the latch stays closed.
+    - A fresh tenant has no base.
+  - **Placement.** The publication is inside `confirm_snapshot`, after `after-first-head-before-ready` (frozen in 22(d)). At that barrier no receipt is written yet.
+  - **Log.**
+    - New events: `writer_first_head_published`, and `writer_first_head_unpublished` with its `reason`.
+    - Every S3 event now carries `first_head`: `unbuilt`, `pending`, `published` or `conflict`.
+  - **Legacy.** A plain fence has no admission, never reaches this code, and its `confirm_snapshot` is refused as before. No route, code or store object changes for a legacy writer.
+- **Scaffold for the red stage.**
+  - Real: the types, `first_head_name` and the encoder.
+  - Stubbed:
+    - `decode_first_head` was a bare `serde_json::from_slice`;
+    - `publish` returned `Ok(())` without writing;
+    - `ClaimLinkage::check` accepted everything;
+    - `check_snapshot` never returned bytes, and `first_head_published` did nothing;
+    - the open step had no `Published` requirement, no base check and no conflict refusal.
+- **Tests** (new unless marked).
+  - `server::writer_fence::first_head::tests` (`writer_first_head.rs`):
+    - `first_head_name_is_the_attempt_namespace_of_its_epoch`: E 7 and `u64::MAX`, in 20 digits.
+    - `first_head_receipt_has_one_exact_encoding_without_a_timestamp`: the golden bytes of a sample receipt.
+    - `first_head_decoder_is_strict`.
+      - The canonical bytes decode.
+      - Refused: pretty JSON, a trailing space, an unknown field, a missing field, an absent `index_sha256`, reordered keys and an oversized object.
+      - Also refused: 14 invalid values, each also refused by the encoder. They are another schema, epoch 0, a head of another epoch, a 64-hex nonce, a zero nonce, an uppercase writer, a short claim digest, a checkpoint head, a bad set id, an uppercase manifest digest, a short revision, an ETag with a space, an empty ETag, and generation 2^53.
+    - `first_head_publication_is_create_only_and_confirmed_by_readback`:
+      - a fresh name is written and read back, and the same bytes again confirm;
+      - another nonce's receipt is a conflict and is left untouched;
+      - `Fault::After` confirms by its readback;
+      - `Fault::Before` is unresolved, and the retry confirms;
+      - `Fault::Refuse` writes nothing;
+      - an unreadable readback is unresolved;
+      - oversized bytes at the name are a conflict.
+  - `server::writer_fence::admission::tests`:
+    - `claim_linkage_must_be_well_formed`: a short, uppercase or empty digest, and generation 2^53, are refused by `check` and by `WriterFence::disposable`. 2^53 - 1 is accepted.
+    - `a_first_baseline_opens_only_after_its_receipt_is_published`, the pure state machine:
+      - there is no opening before the publication;
+      - the first receipt fixes the bytes, and a later check returns them;
+      - failed or unresolved outcomes, or other bytes confirmed, publish nothing;
+      - once published, the check returns nothing more and the open opens;
+      - later baselines publish nothing;
+      - a conflict makes the position unknown and refuses the next cut.
+  - `server::writer_fence::tests`, the fence against a real authority record over `Memory`:
+    - `disposable_first_head_is_published_before_the_latch_opens`.
+      - A hook in the receipt's PUT sees `ready()` false and a read refused with `writer_archive_not_ready`.
+      - Afterwards the latch is open, and the stored bytes are exactly the expected receipt: nonce 9's, with the claim linkage and the head CAS's head, revision and ETag.
+      - A later baseline writes nothing, and the receipt is the only object under `writer-attempts/`.
+    - `disposable_failed_first_head_keeps_the_latch_closed_and_retries_the_same_bytes`.
+      - `Fault::Refuse` answers `first_head_unpublished`, and `Fault::Before` answers `first_head_unresolved`. Each time the latch stays closed and no object exists.
+      - The retry confirms a third baseline and writes the first receipt's bytes.
+      - A write that landed but answered unknown (`Fault::After`) opens.
+    - `disposable_foreign_first_head_never_opens_the_latch`: nonce 8's receipt for the same head is at the name.
+      - The confirmation answers `first_head_conflict`, and the latch stays closed.
+      - No later cut is taken (`writer_archive_position_unknown`), and a recheck opens nothing.
+      - Nonce 8's bytes are untouched.
+    - `disposable_first_head_is_the_first_cut_at_the_claims_base` (I-7).
+      - A predecessor's head at 10 becomes E 2's frozen base through `prepare_transfer`.
+      - E 2's attempt with C0 = 10 cannot reserve a frame before its baseline, cuts at 10, and writes its receipt at `e-00000000000000000002` with head sequence 10.
+      - An attempt with C0 = 9 answers `first_head_not_at_base`, stays closed and writes nothing.
+      - Its fence is handed generation 41, not the real 0, and the receipt carries 41 (decision 27, below).
+    - `disposable_recheck_or_late_receipt_never_reopens_terminal_gate` (extended): a fenced, uncertain or draining gate writes no receipt.
+    - `disposable_checkpoint_advances_only_to_its_exact_cut` (adjusted). Its artificial second attempt of the same claim (nonce 8) publishes its own receipt under a cleared name, and the first attempt's receipt is then put back. One claim never has two attempts.
+  - `server::backup_policy::s3_tests`, the runtime:
+    - `disposable_no_data_before_the_runtimes_confirmed_first_head` (extended): the receipt that let the latch open names the baseline at the authority.
+    - `disposable_first_head_barriers_pause_exactly_on_the_first_head_path` (extended).
+      - At `after-first-head-before-ready` no receipt is written.
+      - After the release the receipt names the head, and `writer_first_head_published` precedes `writer_archive_baseline_confirmed` in the attempt's log.
+- **Red** (`cf82a265` plus the scaffold and tests, `-- server::writer_fence server::backup_policy::s3_tests`): `test result: FAILED. 71 passed; 11 failed; 3 ignored; 0 measured; 3010 filtered out`.
+  - `a_first_baseline_opens_only_after_its_receipt_is_published`, `archive_admission.rs:906`: `left: Ok(true)`, `right: Err("first_head_unpublished")`.
+  - `claim_linkage_must_be_well_formed`, `archive_admission.rs:871`: `short digest`.
+  - `first_head_decoder_is_strict`, `writer_first_head.rs:264`: `pretty`, decoded to `Ok(FirstHead { .. })`.
+  - `first_head_publication_is_create_only_and_confirmed_by_readback`, `writer_first_head.rs:286`: `left: None`; nothing was written.
+  - `disposable_first_head_is_published_before_the_latch_opens`, `writer_fence.rs:2095`: `the receipt is written while the latch is closed`, `left: None`.
+  - `disposable_failed_first_head_keeps_the_latch_closed_and_retries_the_same_bytes`, `writer_fence.rs:2138`, and `disposable_foreign_first_head_never_opens_the_latch`, `:2184`: ``called `Result::unwrap_err()` on an `Ok` value: ()``. The latch opened.
+  - `disposable_first_head_is_the_first_cut_at_the_claims_base`, `writer_fence.rs:2254`: ``called `Option::unwrap()` on a `None` value``. The latch opened with no receipt.
+  - `disposable_checkpoint_advances_only_to_its_exact_cut`, `writer_fence.rs:1982`: `the first head published its receipt`, from the adjusted plumbing.
+  - `disposable_no_data_before_the_runtimes_confirmed_first_head`, `backup_policy_s3_tests.rs:430`, and `disposable_first_head_barriers_pause_exactly_on_the_first_head_path`, `:717`: ``called `Option::unwrap()` on a `None` value``. The runtime opened the latch with no receipt.
+  - Already green, as guards:
+    - the name and golden-encoding tests, because the name and the encoder were real in the scaffold (their evidence is Mf9 and Mf3a);
+    - the terminal-gate test's new assertion, because the scaffold wrote nothing (its evidence is Mf7).
+- **Green.** Same selector: 82 passed, 0 failed, 3 ignored.
+- **Mutations.** Selector `server::writer_fence server::backup_policy::s3_tests` (82 tests), batch `d2-mutations.ps1`, through `mutate.ps1`. Every file was restored and its SHA-256 re-checked.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | Mf1 | Decision 26 mutant 1, open the latch before the publication: `confirm_snapshot` marks the pending bytes published and opens through `verify_then` before it calls `first_head::publish` | 78 passed, 4 failed | `first_head_is_published_before_the_latch_opens` (D11), `failed_first_head_keeps_the_latch_closed_..` (D12), `foreign_first_head_never_opens_the_latch` (D13), `first_head_barriers_pause_exactly_on_the_first_head_path` (D7) |
+  | Mf1b | `Admission::confirm_snapshot`: the `first_head_unpublished` refusal before the first baseline removed | 81 passed, 1 failed | `a_first_baseline_opens_only_after_its_receipt_is_published` (AD1) |
+  | Mf2a | Decision 26 mutant 2, a failed publication is not fatal: the fence's `published.map_err(..)?` -> `let _ = published;` | 80 passed, 2 failed | D12, D13 |
+  | Mf2b | `first_head_published`: `Ok(()) if pending.as_slice() == bytes` -> `_ if ..`, so any outcome publishes | 79 passed, 3 failed | AD1, D12, D13 |
+  | Mf3a | Decision 26 mutant 3, a timestamp: `encode` adds `published_unix_ms` (the clock) to the object | 74 passed, 8 failed | `first_head_receipt_has_one_exact_encoding_without_a_timestamp` (FH2), `first_head_decoder_is_strict` (FH3), AD1, D11, D12, `first_head_is_the_first_cut_at_the_claims_base` (D14), `no_data_before_the_runtimes_confirmed_first_head` (D1), D7 |
+  | Mf3b | `first_head_bytes`: the clock in place of `memory_binding_generation`, so a retry writes other bytes | 80 passed, 2 failed | D11, D12 |
+  | Mf4a | Decision 26 mutant 4, another nonce's receipt confirmed: the readback arm `Ok(blob) if blob.bytes == bytes` -> `Ok(_)` | 80 passed, 2 failed | `first_head_publication_is_create_only_and_confirmed_by_readback` (FH4), D13 |
+  | Mf4b | The readback compares only the decoded `head`, so nonce 8's receipt for the same head confirms | 80 passed, 2 failed | FH4, D13 |
+  | Mf5 | `cut_snapshot`: the refusal after a conflict removed | 80 passed, 2 failed | AD1, D13 |
+  | Mf6 | `first_head_bytes`: `base.sequence != head.sequence` -> `base.sequence != base.sequence` | 81 passed, 1 failed | D14 |
+  | Mf7 | Check step: the pre-check of a gate that no longer serves removed | 81 passed, 1 failed | `recheck_or_late_receipt_never_reopens_terminal_gate` |
+  | Mf8 | `first_head_published`: the `Conflict` arm (record it, mark the position unknown) removed | 80 passed, 2 failed | AD1, D13 |
+  | Mf9 | `first_head_name`: `e-{epoch:020}` -> `e-{epoch}` | 80 passed, 2 failed | `first_head_name_is_the_attempt_namespace_of_its_epoch` (FH1), D14 |
+  | Mf10 | `decode_first_head`: the canonical re-encode comparison dropped | 81 passed, 1 failed | FH3 |
+  | Mf11 | `ClaimLinkage::check`: `\|\|` -> `&&` | 81 passed, 1 failed | `claim_linkage_must_be_well_formed` |
+  | Mf12 | `FirstHead::valid`: `head.index_sha256.is_none()` removed | 81 passed, 1 failed | FH3 |
+  | Mf13 | `FirstHead::valid`: the nonce's 32-character width dropped (any lowercase hex) | 81 passed, 1 failed | FH3 |
+  | Mf14 | The open step without `verify_then`: the closure runs under the gate lock alone (Md31's rerun with the publication) | 80 passed, 2 failed (30.4 s: D8 waited out its barrier) | `first_head_receipt_after_a_transfer_never_opens_the_latch` (D8), `recheck_or_late_receipt_never_reopens_terminal_gate` |
+  | Mf15 | `check_snapshot`: a retry rebuilds the bytes from its own baseline instead of returning the fixed ones | 80 passed, 2 failed | AD1, D12 |
+  | Mf16 | Decision 27: `memory_binding_generation: self.linkage.memory_binding_generation` -> `memory_binding_generation: 0` | with the fixture at 0 and no nonzero case: 82 passed, 0 failed (survived); with D14's generation 41: 81 passed, 1 failed | D14 (`left: 0`, `right: 41`) |
+
+  Mf1-Mf15 ran with the fixture's generation at 41, before decision 27. After it (fixture 0, D14 at 41), Mf3b was rerun: 79 passed, 3 failed (D11, D12, and now also D14). No other mutant depends on the generation's value.
+- **Decision 27** (the binding generation).
+  - S2 claims before `configured_service` installs memory bindings, so a disposable writer refuses any memory-bindings file at startup, and its claim-time generation is always 0.
+  - The receipt writes `linkage.memory_binding_generation` exactly as handed. S3 never reads the `Service`'s generation, before or after bind.
+  - The fixture `claim_linkage()` now uses 0, the real value. D14 hands 41 and asserts that the receipt carries 41, so the field is shown to be copied, not hard-coded (Mf16).
+- **Validation** (at the commit below).
+  - `cargo fmt --check` passes.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes.
+  - `cargo check --locked --features server --lib` and `--features "server ha-fault-barriers" --lib` both finish with no warning.
+  - `cargo test --locked --features server --lib --no-fail-fast`: 3085 passed, 0 failed, 10 ignored. That is 3075 plus 10 new: four in `first_head`, two admission tests and four fence tests.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; every new item is crate-private. `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py`: OK.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 243 passed, 0 failed, 5 ignored (233 plus the 10 new).
+    - The first run of this selector hung in `cloud_backup::azure::tests::staged_blocks_need_no_etag_but_the_block_list_commit_does`. Its fake server waits in `accept()` with no timeout, while other builds loaded the machine.
+    - That test is not touched here and passed in the full run above. I stopped only that test process by PID, and the rerun passed.
+    - After decision 27's test-only edit: full lib again 3085 passed, 0 failed, 10 ignored; these selectors again 243 passed, 0 failed, 5 ignored, with no hang; fmt and clippy clean.
+- **Interface for S2** (CR-S3-1 step 2 is updated).
+  - Call `WriterFence::disposable(store, claim, identity, linkage, budget)`.
+    - `linkage.claim_receipt_sha256` is the SHA-256 of the exact `claim.json` bytes S2 publishes (CR-S4-1a I-1).
+    - `linkage.memory_binding_generation` is the claim-time `Bindings::binding_generation()`. A disposable writer refuses any memory-bindings file at startup (decision 27), so it is always 0. S3 writes it as handed and never rereads it.
+  - The fence's authority store and prefix name the receipt, so `claim.json` must be under the same prefix and epoch directory.
+  - S3 binds the claim digest but never reads `claim.json`; a strict reader checks the chain (K1).
+- **What this does not do.**
+  - Verify anything as a reader. That is K1 (`reader_apply/enrollment.rs`).
+  - Quarantine an attempt whose receipt conflicts. It stays closed until it is replaced; S2 owns `quarantine.json`.
+  - Avoid a receipt after a transfer. If the authority moves after the head CAS but before the open, this attempt may already have written the receipt for E. The receipt truthfully names its first head at E, but the latch never opens, and readers of E+1 never read E's name.
+
+## (g) Quarantine-only collection: S6 slice B1 (coordinator decision 24(h) and rulings 1-4)
+
+- **Base.** `d7060fe3`: slice (d) part 2 (`8bf99950`) with HA `83e06f1b` merged. HA `63197e0f` is not merged yet: its `writer_authority/disposable.rs:319` calls the four-argument `WriterFence::disposable` that part 2 replaced, so the merge waits for batch 14 (part 2 with S2c2). Baseline `cargo test --locked --features server --lib --no-fail-fast` on `d7060fe3`: 3164 passed, 0 failed, 10 ignored.
+- **Commits.** Two code commits, because S2d needed the constructor first:
+  - **Part 1, `bfffc7e5`**: `Runtime::open_attempt` and its `before-backup-state-write` hook. It was pushed ahead at the coordinator's request, because the hook's site is captured by `open_attempt` and ships in the same commit (22(d) hook routing).
+  - **Part 2, `260bd715`**, on top of it: the collector gate, the runtime refusals, the legacy goldens and the documentation. The next commit only adds the validation block below.
+  - All of (g) was first built and mutation-tested as one local commit, `3bf2e1bc` (never pushed). Part 2 is that commit's code rebased on part 1: `git merge-file --ours`, with part 1's `open_attempt` region winning, plus the new legacy golden test. `cloud_backup.rs`, the quarantine tests, `writer_first_head.rs`, `openapi.json` and `graph_surface_parity.rs` are byte-identical to `3bf2e1bc`.
+- **Source.** Decision 24(h) (S6 slice B; pool report `1a63162b`, `dd009-s6-wiring.md` section 3 and its slice B row), the first addendum (decision 2f, handoff H-S3), and the coordinator's rulings on my four proposed calls:
+  1. An unreadable or invalid authority refuses `Sets::collect` with the authority's error, before `catalog()`.
+  2. Managed history never downgrades: a missing or unmarked record is probed for `writer-attempts/`.
+  3. This slice is B1 (guards and explicit refusal); B2 follows S2's slice C.
+  4. S2d builds the disposable runtime through `Runtime::open_attempt`.
+- **Finding.**
+  - `Sets::collect` deletes expired staging orphans, finishes `delete_pending` sets and sweeps tombstoned sets' late objects before it checks `retention.enabled`. Retention off does not make a pass safe.
+  - Every collection path reaches it on a disposable writer: the route `POST /v1/admin/cloud-backup/collect` through `Runtime::collect`, and a run's continuation when its policy has retention on (manual `run_now` and the scheduled `cycle`).
+  - So a predecessor's late uploads, staging sets or pending deletions could be deleted, which breaks S6's zero-delete contract. A check of the caller's own profile cannot close this: any legacy server pointed at the target collects it.
+  - `Runtime::open_with` clears `backup-state/staging`, so a disposable runtime opened on a retained directory would delete a predecessor's spool.
+- **Decision.**
+  - **The target's own records gate the collector.** `Sets::janitor` classifies the target before `Sets::collect` reads its catalog (which can create it) or changes anything:
+    1. It reads the authority record. An unreadable or invalid record, an unknown `writer_profile` included, refuses with the authority's error: 503 `writer_authority_unavailable` or 502 `writer_authority_invalid` (ruling 1).
+    2. A record that names a writer profile refuses with 409 `cloud_backup_collection_disabled`.
+    3. Otherwise (no record, or an unmarked one) it lists `{prefix}writer-attempts/` once, for at most one name (`list_page(.., None, 1)`). Any object there refuses with 409 `cloud_backup_collection_disabled`, and the message names the managed writer history. A listing error refuses with the store's error: 503 `cloud_store_unavailable` or 502 `cloud_store_failed` (ruling 2).
+    4. Only then does it return a `Janitor`, the positive legacy capability. It carries the record it read, whose head and base the pass protects as before.
+  - **Every destructive helper takes the capability.** `write_catalog` (the retention decision), `delete_set` (condemnation), `finish_delete`, `sweep` and `mark` take `&Janitor`. Outside `cloud_backup` a `Janitor` cannot be built, because its field is private; inside it, only `Sets::janitor` builds one. So no destructive step runs on an unclassified target, whatever profile the calling server has.
+  - **The runtime refuses first.** `Handle::refuse_collection` is the first statement of `Runtime::collect`, which the route calls. A disposable writer answers 409 `cloud_backup_collection_disabled` before it connects, so no collection is recorded or audited. `run_job` skips both the collection and the drill after a disposable writer's run, manual or scheduled, whatever its policy says. Validation already refuses a disposable policy with retention on or `drill_every` above 0; this is the runtime's own guard.
+  - **A fresh attempt directory** (part 1). `Runtime::open_attempt(dir, &attempt)` opens a disposable writer's runtime on its attempt's own `backup-state` directory; `attempt` is the `AttemptIdentity` S2 hands to `WriterFence::disposable`. `open_attempt_with` also takes a connector, for tests.
+    - The directory must be absent (it is created, owner-only) or empty.
+    - Anything in it refuses startup with `writer_archive_state_not_fresh` and is kept: a disposable writer never clears or reuses retained backup state.
+    - The shared tail of `Runtime::open_with` moved into `Runtime::load`. `open_with` still clears leftover staging for legacy runtimes.
+    - Not wired yet: S2d builds the disposable runtime through it (ruling 4; CR-S3-6).
+  - **Hook `before-backup-state-write`** (part 1; decision 22(d), routed by the coordinator).
+    - `open_attempt` captures the attempt's barrier site, `attempt.barrier_site(None)` (tenant scope, nonce, epoch, no request id), in a field compiled only for tests and the `ha-fault-barriers` feature. Every other constructor leaves it `None`.
+    - `Runtime::update` reaches the barrier after the fenced guard, the settle, the change and the encode, immediately before `write_atomic(&self.dir, STATE, &bytes)`.
+    - Parked there, the writer holds the state lock, so only status reads wait. A legacy runtime reaches nothing.
+  - **Uploads are unchanged.** Publication and archive uploads under authority still run, and late bytes stay charged debt.
+  - **One namespace.** `cloud_backup::WRITER_ATTEMPTS` (`writer-attempts/`) names the managed history the probe lists. `first_head_name` now builds its name from it; the bytes are unchanged.
+- **Legacy-visible change (ruling 1).**
+  - On a target whose authority record cannot be read or is invalid, a collection pass is now refused as a whole, before the catalog, with the authority's error, and it changes nothing.
+  - Before, the pass still finished `delete_pending` sets, removed stale staging sets and swept late objects, then reported `writer_authority_unavailable` as a failure inside a successful report.
+  - The collect route now answers that error instead of 200, and a run's collection report records it.
+  - `docs/HA-ACA.md` (the retention paragraph and the refusal codes) and the collect route's OpenAPI responses say so.
+- **Legacy calls (ruling 2).** A legacy pass makes exactly the old writes and deletes, in the old order, and returns the same report. Its reads differ in two ways:
+  - The authority record's Get moves from after the catalog's Get to directly after the owner marker's. The ruling puts the classification before `catalog()`, and one read serves both the classification and the head and base protection.
+  - One List of `{prefix}writer-attempts/` follows it.
+  - The ruling allowed exactly that one List. The moved Get is the same single read; it is named here for review.
+- **Residual** (`dd009-s6-wiring.md` line 125 trust boundary: external privileged mutation).
+  - If the authority record is deleted, or replaced without its profile, before the first `claim.json` exists under `writer-attempts/`, nothing marks the target as managed, and a legacy janitor collects it.
+  - Every later state is covered: a marked record refuses, and any `writer-attempts/` object refuses beside a missing or unmarked record.
+  - A version older than this slice ignores both markers. `docs/HA-ACA.md` says never to run collection on a managed prefix from one.
+- **Deferred to B2 (ruling 3)**, after S2's slice C capacity-reservation API and before S6 E:
+  - the retained attempt-owned snapshot spool, registered before the copy and charged to C's reservation;
+  - the upload and work-registry hooks;
+  - the metadata-only plan and fetch permits;
+  - the mutants "TempDir retained only on success" and "segment/index upload missing from the work registry".
+- **Scaffold for the red stage.**
+  - Real: `WRITER_ATTEMPTS`, `collection_disabled`, the `Janitor` type, every helper's new parameter, and `Runtime::collect`'s call to `refuse_collection`.
+  - Stubbed:
+    - `Sets::janitor` returned `Janitor { authority: None }`, and the pass kept its old authority read and partial failure;
+    - `refuse_collection` returned `Ok(())`;
+    - `open_attempt_with` called `open_with`;
+    - the run continuation had no guards.
+- **Tests** (new unless marked).
+  - `server::cloud_backup::tests::quarantine` (new `src/server/cloud_backup/tests/quarantine.rs`).
+    - A spy store logs every call to either store.
+    - The debris holds one set of each kind a pass changes: an interrupted retention decision's victim, a `delete_pending` set with its objects, a `tombstoned` set without its marker and with its objects, a marked tombstone with one late object, and a staging orphan past its grace period.
+    - `a_managed_target_is_never_collected`: a `disposable-v1` record, retention off or on, with or without a catalog.
+      - 409 `cloud_backup_collection_disabled`, whose message names `disposable`.
+      - Both stores are byte-identical, and the only calls are the owner marker's and the authority record's Gets.
+      - `Sets::janitor` refuses too.
+    - `managed_writer_history_refuses_a_missing_or_unmarked_record`, ruling 2 cases (i) and (ii): a missing record beside a `claim.json`, and an unmarked re-created record beside a `first-head.json`. Each answers 409 naming `writer-attempts/` and touches nothing. The calls are the owner Get, the authority Get and the one List.
+    - `an_unclassifiable_target_is_never_collected`:
+      - the authority Get unknown (`Fault::Before`) or refused: 503 `writer_authority_unavailable`;
+      - garbage bytes, or a `disposable-v2` profile: 502 `writer_authority_invalid`;
+      - the history List unknown: 503 `cloud_store_unavailable`; refused: 502 `cloud_store_failed`;
+      - each touches nothing and makes only Gets and the one List.
+    - `a_legacy_target_collects_as_before_but_for_one_history_listing`, ruling 2 case (iii): no record or an unmarked one, and no history.
+      - The report is golden: the victim resumed, the pending set deleted, the orphan deleted, and both tombstones swept.
+      - Every write and delete equals the legacy pass's.
+      - The calls equal the legacy log `LEGACY_CALLS`, transformed only as described above. Its 46 calls were captured from the red scaffold, whose pass adds no call.
+  - `server::cloud_backup::tests` (changed).
+    - `retention_protects_authority_head_and_base_and_fails_closed`: its first collect (the authority Get refused) now expects the refusal, with the orphan still staging, the catalog bytes unchanged and the victim published. Its second collect still deletes the orphan, now asserted.
+    - The two direct `delete_set` tests (`retention_and_deletion_wait_for_reader_pin_objects`, `a_reader_pin_racing_a_deletion_withdraws`) take their `Janitor` from `Sets::janitor`.
+  - `server::backup_policy::s3_tests`, the runtime:
+    - `disposable_writer_never_collects`: a disposable writer with a staging orphan made collectable at once (grace 0, which also bypasses validation), and retention omitted, false or true. `Runtime::collect` and the route both answer 409. Both stores are byte-identical, `last_collection` is null and the orphan is kept.
+    - `disposable_runs_never_collect_or_drill`: retention on, grace 0 and a drill every run. A disposable writer's manual and scheduled runs publish (`set_id` present) with `collection` and `drill` null, and no object is lost. A legacy run over the same debris collects the orphan.
+    - `a_plain_writer_never_collects_a_managed_target`: a legacy runtime whose target record is `disposable-v1`. 409 from the target's marker, nothing touched, and `last_collection` records the refusal.
+    - `disposable_runtime_opens_only_a_fresh_attempt_directory`: an absent directory is created (through `open_attempt`) and an empty one used. A staging download, a `state.json` or an `installation-id` each refuses with `writer_archive_state_not_fresh` and is kept byte for byte. Legacy `open_with` still clears staging.
+    - `disposable_backup_state_write_pauses_before_the_state_file_is_replaced` (part 1):
+      - armed at the attempt's site, an update parks before `state.json` exists, with the state lock held; released, the file holds the change;
+      - an update too large to encode, an update of a fenced runtime, and a legacy runtime's update never pause (`never_pauses` disarms, and so releases, any arrival and fails).
+    - `a_legacy_collection_keeps_its_report_status_and_audit_bytes`, decision 24(h)'s golden report and audit bytes, at the runtime:
+      - a legacy runtime with an audit log collects a staging orphan;
+      - its report, its `last_collection` status and its one audit line equal goldens captured on `d7060fe3` (before slice B), with only `unix_ms` and the orphan's random id masked;
+      - it is a regression guard: it passes on `d7060fe3`, where the goldens came from, and after (g). The Sets-level legacy golden above covers the store calls.
+- **Red** (`d7060fe3` plus the scaffold and tests, `-- server::cloud_backup::tests server::backup_policy::s3_tests`; the quarantine file was then `src/server/cloud_backup/quarantine_tests.rs`): `test result: FAILED. 68 passed; 9 failed; 0 ignored; 0 measured; 3105 filtered out`.
+  - `a_managed_target_is_never_collected`, `quarantine_tests.rs:233`: ``called `Result::unwrap_err()` on an `Ok` value: Collection { decision: None, deleted: ["20231114T221320Z-0000000000000003"], orphans_deleted: ["20231114T221320Z-0000000000000006"], resumed: ["20231114T221320Z-0000000000000001"], skipped: [], swept: ["20231114T221320Z-0000000000000004", "20231114T221320Z-0000000000000005"] ..``. Every kind of debris went.
+  - `managed_writer_history_refuses_a_missing_or_unmarked_record`, `:268`: the same `Ok` for the `claim.json` case.
+  - `an_unclassifiable_target_is_never_collected`, `:345`: `Ok`, having deleted `…03` and `…06` and swept `…04` and `…05`, with `failures: [Failure { set_id: "", code: "writer_authority_unavailable", ..`.
+  - `a_legacy_target_collects_as_before_but_for_one_history_listing`, `:461`: `recorded false`. Left (the old pass): owner Get, catalog Get, authority Get, then the sets. Right: owner Get, authority Get, the List, catalog Get.
+  - `retention_protects_authority_head_and_base_and_fails_closed`, `cloud_backup.rs:3050`: `Ok` with `orphans_deleted: ["20231114T221320Z-2d6ff92b79974a04"]` and the `writer_authority_unavailable` failure.
+  - `disposable_writer_never_collects`, `backup_policy_s3_tests.rs:1097`: `Ok` with `orphans_deleted: ["20261202T140938Z-732804caa1e4e825"]`.
+  - `disposable_runs_never_collect_or_drill`, `:1174`: the manual run's `collection` deleted the orphan, and its `drill` ran.
+  - `a_plain_writer_never_collects_a_managed_target`, `:1209`: `Ok` with `orphans_deleted: ["20261202T140938Z-1d65fe730abf3017"]`.
+  - `disposable_runtime_opens_only_a_fresh_attempt_directory`, `:1254`: `staging/fetch-1/database.vlite: opened`.
+  - Part 1, separately (`d7060fe3` plus part 1 without the `reach` in `Runtime::update`; the site was already captured): `disposable_backup_state_write_pauses_before_the_state_file_is_replaced`, `backup_policy_s3_tests.rs:1131`: ``called `Result::unwrap()` on an `Err` value: "ha_fault_barrier_not_arrived: the armed barrier was not reached"``. The fresh-directory test, already changed to pass the identity, passed in that run; its red is the one above.
+- **Green.** Same selector: 77 passed, 0 failed. It stayed 77/0 after `cargo fmt` and after moving the quarantine tests to `cloud_backup/tests/quarantine.rs`; rustfmt resolved the first layout's `#[path]` inside the inline `mod tests` differently from rustc.
+- **Mutations, collector and runtime** (`Mg`). Run on `3bf2e1bc` through `mutate-multi.ps1`, a variant of `mutate.ps1` that applies several exact, unique replacements, possibly in several files, and restores and re-checks every file. Selector `server::cloud_backup::tests server::backup_policy server::writer_fence`: 200 tests run, 4 ignored. All 19 are killed. The design-level mutants are the coordinator's slice B row and ruling 2.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | Mg1 | Slice B row "retention-only gate": `Sets::collect` classifies only when `retention.enabled` (otherwise a plain `Janitor` from `read_authority`), `Runtime::collect` loses `refuse_collection`, and the continuation's collection guard is `policy.retention_enabled` alone | 196 passed, 4 failed | `a_managed_target_is_never_collected`, `disposable_writer_never_collects`, `disposable_runs_never_collect_or_drill`, `a_plain_writer_never_collects_a_managed_target` |
+  | Mg2 | Slice B row "skip the marker": the record's `writer_profile` check is `is_some_and(\|_\| false)`, so only the caller's own fence gates | 198 passed, 2 failed | `a_managed_target_is_never_collected`, `a_plain_writer_never_collects_a_managed_target` |
+  | Mg3 | Slice B row "route gated but direct collector not": `Sets::collect` takes a plain `Janitor`, `Runtime::collect` loses its refusal, the route `collect` refuses instead, and the continuation's guard is dropped | 193 passed, 7 failed | `disposable_writer_never_collects` (the direct `Runtime::collect`), `disposable_runs_never_collect_or_drill`, `a_plain_writer_never_collects_a_managed_target`, and all four quarantine tests |
+  | Mg4 | Slice B row "delete gated but DeletePending/mark allowed": the pass takes a plain `Janitor`, and only `delete_set` classifies | 195 passed, 5 failed | `a_plain_writer_never_collects_a_managed_target` and all four quarantine tests (the pending set finished, the tombstones swept and marked) |
+  | Mg5 | Ruling 2 "skip the probe for an unmarked record": the listing runs only when the record is missing | 198 passed, 2 failed | `managed_writer_history_refuses_a_missing_or_unmarked_record`, `a_legacy_target_collects_as_before_but_for_one_history_listing` |
+  | Mg6 | Ruling 2 "treat a List error as empty": `list_page(..).map_or(true, \|page\| page.names.is_empty())` | 199 passed, 1 failed | `an_unclassifiable_target_is_never_collected` |
+  | Mg7 | The classification after `catalog()` (which can create it) | 196 passed, 4 failed | `a_managed_target_is_never_collected` (the catalog-less case created one), `managed_writer_history_..`, `a_legacy_target_..` (the call order), `a_plain_writer_..` |
+  | Mg8 | Ruling 1 reverted: an unreadable record is legacy (`read_authority().ok().flatten()`) | 198 passed, 2 failed | `an_unclassifiable_target_is_never_collected`, `retention_protects_authority_head_and_base_and_fails_closed` |
+  | Mg9 | The continuation's collection guard removed (`policy.retention_enabled`) | 199 passed, 1 failed | `disposable_runs_never_collect_or_drill` |
+  | Mg10 | The continuation's drill guard removed | 199 passed, 1 failed | `disposable_runs_never_collect_or_drill` |
+  | Mg11 | `Runtime::collect`'s `refuse_collection` removed: the target's marker still refuses, but a collection is recorded | 199 passed, 1 failed | `disposable_writer_never_collects` (`last_collection` not null) |
+  | Mg12 | `open_attempt_with` removes the staging directory before its freshness check | 199 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
+  | Mg13 | The freshness check removed (`if false && ..`) | 199 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
+  | Mg14 | The probe lists `writer-attempts/` without the target prefix | 197 passed, 3 failed | `managed_writer_history_..`, `a_legacy_target_..`, `an_unclassifiable_target_..` |
+  | Mg15 | `WRITER_ATTEMPTS` renamed `writer-attempt/`, for the probe and the first-head name together | 194 passed, 6 failed | `managed_writer_history_..`, `a_legacy_target_..`, `an_unclassifiable_target_..`, `first_head_name_is_the_attempt_namespace_of_its_epoch`, `disposable_first_head_is_published_before_the_latch_opens`, `disposable_first_head_is_the_first_cut_at_the_claims_base` |
+  | Mg16 | The head and base protection dropped (`.take(0)`) | 199 passed, 1 failed | `retention_protects_authority_head_and_base_and_fails_closed` |
+  | Mg17 | `refuse_collection` inverted: legacy runtimes refuse | 190 passed, 10 failed | `disposable_writer_never_collects`, `a_plain_writer_..`, and 8 legacy `backup_policy::tests` collection tests |
+  | Mg18 | The probe removed (`if false && ..`) | 197 passed, 3 failed | `managed_writer_history_..`, `a_legacy_target_..`, `an_unclassifiable_target_..` |
+  | Mg19 | The continuation's guard inverted (`&& disposable`) | 197 passed, 3 failed | `disposable_runs_never_collect_or_drill` (its legacy contrast run), `a_panic_after_publication_counts_the_published_run_once`, `retention_keeps_newest_and_pinned_sets` |
+
+  - Not run, and why:
+    - `writer_profile.is_some()` against `== Some(WriterProfile::DisposableV1)` is equivalent, because the enum has one variant.
+    - Bounding the probe at 1 rather than more names is not observable through `Memory`, which lists everything either way.
+    - The slice B row's "TempDir retained only on success" and "segment/index upload missing from the work registry" belong to B2 (ruling 3).
+- **Mutations, part 1** (`Pa`). Run on `bfffc7e5`, selector `server::backup_policy` (69 tests run, 1 ignored). All 7 are killed by part 1's two tests.
+
+  | ID | Exact mutation | Result | Failing test and message |
+  |---|---|---|---|
+  | Pa1 | The `reach` after `write_atomic` | 68 passed, 1 failed | `disposable_backup_state_write_..`: `state.json was replaced before the barrier` |
+  | Pa2 | The `reach` before the fenced guard | 68 passed, 1 failed | the same test: `BeforeBackupStateWrite paused at Site { tenant: "runtime", attempt: "9b9b..9b", epoch: 1, request: None }` (the fenced update) |
+  | Pa3 | The `reach` after the change, before the encode | 68 passed, 1 failed | the same test and message (the update too large to encode) |
+  | Pa4 | `open_attempt` captures no site | 68 passed, 1 failed | the same test: `ha_fault_barrier_not_arrived` |
+  | Pa5 | The site captured with a request id (`barrier_site(Some("state"))`) | 68 passed, 1 failed | the same test: `ha_fault_barrier_not_arrived` |
+  | Pa6 | The freshness check removed | 68 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
+  | Pa7 | Staging removed before the freshness check | 68 passed, 1 failed | `disposable_runtime_opens_only_a_fresh_attempt_directory` |
+- **Validation.**
+  - Part 1, at `bfffc7e5`:
+    - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass.
+    - `cargo check --locked --features server --lib` and `--features "server ha-fault-barriers" --lib` both finish with no warning.
+    - `cargo test --locked --features server --lib --no-fail-fast`: 3166 passed, 0 failed, 10 ignored. That is `d7060fe3`'s 3164 plus the fresh-directory and backup-state tests.
+    - `python tests/api_reference.py`: OK, 952 items, unchanged. `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py`: OK.
+  - Part 2, at `260bd715` (this section's code commit; the commit after it only adds this block):
+    - `cargo fmt --check` and the same clippy pass. Both `cargo check` builds finish with no warning.
+    - Full lib: 3174 passed, 0 failed, 10 ignored. That is part 1's 3166 plus 8 new: the four quarantine tests, the three runtime collection tests and the runtime golden.
+    - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 271 passed, 0 failed, 5 ignored.
+    - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed, 0 failed, with the approved REG-008 entries for the collect route.
+    - The three Python checks: unchanged (952 items; 69 method/actions across 58 paths; OK). The 409 is a documented response, not a new route or API item.
+  - The runtime golden is a true regression guard: on `d7060fe3` (before slice B) with only the test and its helpers added, `a_legacy_collection_keeps_its_report_status_and_audit_bytes` passes (1 passed, 3174 filtered out).
+  - `cloud_backup.rs`, the quarantine tests, `writer_first_head.rs`, `openapi.json` and `graph_surface_parity.rs` are byte-identical between `3bf2e1bc` and `260bd715` (`git diff --stat` is empty), so Mg1-Mg19 ran against the collector code that ships.
 
 ## Change requests
 
@@ -650,7 +979,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
 
 - **CR-S3-1 (owner: `writer_authority.rs`, `src/bin/vlite-server.rs`). Startup wiring of a `disposable-v1` writer.**
   1. After S2's one-shot claim (`dd009-s2-interface.md` section 9 step 8), build `writer_fence::attempt::AttemptIdentity` from `PreparedImage` (section 6 table) and call `writer_fence::admission::bind(Some(identity), Some(&policy))`. Refuse startup on its error, before any data path exists. A legacy start calls `bind(None, policy)`, which must return `Profile::Legacy`, and keeps `WriterFence::new`.
-  2. For `Profile::Disposable { identity, budget }`, build the fence with `WriterFence::disposable(store, claim, identity, budget)` instead of `WriterFence::new(..).with_target(..)` (the target comes from the identity). Then make the same `Claiming`, `Recovering`, `Serving` transitions as today (decision 9: ownership serves at the claim; the latch keeps data closed).
+  2. For `Profile::Disposable { identity, budget }`, build the fence with `WriterFence::disposable(store, claim, identity, linkage, budget)` instead of `WriterFence::new(..).with_target(..)` (the target comes from the identity). `linkage` is `writer_fence::attempt::ClaimLinkage`: the SHA-256 of the exact `claim.json` bytes (CR-S4-1a I-1) and the claim-time `Bindings::binding_generation()`, always 0 for a disposable writer because it refuses any memory-bindings file at startup (decision 27; slice (d) part 2). Then make the same `Claiming`, `Recovering`, `Serving` transitions as today (decision 9: ownership serves at the claim; the latch keeps data closed).
   3. Once the restored database is open, and before the handle serves, call `fence.install_meter(&mut database)` (slice c). It begins the ledger at the database's sequence C0 and installs the engine meter. Do not also call `begin_ledger`: the ledger begins once, so the second call refuses. It must run before the runtime's first publication (`Service::initialize_archive_base`): without the ledger a disposable cut fails closed with 503 `writer_archive_position_unknown` (slice d).
   4. Never call `confirm_snapshot` from startup. The latch opens only through the runtime's first confirmed baseline (slice d). The barrier `after-claim-before-first-head` is the first statement of `Runtime::initial_base` (slice d).
   5. Coordinator decision 22(e): run `Service::initialize_archive_base` on a worker started after the data listener binds, not awaited before `serve` as `vlite-server.rs:1303` does today. It needs archive authorization only, never the data latch (slice d).
@@ -672,3 +1001,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   - That is not a safety gap. The read is at least as recent as the CAS, and a head moved since then fails closed: the position becomes unknown and the next cycle snapshots.
   - Request: return `(HaCheckpoint, Observed)`, or add a variant that does, and compare the receipt with that observation as `confirm_snapshot` does.
   - Callers: `backup_policy.rs`, `cloud_recovery.rs:1108` (not S3's) and the tests in `cloud_backup/archive.rs`.
+- **CR-S3-6 (owner, S2d: `writer_authority.rs`, `src/bin/vlite-server.rs`, and S2c2's claim publication). Slice (g) wiring (ruling 4).**
+  1. Build a `disposable-v1` writer's archive runtime with `backup_policy::Runtime::open_attempt(dir, &attempt)` on this attempt's own `backup-state` directory (`dd009-s2-interface.md` section 4), never with `Runtime::open`. `attempt` is the same `AttemptIdentity` handed to `WriterFence::disposable`; the runtime takes its `before-backup-state-write` site from it. It refuses startup with `writer_archive_state_not_fresh` when the directory holds anything, and never clears it. A legacy start keeps `Runtime::open`. Available since part 1, `bfffc7e5`.
+  2. Publish `claim.json` under the namespace the collector probes: `{prefix}{cloud_backup::WRITER_ATTEMPTS}v1/e-{E:020}/claim.json` in the coordination store, beside `writer_fence::first_head::first_head_name`. Build the name from that constant rather than a literal, so the probe and the publication cannot drift. HA `63197e0f` has no claim publication yet.
+  - S3 side: `disposable_runtime_opens_only_a_fresh_attempt_directory`, `disposable_backup_state_write_pauses_before_the_state_file_is_replaced` and `managed_writer_history_refuses_a_missing_or_unmarked_record` (its `claim.json` case).

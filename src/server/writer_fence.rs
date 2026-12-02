@@ -27,6 +27,10 @@ pub(super) mod attempt;
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 #[path = "archive_barrier.rs"]
 pub(super) mod barrier_site;
+/// DD-009 CR-S4-1b: the first-head receipt a disposable writer publishes
+/// before its data latch opens.
+#[path = "writer_first_head.rs"]
+pub(super) mod first_head;
 /// DD-009 S3 (c): the engine commit meter against a real database.
 #[cfg(test)]
 #[path = "archive_meter_tests.rs"]
@@ -202,16 +206,19 @@ impl WriterFence {
     /// A DD-009 disposable writer's fence: the claim authorizes archive work
     /// at once, but its data latch stays closed until this attempt's first
     /// baseline is confirmed (`confirm_snapshot`). Refuses an identity that
-    /// does not name `claim`.
+    /// does not name `claim`, or a malformed claim linkage, which the
+    /// first-head receipt binds (CR-S4-1b).
     pub(super) fn disposable(
         store: AuthorityStore,
         claim: Claim,
         identity: attempt::AttemptIdentity,
+        linkage: attempt::ClaimLinkage,
         budget: admission::Budget,
     ) -> Result<Self, String> {
         identity.check(&claim)?;
+        linkage.check()?;
         let target = identity.target.clone();
-        let admission = admission::Admission::new(identity, budget);
+        let admission = admission::Admission::new(identity, linkage, budget);
         Ok(Self::build(store, claim, Some(admission)).with_target(target))
     }
 
@@ -275,10 +282,16 @@ impl WriterFence {
     }
 
     /// Confirms this attempt's published baseline for `cut` as the archived
-    /// position, opening the data latch the first time. Revalidates
-    /// ownership first; a fence, drain or uncertain commit since the check
-    /// began, or any receipt that is not exactly this attempt's head for
-    /// this cut, is refused and opens nothing.
+    /// position, opening the data latch the first time (CR-S4-1b I-6):
+    /// 1. Check: the receipt must be exactly this attempt's head for this
+    ///    cut. Nothing opens or advances, and a gate that no longer serves
+    ///    publishes nothing.
+    /// 2. Publish: before the first baseline opens the latch, its first-head
+    ///    receipt is written create-only and read back exactly, with the
+    ///    gate released across the I/O. A failed, unresolved or conflicting
+    ///    write keeps the latch closed.
+    /// 3. Open: ownership is revalidated, and a fence, drain or uncertain
+    ///    commit since the check began opens nothing.
     pub(super) fn confirm_snapshot(
         &self,
         cut: &admission::CutToken,
@@ -287,6 +300,37 @@ impl WriterFence {
         let Some(inner) = self.inner.as_ref().filter(|inner| inner.budget.is_some()) else {
             return Err(super::internal(admission::NOT_DISPOSABLE));
         };
+        let pending = {
+            let mut gate = inner.gate.lock().unwrap();
+            if !matches!(gate.state, State::Serving | State::AuthorityUnavailable) || gate.uncertain
+            {
+                return Err(AuthorityError::Unavailable.into());
+            }
+            let Some(admission) = gate.admission.as_mut() else {
+                return Err(super::internal(admission::NOT_DISPOSABLE));
+            };
+            let checked = admission.check_snapshot(cut, receipt);
+            if checked.is_err() {
+                inner.archive_event("writer_archive_receipt_refused", admission);
+            }
+            checked.map_err(admission::position_unknown)?
+        };
+        if let Some(bytes) = pending {
+            let name = first_head::first_head_name(inner.store.prefix(), inner.claim.epoch);
+            let published = first_head::publish(&*inner.store.objects(), &name, &bytes);
+            self.with_admission(|inner, admission| {
+                admission.first_head_published(&bytes, published);
+                match published {
+                    Ok(()) => inner.archive_event("writer_first_head_published", admission),
+                    Err(why) => inner.archive_event_because(
+                        "writer_first_head_unpublished",
+                        admission,
+                        why.reason(),
+                    ),
+                }
+            });
+            published.map_err(|why| admission::position_unknown(why.reason()))?;
+        }
         let outcome = self.verify_then(false, |gate, _| {
             let Some(admission) = gate.admission.as_mut() else {
                 return Err("not_disposable");
@@ -734,6 +778,19 @@ impl Inner {
         log_stderr("warn", "writer_fence", fields.to_string());
     }
 
+    /// An S3 event with the reason it happened.
+    fn archive_event_because(
+        &self,
+        event: &'static str,
+        admission: &admission::Admission,
+        reason: &'static str,
+    ) {
+        let mut fields = admission.log_fields();
+        fields["event"] = json!(event);
+        fields["reason"] = json!(reason);
+        log_stderr("warn", "writer_fence", fields.to_string());
+    }
+
     fn event(&self, event: &'static str, gate: &Gate) {
         let writer_prefix: String = self
             .claim
@@ -1077,7 +1134,7 @@ mod tests {
 
     // ------------------------------------------------ DD-009 S3 data latch
 
-    use super::admission::tests::{attempt_identity, disposable_fence, receipt};
+    use super::admission::tests::{attempt_identity, claim_linkage, disposable_fence, receipt};
     use super::admission::{Budget, CutToken, SnapshotReceipt};
 
     const BUDGET: Budget = Budget {
@@ -1140,7 +1197,10 @@ mod tests {
         later.epoch += 1;
         let store = AuthorityStore::new(d.memory.clone(), "test/".into());
         let identity = attempt_identity(&later, 9);
-        assert!(WriterFence::disposable(store, d.claim.clone(), identity, BUDGET).is_err());
+        assert!(
+            WriterFence::disposable(store, d.claim.clone(), identity, claim_linkage(), BUDGET)
+                .is_err()
+        );
         let (_, legacy) = setup();
         assert!(!legacy.is_disposable());
         assert_eq!(legacy.budget(), None);
@@ -1302,7 +1362,8 @@ mod tests {
             };
             let identity = attempt_identity(&claim, nonce);
             let store = AuthorityStore::new(d.memory.clone(), "test/".into());
-            let fence = WriterFence::disposable(store, claim, identity, BUDGET).unwrap();
+            let fence =
+                WriterFence::disposable(store, claim, identity, claim_linkage(), BUDGET).unwrap();
             fence.transition(State::Recovering).unwrap();
             fence.transition(State::Serving).unwrap();
             fence.begin_ledger(4).unwrap();
@@ -1393,6 +1454,14 @@ mod tests {
             assert!(!d.fence.ready(), "{terminal}");
             assert!(d.fence.admit_mutation().is_err(), "{terminal}");
             assert!(d.fence.verify_before_commit().is_err(), "{terminal}");
+            // CR-S4-1b: a gate that stopped serving before the confirmation
+            // began publishes no first-head receipt. A late receipt whose
+            // confirmation began before the fence may have published one;
+            // its latch stays closed all the same.
+            if terminal != "paused" {
+                let name = first_head::first_head_name("test/", d.claim.epoch);
+                assert_eq!(d.memory.raw(&name), None, "{terminal}");
+            }
             let again = d.fence.confirm_snapshot(&cut, &receipt);
             assert!(!d.fence.ready(), "{terminal}");
             assert!(
@@ -1555,7 +1624,8 @@ mod tests {
             .unwrap();
         let (claim, _) = store.claim(&prepared, 1).unwrap();
         let identity = attempt_identity(&claim, 9);
-        let starting = WriterFence::disposable(store, claim, identity, BUDGET).unwrap();
+        let starting =
+            WriterFence::disposable(store, claim, identity, claim_linkage(), BUDGET).unwrap();
         for next in [None, Some(State::Recovering)] {
             if let Some(next) = next {
                 starting.transition(next).unwrap();
@@ -1903,13 +1973,23 @@ mod tests {
         d.fence.admit_mutation().unwrap();
         // A checkpoint cut another attempt minted for the same tail, under
         // the same claim, never confirms this attempt's checkpoint; only the
-        // identity check can refuse it, and the position stays known.
+        // identity check can refuse it, and the position stays known. One
+        // claim never has two attempts, so they cannot both publish a first
+        // head (CR-S4-1b): the artificial second attempt publishes its own
+        // under a cleared name, and this attempt's receipt is put back.
         let (d, _, set_id) = fresh();
+        let name = first_head::first_head_name("test/", d.claim.epoch);
+        let ours = d
+            .memory
+            .raw(&name)
+            .expect("the first head published its receipt");
+        d.memory.remove(&name);
         let other = {
             let fence = WriterFence::disposable(
                 AuthorityStore::new(d.memory.clone(), "test/".into()),
                 d.claim.clone(),
                 attempt_identity(&d.claim, 8),
+                claim_linkage(),
                 Budget {
                     commits: 3,
                     bytes: u64::MAX,
@@ -1928,6 +2008,7 @@ mod tests {
             meter.admit(6, 50).unwrap();
             fence.cut_checkpoint(6, &segment(4, 6, 6, 150)).unwrap()
         };
+        d.memory.set_raw(&name, &ours);
         advance(&d, &set_id, &|_: &mut HeadRef| {});
         let receipt = CheckpointReceipt {
             set_id,
@@ -1959,5 +2040,242 @@ mod tests {
             meter.admit(10, 1),
             Err(CommitRefusal::UnarchivedBudgetExceeded)
         );
+    }
+
+    // ------------------------------------------ DD-009 CR-S4-1b first head
+
+    /// The first-head receipt CR-S4-1b expects from attempt `[nonce; 16]`
+    /// of `d`'s claim for its first accepted baseline `receipt`.
+    fn first_head_of(
+        d: &Disposable,
+        nonce: u8,
+        receipt: &SnapshotReceipt,
+    ) -> first_head::FirstHead {
+        let linkage = claim_linkage();
+        first_head::FirstHead {
+            schema: first_head::SCHEMA.into(),
+            epoch: d.claim.epoch,
+            writer_id: d.claim.writer_id.clone(),
+            attempt_nonce: format!("{nonce:02x}").repeat(16),
+            claim_receipt_sha256: linkage.claim_receipt_sha256,
+            head: receipt.observed.record.head.clone().unwrap(),
+            head_revision: receipt.observed.record.revision.clone(),
+            head_etag: receipt.observed.etag.clone(),
+            memory_binding_generation: linkage.memory_binding_generation,
+        }
+    }
+
+    #[track_caller]
+    fn refused_because<T: std::fmt::Debug>(result: Result<T, ApiError>, reason: &str) {
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_position_unknown"
+            )
+        );
+        assert!(error.message.contains(reason), "{}", error.message);
+    }
+
+    /// DD-009 CR-S4-1b (I-5, I-6): the first baseline writes this attempt's
+    /// first-head receipt, create-only and read back exactly, while the
+    /// latch is still closed, and only then opens it. The receipt is exactly
+    /// the claim's facts and the head CAS's observation. A later baseline
+    /// writes nothing more.
+    #[test]
+    fn disposable_first_head_is_published_before_the_latch_opens() {
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let name = first_head::first_head_name("test/", d.claim.epoch);
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        let first = baseline(&d, &cut, 1);
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let (fence, seen) = (d.fence.clone(), seen.clone());
+            d.memory.hook(Op::Put, "first-head.json", move || {
+                let read = fence.admit_read().map_err(|error| error.code);
+                *seen.lock().unwrap() = Some((fence.ready(), read));
+            });
+        }
+        d.fence.confirm_snapshot(&cut, &first).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some((false, Err("writer_archive_not_ready"))),
+            "the receipt is written while the latch is closed"
+        );
+        assert!(d.fence.ready());
+        d.fence.admit_read().unwrap();
+        let bytes = d
+            .memory
+            .raw(&name)
+            .expect("the first head wrote its receipt");
+        let expected = first_head_of(&d, 9, &first);
+        assert_eq!(first_head::decode_first_head(&bytes), Ok(expected.clone()));
+        assert_eq!(bytes, expected.encode().unwrap());
+        let later = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&later, &baseline(&d, &later, 2))
+            .unwrap();
+        assert_eq!(d.memory.raw(&name), Some(bytes));
+        let attempts = d.memory.names();
+        let attempts: Vec<_> = attempts
+            .iter()
+            .filter(|name| name.contains("writer-attempts/"))
+            .collect();
+        assert_eq!(attempts, [&name]);
+    }
+
+    /// DD-009 CR-S4-1b (I-6): a refused or unresolved receipt write keeps the
+    /// latch closed and answers why. The first accepted baseline fixed the
+    /// receipt's bytes, so the retry, confirming a later baseline, writes
+    /// exactly those. A write that landed but answered unknown is confirmed
+    /// by its readback.
+    #[test]
+    fn disposable_failed_first_head_keeps_the_latch_closed_and_retries_the_same_bytes() {
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let name = first_head::first_head_name("test/", d.claim.epoch);
+        let mut first = None;
+        for (set, fault, reason) in [
+            (1, Fault::Refuse, "first_head_unpublished"),
+            (2, Fault::Before, "first_head_unresolved"),
+        ] {
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            let receipt = baseline(&d, &cut, set);
+            first.get_or_insert_with(|| receipt.clone());
+            d.memory.fault(Op::Put, "first-head.json", fault, 0, 1);
+            refused_because(d.fence.confirm_snapshot(&cut, &receipt), reason);
+            assert!(!d.fence.ready(), "{reason}");
+            error(
+                d.fence.admit_read(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_not_ready",
+            );
+            assert_eq!(d.memory.raw(&name), None, "{reason}");
+        }
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 3))
+            .unwrap();
+        assert!(d.fence.ready());
+        let expected = first_head_of(&d, 9, &first.unwrap()).encode().unwrap();
+        assert_eq!(d.memory.raw(&name), Some(expected));
+
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        let landed = baseline(&d, &cut, 1);
+        d.memory
+            .fault(Op::Put, "first-head.json", Fault::After, 0, 1);
+        d.fence.confirm_snapshot(&cut, &landed).unwrap();
+        assert!(d.fence.ready());
+        assert_eq!(
+            d.memory
+                .raw(&first_head::first_head_name("test/", d.claim.epoch)),
+            Some(first_head_of(&d, 9, &landed).encode().unwrap())
+        );
+    }
+
+    /// DD-009 CR-S4-1b (I-6): another attempt's receipt at this epoch's name
+    /// is never confirmed as this attempt's. The latch stays closed for
+    /// good: the position is unknown, no later cut is taken (so nothing more
+    /// is uploaded), a recheck opens nothing, and the other receipt is left
+    /// untouched.
+    #[test]
+    fn disposable_foreign_first_head_never_opens_the_latch() {
+        let d = disposable();
+        d.fence.begin_ledger(4).unwrap();
+        let name = first_head::first_head_name("test/", d.claim.epoch);
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        let ours = baseline(&d, &cut, 1);
+        let foreign = first_head_of(&d, 8, &ours).encode().unwrap();
+        d.memory.set_raw(&name, &foreign);
+        refused_because(d.fence.confirm_snapshot(&cut, &ours), "first_head_conflict");
+        assert!(!d.fence.ready());
+        error(
+            d.fence.admit_read(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_not_ready",
+        );
+        error(
+            d.fence.cut_snapshot(4),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_position_unknown",
+        );
+        assert!(d.fence.confirm_snapshot(&cut, &ours).is_err());
+        d.fence.verify_before_commit().unwrap();
+        assert!(!d.fence.ready());
+        assert_eq!(d.memory.raw(&name), Some(foreign));
+    }
+
+    /// DD-009 CR-S4-1b (I-7): no frame precedes a claim's first baseline, so
+    /// the first cut is at C0, the restored base, and the first-head
+    /// receipt names a head at the claim's frozen base. A successor claim
+    /// after a transfer whose ledger begins at the base's sequence writes
+    /// exactly that receipt. One whose first head is not at the base writes
+    /// none and stays closed.
+    #[test]
+    fn disposable_first_head_is_the_first_cut_at_the_claims_base() {
+        use crate::{CommitMeter, CommitRefusal};
+        for (c0, at_base) in [(10, true), (9, false)] {
+            let memory = Arc::new(Memory::default());
+            let store = AuthorityStore::new(memory.clone(), "test/".into());
+            let created = store
+                .create("installation", "scope", "0123456789abcdef")
+                .unwrap();
+            // The predecessor's head at 10 becomes the frozen base of E 2.
+            let (predecessor, _) = store.claim(&created, 1).unwrap();
+            receipt(&store, &predecessor, 10, 1);
+            let current = store.read().unwrap();
+            let prepared = store
+                .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                .unwrap();
+            let base = prepared.record.base.clone().unwrap();
+            assert_eq!((base.epoch, base.sequence), (1, 10));
+            let (claim, _) = store.claim(&prepared, 2).unwrap();
+            // 41, not the real 0 (decision 27): the receipt copies the
+            // generation it is handed.
+            let linkage = attempt::ClaimLinkage {
+                memory_binding_generation: 41,
+                ..claim_linkage()
+            };
+            let fence = WriterFence::disposable(
+                AuthorityStore::new(memory.clone(), "test/".into()),
+                claim.clone(),
+                attempt_identity(&claim, 9),
+                linkage,
+                BUDGET,
+            )
+            .unwrap();
+            fence.transition(State::Recovering).unwrap();
+            fence.transition(State::Serving).unwrap();
+            fence.begin_ledger(c0).unwrap();
+            assert_eq!(
+                Meter(fence.clone()).admit(c0 + 1, 100),
+                Err(CommitRefusal::ArchiveNotReady)
+            );
+            let cut = fence.cut_snapshot(c0).unwrap();
+            assert_eq!(cut.sequence(), c0);
+            let head = receipt(&store, &claim, c0, 2);
+            let name = first_head::first_head_name("test/", claim.epoch);
+            assert_eq!(
+                name,
+                "test/writer-attempts/v1/e-00000000000000000002/first-head.json"
+            );
+            let confirmed = fence.confirm_snapshot(&cut, &head);
+            if at_base {
+                confirmed.unwrap();
+                assert!(fence.ready());
+                let written = first_head::decode_first_head(&memory.raw(&name).unwrap()).unwrap();
+                assert_eq!((written.epoch, written.head.sequence), (2, base.sequence));
+                assert_eq!(Some(written.head), head.observed.record.head);
+                assert_eq!(written.memory_binding_generation, 41);
+            } else {
+                refused_because(confirmed, "first_head_not_at_base");
+                assert!(!fence.ready());
+                assert_eq!(memory.raw(&name), None);
+            }
+        }
     }
 }

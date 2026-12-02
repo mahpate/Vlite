@@ -449,6 +449,98 @@ OK: api.html documents all 952 public API items (Python 85, Node.js 83, Rust 390
 API_EXIT=0
 ```
 
+## CR-S4-1 K1b evidence (decision 26; decision 27)
+
+The shared verifier now reads the live authority and authenticates S2c2
+`image::decode_claim_receipt` and S3 `writer_fence::first_head` records, using
+only the live epoch to derive their names. Both GETs are bounded to 64 KiB;
+the derived v2 target binds their exact SHA-256 digests and ETags. It checks
+the claim's scope, writer, frozen base and archive locator, the nonce/digest
+chain and first-snapshot sequence, optional lifecycle T, and the required
+route binding generation. The final authority read refuses a moving head.
+
+K2b's server-visible API is
+`enrollment::verify(&Sets, prefix, archive_target_bytes, Expect)` returning
+`VerifiedEnrollment`. `Expect` contains `lifecycle: Option<authority::Record>`
+(pass `TransferReceipt::record().clone()` when applicable) and
+`route_binding_generation: u64`. The token has private fields, no deserializer,
+and only `target()`, `binding()` and `reverify(&Sets)` methods. The binding
+contains both named object references/digests/ETags, E/W, the authority
+revision/ETag, and the canonical target digest; K2b adds its operation context
+and persists it. Reverification re-resolves the evidence, requiring unchanged
+target linkage and object ETags and still the same marked Serving claim.
+
+The reader authenticates before releasing any old pin, creating a pin, or
+removing either slot. Forged linkage refuses `reader_apply_reseed_required`.
+A later Published baseline is enrollment-eligible only with the same W/E
+manifest and a sequence at least the first-head anchor; follow-step
+same-baseline extension checks remain unchanged. `with_reader_apply` latches
+permanent failure when the reader Service's binding generation differs.
+`closure.rs` is an empty K3 module, not a closure implementation.
+
+Fixtures encode the actual producer types in unit tests and the producer wire
+schemas in the loopback CLI test. The CLI's authentic-record control reaches
+the Published-record GET, proving both strict decoders and linkage checks ran;
+its negative cases stop before any set/pin/slot mutation. No dependencies,
+Azure calls, or non-loopback network access were added.
+
+Behavioral RED used a compiling, refusing verifier scaffold: the derivation
+test first failed alone (0 passed, 1 failed), then both `enrollment_verify_*`
+tests failed (0 passed, 2 failed). The initial scaffold's test-only invalid
+`Cond` variant had been corrected before these behavioral runs. The first
+implementation run was 63 passed / 3 failed: the old fixtures selected an HA envelope
+as their legacy candidate, expected the pre-authentication diagnostic, and
+constructed a first baseline below its frozen base. Correcting those fixtures
+gave 66 passed / 0 failed, including all legacy reader controls.
+
+Each requested mutation was then applied individually to the compiling
+implementation, executed, and restored. Every run exited 101 with **0 passed,
+1 failed**, not a compiler error:
+
+| Mutant | Omitted or reordered check | Killing assertion |
+|---|---|---|
+| K1-M1 | Reader claim SHA-256 comparison | Forged `receipt_sha256` enrolled |
+| K1-M2 | Reader claim and first-head ETag comparisons | Forged `receipt_etag` enrolled |
+| K1-M3 | First-head nonce equality | Verifier accepted `nonce` |
+| K1-M4 | `claim_receipt_sha256` chain equality | Verifier accepted `chain` |
+| K1-M7 | Authenticate after `pin_reader` | Retained pin ID changed on refusal |
+| K1-M9 | Later manifest W/E checks | Another writer's later baseline enrolled |
+| K1-M10 | `head.sequence == attempt.base.sequence` | Verifier accepted a different first sequence after a later baseline |
+| K1-M11 | Service binding-generation guard | Mismatched Service had no permanent reader failure |
+
+M1/M2/M7 run
+`strict_enroll_authenticates_both_objects_before_pins_or_slots`;
+M3/M4 run
+`enrollment_verify_refuses_forged_replayed_stale_or_missing_linkage`;
+M9/M10 run
+`strict_reenrollment_accepts_only_a_later_baseline_of_the_same_claim`;
+M11 runs `strict_reader_binding_generation_must_match_its_service`.
+The M10 case uses a later set so the same-set extension guard cannot mask the
+missing first-sequence check. The later-baseline positive controls cover both
+equal and greater sequence, and the negative manifests have their digests
+consistently rebound in the Published record and authority.
+
+Final restored, unmutated gates (Cargo ran with `CARGO_NET_OFFLINE=true`):
+
+```text
+cargo fmt --all -- --check
+exit 0
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+exit 0
+cargo test --locked --features server --lib --no-fail-fast
+3206 passed; 0 failed; 10 ignored
+cargo test --locked --features server --test server_reader_apply_cli
+17 passed; 0 failed
+python tests/api_reference.py
+OK: api.html documents all 952 public API items
+```
+
+All five requested gates were executed and passed. The ten opt-in tests remain
+ignored; live Azure/Azurite and Unix-only behavior were not executed on this
+Windows peer. Only the seven K1b-owned source/test/documentation paths changed;
+`reader_inputs.rs` did not need modification. No commit, branch switch, or push
+was performed.
+
 An earlier experiment incorrectly shared build artifacts with the checkout and
 contaminated a library run (3080 passed/2 failed); it is not qualification
 evidence. That attempt was stopped, its source copy removed, and `cargo clean -p

@@ -680,6 +680,41 @@ pub(super) mod api {
         pub lifecycle_generation: DecimalU64,
     }
 
+    impl TargetBinding {
+        /// DD-009 decision 23(a): the shape a managed transfer request may
+        /// bind. It checks form only; the operation checks the values
+        /// against its slot and the authority it observes. The identity
+        /// fields take the authority record's own form (`Record::validate`).
+        pub(in crate::server) fn valid(&self) -> bool {
+            let id = |value: &str| {
+                (1..=128).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            };
+            let token = |value: &str, max: usize| {
+                (1..=max).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+            };
+            let arm = |value: &str| token(value, 1024) && value.starts_with("/subscriptions/");
+            let hex = |value: &str, len: usize| {
+                value.len() == len
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            id(&self.target_id)
+                && arm(&self.app_resource_id)
+                && arm(&self.environment_resource_id)
+                && id(&self.installation_id)
+                && id(&self.scope_id)
+                && hex(&self.lineage, 16)
+                && token(&self.authority_store_id, 512)
+                && super::operations::valid_prefix(&self.authority_prefix)
+                && hex(&self.route_receipt_digest, 64)
+                && self.lifecycle_generation.0 > 0
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub(super) enum Mode {
