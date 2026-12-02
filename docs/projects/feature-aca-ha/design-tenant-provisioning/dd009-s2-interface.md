@@ -112,7 +112,7 @@ Inputs: the frozen identity and ordering contract (design PRD, "DD-009 frozen id
 8. One-shot `claim` against the same observation.
 9. The fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving). Data, reads and `/ready` stay closed by the S3 latch until step 14. There is no Recovering hold (decision 9): `recheck()` and the commit verify accept only Serving or AuthorityUnavailable, so a fence held in Recovering could never publish its first head. The S3 latch (`confirm_snapshot` for this exact attempt) provides G8 instead of the fence state.
 10. Write `receipt.json`, then publish and confirm the exact bytes as `claim.json` in the authority store (section 7, decision 26 Q2). Failure quarantines before the first head.
-11. Barrier `after-claim-before-first-head`.
+11. Barrier `after-claim-before-first-head`, pre-bind after the claim receipt and `claim.json` publication in step 10 (decision 22(h)). B04, R01 and R02 arm before `go`, so their `@1` is this occurrence and no listener exists. The second occurrence with the same site identity (scope, nonce, E) is the first statement of S3 (d)'s post-bind `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`); A01 arms after bind, so its `@1` since arm is that worker occurrence and a POST run can publish the first head. Occurrence counting stays "since arm"; the enum and eleven frozen sites are unchanged.
 12. First new-E head (S3).
 13. Barrier `after-first-head-before-ready`.
 14. Check the first snapshot receipt, publish and confirm `first-head.json`, then open the S3 data-admission latch (section 7, decision 26 Q3); publication failure keeps it closed, and archive capability stays separate.
