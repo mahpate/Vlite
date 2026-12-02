@@ -28,7 +28,8 @@
   | `dcfc57b1` | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
   | `c310caac` | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
   | `220ac92d` | Decision 23 slice 1 (23(a)): the `transfer` operation kind |
-  | (this commit) | Decision 23 slice 1: its evidence (red, mutants, validation) |
+  | `78cd0fe3` | Decision 23 slice 1: its evidence (red, mutants, validation) |
+  | (this commit) | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
 
   Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
@@ -1824,3 +1825,47 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 
 - **Validation at `220ac92d`.** Full lib (`cargo test --locked --features server --lib -j 6 --no-fail-fast`): 3190 passed, 0 failed, 10 ignored (`d23-kind-fulllib.txt`). Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-kind-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py` (6 tests), `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass, with no `src/dashboard` or `site` change.
 - **Noted, not changed.** The served OpenAPI's operation phase enum lacks `retired`, which the routes can return today. That predates this slice; it is reported to the coordinator.
+
+### Slice 2 (23(b)): the production phase-two adapter and the managed step 4
+
+- **Change.**
+  - `authority.rs`: `AuthorityStore::transfer_exact(current, candidate)`, T under the caller's revision (phase two digests it, so `history` recognises its own T). The candidate must be exactly `current`'s transfer successor: E+1, the head (else the base) frozen as the base, no writer, `Recovering`, no claim time, and every other field unchanged, the identity and the writer profile included. Anything else is `Invalid` before any write. The write is conditioned on `current`'s version; an unknown outcome counts only on the exact bytes read back, and otherwise is `Lost`.
+  - `failover_lifecycle.rs`: `AuthorityAdapter`, the production phase-two adapter, built by `AuthorityAdapter::new(objects, store_id, prefix)`.
+    - It reads, retires (the barrier) and transfers (`transfer_exact`) exactly the authority record of its store and prefix. Any other target is `Binding` before any I/O.
+    - It has no safety proof source (`safety` is `MissingProof`). Alone it never reserves, owns or passes the guard check (`Ownership`): only `Managed` wrapping it grants those, from the slot, the fence and the guard.
+    - Store outcomes: a read of a missing record is `MissingProof`, of an invalid one `Invalid`, otherwise `Indeterminate`. A barrier of a missing record is `MissingProof`, an unfinished or unproven one `Indeterminate`. A lost CAS is `Conflict`, which dispatch settles through `reconcile`; a non-successor is `Invalid`; anything else `Indeterminate`.
+    - Nothing outside tests calls the constructor yet. The verbs slice wires it, and defines the production `authority_store_id` there.
+  - `failover.rs`: `Profile::of(record)`, the one mapping of a record's writer profile. The production classifier (`AuthorityProfiles`, unchanged in behaviour) and the managed step 4 both use it.
+  - `failover_phase_two.rs`:
+    - `ManagedEvidence`: private, typed, with no `Deserialize`; only `ManagedEvidence::mint` makes one. It requires `Profile::of` to be `Managed` for the observation, and `report_matches(report, observation, target)`: this target's identity, and the report's E, revision, phase, writer prefix, digest, and archived position equal to the head (else the base). Its digest binds the observation (record and ETag) and the report ID.
+    - `check_safety_on(execution, settling, observed)`: the reservation claim first, as before. A managed observation then needs only its evidence and `check_guard(target, settling)`, which for `Managed` is the slot, the fence and the guard (`check_owner_transfer`). Any other observation, or none, takes the legacy path unchanged, with every proof.
+    - `check_safety` passes the retained snapshot and report, so prepare, both dispatch checks and reconcile judge exactly the observation the transfer CAS is conditioned on.
+    - `publish_report` now observes once, builds the report, runs step 4 on that observation, then refuses caller diagnostics and runs `report_matches` and the validating second read (G5 unchanged). Before, step 4 ran before the observation. The two authority reads keep their count and order; only the claim, slot and guard reads move after the first one.
+    - The module docs now say the production adapter exists, while the driver and `Managed` keep test-only constructors, so production runs no phase two yet.
+  - A marked record takes the managed step 4 over any adapter, the test fixture included: `phase_two_transfer_keeps_the_writer_profile` now passes through it, with the same outcome. In production the only adapter will be `Managed` over `AuthorityAdapter`.
+- **Tests.** The first five were written first, against compiling scaffolds: `transfer_exact` wrote any valid candidate; the adapter checked no target, reserved for anyone, owned without a slot and used the legacy guard check; and step 4 had no managed path.
+  1. `authority::tests::transfer_exact_writes_only_the_exact_successor`: for both profiles, ten non-successor rows refuse `Invalid` with the bytes unchanged (E+2, no base, another base, a writer, a claim time, another installation, scope, lineage or profile, an invalid revision). A stale version is `Lost`. The successor lands and keeps the profile. `Fault::After` lands; `Fault::Before` is `Lost` with the record unchanged.
+  2. `lifecycle_tests::dd009_a_managed_target_transfers_on_its_marker_without_any_arm_proof`: `Managed` over `AuthorityAdapter`, a marked record and no proof source. The barrier retires the version without changing the record. The operation reaches `TransferPrepared`: E+1, the old head as the base, no writer, `Recovering`, the marker kept. The receipt reads back; a second dispatch is `Indeterminate`; T ran once.
+  3. `dd009_only_a_managed_observation_takes_the_managed_step_four`: a legacy record's report refuses `MissingProof`, with nothing reported and nothing landed. A marker removed by a raw write after the report makes prepare and dispatch `Stale`, with nothing recorded and nothing landed.
+  4. `dd009_the_production_adapter_acts_only_on_its_store_and_prefix`: another store or prefix is `Binding` for the read, the barrier and the CAS, with no object read or written.
+  5. `dd009_the_production_adapter_alone_never_reserves_owns_or_guards`: `reservation`, `check_owner` and `check_guard` (both `settling` values) are `Ownership`; the driver's reserve is `Ownership`, with no claim and the authority unchanged.
+
+  Four pins were added after green. Each kills a mutant below.
+
+  6. `dd009_the_managed_step_four_rechecks_the_lifecycle_owner`: report, prepare and dispatch, each with the slot released, a cancellation requested, a takeover by another attempt or the guard released, refuse with the lifecycle code and write nothing.
+  7. `dd009_a_managed_transfer_settles_under_a_requested_cancellation`: a request between the dispatch's last check and its CAS lets T land, and the holder still seals `TransferPrepared` with its receipt (FR-006). A request once `Reconciling` is journaled, before the last check, is refused: nothing lands, and the journal stays `Reconciling`.
+  8. `dd009_a_marker_of_another_identity_is_no_managed_evidence`: a marked record of another installation, scope or lineage takes the legacy step 4, so its report refuses `MissingProof`.
+  9. `dd009_the_production_adapter_maps_each_store_outcome`: every store outcome listed above.
+- **Red** (`d23-adapter-red.txt`): 0 passed, 5 failed.
+  - Test 1: `epoch + 2` (the scaffold wrote the first non-successor).
+  - Tests 2 and 3: `called Result::unwrap() on an Err value: MissingProof` (the report demanded the legacy proofs).
+  - Test 4: `another store`, `left: Err(Indeterminate)`, `right: Err(Binding)` (the scaffold read the other target and consumed the armed fault).
+  - Test 5: `left: Ok(Reservation { .., tenant: "", .. })`, `right: Err(Ownership)`.
+- **Green.** `-- server::failover server::authority server::auto_failover`: 223 passed, 0 failed (`d23-adapter-green.txt`); 227 with the pins (`d23-adapter-pins.txt`).
+- **Mutants.** Pending: the batch (`mutations-d23-adapter.ps1`, 32 mutants, `-- server::failover server::authority`) runs at this commit; its table follows in the next commit.
+- **Validation.**
+  - Full lib: 3199 passed, 0 failed, 10 ignored (`d23-adapter-fulllib.txt`).
+  - CR-S5-S2a in both directions, with `--features server,ha-fault-barriers` (the disposable test is in `mod flow`, which compiles on Linux or with that feature): 2 passed (`d23-adapter-s2a.txt`).
+  - Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-adapter-clippy.txt`). `cargo fmt --check`: clean.
+  - The guard differential was not rerun: `guard.rs` is unchanged.
+- **What this does not do.** Production still runs no phase two: `Managed` and the driver have test-only constructors and nothing calls `AuthorityAdapter::new` outside tests. The verbs slice adds the entry point. A legacy target's step 4 is unchanged: it needs every proof, so it still refuses in production, and `failover execute` keeps `--old-replicas 0`.

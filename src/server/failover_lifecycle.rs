@@ -18,6 +18,8 @@
 //!   transfers without releasing its guard and nobody else can.
 //!   Observations, safety proofs, the barrier and the one CAS come from the
 //!   inner adapter unchanged: lifecycle ownership is never a safety proof.
+//!   A managed observation's step 4 is phase two's `ManagedEvidence`
+//!   (decision 23(b)), with this ownership re-checked at every step.
 //! - Step 6 ends in a [`TransferReceipt`], a T receipt only (G6): nothing
 //!   here turns it into lifecycle success or releases the slot or the
 //!   guard. Steps 7-10 are the [`Suffix`] port (S2, S3, S4, S6); a suffix
@@ -29,14 +31,15 @@
 //!   the fence and the guard are required either way.
 //!
 //! Like the phase-two driver, [`Managed`] has no production constructor.
-//! [`ControlSlots`] is the production slot port (CR-S5-L1).
+//! [`ControlSlots`] is the production slot port (CR-S5-L1) and
+//! [`AuthorityAdapter`] the production inner adapter (decision 23).
 
 use std::sync::Arc;
 
 use super::{Driver, Error, OfflineAdapter, Reservation, Safety, Snapshot};
 use crate::server::{
     ApiError,
-    authority::Record,
+    authority::{AuthorityError, AuthorityStore, Record},
     cloud_backup::ObjectStore,
     control_state::{self, Objects},
     failover::api::{OperationIntent, TargetBinding, TerminalOutcome},
@@ -341,6 +344,101 @@ impl<A: OfflineAdapter, S: LifecycleSlots> OfflineAdapter for Managed<A, S> {
         candidate: &Record,
     ) -> Result<(), Error> {
         self.inner.compare_exchange(target, expected, candidate)
+    }
+}
+
+/// DD-009 decision 23: the production phase-two adapter of a managed
+/// target. It reads, retires (the barrier) and transfers (the one exact
+/// CAS, [`AuthorityStore::transfer_exact`]) the authority record of exactly
+/// the store and prefix it was built for, refusing any other target
+/// (`Binding`) before any I/O. It has no safety proof source: a managed
+/// observation needs none (decision 23(b), phase two's managed step 4) and
+/// a legacy one stays refused (`MissingProof`). Alone it never reserves,
+/// owns or passes the guard check (`Ownership`): only [`Managed`] wrapping
+/// it grants those, from the tenant's lifecycle slot, the operation's fence
+/// and the guard it holds.
+pub(in crate::server) struct AuthorityAdapter {
+    store: AuthorityStore,
+    store_id: String,
+}
+
+impl AuthorityAdapter {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::server) fn new(
+        objects: Arc<dyn ObjectStore>,
+        store_id: &str,
+        prefix: &str,
+    ) -> Self {
+        Self {
+            store: AuthorityStore::new(objects, prefix.to_owned()),
+            store_id: store_id.to_owned(),
+        }
+    }
+
+    fn check_target(&self, target: &TargetBinding) -> Result<(), Error> {
+        if target.authority_store_id == self.store_id
+            && target.authority_prefix == self.store.prefix()
+        {
+            Ok(())
+        } else {
+            Err(Error::Binding)
+        }
+    }
+}
+
+impl OfflineAdapter for AuthorityAdapter {
+    fn reservation(&mut self, _: &OperationIntent, _: &str) -> Result<Reservation, Error> {
+        Err(Error::Ownership)
+    }
+
+    fn safety(&mut self, _: &Reservation) -> Result<Safety, Error> {
+        Err(Error::MissingProof)
+    }
+
+    fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error> {
+        self.check_target(target)?;
+        self.store
+            .read()
+            .map(Into::into)
+            .map_err(|error| match error {
+                AuthorityError::Missing => Error::MissingProof,
+                AuthorityError::Invalid => Error::Invalid,
+                _ => Error::Indeterminate,
+            })
+    }
+
+    fn check_guard(&mut self, _: &TargetBinding, _: bool) -> Result<(), Error> {
+        Err(Error::Ownership)
+    }
+
+    fn check_owner(&mut self, _: &Reservation, _: bool) -> Result<(), Error> {
+        Err(Error::Ownership)
+    }
+
+    fn retire_authority(&mut self, target: &TargetBinding) -> Result<(), Error> {
+        self.check_target(target)?;
+        match self.store.barrier() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Error::MissingProof),
+            Err(_) => Err(Error::Indeterminate),
+        }
+    }
+
+    fn compare_exchange(
+        &mut self,
+        target: &TargetBinding,
+        expected: &Snapshot,
+        candidate: &Record,
+    ) -> Result<(), Error> {
+        self.check_target(target)?;
+        self.store
+            .transfer_exact(&expected.observed(), candidate)
+            .map(drop)
+            .map_err(|error| match error {
+                AuthorityError::Lost => Error::Conflict,
+                AuthorityError::Invalid => Error::Invalid,
+                _ => Error::Indeterminate,
+            })
     }
 }
 
