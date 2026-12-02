@@ -26,13 +26,9 @@ impl EnrollmentHead {
     }
 }
 
-/// Trusted projection of a successful live-claim publication receipt.
-///
-/// Materialization/provenance must authenticate this projection. In particular,
-/// the archive has no startup nonce: `startup_attempt_nonce` and `receipt_sha256`
-/// are trusted receipt linkage, not independently verified archive evidence.
+/// Claim-scoped projection authenticated against immutable producer receipts.
 /// `archive_target_sha256` hashes the exact bytes of `target_file`.
-#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentTarget {
     pub schema: String,
@@ -65,6 +61,57 @@ fn refused(detail: &str) -> ApiError {
 
 impl EnrollmentTarget {
     pub const SCHEMA: &str = "vlite.reader-enrollment/2";
+
+    pub(super) fn authenticate(
+        &self,
+        sets: &Sets,
+        observed: Option<&Observed>,
+        file: &Path,
+    ) -> Result<(), ApiError> {
+        let observed = observed.ok_or_else(|| refused("strict enrollment requires authority"))?;
+        let mut bytes = Vec::new();
+        fs::File::open(file)
+            .and_then(|file| file.take(65_537).read_to_end(&mut bytes))
+            .map_err(|_| refused("cannot read strict archive target"))?;
+        let verified = crate::server::reader_apply::enrollment::verify_observed(
+            sets,
+            &self.authority_prefix,
+            &bytes,
+            crate::server::reader_apply::enrollment::Expect {
+                lifecycle: None,
+                route_binding_generation: self.memory_binding_generation,
+            },
+            observed,
+        )
+        .map_err(|_| refused("strict enrollment receipts are unproven"))?;
+        let actual = verified.target();
+        if self.schema != actual.schema
+            || self.archive_target_sha256 != actual.archive_target_sha256
+            || self.authority_prefix != actual.authority_prefix
+            || self.installation_id != actual.installation_id
+            || self.scope_id != actual.scope_id
+            || self.lineage != actual.lineage
+            || self.epoch != actual.epoch
+            || self.writer_id != actual.writer_id
+            || self.claim_revision != actual.claim_revision
+            || self.startup_attempt_nonce != actual.startup_attempt_nonce
+            || self.receipt_sha256 != actual.receipt_sha256
+            || self.receipt_etag != actual.receipt_etag
+            || self.first_head_sha256 != actual.first_head_sha256
+            || self.first_head_etag != actual.first_head_etag
+            || self.source_revision != actual.source_revision
+            || self.source_etag != actual.source_etag
+            || self.baseline_set_id != actual.baseline_set_id
+            || self.baseline_manifest_sha256 != actual.baseline_manifest_sha256
+            || self.selected_head != actual.selected_head
+            || self.memory_binding_generation != actual.memory_binding_generation
+        {
+            return Err(refused(
+                "strict enrollment target differs from authenticated receipts",
+            ));
+        }
+        Ok(())
+    }
 
     pub(in crate::server::reader_apply) fn validate(&self, file: &Path) -> Result<(), ApiError> {
         self.validate_identity()?;
@@ -151,14 +198,15 @@ impl EnrollmentTarget {
         Ok(())
     }
 
-    pub(super) fn serving<'a>(
+    pub(in crate::server::reader_apply) fn serving<'a>(
         &self,
         observed: Option<&'a Observed>,
     ) -> Result<&'a HeadRef, ApiError> {
         let observed = observed.ok_or_else(|| refused("strict enrollment requires authority"))?;
         let record = &observed.record;
         record.validate().map_err(ApiError::from)?;
-        if record.installation_id != self.installation_id
+        if record.writer_profile != Some(crate::server::authority::WriterProfile::DisposableV1)
+            || record.installation_id != self.installation_id
             || record.scope_id != self.scope_id
             || record.lineage != self.lineage
             || record.epoch != self.epoch
@@ -174,8 +222,8 @@ impl EnrollmentTarget {
             .as_ref()
             .ok_or_else(|| refused("strict enrollment requires a Serving head"))?;
         if head.epoch != self.epoch
-            || head.set_id != self.baseline_set_id
-            || head.manifest_sha256 != self.baseline_manifest_sha256
+            || (head.set_id == self.baseline_set_id
+                && head.manifest_sha256 != self.baseline_manifest_sha256)
             || head.sequence < self.selected_head.sequence
         {
             return Err(refused(
@@ -187,7 +235,7 @@ impl EnrollmentTarget {
 
     /// Resolve from the already paired observation, never from a set listing or
     /// a second unpaired authority read. The recovery opener checks all hashes.
-    pub(super) fn resolve(
+    pub(in crate::server::reader_apply) fn resolve(
         &self,
         sets: &Sets,
         observed: Option<&Observed>,
@@ -207,7 +255,9 @@ impl EnrollmentTarget {
         {
             return Err(refused("strict enrollment manifest claim differs"));
         }
-        Self::check_extension(sets, head, &self.selected_head.head())?;
+        if head.set_id == self.baseline_set_id {
+            Self::check_extension(sets, head, &self.selected_head.head())?;
+        }
         let blob = store.get(
             &format!("{prefix}sets/{}/record.json", head.set_id),
             1024 * 1024,
@@ -246,7 +296,11 @@ impl EnrollmentTarget {
         Ok(())
     }
 
-    pub(super) fn recheck(&self, sets: &Sets, selected: &HeadRef) -> Result<(), ApiError> {
+    pub(in crate::server::reader_apply) fn recheck(
+        &self,
+        sets: &Sets,
+        selected: &HeadRef,
+    ) -> Result<(), ApiError> {
         let observed = sets.read_authority()?;
         if self.serving(observed.as_ref())? != selected {
             return Err(refused(
