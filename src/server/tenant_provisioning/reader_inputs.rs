@@ -2254,8 +2254,11 @@ mod tests {
             "epoch": 2,
             "writer_id": "c".repeat(32),
             "claim_revision": "d".repeat(32),
-            "startup_attempt_nonce": "e".repeat(64),
+            "startup_attempt_nonce": "e".repeat(32),
             "receipt_sha256": "f".repeat(64),
+            "receipt_etag": "\"claim-etag\"",
+            "first_head_sha256": "3".repeat(64),
+            "first_head_etag": "\"first-head-etag\"",
             "source_revision": "1".repeat(32),
             "source_etag": "\"receipt-etag\"",
             "baseline_set_id": set_id,
@@ -2319,8 +2322,15 @@ mod tests {
     fn dd009_linkage_validation_is_not_receipt_authentication() {
         for (field, invalid, forged) in [
             ("claim_revision", json!("bad"), json!("2".repeat(32))),
-            ("startup_attempt_nonce", json!("bad"), json!("3".repeat(64))),
+            ("startup_attempt_nonce", json!("bad"), json!("3".repeat(32))),
             ("receipt_sha256", json!("bad"), json!("4".repeat(64))),
+            ("receipt_etag", json!(""), json!("\"forged-etag\"")),
+            ("first_head_sha256", json!("bad"), json!("5".repeat(64))),
+            (
+                "first_head_etag",
+                json!("control\n"),
+                json!("\"forged-etag\""),
+            ),
             ("memory_binding_generation", json!(1_u64 << 53), json!(42)),
         ] {
             let mut doc = strict_profile();

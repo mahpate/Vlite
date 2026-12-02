@@ -1047,6 +1047,18 @@ pub(in crate::server) mod tests {
         super::super::authority::AuthorityStore,
         super::super::authority::Claim,
     ) {
+        setup_ha_profiled(None)
+    }
+
+    /// [`setup_ha`] on a target created for `profile` (CR-S5-1; `None`:
+    /// legacy, as `setup_ha`).
+    pub(in crate::server) fn setup_ha_profiled(
+        profile: Option<super::super::authority::WriterProfile>,
+    ) -> (
+        Env,
+        super::super::authority::AuthorityStore,
+        super::super::authority::Claim,
+    ) {
         use super::super::authority::AuthorityStore;
         use cloud::{HaIdentity, HaManifest};
         let mut env = setup();
@@ -1055,7 +1067,12 @@ pub(in crate::server) mod tests {
         let (store, prefix) = env.sets.coordination();
         let authority = AuthorityStore::new(store, prefix);
         let prepared = authority
-            .create(INSTALL, "scope", manifest.source_lineage.as_ref().unwrap())
+            .create_profiled(
+                INSTALL,
+                "scope",
+                manifest.source_lineage.as_ref().unwrap(),
+                profile,
+            )
             .unwrap();
         let (claim, _) = authority.claim(&prepared, now()).unwrap();
         let uploads: Vec<_> = manifest

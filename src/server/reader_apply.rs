@@ -381,7 +381,7 @@ pub(in crate::server) mod tests {
         let head = observed.record.head.as_ref().unwrap();
         config.enrollment_target = Some(
             serde_json::from_value(serde_json::json!({
-                "schema": "vlite.reader-enrollment/1",
+                "schema": "vlite.reader-enrollment/2",
                 "archive_target_sha256": cloud::sha_hex(&bytes),
                 "authority_prefix": "vlite/prod/",
                 "installation_id": observed.record.installation_id,
@@ -390,8 +390,11 @@ pub(in crate::server) mod tests {
                 "epoch": observed.record.epoch,
                 "writer_id": observed.record.writer_id,
                 "claim_revision": "a".repeat(32),
-                "startup_attempt_nonce": "b".repeat(64),
+                "startup_attempt_nonce": "b".repeat(32),
                 "receipt_sha256": "c".repeat(64),
+                "receipt_etag": "\"claim-etag\"",
+                "first_head_sha256": "d".repeat(64),
+                "first_head_etag": "\"first-head-etag\"",
                 "source_revision": observed.record.revision,
                 "source_etag": observed.etag,
                 "baseline_set_id": head.set_id,
@@ -415,6 +418,198 @@ pub(in crate::server) mod tests {
             1_000,
             super::Clock::Manual(Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000))),
         )
+    }
+
+    #[test]
+    fn strict_v1_target_is_refused_and_v2_nonce_is_32_hex() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        let target = config.enrollment_target.unwrap();
+        let bytes = std::fs::read(&config.target_file).unwrap();
+        assert_eq!(super::EnrollmentTarget::SCHEMA, "vlite.reader-enrollment/2");
+        target.validate_bytes(&bytes).unwrap();
+        for nonce in [
+            "b".repeat(64),
+            "B".repeat(32),
+            "g".repeat(32),
+            "b".repeat(31),
+        ] {
+            let mut malformed = target.clone();
+            malformed.startup_attempt_nonce = nonce;
+            let error = malformed.validate_bytes(&bytes).unwrap_err();
+            assert_eq!(error.code, "reader_apply_invalid");
+            assert_eq!(error.message, "invalid strict enrollment target");
+        }
+        for nonce in ["b".repeat(32), "b".repeat(64)] {
+            let mut v1 = target.clone();
+            v1.schema = "vlite.reader-enrollment/1".into();
+            v1.startup_attempt_nonce = nonce;
+            for error in [
+                v1.validate_bytes(&bytes).unwrap_err(),
+                v1.validate(&config.target_file).unwrap_err(),
+            ] {
+                assert_eq!(error.code, "reader_apply_invalid");
+                assert_eq!(error.message, "unsupported strict enrollment target");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_v2_refuses_malformed_receipt_and_first_head_fields() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        let target = config.enrollment_target.unwrap();
+        let bytes = std::fs::read(&config.target_file).unwrap();
+        target.validate_bytes(&bytes).unwrap();
+        let valid = serde_json::to_value(&target).unwrap();
+        for field in ["receipt_etag", "first_head_etag", "first_head_sha256"] {
+            let malformed = if field.ends_with("etag") {
+                vec![
+                    "".into(),
+                    "e".repeat(1025),
+                    "control\n".into(),
+                    "\u{7f}".into(),
+                ]
+            } else {
+                vec!["".into(), "a".repeat(63), "A".repeat(64), "g".repeat(64)]
+            };
+            for value in malformed {
+                let mut projected = valid.clone();
+                projected[field] = value.clone().into();
+                let target: super::EnrollmentTarget = serde_json::from_value(projected).unwrap();
+                for error in [
+                    target.validate_bytes(&bytes).unwrap_err(),
+                    target.validate(&config.target_file).unwrap_err(),
+                ] {
+                    assert_eq!(error.code, "reader_apply_invalid", "{field}: {value:?}");
+                    assert_eq!(error.message, "invalid strict enrollment target");
+                }
+            }
+        }
+        let mut boundary = target;
+        boundary.receipt_etag = "e".repeat(1024);
+        boundary.first_head_etag = "e".repeat(1024);
+        boundary.validate_bytes(&bytes).unwrap();
+    }
+
+    fn profiled_legacy_env(profile: Option<crate::server::authority::WriterProfile>) -> Env {
+        use crate::server::authority::AuthorityStore;
+
+        let mut env = setup();
+        let mut manifest = env.sets.open_archive(&env.set_id).unwrap().manifest;
+        let (store, prefix) = env.sets.coordination();
+        let authority = AuthorityStore::new(store, prefix);
+        let prepared = authority
+            .create_profiled(
+                &manifest.installation_id,
+                "scope",
+                manifest.source_lineage.as_ref().unwrap(),
+                profile,
+            )
+            .unwrap();
+        let (claim, _) = authority.claim(&prepared, 1_000).unwrap();
+        let uploads: Vec<_> = manifest
+            .objects
+            .iter()
+            .map(|entry| {
+                cloud::Upload::bytes(
+                    if entry.role == cloud::ROLE_DATABASE {
+                        cloud::ROLE_DATABASE
+                    } else {
+                        cloud::ROLE_BUNDLE
+                    },
+                    env.data
+                        .raw(&format!(
+                            "vlite/prod/sets/{}/objects/{}",
+                            env.set_id, entry.sha256
+                        ))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        manifest.set_id = cloud::new_set_id(1_000).unwrap();
+        let manifest = cloud::HaManifest {
+            authority: cloud::HaIdentity {
+                writer_id: claim.writer_id.clone(),
+                epoch: claim.epoch,
+                scope_id: prepared.record.scope_id,
+                lineage: manifest.source_lineage.clone().unwrap(),
+            },
+            schema: "vlite.cloud-backup-ha-manifest/1".into(),
+            manifest,
+        };
+        env.sets
+            .publish_ha(
+                &authority,
+                &claim,
+                &manifest,
+                &uploads,
+                1_000,
+                &cloud::fake::open,
+            )
+            .unwrap();
+        env.set_id = manifest.manifest.set_id;
+        env
+    }
+
+    #[test]
+    fn strict_marked_authority_refuses_a_legacy_config_before_listing_pins_or_slots() {
+        use crate::server::authority::WriterProfile;
+
+        for isolated in [false, true] {
+            let env = profiled_legacy_env(Some(WriterProfile::DisposableV1));
+            let mut config = config(&env);
+            config.isolated_pins = isolated;
+            for name in ["reader-a", "reader-b"] {
+                let dir = config.follower_dir.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("sentinel"), name).unwrap();
+                std::fs::write(dir.join("database.vlite"), b"old slot").unwrap();
+            }
+            env.meta
+                .hook_nth(1, || panic!("I/O after the authority read"));
+            env.data
+                .hook_nth(0, || panic!("archive data I/O before refusal"));
+            let error = ReaderApply::enroll_with(env.sets.clone(), config, "replica", 1_000)
+                .err()
+                .expect("marked authority accepted a legacy config");
+            assert_eq!(error.code, "reader_enrollment_required");
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert!(env.meta.disarm_nth());
+            assert!(env.data.disarm_nth());
+            assert!(env.sets.reader_pins().unwrap().is_empty());
+            assert_eq!(env.pins(), 0);
+            for name in ["reader-a", "reader-b"] {
+                let dir = env.dir.path().join("followers").join(name);
+                assert_eq!(
+                    std::fs::read(dir.join("sentinel")).unwrap(),
+                    name.as_bytes()
+                );
+                assert_eq!(
+                    std::fs::read(dir.join("database.vlite")).unwrap(),
+                    b"old slot"
+                );
+                assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_unmarked_authority_with_a_legacy_config_still_enrolls() {
+        for isolated in [false, true] {
+            let env = profiled_legacy_env(None);
+            let mut config = config(&env);
+            config.isolated_pins = isolated;
+            let apply = ReaderApply::enroll_with(env.sets.clone(), config, "replica", 1_000)
+                .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+            assert_eq!(apply.progress().applied(), (4, 1_000));
+            assert_eq!(env.sets.reader_pins().unwrap().len(), usize::from(isolated));
+            assert_eq!(env.pins(), usize::from(!isolated));
+            let database = Database::open_read_only(slot(&env, "reader-a")).unwrap();
+            assert!(database.get(4).unwrap().is_some());
+            database.close().unwrap();
+            apply.stop();
+        }
     }
 
     #[test]
@@ -442,7 +637,6 @@ pub(in crate::server) mod tests {
         };
         compare(&target, &bytes, None);
         for (field, value) in [
-            ("schema", serde_json::json!("unsupported")),
             ("archive_target_sha256", serde_json::json!("bad")),
             ("installation_id", serde_json::json!("")),
             ("scope_id", serde_json::json!("invalid/id")),
@@ -468,6 +662,13 @@ pub(in crate::server) mod tests {
                 Some("invalid strict enrollment target"),
             );
         }
+        let mut unsupported = target.clone();
+        unsupported.schema = "unsupported".into();
+        compare(
+            &unsupported,
+            &bytes,
+            Some("unsupported strict enrollment target"),
+        );
         for (field, value) in [
             ("epoch", serde_json::json!(target.epoch + 1)),
             (
@@ -828,7 +1029,7 @@ pub(in crate::server) mod tests {
             .pin_reader(&env.set_id, &super::pin_reason("strict-replica"), 1)
             .unwrap();
         for (field, value) in [
-            ("schema", serde_json::json!("vlite.reader-enrollment/2")),
+            ("schema", serde_json::json!("vlite.reader-enrollment/1")),
             ("epoch", serde_json::json!(0)),
             ("startup_attempt_nonce", serde_json::json!("not-a-nonce")),
             ("receipt_sha256", serde_json::json!("not-a-digest")),

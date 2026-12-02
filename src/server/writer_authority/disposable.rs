@@ -1,0 +1,348 @@
+//! DD-009 S2c: the startup of a `--writer-profile disposable-v1` writer,
+//! interface section 9 steps 1 to 11, with coordinator decisions 9, 11, 16,
+//! 22 and 24, CR-S3-1 and CR-S5-S2a.
+//!
+//! [`WriterAuthority::prepare_image`] validates the root, takes the single
+//! authority observation, plans the exact-base restore from metadata and
+//! admits its space, and only then registers a fresh attempt and restores
+//! the base into it. [`claim`] then claims once against that same
+//! observation and builds the disposable fence, whose data latch stays
+//! closed until this attempt's first confirmed baseline (S3). Every failure
+//! once the attempt exists quarantines it in place, and nothing is retried:
+//! a new process start is a new attempt.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::super::{
+    Service,
+    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
+    backup_policy::Policy,
+    cloud_backup::{MAX_DATABASE_BYTES, Target, create_private_subdir, hash_file},
+    cloud_recovery::{rename_no_replace, sync_directory},
+    tenant_provisioning::guard::Guards,
+    writer_fence::{
+        State, WriterFence, admission,
+        attempt::{AttemptIdentity, AttemptNonce},
+    },
+};
+use super::{
+    WriterAuthority,
+    barrier::{self, Barrier, Site},
+    base_refusal, check_profile, describe,
+    image::{self, Attempt, AttemptRecord, BaseRef, Restored},
+    mismatch, restore_base, restore_error,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// CR-S3-1: [`admission::bind`]'s refusals of an enrolled attempt without an
+/// archive policy, or without its budget, made before anything is created so
+/// a configuration error never registers an attempt.
+const NEEDS_POLICY: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs an archive policy file";
+const NEEDS_BUDGET: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs disposable_writer.max_unarchived_commits and max_unarchived_bytes";
+
+fn now() -> u64 {
+    super::super::admin::now_ms() as u64
+}
+
+/// A disposable writer's restored attempt, between its restore and its one
+/// claim. Dropped unclaimed, because the startup stopped first, it is
+/// quarantined.
+pub(super) struct PreparedImage {
+    attempt: Attempt,
+    observed: Observed,
+    nonce: AttemptNonce,
+    site: Site,
+    lineage: u64,
+    sequence: u64,
+    claimed: bool,
+}
+
+impl Drop for PreparedImage {
+    fn drop(&mut self) {
+        if !self.claimed {
+            self.attempt.quarantine(
+                "internal_error: the writer startup stopped before its claim".into(),
+                now(),
+            );
+        }
+    }
+}
+
+impl WriterAuthority {
+    /// Section 9 for `--writer-profile disposable-v1`, before the database
+    /// is opened, in decision 24's order: validates `root` (creating it if
+    /// absent), reads the authority once and refuses a record this writer
+    /// cannot claim, plans the exact-base restore from metadata and refuses
+    /// it unless the measured free space at the root covers it, and only
+    /// then registers a fresh attempt (intent, then directory) and restores
+    /// the exact base into it. Returns the restore report. One shot: a
+    /// second call, or one after [`Self::prepare_database`], is refused.
+    #[doc(hidden)]
+    pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
+        if self.prepared.is_some() || self.image.is_some() {
+            return Err(base_refusal(
+                "writer_authority_conflict",
+                "writer startup was already prepared; it cannot be retried",
+            ));
+        }
+        match &self.policy {
+            None => return Err(NEEDS_POLICY.into()),
+            Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),
+            Some(_) => {}
+        }
+        let root = image::validate_root(root)?;
+        let observed = self.store.read().map_err(|error| match error {
+            AuthorityError::Invalid => mismatch("the archived base authority record is invalid"),
+            error => describe(error),
+        })?;
+        let record = &observed.record;
+        check_profile(record, Some(WriterProfile::DisposableV1))?;
+        if record.writer_id.is_some() {
+            return Err(
+                "writer_authority_claimed: explicit failover is required before another writer starts"
+                    .into(),
+            );
+        }
+        let Some(base) = record.base.clone() else {
+            return Err(image::base_missing());
+        };
+        if record.phase != Phase::Recovering || base.epoch >= record.epoch {
+            return Err(mismatch("the base must precede the recovering epoch"));
+        }
+        let nonce = image::new_nonce()?;
+        // Decision 24: capacity admission precedes the attempt, from the
+        // exact base's metadata (no pin, no payload) and the same
+        // observation, measured at the validated root. Until S6's
+        // reservation lands this is the fail-closed free-space check.
+        let plan = self.sets.restore_plan(&base).map_err(restore_error)?;
+        image::check_space(root.path(), plan.needed())?;
+        let mut attempt = Attempt::allocate(
+            &root,
+            AttemptRecord {
+                installation_id: record.installation_id.clone(),
+                scope_id: record.scope_id.clone(),
+                lineage: record.lineage.clone(),
+                target: self.target.clone(),
+                epoch: record.epoch,
+                nonce: nonce.hex(),
+                revision: record.revision.clone(),
+                etag: observed.etag.clone(),
+                base: BaseRef {
+                    set_id: base.set_id.clone(),
+                    epoch: base.epoch,
+                    sequence: base.sequence,
+                    manifest_sha256: base.manifest_sha256.clone(),
+                },
+            },
+            now(),
+        )?;
+        let site = Site {
+            tenant: record.scope_id.clone(),
+            attempt: nonce.hex(),
+            epoch: record.epoch,
+            request: None,
+        };
+        match self.restore_image(&mut attempt, &observed, &base, &site) {
+            Ok((lineage, report)) => {
+                self.image = Some(PreparedImage {
+                    attempt,
+                    observed,
+                    nonce,
+                    site,
+                    lineage,
+                    sequence: base.sequence,
+                    claimed: false,
+                });
+                Ok(report)
+            }
+            Err(error) => Err(attempt.quarantine(error, now())),
+        }
+    }
+
+    /// Section 9 step 6 inside the registered attempt: the S7 announcement,
+    /// then the verified restore (barrier `during-restore-replay`) installed
+    /// as the attempt's database. A full volume on the way is
+    /// `writer_image_space_insufficient` (decisions 16a and 22). Returns the
+    /// restored lineage and the report.
+    fn restore_image(
+        &self,
+        attempt: &mut Attempt,
+        observed: &Observed,
+        base: &HeadRef,
+        site: &Site,
+    ) -> Result<(u64, Value), String> {
+        announce(site, &self.store)?;
+        let download = attempt.download();
+        create_private_subdir(&download)
+            .map_err(|error| image::io_refusal("create the restore staging directory", error))?;
+        let (staged, lineage) = restore_base(
+            &self.sets,
+            &observed.record,
+            base,
+            &download,
+            "writer image restore",
+            MAX_DATABASE_BYTES,
+            &mut || barrier::reach(Barrier::DuringRestoreReplay, site),
+        )
+        .map_err(image::full_volume)?;
+        let installed = attempt.database();
+        rename_no_replace(&staged, &installed)
+            .map_err(|error| image::io_refusal("install the restored database", error))?;
+        sync_directory(attempt.dir())
+            .map_err(|error| image::io_refusal("make the restored database durable", error))?;
+        let (sha, bytes) = hash_file(&installed)
+            .map_err(|error| image::io_refusal("hash the restored database", error))?;
+        attempt.restored(Restored {
+            commits: base.sequence,
+            bytes,
+            database_sha256: sha,
+        })?;
+        Ok((
+            lineage,
+            json!({
+                "set_id": base.set_id, "epoch": base.epoch, "sequence": base.sequence,
+                "lineage": observed.record.lineage, "attempt": site.attempt, "bytes": bytes,
+            }),
+        ))
+    }
+
+    /// The restored attempt's database and its private backup state
+    /// directory, once [`Self::prepare_image`] succeeded.
+    #[doc(hidden)]
+    pub fn image_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        self.image
+            .as_ref()
+            .map(|image| (image.attempt.database(), image.attempt.backup_state()))
+    }
+}
+
+/// S7 hook item 3, test and fault-barrier builds only: announce this
+/// attempt to the control channel and attach the writer's own authority
+/// store, before the restore and every startup barrier.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+fn announce(site: &Site, store: &AuthorityStore) -> Result<(), String> {
+    let failed = |error: barrier::control::Error| format!("ha_control_failed: {error}");
+    barrier::control::announce_attempt(site).map_err(failed)?;
+    if let Some(control) = barrier::control::active() {
+        let store = AuthorityStore::new(store.objects(), store.prefix().to_owned());
+        control
+            .attach_authority(site, std::sync::Arc::new(store))
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+fn announce(_site: &Site, _store: &AuthorityStore) -> Result<(), String> {
+    Ok(())
+}
+
+/// Section 9 steps 7 to 11 and CR-S3-1 on the opened restored database:
+/// claims once against the observation the restore used and installs the
+/// disposable fence and its engine meter. Any failure quarantines the
+/// attempt; nothing is retried or re-claimed.
+pub(super) fn claim(
+    service: Service,
+    authority: WriterAuthority,
+    mut image: PreparedImage,
+    sequence: Option<u64>,
+) -> Result<Service, String> {
+    let WriterAuthority {
+        store,
+        target,
+        policy,
+        ..
+    } = authority;
+    let claimed = claim_steps(
+        &service,
+        store,
+        &target,
+        policy.as_ref(),
+        &mut image,
+        sequence,
+    )
+    .and_then(|fence| {
+        service
+            .with_writer_fence(fence)
+            .map_err(|_| "internal_error: cannot install writer authority".to_owned())
+    });
+    match claimed {
+        Ok(service) => {
+            image.claimed = true;
+            Ok(service)
+        }
+        Err(error) => Err(image.attempt.quarantine(error, now())),
+    }
+}
+
+fn claim_steps(
+    service: &Service,
+    store: AuthorityStore,
+    target: &Target,
+    policy: Option<&Policy>,
+    image: &mut PreparedImage,
+    sequence: Option<u64>,
+) -> Result<WriterFence, String> {
+    if service.lineage != Some(image.lineage) || sequence != Some(image.sequence) {
+        return Err(mismatch(
+            "the opened database differs from the restored image",
+        ));
+    }
+    barrier::reach(Barrier::AfterRestoreBeforeClaim, &image.site);
+    // ITEM-007: a target a managed lifecycle operation holds stays
+    // unwritable until that operation enables writes.
+    Guards::of(&store)
+        .check_write_enable()
+        .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
+    // The one claim: an unknown outcome is resolved by readback inside
+    // `claim`, and any refusal is final for this attempt.
+    let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;
+    let record = &image.observed.record;
+    let identity = AttemptIdentity {
+        installation_id: record.installation_id.clone(),
+        scope_id: record.scope_id.clone(),
+        lineage: record.lineage.clone(),
+        target: target.clone(),
+        epoch: claim.epoch,
+        writer_id: claim.writer_id.clone(),
+        attempt: image.nonce,
+    };
+    let admission::Profile::Disposable { identity, budget } =
+        admission::bind(Some(identity), policy)?
+    else {
+        return Err("internal_error: a DD-009 disposable writer was bound as legacy".into());
+    };
+    let fence = WriterFence::disposable(store, claim.clone(), identity, budget)?;
+    // Decision 9: ownership serves at the claim, as for a legacy writer;
+    // the S3 latch keeps data, reads and readiness closed until this
+    // attempt's first confirmed baseline. Startup never confirms one.
+    for state in [State::Claiming, State::Recovering, State::Serving] {
+        fence
+            .transition(state)
+            .map_err(|_| "internal_error: invalid writer startup transition".to_owned())?;
+    }
+    image.attempt.claimed(&claim, now())?;
+    super::super::log_stderr(
+        "info",
+        "authority",
+        json!({"event":"writer_authority_claimed", "epoch":claim.epoch,
+            "writer_id_prefix":&claim.writer_id[..8], "attempt":image.site.attempt})
+        .to_string(),
+    );
+    {
+        let mut owner = service
+            .database
+            .write()
+            .map_err(|_| "internal_error: the startup database lock is poisoned".to_owned())?;
+        let database = owner
+            .as_mut()
+            .ok_or_else(|| "internal_error: the startup database is not open".to_owned())?;
+        fence.install_meter(database)?;
+    }
+    barrier::reach(Barrier::AfterClaimBeforeFirstHead, &image.site);
+    Ok(fence)
+}
