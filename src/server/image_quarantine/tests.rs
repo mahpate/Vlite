@@ -15,6 +15,7 @@ struct Fake {
     lost_response: bool,
     read_fails: bool,
     corrupt_read: bool,
+    corrupt_digest: bool,
     record: RefCell<Option<StoredClassification>>,
     reserved: Cell<bool>,
 }
@@ -144,6 +145,7 @@ fn fixture() -> (Lifecycle, Fake) {
         lost_response: false,
         read_fails: false,
         corrupt_read: false,
+        corrupt_digest: false,
         record: RefCell::new(None),
         reserved: Cell::new(false),
     };
@@ -218,6 +220,9 @@ impl DurableRecordStore for Fake {
         if self.corrupt_read {
             record.classification.lifecycle.fence += 1;
         }
+        if self.corrupt_digest {
+            record.digest[0] ^= 1;
+        }
         Ok(record)
     }
 }
@@ -282,6 +287,22 @@ fn dd009_s6_inventory_distinguishes_same_epoch_attempts() {
     for width in [0, 15, 17, 32] {
         assert!(Nonce::from_bytes(&vec![1; width]).is_err());
     }
+}
+
+#[test]
+fn dd009_s6_prepared_base_accepts_same_epoch_but_not_future_epoch() {
+    let (_, mut fake) = fixture();
+    let r = roster(&mut fake);
+    let attempt = &mut r.attempts[0];
+    let epoch = attempt.key.epoch;
+    attempt.prepared.as_mut().unwrap().base_epoch = epoch;
+    assert_eq!(validate(r, &context(), "operation"), Ok(()));
+
+    r.attempts[0].prepared.as_mut().unwrap().base_epoch = epoch + 1;
+    assert_eq!(
+        validate(r, &context(), "operation"),
+        Err(Unknown::Invalid("prepared identity or base binding"))
+    );
 }
 
 #[test]
@@ -576,6 +597,69 @@ fn dd009_s6_capacity_charges_retained_and_inflight() {
 }
 
 #[test]
+fn dd009_s6_capacity_distinguishes_free_reserve_from_overhead_and_checks_overflow() {
+    let peak = Peak {
+        additional_bytes: 20,
+        inodes: 2,
+    };
+    for case in [
+        "free reserve exceeds available bytes",
+        "overhead exceeds budget",
+        "total overflow",
+        "free required overflow",
+        "inode overflow",
+    ] {
+        let (_, mut fake) = fixture();
+        let sample = fake.sample.as_mut().unwrap();
+        match case {
+            "free reserve exceeds available bytes" => {
+                sample.free_reserve = 11;
+                sample.overhead = 10;
+            }
+            "overhead exceeds budget" => {
+                sample.free_reserve = 10;
+                sample.overhead = 11;
+            }
+            "total overflow" => sample.used = u64::MAX,
+            "free required overflow" => sample.free_reserve = u64::MAX,
+            "inode overflow" => sample.reserved_inodes = u64::MAX,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            reserve(&fake, &context().profile, "volume", peak.clone()),
+            Err(Unknown::Capacity),
+            "{case}"
+        );
+        assert!(
+            !fake.reserved.get(),
+            "{case}: must refuse before reservation"
+        );
+    }
+}
+
+#[test]
+fn dd009_s6_seal_refuses_digest_only_readback_mismatch() {
+    let (lifecycle, mut fake) = fixture();
+    assert!(matches!(
+        run(&lifecycle, &fake).completion,
+        Completion::Complete(_)
+    ));
+    let stored = fake.record.borrow().clone().unwrap();
+    let expected_digest = digest(&stored.classification);
+    fake.corrupt_digest = true;
+    let returned = fake.read_back(expected_digest).unwrap();
+    assert_ne!(returned.digest, expected_digest);
+    assert_eq!(returned.digest[0], expected_digest[0] ^ 1);
+    assert_eq!(returned.digest[1..], expected_digest[1..]);
+    assert_eq!(returned.classification, stored.classification);
+    assert_eq!(returned.revision, 1);
+    assert!(matches!(
+        seal(&stored.classification, &fake, &fake),
+        Err(Unknown::Persistence)
+    ));
+}
+
+#[test]
 fn dd009_s6_receipt_waits_for_durable_coverage() {
     for bad in 0..12 {
         let (mut lifecycle, mut fake) = fixture();
@@ -622,4 +706,51 @@ fn dd009_s6_open_owner_blocks_eligibility_not_isolation() {
     assert!(matches!(result.completion, Completion::Complete(_)));
     roster(&mut fake).attempts[0].effects_settled = Ok(false);
     pending(&run(&lifecycle, &fake));
+}
+
+#[test]
+fn dd009_s6_owner_witness_uses_retired_attempt_key_not_successor() {
+    struct KeyedWitness {
+        retired: AttemptKey,
+        successor: AttemptKey,
+        requested: RefCell<Vec<AttemptKey>>,
+    }
+    impl ProcessWitness for KeyedWitness {
+        fn owner(&self, key: &AttemptKey) -> Evidence<OwnerWitness> {
+            self.requested.borrow_mut().push(key.clone());
+            if key == &self.retired {
+                Ok(OwnerWitness::OpenButIsolated)
+            } else if key == &self.successor {
+                Ok(OwnerWitness::Closed)
+            } else {
+                Err(Unknown::Missing("keyed owner witness"))
+            }
+        }
+    }
+    let (lifecycle, fake) = fixture();
+    let retired = fake.roster.as_ref().unwrap().attempts[0].key.clone();
+    let witness = KeyedWitness {
+        retired: retired.clone(),
+        successor: lifecycle.successor.clone(),
+        requested: RefCell::new(Vec::new()),
+    };
+    let result = assess(
+        &lifecycle,
+        Ports {
+            inventory: &fake,
+            authority: &fake,
+            protection: &fake,
+            witness: &witness,
+            capacity: &fake,
+            records: &fake,
+        },
+    );
+    assert!(!result.items[0].would_be_eligible);
+    assert!(
+        result.items[0]
+            .exclusions
+            .contains(&Exclusion::OwnerNotClosed)
+    );
+    assert_eq!(*witness.requested.borrow(), vec![retired]);
+    assert!(matches!(result.completion, Completion::Complete(_)));
 }
