@@ -2513,7 +2513,7 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   - S4 strict reader and routing handoff (3-5 days);
   - S5 lifecycle and reservation integration (3-5 days);
   - S6 quarantine and cleanup, destructive cleanup off (3-5 days);
-  - S7 offline two-process regression (4-7 days);
+  - S7 offline two-process regression (4-7 days); [harness design](dd009-s7-harness.md), copied from pool report `25fa59c8` on base `eaabcdec` and amended by coordinator decision 22 below;
   - S8 live qualification in `vlite-ha-test-20261126` (Azure tests already authorized there by the user): existing resources plus run-tagged temporaries only, exact-ID cleanup, and confirmation that the group is back to its 7 originals.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, no existing-tenant migration and no encrypted reader-apply. A clean S8 run would not pass GATE-005, `actuator_fence_unproven`, ARM fencing, acknowledged-write durability, permission hardening or production approval.
 
@@ -2699,7 +2699,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
   *Amended by coordinator decision 9 (2026-12-02).* At step 7 the fence's ownership state reaches Serving at the claim, as today (Claiming, Recovering, Serving); there is no Recovering hold. Data, reads and `/ready` stay closed until the S3 latch (`WriterFence::confirm_snapshot`) confirms this exact attempt's first new-E baseline and head from step 8, and only then does step 9 enable data admission. The latch, not the fence state, provides G8. The fuller startup order is in `dd009-s2-interface.md`, section 9.
 
-### Coordinator decisions 3-21, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
+### Coordinator decisions 3-22, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
 - **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above.
 - **D-S8-1. Test-only fault barriers.**
@@ -2775,6 +2775,23 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (h) The writer profile comes from the authority-record marker (CR-S5-1), set by `authority init --writer-profile disposable-v1`. No `profile.json`.
   - (i) S8 reuses an existing managed environment and creates none. Run-owned resources (container apps, ACR, storage account and role assignments on them) are run-tagged and deleted by exact ID.
 - **Decision 21** assigns completion of the offline-testable S8 harness to the HA CI green session. The live run needs a separate coordinator go.
+- **Decision 22 (2026-12-02, S7 harness contracts; source: pool report `25fa59c8`, preserved with these amendments in [the S7 harness design](dd009-s7-harness.md)):**
+  - (a) A01 oracle. Setup: a disposable writer with `--archive-policy-file` and no `VLITE_ADMIN_DIR`, at `C_A(E)`.
+    - Exact `POST /v1/admin/cloud-backup/run` is admitted on ownership (12a). It answers 201 once its baseline publication is allowed; the runtime comes from the archive policy (`src/server/admin.rs:423-445`). The 409 `admin_directory_disabled` appears only in router fixtures that have no runtime. A pending run never opens the latch.
+    - Exact `GET /v1/admin/cloud-backup` answers 200 (12c, `writer_fence.rs:355-361`).
+    - Vector GET/PUT, search, database, `/sets` and `/ready` answer 503 `writer_archive_not_ready` with the E header. Health and diagnostics answer 200.
+    - A wrong method or path gets no exemption.
+  - (b) D7 is accepted: a test-only `inject-storage-full` control command.
+    - It is compiled only under feature `ha-fault-barriers`, authenticated and one-shot.
+    - It takes an exact announced site, a phase (`download-write` or `replay-write`) and a positive occurrence.
+    - It affects only that child's own attempt payload writes, and returns a real `StorageFull` through the normal mapping. It never changes authority, paths, nonce, receipts or the fence.
+    - Arming and consuming are journaled without secrets. Duplicate, late or mismatched injections are refused.
+    - It is impossible in ordinary builds: a default-build test checks that the command is unknown, and `graph_build_boundary` keeps the feature out of release (D-S8-1). Owner: S2d.
+  - (c) The JSON startup error line carries `status` and `code` for every typed startup refusal (for example 507 `writer_image_space_insufficient`). `writer_image_quarantined` carries the reason and the stage. A startup refusal never binds a listener. Owner: S2c.
+  - (d) The eleven barrier-site placements are frozen as in the report's "Site placement contract" (section 2). Owners: S2d for startup, restore, claim and local I/O; S3 (d) for `before-head-cas`, `after-upload-before-response` and `after-first-head-before-ready`. A deviation requires re-freezing with the coordinator, including its expected public result.
+  - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
+  - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
+  - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
