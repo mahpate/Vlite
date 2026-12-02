@@ -489,6 +489,88 @@ pub(in crate::server) mod tests {
         );
     }
 
+    // Compile the private serving guard here without widening production visibility.
+    #[allow(dead_code)]
+    mod strict_guard {
+        use std::{fs, io::Read};
+
+        use serde::Deserialize;
+
+        use crate::server::{ApiError, cloud_backup::Sets};
+
+        include!("reader_apply/strict.rs");
+
+        fn error(code: &'static str, message: impl Into<String>) -> ApiError {
+            ApiError::new(StatusCode::CONFLICT, code, message)
+        }
+    }
+
+    #[test]
+    fn strict_serving_rejects_sequence_below_receipt() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let config = strict_config(&env);
+        let target: strict_guard::EnrollmentTarget = serde_json::from_value(
+            serde_json::to_value(config.enrollment_target.unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut observed = env.sets.read_authority().unwrap().unwrap();
+        let sequence = target.selected_head.sequence;
+        observed.record.head.as_mut().unwrap().sequence = sequence.checked_sub(1).unwrap();
+        let error = target.serving(Some(&observed)).unwrap_err();
+        assert_eq!(error.code, "reader_apply_reseed_required");
+        for sequence in [sequence, sequence + 1] {
+            observed.record.head.as_mut().unwrap().sequence = sequence;
+            assert!(
+                target.serving(Some(&observed)).is_ok(),
+                "serving guard refused equal or greater sequence {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_enroll_refuses_non_published_head_record_without_applying() {
+        for state in [SetState::DeletePending, SetState::Staging] {
+            let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let config = strict_config(&env);
+            let pin = env
+                .sets
+                .pin_reader(&env.set_id, &super::pin_reason("strict-replica"), 1)
+                .unwrap();
+            let mut record = record(&env);
+            record.state = state;
+            let meta = env.meta.clone();
+            // Read authority and the three archive records before changing only
+            // state for resolve's final record read, not an earlier archive check.
+            env.meta.hook_nth(4, move || {
+                meta.set_raw(
+                    &format!("vlite/prod/sets/{}/record.json", record.set_id),
+                    &serde_json::to_vec(&record).unwrap(),
+                );
+            });
+            for name in ["reader-a", "reader-b"] {
+                let sentinel = slot(&env, name);
+                std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+                std::fs::write(&sentinel, b"preserve until validated").unwrap();
+            }
+            let error = strict_attempt(&env, config).err().unwrap();
+            assert_eq!(error.code, "reader_apply_reseed_required", "{state:?}");
+            assert_eq!(
+                error.message, "strict enrollment Published record differs",
+                "{state:?}"
+            );
+            for name in ["reader-a", "reader-b"] {
+                assert_eq!(
+                    std::fs::read(slot(&env, name)).unwrap(),
+                    b"preserve until validated",
+                    "{state:?} enrollment changed a follower slot"
+                );
+            }
+            let pins = env.sets.reader_pins().unwrap();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].1.id, pin.id);
+        }
+    }
+
     #[test]
     fn strict_enroll_rejects_receipt_identity_substitution() {
         for field in ["installation_id", "scope_id", "lineage", "writer_id"] {
