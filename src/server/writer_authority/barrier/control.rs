@@ -183,6 +183,14 @@ struct Request {
     command: Command,
 }
 
+#[cfg(feature = "ha-fault-barriers")]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum StorageFullPhase {
+    DownloadWrite,
+    ReplayWrite,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 enum Command {
@@ -215,6 +223,14 @@ enum Command {
     ArchiveTrigger {
         site: WireSite,
     },
+    /// DD-009 decision 22(b): one real `StorageFull` on this attempt's own
+    /// restore payload writes, in fault-barrier builds only.
+    #[cfg(feature = "ha-fault-barriers")]
+    InjectStorageFull {
+        site: WireSite,
+        phase: StorageFullPhase,
+        occurrence: u64,
+    },
     PrepareTransfer {
         site: WireSite,
         expected_epoch: u64,
@@ -236,6 +252,8 @@ struct State {
     attempt: Option<Site>,
     continued: bool,
     archive: bool,
+    #[cfg(feature = "ha-fault-barriers")]
+    injected: bool,
     parked: [bool; 2],
     authority: Option<Arc<AuthorityStore>>,
     transfer_started: bool,
@@ -410,6 +428,64 @@ impl Shared {
                     return Err(Error::new("conflict", "archive trigger already pending"));
                 }
                 state.archive = true;
+            }
+            #[cfg(feature = "ha-fault-barriers")]
+            Command::InjectStorageFull {
+                site,
+                phase,
+                occurrence,
+            } => {
+                use crate::server::cloud_backup::inject;
+                let site = self.site(site)?;
+                if site.request.is_some() {
+                    return Err(Error::new(
+                        "site_invalid",
+                        "an injection names the attempt site, without a request",
+                    ));
+                }
+                let (name, phase) = match phase {
+                    StorageFullPhase::DownloadWrite => {
+                        ("download-write", inject::Phase::DownloadWrite)
+                    }
+                    StorageFullPhase::ReplayWrite => ("replay-write", inject::Phase::ReplayWrite),
+                };
+                let detail = json!({"phase": name, "occurrence": occurrence});
+                {
+                    let mut state = self.state.lock().expect("control state poisoned");
+                    if state.injected {
+                        return Err(Error::new("conflict", "inject-storage-full is one-shot"));
+                    }
+                    let journal = Arc::downgrade(self);
+                    let consumed = detail.clone();
+                    inject::arm_attempt(
+                        &site.attempt,
+                        phase,
+                        *occurrence,
+                        Box::new(move || {
+                            if let Some(shared) = journal.upgrade() {
+                                shared.journal(
+                                    "storage_full_consumed",
+                                    Some(id),
+                                    Value::Null,
+                                    consumed,
+                                );
+                            }
+                        }),
+                    )
+                    .map_err(|error| {
+                        let code = match error.split_once(": ").map(|(code, _)| code) {
+                            Some("storage_full_mismatch") => "storage_full_mismatch",
+                            Some("storage_full_late") => "storage_full_late",
+                            Some("storage_full_conflict") => "storage_full_conflict",
+                            Some("storage_full_invalid") => "storage_full_invalid",
+                            _ => "storage_full_refused",
+                        };
+                        Error::new(code, error)
+                    })?;
+                    state.injected = true;
+                }
+                // `journal` takes the state lock: journal after releasing it.
+                self.journal("storage_full_armed", Some(id), Value::Null, detail);
             }
             Command::PrepareTransfer { site, .. } => {
                 self.site(site)?;
@@ -649,7 +725,12 @@ fn read_frame(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, Erro
             return Err(Error::new("timeout", "request frame deadline expired"));
         }
         reader.get_ref().set_read_timeout(Some(left)).map_err(io)?;
-        let available = reader.fill_buf().map_err(io)?;
+        let available = reader.fill_buf().map_err(|error| match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                Error::new("timeout", "request frame deadline expired")
+            }
+            _ => io(error),
+        })?;
         if available.is_empty() {
             return Err(Error::new("protocol", "unterminated frame"));
         }
