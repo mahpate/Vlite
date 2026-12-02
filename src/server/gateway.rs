@@ -67,7 +67,7 @@ pub(super) struct Classification {
     pub(super) need: Need,
 }
 
-/// Every registered REST route (188) as (method, template).
+/// Every registered REST route (189) as (method, template).
 const ROUTES: &[(&str, &str)] = &[
     ("GET", "/dashboard"),
     ("GET", "/dashboard/admin-tools.js"),
@@ -87,6 +87,7 @@ const ROUTES: &[(&str, &str)] = &[
     ("GET", "/dashboard/navigation.js"),
     ("GET", "/dashboard/observability.js"),
     ("GET", "/dashboard/style.css"),
+    ("GET", "/dashboard/tenant-deployments.js"),
     ("GET", "/dashboard/theme.css"),
     ("GET", "/dashboard/three.LICENSE"),
     ("GET", "/dashboard/three.min.js"),
@@ -285,6 +286,7 @@ pub(super) const PUBLIC: &[&str] = &[
     "/dashboard/style.css",
     "/dashboard/theme.css",
     "/dashboard/console-tools.js",
+    "/dashboard/tenant-deployments.js",
     "/dashboard/admin-tools.js",
     "/dashboard/graph.js",
     "/dashboard/graph.css",

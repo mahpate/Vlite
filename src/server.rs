@@ -1132,6 +1132,15 @@ pub(super) fn dashboard_routes<S: Clone + Send + Sync + 'static>() -> Router<S> 
             }),
         )
         .route(
+            "/dashboard/tenant-deployments.js",
+            get(|| async {
+                dashboard_asset(
+                    "text/javascript; charset=utf-8",
+                    include_str!("dashboard/tenant-deployments.js"),
+                )
+            }),
+        )
+        .route(
             "/dashboard/admin-tools.js",
             get(|| async {
                 dashboard_asset(
@@ -1647,6 +1656,7 @@ async fn observe(
             | "/dashboard/style.css"
             | "/dashboard/theme.css"
             | "/dashboard/console-tools.js"
+            | "/dashboard/tenant-deployments.js"
             | "/dashboard/admin-tools.js"
             | "/dashboard/graph.js"
             | "/dashboard/graph.css"

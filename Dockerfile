@@ -126,6 +126,7 @@ RUN sed -i \
     -e 's|href="/dashboard/graph.css"|href="/graph.css"|' \
     -e 's|src="/dashboard/app.js"|src="/app.js"|' \
     -e 's|src="/dashboard/console-tools.js"|src="/console-tools.js"|' \
+    -e 's|src="/dashboard/tenant-deployments.js"|src="/tenant-deployments.js"|' \
     -e 's|src="/dashboard/admin-tools.js"|src="/admin-tools.js"|' \
     -e 's|src="/dashboard/observability.js"|src="/observability.js"|' \
     -e 's|src="/dashboard/navigation.js"|src="/navigation.js"|' \
