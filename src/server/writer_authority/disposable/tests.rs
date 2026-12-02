@@ -229,12 +229,25 @@ fn refused(error: &str, code: &str) {
 /// Opens the prepared attempt's database, as the binary does next, and
 /// enrolls it.
 fn enroll(authority: WriterAuthority) -> Result<Service, String> {
+    enroll_with(authority, None)
+}
+
+/// `enroll`, with group commit configured first when `group` is set, as the
+/// binary configures it before the writer authority.
+fn enroll_with(
+    authority: WriterAuthority,
+    group: Option<crate::server::GroupCommitConfig>,
+) -> Result<Service, String> {
     let (database, _) = authority.image_paths().expect("a prepared image");
-    Service::try_new(crate::Database::open(&database).unwrap())
+    let service = Service::try_new(crate::Database::open(&database).unwrap())
         .unwrap()
         .with_serve_mode(ServeMode::Writer)
-        .unwrap()
-        .with_writer_authority(authority)
+        .unwrap();
+    let service = match group {
+        Some(config) => service.with_group_commit(config).unwrap(),
+        None => service,
+    };
+    service.with_writer_authority(authority)
 }
 
 /// The attempt is quarantined with `reason` at `stage` (section 7).
@@ -1860,6 +1873,14 @@ mod flow {
     /// A disposable writer of nonce `byte` that serves: its first baseline
     /// was published by an exact run and confirmed, and its router.
     async fn serving(byte: u8) -> (Fixture, Service, axum::Router) {
+        serving_with(byte, None).await
+    }
+
+    /// `serving`, with group commit on when `group` is set.
+    async fn serving_with(
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) -> (Fixture, Service, axum::Router) {
         use crate::server::{admin::AdminState, backup_policy::Handle};
         let fixture = Fixture::transferred(DISPOSABLE, true);
         let mut authority = fixture.authority(BUDGET);
@@ -1868,7 +1889,7 @@ mod flow {
             image::queue_nonce([byte; 16]);
             authority.prepare_image(&root).unwrap();
             let paths = authority.image_paths().unwrap();
-            (enroll(authority).unwrap(), paths)
+            (enroll_with(authority, group).unwrap(), paths)
         })
         .await
         .unwrap();
@@ -1972,8 +1993,27 @@ mod flow {
     /// released). Released, it succeeds (204) under that id.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_selected_write_reaches_its_request_barriers_in_order() {
-        const RUN: &str = "s2d-request-order";
-        let (_fixture, service, router) = serving(0xf7).await;
+        request_barriers_in_order("s2d-request-order", 0xf7, None).await;
+    }
+
+    /// The group-commit leg of decision 22(d): with group commit on, the
+    /// request's site is captured in its task and moved into its job, so the
+    /// job reaches the same barriers in the same order on the committing
+    /// thread, after the job's own pre-commit verification.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_committed_write_reaches_its_request_barriers_in_order() {
+        let group = Some(crate::server::GroupCommitConfig::default());
+        request_barriers_in_order("s2d-group-order", 0xe6, group).await;
+    }
+
+    async fn request_barriers_in_order(
+        run: &'static str,
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) {
+        let grouped = group.is_some();
+        let (_fixture, service, router) = serving_with(byte, group).await;
+        assert_eq!(service.group_commit.is_some(), grouped);
         let site = next_request_site(&router, &service).await;
         let order = [
             Barrier::BeforeNewWriteAdmission,
@@ -1981,14 +2021,14 @@ mod flow {
             Barrier::BeforeLocalFlush,
             Barrier::AfterFinalAuthorityCheckBeforeAck,
         ];
-        let _armed = Disarming::arm(RUN, &order, &site);
+        let _armed = Disarming::arm(run, &order, &site);
         let c0 = sequence(&service);
         let pending = tokio::spawn({
             let router = router.clone();
             async move { call(&router, "PUT", "/v1/vectors/10", VECTOR).await }
         });
         for barrier in order {
-            wait_arrival_async(RUN, barrier, &site).await;
+            wait_arrival_async(run, barrier, &site).await;
             let locked = service.database.try_read().is_err();
             let committing = matches!(
                 barrier,
@@ -1999,7 +2039,7 @@ mod flow {
                 let committed = barrier == Barrier::AfterFinalAuthorityCheckBeforeAck;
                 assert_eq!(sequence(&service), c0 + u64::from(committed), "{barrier:?}");
             }
-            release_async(RUN, barrier, &site).await;
+            release_async(run, barrier, &site).await;
         }
         let (status, headers, body) = pending.await.unwrap();
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
@@ -2016,19 +2056,36 @@ mod flow {
     /// verification answers 502 `write_outcome_unknown`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transfer_after_the_commit_check_leaves_the_outcome_unknown() {
-        const RUN: &str = "s2d-b08";
+        transfer_after_the_commit_check("s2d-b08", 0xf8, None).await;
+    }
+
+    /// B08 on the group-commit leg: the job's pause also comes after its own
+    /// pre-commit verification.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_committed_transfer_after_the_commit_check_leaves_the_outcome_unknown() {
+        let group = Some(crate::server::GroupCommitConfig::default());
+        transfer_after_the_commit_check("s2d-group-b08", 0xe7, group).await;
+    }
+
+    async fn transfer_after_the_commit_check(
+        run: &'static str,
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) {
         let barrier = Barrier::AfterCommitCheckBeforeLocalMutation;
-        let (fixture, service, router) = serving(0xf8).await;
+        let grouped = group.is_some();
+        let (fixture, service, router) = serving_with(byte, group).await;
+        assert_eq!(service.group_commit.is_some(), grouped);
         let site = next_request_site(&router, &service).await;
-        let _armed = Disarming::arm(RUN, &[barrier], &site);
+        let _armed = Disarming::arm(run, &[barrier], &site);
         let c0 = sequence(&service);
         let pending = tokio::spawn({
             let router = router.clone();
             async move { call(&router, "PUT", "/v1/vectors/10", VECTOR).await }
         });
-        wait_arrival_async(RUN, barrier, &site).await;
+        wait_arrival_async(run, barrier, &site).await;
         transfer(&fixture);
-        release_async(RUN, barrier, &site).await;
+        release_async(run, barrier, &site).await;
         let (status, _, body) = pending.await.unwrap();
         assert_eq!(
             (status, body["error"]["code"].as_str()),
