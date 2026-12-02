@@ -82,17 +82,19 @@ impl Binding {
             return Err(unproven());
         }
         let stored = archive_target::for_reader(ops, intent)?;
-        let resolved = reader_inputs::resolve(
+        let fence = Fence {
+            attempt: attempt.to_owned(),
+            epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
+        };
+        let (snapshot, _) = objects.read()?;
+        let resolved = reader_inputs::dispatch(
+            reader_inputs::classify(&snapshot, &intent.tenant_id),
             &loaded,
             &stored.writer_apps,
             Some(&stored.archive),
             stored.approval.as_ref(),
         )?;
-        let fence = Fence {
-            attempt: attempt.to_owned(),
-            epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
-        };
-        Self::from_resolved(objects, intent, &fence, &stored, &resolved)
+        Self::from_snapshot(&snapshot, intent, &fence, &stored, &resolved)
     }
 
     fn from_resolved(
@@ -102,8 +104,18 @@ impl Binding {
         stored: &archive_target::Reader,
         resolved: &reader_inputs::Resolved,
     ) -> Result<Self, ApiError> {
-        let archive = &stored.archive;
         let (snapshot, _) = objects.read()?;
+        Self::from_snapshot(&snapshot, intent, fence, stored, resolved)
+    }
+
+    fn from_snapshot(
+        snapshot: &Snapshot,
+        intent: &Intent,
+        fence: &Fence,
+        stored: &archive_target::Reader,
+        resolved: &reader_inputs::Resolved,
+    ) -> Result<Self, ApiError> {
+        let archive = &stored.archive;
         let route = snapshot
             .record_for(&intent.tenant_id)
             .ok_or_else(state_invalid)?;

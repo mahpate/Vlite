@@ -31,6 +31,73 @@ use crate::server::principal_envelope::{Policy, Verifier};
 use crate::server::reader_apply::EnrollmentTarget;
 use crate::server::unique_json::UniqueJson;
 
+pub(super) struct Legacy(());
+
+pub(super) enum ReaderClass {
+    Legacy(Legacy),
+    Managed,
+}
+
+pub(super) fn classify(snapshot: &Snapshot, tenant: &str) -> ReaderClass {
+    let profile = snapshot.writer_profile(tenant);
+    #[cfg(test)]
+    let profile = if ALWAYS_LEGACY.get() { None } else { profile };
+    match profile {
+        None => ReaderClass::Legacy(Legacy(())),
+        Some(crate::server::authority::WriterProfile::DisposableV1) => ReaderClass::Managed,
+    }
+}
+
+pub(super) fn dispatch(
+    class: ReaderClass,
+    loaded: &Loaded,
+    writer_apps: &[String],
+    archive: Option<&Archive>,
+    approval: Option<&Approval>,
+) -> Result<Resolved, ApiError> {
+    match class {
+        ReaderClass::Legacy(legacy) => resolve(legacy, loaded, writer_apps, archive, approval),
+        ReaderClass::Managed => Err(conflict(
+            "reader_enrollment_unproven",
+            "the strict enrollment verifier is not available",
+        )),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALWAYS_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RESOLVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn with_legacy_classifier<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ALWAYS_LEGACY.set(self.0);
+        }
+    }
+    let _reset = Reset(ALWAYS_LEGACY.replace(true));
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn legacy_for_test() -> Legacy {
+    with_legacy_classifier(|| {
+        static SNAPSHOT: std::sync::OnceLock<Snapshot> = std::sync::OnceLock::new();
+        let snapshot = SNAPSHOT.get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let credentials = credentials::Store::load(directory.path()).unwrap();
+            Snapshot::import(&credentials, None).unwrap()
+        });
+        let ReaderClass::Legacy(legacy) = classify(snapshot, "") else {
+            panic!("test classifier must return Legacy");
+        };
+        legacy
+    })
+}
+
 pub(super) const PROFILE_SCHEMA: &str = "vlite.reader-profile/1";
 pub(super) const SCALING_SCHEMA: &str = "vlite.reader-scaling/1";
 /// Bounds on the retained documents and each projected file (the reader
@@ -194,11 +261,14 @@ pub(super) struct Resolved {
 /// apps and the controller's approval. Pure: no store, cloud, DNS or file
 /// access, and nothing in the error repeats input content.
 pub(super) fn resolve(
+    _legacy: Legacy,
     loaded: &Loaded,
     writer_apps: &[String],
     archive: Option<&Archive>,
     approval: Option<&Approval>,
 ) -> Result<Resolved, ApiError> {
+    #[cfg(test)]
+    RESOLVE_CALLS.set(RESOLVE_CALLS.get() + 1);
     resolve_profile(loaded, writer_apps, archive, approval, false)
 }
 
@@ -1851,6 +1921,15 @@ mod tests {
     use crate::server::principal_envelope;
     use serde_json::json;
     use std::sync::Arc;
+
+    fn resolve(
+        loaded: &Loaded,
+        writer_apps: &[String],
+        archive: Option<&Archive>,
+        approval: Option<&Approval>,
+    ) -> Result<Resolved, ApiError> {
+        super::resolve(legacy_for_test(), loaded, writer_apps, archive, approval)
+    }
 
     const SUB: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-t1/providers/Microsoft.App";
     const TENANT: &str = "0123456789abcdef0123456789abcdef";
