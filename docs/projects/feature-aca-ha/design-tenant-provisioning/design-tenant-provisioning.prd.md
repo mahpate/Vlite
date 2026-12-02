@@ -2701,7 +2701,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
 ### Coordinator decisions 3-24, D-S8-1/2, change requests and runbook codes (2026-12-02; coordinator decisions under the user's delegation)
 
-- **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above. Decisions 18, 19 and 23 are not recorded in this section.
+- **Authority.** The user wrote "Don't stop untill HA is delivered, take your best judgement in my absens for any approval." The coordinator session made the decisions below under that delegation, while it ran the DD-009 slices in parallel, and asked for them to be recorded. They are coordinator decisions, not owner confirmations, qualifications or gate changes. The numbers are the coordinator's own sequence; coordinator decision 3 is not item 3 (fleet freshness) of the per-generation section above. Decision 23 remains pending.
 - **D-S8-1. Test-only fault barriers.**
   - Feature `ha-fault-barriers = ["server"]` (`Cargo.toml`), listed in `TEST_ONLY_FEATURES` (`tests/graph_build_boundary.py`), so it is never in a release or published image. Ordinary builds contain no barrier.
   - Registry `b57a80ed` (`src/server/writer_authority/barrier.rs`): exact-site, run-scoped matching; 1-based occurrence; release waits for the resume acknowledgement; no proof or mutation path; a no-op when nothing is armed.
@@ -2764,6 +2764,13 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - CR-S4-2: a pure validator over projected enrollment bytes. The generate_dd009/files refusal reader_enrollment_unproven stays until trusted dispatch exists.
     - CR-S4-5: the missing T1-T9 interleavings.
   - CR-S4-1 waits for the CR-S5-1 classifier. CR-S5-L4 waits for S2c.
+- **Decision 18 (2026-12-02, `writer_authority_azurite` race; test-only fix `12c23473`):**
+  - The product ordering at a new epoch is base before archive. `archive_cycle` schedules a base for a transferred epoch. `publish` commits the set and advances the head. `run_job` then bumps `status.published`. Finally `state.json` is written (`backup_policy.rs`: `archive_cycle`, `run_job`, `publish`; `cloud_backup.rs`: `advance_head`).
+  - The test read `state.json` once, between the head advance and the status write. It now polls `wait_published(2)` for up to 100 s, then asserts exactly 2, so an extra base still fails.
+  - No product change.
+- **Decision 19 (2026-12-02, S8 live-campaign readiness; source: report `69ad042a`, `dd009-s8-readiness.md`):**
+  - Verdict: not ready for a live run. The S8 harness is an offline core: `Run` refuses, and there is no transport or create dispatcher. S2, S3 (c)/(d), S7 wiring, S6 wiring and CR-S5-1/S2b were absent at `6aabf3fa`.
+  - Gaps G1-G13, with owners, are recorded in the report. No Azure call was made.
 - **Decision 20 (2026-12-02, S8 live-campaign readiness; source: readiness report `dd009-s8-readiness.md`, commit `69ad042a`):**
   - (a) S8-03 is a seeded install. A legacy writer publishes the E=1 HA base, `prepare_transfer` moves it to E=2, and a disposable-v1 writer restores and claims. A true fresh install stays the refusal `writer_image_base_missing` (boundary, decision 16c).
   - (b) S8 live runs only the production build. Per D-S8-1, no `ha-fault-barriers` build is deployed anywhere, including run-owned registries. Barrier-precise interleavings are covered by the S7 two-process Azurite harness. S8 live covers platform faults: revision restart, replica deletion, EmptyDir loss, scale 0↔1, transfer to E+1 while the old writer runs, misconfiguration refusals, and exact cleanup. There is no relay and no in-replica supervisor.
@@ -2792,6 +2799,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
   - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
+- **Decision 23:** pending.
 - **Decision 24 (2026-12-02, S6 production wiring; source: pool report `1a63162b`, preserved verbatim in [the S6 wiring plan](dd009-s6-wiring.md); this decision settles its section 7 questions):**
   - (a) Early-failure evidence is a versioned sum type: a registered provisional key (context, E, nonce, root) plus one of `PreparationFailed` | `ClaimNotStarted` | `ClaimOutcomeUnknown` | `Prepared` | `Claimed`.
     - Only `Prepared`/`Claimed` carry the restore binding, and only a confirmed claim carries the writer.
