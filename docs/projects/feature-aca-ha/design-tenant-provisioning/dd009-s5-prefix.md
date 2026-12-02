@@ -23,9 +23,14 @@
   | `cb3caa4e` | Decision 17: CR-S5-1 (1/2), the authority-record marker |
   | `9677e133` | Decision 17: CR-S5-1 (2/2), the production classifier |
   | `c7b12138` | Decision 17: CR-S5-L3, the `Journal.fence` wording |
-  | (this commit) | Decision 23 design note (no code) |
+  | `32b5a959` | Decision 23 design note (no code) |
+  | `20c37eff` | Decision 17: CR-S5-L5, managed tenants refuse legacy control edits and admin deletion |
+  | `dcfc57b1` | L5 validated at the HA `354a7bb4` merge; decision 23 approval and conditions recorded |
+  | `c310caac` | Decision 17: CR-S5-L1, the production lifecycle slot port and the target-binding record |
+  | `220ac92d` | Decision 23 slice 1 (23(a)): the `transfer` operation kind |
+  | (this commit) | Decision 23 slice 1: its evidence (red, mutants, validation) |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`) and `6808e377` (`a26961bd`). Merge of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`). None of them changed a file in this write scope.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`) and `eb159738` (`63197e0f`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -543,7 +548,7 @@
 
 - **Finding.** This covers the rest of the gap report's G1 (step 1: "Phase two does **not** call `Operations::claim`, consume its `Fence`, or acquire the global slot"), the G2 composition (the holder must transfer without releasing exclusion), G3 for managed targets, and G6 ("Transfer settlement can be mistaken for completed lifecycle success because the existing journal ends at T"). Before this slice nothing tied the phase-two driver to a lifecycle owner: no slot check, no operation-journal fence and no guard hold. `acknowledge` and `cancel` called no adapter method, so no lifecycle state could stop them. `TransferPrepared` ended the journal, and no type separated a T receipt from lifecycle success.
 - **Decision.** A new module, `src/server/failover_lifecycle.rs`, is a child of the phase-two module (registered with `#[path]`). It reuses the private driver, and like the driver it has no production constructor.
-  - **The slot port (CR-S5-L1).** `LifecycleSlots::slot(tenant) -> Result<Option<Slot>, SlotUnavailable>` is read fresh at every check. `Slot` is `{ tenant, operation_id, target: TargetBinding, guard_bound, cancellation_requested }`. `check_slot` refuses, in this order:
+  - **The slot port (CR-S5-L1).** `LifecycleSlots::slot(tenant) -> Result<Option<Slot>, SlotUnavailable>` is read fresh at every check. `Slot` is `{ tenant, operation_id, target: TargetBinding, guard_bound, cancellation_requested }` (CR-S5-L1 later made `target` an `Option`: see "CR-S5-L1: the production slot port"). `check_slot` refuses, in this order:
     - an unreadable slot: `lifecycle_slot_unavailable`;
     - no holder: `lifecycle_slot_not_held`;
     - another tenant or another operation: `lifecycle_slot_foreign`;
@@ -881,7 +886,7 @@
   | M-L44 | Phase two: `cancel` also accepts `TransferPrepared` (a cancel after T) | 184 passed, 1 failed | post-transfer rollback |
 
 - **What this does not do.**
-  - No production constructor exists for `Managed` or the driver, and there is no production `LifecycleSlots` (CR-S5-L1). A production takeover still refuses `actuator_fence_unproven`.
+  - No production constructor exists for `Managed` or the driver, and there is no production `LifecycleSlots` (CR-S5-L1; `ControlSlots` later adds it, see "CR-S5-L1: the production slot port"). A production takeover still refuses `actuator_fence_unproven`.
   - The journal fence is not a storage fence. `check_owner_transfer` admits at a point in time, so an actuator superseded after the check is not revoked. T stays protected by the authority CAS on the retained version, the reservation claim and the barrier.
   - The slot and the guard are separate objects, read at each check. `guard_bound` covers only the race of acquiring the guard after the slot.
   - A retained fence calling `reconcile` on a sealed journal still gets the historical status, which is read-only and writes nothing; `transferred` adds the owner check before any receipt.
@@ -1285,9 +1290,199 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 - **Change.** In `tenant_provisioning.rs`, the doc comment of `Journal.fence` said "The resource-side fence generation". It now says "The journal fence generation (not a storage or resource-side fence: it fences journal mutations by compliant actuators only)", which is the frozen contract's boundary (gap report T14). The rest of the comment is unchanged.
 - **Evidence.** The change is to a comment only, so no test or mutant can observe it, and the compiled code is identical to `9677e133`, whose full lib and clippy results carry over. `cargo fmt --check` passed.
 
+### CR-S5-L5: managed tenants refuse legacy control edits and admin deletion
+
+- **Change.**
+  - `control_state.rs`:
+    - `Snapshot.writer_profiles` holds the control-state twin of the authority marker: a list of `ProfileMark {tenant, profile}`, `deny_unknown_fields`, left out of the bytes until the first mark exists (`skip_serializing_if = "Vec::is_empty"`). `Snapshot::writer_profile(tenant)` returns a tenant's mark.
+    - `mark_writer_profile(tenant, operation, profile)` marks a tenant only for the holder of an uncancelled `Create` reservation of an unrouted tenant. Anyone else gets `lifecycle_not_reserved` (from `slot_index`) or `lifecycle_transition_unavailable`. Marking again with the same profile changes nothing; a different profile would be `lifecycle_managed_tenant`.
+    - `parse` validates the list: 32-hex tenants, at most one mark per tenant.
+    - `update_guarded` carries the current marks forward (`keep_writer_profiles`): the current marks come first, and a change can only add new ones. `reimport` copies them.
+    - `apply` refuses, through `keep_managed_tenants`, every legacy edit of a marked tenant that is not a restriction: 409 `lifecycle_managed_tenant`, nothing written.
+    - `read_published` returns `Ok(None)` when no control state was ever published, and `Objects::read` now goes through it.
+  - `tenant_provisioning.rs`:
+    - `establish_authority` creates the authority with the tenant's mark (`create_profiled`).
+    - An existing record whose profile differs is refused `authority_identity_mismatch` and never rewritten.
+  - `tenant_provisioning/admin.rs`: `refuse_managed_tenant(service, tenant)`. On a server with tenant deployments configured, it reads the published control state and refuses a marked tenant before any effect. With no control state published, behaviour is unchanged.
+  - `tenants.rs`: the `DELETE /v1/admin/tenants/{id}` handler calls `refuse_managed_tenant` before it touches the admin directory.
+- **The twin, for CR-S4-1's K2 (decision 26, Q1).**
+  - Name and shape: `Snapshot.writer_profiles`, serialized as `"writer_profiles": [{"tenant": "<32 hex>", "profile": "disposable-v1"}]` and omitted while empty. Readers use `Snapshot::writer_profile(tenant) -> Option<WriterProfile>`.
+  - It is permanent: every published write keeps it (`keep_writer_profiles`), and `parse` refuses a malformed or duplicated mark.
+  - Its only writer is `mark_writer_profile`. It has no production caller yet (`cfg_attr(not(test), allow(dead_code))`), because DD-009 creation is not reachable. The managed create must call it in the same `update` closure as its `reserve`, so that the reservation and the mark are one compare-and-swap.
+- **Contracts and docs.**
+  - `src/openapi.json`: the DELETE route's 409 description adds `lifecycle_managed_tenant`, and its 503 adds `control_state_unavailable` or `control_state_invalid`.
+  - `tests/graph_surface_parity.rs`: one `APPROVED_OPENAPI_EDITS` entry (REG-008).
+  - `tests/admin_tools.test.cjs`: `lifecycle_managed_tenant` goes into `NOT_FROM_PANEL_ROUTES`, because only `Objects::apply` (the CLI) and the admin DELETE raise it, never a deployment panel route. No `src/dashboard` source changed.
+  - `docs/HA-ACA.md`:
+    - The manual and automatic failover paragraphs now say which path emits `failover_profile_unavailable` (the classification read failed; the tick holds it even when the switch is off) and which emits `failover_authority_unavailable` (a later read or the transfer write failed after classification).
+    - A new control-state paragraph covers `lifecycle_managed_tenant`.
+  - `docs/SECURITY.md`: the DELETE bullet now covers the refusal.
+- **Red.**
+  - The scaffold had the field and an unchecked `mark_writer_profile`: no keep, no refusal, no profile handed to the authority.
+  - Result: 1 passed, 5 failed (`d17-l5-red.txt`).
+    - `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile`: the same mark was appended twice (`left: [mark, mark]`).
+    - `dd009_a_writer_profile_mark_is_permanent`: an update dropped the mark (`left: None`).
+    - `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits`: a non-restricting edit was accepted (`refused`).
+    - `epic_004::dd009_authority_takes_the_tenant_writer_profile`: the authority was created without the profile (`left: None`).
+    - `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect`: the deletion went ahead, `(200, None)` against `(409, Some("lifecycle_managed_tenant"))`.
+  - The legacy pin `dd009_admin_delete_without_a_published_control_state_is_unchanged` passed.
+- **Green.** 6 passed (`d17-l5-green.txt`). After the M1 row was added, the selector below passed 245/245 (`d17-l5-green2.txt`).
+- **Mutants.** Selector: `cargo test --locked --features server --lib -j 6 --no-fail-fast -- server::control_state server::tenant_provisioning::tests::epic_004 server::tenant_provisioning::admin::tests server::tenants` (245 tests). Scripts: `mutations-d17-l5.ps1` (the first run) and `mutations-d17-l5b.ps1` (the rerun).
+  - In the first run, M11-M13 failed with "IO failure on output stream: no space on device" on the shared Q: drive, so they are not results. The batch was stopped during M14 and rerun from a target directory on C:.
+  - M8 did not compile, because its set lost its only use. M8b makes the same change in a form that compiles.
+
+  | Mutant | Change | Result |
+  |---|---|---|
+  | M1 | `mark_writer_profile` ignores the slot's kind | Survived the first run. It was a test gap, not an equivalent: `retire_route` leaves its tenant unrouted with the Retire slot still held. A new row, "a retire that removed the route", kills it: `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile` panics with "a retire that removed the route: marked". |
+  | M2 | ignores `cancellation_requested` | killed: `dd009_only_an_uncancelled_unrouted_create_marks_a_writer_profile` |
+  | M3 | ignores the route (a routed tenant can be marked) | killed: the same test |
+  | M4 | finds the slot by tenant only (any holder can mark) | killed: the same test |
+  | M5 | marking again appends a second mark | killed: the same test |
+  | M6 | a different profile is accepted (`Ok`) instead of `lifecycle_managed_tenant` | survived: equivalent. `WriterProfile` has one value, so no tenant can be marked with a different one. |
+  | M7 | `parse` accepts a non-hex tenant | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M8b | `parse` accepts two marks for one tenant (`insert(..) \|\| true`) | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M9 | `parse` skips `valid_writer_profiles` | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M10 | `update_guarded` does not keep the current marks | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M11 | `keep_writer_profiles` drops the marks a change adds | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits`, `dd009_a_writer_profile_mark_is_permanent`, `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect`, `epic_004::dd009_authority_takes_the_tenant_writer_profile` |
+  | M12 | `reimport` drops the marks | killed: `dd009_a_writer_profile_mark_is_permanent` |
+  | M13 | `apply` skips `keep_managed_tenants` | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits` |
+  | M14 | `keep_managed_tenants` ignores a route change | killed: the same test |
+  | M15 | `keep_managed_tenants` ignores a lifecycle change | survived: equivalent. No `apply` edit changes the lifecycle. Revoke, Suspend and Directory never write it (`with_revoked`, `with_suspended`, `with_directory`), and Reimport copies it unchanged (`next.lifecycle = self.lifecycle.clone()` in `reimport`). Only the lifecycle transitions write it, and `apply` calls none of them. The clause stays, like the same clause in `keep_reservations`. |
+  | M16 | `keep_managed_tenants` ignores a non-restricting credential or tenant edit | killed: `dd009_a_managed_tenant_takes_only_restrictions_from_control_edits` |
+  | M17 | checks managed tenants before reservations, which changes which code wins | killed: the same test |
+  | M18 | `refuse_managed` admits a marked tenant | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | M19 | `read_published` treats an absent control state as invalid | killed: `poller_fails_closed_without_a_snapshot_and_after_s_ctl`, `admin::tests::dd009_admin_delete_without_a_published_control_state_is_unchanged` |
+  | E1 | `establish_authority` creates the authority without the profile | killed: `epic_004::dd009_authority_takes_the_tenant_writer_profile` |
+  | E2 | `establish_authority` does not compare an existing record's profile | killed: the same test |
+  | E3 | `establish_authority` ignores the control state's mark | killed: the same test |
+  | D1 | the DELETE handler skips `refuse_managed_tenant` | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | D2 | `refuse_managed_tenant` refuses when no control state is published | killed: `admin::tests::dd009_admin_delete_without_a_published_control_state_is_unchanged` |
+  | D3 | `refuse_managed_tenant` treats a read error as no control state (fails open) | killed: `admin::tests::dd009_admin_delete_refuses_a_managed_tenant_before_any_effect` |
+  | N1 | `tests/admin_tools.test.cjs` without the `lifecycle_managed_tenant` exemption | killed: the DEPLOY_HINTS completeness assertion lists `['lifecycle_managed_tenant']` (`d17-l5-n1.txt`) |
+  | O1 | `src/openapi.json` without the DELETE 409/503 edit | killed: `reg008_served_openapi_matches_baseline_except_approved_additions` (6 passed, 1 failed; `d17-l5-o1.txt`) |
+
+- **Contract checks.**
+  - `node --test tests/admin_tools.test.cjs` passed.
+  - `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity` passed 7/7.
+  - The site checks on a scratch build passed: `site_links`, `release_docs`, `agent_docs`, `content_budget` and `api_route_inventory`.
+- **Validation.** At the merge head `827d4d13` (this commit's parent: L5 `20c37eff`, HA `354a7bb4` and ha-docs `d9632aa0`):
+  - `cargo fmt --check` passed.
+  - `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3130 passed, 0 failed, 10 ignored.
+  - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+  - `node --test tests/admin_tools.test.cjs`, `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed.
+
+### CR-S5-L1: the production slot port
+
+- **Approval.** Decision 17 ruling 5 approved the design above, including `Slot.target: Option<TargetBinding>`. The coordinator then approved two changes (HA-COORD 2026-12-02):
+  - (a) The production constructor is `Deployments::slots()`, not the design's `ControlSlots::connect(&Source)`.
+  - (b) The five step-1 codes get their runbook rows with the decision-23 verbs, the first production caller.
+- **Change.**
+  - `tenant_provisioning/binding.rs` (new): the target-binding record.
+    - `Binding` is schema `vlite.lifecycle-target-binding/1`, with `deny_unknown_fields`: `{schema, tenant, operation_id, request_digest, lifecycle_generation, target, guard_bound}`. It is stored at `{operations prefix}/operations/{operation_id}/binding.json`.
+    - `Operations::bind_target(objects, guards, tenant, operation_id, target)` checks, in order, and writes nothing unless every check passes:
+      1. The published control state is read (`objects.read()`): absent gives `control_state_missing`, a read failure `control_state_unavailable`.
+      2. The tenant's slot must be `Reserved` by `operation_id` (else `lifecycle_not_reserved`) and uncancelled (else `lifecycle_cancellation_requested`).
+      3. `target.lifecycle_generation` must equal the slot's generation (else `lifecycle_target_mismatch`).
+      4. A recorded binding of the same reservation is returned unchanged, whatever guard version it holds, so a retry after step 1 succeeds. A recorded binding of another target or generation is refused `lifecycle_target_mismatch`.
+      5. The guard must be absent (bound as `None`) or released (bound at its version). A held or write-enabled guard is refused `lifecycle_guard_held`, even this operation's own, because binding comes before step 1.
+      6. The record is written create-only. On a conflict, the record that won is read back. If it binds the same reservation, it is returned with its own guard version; otherwise the call is refused `lifecycle_target_mismatch`.
+    - `Operations::binding(operation_id)` reads the record and returns `Ok(None)` when there is none. Any of these is `operation_state_invalid`: a corrupt record, an unknown field, another schema, an invalid field, a target generation that differs from the record's, an empty guard version, or an operation ID other than its path's.
+    - Nothing rewrites or deletes a binding. It stays after the slot is released, as the record of what that reservation bound (decision 17 ruling 5).
+    - `bind_target` has no production caller yet (`cfg_attr(not(test), allow(dead_code))`). The decision-23 `transfer` verb will be the first. `Binding` is re-exported for tests only.
+    - The write-side `!wanted.valid()` refusal (`operation_request_invalid`) is a defensive gate: it never writes a record that `binding` would refuse. It is unreachable today, because every field comes from a parsed control state (lowercase hex IDs and digest, a positive generation) or has just been checked (the target generation).
+  - `failover_lifecycle.rs`:
+    - `Slot.target` is now `Option<TargetBinding>`. `check_slot` requires `Some` of exactly the owner's target, so a holder that bound nothing is refused `lifecycle_target_mismatch`. Another operation is still `lifecycle_slot_foreign`.
+    - The new `ControlSlots<'a>` implements `LifecycleSlots` over the published control state and the holder's binding. It writes nothing:
+      - No control state, no entry for the tenant, or a released slot: `Ok(None)` (no holder).
+      - A reserved slot with no binding: the holder, with `target: None` and `guard_bound: None`.
+      - A binding whose tenant, request digest and generation equal the slot's: `target: Some(binding.target)`, with `guard_bound` from the record.
+      - Any read or parse failure, or a binding that disagrees with its slot: `SlotUnavailable`.
+      - `cancellation_requested` is the slot's own.
+  - `tenant_provisioning/admin.rs`: `Deployments::slots() -> ControlSlots<'_>` borrows the deployment surface's own `Objects` and `Operations`. The port therefore reads exactly the control state and operation records that the surface reserves slots in and binds targets to, with no second name format, and tests can build it on the memory store. `Source::coordination` is Azure-only, so a `connect` constructor could not be tested offline.
+  - Module visibility: `failover::operations::phase_two` and `phase_two::lifecycle` are now `pub(in crate::server)`, so that `admin.rs` can name `ControlSlots`.
+- **Codes.** No new code. The step-1 codes and `bind_target`'s codes become operator-reachable only with the decision-23 verbs, and their runbook rows come with them.
+- **Tests** (`failover_lifecycle_tests.rs`). The tests publish a real control state (`Snapshot::reserve`), then move the tenant's slot to the fixture target's lifecycle generation, 7, by editing the stored JSON. `Snapshot.lifecycle` is private to `control_state`, and `parse` accepts any positive generation.
+  - `dd009_lifecycle_owner_must_be_exact_before_any_effect` gets a new fake-slot row: "no target bound" gives `lifecycle_target_mismatch` and writes nothing.
+  - `dd009_control_slots_report_the_holder_and_the_target_it_bound`:
+    - No control state, another tenant's slot and a released slot report no holder.
+    - An unbound holder is reported with no target; a bound one with its exact target and guard version.
+    - A requested cancellation is reported, and the target is kept.
+    - The binding stays after its slot is released.
+    - The next holder is reported unbound, and the former holder's step 1 is `lifecycle_slot_foreign`.
+  - `dd009_control_slots_refuse_every_doubt_as_unavailable`: 12 rows, each `SlotUnavailable` with step 1 refused `lifecycle_slot_unavailable` and nothing written:
+    - unreadable control state; unreadable binding;
+    - corrupt control state; corrupt binding;
+    - a binding with an unknown field, another schema, another operation, another tenant, another request, another generation, a target of another generation, or an empty guard version.
+  - `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, end to end over `Deployments::slots()`:
+    - An unbound holder's step 1 is refused and writes nothing.
+    - Once bound, step 1 holds the guard. A retry of the binding returns the recorded one, and a binding of another target is refused and writes nothing.
+    - Steps 2-6 run to T.
+    - A cancellation requested after T refuses the suffix, the receipt still settles, and T runs once.
+  - `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard`: 12 rows, each with its code and nothing written:
+    - no control state; no slot; another holder; a released slot; cancellation requested; another lifecycle generation;
+    - a guard that another operation holds or write-enabled, and a guard this operation holds;
+    - unreadable control state, binding record or guard.
+  - `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins`:
+    - A guard another operation released is bound at its version: a retry returns it, the port reports it, and step 1 holds over exactly it.
+    - A racing binder that lands first (store hook before this call's create) decides. This call returns the racer's record of the same reservation, with the racer's guard version, and refuses one of another target, which stays.
+- **Red.**
+  - Scaffold A: `Slot.target` is an `Option` but `check_slot` lets `None` pass; `ControlSlots::slot` returns `Ok(None)` (no production holder, as before); `bind_target` refuses `lifecycle_not_reserved` and `binding` returns `Ok(None)` (no binding can exist). Result: 206 passed, 6 failed (`d17-l1-red.txt`):
+    - `dd009_lifecycle_owner_must_be_exact_before_any_effect`: "no target bound: got None, want lifecycle_target_mismatch" and "no target bound: step 1 wrote".
+    - `dd009_control_slots_report_the_holder_and_the_target_it_bound`: the port read `Ok(None)` for a reserved slot.
+    - `dd009_control_slots_refuse_every_doubt_as_unavailable`: the setup could not bind (`lifecycle_not_reserved`).
+    - `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`: an unbound holder's step 1 got `lifecycle_slot_not_held` (the port saw no holder), not `lifecycle_target_mismatch`.
+    - `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard`: 9 of 12 rows got `lifecycle_not_reserved`. The three rows that expect it are pins.
+    - `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins`: the first binding was refused `lifecycle_not_reserved`.
+  - Scaffold B: the real `binding.rs` with scaffold A's port, which shows the port tests fail on the port itself. Result: 207 passed, 5 failed (`d17-l1-red-port.txt`). The binding test now passes. The other five fail:
+    - the owner test, the report test and the end-to-end test fail as with scaffold A;
+    - in the refusal test, all 12 rows got "step 1 got `lifecycle_slot_not_held`, the port read `Ok(None)`";
+    - the guard-version test found no holder in the port.
+- **Green.** 212 passed, 0 failed (`d17-l1-green.txt`).
+- **Mutants** (`mutations-d17-l1.ps1`, the default selector, 212 tests). 21 of 22 were killed; LBE survived and is equivalent. Each mutant restored its file to the pre-batch hash (`failover_lifecycle.rs` `79B2F2E7…`, `binding.rs` `EEB67D3B…`).
+
+  | Mutant | Change | Result |
+  |---|---|---|
+  | LM1 | the port accepts a binding of another tenant (drops `binding.tenant == tenant`) | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LM2 | the port accepts a binding of another request (drops the request-digest equality) | killed: the same test |
+  | LM3 | the port accepts a binding of another generation (drops the generation equality) | killed: the same test |
+  | LM4 | a control-state read error reads as no holder (`unwrap_or(None)`) | killed: the same test |
+  | LM5 | a binding read error reads as an unbound holder (`unwrap_or(None)`) | killed: the same test |
+  | LM6 | the port reports every holder uncancelled | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_control_slots_report_the_holder_and_the_target_it_bound` |
+  | LM7 | a binding that disagrees with its slot reads as an unbound holder (`(None, None)`) | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LM8 | the port drops the recorded guard version | killed: `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins` |
+  | LM9 | an unbound holder is `SlotUnavailable` instead of reported | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_control_slots_report_the_holder_and_the_target_it_bound` |
+  | LC1 | `check_slot` lets a holder that bound nothing pass (`is_some_and`) | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_lifecycle_owner_must_be_exact_before_any_effect` |
+  | LB1 | `bind_target` lets another holder bind | killed: `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB2 | `bind_target` ignores a requested cancellation | killed: the same test |
+  | LB3 | `bind_target` accepts a target of another lifecycle generation | killed: the same test |
+  | LB4 | `binding` accepts a record whose target generation differs from its own | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LB5 | `bind_target` binds over a held or write-enabled guard | killed: `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB6 | `recorded_or_mismatch` compares the whole record, guard version included | killed: `dd009_a_binding_records_its_guard_version_and_the_first_writer_wins` (the racer's record carries its own guard version) |
+  | LB7 | `bind_target` returns its own record after losing the create race | killed: the same test |
+  | LB8 | `bind_target` skips the recorded-binding read, so a retry after step 1 meets its own held guard | killed: `dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `dd009_only_an_uncancelled_holder_binds_a_target_before_any_guard` |
+  | LB9 | `binding` accepts a record of another operation | killed: `dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | LB10 | `binding` accepts an empty guard version | killed: the same test |
+  | LB11 | `binding` accepts another schema | killed: the same test |
+  | LBE | `bind_target` drops the write-side `!wanted.valid()` gate | survived: equivalent. `objects.read()` parses the control state and refuses any lifecycle entry that fails `valid_lifecycle` (`control_state.rs:791`). The slot is found by `tenant`, so `wanted.tenant` is the entry's 32-hex tenant (`:1089`) and its generation is positive (`:1090`). `operation_id` equals the holder, which is 32 hex (`:1110`), and the request digest is 64 hex (`:1111`). Both checks are lowercase-only (`hex_id`, `is_hex`). The target's generation was compared just before the gate, and `wanted` has no guard version yet. So no input reaches the gate. It stays as the write-side mirror of `binding`'s read-side check. |
+
+- **Validation.** At this commit (its parent is `dcfc57b1`):
+  - `cargo fmt --check` passed.
+  - `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3135 passed, 0 failed, 10 ignored (`d17-l1-fulllib.txt`).
+  - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+  - `cargo test --locked --features server,mcp --test graph_surface_parity`: 7 passed.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean (`d17-l1-clippy.txt`).
+  - `node --test tests/admin_tools.test.cjs`, `tests/admin_route_coverage.py`, `tests/api_reference.py` (952 items) and `tests/openapi_contract.py` passed. L1 adds no route, code or public item.
+
 ## Decision 23 design note: a production managed transfer and the seeded-install bootstrap
 
-- **Status.** This is a design for coordinator decision 23, written under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval."). Nothing in it is implemented, and no gate changes until the coordinator decides. Line numbers are at `a76efb14` unless a citation says otherwise.
+- **Status.** This is the design for coordinator decision 23, written under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval."). The coordinator approved it (HA-COORD 2026-12-02, rulings (a)-(f)); the design PRD records the decision ("Decision 23", `mahpate-ha-docs` `2519cc54`). The note below stays as written at `32b5a959`. Implementation lands in later slices of this file, each with its own red-first evidence; no gate changes. Line numbers are at `a76efb14` unless a citation says otherwise.
+- **Conditions the ruling added.**
+  - Landing condition (b): the managed step-4 path never reaches HA in a batch without CR-S5-S2a (`writer_profile_mismatch`, both directions). This slice's suite includes a test that a legacy writer refuses a marked record. While S2a is not on HA, that code stays on this branch.
+  - The 23(a) addendum: for the transfer-kind slice, `tests/admin_tools.test.cjs` gets an explicit, named exemption, `CLI_ONLY_KINDS = {"transfer"}`, citing decision 23(a), with no `src/dashboard` edit and no recapture. The parity check still fails for any other unlisted kind, and fails if "transfer" is in both `DEPLOY_KINDS` and `CLI_ONLY_KINDS`. Before HA delivery, a separate final UI task (scheduled by the coordinator, not this slice) adds a plain label, removes the exemption and does a real tour recapture. No new rendered phase. Decision 28 (HA-COORD 2026-12-02, recorded in docs `02d7f14f`) amended "no new `TerminalOutcome`": `TerminalOutcome::Transferred { transfer_receipt }` is the one new outcome, for the headless transfer only, and it renders as the existing phase `succeeded`.
+  - 23(e): slice E's red-first tests cover two concurrent resumers, a paused old attempt's late effect refused at the resource, an unresolved Reconciling refused, and T never re-run.
 - **Inputs.**
   - The coordinator's request (HA-COORD 2026-12-02).
   - The frozen identity and ordering contract (design PRD).
@@ -1576,3 +1771,56 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 3. **23(c): the bootstrap.** Adopt B1: seed first, then seed-publish creates the record and publishes the E=1 head, then a bootstrap transfer. Amend 20(a) and 20(h) as 23.3 says. The headless transfer seals and releases at T.
 4. **23(d): never-activated targets.** Use the domain-separated `route_receipt_digest` for targets that were never activated.
 5. **23(e): resuming after T.** Before slice E, choose between a narrow resume after T, gated on the sealed receipt (recommended), and one long-running invocation.
+
+## Decision 23 implementation
+
+- **Basis.** The approved rulings (a)-(f) of decision 23, the 23(a) addendum and decision 28 (all HA-COORD 2026-12-02, under the user's delegation). Each slice is test-first with a behavioural red, then mutants (`mutate2.ps1` in a side worktree, `Q:\...\VLite\s5-mutants`, detached at the slice's commit, target `C:\cargo-target\s5-mutants`, `-j 4`), then the full lib and clippy 1.100. The decision extends this file's write scope to the files each slice names.
+- **Landing condition (b).** CR-S5-S2a is on HA since the `63197e0f` merge (`eb159738`), in both directions: `writer_authority::tests::legacy_writer_refuses_a_disposable_profile_record_before_any_effect` and `writer_authority::disposable::tests::flow::refusals_of_the_observation_register_nothing_and_write_nothing` (its `writer_profile_mismatch` row). The managed step 4 (slice 2) is validated with both.
+
+### Slice 1 (23(a)): the `transfer` operation kind (`220ac92d`)
+
+- **Change.**
+  - `control_state.rs`: `OperationKind::Transfer` (`"transfer"`). `reserve` admits a transfer whether or not the tenant is routed: the bootstrap transfer moves a tenant that was never activated, a later one a routed tenant. Every other kind keeps its rule (`create` needs an unrouted tenant, the rest a routed one), and every other refusal applies to a transfer unchanged: a held slot, the operation's own released slot and a withdrawal.
+  - `tenant_provisioning.rs`: `Payload::Transfer { tenant_id, target, acknowledgement }`, where `target` is a `TargetBinding` and `acknowledgement` is `TransferAcknowledgement { report_id, expected_epoch, expected_revision }`. The request, the target and the acknowledgement refuse unknown fields. It references no content. `validate` checks the target's form, a 64-hex report ID, a nonzero epoch and a 32-hex revision, before anything is persisted.
+  - `failover.rs`: `TargetBinding::valid`, the target's form. Target, installation and scope IDs are 1-128 of `[A-Za-z0-9._-]`. The app and environment are ARM IDs: graphic ASCII, at most 1024 bytes, starting `/subscriptions/`. The lineage is 16 lowercase hex. The authority store ID is graphic ASCII, at most 512 bytes. The prefix follows `failover_operations::valid_prefix` (now `pub(super)`). The route receipt digest is 64 lowercase hex, and the lifecycle generation is above 0.
+  - The served OpenAPI: the `TenantDeploymentOperation.kind` enum gains `transfer`, because the list and status routes can return a transfer. This is the one REG-008 edit the ruling approved. It is recorded in `APPROVED_OPENAPI_ADDITION_EDITS` (`tests/graph_surface_parity.rs`), not `APPROVED_OPENAPI_EDITS`: the schema is itself an approved addition, absent from the baseline capture, and the parity test applies reviewed edits of additions from that list.
+  - The 23(a) addendum, option (A): `tests/admin_tools.test.cjs` names the exemption `CLI_ONLY_KINDS = new Set(["transfer"])`. The kind parity now compares the panel's labels plus `CLI_ONLY_KINDS` with the Rust variants, and fails if a kind is in both. There is no `src/dashboard` edit and no recapture.
+  - No HTTPS route accepts a transfer (A3 is deferred), and no verb creates one yet: `transfer-report`, `transfer` and `work` land in a later slice.
+- **Tests.**
+  - `control_state::tests::dd009_a_transfer_reserves_a_routed_or_unrouted_tenant`: a routed and an unrouted tenant both reserve, and the slot records the route found. A held slot (the transfer's own included), the operation's own released slot and a withdrawal refuse and change nothing. The other kinds keep their routing rule.
+  - `control_state::tests::dd009_the_served_operation_kinds_are_exactly_the_kinds`: the served enum names exactly the kinds, in declaration order. An exhaustive `match` makes a new kind fail to compile until it is named.
+  - `tenant_provisioning::tests::dd009_a_transfer_request_is_strict`: 24 invalid rows (the tenant, every target field and every acknowledgement field, including charset, case, length and traversal), plus unknown fields at all three levels. An empty prefix is valid.
+  - `tenant_provisioning::admin::tests::dd009_no_https_route_accepts_a_transfer`: a pin. Each of the four submit routes refuses a valid transfer request with `operation_request_invalid`, and nothing is persisted.
+  - `tests/admin_tools.test.cjs`: the kind parity with `CLI_ONLY_KINDS`.
+- **Red** (`d23-kind-red.txt`, `d23-kind-red-node.txt`). The scaffold had the variant and the payload but the old `reserve` rule, no target-form check and the old OpenAPI enum.
+  - `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant`: `refused lifecycle_transition_unavailable` (the old rule refused an unrouted transfer).
+  - `dd009_a_transfer_request_is_strict`: `target id: valid` (a request with an empty target ID validated).
+  - `dd009_the_served_operation_kinds_are_exactly_the_kinds`: `left: ["create","set_readers","migrate","retire"]`, `right: [..., "transfer"]`.
+  - The pin passed, as it should. Node: `fail 1` (the Rust kinds named `transfer`, the panel's labels did not).
+- **Green.** 5 passed, 0 failed (the four tests and the neighbouring `lifecycle_tests::dd009_a_transfer_receipt_is_not_lifecycle_success`). Node `pass 1`. `graph_surface_parity` 7/7.
+- **Mutants.** 31, all killed. The batch ran at `220ac92d` with `-- server::control_state server::tenant_provisioning`; N1-N3 ran `node --test tests/admin_tools.test.cjs` (`mutate-node.ps1`); O1-O2 ran the lib contract test and `cargo test --features server,mcp --test graph_surface_parity` (`mutate-openapi.ps1`). Every file was restored byte-exact (SHA-256 checked), including `src/dashboard/tenant-deployments.js` after N2.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | K1 | `reserve` treats a transfer like `create` (unrouted only) | `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` |
+  | K2 | `reserve` applies the old rule to a transfer (routed only) | the same |
+  | K3 | `reserve` skips the routing rule for every kind | the same, and `reservation_serializes_operations_per_tenant` |
+  | K4 | a held slot does not refuse a transfer | `dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` |
+  | K5 | the operation's own released slot does not refuse a transfer | the same |
+  | K6 | a withdrawn transfer reserves | the same |
+  | V1-V4 | `validate` skips the target form, the report ID, the epoch or the revision (one each) | `dd009_a_transfer_request_is_strict` |
+  | T1-T10 | `TargetBinding::valid` drops one clause each: target ID, app, environment, installation, scope, lineage, store, prefix, receipt digest, generation | the same |
+  | T11 | an ARM ID need not start `/subscriptions/` | the same |
+  | T12 | a token admits any non-control byte (a space) | the same |
+  | T13 | a token may be empty | the same |
+  | T14 | an ID may be 129 bytes | the same |
+  | T15 | an ID admits any graphic byte | the same |
+  | T16 | hex admits uppercase | the same |
+  | N1 | `CLI_ONLY_KINDS` empty | node: the kind parity (`deepEqual`) |
+  | N2 | `transfer` also labelled in `DEPLOY_KINDS` | node: "transfer is labelled in DEPLOY_KINDS and listed in CLI_ONLY_KINDS" |
+  | N3 | an unlisted Rust kind (`Rebalance`) | node: the kind parity |
+  | O1 | the served enum without `transfer` | `dd009_the_served_operation_kinds_are_exactly_the_kinds`, and parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
+  | O2 | the approved parity edit dropped | parity `reg008_served_openapi_matches_baseline_except_approved_additions` |
+
+- **Validation at `220ac92d`.** Full lib (`cargo test --locked --features server --lib -j 6 --no-fail-fast`): 3190 passed, 0 failed, 10 ignored (`d23-kind-fulllib.txt`). Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`d23-kind-clippy.txt`). `cargo fmt --check`: clean. `tests/openapi_contract.py` (6 tests), `tests/api_reference.py` (952 items), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass, with no `src/dashboard` or `site` change.
+- **Noted, not changed.** The served OpenAPI's operation phase enum lacks `retired`, which the routes can return today. That predates this slice; it is reported to the coordinator.

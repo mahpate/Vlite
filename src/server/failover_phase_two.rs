@@ -1037,7 +1037,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
 }
 
 #[path = "failover_lifecycle.rs"]
-mod lifecycle;
+pub(in crate::server) mod lifecycle;
 
 #[cfg(test)]
 #[path = "failover_phase_two_tests.rs"]

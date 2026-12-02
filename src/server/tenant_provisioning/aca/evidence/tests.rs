@@ -1,6 +1,33 @@
 use super::*;
 use crate::server::tenant_provisioning::archive_target;
 
+pub(in crate::server::tenant_provisioning) fn assert_dd009_binding_dispatch(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    attempt: &str,
+    managed: bool,
+) {
+    let baseline = reader_inputs::with_legacy_classifier(|| {
+        Binding::for_reader(ops, objects, intent, attempt).unwrap()
+    });
+    reader_inputs::RESOLVE_CALLS.set(0);
+    let actual = Binding::for_reader(ops, objects, intent, attempt);
+    if managed {
+        let error = actual.unwrap_err();
+        assert_eq!(error.code, "reader_enrollment_unproven");
+        assert_eq!(
+            error.message,
+            "the strict enrollment verifier is not available"
+        );
+        assert_eq!(reader_inputs::RESOLVE_CALLS.get(), 0);
+    } else {
+        assert_eq!(actual.unwrap(), baseline);
+        assert_eq!(reader_inputs::RESOLVE_CALLS.get(), 1);
+    }
+    assert_eq!(ops.journal(&intent.operation_id).unwrap().attempt, None);
+}
+
 pub(in crate::server::tenant_provisioning) struct Permissions<F>(pub F);
 impl<F> sealed::Source for Permissions<F> {}
 impl<F: Fn(&Request) -> Result<Read<EffectiveAccess>, ApiError>> EffectivePermissionSource

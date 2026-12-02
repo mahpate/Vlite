@@ -1,15 +1,21 @@
 #Requires -Version 5.1
 <#
 DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
-CLI: -Mode ValidateInputs|Plan|Run -Manifest <external s8-inputs.json>.
-ValidateInputs and Plan make no Azure call; Run refuses.
+CLI: -Mode ValidateInputs|Plan|Run|Image|Postflight -Manifest <external s8-inputs.json>,
+plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight.
+ValidateInputs and Plan make no Azure call. Postflight only reads (one inventory and exact
+GETs through s8-arm-transport.ps1). Run and Image refuse until the coordinator's go.
 
-Schema s8-inputs version 2 follows decision 20:
+Schema s8-inputs version 3 follows decision 20, with decision 25's documents and tools:
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId; a manifest cannot list or widen them.
-- (f) Grants use built-in roles only, with no conditions. The reader writes only its
-  pins container (Storage Blob Data Contributor), and its config must be legacy.
+- (f, decision 26) Grants use built-in roles only, with no conditions. The reader's one write
+  grant is Storage Blob Data Contributor on the coordination container s8-authority, where
+  the product keeps {prefix}reader-pins/; decision 26 Q9 records that it could also write
+  other coordination objects, which fails closed. There is no pins container and no reader
+  input: a disposable-v1 reader is strict enrollment v2, generated in-run from a
+  VerifiedEnrollment (K1/K2), so reader steps stay refused until K1/K2 land.
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
   of the production Dockerfile target, built without build arguments. The plan
   imports that ACR with its phase-1 creation identity.
@@ -21,7 +27,12 @@ Schema s8-inputs version 2 follows decision 20:
 - The help capture must contain the frozen S2 help line and every required flag.
 - Bodies are redacted app and job bodies (secret names only). Admission keeps each in
   the qual environment, on the receipt digest and its own run identity, with no file
-  share, public ingress or VLITE_HA_CONTROL (barriers are S7-only, decision 20b).
+  share, public ingress or VLITE_HA_CONTROL (barriers are S7-only, decision 20b). Its
+  secrets are exactly its role's templates.ps1 generation-1 set (s8-secrets.ps1), projected
+  as files under /run/vlite, never read from env.
+- (decision 25) documents.{gateway-config,backend-trust,control-target,archive-target} are
+  the configuration records projected as secrets, and tools.vliteServer is the local
+  vlite-server, built from candidateSha, that runs gateway-keygen.
 Records map path/sha256, relative to the external manifest directory. Source mappings
 are repository-relative Git paths, hashed from exact Git blobs. Input validation checks
 artifacts, not the truth of an approval or a test report.
@@ -30,22 +41,37 @@ createdAt is offset-bearing, at most one hour old/five minutes ahead; expires is
 derived from it, never from a later Plan call. Each artifact maps id/path/symbol/sha/
 sha256; each test maps selector/artifactIds/expected/passed/ignored/record.
 
-Transport requests are Inventory, GetExact(id), DeleteExact(id), explicitly
-subscription/RG-scoped. Inventory returns complete/resources/groups/assignments/
-routes/safety/sharedReferences. GETs return id/status/settled and, for Present,
-operationId/planSha256/bodySha256/tags. "settled" must represent reconciled
-provider operations, not just HTTP success. Persistence callbacks must append
-and fsync exact ledger records outside the checkout; failure blocks dispatch.
+Transport requests are Inventory, GetExact(id), CreateExact(id) and DeleteExact(id), explicitly
+subscription/RG-scoped; s8-arm-transport.ps1 maps them to ARM. Inventory returns complete/
+resources/groups/assignments/routes/safety/sharedReferences. GETs return id/status/settled and,
+for Present, operationId/planSha256/bodySha256/tags. "settled" must represent reconciled
+provider operations, not just HTTP success. Persistence callbacks (New-VLiteS8LedgerWriter)
+append and fsync exact ledger records outside the checkout; failure blocks dispatch.
+Read-VLiteS8Ledger rebuilds the latest record of each operation.
+Creates (slice D2, Invoke-VLiteS8Provision): phase 2 imports the phase-1 ACR by its receipt
+identity, then creates the identities, storage account, containers and grants in plan order.
+Each body is derived from the plan alone (Get-VLiteS8DesiredBody); a grant binds the principal
+its identity's readback recorded. Planned (after an exact-absence GET) and Dispatched are
+flushed before the PUT; a failed or unconfirmed create is Unknown and is never replayed.
+Apps and the driver job (slice D3, Invoke-VLiteS8ProvisionApps) follow once every D2 operation
+is Confirmed. Each body is the admitted redacted body plus the run tags and the run ACR pulled
+with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
+(s8-secrets.ps1) from this process's keygen material, so app creation never resumes in another
+process. The reader app refuses until K1b and K2b (decision 26).
 Cleanup preconditions are trusted controller observations bound to planSha256
 and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('ValidateInputs', 'Plan', 'Run')][string]$Mode = 'ValidateInputs',
-    [Alias('Manifest')][string]$InputManifest
+    [ValidateSet('ValidateInputs', 'Plan', 'Run', 'Image', 'Postflight')][string]$Mode = 'ValidateInputs',
+    [Alias('Manifest')][string]$InputManifest,
+    [Alias('Ledger')][string]$LedgerFile,
+    [Alias('Baseline')][string]$BaselineFile
 )
 
 . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1')
+. (Join-Path $PSScriptRoot 's8-arm-transport.ps1')
+. (Join-Path $PSScriptRoot 's8-secrets.ps1')
 $script:VLiteS8Subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
 $script:VLiteS8Group = 'vlite-ha-test-20261126'
 $script:VLiteS8Root = "/subscriptions/$script:VLiteS8Subscription/resourceGroups/$script:VLiteS8Group"
@@ -74,7 +100,8 @@ $script:VLiteS8Flags = @('--serve-mode', '--gateway-trust-file', '--authority-ta
 $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'candidateSha', 'harnessSha', 'image', 'collector',
-    'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'limits', 'retention', 'approvals')
+    'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
+    'limits', 'retention', 'approvals')
 $script:VLiteS8RequiredArtifacts = @{
     S1 = @('property', 'interleavings')
     S2 = @('preparedImage', 'privateRoot', 'bootstrapReceipt', 'cli', 'witnessLog')
@@ -86,13 +113,17 @@ $script:VLiteS8RequiredArtifacts = @{
 }
 $script:VLiteS8AppRoles = @('w0', 'w1', 'rd', 'gw')
 $script:VLiteS8IdentityRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
-$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-pins', 's8-control', 's8-reader-control')
+$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control', 's8-reader-control')
 $script:VLiteS8BuiltInRoles = @{
     'AcrPull' = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
     'Storage Blob Data Contributor' = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
     'Storage Blob Data Reader' = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 }
 # Decision 20(f) least privilege: built-in role, scope ('registry' or a run container), assignee.
+# s8-authority is the coordination container. Decision 26 Q9: the reader writes it because the
+# product keeps reader pins there (cloud_backup.rs reader-pins/); the target has no pins container.
+# Decisions 23 and 25(b): the driver writes the control state and operations (s8-control), the
+# authority (s8-authority) and, for seed-publish, the archive data (s8-data). It has no ARM right.
 $script:VLiteS8GrantMatrix = @(
     @('AcrPull', 'registry', 'w0'), @('AcrPull', 'registry', 'w1'), @('AcrPull', 'registry', 'rd'),
     @('AcrPull', 'registry', 'gw'), @('AcrPull', 'registry', 'drv'),
@@ -101,8 +132,8 @@ $script:VLiteS8GrantMatrix = @(
     @('Storage Blob Data Contributor', 's8-authority', 'drv'),
     @('Storage Blob Data Reader', 's8-control', 'w0'), @('Storage Blob Data Reader', 's8-control', 'w1'),
     @('Storage Blob Data Reader', 's8-control', 'gw'), @('Storage Blob Data Contributor', 's8-control', 'drv'),
-    @('Storage Blob Data Reader', 's8-data', 'rd'), @('Storage Blob Data Reader', 's8-data', 'drv'),
-    @('Storage Blob Data Reader', 's8-authority', 'rd'), @('Storage Blob Data Contributor', 's8-pins', 'rd'),
+    @('Storage Blob Data Reader', 's8-data', 'rd'), @('Storage Blob Data Contributor', 's8-data', 'drv'),
+    @('Storage Blob Data Contributor', 's8-authority', 'rd'),
     @('Storage Blob Data Reader', 's8-reader-control', 'rd'), @('Storage Blob Data Contributor', 's8-reader-control', 'drv')
 )
 
@@ -400,9 +431,7 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     foreach ($variable in $environment) {
         if ($variable -isnot [Collections.IDictionary] -or $variable.name -isnot [string]) { throw "$label env entries need a name" }
         if ($variable.name -ceq 'VLITE_HA_CONTROL') { throw "$label sets VLITE_HA_CONTROL: barrier hooks are S7-only (decision 20b)" }
-        if ($variable.Contains('secretRef') -and -not $secretNames.Contains([string]$variable.secretRef)) {
-            throw "$label env references an undeclared secret"
-        }
+        if ($variable.Contains('secretRef')) { throw "$label must not read a secret from env (secrets are files under /run/vlite)" }
     }
     $volumes = @()
     if ($template.Contains('volumes')) { $volumes = $template.volumes }
@@ -419,6 +448,7 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
             }
         }
     }
+    Assert-VLiteS8SecretProjection $Role $secretNames $volumes $container $label
     $arguments = @($container.args)
     switch ($Role) {
         'w0' {
@@ -492,8 +522,8 @@ function Test-VLiteS8Inputs {
     }
     try {
         Check-Exact $Inputs $script:VLiteS8InputFields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 2) {
-            throw 'unknown s8-inputs schema/version (version 2 required)'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 3) {
+            throw 'unknown s8-inputs schema/version (version 3 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -515,7 +545,13 @@ function Test-VLiteS8Inputs {
         Test-VLiteS8ImageReceipt (Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt') $Inputs
         Check-Exact $Inputs.collector @('name', 'version', 'path', 'sha256') 'collector'
         Check-Record $Inputs.collector 'collector'
-        Check-Exact $Inputs.configurations @('writer', 'archiveAuthority', 'trustGateway', 'reader', 'lifecycleFault',
+        # Decision 26 (amends 20f): no reader input. A disposable-v1 reader is strict enrollment v2,
+        # generated in-run from a VerifiedEnrollment; legacy configs and v1 targets are refused.
+        if ($Inputs.configurations -is [Collections.IDictionary] -and @($Inputs.configurations.Keys) -ccontains 'reader') {
+            throw ('configurations.reader is retired (decision 26): a disposable-v1 reader is strict enrollment v2, ' +
+                'generated in-run from a VerifiedEnrollment (K1/K2); a legacy config refuses reader_enrollment_required')
+        }
+        Check-Exact $Inputs.configurations @('writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault',
             'capacity', 'budget', 'localImageHelp') 'configurations'
         foreach ($name in @($Inputs.configurations.Keys)) { Check-Record $Inputs.configurations[$name] "configurations.$name" }
         # G2: the S2 flags and their frozen help line, from the image's own help output.
@@ -532,12 +568,6 @@ function Test-VLiteS8Inputs {
                 -not [regex]::IsMatch($help, '(?<![A-Za-z0-9-])' + [regex]::Escape($flag) + '(?![A-Za-z0-9-])')) {
                 throw "runtime flag absent from image help: $flag"
             }
-        }
-        # Decision 20(f): the reader uses the legacy profile until CR-S4-1.
-        $reader = Read-VLiteS8RecordJson $InputRoot $Inputs.configurations.reader 'configurations.reader'
-        if ($reader -isnot [Collections.IDictionary]) { throw 'configurations.reader must be a legacy reader-apply JSON object' }
-        if ($reader.Contains('enrollment_target')) {
-            throw 'strict reader enrollment is excluded until CR-S4-1 (decision 20f); the reader config must be legacy'
         }
         # Decision 20(h): the identity that `authority init --writer-profile` records.
         Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'lineage',
@@ -628,8 +658,25 @@ function Test-VLiteS8Inputs {
         Check-Exact $Inputs.bodies @('w0', 'w1', 'rd', 'gw', 'drv') 'bodies'
         $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
             maxReplicas = $Inputs.limits.maxReplicas }
+        $admitted = @{}
         foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
-            Assert-VLiteS8Body $role (Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role") $context
+            $admitted[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
+            Assert-VLiteS8Body $role $admitted[$role] $context
+        }
+        # Decision 25 (D3 rulings 2 and 3): the projected documents and the keygen tool.
+        Check-Exact $Inputs.documents $script:VLiteS8DocumentNames 'documents'
+        $documents = Read-VLiteS8Documents $InputRoot $Inputs
+        foreach ($name in @($documents.Keys)) { Check-Placeholders $documents[$name].json "documents.$name" }
+        Assert-VLiteS8Documents $documents $Inputs.runId
+        if (-not (Test-VLiteS8Int $documents['gateway-config'].json.max_replicas 1 1000) -or
+            [long]$documents['gateway-config'].json.max_replicas -ne [long]$admitted.gw.properties.template.scale.maxReplicas) {
+            throw 'documents.gateway-config max_replicas must equal the bodies.gw scale maximum (templates.ps1)'
+        }
+        Check-Exact $Inputs.tools @('vliteServer', 'vliteServerCandidateSha') 'tools'
+        Check-Exact $Inputs.tools.vliteServer @('path', 'sha256') 'tools.vliteServer'
+        Check-Record $Inputs.tools.vliteServer 'tools.vliteServer'
+        if ($Inputs.tools.vliteServerCandidateSha -cne $Inputs.candidateSha) {
+            throw 'tools.vliteServer must be built from candidateSha (tools.vliteServerCandidateSha)'
         }
         $null = New-VLiteS8Plan $Inputs $InputRoot
         Check-Fields $Inputs.retention @('location', 'durationDays', 'acl', 'reviewer') 'retention'
@@ -659,11 +706,17 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
     foreach ($role in $script:VLiteS8IdentityRoles) {
         $bodies[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
     }
+    # Decision 25: the projected documents and the pinned keygen tool (re-hashed at use).
+    $documents = Read-VLiteS8Documents $InputRoot $Inputs
+    $null = Read-VLiteS8RecordBytes $InputRoot $Inputs.tools.vliteServer 'tools.vliteServer'
+    $tools = @{ vliteServer = @{ path = (Resolve-VLiteS8EvidencePath $InputRoot $Inputs.tools.vliteServer.path)
+        sha256 = $Inputs.tools.vliteServer.sha256 } }
     $planHash = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs)))
     return @{ runId = $Inputs.runId; planSha256 = $planHash; subscriptionId = $script:VLiteS8Subscription
         resourceGroup = $script:VLiteS8Group; location = $script:VLiteS8Location; originals = $Inputs.infrastructure.originals
         managedGroupId = $Inputs.infrastructure.managedGroupId; environmentId = $Inputs.infrastructure.environmentId
-        resources = $resources; grants = $grants; imports = $imports; bodies = $bodies; limits = $Inputs.limits
+        resources = $resources; grants = $grants; imports = $imports; bodies = $bodies; documents = $documents; tools = $tools
+        limits = $Inputs.limits
         image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
         expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
 }
@@ -677,28 +730,74 @@ function ConvertTo-VLiteS8InputTime($Value) {
     return $time
 }
 
+function ConvertTo-VLiteS8JsonString([string]$Text) {
+    # One spelling on both editions: Windows PowerShell 5.1 ConvertTo-Json escapes < > ' &
+    # (\u003c ...) and PowerShell 7 does not, which would change every plan and ledger hash.
+    $escaped = $Text.Replace('\', '\\').Replace('"', '\"')
+    if ($escaped -match '[\x00-\x1f\x7f-\x9f\u2028\u2029]') {
+        $escaped = [regex]::Replace($escaped, '[\x00-\x1f\x7f-\x9f\u2028\u2029]',
+            [Text.RegularExpressions.MatchEvaluator]{ param($match) '\u{0:x4}' -f [int][char]$match.Value })
+    }
+    return '"' + $escaped + '"'
+}
+
 function ConvertTo-VLiteS8Canonical($Value) {
+    # Windows PowerShell 5.1 ConvertTo-Json writes nothing for $null; PowerShell 7 writes null.
+    if ($null -eq $Value) { return 'null' }
     if ($Value -is [Collections.IDictionary]) {
         $keys = [string[]]@($Value.Keys)
         [Array]::Sort($keys, [StringComparer]::Ordinal)
         $pairs = @(foreach ($key in $keys) {
-            ($key | ConvertTo-Json -Compress) + ':' + (ConvertTo-VLiteS8Canonical $Value[$key])
+            (ConvertTo-VLiteS8JsonString $key) + ':' + (ConvertTo-VLiteS8Canonical $Value[$key])
         })
         return '{' + ($pairs -join ',') + '}'
     }
     if ($Value -is [array]) { return '[' + (@(foreach ($item in $Value) { ConvertTo-VLiteS8Canonical $item }) -join ',') + ']' }
+    if ($Value -is [string] -or $Value -is [char]) { return (ConvertTo-VLiteS8JsonString ([string]$Value)) }
     return (ConvertTo-Json -InputObject $Value -Compress -Depth 50)
 }
 
-function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collections.IDictionary]$Request, $Plan, $Intent) {
+function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collections.IDictionary]$Request, $Plan, $Intent, $Injection) {
     if ($Mode -cne 'Transport') { throw "offline $Mode prohibits Azure transport" }
     if ($null -eq $Transport) { throw 'no Azure transport implemented' }
-    if ($Request.action -cnotin @('Inventory', 'GetExact', 'DeleteExact')) { throw 'unsupported/broad transport operation' }
+    if ($Request.action -cnotin @('Inventory', 'GetExact', 'CreateExact', 'DeleteExact')) { throw 'unsupported/broad transport operation' }
     $Request.subscriptionId = $script:VLiteS8Subscription
     $Request.resourceGroup = $script:VLiteS8Group
     if ($Request.action -cne 'Inventory' -and
         ($Request.id -isnot [string] -or -not $Request.id.StartsWith("$script:VLiteS8Root/providers/", [StringComparison]::Ordinal))) {
         throw 'exact resource ID required; group/broad operations refused'
+    }
+    if ($Request.action -ceq 'CreateExact') {
+        if ($null -eq $Plan -or $null -eq $Intent) { throw 'ledger-owned create authorization required' }
+        $entry = Get-VLiteS8OwnedEntry $Plan $Request.id
+        if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($Request.id)) {
+            throw 'the registry is imported from phase 1; phase 2 never creates it'
+        }
+        $app = $entry.type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')
+        if ($app -and $null -eq $Injection) {
+            throw 'app and job creation needs the per-run secret injection (slice D3); refused without it'
+        }
+        if ($Intent.resourceId -cne $Request.id -or $Intent.planSha256 -cne $Plan.planSha256 -or
+            $Intent.runId -cne $Plan.runId -or $Intent.baseline -isnot [bool] -or $Intent.baseline -or
+            $Intent.result -cne 'Dispatched' -or $Intent.cleanupState -cne 'NotStarted') {
+            throw 'create is not a dispatched ledger-owned exact ID'
+        }
+        # The PUT body is derived here from the plan, never taken from the caller. An app's hash
+        # covers its redacted body and harness bindings; its secret values are sent, never hashed.
+        if ($app) {
+            if ($Injection.ledger -isnot [Collections.Generic.List[object]] -or -not $Injection.ledger.Contains($Intent)) {
+                throw 'the injection ledger must hold this dispatched intent'
+            }
+            $bodies = Get-VLiteS8AppBodies $Plan $entry $Injection.ledger $Injection.material
+            $body = $bodies.hashed
+            $sent = $bodies.full
+        } else {
+            $body = Get-VLiteS8DesiredBody $Plan $entry $Intent.principalId
+            $sent = $body
+        }
+        $bodySha256 = Get-VLiteS8BodySha256 $body
+        if ($bodySha256 -cne $Intent.desiredBodySha256) { throw 'create body differs from the ledger desired body' }
+        $Request.body = ConvertTo-VLiteS8Canonical (Add-VLiteS8BodyMarkers $entry.type $sent $Intent.operationId $Plan.planSha256 $bodySha256)
     }
     if ($Request.action -ceq 'DeleteExact') {
         if ($null -eq $Plan -or $null -eq $Intent) { throw 'ledger-owned delete authorization required' }
@@ -712,10 +811,10 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
     & $Transport $Request
 }
 
-function Read-VLiteS8Baseline($Plan, [scriptblock]$Transport) {
+function Assert-VLiteS8Inventory($Plan, $Inventory) {
+    # The decision-20(e) inventory rules, for a live inventory and for a stored baseline alike.
     Assert-VLiteS8Originals $Plan.originals $Plan.managedGroupId
-    $inventory = Invoke-VLiteS8Transport Transport $Transport @{ action = 'Inventory'; environmentId = $Plan.environmentId }
-    if ($inventory -isnot [Collections.IDictionary] -or $inventory.complete -isnot [bool] -or -not $inventory.complete) {
+    if ($Inventory -isnot [Collections.IDictionary] -or $Inventory.complete -isnot [bool] -or -not $Inventory.complete) {
         throw 'incomplete/truncated baseline inventory'
     }
     foreach ($field in 'resources', 'groups', 'assignments', 'routes', 'sharedReferences') {
@@ -753,19 +852,25 @@ function Read-VLiteS8Baseline($Plan, [scriptblock]$Transport) {
                 '/providers/Microsoft.Authorization/roleAssignments/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z')) {
             throw 'malformed/duplicate grant inventory ID/scope'
         }
-        if ($grant.scope -ieq $script:VLiteS8Root -or
-            $grant.scope.StartsWith("$script:VLiteS8Root/", [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'baseline RG/descendant grant present'
+        if ($grant.scope -ine $script:VLiteS8Root -and
+            -not $grant.scope.StartsWith("$script:VLiteS8Root/", [StringComparison]::OrdinalIgnoreCase)) {
+            # Decision 20(e): the inventory lists grants at or under the group; inherited
+            # management-group and subscription grants are out of scope.
+            throw 'inventory grant outside the group (decision 20e lists only grants at or under it)'
         }
-        if ($grant.scope -ine "/subscriptions/$script:VLiteS8Subscription" -and $grant.scope -cne '/') {
-            throw 'foreign/unverified grant scope'
-        }
+        throw 'baseline RG/descendant grant present'
     }
     if ($inventory.routes.Count -ne 0) { throw 'baseline environment HTTP routes present' }
     if ($inventory.sharedReferences.Count -ne 0) { throw 'baseline shared references remain' }
     if ($inventory.safety -isnot [Collections.IDictionary] -or $inventory.safety.Count -eq 0) {
         throw 'baseline safety/config projection missing'
     }
+}
+
+function Read-VLiteS8Baseline($Plan, [scriptblock]$Transport) {
+    Assert-VLiteS8Originals $Plan.originals $Plan.managedGroupId
+    $inventory = Invoke-VLiteS8Transport Transport $Transport @{ action = 'Inventory'; environmentId = $Plan.environmentId }
+    Assert-VLiteS8Inventory $Plan $inventory
     # Detach the snapshot from a stateful fake or caller-owned mutable collections.
     return (ConvertFrom-VLiteS8Json ($inventory | ConvertTo-Json -Depth 50))
 }
@@ -777,9 +882,154 @@ function Get-VLiteS8OwnedEntry($Plan, [string]$Id) {
     return $entries[0]
 }
 
+function Assert-VLiteS8ExternalPath([string]$Path, [string]$Label, [switch]$MustExist) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw "missing required input: $Label" }
+    $full = [IO.Path]::GetFullPath($Path)
+    $repo = $script:VLiteS8Repo.TrimEnd('\', '/')
+    if ($full -ieq $repo -or $full.StartsWith($repo + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Label must be outside the checkout"
+    }
+    $parent = [IO.Path]::GetDirectoryName($full)
+    if ([string]::IsNullOrEmpty($parent) -or -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        throw "$Label directory missing"
+    }
+    $null = Assert-VLiteS8NoLink $parent
+    if (Test-Path -LiteralPath $full) {
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "$Label is not a file" }
+        $null = Assert-VLiteS8NoLink $full
+    } elseif ($MustExist) { throw "missing $Label file" }
+    return $full
+}
+
+# G10 ledger: every transition is one canonical JSON record per line, appended and flushed to disk
+# before the caller acts on it. The latest record of each operation is its state.
+$script:VLiteS8GuidPattern = '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z'
+$script:VLiteS8LedgerFields = @('runId', 'planSha256', 'sequence', 'operationId', 'resourceId', 'resourceType',
+    'parentId', 'exactName', 'baseline', 'tagsExpected', 'principalId', 'clientId', 'roleDefinitionId', 'scope',
+    'conditionSha256', 'requestMethod', 'apiVersion', 'requestId', 'startedAtUtc', 'endedAtUtc',
+    'expectedAbsentObservationHash', 'desiredBodySha256', 'result', 'etag', 'responseStatus', 'evidencePaths',
+    'cleanupState', 'cleanupReceiptHash')
+# Fields an operation keeps from its first record to its last.
+$script:VLiteS8LedgerIdentity = @('sequence', 'resourceId', 'resourceType', 'parentId', 'exactName', 'tagsExpected',
+    'roleDefinitionId', 'scope', 'conditionSha256', 'requestMethod', 'startedAtUtc', 'expectedAbsentObservationHash',
+    'desiredBodySha256')
+# Fields an operation records once (an identity's principal and client at its confirmation, the API
+# version at dispatch) and never changes afterwards: later grants bind to the recorded principal.
+$script:VLiteS8LedgerSetOnce = @('principalId', 'clientId', 'apiVersion')
+
+function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
+    if ($Record -isnot [Collections.IDictionary]) { throw "$Label is not a ledger record object" }
+    foreach ($key in @($Record.Keys)) { if ($key -cnotin $script:VLiteS8LedgerFields) { throw "$Label has unknown field $key" } }
+    foreach ($field in $script:VLiteS8LedgerFields) { if (-not $Record.Contains($field)) { throw "$Label is missing $field" } }
+    if ($Record.runId -isnot [string] -or $Record.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw "$Label runId malformed" }
+    Assert-VLiteS8Hash $Record.planSha256 "$Label planSha256"
+    Assert-VLiteS8Hash $Record.desiredBodySha256 "$Label desiredBodySha256"
+    Assert-VLiteS8Hash $Record.expectedAbsentObservationHash "$Label expectedAbsentObservationHash"
+    if (($Record.sequence -isnot [int] -and $Record.sequence -isnot [long]) -or $Record.sequence -lt 1) {
+        throw "$Label sequence must be a positive integer"
+    }
+    if ($Record.operationId -isnot [string] -or $Record.operationId -cnotmatch '\A[A-Za-z0-9._-]{1,64}\z') {
+        throw "$Label operationId malformed"
+    }
+    if ($Record.resourceId -isnot [string] -or $Record.resourceType -isnot [string]) { throw "$Label resource identity malformed" }
+    if ($Record.baseline -isnot [bool] -or $Record.baseline) { throw "$Label must not be a baseline record" }
+    if ($Record.tagsExpected -isnot [Collections.IDictionary] -or $Record.evidencePaths -isnot [array]) {
+        throw "$Label tagsExpected/evidencePaths malformed"
+    }
+    if ($Record.result -cnotin @('Planned', 'Dispatched', 'Confirmed', 'Unknown', 'Absent')) { throw "$Label result unknown" }
+    if ($Record.cleanupState -cnotin @('NotStarted', 'Dispatched', 'Confirmed', 'Unknown')) { throw "$Label cleanupState unknown" }
+    if ($null -ne $Record.cleanupReceiptHash) { Assert-VLiteS8Hash $Record.cleanupReceiptHash "$Label cleanupReceiptHash" }
+}
+
+function New-VLiteS8LedgerWriter([string]$Path) {
+    $full = Assert-VLiteS8ExternalPath $Path 'ledger'
+    return {
+        param($Entry)
+        Assert-VLiteS8LedgerRecord $Entry 'ledger write'
+        $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $Entry) + "`n")
+        $stream = [IO.FileStream]::new($full, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    }.GetNewClosure()
+}
+
+function Read-VLiteS8Ledger([string]$Path, $Plan) {
+    $full = Assert-VLiteS8ExternalPath $Path 'ledger' -MustExist
+    $bytes = [IO.File]::ReadAllBytes($full)
+    if ($bytes.Length -gt 16MB) { throw 'ledger exceeds 16 MiB' }
+    try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) } catch { throw 'ledger is not UTF-8' }
+    # A crash can tear only the last append, whose action never followed; a person reconciles it.
+    if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { throw 'ledger ends with a torn record; reconcile it by hand' }
+    $first = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $latest = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $order = [Collections.Generic.List[string]]::new()
+    $owners = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $lines = $text.Split([char]10)
+    for ($index = 0; $index -lt $lines.Count - 1; $index++) {
+        $label = "ledger line $($index + 1)"
+        if (-not $lines[$index].StartsWith('{')) { throw "$label is not a JSON object" }
+        try { $record = ConvertFrom-VLiteS8Json $lines[$index] } catch { throw "$label is not valid JSON: $($_.Exception.Message)" }
+        Assert-VLiteS8LedgerRecord $record $label
+        if ($record.runId -cne $Plan.runId -or $record.planSha256 -cne $Plan.planSha256) { throw "$label is bound to another plan" }
+        $null = Get-VLiteS8OwnedEntry $Plan $record.resourceId
+        $operation = $record.operationId
+        if (-not $first.ContainsKey($operation)) {
+            if ($record.result -cne 'Planned' -or $record.cleanupState -cne 'NotStarted' -or
+                $record.sequence -ne $order.Count + 1 -or $owners.ContainsKey($record.resourceId)) {
+                throw "$label does not open a new operation (Planned, next sequence, one operation per resource)"
+            }
+            $first[$operation] = $record
+            $owners[$record.resourceId] = $operation
+            $order.Add($operation)
+        } else {
+            foreach ($field in $script:VLiteS8LedgerIdentity) {
+                if ((ConvertTo-VLiteS8Canonical $record[$field]) -cne (ConvertTo-VLiteS8Canonical $first[$operation][$field])) {
+                    throw "$label changes the operation's $field"
+                }
+            }
+            foreach ($field in $script:VLiteS8LedgerSetOnce) {
+                $recorded = $latest[$operation][$field]
+                if ($null -ne $recorded -and (ConvertTo-VLiteS8Canonical $record[$field]) -cne (ConvertTo-VLiteS8Canonical $recorded)) {
+                    throw "$label changes the operation's $field"
+                }
+            }
+        }
+        $latest[$operation] = $record
+    }
+    $ledger = [Collections.Generic.List[object]]::new()
+    foreach ($operation in $order) { $ledger.Add($latest[$operation]) }
+    return ,$ledger
+}
+
+function Save-VLiteS8Baseline([string]$Path, $Plan, $Baseline) {
+    Assert-VLiteS8Inventory $Plan $Baseline
+    $full = Assert-VLiteS8ExternalPath $Path 'baseline'
+    $document = [ordered]@{ schema = 'vlite.s8-baseline/1'; runId = $Plan.runId; planSha256 = $Plan.planSha256
+        capturedAtUtc = [DateTimeOffset]::UtcNow.ToString('o'); inventory = $Baseline }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $document) + "`n")
+    # A run captures its baseline once, before any create, and never replaces it.
+    $stream = [IO.FileStream]::new($full, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    return (Get-VLiteS8Sha256 $bytes)
+}
+
+function Read-VLiteS8BaselineFile([string]$Path, $Plan) {
+    $full = Assert-VLiteS8ExternalPath $Path 'baseline' -MustExist
+    $document = Read-VLiteS8Json $full
+    if ($document -isnot [Collections.IDictionary]) { throw 'baseline file must be a JSON object' }
+    $keys = [string[]]@($document.Keys)
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    if (($keys -join ',') -cne 'capturedAtUtc,inventory,planSha256,runId,schema') {
+        throw 'baseline file must hold exactly schema, runId, planSha256, capturedAtUtc and inventory'
+    }
+    if ($document.schema -cne 'vlite.s8-baseline/1') { throw 'unknown baseline file schema' }
+    if ($document.runId -cne $Plan.runId -or $document.planSha256 -cne $Plan.planSha256) { throw 'baseline file is bound to another plan' }
+    Assert-VLiteS8Inventory $Plan $document.inventory
+    return $document.inventory
+}
+
 function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledger, [string]$ResourceId,
     [string]$OperationId, [string]$DesiredBodySha256, [scriptblock]$Transport,
-    [scriptblock]$Flush = { param($entry) throw 'durable ledger flush callback required before dispatch' }) {
+    [scriptblock]$Flush = { param($entry) throw 'durable ledger flush callback required before dispatch' }, $PrincipalId) {
     $entry = Get-VLiteS8OwnedEntry $Plan $ResourceId
     Assert-VLiteS8Hash $DesiredBodySha256 'desired body projection'
     if ([string]::IsNullOrWhiteSpace($OperationId) -or
@@ -787,6 +1037,10 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
         throw 'duplicate/missing ledger operation or resource ID'
     }
     $isGrant = $ResourceId -cin @($Plan.grants | ForEach-Object { $_.id })
+    if ($isGrant -and ($PrincipalId -isnot [string] -or $PrincipalId -cnotmatch $script:VLiteS8GuidPattern)) {
+        throw 'grant intent needs the assignee principal bound from its confirmed identity'
+    }
+    if (-not $isGrant -and $null -ne $PrincipalId) { throw 'only a grant intent binds a principal' }
     if ($entry.parentId -cne $script:VLiteS8Root -or $isGrant) {
         $parentId = if ($isGrant) { $entry.scope } else { $entry.parentId -replace '/blobServices/default$', '' }
         if (@($Ledger | Where-Object { $_.resourceId -ceq $parentId -and $_.result -ceq 'Confirmed' }).Count -ne 1) {
@@ -801,7 +1055,7 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
         operationId = $OperationId; resourceId = $ResourceId; resourceType = $entry.type
         parentId = $entry.parentId; exactName = $entry.name; baseline = $false
         tagsExpected = @{}
-        principalId = $entry.principalId; clientId = $entry.clientId; roleDefinitionId = $entry.roleDefinitionId
+        principalId = $(if ($isGrant) { $PrincipalId } else { $entry.principalId }); clientId = $entry.clientId; roleDefinitionId = $entry.roleDefinitionId
         scope = $entry.scope; conditionSha256 = $entry.conditionSha256
         requestMethod = 'PUT'; apiVersion = $null; requestId = $null
         startedAtUtc = [DateTimeOffset]::UtcNow.ToString('o'); endedAtUtc = $null
@@ -813,8 +1067,8 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
     }
     $null = & $Flush $intent
     $Ledger.Add($intent)
-    # No create is dispatched by this core. A future dispatcher must flush Dispatched
-    # before its request, and append each reconciliation/cleanup transition as well.
+    # Invoke-VLiteS8Create flushes Dispatched before its request; reconciliation and cleanup
+    # append their own transitions.
     return $intent
 }
 
@@ -828,15 +1082,32 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
     if ($readback.id -cne $Intent.resourceId) { throw 'foreign readback identity' }
     if ($Intent.cleanupState -cin @('Dispatched', 'Unknown')) { throw 'Unknown/pending delete requires settled operation reconciliation' }
     $next = ConvertFrom-VLiteS8Json ($Intent | ConvertTo-Json -Depth 50)
+    # The phase-1 registry carries its creating plan's hash (Import-VLiteS8Registry).
+    $creationPlan = $Plan.planSha256
+    if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($Intent.resourceId)) {
+        $creationPlan = $Plan.imports[$Intent.resourceId].planSha256
+    }
     if ($readback.status -ceq 'Present') {
         if ($readback.settled -isnot [bool] -or -not $readback.settled -or $readback.operationId -cne $Intent.operationId -or
-            $readback.planSha256 -cne $Plan.planSha256 -or $readback.bodySha256 -cne $Intent.desiredBodySha256) {
+            $readback.planSha256 -cne $creationPlan -or $readback.bodySha256 -cne $Intent.desiredBodySha256) {
             throw 'foreign/conflicting readback identity or body'
         }
         if ($Intent.resourceId -cin @($Plan.resources | ForEach-Object { $_.id })) {
             foreach ($key in $Intent.tagsExpected.Keys) {
                 if ($readback.tags[$key] -cne $Intent.tagsExpected[$key]) { throw 'foreign resource ownership tags' }
             }
+        }
+        if ($Intent.resourceType -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities') {
+            # Principal binding: grants use the principal this readback records, and it never changes.
+            foreach ($field in 'principalId', 'clientId') {
+                if ([string]$readback[$field] -cnotmatch $script:VLiteS8GuidPattern) { throw "identity readback lacks its $field" }
+                if ($null -ne $Intent[$field] -and $Intent[$field] -cne $readback[$field]) { throw "identity $field changed since its ledger record" }
+                $next[$field] = [string]$readback[$field]
+            }
+        } elseif ($Intent.resourceType -ceq 'Microsoft.Authorization/roleAssignments' -and
+            ($readback.principalId -cne $Intent.principalId -or [string]$readback.roleDefinitionId -ine $Intent.roleDefinitionId -or
+                [string]$readback.scope -ine $Intent.scope)) {
+            throw 'foreign/conflicting role assignment principal, role or scope'
         }
         $next.result = 'Confirmed'
     } elseif ($readback.status -ceq 'Absent' -and $readback.settled -is [bool] -and $readback.settled -and
@@ -846,9 +1117,241 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
         # A GET 404 cannot exclude a delayed create. Do not retry create or clean up.
         $next.result = 'Unknown'
     }
+    if ($null -eq $next.endedAtUtc) { $next.endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o') }
     $null = & $Persist $next
-    $Intent.result = $next.result
+    foreach ($key in @($next.Keys)) { $Intent[$key] = $next[$key] }
     return $Intent
+}
+
+# Slice D2: one fixed operation ID per planned create, unique within the run.
+function Get-VLiteS8OperationId($Entry) {
+    switch -CaseSensitive ($Entry.type) {
+        'Microsoft.ManagedIdentity/userAssignedIdentities' { return "create-id-$($Entry.role)" }
+        'Microsoft.Storage/storageAccounts' { return 'create-account' }
+        'Microsoft.Storage/storageAccounts/blobServices/containers' { return 'create-' + $Entry.name.Substring($Entry.name.LastIndexOf('/') + 1) }
+        'Microsoft.Authorization/roleAssignments' { return "grant-$($Entry.name)" }
+        'Microsoft.App/containerApps' { return "create-app-$($Entry.role)" }
+        'Microsoft.App/jobs' { return 'create-job-drv' }
+    }
+    throw "no create operation for $($Entry.type)"
+}
+
+function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
+    # The exact ARM body of a slice-D2 create, without its readback markers. The ledger records
+    # its hash, and the create gate derives it again before the PUT.
+    $isGrant = $Entry.type -ceq 'Microsoft.Authorization/roleAssignments'
+    if ($isGrant -and ($PrincipalId -isnot [string] -or $PrincipalId -cnotmatch $script:VLiteS8GuidPattern)) {
+        throw 'grant body needs the assignee principal bound from its confirmed identity'
+    }
+    if (-not $isGrant -and $null -ne $PrincipalId) { throw 'only a grant body binds a principal' }
+    $tags = [ordered]@{ vliteMeasurement = $Plan.runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Plan.expires }
+    switch -CaseSensitive ($Entry.type) {
+        'Microsoft.ManagedIdentity/userAssignedIdentities' { return [ordered]@{ location = $Plan.location; tags = $tags } }
+        'Microsoft.Storage/storageAccounts' {
+            # The measured account (measure-gateway.ps1:382-385), zone-redundant (protocol section 4).
+            return [ordered]@{ location = $Plan.location; kind = 'StorageV2'; sku = [ordered]@{ name = 'Standard_ZRS' }; tags = $tags
+                properties = [ordered]@{ supportsHttpsTrafficOnly = $true; minimumTlsVersion = 'TLS1_2'
+                    allowBlobPublicAccess = $false; allowSharedKeyAccess = $false } }
+        }
+        'Microsoft.Storage/storageAccounts/blobServices/containers' { return [ordered]@{ properties = [ordered]@{ publicAccess = 'None' } } }
+        'Microsoft.Authorization/roleAssignments' {
+            # principalType skips the directory lookup that a just-created identity may not pass yet.
+            return [ordered]@{ properties = [ordered]@{ roleDefinitionId = $Entry.roleDefinitionId; principalId = $PrincipalId
+                principalType = 'ServicePrincipal' } }
+        }
+    }
+    throw "no slice-D2 body for $($Entry.type): apps and the job are slice D3, and the registry is imported"
+}
+
+function Get-VLiteS8AppBodies($Plan, $Entry, $Ledger, $Material) {
+    # Slice D3: the admitted redacted body plus the harness bindings (run tags; the run ACR, pulled
+    # with the role's own identity). "hashed" keeps secret names only; "full" adds their values.
+    if ($Entry.type -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw 'not an app or the driver job' }
+    $role = $Entry.role
+    if ($role -ceq 'rd') { throw 'the reader app waits for K1b and K2b (decision 26): strict enrollment v2 from generate_dd009' }
+    $identityId = (Get-VLiteS8RunIds $Plan.runId).identities[$role]
+    $identity = @(@($Ledger) | Where-Object {
+        $_.resourceId -ceq $identityId -and $_.result -ceq 'Confirmed' -and $_.cleanupState -ceq 'NotStarted'
+    })
+    if ($identity.Count -ne 1 -or [string]$identity[0].clientId -cnotmatch $script:VLiteS8GuidPattern) {
+        throw "$role identity not ledger-confirmed with its client ID"
+    }
+    $hashed = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Plan.bodies[$role])
+    $tags = @{}
+    if ($hashed.Contains('tags')) { $tags = $hashed.tags }
+    $tags.vliteMeasurement = $Plan.runId
+    $tags.vliteMeasurementOwner = 'ha-harness'
+    $tags.vliteMeasurementExpires = $Plan.expires
+    $hashed.tags = $tags
+    $hashed.properties.configuration.registries = @(@{ server = $Plan.image.loginServer; identity = $identityId })
+    $full = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $hashed)
+    $values = Get-VLiteS8SecretValues $Plan $role $Material $identity[0].clientId
+    foreach ($secret in @($full.properties.configuration.secrets)) { $secret.value = $values[$secret.name] }
+    return @{ hashed = $hashed; full = $full }
+}
+
+function Get-VLiteS8BodySha256($Body) {
+    return (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Body))))
+}
+
+function Add-VLiteS8BodyMarkers([string]$Type, $Body, [string]$OperationId, [string]$PlanSha256, [string]$BodySha256) {
+    # The readback markers Get-VLiteS8ArmMarkers reads: the grant description, container metadata,
+    # or three tags beside the run tags.
+    $marked = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Body)
+    if ($Type -ceq 'Microsoft.Authorization/roleAssignments') {
+        $marked.properties.description = "vlite-s8 operation=$OperationId plan=$PlanSha256 body=$BodySha256"
+    } elseif ($Type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') {
+        $marked.properties.metadata = @{ vliteMeasurementOperation = $OperationId; vliteMeasurementPlan = $PlanSha256
+            vliteMeasurementBody = $BodySha256 }
+    } else {
+        $marked.tags.vliteMeasurementOperation = $OperationId
+        $marked.tags.vliteMeasurementPlan = $PlanSha256
+        $marked.tags.vliteMeasurementBody = $BodySha256
+    }
+    return $marked
+}
+
+function Import-VLiteS8Registry($Plan, [Collections.Generic.List[object]]$Ledger, [scriptblock]$Transport,
+    [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }) {
+    # Phase 2 owns the phase-1 ACR only by its receipt identity: markers, tags and a Succeeded state.
+    $id = $Plan.image.registryId
+    $entry = Get-VLiteS8OwnedEntry $Plan $id
+    $import = $Plan.imports[$id]
+    if ($import -isnot [Collections.IDictionary] -or
+        @($Ledger | Where-Object { $_.resourceId -ieq $id -or $_.operationId -ceq $import.operationId }).Count) {
+        throw 'registry import missing from the plan or already ledgered'
+    }
+    $readback = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $id }
+    if ($readback.id -cne $id -or $readback.status -cne 'Present' -or $readback.settled -isnot [bool] -or -not $readback.settled -or
+        $readback.provisioningState -cne 'Succeeded' -or $readback.operationId -cne $import.operationId -or
+        $readback.planSha256 -cne $import.planSha256 -or $readback.bodySha256 -cne $import.bodySha256) {
+        throw 'the registry is not the phase-1 receipt registry (state or identity markers differ)'
+    }
+    foreach ($key in @($import.tagsExpected.Keys)) {
+        if ($readback.tags[$key] -cne $import.tagsExpected[$key]) { throw 'the registry tags are not the phase-1 receipt tags' }
+    }
+    $record = @{ runId = $Plan.runId; planSha256 = $Plan.planSha256; sequence = $Ledger.Count + 1
+        operationId = $import.operationId; resourceId = $id; resourceType = $entry.type; parentId = $entry.parentId
+        exactName = $entry.name; baseline = $false; tagsExpected = $import.tagsExpected
+        principalId = $null; clientId = $null; roleDefinitionId = $null; scope = $null; conditionSha256 = $null
+        requestMethod = 'IMPORT'; apiVersion = $null; requestId = $null
+        startedAtUtc = [DateTimeOffset]::UtcNow.ToString('o'); endedAtUtc = $null
+        # For an import, the hash of the present observation that admitted it.
+        expectedAbsentObservationHash = (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $readback))))
+        desiredBodySha256 = $import.bodySha256; result = 'Planned'; etag = $null; responseStatus = $null
+        evidencePaths = @(); cleanupState = 'NotStarted'; cleanupReceiptHash = $null }
+    $null = & $Persist $record
+    $Ledger.Add($record)
+    $null = Resolve-VLiteS8Operation $Plan $record $Transport $Persist
+    if ($record.result -cne 'Confirmed') { throw 'registry import not confirmed' }
+    return $record
+}
+
+function Invoke-VLiteS8Create($Plan, [Collections.Generic.List[object]]$Ledger, $Entry, [scriptblock]$Transport,
+    [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }, $Injection) {
+    $principal = $null
+    if ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments') {
+        $identity = @($Ledger | Where-Object {
+            $_.resourceId -ceq $Entry.assigneeId -and $_.result -ceq 'Confirmed' -and $_.cleanupState -ceq 'NotStarted'
+        })
+        if ($identity.Count -ne 1 -or [string]$identity[0].principalId -cnotmatch $script:VLiteS8GuidPattern) {
+            throw 'grant assignee identity not ledger-confirmed with its principal'
+        }
+        $principal = $identity[0].principalId
+    }
+    if ($Entry.type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+        if ($null -eq $Injection) { throw 'app and job creation needs the per-run secret injection (slice D3)' }
+        $body = (Get-VLiteS8AppBodies $Plan $Entry $Injection.ledger $Injection.material).hashed
+    } else {
+        $body = Get-VLiteS8DesiredBody $Plan $Entry $principal
+    }
+    $intent = Add-VLiteS8LedgerIntent $Plan $Ledger $Entry.id (Get-VLiteS8OperationId $Entry) (Get-VLiteS8BodySha256 $body) `
+        $Transport $Persist -PrincipalId $principal
+    $dispatched = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
+    $dispatched.result = 'Dispatched'
+    $dispatched.apiVersion = $script:VLiteS8ArmApi[$Entry.type]
+    # Flushed before the request: a crash after it leaves Dispatched, which is never replayed.
+    $null = & $Persist $dispatched
+    foreach ($key in @($dispatched.Keys)) { $intent[$key] = $dispatched[$key] }
+    try {
+        $created = Invoke-VLiteS8Transport Transport $Transport @{ action = 'CreateExact'; id = $Entry.id } $Plan $intent $Injection
+        $null = Resolve-VLiteS8Operation $Plan $intent $Transport $Persist
+    } catch {
+        if ($intent.result -cne 'Unknown') {
+            $unknown = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
+            $unknown.result = 'Unknown'
+            $unknown.endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
+            $null = & $Persist $unknown
+            foreach ($key in @($unknown.Keys)) { $intent[$key] = $unknown[$key] }
+        }
+        throw "create of $($Entry.id) is Unknown; no retry: $($_.Exception.Message)"
+    }
+    if ($intent.result -cne 'Confirmed') { throw "create of $($Entry.id) is $($intent.result); no retry" }
+    if (-not [string]::IsNullOrEmpty([string]$created.provisioningState) -and $created.provisioningState -cne 'Succeeded') {
+        throw "$($Entry.id) provisioned $($created.provisioningState); the run stops and cleanup deletes it by exact ID"
+    }
+    return $intent
+}
+
+function Invoke-VLiteS8Provision($Plan, [Collections.Generic.List[object]]$Ledger, [scriptblock]$Transport,
+    [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }) {
+    # Slice D2: the registry import, then the identities, storage account, containers and grants
+    # in plan order. Confirmed operations are skipped; anything else stops the run unreplayed.
+    foreach ($intent in $Ledger) {
+        if ($intent.result -cne 'Confirmed' -or $intent.cleanupState -cne 'NotStarted') {
+            throw "provisioning never replays: $($intent.operationId) is $($intent.result)/$($intent.cleanupState); reconcile it first"
+        }
+    }
+    if (@($Ledger | Where-Object { $_.resourceId -ceq $Plan.image.registryId }).Count -eq 0) {
+        $null = Import-VLiteS8Registry $Plan $Ledger $Transport $Persist
+    }
+    $entries = @(@($Plan.resources | Where-Object {
+        $_.type -cnotin @('Microsoft.ContainerRegistry/registries', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')
+    }) + @($Plan.grants))
+    foreach ($entry in $entries) {
+        if (@($Ledger | Where-Object { $_.resourceId -ceq $entry.id }).Count -eq 0) {
+            $null = Invoke-VLiteS8Create $Plan $Ledger $entry $Transport $Persist
+        }
+    }
+}
+
+function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$Ledger, [string[]]$Roles, $Material,
+    [scriptblock]$Transport, [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }) {
+    # Slice D3: the apps and the driver job, in the caller's order, once every slice-D2 resource
+    # and grant is Confirmed. The keygen material lives only in this process, so app creation
+    # never resumes in another one: clean up and rerun instead. Returns the injection evidence.
+    if ($null -eq $Material -or $Material.runId -cne $Plan.runId -or $Material.used -isnot [Collections.Generic.List[string]]) {
+        throw "app provisioning needs this run's in-memory keygen material"
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($role in $Roles) {
+        if ($role -ceq 'rd') { throw 'the reader app waits for K1b and K2b (decision 26)' }
+        if ($role -cnotin @('w0', 'w1', 'gw', 'drv') -or -not $seen.Add($role)) { throw 'app roles are w0, w1, gw and drv, each at most once' }
+    }
+    foreach ($intent in $Ledger) {
+        if ($intent.result -cne 'Confirmed' -or $intent.cleanupState -cne 'NotStarted') {
+            throw "provisioning never replays: $($intent.operationId) is $($intent.result)/$($intent.cleanupState); reconcile it first"
+        }
+        if ($intent.resourceType -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs') -and
+            -not $Material.used.Contains($intent.resourceId)) {
+            throw "$($intent.resourceId) was created with another process's keygen material; app creation never resumes (clean up and rerun)"
+        }
+    }
+    foreach ($entry in @(@($Plan.resources | Where-Object { $_.type -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs') }) +
+        @($Plan.grants))) {
+        if (@($Ledger | Where-Object { $_.resourceId -ceq $entry.id }).Count -ne 1) {
+            throw 'apps wait for every slice-D2 resource and grant to be Confirmed'
+        }
+    }
+    $ids = Get-VLiteS8RunIds $Plan.runId
+    foreach ($role in $Roles) {
+        $id = if ($role -ceq 'drv') { $ids.job } else { $ids.apps[$role] }
+        if (@($Ledger | Where-Object { $_.resourceId -ceq $id }).Count) { continue }
+        $Material.used.Add($id)
+        $null = Invoke-VLiteS8Create $Plan $Ledger (Get-VLiteS8OwnedEntry $Plan $id) $Transport $Persist -Injection @{
+            material = $Material; ledger = $Ledger }
+    }
+    return (Get-VLiteS8SecretEvidence $Plan $Material @($Roles))
 }
 
 function Remove-VLiteS8Run($Plan, [Collections.Generic.List[object]]$Ledger, $Baseline, [scriptblock]$Transport,
@@ -981,25 +1484,73 @@ function Test-VLiteS8Postflight($Plan, $Baseline, [Collections.Generic.List[obje
         if ($check.id -cne $intent.resourceId -or $check.status -cne 'Absent' -or $check.settled -ne $true) {
             throw 'cleanup postflight resource not absent'
         }
-        foreach ($entry in @($Plan.resources) + @($Plan.grants)) {
-            $check = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id }
-            if ($check.id -cne $entry.id -or $check.status -cne 'Absent' -or $check.settled -isnot [bool] -or -not $check.settled) {
-                throw 'planned/unledgered resource or assignment not absent'
-            }
+    }
+    # Every planned resource and grant, ledgered or not, even with an empty ledger.
+    foreach ($entry in @($Plan.resources) + @($Plan.grants)) {
+        $check = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id }
+        if ($check.id -cne $entry.id -or $check.status -cne 'Absent' -or $check.settled -isnot [bool] -or -not $check.settled) {
+            throw 'planned/unledgered resource or assignment not absent'
         }
     }
     $after = Read-VLiteS8Baseline $Plan $Transport
     if ((ConvertTo-VLiteS8Canonical $after.safety) -cne (ConvertTo-VLiteS8Canonical $Baseline.safety)) {
         throw 'original safety/config projection changed'
     }
-    return $true
+    # Decision 20(e): 7 resources / 0 tagged / 1 ME_ group / 0 role assignments at or under the group.
+    $tagged = @(@($after.resources) + @($after.groups) | Where-Object {
+        @($_.tags.Keys | Where-Object { $_ -ieq 'vliteMeasurement' }).Count -gt 0 }).Count
+    return [ordered]@{ resources = @($after.resources).Count; tagged = $tagged
+        managedGroups = @($after.groups | Where-Object { $_.name -clike 'ME_*' }).Count
+        roleAssignments = @($after.assignments).Count }
+}
+
+$script:VLiteS8LiveRefusal = 'live campaign not authorized: it waits for the coordinator go (after S2c/S2d, S3 (d), S5 slice E with CR-S4-1, S6 wiring and S7)'
+
+function New-VLiteS8ReadOnlyTransport([scriptblock]$Transport, [hashtable]$Counter) {
+    return {
+        param([Collections.IDictionary]$Request)
+        if ($Request.action -cnotin @('Inventory', 'GetExact')) { throw 'postflight is read-only (Inventory and GetExact only)' }
+        $Counter.calls++
+        & $Transport $Request
+    }.GetNewClosure()
+}
+
+function New-VLiteS8LiveTransport([string]$RunId) {
+    # The live ARM transport over the run's exact IDs, with an Azure CLI token for the S8
+    # subscription. The CLI builds it only for Postflight, which wraps it read-only.
+    $resources = Get-VLiteS8PlanResources $RunId
+    $grants = Get-VLiteS8PlanGrants $RunId
+    $owned = @(foreach ($entry in @($resources) + @($grants)) { $entry.id })
+    return (New-VLiteS8ArmTransport -Send (New-VLiteS8ArmSender) -OwnedIds $owned -RunTokens @($RunId))
+}
+
+function Invoke-VLiteS8PostflightMode($Inputs, [string]$InputRoot, [scriptblock]$Transport, [string]$LedgerPath,
+    [string]$BaselinePath) {
+    # Read-only. It runs after the input window, so it re-derives the plan without the
+    # freshness and checkout checks, and binds the ledger and baseline to that plan.
+    $counter = @{ calls = 0 }
+    $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @() }
+    try {
+        $plan = New-VLiteS8Plan $Inputs $InputRoot
+        $ledger = Read-VLiteS8Ledger $LedgerPath $plan
+        $baseline = Read-VLiteS8BaselineFile $BaselinePath $plan
+        $result.postflight = Test-VLiteS8Postflight $plan $baseline $ledger (New-VLiteS8ReadOnlyTransport $Transport $counter)
+        $result.status = 'S8_POSTFLIGHT_CLEAN'
+    } catch { $result.reasons = @($_.Exception.Message) }
+    $result.azureCalls = $counter.calls
+    return $result
 }
 
 function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
-    [Collections.IDictionary]$LocalState, [scriptblock]$Transport = { throw 'offline Azure transport forbidden' }) {
+    [Collections.IDictionary]$LocalState, [scriptblock]$Transport = { throw 'offline Azure transport forbidden' },
+    [string]$LedgerPath, [string]$BaselinePath) {
+    if ($Mode -ceq 'Postflight') { return (Invoke-VLiteS8PostflightMode $Inputs $InputRoot $Transport $LedgerPath $BaselinePath) }
+    if ($Mode -ceq 'Image') {
+        return @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @($script:VLiteS8LiveRefusal) }
+    }
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     $reasons = @($validation.Reasons)
-    if ($Mode -ceq 'Run') { $reasons += 'scenario driver not implemented (needs S2-S7 barrier interface)' }
+    if ($Mode -ceq 'Run') { $reasons += $script:VLiteS8LiveRefusal }
     if ($Mode -cnotin @('ValidateInputs', 'Plan', 'Run')) { $reasons += 'unknown mode' }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
     if ($reasons.Count -eq 0) {
@@ -1012,9 +1563,10 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
 function Format-VLiteS8Result($Result) {
     $Result.status
     'qualification=INCOMPLETE'
-    'azureCalls=0'
+    "azureCalls=$([int]$Result.azureCalls)"
     'reasons=' + (ConvertTo-Json -InputObject @($Result.reasons) -Compress)
     if ($Result.status -ceq 'S8_PLAN') { ConvertTo-VLiteS8Canonical $Result.plan }
+    if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -1025,10 +1577,13 @@ if ($MyInvocation.InvocationName -ne '.') {
         $root = $script:VLiteS8Repo.TrimEnd('\') + '\'
         if ($path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'manifest must be outside checkout' }
         $inputs = Read-VLiteS8Json $path
-        $result = Invoke-VLiteS8Qualification $Mode $inputs ([IO.Path]::GetDirectoryName($path)) $null
+        $transport = { throw 'offline Azure transport forbidden' }
+        if ($Mode -ceq 'Postflight') { $transport = New-VLiteS8LiveTransport $inputs.runId }
+        $result = Invoke-VLiteS8Qualification $Mode $inputs ([IO.Path]::GetDirectoryName($path)) $null $transport `
+            -LedgerPath $LedgerFile -BaselinePath $BaselineFile
     } catch {
         $reasons = @($_.Exception.Message)
-        if ($Mode -ceq 'Run') { $reasons += 'scenario driver not implemented (needs S2-S7 barrier interface)' }
+        if ($Mode -cin @('Run', 'Image')) { $reasons += $script:VLiteS8LiveRefusal }
         $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
     }
     Format-VLiteS8Result $result

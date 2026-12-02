@@ -419,6 +419,8 @@ async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let store = store(&service)?;
+    // DD-009 CR-S5-L5: a managed tenant changes only through its lifecycle.
+    super::tenant_provisioning::refuse_managed_tenant(&service, &id).await?;
     let service_clone = service.clone();
     let users_removed = service
         .run(move |db| {

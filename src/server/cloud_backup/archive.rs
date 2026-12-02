@@ -250,6 +250,24 @@ pub(in crate::server) struct HaArchive {
     index: Option<HaIndex>,
 }
 
+/// The authenticated sizes an exact-base restore works with
+/// ([`Sets::restore_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) struct RestorePlan {
+    pub database: u64,
+    pub bundle: u64,
+    /// The archived segments a replay to the head applies; 0 at a baseline.
+    pub segments: u64,
+}
+
+impl RestorePlan {
+    /// The peak space of the restore: the downloaded database and its
+    /// replay growth as a restore's two copies, the bundle and the margin.
+    pub(in crate::server) fn needed(&self) -> u64 {
+        restore_space_needed(self.database.saturating_add(self.segments), self.bundle)
+    }
+}
+
 impl HaArchive {
     pub(in crate::server) fn checkpoints(&self) -> &[HaCheckpoint] {
         self.index.as_ref().map_or(&[], |i| &i.checkpoints)
@@ -492,6 +510,22 @@ impl Sets {
             head: head.clone(),
             database_sha256,
             index,
+        })
+    }
+
+    /// DD-009 S2 (decision 24): what restoring exactly `head` needs, from
+    /// its authenticated metadata only (record, manifest and HA index), with
+    /// no pin and no payload read.
+    pub(in crate::server) fn restore_plan(&self, head: &HeadRef) -> Result<RestorePlan, ApiError> {
+        let archive = self.open_archive_ha_at(head)?;
+        let manifest = &archive.manifest.manifest;
+        let (database, bundle) = manifest.check(&archive.set_id, &manifest.installation_id)?;
+        Ok(RestorePlan {
+            database: database.bytes,
+            bundle: bundle.bytes,
+            segments: archive.checkpoints().iter().fold(0, |bytes, c| {
+                bytes.saturating_add(c.checkpoint.segment_bytes)
+            }),
         })
     }
 
@@ -1232,11 +1266,15 @@ impl Sets {
                     .is_some_and(|b| b.frames.len() >= REPLAY_BATCH)
             {
                 let ready = batch.take().expect("a batch is open");
-                follower.apply(&ready).map_err(|e| {
+                let extend = |e: crate::Error| {
                     corrupt(format!(
                         "the archived segments do not extend the baseline: {e}"
                     ))
-                })?;
+                };
+                #[cfg(any(test, feature = "ha-fault-barriers"))]
+                super::inject::write(follower.path(), super::inject::Phase::ReplayWrite)
+                    .map_err(|e| extend(e.into()))?;
+                follower.apply(&ready).map_err(extend)?;
             }
         }
         Ok(())

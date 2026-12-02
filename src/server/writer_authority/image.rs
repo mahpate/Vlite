@@ -28,6 +28,7 @@ use std::{
 };
 
 use axum::http::StatusCode;
+use serde_json::{Value, json};
 
 use super::super::{
     ApiError,
@@ -42,16 +43,47 @@ mod root;
 mod tests;
 mod witness;
 
-use root::Root;
-use witness::{AttemptRecord, Image, Intent, Quarantine, Receipt, Restored, Stage};
+pub(in crate::server) mod reader;
+
+pub(in crate::server) use root::{Root, validate_root};
+pub(in crate::server) use witness::{AttemptRecord, BaseRef, Receipt, Restored};
+use witness::{Image, Intent, Quarantine, Stage};
 
 const INTENTS: &str = "intents";
 pub(in crate::server) const IMAGE_FILE: &str = "image.json";
 pub(in crate::server) const RECEIPT_FILE: &str = "receipt.json";
 pub(in crate::server) const QUARANTINE_FILE: &str = "quarantine.json";
 pub(in crate::server) const DATABASE_FILE: &str = "database.vlite";
+/// Decision 26: an attempt's claim receipt published in the authority store.
+pub(in crate::server) const CLAIM_FILE: &str = "claim.json";
 const DOWNLOAD: &str = "download";
 const BACKUP_STATE: &str = "backup-state";
+
+/// Decision 26 I-2: the name of `leaf` among epoch `epoch`'s attempt objects
+/// in the authority store under `prefix`, outside `sets/` and `reader-pins/`
+/// so that collection never sees it.
+pub(in crate::server) fn coordination_name(prefix: &str, epoch: u64, leaf: &str) -> String {
+    format!("{prefix}writer-attempts/v1/{}/{leaf}", epoch_name(epoch))
+}
+
+/// Decision 26 I-2: decodes a published claim receipt strictly (unknown
+/// fields and invalid values refuse).
+pub(in crate::server) fn decode_claim_receipt(bytes: &[u8]) -> Result<Receipt, String> {
+    witness::decode(bytes)
+}
+
+/// Decision 26 I-1: a restored attempt's claim receipt, encoded once.
+/// `receipt.json` and the published `claim.json` hold exactly these bytes.
+pub(in crate::server) struct ClaimReceipt {
+    receipt: Receipt,
+    bytes: Vec<u8>,
+}
+
+impl ClaimReceipt {
+    pub(in crate::server) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 /// Draws of the random source before an all-zero one is refused.
 const NONCE_DRAWS: usize = 8;
 
@@ -91,11 +123,48 @@ fn space_insufficient(message: impl Into<String>) -> String {
 
 /// A local file failure: a full volume is `writer_image_space_insufficient`,
 /// anything else `writer_authority_unavailable`, as for a legacy base install.
-fn io_refusal(action: &str, error: std::io::Error) -> String {
+pub(in crate::server) fn io_refusal(action: &str, error: std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::StorageFull {
         space_insufficient(format!("cannot {action}: {error}"))
     } else {
         format!("writer_authority_unavailable: cannot {action}: {error}")
+    }
+}
+
+/// `writer_image_base_missing`: the authority record names no base, and a
+/// disposable writer never creates a database (interface section 3).
+pub(in crate::server) fn base_missing() -> String {
+    refusal(
+        StatusCode::CONFLICT,
+        "writer_image_base_missing",
+        "the writer authority names no archived base to restore; a disposable writer never creates a database",
+    )
+}
+
+/// Decision 16a: a full volume during the download or the replay is
+/// `writer_image_space_insufficient`. Those steps report a local io failure
+/// only as text, so this matches the rendering of a `StorageFull` error and
+/// of the platform's own full-volume errors; any other error is returned
+/// unchanged.
+pub(in crate::server) fn full_volume(error: String) -> String {
+    #[cfg(unix)]
+    let codes = [libc::ENOSPC, libc::EDQUOT];
+    // ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL.
+    #[cfg(windows)]
+    let codes = [112, 39];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    let full = std::iter::once(std::io::Error::from(std::io::ErrorKind::StorageFull))
+        .chain(
+            codes
+                .iter()
+                .map(|&code| std::io::Error::from_raw_os_error(code)),
+        )
+        .any(|full| error.contains(&full.to_string()));
+    if full {
+        space_insufficient(format!("the volume filled during the restore: {error}"))
+    } else {
+        error
     }
 }
 
@@ -216,9 +285,10 @@ fn reason_code(error: &str) -> &str {
     }
 }
 
-/// Section 8: the free space where an attempt restores must cover `needed`
-/// (`restore_space_needed` of the manifest sizes). Unmeasurable free space
-/// fails closed: a disposable writer never restores without a measurement.
+/// Section 8 (decision 24: before the attempt exists): the free space where
+/// a restore lands, measured at the validated root, must cover `needed`, the
+/// restore plan's peak. Unmeasurable free space fails closed: a disposable
+/// writer never restores without a measurement.
 pub(in crate::server) fn check_space(dir: &Path, needed: u64) -> Result<(), String> {
     match free_bytes(dir) {
         Some(free) if free >= needed => Ok(()),
@@ -358,6 +428,29 @@ impl Attempt {
             .map_err(|error| io_refusal("write image.json", error))
     }
 
+    /// Decisions 20c and 25c: the attempt identity both witness events
+    /// carry, the attempt record without its storage target. Each event adds
+    /// only its own fields; never a key or the full writer ID.
+    fn event(&self, event: &str) -> Value {
+        let attempt = &self.image.attempt;
+        json!({
+            "event": event,
+            "installation_id": attempt.installation_id,
+            "scope_id": attempt.scope_id,
+            "lineage": attempt.lineage,
+            "epoch": attempt.epoch,
+            "nonce": attempt.nonce,
+            "revision": attempt.revision,
+            "etag": attempt.etag,
+            "base": {
+                "set_id": attempt.base.set_id,
+                "epoch": attempt.base.epoch,
+                "sequence": attempt.base.sequence,
+                "manifest_sha256": attempt.base.manifest_sha256,
+            },
+        })
+    }
+
     /// The exact base is restored and verified into this attempt.
     pub(in crate::server) fn restored(&mut self, restored: Restored) -> Result<(), String> {
         if self.image.stage != Stage::Intent {
@@ -368,16 +461,18 @@ impl Attempt {
         self.write_image()
     }
 
-    /// Section 9 step 10, after a confirmed claim: `receipt.json`
-    /// (create_new), then `image.json` at stage `claimed`. Only a restored
-    /// attempt records its own epoch's claim, once.
-    pub(in crate::server) fn claimed(&mut self, claim: &Claim, now_ms: u64) -> Result<(), String> {
+    /// The receipt of a confirmed claim of this restored attempt at its own
+    /// epoch, encoded once (decision 26 I-1) and written by [`Self::claimed`].
+    pub(in crate::server) fn receipt(
+        &self,
+        claim: &Claim,
+        now_ms: u64,
+    ) -> Result<ClaimReceipt, String> {
         if self.image.stage != Stage::Restored || claim.epoch != self.image.attempt.epoch {
             return Err(internal(
                 "only a restored attempt records its own epoch's claim, once",
             ));
         }
-        self.image.stage = Stage::Claimed;
         let receipt = Receipt {
             schema: witness::RECEIPT_SCHEMA.into(),
             attempt: self.image.attempt.clone(),
@@ -386,34 +481,66 @@ impl Attempt {
             claim_revision: claim.revision.clone(),
             claimed_unix_ms: now_ms,
         };
-        write_new(&self.dir, RECEIPT_FILE, &witness::encode(&receipt)?)
+        let bytes = witness::encode(&receipt)?;
+        Ok(ClaimReceipt { receipt, bytes })
+    }
+
+    /// Section 9 step 10, after a confirmed claim: `receipt.json`
+    /// (create_new, exactly the receipt's bytes) and its info event
+    /// `writer_image_receipt`, then `image.json` at stage `claimed`. Only a
+    /// restored attempt records its own receipt, once.
+    pub(in crate::server) fn claimed(&mut self, receipt: &ClaimReceipt) -> Result<(), String> {
+        if self.image.stage != Stage::Restored || receipt.receipt.attempt != self.image.attempt {
+            return Err(internal(
+                "only a restored attempt records its own claim, once",
+            ));
+        }
+        // The authority already names this attempt's writer: a failure from
+        // here is quarantined at stage `claimed`.
+        self.image.stage = Stage::Claimed;
+        write_new(&self.dir, RECEIPT_FILE, &receipt.bytes)
             .map_err(|error| io_refusal("write receipt.json", error))?;
+        let receipt = &receipt.receipt;
+        let mut event = self.event("writer_image_receipt");
+        event["writer_id_prefix"] = json!(receipt.writer_id.chars().take(8).collect::<String>());
+        event["claim_epoch"] = json!(receipt.claim_epoch);
+        event["claim_revision"] = json!(receipt.claim_revision);
+        event["claimed_unix_ms"] = json!(receipt.claimed_unix_ms);
+        crate::server::log_stderr("info", "writer_image", event.to_string());
         self.write_image()
     }
 
     /// Quarantines the attempt in place and returns `error`, its reason:
     /// `quarantine.json` (create_new) names the reason code and the stage
     /// reached, then `image.json` moves to `quarantined`. A quarantined
-    /// attempt never serves, and quarantine is final.
+    /// attempt never serves, and quarantine is final. The warn event
+    /// `writer_image_quarantined` (decisions 20c and 25c) is emitted even
+    /// when the witness could not be written, and never panics, because it
+    /// may run while a startup thread unwinds.
     pub(in crate::server) fn quarantine(&mut self, error: String, now_ms: u64) -> String {
         if self.image.stage == Stage::Quarantined {
             return error;
         }
+        let reached = self.image.stage;
         let record = Quarantine {
             schema: witness::QUARANTINE_SCHEMA.into(),
             attempt: self.image.attempt.clone(),
             reason: reason_code(&error).into(),
-            stage: self.image.stage,
+            stage: reached,
             quarantined_unix_ms: now_ms,
         };
         self.image.stage = Stage::Quarantined;
-        let written = witness::encode(&record)
-            .and_then(|bytes| {
-                write_new(&self.dir, QUARANTINE_FILE, &bytes)
-                    .map_err(|failure| io_refusal("write quarantine.json", failure))
-            })
-            .and_then(|()| self.write_image());
-        match written {
+        let durable = witness::encode(&record).and_then(|bytes| {
+            write_new(&self.dir, QUARANTINE_FILE, &bytes)
+                .map_err(|failure| io_refusal("write quarantine.json", failure))
+        });
+        let completed = durable.and_then(|()| self.write_image());
+        let mut event = self.event("writer_image_quarantined");
+        event["reason"] = json!(record.reason);
+        event["stage"] = json!(reached);
+        event["quarantined_unix_ms"] = json!(record.quarantined_unix_ms);
+        crate::server::logs::stderr_quiet("warn", "writer_image", event.to_string());
+        match completed {
             Ok(()) => error,
             Err(failure) => format!("{error}; the attempt was not fully quarantined: {failure}"),
         }

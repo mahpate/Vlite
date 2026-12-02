@@ -20,6 +20,8 @@ use serde_json::json;
 use super::{ApiError, Service, log_stderr};
 use crate::Database;
 
+mod closure;
+pub(in crate::server) mod enrollment;
 mod follower;
 pub(in crate::server) use follower::pin_reason;
 #[allow(unused_imports)] // Named API for sibling handoff producers.
@@ -264,6 +266,14 @@ pub(super) fn failed() -> ApiError {
 impl Service {
     /// Attaches archive freshness and failure admission to this reader.
     pub fn with_reader_apply(mut self, apply: &ReaderApply) -> Self {
+        if apply
+            .binding_generation()
+            .is_some_and(|generation| generation != self.binding_generation())
+        {
+            apply
+                .progress()
+                .fail("reader Service binding generation differs from strict enrollment".into());
+        }
         self.reader = Some(apply.progress());
         self
     }
@@ -337,6 +347,7 @@ pub(in crate::server) mod tests {
     };
     use tower::ServiceExt;
 
+    use super::enrollment::tests::setup_strict_ha;
     use super::{Progress, ReaderApply, ReaderApplyConfig, follower::Step};
     use crate::server::{
         cloud_backup::{
@@ -378,28 +389,19 @@ pub(in crate::server) mod tests {
         let bytes = serde_json::to_vec(&target).unwrap();
         std::fs::write(&config.target_file, &bytes).unwrap();
         let observed = env.sets.read_authority().unwrap().unwrap();
-        let head = observed.record.head.as_ref().unwrap();
+        let claim_name = crate::server::writer_authority::image::coordination_name(
+            "vlite/prod/",
+            observed.record.epoch,
+            "claim.json",
+        );
+        if env.meta.raw(&claim_name).is_none() {
+            super::enrollment::tests::publish(env, &bytes);
+        }
         config.enrollment_target = Some(
-            serde_json::from_value(serde_json::json!({
-                "schema": "vlite.reader-enrollment/1",
-                "archive_target_sha256": cloud::sha_hex(&bytes),
-                "authority_prefix": "vlite/prod/",
-                "installation_id": observed.record.installation_id,
-                "scope_id": observed.record.scope_id,
-                "lineage": observed.record.lineage,
-                "epoch": observed.record.epoch,
-                "writer_id": observed.record.writer_id,
-                "claim_revision": "a".repeat(32),
-                "startup_attempt_nonce": "b".repeat(64),
-                "receipt_sha256": "c".repeat(64),
-                "source_revision": observed.record.revision,
-                "source_etag": observed.etag,
-                "baseline_set_id": head.set_id,
-                "baseline_manifest_sha256": head.manifest_sha256,
-                "selected_head": head,
-                "memory_binding_generation": 0
-            }))
-            .unwrap(),
+            super::enrollment::verify(&env.sets, "vlite/prod/", &bytes, Default::default())
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+                .target()
+                .clone(),
         );
         config
     }
@@ -418,8 +420,410 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
+    fn strict_enroll_authenticates_both_objects_before_pins_or_slots() {
+        for field in [
+            "receipt_sha256",
+            "receipt_etag",
+            "first_head_sha256",
+            "first_head_etag",
+            "startup_attempt_nonce",
+            "claim_revision",
+            "source_revision",
+            "source_etag",
+            "memory_binding_generation",
+        ] {
+            let (env, _, _) = setup_strict_ha();
+            let mut config = strict_config(&env);
+            let pin = strict_preserved(&env);
+            let target = config.enrollment_target.as_mut().unwrap();
+            match field {
+                "receipt_sha256" => target.receipt_sha256 = "f".repeat(64),
+                "receipt_etag" => target.receipt_etag = "\"other\"".into(),
+                "first_head_sha256" => target.first_head_sha256 = "f".repeat(64),
+                "first_head_etag" => target.first_head_etag = "\"other\"".into(),
+                "startup_attempt_nonce" => target.startup_attempt_nonce = "f".repeat(32),
+                "claim_revision" => target.claim_revision = "f".repeat(32),
+                "source_revision" => target.source_revision = "f".repeat(32),
+                "source_etag" => target.source_etag = "\"other\"".into(),
+                _ => target.memory_binding_generation = 1,
+            }
+            assert_eq!(
+                strict_attempt(&env, config).err().expect(field).code,
+                "reader_apply_reseed_required"
+            );
+            strict_assert_preserved(&env, &pin);
+        }
+    }
+
+    #[test]
+    fn strict_reader_binding_generation_must_match_its_service() {
+        let (env, _, _) = setup_strict_ha();
+        let mut config = strict_config(&env);
+        // Authenticate a non-empty generation, then attach the empty Service.
+        use crate::server::{cloud_backup::ObjectStore, writer_fence::first_head};
+        let name = first_head::first_head_name("vlite/prod/", 2);
+        let blob = env.meta.get(&name, 65_536).unwrap();
+        let mut first = first_head::decode_first_head(&blob.bytes).unwrap();
+        first.memory_binding_generation = 1;
+        env.meta.set_raw(&name, &first.encode().unwrap());
+        config.enrollment_target = Some(
+            super::enrollment::verify(
+                &env.sets,
+                "vlite/prod/",
+                &std::fs::read(&config.target_file).unwrap(),
+                super::enrollment::Expect {
+                    lifecycle: None,
+                    route_binding_generation: 1,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message))
+            .target()
+            .clone(),
+        );
+        let apply = strict_attempt(&env, config).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        assert!(service.reader_failure().is_some());
+        assert!(apply.progress().failure().is_some());
+        // Failure remains latched across repeated attachment.
+        assert!(
+            reader(&slot(&env, "reader-a"))
+                .with_reader_apply(&apply)
+                .reader_failure()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn strict_reenrollment_accepts_only_a_later_baseline_of_the_same_claim() {
+        use crate::server::cloud_backup::ObjectStore;
+        for case in [
+            "same",
+            "advanced",
+            "writer",
+            "epoch",
+            "unpublished",
+            "below-anchor",
+            "first-sequence",
+        ] {
+            let (env, authority, claim) = setup_strict_ha();
+            let config = strict_config(&env);
+            let current = authority.read().unwrap();
+            let mut manifest = env
+                .sets
+                .open_archive_ha_at(current.record.head.as_ref().unwrap())
+                .unwrap()
+                .manifest;
+            let uploads: Vec<_> = manifest
+                .manifest
+                .objects
+                .iter()
+                .map(|entry| {
+                    cloud::Upload::bytes(
+                        if entry.role == cloud::ROLE_DATABASE {
+                            cloud::ROLE_DATABASE
+                        } else {
+                            cloud::ROLE_BUNDLE
+                        },
+                        env.data
+                            .raw(&format!(
+                                "vlite/prod/sets/{}/objects/{}",
+                                manifest.manifest.set_id, entry.sha256
+                            ))
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            manifest.manifest.set_id = cloud::new_set_id(3_000).unwrap();
+            env.sets
+                .publish_ha(
+                    &authority,
+                    &claim,
+                    &manifest,
+                    &uploads,
+                    3_000,
+                    &cloud::fake::open,
+                )
+                .unwrap();
+            if case == "advanced" {
+                crate::server::cloud_recovery::tests::checkpoint_ha(
+                    &env,
+                    &authority,
+                    &claim,
+                    5..=8,
+                );
+            }
+            let mut observed = authority.read().unwrap();
+            let head = observed.record.head.as_mut().unwrap();
+            let key = format!("vlite/prod/sets/{}/record.json", head.set_id);
+            if case == "writer" || case == "epoch" {
+                if case == "writer" {
+                    manifest.authority.writer_id = "f".repeat(32);
+                } else {
+                    manifest.authority.epoch += 1;
+                }
+                let bytes = serde_json::to_vec(&manifest).unwrap();
+                let sha = cloud::sha_hex(&bytes);
+                env.data.set_raw(
+                    &format!("vlite/prod/sets/{}/manifest.json", head.set_id),
+                    &bytes,
+                );
+                head.manifest_sha256 = sha.clone();
+                let mut record: Record =
+                    serde_json::from_slice(&env.meta.raw(&key).unwrap()).unwrap();
+                record.manifest_sha256 = sha;
+                env.meta
+                    .set_raw(&key, &serde_json::to_vec(&record).unwrap());
+            } else if case == "unpublished" {
+                let mut record: Record =
+                    serde_json::from_slice(&env.meta.raw(&key).unwrap()).unwrap();
+                record.state = SetState::Staging;
+                env.meta
+                    .set_raw(&key, &serde_json::to_vec(&record).unwrap());
+            } else if case == "below-anchor" {
+                head.sequence -= 1;
+            }
+            env.meta.set_raw(
+                "vlite/prod/authority.json",
+                &serde_json::to_vec(&observed.record).unwrap(),
+            );
+            if case == "first-sequence" {
+                use crate::server::writer_fence::first_head;
+                let name = first_head::first_head_name("vlite/prod/", 2);
+                let mut first =
+                    first_head::decode_first_head(&env.meta.raw(&name).unwrap()).unwrap();
+                first.head.sequence -= 1;
+                env.meta.set_raw(&name, &first.encode().unwrap());
+                assert!(
+                    super::enrollment::verify(
+                        &env.sets,
+                        "vlite/prod/",
+                        &std::fs::read(&config.target_file).unwrap(),
+                        Default::default(),
+                    )
+                    .is_err(),
+                    "accepted first head whose sequence differs from the frozen base"
+                );
+            }
+            let pin = strict_preserved(&env);
+            let result = strict_attempt(&env, config);
+            if case == "same" || case == "advanced" {
+                let apply = result.unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+                assert_eq!(
+                    apply.progress().applied().0,
+                    if case == "same" { 4 } else { 8 }
+                );
+                apply.stop();
+            } else {
+                assert!(result.is_err(), "accepted {case}");
+                strict_assert_preserved(&env, &pin);
+            }
+            // Both names remain the originals for the entire claim.
+            assert!(
+                env.meta
+                    .get(
+                        &crate::server::writer_fence::first_head::first_head_name("vlite/prod/", 2),
+                        65_536
+                    )
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn strict_v1_target_is_refused_and_v2_nonce_is_32_hex() {
+        let (env, _, _) = setup_strict_ha();
+        let config = strict_config(&env);
+        let target = config.enrollment_target.unwrap();
+        let bytes = std::fs::read(&config.target_file).unwrap();
+        assert_eq!(super::EnrollmentTarget::SCHEMA, "vlite.reader-enrollment/2");
+        target.validate_bytes(&bytes).unwrap();
+        for nonce in [
+            "b".repeat(64),
+            "B".repeat(32),
+            "g".repeat(32),
+            "b".repeat(31),
+        ] {
+            let mut malformed = target.clone();
+            malformed.startup_attempt_nonce = nonce;
+            let error = malformed.validate_bytes(&bytes).unwrap_err();
+            assert_eq!(error.code, "reader_apply_invalid");
+            assert_eq!(error.message, "invalid strict enrollment target");
+        }
+        for nonce in ["b".repeat(32), "b".repeat(64)] {
+            let mut v1 = target.clone();
+            v1.schema = "vlite.reader-enrollment/1".into();
+            v1.startup_attempt_nonce = nonce;
+            for error in [
+                v1.validate_bytes(&bytes).unwrap_err(),
+                v1.validate(&config.target_file).unwrap_err(),
+            ] {
+                assert_eq!(error.code, "reader_apply_invalid");
+                assert_eq!(error.message, "unsupported strict enrollment target");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_v2_refuses_malformed_receipt_and_first_head_fields() {
+        let (env, _, _) = setup_strict_ha();
+        let config = strict_config(&env);
+        let target = config.enrollment_target.unwrap();
+        let bytes = std::fs::read(&config.target_file).unwrap();
+        target.validate_bytes(&bytes).unwrap();
+        let valid = serde_json::to_value(&target).unwrap();
+        for field in ["receipt_etag", "first_head_etag", "first_head_sha256"] {
+            let malformed = if field.ends_with("etag") {
+                vec![
+                    "".into(),
+                    "e".repeat(1025),
+                    "control\n".into(),
+                    "\u{7f}".into(),
+                ]
+            } else {
+                vec!["".into(), "a".repeat(63), "A".repeat(64), "g".repeat(64)]
+            };
+            for value in malformed {
+                let mut projected = valid.clone();
+                projected[field] = value.clone().into();
+                let target: super::EnrollmentTarget = serde_json::from_value(projected).unwrap();
+                for error in [
+                    target.validate_bytes(&bytes).unwrap_err(),
+                    target.validate(&config.target_file).unwrap_err(),
+                ] {
+                    assert_eq!(error.code, "reader_apply_invalid", "{field}: {value:?}");
+                    assert_eq!(error.message, "invalid strict enrollment target");
+                }
+            }
+        }
+        let mut boundary = target;
+        boundary.receipt_etag = "e".repeat(1024);
+        boundary.first_head_etag = "e".repeat(1024);
+        boundary.validate_bytes(&bytes).unwrap();
+    }
+
+    fn profiled_legacy_env(profile: Option<crate::server::authority::WriterProfile>) -> Env {
+        use crate::server::authority::AuthorityStore;
+
+        let mut env = setup();
+        let mut manifest = env.sets.open_archive(&env.set_id).unwrap().manifest;
+        let (store, prefix) = env.sets.coordination();
+        let authority = AuthorityStore::new(store, prefix);
+        let prepared = authority
+            .create_profiled(
+                &manifest.installation_id,
+                "scope",
+                manifest.source_lineage.as_ref().unwrap(),
+                profile,
+            )
+            .unwrap();
+        let (claim, _) = authority.claim(&prepared, 1_000).unwrap();
+        let uploads: Vec<_> = manifest
+            .objects
+            .iter()
+            .map(|entry| {
+                cloud::Upload::bytes(
+                    if entry.role == cloud::ROLE_DATABASE {
+                        cloud::ROLE_DATABASE
+                    } else {
+                        cloud::ROLE_BUNDLE
+                    },
+                    env.data
+                        .raw(&format!(
+                            "vlite/prod/sets/{}/objects/{}",
+                            env.set_id, entry.sha256
+                        ))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        manifest.set_id = cloud::new_set_id(1_000).unwrap();
+        let manifest = cloud::HaManifest {
+            authority: cloud::HaIdentity {
+                writer_id: claim.writer_id.clone(),
+                epoch: claim.epoch,
+                scope_id: prepared.record.scope_id,
+                lineage: manifest.source_lineage.clone().unwrap(),
+            },
+            schema: "vlite.cloud-backup-ha-manifest/1".into(),
+            manifest,
+        };
+        env.sets
+            .publish_ha(
+                &authority,
+                &claim,
+                &manifest,
+                &uploads,
+                1_000,
+                &cloud::fake::open,
+            )
+            .unwrap();
+        env.set_id = manifest.manifest.set_id;
+        env
+    }
+
+    #[test]
+    fn strict_marked_authority_refuses_a_legacy_config_before_listing_pins_or_slots() {
+        use crate::server::authority::WriterProfile;
+
+        for isolated in [false, true] {
+            let env = profiled_legacy_env(Some(WriterProfile::DisposableV1));
+            let mut config = config(&env);
+            config.isolated_pins = isolated;
+            for name in ["reader-a", "reader-b"] {
+                let dir = config.follower_dir.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("sentinel"), name).unwrap();
+                std::fs::write(dir.join("database.vlite"), b"old slot").unwrap();
+            }
+            env.meta
+                .hook_nth(1, || panic!("I/O after the authority read"));
+            env.data
+                .hook_nth(0, || panic!("archive data I/O before refusal"));
+            let error = ReaderApply::enroll_with(env.sets.clone(), config, "replica", 1_000)
+                .err()
+                .expect("marked authority accepted a legacy config");
+            assert_eq!(error.code, "reader_enrollment_required");
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert!(env.meta.disarm_nth());
+            assert!(env.data.disarm_nth());
+            assert!(env.sets.reader_pins().unwrap().is_empty());
+            assert_eq!(env.pins(), 0);
+            for name in ["reader-a", "reader-b"] {
+                let dir = env.dir.path().join("followers").join(name);
+                assert_eq!(
+                    std::fs::read(dir.join("sentinel")).unwrap(),
+                    name.as_bytes()
+                );
+                assert_eq!(
+                    std::fs::read(dir.join("database.vlite")).unwrap(),
+                    b"old slot"
+                );
+                assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_unmarked_authority_with_a_legacy_config_still_enrolls() {
+        for isolated in [false, true] {
+            let env = profiled_legacy_env(None);
+            let mut config = config(&env);
+            config.isolated_pins = isolated;
+            let apply = ReaderApply::enroll_with(env.sets.clone(), config, "replica", 1_000)
+                .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+            assert_eq!(apply.progress().applied(), (4, 1_000));
+            assert_eq!(env.sets.reader_pins().unwrap().len(), usize::from(isolated));
+            assert_eq!(env.pins(), usize::from(!isolated));
+            let database = Database::open_read_only(slot(&env, "reader-a")).unwrap();
+            assert!(database.get(4).unwrap().is_some());
+            database.close().unwrap();
+            apply.stop();
+        }
+    }
+
+    #[test]
     fn strict_projected_bytes_and_file_validation_agree() {
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
         let target = config.enrollment_target.unwrap();
         let bytes = std::fs::read(&config.target_file).unwrap();
@@ -442,7 +846,6 @@ pub(in crate::server) mod tests {
         };
         compare(&target, &bytes, None);
         for (field, value) in [
-            ("schema", serde_json::json!("unsupported")),
             ("archive_target_sha256", serde_json::json!("bad")),
             ("installation_id", serde_json::json!("")),
             ("scope_id", serde_json::json!("invalid/id")),
@@ -468,6 +871,13 @@ pub(in crate::server) mod tests {
                 Some("invalid strict enrollment target"),
             );
         }
+        let mut unsupported = target.clone();
+        unsupported.schema = "unsupported".into();
+        compare(
+            &unsupported,
+            &bytes,
+            Some("unsupported strict enrollment target"),
+        );
         for (field, value) in [
             ("epoch", serde_json::json!(target.epoch + 1)),
             (
@@ -550,7 +960,7 @@ pub(in crate::server) mod tests {
         };
         let (claim, _) = authority.claim(&prepared, 2_000).unwrap();
         let mut manifest = old.manifest;
-        let uploads: Vec<_> = manifest
+        let mut uploads: Vec<_> = manifest
             .manifest
             .objects
             .iter()
@@ -570,7 +980,46 @@ pub(in crate::server) mod tests {
                 )
             })
             .collect();
-        manifest.manifest.set_id = cloud::new_set_id(2_000).unwrap();
+        let snapshot_sequence = prepared.record.base.as_ref().unwrap().sequence;
+        if snapshot_sequence > manifest.manifest.database.commits {
+            let source = env.dir.path().join("source.vlite");
+            let mut database = Database::open(&source).unwrap();
+            puts(5..=8)(&mut database);
+            database.close().unwrap();
+            let snapshot = cloud::Upload::file(cloud::ROLE_DATABASE, source.clone()).unwrap();
+            let mut bundle: serde_json::Value = serde_json::from_slice(
+                &env.data
+                    .raw(&format!(
+                        "vlite/prod/sets/{}/objects/{}",
+                        manifest.manifest.set_id,
+                        manifest
+                            .manifest
+                            .objects
+                            .iter()
+                            .find(|entry| entry.role == cloud::ROLE_BUNDLE)
+                            .unwrap()
+                            .sha256
+                    ))
+                    .unwrap(),
+            )
+            .unwrap();
+            bundle["database_sha256"] = serde_json::json!(snapshot.sha256);
+            uploads = vec![
+                snapshot,
+                cloud::Upload::bytes(cloud::ROLE_BUNDLE, serde_json::to_vec(&bundle).unwrap()),
+            ];
+            manifest.manifest = cloud::Manifest::new(
+                &cloud::new_set_id(2_000).unwrap(),
+                &manifest.manifest.installation_id,
+                2_000,
+                &crate::maintenance::verify(&source).unwrap(),
+                &crate::maintenance::inspect_detail(&source).unwrap(),
+                &uploads,
+                cloud::fake::policy_capture(),
+            );
+        } else {
+            manifest.manifest.set_id = cloud::new_set_id(2_000).unwrap();
+        }
         manifest.authority.writer_id = claim.writer_id.clone();
         manifest.authority.epoch = claim.epoch;
         env.sets
@@ -583,12 +1032,14 @@ pub(in crate::server) mod tests {
                 &cloud::fake::open,
             )
             .unwrap();
-        crate::server::cloud_recovery::tests::checkpoint_ha(env, authority, &claim, 5..=8);
+        if snapshot_sequence == 4 {
+            crate::server::cloud_recovery::tests::checkpoint_ha(env, authority, &claim, 5..=8);
+        }
     }
 
     #[test]
     fn strict_enroll_missing_authority_never_uses_published_legacy() {
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
         env.meta.remove("vlite/prod/authority.json");
         assert!(
@@ -599,7 +1050,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_enroll_base_is_never_an_initial_confirmation() {
-        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, _) = setup_strict_ha();
         let config = strict_config(&env);
         let current = authority.read().unwrap();
         authority
@@ -637,7 +1088,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_missing_authority_preserves_pins_with_explicit_legacy_candidate() {
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
         let legacy = env
             .sets
@@ -646,7 +1097,18 @@ pub(in crate::server) mod tests {
             .sets
             .into_iter()
             .filter_map(|set| set.record)
-            .find(|record| record.set_id != env.set_id && record.state == SetState::Published)
+            .find(|record| {
+                record.state == SetState::Published
+                    && env
+                        .data
+                        .raw(&format!("vlite/prod/sets/{}/manifest.json", record.set_id))
+                        .is_some_and(|bytes| {
+                            serde_json::from_slice::<serde_json::Value>(&bytes)
+                                .unwrap()
+                                .get("authority")
+                                .is_none()
+                        })
+            })
             .expect("setup_ha retains the separately published legacy envelope");
         let manifest = env
             .data
@@ -666,7 +1128,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_recovering_restarts_never_refresh_or_replace_slots() {
-        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, _) = setup_strict_ha();
         let current = authority.read().unwrap();
         let config = strict_config(&env);
         let pin = strict_preserved(&env);
@@ -701,27 +1163,11 @@ pub(in crate::server) mod tests {
         }
     }
 
-    // Compile the private serving guard here without widening production visibility.
-    #[allow(dead_code)]
-    mod strict_guard {
-        use std::{fs, io::Read};
-
-        use serde::Deserialize;
-
-        use crate::server::{ApiError, cloud_backup::Sets};
-
-        include!("reader_apply/strict.rs");
-
-        fn error(code: &'static str, message: impl Into<String>) -> ApiError {
-            ApiError::new(StatusCode::CONFLICT, code, message)
-        }
-    }
-
     #[test]
     fn strict_serving_rejects_sequence_below_receipt() {
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
-        let target: strict_guard::EnrollmentTarget = serde_json::from_value(
+        let target: super::EnrollmentTarget = serde_json::from_value(
             serde_json::to_value(config.enrollment_target.unwrap()).unwrap(),
         )
         .unwrap();
@@ -742,7 +1188,7 @@ pub(in crate::server) mod tests {
     #[test]
     fn strict_enroll_refuses_non_published_head_record_without_applying() {
         for state in [SetState::DeletePending, SetState::Staging] {
-            let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let (env, _, _) = setup_strict_ha();
             let config = strict_config(&env);
             let pin = env
                 .sets
@@ -767,7 +1213,7 @@ pub(in crate::server) mod tests {
             let error = strict_attempt(&env, config).err().unwrap();
             assert_eq!(error.code, "reader_apply_reseed_required", "{state:?}");
             assert_eq!(
-                error.message, "strict enrollment Published record differs",
+                error.message, "strict enrollment receipts are unproven",
                 "{state:?}"
             );
             for name in ["reader-a", "reader-b"] {
@@ -786,7 +1232,7 @@ pub(in crate::server) mod tests {
     #[test]
     fn strict_enroll_rejects_receipt_identity_substitution() {
         for field in ["installation_id", "scope_id", "lineage", "writer_id"] {
-            let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let (env, authority, _) = setup_strict_ha();
             let config = strict_config(&env);
             let mut current = serde_json::to_value(authority.read().unwrap().record).unwrap();
             current[field] = serde_json::json!(match field {
@@ -804,7 +1250,7 @@ pub(in crate::server) mod tests {
             );
         }
         for field in ["archive_target_sha256", "chain_sha256"] {
-            let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let (env, _, _) = setup_strict_ha();
             let mut config = strict_config(&env);
             let target = config.enrollment_target.as_mut().unwrap();
             if field == "chain_sha256" {
@@ -817,7 +1263,7 @@ pub(in crate::server) mod tests {
                 "strict enrollment accepted substituted {field}"
             );
         }
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
         let valid = serde_json::to_value(config.enrollment_target.unwrap()).unwrap();
         let sentinel = slot(&env, "reader-a");
@@ -828,7 +1274,7 @@ pub(in crate::server) mod tests {
             .pin_reader(&env.set_id, &super::pin_reason("strict-replica"), 1)
             .unwrap();
         for (field, value) in [
-            ("schema", serde_json::json!("vlite.reader-enrollment/2")),
+            ("schema", serde_json::json!("vlite.reader-enrollment/1")),
             ("epoch", serde_json::json!(0)),
             ("startup_attempt_nonce", serde_json::json!("not-a-nonce")),
             ("receipt_sha256", serde_json::json!("not-a-digest")),
@@ -870,7 +1316,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_enroll_ignores_newest_published_orphan() {
-        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, _, _) = setup_strict_ha();
         let config = strict_config(&env);
         extra_set(&env, true, SetState::Published);
         env.meta.fault(Op::List, "sets/", Fault::Refuse, 0, 100);
@@ -884,7 +1330,8 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_enroll_refuses_previous_epoch_and_corrupt_head_material() {
-        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        use super::enrollment::tests::setup_strict_ha as setup_ha;
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
         for corrupt in [false, true] {
             let (env, authority, claim) = setup_ha();
             checkpoint_ha(&env, &authority, &claim, 5..=6);
@@ -924,7 +1371,7 @@ pub(in crate::server) mod tests {
     #[test]
     fn strict_corrupt_manifest_database_and_legacy_head_never_enroll() {
         for material in ["manifest", "database", "legacy"] {
-            let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let (env, _, _) = setup_strict_ha();
             let mut config = strict_config(&env);
             let pin = strict_preserved(&env);
             let head = env
@@ -997,7 +1444,7 @@ pub(in crate::server) mod tests {
     #[test]
     fn strict_fetch_rechecks_missing_authority_and_two_claim_advances() {
         for missing in [true, false] {
-            let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+            let (env, authority, _) = setup_strict_ha();
             let config = strict_config(&env);
             let archive = env
                 .sets
@@ -1042,7 +1489,8 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_follow_rechecks_missing_authority_and_two_claim_advances() {
-        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        use super::enrollment::tests::setup_strict_ha as setup_ha;
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
         for missing in [true, false] {
             let (env, authority, claim) = setup_ha();
             let apply = strict_attempt(&env, strict_config(&env)).unwrap();
@@ -1088,7 +1536,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_recovering_then_published_successor_requires_replacement() {
-        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, _) = setup_strict_ha();
         let apply = strict_attempt(&env, strict_config(&env)).unwrap();
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
         let before = apply.progress().observation();
@@ -1111,7 +1559,8 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_enroll_transfer_during_fetch_never_stamps_successor() {
-        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        use super::enrollment::tests::setup_strict_ha as setup_ha;
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
         let (env, authority, _) = setup_ha();
         let config = strict_config(&env);
         let current = authority.read().unwrap();
@@ -1200,7 +1649,8 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_enroll_allows_verified_same_baseline_progress_not_reset() {
-        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        use super::enrollment::tests::setup_strict_ha as setup_ha;
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
         let (env, authority, claim) = setup_ha();
         checkpoint_ha(&env, &authority, &claim, 5..=6);
         let config = strict_config(&env);
@@ -1242,7 +1692,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_follow_recovering_keeps_old_anchor_then_requires_new_head_reseed() {
-        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, _) = setup_strict_ha();
         let apply = strict_attempt(&env, strict_config(&env)).unwrap();
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
         let before = apply.progress().observation();
@@ -1270,7 +1720,7 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn strict_replacement_serves_new_head_data_not_predecessor_slots() {
-        let (env, authority, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, _) = setup_strict_ha();
         let old_config = strict_config(&env);
         let old = strict_attempt(&env, strict_config(&env)).unwrap();
         old.stop();
@@ -1298,7 +1748,7 @@ pub(in crate::server) mod tests {
     async fn strict_same_sequence_replacement_keeps_inflight_predecessor_stamp() {
         use crate::server::{cloud_recovery::tests::checkpoint_ha, reader_staleness};
         use axum::{response::IntoResponse, routing::get};
-        let (env, authority, claim) = crate::server::cloud_recovery::tests::setup_ha();
+        let (env, authority, claim) = setup_strict_ha();
         checkpoint_ha(&env, &authority, &claim, 9..=12);
         let mut old_config = strict_config(&env);
         old_config.follower_dir = env.dir.path().join("retired-followers");

@@ -108,6 +108,11 @@ pub use tenant_provisioning::{
 };
 pub use writer_authority::{WriterAuthority, authority_command};
 
+#[doc(hidden)]
+pub use writer_authority::image::reader::{
+    AttemptClaim, AttemptOutcome, AttemptView, read_attempt, read_attempts,
+};
+
 /// Emit a legacy stderr line and also capture it in the bounded server log buffer.
 pub fn log_stderr(level: &'static str, target: &'static str, message: impl Into<String>) {
     logs::stderr(level, target, message);

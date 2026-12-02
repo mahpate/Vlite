@@ -111,7 +111,7 @@ backend has no admin path); files without a v4 lineage are refused.
 Stop that server before starting the authority-enabled writer.
 
 ```text
-vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>]
+vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]
 ```
 
 ```powershell
@@ -128,6 +128,10 @@ IDs use 1-128 ASCII letters, digits, `.`, `_` or `-`. Initialization creates
 the authority once (`writer_authority_exists` otherwise); show never mutates
 it. Both print schema, installation/scope IDs, lineage, epoch, revision,
 phase, `writer_present`, base and head as JSON, never the full writer ID.
+`--writer-profile` (default `legacy`) records the writer profile the target
+is created for, permanently. A `disposable-v1` target also prints
+`"writer_profile": "disposable-v1"`, and a legacy writer refuses it with
+HTTP 409 `writer_profile_mismatch` before restoring or claiming anything.
 For Azurite add `--shared-key-file <path>` to authority commands and
 `--authority-shared-key-file <path>` to server startup. Authority options
 have no environment-variable or ambient backup-key fallback.
@@ -303,14 +307,24 @@ changed authority with `failover_report_stale` or `failover_conflict`.
 For `failover_indeterminate`, inspect authority before any retry; never
 blindly repeat a potentially successful transfer.
 
-Both `report` and `execute` classify the target before reading or changing
-anything. A managed DD-009 target is refused with `failover_managed_target`:
-only its lifecycle operation may transfer its authority, so do not work
-around the refusal with a manual transfer. A target whose profile cannot be
-established is refused with `failover_profile_unavailable`; nothing was read
-or changed, so restore access to the target's profile record before trying
-again. Until DD-009 creation is reachable, production classifies every
-target as legacy and neither code is expected.
+Both `report` and `execute` first classify the target from one read of its
+authority record, before they change anything. A managed DD-009 target (its
+record was created with the `disposable-v1` writer profile) is refused with
+`failover_managed_target`: only its lifecycle operation may transfer its
+authority, so do not work around the refusal with a manual transfer. Until
+DD-009 creation is reachable no record carries a profile, so this code is not
+expected. Which unavailable code you get depends on which store call failed:
+
+- `failover_profile_unavailable`: the classification read itself failed.
+  Nothing was changed; restore access to the authority store before trying
+  again.
+- `failover_authority_unavailable`: the classification read succeeded, but a
+  later read of the same record (the report's, or execute's re-read before its
+  transfer) failed, or the store refused the transfer write. Nothing was
+  transferred; inspect authority before retrying.
+- `failover_authority_missing` and `failover_authority_invalid` keep their
+  meaning: there is no record, or it does not parse or validate (an unknown
+  writer profile included).
 
 **Verify:** successful JSON contains `result.record` and `result.etag`.
 The record has an incremented epoch, a new revision, phase `recovering`,
@@ -444,12 +458,15 @@ same authority epoch and revision; a healthy probe or any authority change
 restarts the count. It acts only on a serving writer that it has itself seen
 ready in the same epoch, so a probe URL that never reached the writer cannot
 fence it; otherwise it holds with `writer_never_seen_healthy` or
-`no_serving_writer`. If the store cannot return the switch or the authority
-record, it holds with `policy_unavailable` or `authority_unavailable`.
-Before any probe or store read, each tick classifies the target: a managed
-DD-009 target holds with `failover_managed_target` and an unclassifiable one
-with `failover_profile_unavailable`. Either hold resets the count and fences
-nothing. At the threshold it:
+`no_serving_writer`. Each tick first classifies the target from one read of
+its authority record, before it reads the switch or probes: a managed DD-009
+target holds with `failover_managed_target`, and a failure of that read holds
+with `failover_profile_unavailable`, even while the switch is off. If the
+store cannot return the switch, the tick holds with `policy_unavailable`. With
+the switch on, a missing or invalid authority record, or a later failed read
+of it, holds with `authority_unavailable`; with the switch off the tick
+reports disabled. Every hold resets the count and fences nothing. At the
+threshold it:
 
 1. Reads the switch and the authority record again; if the switch is off it
    stops counting, and if authority changed it holds. Either way it fences
@@ -1232,6 +1249,22 @@ if the refusal repeats, inspect the server log. Correct the route with a
 reviewed CAS update at an epoch no lower than the floor; never lower an
 epoch or restore an older object to get past it.
 
+A DD-009 managed tenant is one whose create marked its writer profile in the
+control state, the twin of its authority record's marker; the mark is
+permanent. `vlite-server control-state update` (directory replacement,
+reimport, revoke, suspend or resume) may only restrict such a tenant: suspend
+it, revoke its credentials or shorten their expiry. Any other change to it,
+including a reimport that deletes it, is refused with HTTP 409
+`lifecycle_managed_tenant`: nothing was published and the generation is
+unchanged. On a server started with `--tenant-deployments-file`,
+`DELETE /v1/admin/tenants/{id}` refuses such a tenant with the same code
+before it changes the admin directory, and answers 503
+`control_state_unavailable` or `control_state_invalid` while the control state
+cannot be read. On other servers the local deletion still happens, and
+publishing it is refused. Change or retire a managed tenant only through its
+lifecycle operations; never edit the control object or remove the mark to get
+past the refusal. Until DD-009 creation is reachable no tenant carries a mark.
+
 **Back out:** keep unavailable replicas out of traffic; never disable trust,
 raise staleness to hide an outage, or restore an older control object.
 Correct routes with another reviewed CAS update. Do not undo revocations
@@ -1333,6 +1366,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `cloud_backup_drill_disabled` | 409 | A DD-009 disposable writer never drills a backup set: the download would land on its image volume, outside its reserved space. | Drill the set from another server. |
 | `cloud_backup_restore_disabled` | 409 | A DD-009 disposable writer never restores a backup set, for the same reason. | Restore offline from another server ([Restore an archive checkpoint offline](#restore-an-archive-checkpoint-offline)). |
 | `writer_fenced` | 409 | This writer no longer holds the authority. This is also a log event name, but the authority error has this status. | Stop using the stale writer, inspect current authority and follow the guarded failover procedure. Do not retry with the old claim. |
+| `writer_memory_bindings_unsupported` | 409 | A `--writer-profile disposable-v1` start configures a memory-bindings file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). DD-009 v1 tenants are not memory tenants. The refusal comes before the image root is created or the authority is read; nothing is created or claimed. | Remove the flag and the variable from the disposable writer's configuration, then start it again. Keep memory bindings on legacy writers. Do not switch the target's writer profile to work around the refusal. |
 | `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
 | `reader_anchor_unavailable` | 409 | The tenant's writer apps are missing or not valid Container App resource IDs, so the reader app cannot be shown distinct. | Establish verified writer-app anchors before resolving the reader; do not assume the reader app is distinct. |
 | `reader_approval_unavailable` | 503 | No controller approval of the retained reader inputs is available. | Keep the operation blocked until trusted controller approval for those inputs exists. |
@@ -1344,11 +1378,13 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `reader_profile_invalid` | 400 | The reader profile fails schema, resource or delivery-layout validation. | Correct the reported profile error and obtain controller approval for changed retained inputs. |
 
 Statuses and meanings come from `src/server/archive_admission.rs`,
-`src/server/authority.rs`, `src/server/cloud_backup.rs` and
-`src/server/backup_policy.rs` (the collection, drill and restore refusals),
+`src/server/authority.rs`, `src/server/writer_authority/disposable.rs`,
+`src/server/cloud_backup.rs`, `src/server/backup_policy.rs` (the collection,
+drill and restore refusals),
 `src/server/reader_apply/strict.rs` (using
 `follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
 (using `tenant_provisioning.rs::conflict`), with the
+[S2 interface](projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md),
 [S3 admission](projects/feature-aca-ha/design-tenant-provisioning/dd009-s3-admission.md)
 and [S4 strict-reader](projects/feature-aca-ha/design-tenant-provisioning/dd009-s4-strict-reader.md)
 slice records. A log event or field alone is not an HTTP error code.

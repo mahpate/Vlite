@@ -5,8 +5,8 @@ use std::process::Command;
 
 /// Starts the server with `args` and `env` (with the token, serve-mode,
 /// admin-directory and writer-profile settings cleared first), expects a
-/// failed start, and returns its JSON `error`.
-fn startup_error(args: &[&str], env: &[(&str, &str)]) -> String {
+/// failed start, and returns its last stderr line, the JSON refusal.
+fn startup_line(args: &[&str], env: &[(&str, &str)]) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
     command
         .args(args)
@@ -23,11 +23,16 @@ fn startup_error(args: &[&str], env: &[(&str, &str)]) -> String {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains("do-not-echo-this-secret"), "{stderr}");
-    let error: Value = serde_json::from_str(stderr.lines().last().unwrap())
-        .unwrap_or_else(|_| panic!("no JSON error: {stderr}"));
-    error["error"]
+    serde_json::from_str(stderr.lines().last().unwrap())
+        .unwrap_or_else(|_| panic!("no JSON error: {stderr}"))
+}
+
+/// [`startup_line`]'s `error`.
+fn startup_error(args: &[&str], env: &[(&str, &str)]) -> String {
+    let line = startup_line(args, env);
+    line["error"]
         .as_str()
-        .unwrap_or_else(|| panic!("{stderr}"))
+        .unwrap_or_else(|| panic!("{line}"))
         .to_owned()
 }
 
@@ -69,6 +74,78 @@ fn authority_cli_refuses_arguments_and_invalid_targets_without_side_effects() {
     refused(
         &["authority", "show", "--target-file", target],
         "invalid_target",
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+/// CR-S5-S2b: `authority init --writer-profile legacy|disposable-v1` is
+/// validated before the target is read. A bad, repeated or missing value is
+/// `invalid_arguments` and is never echoed, `show` refuses the flag, and both
+/// values get as far as reading the target (missing here: `invalid_target`).
+#[test]
+fn authority_init_writer_profile_is_validated_before_the_target_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("missing.json");
+    let target = target.to_str().unwrap();
+    let init = [
+        "authority",
+        "init",
+        "--target-file",
+        target,
+        "--installation-id",
+        "installation",
+        "--scope-id",
+        "scope",
+        "--lineage",
+        "0123456789abcdef",
+    ];
+    let expect = |args: &[&str], code: &str, says: &str| {
+        let error = startup_error(args, &[]);
+        assert!(
+            error.starts_with(&format!("{code}: ")) && error.contains(says),
+            "{args:?}: {error}"
+        );
+    };
+    for value in ["legacy", "disposable-v1"] {
+        expect(
+            &[&init[..], &["--writer-profile", value]].concat(),
+            "invalid_target",
+            "",
+        );
+    }
+    let bad = "--writer-profile must be legacy or disposable-v1";
+    for value in ["bogus", "Disposable-v1", "", "do-not-echo-this-secret"] {
+        expect(
+            &[&init[..], &["--writer-profile", value]].concat(),
+            "invalid_arguments",
+            bad,
+        );
+    }
+    expect(
+        &[&init[..], &["--writer-profile"]].concat(),
+        "invalid_arguments",
+        "--writer-profile needs a value",
+    );
+    expect(
+        &[
+            &init[..],
+            &["--writer-profile", "legacy", "--writer-profile", "legacy"],
+        ]
+        .concat(),
+        "invalid_arguments",
+        "--writer-profile is given more than once",
+    );
+    expect(
+        &[
+            "authority",
+            "show",
+            "--target-file",
+            target,
+            "--writer-profile",
+            "legacy",
+        ],
+        "invalid_arguments",
+        "is not an option of this command",
     );
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
@@ -218,19 +295,23 @@ fn archive_policy_startup_refusals_precede_listening_and_database_creation() {
     assert!(!directory.path().join("admin").exists());
 }
 
-/// DD-009 S2 section 1: the writer profile is validated before any side
-/// effect. The flag wins over `VLITE_WRITER_PROFILE`; `disposable-v1` takes no
-/// database path, never creates one, and needs its image root, the writer
-/// authority and an archive policy (its budget); `--writer-image-root` is
-/// refused without it.
+/// DD-009 S2 section 1 and decisions 11 and 22c: the writer profile and its
+/// image root are validated before any side effect. The flag wins over
+/// `VLITE_WRITER_PROFILE`; `disposable-v1` takes no database path, never
+/// creates one, and needs its image root, the writer authority and an
+/// archive policy (its budget); the image root is refused without it. A
+/// complete start whose root cannot be verified (its parent is missing)
+/// refuses with its typed status before the authority store is contacted,
+/// anything is created or any listener binds.
 #[test]
 fn writer_profile_is_validated_before_any_side_effect() {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
-    let (root, target, policy, database) = (
-        path("writer-images"),
+    let (root, target, policy, key, database) = (
+        path("missing/writer-images"),
         path("target.json"),
         path("policy.json"),
+        path("emulator.key"),
         path("never-created.vlite"),
     );
     // Never contacted: every case stops before the authority is read.
@@ -240,12 +321,21 @@ fn writer_profile_is_validated_before_any_side_effect() {
         "endpoint":"http://127.0.0.1:10010/devstoreaccount1", "auth":"emulator_shared_key"
     });
     std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(
+        &key,
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+    )
+    .unwrap();
     let budget = serde_json::json!({"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576});
     let disposable_policy = serde_json::json!({
         "target": target_value, "enabled": true, "drill_every": 0,
         "archive": {"enabled": true}, "disposable_writer": budget,
     });
     std::fs::write(&policy, disposable_policy.to_string()).unwrap();
+    // A port this test holds: a start that bound a listener before its
+    // refusal would fail with that bind instead.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap().to_string();
     let profile = ["--writer-profile", "disposable-v1"];
     let image = ["--writer-image-root", root.as_str()];
     let rest = [
@@ -256,6 +346,10 @@ fn writer_profile_is_validated_before_any_side_effect() {
         target.as_str(),
         "--archive-policy-file",
         policy.as_str(),
+        "--authority-shared-key-file",
+        key.as_str(),
+        "--bind",
+        bind.as_str(),
     ];
     let complete = [&profile[..], &image, &rest].concat();
     let expect = |args: &[&str], env: &[(&str, &str)], code: &str, says: &str| {
@@ -265,15 +359,24 @@ fn writer_profile_is_validated_before_any_side_effect() {
             "{args:?} {env:?}: {error}"
         );
     };
-    let unimplemented = "writer_image_unimplemented";
+    let unverified = "writer_image_root_unverified";
     let invalid = "invalid_arguments";
 
-    // Selected by the flag or the environment; the interim build stops after
-    // every argument check.
-    expect(&complete, &[], unimplemented, "disposable-v1");
+    // Selected by the flag or the environment, a complete start refuses the
+    // unverifiable root, typed.
     let by_env = [&image[..], &rest].concat();
     let env = [("VLITE_WRITER_PROFILE", "disposable-v1")];
-    expect(&by_env, &env, unimplemented, "disposable-v1");
+    for (args, env) in [(&complete, &[][..]), (&by_env, &env[..])] {
+        let line = startup_line(args, env);
+        assert_eq!(line["code"], unverified, "{line}");
+        assert_eq!(line["status"], 409, "{line}");
+        assert!(
+            line["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{unverified}: "))
+        );
+    }
 
     // Values: exactly legacy or disposable-v1, once, never echoed.
     let bad_value = "--writer-profile must be legacy or disposable-v1";
@@ -288,13 +391,14 @@ fn writer_profile_is_validated_before_any_side_effect() {
         expect(&args, &[], invalid, bad_value);
     }
     expect(&["--writer-profile"], &[], invalid, "needs a value");
-    expect(
-        &[&complete[..], &profile].concat(),
-        &[],
-        invalid,
-        "duplicate",
-    );
-    expect(&[&complete[..], &image].concat(), &[], invalid, "duplicate");
+    for repeated in [&profile[..], &image] {
+        expect(
+            &[&complete[..], repeated].concat(),
+            &[],
+            invalid,
+            "duplicate",
+        );
+    }
     expect(
         &[&complete[..], &["--writer-image-root"]].concat(),
         &[],
@@ -312,28 +416,28 @@ fn writer_profile_is_validated_before_any_side_effect() {
         );
         expect(&by_env, &env, invalid, bad_env);
         // The flag wins: the environment is not read.
-        expect(&complete, &env, unimplemented, "disposable-v1");
+        expect(&complete, &env, unverified, "");
     }
-    let legacy_root = "--writer-image-root needs --writer-profile disposable-v1";
+    // The image root needs disposable-v1.
     let legacy_writer = [
         database.as_str(),
         "--insecure-local",
-        "--writer-image-root",
-        root.as_str(),
         "--serve-mode",
         "writer",
         "--authority-target-file",
         target.as_str(),
     ];
-    expect(&legacy_writer, &[], invalid, legacy_root);
+    let says = "--writer-image-root needs --writer-profile disposable-v1";
+    let legacy = [&legacy_writer[..], &image].concat();
+    expect(&legacy, &[], invalid, says);
     expect(
-        &legacy_writer,
+        &legacy,
         &[("VLITE_WRITER_PROFILE", "legacy")],
         invalid,
-        legacy_root,
+        says,
     );
-    let flag_legacy = [&legacy_writer[..], &["--writer-profile", "legacy"]].concat();
-    expect(&flag_legacy, &env, invalid, legacy_root);
+    let flag_legacy = [&legacy[..], &["--writer-profile", "legacy"]].concat();
+    expect(&flag_legacy, &env, invalid, says);
     // Legacy keeps its database path first.
     let no_path = "the legacy writer profile needs <database-path> first";
     expect(
@@ -396,10 +500,106 @@ fn writer_profile_is_validated_before_any_side_effect() {
         "writer_authority_base_unverified",
         "--durability none",
     );
+    drop(held);
     let mut left: Vec<_> = std::fs::read_dir(directory.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     left.sort();
-    assert_eq!(left, ["policy.json", "target.json"], "nothing was created");
+    assert_eq!(
+        left,
+        ["emulator.key", "policy.json", "target.json"],
+        "nothing was created"
+    );
+}
+
+/// Decision 27: DD-009 v1 tenants are not memory tenants. A disposable-v1
+/// start with a memory-bindings file, from `--memory-bindings-file` or
+/// `VLITE_MEMORY_BINDINGS_FILE` (the profile from the flag or the
+/// environment), refuses with its typed 409 before the image root is
+/// created, the authority store is contacted or any listener binds; the
+/// bindings file is never read.
+#[test]
+fn disposable_writers_refuse_memory_bindings_before_any_side_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    let (root, target, policy, key, bindings) = (
+        path("writer-images"),
+        path("target.json"),
+        path("policy.json"),
+        path("emulator.key"),
+        path("bindings.json"),
+    );
+    // Never contacted: every case stops before the authority is read.
+    let target_value = serde_json::json!({
+        "account":"devstoreaccount1", "container":"data",
+        "coordination_container":"coordination", "prefix":"writer/",
+        "endpoint":"http://127.0.0.1:10010/devstoreaccount1", "auth":"emulator_shared_key"
+    });
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(
+        &key,
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+    )
+    .unwrap();
+    let disposable_policy = serde_json::json!({
+        "target": target_value, "enabled": true, "drill_every": 0,
+        "archive": {"enabled": true},
+        "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576},
+    });
+    std::fs::write(&policy, disposable_policy.to_string()).unwrap();
+    std::fs::write(&bindings, "do-not-echo-this-secret").unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap().to_string();
+    let rest = [
+        "--writer-image-root",
+        root.as_str(),
+        "--serve-mode",
+        "writer",
+        "--insecure-local",
+        "--authority-target-file",
+        target.as_str(),
+        "--archive-policy-file",
+        policy.as_str(),
+        "--authority-shared-key-file",
+        key.as_str(),
+        "--bind",
+        bind.as_str(),
+    ];
+    let complete = [&["--writer-profile", "disposable-v1"][..], &rest].concat();
+    let flag = [
+        &complete[..],
+        &["--memory-bindings-file", bindings.as_str()],
+    ]
+    .concat();
+    let profile = ("VLITE_WRITER_PROFILE", "disposable-v1");
+    let file = ("VLITE_MEMORY_BINDINGS_FILE", bindings.as_str());
+    for (args, env) in [
+        (&flag[..], &[][..]),
+        (&complete[..], &[file][..]),
+        (&rest[..], &[profile, file][..]),
+    ] {
+        let line = startup_line(args, env);
+        assert_eq!(
+            line["code"], "writer_memory_bindings_unsupported",
+            "{args:?} {env:?}: {line}"
+        );
+        assert_eq!(line["status"], 409, "{line}");
+    }
+    drop(held);
+    let mut left: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "bindings.json",
+            "emulator.key",
+            "policy.json",
+            "target.json"
+        ],
+        "nothing was created"
+    );
 }

@@ -358,6 +358,142 @@ fn payloads_are_strict_and_tagged() {
     }
 }
 
+/// A valid DD-009 transfer request (decision 23(a)) for tenant `T`.
+fn transfer_payload() -> Payload {
+    Payload::Transfer {
+        tenant_id: T.into(),
+        target: TargetBinding {
+            target_id: "dedicated".into(),
+            app_resource_id: APP.into(),
+            environment_resource_id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env".into(),
+            installation_id: "installation".into(),
+            scope_id: "scope".into(),
+            lineage: "0123456789abcdef".into(),
+            authority_store_id: "store".into(),
+            authority_prefix: "authority/".into(),
+            route_receipt_digest: "a".repeat(64),
+            lifecycle_generation: 2u64.into(),
+        },
+        acknowledgement: TransferAcknowledgement {
+            report_id: "b".repeat(64),
+            expected_epoch: 1u64.into(),
+            expected_revision: "c".repeat(32),
+        },
+    }
+}
+
+/// DD-009 decision 23(a): a transfer request is strict. It names its tenant
+/// and retains no content. Its target binding and acknowledgement refuse
+/// unknown fields, and every field is checked before anything is persisted:
+/// the target's identity, ARM resources, authority store, prefix, receipt
+/// digest and lifecycle generation, and the report ID, epoch and revision
+/// acknowledged.
+#[test]
+fn dd009_a_transfer_request_is_strict() {
+    let good = transfer_payload();
+    good.validate().unwrap();
+    assert_eq!(good.kind(), Kind::Transfer);
+    assert_eq!(good.tenant_id(), Some(T));
+    assert!(good.references().is_empty());
+    let raw = serde_json::to_value(&good).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Payload>(raw.clone()).unwrap(),
+        good
+    );
+    assert_eq!(raw["target"]["lifecycle_generation"], "2");
+    for (field, extra) in [
+        ("", "extra"),
+        ("target", "extra"),
+        ("acknowledgement", "actor"),
+    ] {
+        let mut raw = raw.clone();
+        let object = if field.is_empty() {
+            &mut raw
+        } else {
+            &mut raw[field]
+        };
+        object[extra] = json!("x");
+        assert!(
+            serde_json::from_value::<Payload>(raw).is_err(),
+            "{field}.{extra}"
+        );
+    }
+    type Change = fn(&mut TargetBinding, &mut TransferAcknowledgement, &mut String);
+    let rows: [(&str, Change); 24] = [
+        ("tenant", |_, _, tenant| *tenant = "not-a-tenant".into()),
+        ("target id", |t, _, _| t.target_id = String::new()),
+        ("target id charset", |t, _, _| t.target_id = "a b".into()),
+        ("app", |t, _, _| t.app_resource_id = String::new()),
+        ("app not ARM", |t, _, _| t.app_resource_id = "writer".into()),
+        ("app whitespace", |t, _, _| t.app_resource_id.push_str(" x")),
+        ("app too long", |t, _, _| {
+            t.app_resource_id.push_str(&"a".repeat(1024))
+        }),
+        ("environment not ARM", |t, _, _| {
+            t.environment_resource_id = "env".into()
+        }),
+        ("installation", |t, _, _| t.installation_id = String::new()),
+        ("installation charset", |t, _, _| {
+            t.installation_id = "a/b".into()
+        }),
+        ("scope", |t, _, _| t.scope_id = "a".repeat(129)),
+        ("lineage", |t, _, _| t.lineage = "0123456789ABCDEF".into()),
+        ("lineage length", |t, _, _| t.lineage = "0123".into()),
+        ("store", |t, _, _| t.authority_store_id = String::new()),
+        ("store whitespace", |t, _, _| {
+            t.authority_store_id = "a store".into()
+        }),
+        ("prefix", |t, _, _| t.authority_prefix = "authority".into()),
+        ("prefix traversal", |t, _, _| {
+            t.authority_prefix = "../authority/".into()
+        }),
+        ("receipt digest", |t, _, _| {
+            t.route_receipt_digest = "a".repeat(63)
+        }),
+        ("lifecycle generation", |t, _, _| {
+            t.lifecycle_generation = 0u64.into()
+        }),
+        ("report id", |_, a, _| a.report_id = "B".repeat(64)),
+        ("report id length", |_, a, _| a.report_id = "b".repeat(32)),
+        ("epoch", |_, a, _| a.expected_epoch = 0u64.into()),
+        ("revision", |_, a, _| a.expected_revision = "c".repeat(64)),
+        ("revision case", |_, a, _| {
+            a.expected_revision = "C".repeat(32)
+        }),
+    ];
+    for (name, edit) in rows {
+        let mut payload = transfer_payload();
+        let Payload::Transfer {
+            tenant_id,
+            target,
+            acknowledgement,
+        } = &mut payload
+        else {
+            unreachable!()
+        };
+        edit(target, acknowledgement, tenant_id);
+        let error = payload
+            .validate()
+            .err()
+            .unwrap_or_else(|| panic!("{name}: valid"));
+        assert_eq!(
+            (error.status, error.code),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "operation_request_invalid"
+            ),
+            "{name}"
+        );
+    }
+    // An empty authority prefix (the record at the container root) is valid.
+    let mut root = transfer_payload();
+    let Payload::Transfer { target, .. } = &mut root else {
+        unreachable!()
+    };
+    target.authority_prefix = String::new();
+    root.validate().unwrap();
+}
+
 #[test]
 fn stored_intent_with_unknown_fields_is_refused_on_recovery() {
     let w = world();
@@ -3165,6 +3301,66 @@ mod epic_004 {
             serde_json::to_vec(&before.record).unwrap()
         );
         assert_eq!(guards.current().unwrap().unwrap().state, guard::State::Held);
+    }
+
+    /// DD-009 CR-S5-L5: the authority record takes the writer profile the
+    /// control state marked at the tenant's create, so both markers agree.
+    /// An unmarked tenant gets a legacy record, as before. An existing
+    /// record with the other profile, either way, is refused
+    /// `authority_identity_mismatch` and never rewritten.
+    #[test]
+    fn dd009_authority_takes_the_tenant_writer_profile() {
+        use crate::server::authority::WriterProfile;
+        let profile = WriterProfile::DisposableV1;
+        let mark = |w: &World, intent: &Intent| {
+            w.objects
+                .update(NOW, |current| {
+                    current.mark_writer_profile(T, &intent.operation_id, profile)
+                })
+                .unwrap();
+        };
+        let raw = |w: &World| w.memory.raw(&format!("{TARGET}authority.json"));
+
+        let w = world();
+        let intent = seeded(&w);
+        mark(&w, &intent);
+        let store = authority(&w);
+        let observed = establish(&w, &store, &intent).unwrap();
+        assert_eq!(observed.record.writer_profile, Some(profile));
+        assert_eq!(
+            establish(&w, &store, &intent).unwrap().record,
+            observed.record
+        );
+
+        let w = world();
+        let intent = seeded(&w);
+        let store = authority(&w);
+        let observed = establish(&w, &store, &intent).unwrap();
+        assert_eq!(observed.record.writer_profile, None);
+
+        for marked in [true, false] {
+            let w = world();
+            let intent = seeded(&w);
+            if marked {
+                mark(&w, &intent);
+            }
+            let store = authority(&w);
+            store
+                .create_profiled(
+                    "install-1",
+                    "scope-1",
+                    &format!("{LINEAGE:016x}"),
+                    (!marked).then_some(profile),
+                )
+                .unwrap();
+            let before = raw(&w);
+            assert_eq!(
+                establish(&w, &store, &intent).unwrap_err().code,
+                "authority_identity_mismatch",
+                "marked: {marked}"
+            );
+            assert_eq!(raw(&w), before, "marked: {marked}");
+        }
     }
 
     /// ITEM-010 install boundary, both installer designs: establishing

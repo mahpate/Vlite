@@ -37,6 +37,7 @@
 
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
 use super::control_state::{self, Objects, Receipt, Route, Slot, Snapshot};
+use super::failover::api::{DecimalU64, TargetBinding};
 use super::*;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde::Serialize;
@@ -95,6 +96,28 @@ pub(super) enum Payload {
         reason: String,
         data_disposition: DataDisposition,
     },
+    /// DD-009 decision 23(a): one managed transfer (T) of `tenant_id`'s
+    /// writer authority from E to E+1, on exactly `target`, acknowledging
+    /// the loss report `transfer-report` printed. Every field is a binding
+    /// the operation checks against the authority it observes, never
+    /// evidence. Only the CLI accepts it; no HTTPS route does.
+    Transfer {
+        tenant_id: String,
+        target: TargetBinding,
+        acknowledgement: TransferAcknowledgement,
+    },
+}
+
+/// DD-009 decision 23(a): what the operator acknowledged, from one
+/// `transfer-report`: its report ID and the authority epoch and revision
+/// it describes. The controller fills in the journal generations itself;
+/// they are bindings, not knowledge the operator supplies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TransferAcknowledgement {
+    pub(super) report_id: String,
+    pub(super) expected_epoch: DecimalU64,
+    pub(super) expected_revision: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +170,7 @@ impl Payload {
             Self::SetReaders { .. } => Kind::SetReaders,
             Self::Migrate { .. } => Kind::Migrate,
             Self::Retire { .. } => Kind::Retire,
+            Self::Transfer { .. } => Kind::Transfer,
         }
     }
 
@@ -155,7 +179,8 @@ impl Payload {
             Self::Create { .. } => None,
             Self::SetReaders { tenant_id, .. }
             | Self::Migrate { tenant_id, .. }
-            | Self::Retire { tenant_id, .. } => Some(tenant_id),
+            | Self::Retire { tenant_id, .. }
+            | Self::Transfer { tenant_id, .. } => Some(tenant_id),
         }
     }
 
@@ -176,7 +201,7 @@ impl Payload {
                     },
                 ..
             } => vec![reader_profile, scaling_rule],
-            Self::SetReaders { .. } | Self::Retire { .. } => Vec::new(),
+            Self::SetReaders { .. } | Self::Retire { .. } | Self::Transfer { .. } => Vec::new(),
             Self::Migrate {
                 target_profile,
                 migration_profile,
@@ -237,6 +262,19 @@ impl Payload {
                     reason,
                     ..
                 } => is_hex(expected_receipt, 64) && text(reason) && reason.len() <= 512,
+                // DD-009 decision 23(a): the target's form, and what the
+                // operator acknowledged in the authority's own form (a
+                // 64-hex report ID, a positive epoch, a 32-hex revision).
+                Self::Transfer {
+                    target,
+                    acknowledgement,
+                    ..
+                } => {
+                    target.valid()
+                        && is_hex(&acknowledgement.report_id, 64)
+                        && acknowledgement.expected_epoch != DecimalU64::from(0)
+                        && is_hex(&acknowledgement.expected_revision, 32)
+                }
             };
         if ok {
             Ok(())
@@ -1960,8 +1998,11 @@ impl Operations {
 /// ITEM-010: holds the target's lifecycle guard, creates (or finds) its
 /// authority record bound to the recorded seed lineage, verifies it and
 /// enables the writer's claim. An existing record with any other
-/// identity is refused, never reset. The route stays absent, so no
-/// client write is admitted until [`activate_create`].
+/// identity is refused, never reset. DD-009 CR-S5-L5: the writer profile
+/// the control state marked at the tenant's create is part of that
+/// identity, so the authority record and the control state agree. The
+/// route stays absent, so no client write is admitted until
+/// [`activate_create`].
 pub(super) fn establish_authority(
     ops: &Operations,
     objects: &Objects,
@@ -1999,22 +2040,26 @@ pub(super) fn establish_authority(
         guards.hold(&intent.tenant_id, &intent.operation_id)?;
     }
     let lineage = format!("{:016x}", seed.lineage);
+    let profile = snapshot.writer_profile(&intent.tenant_id);
     let observed = match authority.read() {
         Ok(observed) => observed,
-        Err(AuthorityError::Missing) => match authority.create(installation, scope, &lineage) {
-            Err(AuthorityError::Exists) => authority.read()?,
-            created => created?,
-        },
+        Err(AuthorityError::Missing) => {
+            match authority.create_profiled(installation, scope, &lineage, profile) {
+                Err(AuthorityError::Exists) => authority.read()?,
+                created => created?,
+            }
+        }
         Err(error) => return Err(error.into()),
     };
     let record = &observed.record;
     if record.installation_id != installation
         || record.scope_id != scope
         || record.lineage != lineage
+        || record.writer_profile != profile
     {
         return Err(conflict(
             "authority_identity_mismatch",
-            "the target's authority belongs to another installation, scope or lineage",
+            "the target's authority belongs to another installation, scope, lineage or writer profile",
         ));
     }
     guards.enable_writes(&intent.tenant_id, &intent.operation_id)?;
@@ -2770,6 +2815,7 @@ mod aca;
 mod admin;
 mod archive_target;
 mod arm;
+mod binding;
 mod digest;
 pub(super) mod guard;
 pub(super) mod projection;
@@ -2778,8 +2824,10 @@ mod resource_id;
 mod seed;
 mod worker;
 
-pub(super) use admin::Deployments;
+pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
+#[cfg(test)]
+pub(in crate::server) use binding::Binding;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {

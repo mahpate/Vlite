@@ -16,6 +16,7 @@
 //! The legacy `POST /v1/admin/tenants` is unchanged (OD-001).
 use super::*;
 use crate::server::admin::Role;
+use crate::server::failover::operations::phase_two::lifecycle::ControlSlots;
 use crate::server::{audit, cloud_recovery, credentials, tenants, users};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -57,6 +58,15 @@ impl Deployments {
             &format!("{prefix}{}", source.object),
             &format!("{prefix}tenant-operations"),
         ))
+    }
+
+    /// DD-009 CR-S5-L1: the production lifecycle slot port over exactly
+    /// these objects: the control state and the operation records this
+    /// surface reserves slots in and binds targets to. The decision-23
+    /// transfer verbs are its first production caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::server) fn slots(&self) -> ControlSlots<'_> {
+        ControlSlots::new(&self.objects, &self.ops)
     }
 }
 
@@ -1064,6 +1074,27 @@ async fn blocking<T: Send + 'static>(
         .map_err(crate::server::internal)?
 }
 
+/// DD-009 CR-S5-L5: refuses, before any effect, a legacy change to a tenant
+/// the published control state marks as a DD-009 managed tenant (409
+/// `lifecycle_managed_tenant`), and any legacy change while that state
+/// cannot be read. Without tenant deployments there is no control state to
+/// read here, and before one is published no tenant can be marked: both
+/// allow the change, whose publication `Objects::apply` still checks.
+pub(in crate::server) async fn refuse_managed_tenant(
+    service: &Service,
+    tenant: &str,
+) -> Result<(), ApiError> {
+    let Some(deployments) = service.tenant_deployments.clone() else {
+        return Ok(());
+    };
+    let tenant = tenant.to_owned();
+    blocking(move || match deployments.objects.read_published()? {
+        Some((snapshot, _)) => snapshot.refuse_managed(&tenant),
+        None => Ok(()),
+    })
+    .await
+}
+
 fn now() -> u64 {
     crate::server::admin::now_ms() as u64
 }
@@ -1949,6 +1980,78 @@ mod tests {
             "\"operation_id\":\"{}\"",
             operation["operation_id"].as_str().unwrap()
         )));
+    }
+
+    /// DD-009 CR-S5-L5: with tenant deployments configured, the legacy
+    /// `DELETE /v1/admin/tenants/{id}` refuses a tenant the published
+    /// control state marks as a DD-009 managed tenant (409
+    /// `lifecycle_managed_tenant`) before it changes anything: the local
+    /// tenant and the audit log are unchanged. A control state that cannot
+    /// be read refuses too (503), and an unmarked tenant is still deleted.
+    #[tokio::test]
+    async fn dd009_admin_delete_refuses_a_managed_tenant_before_any_effect() {
+        let f = fixture();
+        let operation = f.create("onboard-contoso").await;
+        let tenant = operation["tenant_id"].as_str().unwrap().to_owned();
+        let id = operation["operation_id"].as_str().unwrap().to_owned();
+        f.deployments()
+            .objects
+            .update(NOW, |current| {
+                current.mark_writer_profile(
+                    &tenant,
+                    &id,
+                    crate::server::authority::WriterProfile::DisposableV1,
+                )
+            })
+            .unwrap();
+        let audit = || std::fs::read_to_string(f.directory.path().join("audit.jsonl")).unwrap();
+        let local = || tenants::Store::load(f.directory.path()).unwrap();
+        let before = audit();
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{tenant}"), None)
+            .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("lifecycle_managed_tenant")),
+            "{body}"
+        );
+        assert_eq!(local().name(&tenant).as_deref(), Some("contoso"));
+        assert_eq!(audit(), before);
+
+        f.memory.fault(Op::Get, CONTROL, Fault::Refuse, 0, 1);
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("control_state_unavailable")
+            ),
+            "{body}"
+        );
+        assert_eq!(local().name(ROUTED).as_deref(), Some("routed"));
+        assert_eq!(audit(), before);
+
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(local().name(ROUTED), None);
+    }
+
+    /// DD-009 CR-S5-L5: before the control state is published no tenant
+    /// can be marked, so the legacy deletion is unchanged.
+    #[tokio::test]
+    async fn dd009_admin_delete_without_a_published_control_state_is_unchanged() {
+        let f = fixture();
+        f.memory.remove(CONTROL);
+        let (status, body) = f
+            .call("DELETE", &format!("/v1/admin/tenants/{ROUTED}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let local = tenants::Store::load(f.directory.path()).unwrap();
+        assert_eq!(local.name(ROUTED), None);
     }
 
     #[tokio::test]
@@ -3695,6 +3798,42 @@ mod tests {
         let path = format!("/v1/admin/tenant-deployments/{ROUTED}/readers");
         let (status, _) = f.call("POST", &path, Some(retire)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// DD-009 decision 23(a): no HTTPS route accepts a transfer (the HTTPS
+    /// accept route, A3, is deferred; only `tenant-deployment transfer`
+    /// accepts one). Every submit route refuses a valid transfer request as
+    /// not its own kind, before anything is persisted.
+    #[tokio::test]
+    async fn dd009_no_https_route_accepts_a_transfer() {
+        let f = fixture();
+        let request = json!({
+            "idempotency_key": "transfer-1",
+            "request": {"kind": "transfer", "tenant_id": ROUTED,
+                "target": {"target_id": "dedicated",
+                    "app_resource_id": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/containerApps/writer",
+                    "environment_resource_id": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env",
+                    "installation_id": "installation", "scope_id": "scope",
+                    "lineage": "0123456789abcdef", "authority_store_id": "store",
+                    "authority_prefix": "authority/", "route_receipt_digest": "a".repeat(64),
+                    "lifecycle_generation": "2"},
+                "acknowledgement": {"report_id": "b".repeat(64), "expected_epoch": "1",
+                    "expected_revision": "c".repeat(32)}},
+        });
+        let payload: Payload = serde_json::from_value(request["request"].clone()).unwrap();
+        payload.validate().unwrap();
+        let before = f.memory.names();
+        for path in [
+            "/v1/admin/tenant-deployments".to_owned(),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/readers"),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/migrations"),
+            format!("/v1/admin/tenant-deployments/{ROUTED}/retire"),
+        ] {
+            let (status, body) = f.call("POST", &path, Some(request.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "operation_request_invalid", "{path}");
+        }
+        assert_eq!(f.memory.names(), before, "nothing was persisted");
     }
 
     /// ITEM-008: the legacy reader-pin path rewrites whole set records;

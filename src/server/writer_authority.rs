@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::{
     ApiError, Service,
-    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, Record},
+    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, Record, WriterProfile},
     cloud_backup::{MAX_DATABASE_BYTES, PinKind, Sets},
     cloud_recovery::{Staging, rename_no_replace, sync_directory},
     gateway_mode::{flags, utf8},
@@ -16,10 +16,12 @@ use super::{
 };
 
 pub(in crate::server) mod barrier;
+/// DD-009 S2c: the disposable writer's startup.
+mod disposable;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
 pub(in crate::server) mod image;
 
-const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>]";
+const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]";
 
 fn describe(error: AuthorityError) -> String {
     let error = ApiError::from(error);
@@ -27,7 +29,7 @@ fn describe(error: AuthorityError) -> String {
 }
 
 fn summary(record: &Record) -> Value {
-    json!({
+    let mut summary = json!({
         "schema": record.schema,
         "installation_id": record.installation_id,
         "scope_id": record.scope_id,
@@ -38,11 +40,48 @@ fn summary(record: &Record) -> Value {
         "writer_present": record.writer_id.is_some(),
         "base": record.base,
         "head": record.head,
-    })
+    });
+    // CR-S5-S2b: only a marked record names its profile, so legacy output
+    // is unchanged.
+    if let Some(profile) = record.writer_profile {
+        summary["writer_profile"] = json!(profile);
+    }
+    summary
+}
+
+/// CR-S5-S2a: a writer claims only a target created for its own profile
+/// (`None`: legacy, the absent marker), checked before its claim.
+fn check_profile(record: &Record, profile: Option<WriterProfile>) -> Result<(), String> {
+    if record.writer_profile == profile {
+        return Ok(());
+    }
+    let name = |profile: Option<WriterProfile>| match profile {
+        None => "legacy",
+        Some(WriterProfile::DisposableV1) => "disposable-v1",
+    };
+    Err(base_refusal(
+        "writer_profile_mismatch",
+        format!(
+            "the writer authority was created for a {} writer and this writer is {}",
+            name(record.writer_profile),
+            name(profile)
+        ),
+    ))
 }
 
 /// Blocking operator command; call off the async runtime.
 pub fn authority_command(args: &[OsString]) -> Result<Value, String> {
+    authority_command_with(args, |target, key| {
+        WriterAuthority::connect(target, key).map(|authority| authority.store)
+    })
+}
+
+/// [`authority_command`] with the store connection injected, so tests can
+/// use a fake store. `connect` runs only after every argument is valid.
+fn authority_command_with(
+    args: &[OsString],
+    connect: impl FnOnce(&Path, Option<&Path>) -> Result<AuthorityStore, String>,
+) -> Result<Value, String> {
     let verb = match args.first().and_then(|arg| arg.to_str()) {
         Some("init") => "init",
         Some("show") => "show",
@@ -55,9 +94,22 @@ pub fn authority_command(args: &[OsString]) -> Result<Value, String> {
         }
         let mut allowed = vec!["--target-file", "--shared-key-file"];
         if verb == "init" {
-            allowed.extend(["--installation-id", "--scope-id", "--lineage"]);
+            allowed.extend([
+                "--installation-id",
+                "--scope-id",
+                "--lineage",
+                "--writer-profile",
+            ]);
         }
         let mut values = flags(&args[1..], &allowed, AUTHORITY_USAGE)?;
+        let profile = match values.remove("--writer-profile") {
+            None => None,
+            Some(value) => match value.to_str() {
+                Some("legacy") => None,
+                Some("disposable-v1") => Some(WriterProfile::DisposableV1),
+                _ => return Err(usage("--writer-profile must be legacy or disposable-v1")),
+            },
+        };
         let mut required = |name: &str| {
             values
                 .remove(name)
@@ -74,12 +126,12 @@ pub fn authority_command(args: &[OsString]) -> Result<Value, String> {
             None
         };
         let key = values.remove("--shared-key-file").map(PathBuf::from);
-        let authority = WriterAuthority::connect(&target, key.as_deref())?;
+        let store = connect(&target, key.as_deref())?;
         let observed = match init {
             Some((installation, scope, lineage)) => {
-                authority.store.create(&installation, &scope, &lineage)
+                store.create_profiled(&installation, &scope, &lineage, profile)
             }
-            None => authority.store.read(),
+            None => store.read(),
         }
         .map_err(describe)?;
         Ok(summary(&observed.record))
@@ -103,6 +155,12 @@ pub struct WriterAuthority {
     target: super::cloud_backup::Target,
     sets: Sets,
     prepared: Option<Prepared>,
+    /// The validated `--archive-policy-file`, for CR-S3-1's profile binding.
+    policy: Option<super::backup_policy::Policy>,
+    /// DD-009 S2c: a disposable writer's restored attempt.
+    image: Option<disposable::PreparedImage>,
+    /// Decision 27: whether this start configures a memory-bindings file.
+    memory_bindings: bool,
 }
 
 struct Prepared {
@@ -130,12 +188,78 @@ fn restore_error(error: ApiError) -> String {
     }
 }
 
+/// Decision 22c: the HTTP status of each typed refusal a writer authority
+/// startup ends with (each as its own constructor assigns it); `None` for
+/// any other error text.
+fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    Some(match code {
+        "invalid_arguments" | "invalid_target" | "invalid_shared_key" => StatusCode::BAD_REQUEST,
+        "writer_authority_exists"
+        | "writer_authority_conflict"
+        | "writer_authority_claimed"
+        | "writer_authority_lineage_mismatch"
+        | "writer_authority_base_unverified"
+        | "writer_authority_base_mismatch"
+        | "writer_authority_target_mismatch"
+        | "writer_fenced"
+        | "writer_profile_mismatch"
+        | "writer_memory_bindings_unsupported"
+        | "writer_image_root_unverified"
+        | "writer_image_base_missing"
+        | "lifecycle_reserved"
+        | "lifecycle_write_disabled"
+        | "cloud_set_unavailable"
+        | "cloud_pins_full"
+        | "reader_capacity_exceeded" => StatusCode::CONFLICT,
+        "writer_image_space_insufficient" | "restore_insufficient_space" => {
+            StatusCode::INSUFFICIENT_STORAGE
+        }
+        "writer_authority_missing"
+        | "writer_authority_unavailable"
+        | "writer_authority_unresolved"
+        | "lifecycle_guard_unavailable"
+        | "lifecycle_guard_invalid" => StatusCode::SERVICE_UNAVAILABLE,
+        "writer_authority_invalid" | "cloud_store_failed" => StatusCode::BAD_GATEWAY,
+        "internal_error" | "ha_control_failed" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => return None,
+    })
+}
+
 impl WriterAuthority {
+    /// Decision 22c: the JSON line a writer authority startup prints when it
+    /// fails: the error text, and for a typed refusal its `code` and HTTP
+    /// `status`. Nothing was served: no listener binds before the claim.
     #[doc(hidden)]
-    pub fn validate_archive_policy(&self, path: &Path) -> Result<(), String> {
+    pub fn refusal_line(error: &str) -> Value {
+        let mut line = json!({ "error": error });
+        if let Some((code, _)) = error.split_once(": ")
+            && let Some(status) = refusal_status(code)
+        {
+            line["code"] = json!(code);
+            line["status"] = json!(status.as_u16());
+        }
+        line
+    }
+
+    /// Reads and checks the writer archive policy against this authority's
+    /// target, and keeps it for the profile binding (CR-S3-1).
+    #[doc(hidden)]
+    pub fn validate_archive_policy(&mut self, path: &Path) -> Result<(), String> {
         let policy = super::backup_policy::read_writer_policy(path).map_err(|e| e.to_string())?;
         super::backup_policy::check_writer_target(&policy.target, &self.target)
-            .map_err(|error| format!("{}: {}", error.code, error.message))
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        self.policy = Some(policy);
+        Ok(())
+    }
+
+    /// Decision 27: records whether this start configures a memory-bindings
+    /// file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). A
+    /// disposable-v1 writer refuses one before its root, its authority read
+    /// or any attempt; a legacy writer is unaffected.
+    #[doc(hidden)]
+    pub fn set_memory_bindings(&mut self, configured: bool) {
+        self.memory_bindings = configured;
     }
 
     #[doc(hidden)]
@@ -161,6 +285,9 @@ impl WriterAuthority {
             target,
             sets,
             prepared: None,
+            policy: None,
+            image: None,
+            memory_bindings: false,
         })
     }
 
@@ -184,16 +311,20 @@ impl WriterAuthority {
     /// Blocking startup recovery, before opening the database or claiming authority.
     #[doc(hidden)]
     pub fn prepare_database(&mut self, database: &Path) -> Result<Option<Value>, String> {
-        if self.prepared.is_some() {
+        if self.prepared.is_some() || self.image.is_some() {
             return Err(base_refusal(
                 "writer_authority_conflict",
                 "writer startup was already prepared; it cannot be retried",
             ));
         }
+        // CR-S3-1: a legacy start binds no enrollment, so a policy that
+        // carries a disposable budget is refused before the authority read.
+        super::writer_fence::admission::bind(None, self.policy.as_ref())?;
         let observed = self.store.read().map_err(|error| match error {
             AuthorityError::Invalid => mismatch("the archived base authority record is invalid"),
             error => describe(error),
         })?;
+        check_profile(&observed.record, None)?;
         self.prepared = Some(Prepared {
             observed: observed.clone(),
             restored: None,
@@ -253,6 +384,7 @@ impl WriterAuthority {
             &download,
             "writer startup base restore",
             MAX_DATABASE_BYTES,
+            &mut || {},
         )?;
         // The engine has no WAL or lock sidecar. Drop the disposable ANN cache
         // so no cache from the superseded database can be loaded after restore.
@@ -289,8 +421,10 @@ impl WriterAuthority {
 /// Pins `base`, downloads at most `capacity` bytes of it into the empty
 /// private `download` directory, and verifies it against `record`: set,
 /// manifest, HA scope, epoch, lineage, the replayed head and the restored
-/// sequence. The pin is always released; the verified file stays in
-/// `download`. Returns its path and lineage.
+/// sequence. `before_replay` runs once, just before the archived head is
+/// replayed (DD-009 barrier `during-restore-replay`). The pin is always
+/// released; the verified file stays in `download`. Returns its path and
+/// lineage.
 fn restore_base(
     sets: &Sets,
     record: &Record,
@@ -298,6 +432,7 @@ fn restore_base(
     download: &Path,
     pin_reason: &str,
     capacity: u64,
+    before_replay: &mut dyn FnMut(),
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
@@ -330,6 +465,7 @@ fn restore_base(
                 "the base set, manifest, epoch or lineage differs from the authority",
             ));
         }
+        before_replay();
         sets.restore_ha_head(&fetched, download, base)
             .map_err(restore_error)?;
         let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
@@ -385,6 +521,7 @@ fn claim_prepared(
         Some(prepared) => (prepared.observed, prepared.restored),
         None => (store.read().map_err(describe)?, None),
     };
+    check_profile(&observed.record, None)?;
     if lineage.map(|lineage| format!("{lineage:016x}")).as_deref()
         != Some(observed.record.lineage.as_str())
     {
@@ -468,7 +605,7 @@ impl Service {
 
     /// Blocking startup enrollment, immediately after choosing writer serve mode.
     #[doc(hidden)]
-    pub fn with_writer_authority(self, authority: WriterAuthority) -> Result<Self, String> {
+    pub fn with_writer_authority(self, mut authority: WriterAuthority) -> Result<Self, String> {
         if self.serve.mode != super::ServeMode::Writer {
             return Err("invalid_arguments: writer authority needs --serve-mode writer".into());
         }
@@ -478,6 +615,9 @@ impl Service {
             .map_err(|_| "internal_error: cannot inspect the startup database".to_owned())?
             .as_ref()
             .map(|database| database.sequence);
+        if let Some(image) = authority.image.take() {
+            return disposable::claim(self, authority, image, sequence);
+        }
         let fence = claim_prepared(authority.store, self.lineage, sequence, authority.prepared)?
             .with_target(authority.target);
         self.with_writer_fence(fence)
@@ -547,9 +687,9 @@ async fn recheck(
 mod tests {
     use super::*;
     use crate::server::{
-        authority::Record,
+        authority::{Record, WriterProfile},
         cloud_backup::fake::{Fault, Memory, Op},
-        cloud_recovery::tests::{Env, checkpoint_ha, setup_ha},
+        cloud_recovery::tests::{Env, checkpoint_ha, setup_ha, setup_ha_profiled},
     };
     use std::sync::Arc;
 
@@ -638,6 +778,157 @@ mod tests {
         assert_eq!(claim(store, Some(LINEAGE)).unwrap().epoch(), Some(1));
     }
 
+    /// CR-S5-S2b: `authority init --writer-profile` writes that profile at
+    /// creation (`legacy`, the default, writes none), and `init` and `show`
+    /// print `writer_profile` only for a marked record, so legacy output and
+    /// record bytes are unchanged. A refused value never reaches the store.
+    #[test]
+    fn authority_init_writes_the_requested_profile_and_show_names_it() {
+        let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let run = |memory: &Arc<Memory>, args: &[&str]| {
+            authority_command_with(&os(args), |_, _| {
+                Ok(AuthorityStore::new(memory.clone(), "test/".into()))
+            })
+        };
+        let init = [
+            "init",
+            "--target-file",
+            "target.json",
+            "--installation-id",
+            "installation",
+            "--scope-id",
+            "scope",
+            "--lineage",
+            "0123456789abcdef",
+        ];
+        let show = ["show", "--target-file", "target.json"];
+        let keys = |value: &Value| {
+            let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let legacy = [
+            "base",
+            "epoch",
+            "head",
+            "installation_id",
+            "lineage",
+            "phase",
+            "revision",
+            "schema",
+            "scope_id",
+            "writer_present",
+        ];
+        for profile in [&[][..], &["--writer-profile", "legacy"]] {
+            let memory = Arc::new(Memory::default());
+            let created = run(&memory, &[&init[..], profile].concat()).unwrap();
+            assert_eq!(keys(&created), legacy, "{profile:?}");
+            let raw = String::from_utf8(memory.raw(KEY).unwrap()).unwrap();
+            assert!(!raw.contains("writer_profile"), "{raw}");
+            assert_eq!(keys(&run(&memory, &show).unwrap()), legacy, "{profile:?}");
+        }
+        let memory = Arc::new(Memory::default());
+        let created = run(
+            &memory,
+            &[&init[..], &["--writer-profile", "disposable-v1"]].concat(),
+        )
+        .unwrap();
+        assert_eq!(created["writer_profile"], "disposable-v1");
+        let record: Record = serde_json::from_slice(&memory.raw(KEY).unwrap()).unwrap();
+        assert_eq!(record.writer_profile, Some(WriterProfile::DisposableV1));
+        let shown = run(&memory, &show).unwrap();
+        assert_eq!(shown["writer_profile"], "disposable-v1");
+        assert_eq!(keys(&shown).len(), legacy.len() + 1);
+
+        let refused = |args: &[&str], says: &str| {
+            let error =
+                authority_command_with(&os(args), |_, _| -> Result<AuthorityStore, String> {
+                    panic!("refused arguments must not reach the store")
+                })
+                .unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments: ") && error.contains(says),
+                "{args:?}: {error}"
+            );
+            assert!(!error.contains("do-not-echo-this-secret"), "{error}");
+        };
+        let bad = "--writer-profile must be legacy or disposable-v1";
+        for value in [
+            "Disposable-v1",
+            "disposable-v2",
+            "",
+            "do-not-echo-this-secret",
+        ] {
+            refused(&[&init[..], &["--writer-profile", value]].concat(), bad);
+        }
+        refused(
+            &[&show[..], &["--writer-profile", "legacy"]].concat(),
+            "is not an option of this command",
+        );
+    }
+
+    /// CR-S5-S2a: a legacy writer refuses a record marked `disposable-v1`
+    /// before its claim. With or without a base, nothing is restored, pinned,
+    /// read from a set or written, and the local database is untouched.
+    #[test]
+    fn legacy_writer_refuses_a_disposable_profile_record_before_any_effect() {
+        let marked = Some(WriterProfile::DisposableV1);
+        let mismatch = |error: String| {
+            assert!(error.starts_with("writer_profile_mismatch: "), "{error}");
+            assert!(error.contains("disposable-v1"), "{error}");
+        };
+        let memory = Arc::new(Memory::default());
+        let fresh = || {
+            let store = AuthorityStore::new(memory.clone(), "test/".into());
+            if memory.raw(KEY).is_none() {
+                store
+                    .create_profiled("installation", "scope", "0123456789abcdef", marked)
+                    .unwrap();
+            }
+            store
+        };
+        let before = {
+            fresh();
+            memory.raw(KEY)
+        };
+        mismatch(claim(fresh(), Some(LINEAGE)).err().unwrap());
+        assert_eq!(memory.raw(KEY), before, "a refused claim must not write");
+
+        for (with_base, existing) in [(false, false), (true, false), (true, true)] {
+            let (env, store, _) = setup_ha_profiled(marked);
+            let mut authority = prepared(&env, &store);
+            if !with_base {
+                // A fresh marked record and no database: the profile refusal
+                // comes before the missing-database one.
+                authority.store = fresh();
+            }
+            let key = format!("vlite/prod/sets/{}/record.json", env.set_id);
+            env.meta.hook(Op::Get, &key, || {
+                panic!("a refused writer accessed the set")
+            });
+            let database = env.dir.path().join("writer.vlite");
+            if existing {
+                std::fs::write(&database, b"local bytes").unwrap();
+            }
+            let entries = || {
+                let mut names: Vec<_> = std::fs::read_dir(env.dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let (files, record) = (entries(), env.meta.raw("vlite/prod/authority.json"));
+            mismatch(authority.prepare_database(&database).unwrap_err());
+            assert_eq!(entries(), files, "{with_base} {existing}");
+            assert_eq!(env.meta.raw("vlite/prod/authority.json"), record);
+            if existing {
+                assert_eq!(std::fs::read(&database).unwrap(), b"local bytes");
+            }
+            assert_eq!(env.pins(), 0);
+        }
+    }
+
     fn prepared(env: &Env, store: &AuthorityStore) -> WriterAuthority {
         let observed = store.read().unwrap();
         store
@@ -652,6 +943,9 @@ mod tests {
             )
             .unwrap(),
             prepared: None,
+            policy: None,
+            image: None,
+            memory_bindings: false,
         }
     }
 
@@ -921,6 +1215,9 @@ mod tests {
                 )
                 .unwrap(),
                 prepared: None,
+                policy: None,
+                image: None,
+                memory_bindings: false,
             };
             let before = store.read().unwrap().record;
             let files = entries(env.dir.path());
