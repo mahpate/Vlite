@@ -427,7 +427,7 @@
 
 - **Finding (gap report G4).** F2 makes `reconcile` re-read the reservation claim first, so a superseded operation gets `Stale` before its authority is read. That is right for current permission, but it left no way to settle what the old operation's T did. The frozen contract requires one: "An old operation whose authority CAS won before step 3 is ordered before the new reservation and is reconciled, never erased."
 - **Decision.** A read-only `Driver::history(id) -> Result<TransferHistory, Error>`. It checks no claim, owner or proof and writes nothing, so it still answers for a superseded operation. It returns the new `TransferHistory`, never a `Status`, so nothing it returns is a dispatch, start or admission ticket, and `reconcile` is unchanged (still `Stale` for superseded work). The classification:
-  - `NotDispatched`: the journal never reached `Reconciling` (`Accepted`, `Reserved`, `ReportReady`, `Acknowledged`, `TransferPending`, `Cancelled`). Dispatch persists `Reconciling` before its CAS, so this operation never issued T.
+  - `NotDispatched`: the journal never reached `Reconciling` (`Accepted`, `Reserved`, `ReportReady`, `Acknowledged`, `TransferPending`, `Cancelled`). Dispatch persists `Reconciling` before its CAS, so this operation never issued T. (As first written, the patch below kept this promise only for a `Cancelled` record that has an execution. Review CR-S5-3 below extends it to a cancel before any reservation.)
   - `Landed`: a sealed `TransferPrepared` receipt, or, in `Reconciling`, the authority record equals this operation's exact candidate under an ETag other than the expected one. The candidate's revision digests the operation, reservation, expected ETag and report, so no other operation writes that record.
   - `Lost`: in `Reconciling`, the authority is still at E, but not under the expected ETag. The CAS's version is retired and E only rises, so T did not land and never can.
   - `Overtaken`: in `Reconciling`, the authority has moved past E without being the candidate (a later transfer, or a writer claim on top of this T). T can no longer land, but whether it landed first cannot be read from the current authority.
@@ -537,7 +537,7 @@
     - `Managed::check` reads the slot, then calls `Guards::check_owner_transfer` with the owner's exact target prefix, tenant, operation and full fence (G2). It only reads; nothing releases the guard.
     - Safety proofs, authority observations, the barrier and the CAS come from the inner adapter unchanged, so lifecycle ownership is never a safety proof (T14).
   - **Step 6's receipt (G6).** `Driver<Managed>::transferred(id)` reconciles read-only (it never dispatches) and checks the lifecycle owner again. It returns `TransferReceipt { operation_id, record, etag }` from the sealed `TransferPrepared` journal. The receipt is a T receipt only: it releases neither the slot nor the guard and records no lifecycle success. `after_transfer(id, &mut impl Suffix)` hands the receipt to the port for steps 7-10 (S2-S6) and returns the suffix's error unchanged. A retry reads the same receipt again; T never runs again. A superseded operation gets `Stale` (F2) from `transferred`, and `history` settles its T (G4).
-- **Agent decisions, made under the delegation (reversible; for the owner to confirm).**
+- **Agent decisions, made under the delegation (reversible; for the owner to confirm).** Coordinator decision 13, also under the delegation, confirmed all four. Its reasoning: `own` checks the slot before any write; a takeover needs `ActuatorStopped`; and every acting step rechecks the slot and `check_owner_transfer` at the journal's current fence, so a takeover cannot cause a second T.
   - **The phase-two owner is the lifecycle operation, not the actuator attempt.** The frozen contract's step 1 makes the journal fence the ownership token, so the fence tells attempts apart. An attempt that takes the operation over, with proof that the former one stopped, therefore continues the same phase-two journal: it seals the T that landed and reads its receipt. A retained fence is refused at every acting step. With the attempt as owner, which the first draft of this slice used, a takeover by any other attempt could neither seal nor cancel its predecessor's journal, and only the same attempt string could resume. That is a liveness defect with no safety benefit, because every acting step is already fenced. The status `attempt_id` of a managed failover therefore holds the lifecycle operation ID.
   - **A requested cancellation refuses new effects, never settling.** It refuses reserve, report, acknowledge, prepare, dispatch (both checks) and the suffix. It does not refuse the cancel itself, the reconcile seal of a T that landed, or reading the receipt. The slot holder, the fence and the guard are required either way. This is FR-006 ("reconcile exact outcomes"). A request can land between the dispatch's last check and its CAS, and T then lands anyway; refusing the seal would leave that exact outcome unrecordable. A request that lands after the dispatch is journaled but before its last check stops T. The ticket is then consumed exactly like a lost proof: the journal stays `Reconciling`, and `history` settles the operation once a newer reservation supersedes it.
   - **Rollback, cancel and replay never go back past T (G9).** Steps 1-6 write no route. Cancel exists only before T: it seals the phase-two journal `Cancelled`, and the route and authority were never touched. After T nothing restores E. Phase two refuses cancel, replay and re-dispatch of a transferred operation. No authority API lowers E, and a CAS on the pre-transfer version loses. G9 (`079833ad`, landing with batch `24200a3b`) refuses a route write back to E once E+1 is published, with 409 `route_epoch_regression`, so a cancelled or failed lifecycle past T only moves forward (CR-S5-L4). A retry, including a takeover's, reads the same receipt. `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing` pins the steps 1-6 part. A row that composes it with G9's route write follows once `24200a3b` reaches `mahpate-vlite-ha-continue`.
@@ -867,9 +867,132 @@
   - A retained fence calling `reconcile` on a sealed journal still gets the historical status, which is read-only and writes nothing; `transferred` adds the owner check before any receipt.
   - Nothing here releases the slot, completes the lifecycle or admits data. Those need the step 7-10 receipts (S2-S6, CR-S5-L4).
 
+## Review CR-S5-3 and CR-S5-4: `history` settles a cancel before any reservation, and attributes `Landed` only to the exact candidate
+
+- **Findings** (independent S5 review: pool `28db9a64`, report `a7844a7d`).
+  - **CR-S5-3** (F2, low; it failed closed). An operation cancelled before any reservation had no valid history. `cancel_accepted` (`failover_operations.rs`) writes a `Cancelled` record with no execution, and `validate_record` accepts it. But `history`'s no-execution branch admitted only `Accepted` and returned `Invalid` for it, although the G4 decision above lists `Cancelled` as `NotDispatched`.
+  - **CR-S5-4** (coverage). No test showed that each input of the candidate's revision digest is needed to attribute `Landed`, and `history`'s refusals were only partly pinned.
+  - **F3** (a doc note): see the end of this section.
+- **Decision.**
+  - An execution-less record settles `NotDispatched` when its status is exactly the accepted status (`initial_status`) or exactly the status `cancel_accepted` writes (`cancelled_status`). Any other execution-less record is `Invalid`; no other invalid state becomes `NotDispatched`.
+  - `load` already refuses any other execution-less record (`validate_record` admits exactly these two), so `history`'s own check is a second gate. It compares whole statuses rather than trusting the phase.
+- **Patch (`src/server/failover_phase_two.rs`).**
+
+  ```diff
+   use super::{
+  -    AcceptedOperation, OperationError, OperationJournal, OperationRecord, initial_status,
+  -    validate_record,
+  +    AcceptedOperation, OperationError, OperationJournal, OperationRecord, cancelled_status,
+  +    initial_status, validate_record,
+   };
+  @@ fn history(&mut self, id: &str) -> Result<TransferHistory, Error>
+           let current = self.load(id)?;
+           let Some(execution) = current.record.execution.as_ref() else {
+  -            return match current.record.status.phase {
+  -                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
+  -                _ => Err(Error::Invalid),
+  -            };
+  +            // Never reserved, so never dispatched: the accepted record, or
+  +            // the one `cancel_accepted` writes (review CR-S5-3). Exactly
+  +            // those two; any other execution-less record is not history.
+  +            let (status, intent) = (&current.record.status, &current.record.intent);
+  +            return if *status == initial_status(intent) || *status == cancelled_status(intent) {
+  +                Ok(TransferHistory::NotDispatched)
+  +            } else {
+  +                Err(Error::Invalid)
+  +            };
+           };
+  ```
+
+  The test fixture (`failover_phase_two_tests.rs`) gains one field. The fake store cannot return an empty ETag, or the expected ETag with other content, so those reads come from an override:
+
+  ```diff
+   struct RecordingAdapter {
+       ...
+       clock: Option<(u64, u64)>,
+  +    /// A read the fake store cannot produce (an empty ETag, or the expected
+  +    /// ETag with other content), returned by `authority` instead of reading.
+  +    authority_override: Option<Snapshot>,
+   }
+  @@ fn authority(&mut self, target: &TargetBinding) -> Result<Snapshot, Error>
+           self.check_target(target)?;
+  +        if let Some(snapshot) = &self.authority_override {
+  +            return Ok(snapshot.clone());
+  +        }
+  ```
+
+  `World::adapter` sets it to `None`, so every other test reads the store as before.
+- **Tests (`failover_phase_two_tests.rs`).** New helpers: `put_authority` (writes an authority record under a new ETag) and `retained_execution` (the journaled execution).
+  - `phase_two_history_settles_an_operation_cancelled_before_any_reservation` (CR-S5-3). Accepted, and accepted then `cancel_accepted`: each settles `NotDispatched`, with every object's bytes and version unchanged and no CAS. A cancelled record whose status was rewritten (operation generation 3, no execution) is refused with `Journal(Corrupt)`, never settled.
+  - Digest independence (CR-S5-4), one test per input of the candidate's revision digest: `phase_two_landed_needs_this_operation_id`, `phase_two_landed_needs_this_reservation` (the owner changed), `phase_two_landed_needs_this_expected_etag` and `phase_two_landed_needs_this_report_id`. They share `landed_only_from_the_exact_candidate`:
+    - From an uncertain dispatch (`Reconciling`, one CAS that did not land), it builds the variant with the production `candidate()`, changing exactly that one input.
+    - It asserts the variant differs from this operation's candidate only in the revision, and writes it as the authority.
+    - `history` must return `Overtaken`, not `Landed`, and the settling `reconcile` must return `Conflict`, not seal. Nothing is written, there is still one CAS, and the journal stays `Reconciling`.
+    - Because both sides call the production `candidate`, a digest that dropped the input would make the variant this operation's own candidate.
+  - `phase_two_history_refuses_what_it_cannot_attribute` (CR-S5-4). Nine rows, each from an uncertain dispatch, each changing one thing; `history` must return the exact error, write nothing and make no other CAS:
+
+    | Row | Change | Expected |
+    |---|---|---|
+    | foreign installation | the authority is the initial record with another `installation_id` | `Binding` |
+    | foreign scope | the same with another `scope_id` | `Binding` |
+    | foreign lineage | the same with another `lineage` | `Binding` |
+    | empty ETag | the adapter reads this operation's candidate under an empty ETag (override) | `Invalid` |
+    | the expected ETag with other content | the adapter reads this operation's candidate under the expected ETag (override) | `Invalid` |
+    | a lower epoch | E is 2 (the authority is raised before the reservation), then the valid epoch-1 record is written back | `Invalid` |
+    | an unparseable journal | the journal object is `{` | `Journal(Corrupt)` |
+    | a journal candidate rewritten to the authority's record | the authority and the journal's candidate both get another revision | `Journal(Corrupt)` |
+    | an authority read error | the store fails the authority read with an unknown result | `Indeterminate` |
+
+    The binding rows use the expected epoch and the override rows use this operation's own candidate. That way, dropping any one check turns the refusal into a settlement (`Lost` or `Landed`) rather than into another error.
+  - Selector: `cargo test --locked --features server --lib -- phase_two_history_settles_an_operation_cancelled phase_two_landed_needs_this phase_two_history_refuses_what_it_cannot_attribute`.
+- **Red.**
+  - CR-S5-3, against the code before the patch: `test result: FAILED. 0 passed; 1 failed`, at `cancelled: true` with `left: Err(Invalid)`, `right: Ok(NotDispatched)`.
+  - The CR-S5-4 tests pin behaviour that already held, so they pass without the patch: M-R1 below restores the pre-patch branch, and only the CR-S5-3 test fails. Their failing-first evidence is the mutation table: each test or row fails against the mutation that removes its guard.
+- **Green.** On the merged tree (`f15523ea`, which is HA `24200a3b` merged into `9a3d1cbb`) plus this slice, the mutation selector passes 191 and fails 0 (3041 lib tests in total). On the same tree:
+  - `cargo fmt --check` passes;
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes;
+  - the full lib passes: 3031 passed, 0 failed, 10 ignored.
+
+  After the mutation batch, clippy's `type_complexity` required the refusal row's type to become the alias `HistoryRefusal`. That changes a signature only, not the test's behaviour.
+- **Mutations** (mutation selector, 191 tests). Every failure is the intended assertion; the row or input named in the panic is quoted.
+
+  | ID | Exact mutation | Result | Failing tests |
+  |---|---|---|---|
+  | M-R1 | The pre-patch branch: `match current.record.status.phase { OperationPhase::Accepted => Ok(NotDispatched), _ => Err(Invalid) }` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: true`: `Err(Invalid)`, not `Ok(NotDispatched)`) |
+  | M-R2 | The accepted status dropped: `if *status == cancelled_status(intent) {` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: false`: `Err(Invalid)`) |
+  | M-R3 | The cancelled status dropped: `if *status == initial_status(intent) {` | 190 passed, 1 failed | CR-S5-3 test (`cancelled: true`: `Err(Invalid)`) |
+  | M-R4 | Any other execution-less record settles: the `else` arm returns `Ok(TransferHistory::NotDispatched)` | 191 passed, 0 failed | **survived** (equivalent, see below) |
+  | M-R5 | Pair: M-R4, and `load` skips `validate_record` | 189 passed, 2 failed | CR-S5-3 test (the rewritten status: `Ok(NotDispatched)`); refusals ("a journal candidate rewritten to the authority's record": `Ok(Landed)`) |
+  | M-D1 | The digest drops the operation ID (`&operation.operation_id,` removed from `candidate`) | 190 passed, 1 failed | `phase_two_landed_needs_this_operation_id` (`Ok(Landed)`, not `Ok(Overtaken)`) |
+  | M-D2 | The digest drops the reservation (`&execution.reservation,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_reservation` (`Ok(Landed)`) |
+  | M-D3 | The digest drops the expected ETag (`&expected.etag,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_expected_etag` (`Ok(Landed)`) |
+  | M-D4 | The digest drops the report ID (`&report.report_id,`) | 190 passed, 1 failed | `phase_two_landed_needs_this_report_id` (`Ok(Landed)`) |
+  | M-F1 | `history` drops the installation comparison | 190 passed, 1 failed | refusals ("foreign installation": `Ok(Lost)`, not `Err(Binding)`) |
+  | M-F2 | `history` drops the scope comparison | 190 passed, 1 failed | refusals ("foreign scope": `Ok(Lost)`) |
+  | M-F3 | `history` drops the lineage comparison | 190 passed, 1 failed | refusals ("foreign lineage": `Ok(Lost)`) |
+  | M-F4 | `history` drops the empty-ETag check | 190 passed, 1 failed | refusals ("empty ETag": `Ok(Landed)`, not `Err(Invalid)`) |
+  | M-F5 | `history` drops the same-ETag branch | 189 passed, 2 failed | refusals ("the expected ETag with other content": `Ok(Landed)`); `phase_two_history_never_guesses_an_old_transfer` (`Ok(Lost)`, not `Err(Indeterminate)`) |
+  | M-F6 | The same-ETag branch ignores the content: `return Err(Error::Indeterminate);` | 190 passed, 1 failed | refusals ("the expected ETag with other content": `Err(Indeterminate)`, not `Err(Invalid)`) |
+  | M-F7 | A lower epoch settles: `Less => Ok(TransferHistory::Lost)` | 190 passed, 1 failed | refusals ("a lower epoch": `Ok(Lost)`, not `Err(Invalid)`) |
+  | M-F8 | `load` skips `validate_record` | 189 passed, 2 failed | refusals ("a journal candidate rewritten to the authority's record": `Ok(Landed)`); CR-S5-3 test (the rewritten status: `Err(Invalid)`, not `Err(Journal(Corrupt))`) |
+  | M-F9 | A journal error settles: `let Ok(current) = self.load(id) else { return Ok(TransferHistory::NotDispatched); };` | 189 passed, 2 failed | refusals ("an unparseable journal": `Ok(NotDispatched)`); CR-S5-3 test (`Ok(NotDispatched)`) |
+  | M-F10 | An authority read error settles: `let Ok(observed) = .. else { return Ok(TransferHistory::Lost); };` | 190 passed, 1 failed | refusals ("an authority read error": `Ok(Lost)`, not `Err(Indeterminate)`) |
+
+  **M-R4 is equivalent.** `load` refuses every execution-less record except the exact accepted and cancelled ones, so `history`'s `else` arm cannot be reached through it; dropping either gate alone is unobservable. The pair M-R5 shows the two gates together are load-bearing. This mirrors M-L20, M-L21 and M-L36 above, which coordinator decision 13 accepted as equivalent on the same rationale: two redundant gates with the same code and no write, and a killed pair mutant.
+- **F3 (doc note): two ports are not read-only by type.**
+  - `OfflineAdapter::authority`, which `history` uses for its one authority read, takes `&mut self` on a trait that also has `retire_authority` and `compare_exchange`. Nothing in the type stops an implementation from writing during the read.
+  - G1's classifier, `TargetProfiles::profile`, takes `&self` but receives an `&AuthorityStore`, which can write (claim, barrier and CAS).
+  - Today only test code implements them:
+    - `RecordingAdapter::authority` reads the store once, or returns the override.
+    - `Managed::authority` forwards to its inner adapter.
+    - `NoManagedTargets` and the test classifiers return fixed answers without touching the store.
+
+    The tests check that `history` writes nothing: `objects` compares every object's bytes and version. A production adapter (CR-S5-L1) and classifier (CR-S5-1) must be read-only by construction, for example by holding only a read handle, and need the same write-nothing tests.
+- **What this does not do.** `history` still returns one operation's settlement from its own journal and the current authority. It does not combine journals, and it has no production caller.
+
 ## Change requests for the integrator
 
-These need files outside this slice's write scope, so they are proposed rather than made. CR-S5-1 and CR-S5-2 came with the G1 slice. The coordinator slice's requests are numbered CR-S5-L1 to L6, apart from the coordinator's review CRs to this slice, which continue from CR-S5-3.
+These need files outside this slice's write scope, so they are proposed rather than made. CR-S5-1 and CR-S5-2 came with the G1 slice. The coordinator slice's requests are numbered CR-S5-L1 to L6, apart from the coordinator's review CRs to this slice, which continue from CR-S5-3. Routing per the coordinator: CR-S5-L1 and CR-S5-L3 to L5 go to the owner, and CR-S5-L6 goes to the S7 hook-core review.
 
 - **CR-S5-1: production target-profile classifier.** Replace `failover::NoManagedTargets` in `failover_command` and `auto_command` with a positive classifier of DD-009 targets before any DD-009 creation is enabled: `Managed` for every target created under DD-009, `Legacy` only on positive evidence, `Err(ProfileUnavailable)` on any doubt. It runs once per manual command and once per supervisor tick, so it should be cheap or cache an immutable positive answer. Target guards must not be used: legacy shared-SMB managed tenants hold them too. The S2 interface freeze (`dd009-s2-interface.md`, section 2, OPEN shape) proposes the input: a create-only `{prefix}profile.json`, schema `vlite.writer-profile/1`. An absent record is `Legacy`; an unreadable, invalid or mismatched record is `ProfileUnavailable`; `disposable-v1` is `Managed`. That maps one-to-one onto `TargetProfiles`.
 - **CR-S5-2: runbook codes.** Add `failover_managed_target` and `failover_profile_unavailable` to the failover refusal codes in `docs/HA-ACA.md` (the list near "`failover_fence_unconfirmed`, mismatches with `failover_ack_mismatch`") and to the runbook-link list in `feature-aca-ha.prd.md` (EPIC-010 item 7). Both codes are unreachable until CR-S5-1 lands.
@@ -878,7 +1001,7 @@ These need files outside this slice's write scope, so they are proposed rather t
   - **Failures.** Any read or parse doubt returns `SlotUnavailable`, never `Ok(None)`.
   - **Production constructor.** A production `Managed` constructor (and the driver's) must map `authority_store_id` to the coordination `ObjectStore` and give the operations journal prefix.
   - **Codes.** When a production caller exists, add the refusal codes to the runbook: `lifecycle_slot_unavailable`, `lifecycle_slot_not_held`, `lifecycle_slot_foreign`, `lifecycle_target_mismatch` and `lifecycle_cancellation_requested`.
-  - **Owner confirmation.** Confirm or reverse two decisions recorded in the coordinator section above: the lifecycle operation is the phase-two owner, and a cancellation never blocks settling.
+  - **Owner confirmation.** Confirm or reverse two decisions recorded in the coordinator section above: the lifecycle operation is the phase-two owner, and a cancellation never blocks settling. Coordinator decision 13 confirmed both under the delegation; the owner can still reverse them.
 - **CR-S5-L2: route-epoch monotonicity (G9, T12): addressed by the integrator.** G9 (`079833ad`, landing with batch `24200a3b`) keeps a route-epoch floor for each (tenant, lineage) through every control-state write. A route write that lowers a published epoch or drops its authority fails with 409 `route_epoch_regression` and changes nothing. Nothing more is requested; once `24200a3b` reaches `mahpate-vlite-ha-continue`, a route-rollback row composes it with `dd009_a_post_transfer_rollback_is_refused_and_changes_nothing`.
 - **CR-S5-L3: wording of the journal fence.** `tenant_provisioning.rs:333` documents `Journal.fence` as "The resource-side fence generation". The frozen contract says the journal fence "fences journal mutations by compliant actuators only ... Neither is a storage fence" (gap report T14, low-severity wording boundary). Suggested text: "The journal fence generation (not a storage or resource-side fence): every change of owner raises it by exactly one ...".
 - **CR-S5-L4: completion and release only from step 7-10 receipts (G6, G10; T8 suffix part, T9-T13).** The integrator's `Suffix` must:

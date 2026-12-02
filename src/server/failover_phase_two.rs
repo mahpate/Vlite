@@ -41,8 +41,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AcceptedOperation, OperationError, OperationJournal, OperationRecord, initial_status,
-    validate_record,
+    AcceptedOperation, OperationError, OperationJournal, OperationRecord, cancelled_status,
+    initial_status, validate_record,
 };
 use crate::server::{
     authority::{Observed, Phase, Record},
@@ -982,9 +982,14 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     fn history(&mut self, id: &str) -> Result<TransferHistory, Error> {
         let current = self.load(id)?;
         let Some(execution) = current.record.execution.as_ref() else {
-            return match current.record.status.phase {
-                OperationPhase::Accepted => Ok(TransferHistory::NotDispatched),
-                _ => Err(Error::Invalid),
+            // Never reserved, so never dispatched: the accepted record, or
+            // the one `cancel_accepted` writes (review CR-S5-3). Exactly
+            // those two; any other execution-less record is not history.
+            let (status, intent) = (&current.record.status, &current.record.intent);
+            return if *status == initial_status(intent) || *status == cancelled_status(intent) {
+                Ok(TransferHistory::NotDispatched)
+            } else {
+                Err(Error::Invalid)
             };
         };
         match current.record.status.phase {
