@@ -23,12 +23,21 @@ pub(super) mod admission;
 /// DD-009 S2 -> S3 handoff: one startup attempt's identity.
 #[path = "writer_attempt.rs"]
 pub(super) mod attempt;
+/// DD-009 S3 (c): the engine commit meter against a real database.
+#[cfg(test)]
+#[path = "archive_meter_tests.rs"]
+mod meter_tests;
 
 const SAMPLE_LIMIT: usize = 256;
 
 /// DD-009 decision 12a: the one route a disposable writer admits on
 /// ownership alone (`backup_policy::routes`), matched exactly with POST.
 const ARCHIVE_TRIGGER_ROUTE: &str = "/v1/admin/cloud-backup/run";
+
+/// DD-009 decision 12c: the archive status view (policy, run status and
+/// last error; no tenant data), which a disposable writer admits without
+/// its data latch or budget, matched exactly with GET.
+const ARCHIVE_STATUS_ROUTE: &str = "/v1/admin/cloud-backup";
 
 tokio::task_local! {
     static REQUEST: Request;
@@ -235,6 +244,19 @@ impl WriterFence {
             .unwrap_or_else(|| Err(admission::NOT_DISPOSABLE.into()))
     }
 
+    /// Begins this attempt's ledger at the opened database's sequence and
+    /// installs the engine meter that reserves every later frame against
+    /// it. Once, at startup, before the handle serves (CR-S3-1 step 3).
+    pub(super) fn install_meter(&self, database: &mut crate::Database) -> Result<(), String> {
+        if !self.is_disposable() {
+            return Err(admission::NOT_DISPOSABLE.into());
+        }
+        self.begin_ledger(database.sequence)?;
+        database
+            .install_commit_meter(Box::new(Meter(self.clone())))
+            .map_err(|error| format!("internal_error: {error}"))
+    }
+
     /// Cuts the ledger for a snapshot of the database whose sequence was
     /// read under the same lock as the snapshot capture.
     pub(super) fn cut_snapshot(&self, sequence: u64) -> Result<admission::CutToken, ApiError> {
@@ -332,9 +354,29 @@ impl WriterFence {
             }
         } else if diagnostic(path) {
             Ok(())
+        } else if self.is_disposable()
+            && method == axum::http::Method::GET
+            && route == ARCHIVE_STATUS_ROUTE
+        {
+            self.admit_archive_status()
         } else {
             self.admit_read()
         }
+    }
+
+    /// DD-009 decision 12c: a disposable writer's archive status view skips
+    /// the data latch and the budget only, so an operator can see why
+    /// archiving is stuck before the first baseline. The read path's state
+    /// refusals stay.
+    fn admit_archive_status(&self) -> Result<(), ApiError> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let state = inner.gate.lock().unwrap().state;
+        if matches!(state, State::Fenced | State::Draining | State::Stopped) {
+            return Err(AuthorityError::Unavailable.into());
+        }
+        Ok(())
     }
 
     /// DD-009 decision 12a: a disposable writer's archive trigger needs
@@ -633,6 +675,41 @@ impl Inner {
             })
             .to_string(),
         );
+    }
+}
+
+/// DD-009 S3: the engine side of a disposable writer's admission. The
+/// database consults it under its owner lock, so the gate mutex is always
+/// taken after that lock, never the reverse, and never held across an
+/// append, a sync or an authority read.
+struct Meter(WriterFence);
+
+impl crate::CommitMeter for Meter {
+    /// Reserves the frame only while the writer serves and its archived
+    /// position is known with budget left for exactly this frame.
+    fn admit(&self, sequence: u64, bytes: u64) -> Result<(), crate::CommitRefusal> {
+        let Some(inner) = &self.0.inner else {
+            return Err(crate::CommitRefusal::WriterClosed);
+        };
+        let mut gate = inner.gate.lock().unwrap();
+        if gate.state != State::Serving {
+            return Err(crate::CommitRefusal::WriterClosed);
+        }
+        let Some(admission) = gate.admission.as_mut() else {
+            return Err(crate::CommitRefusal::ArchivePositionUnknown);
+        };
+        let known = admission.position_known();
+        let reserved = admission.reserve(sequence, bytes);
+        if known && !admission.position_known() {
+            inner.archive_event("writer_archive_position_unknown", admission);
+        }
+        reserved
+    }
+
+    /// An admitted frame may or may not be durable: its reservation stays
+    /// and the archived position becomes unknown.
+    fn indeterminate(&self) {
+        self.0.mark_archive_unknown("append_indeterminate");
     }
 }
 
@@ -1423,5 +1500,147 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "writer_authority_unavailable",
         );
+    }
+
+    /// DD-009 S3 (c), coordinator decision 12c: a disposable writer admits
+    /// `GET /v1/admin/cloud-backup`, the archive status view (policy, run
+    /// status and last error; no tenant data), before its first baseline,
+    /// with an unknown position and with its budget exhausted, so an
+    /// operator sees why archiving is stuck. It skips the data latch and the
+    /// budget only: the read path's state refusals stay, and HEAD, a route
+    /// it prefixes, the set listing, restores and data still need the
+    /// latch. A plain writer reads it as any other route.
+    #[test]
+    fn disposable_archive_status_view_needs_no_baseline() {
+        use axum::http::Method;
+        const STATUS: &str = "/v1/admin/cloud-backup";
+        let view = |fence: &WriterFence| fence.admit(&Method::GET, STATUS, STATUS);
+        let reads: Vec<(Method, String)> = vec![
+            (Method::HEAD, STATUS.into()),
+            (Method::GET, format!("{STATUS}/sets")),
+            (Method::GET, format!("{STATUS}s")),
+            (Method::GET, "/v1/vectors/{id}".into()),
+            (Method::GET, "/v1/database".into()),
+        ];
+        let writes: Vec<(Method, String)> = vec![
+            (Method::PUT, STATUS.into()),
+            (Method::POST, format!("{STATUS}/sets/{{id}}/restore")),
+            (Method::POST, "/v1/admin/restores".into()),
+        ];
+        let refused = |fence: &WriterFence, routes: &[(Method, String)], code: &str| {
+            for (method, route) in routes {
+                let error = fence.admit(method, route, route).unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (StatusCode::SERVICE_UNAVAILABLE, code),
+                    "{method} {route}"
+                );
+            }
+        };
+        let d = disposable_with(
+            Budget {
+                commits: 0,
+                bytes: 0,
+            },
+            9,
+        );
+        for _ in 0..2 {
+            view(&d.fence).unwrap();
+            refused(&d.fence, &reads, "writer_archive_not_ready");
+            refused(&d.fence, &writes, "writer_archive_not_ready");
+            assert!(!d.fence.ready());
+        }
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+            .unwrap();
+        view(&d.fence).unwrap();
+        for (method, route) in &reads {
+            d.fence.admit(method, route, route).unwrap();
+        }
+        refused(&d.fence, &writes, "writer_unarchived_budget_exceeded");
+        d.fence.mark_archive_unknown("head_unresolved");
+        view(&d.fence).unwrap();
+        refused(&d.fence, &writes, "writer_archive_position_unknown");
+        // An outage refuses no read; a fence, its drain and the stop refuse
+        // the view as every read.
+        unavailable(&d.memory);
+        assert!(d.fence.verify_before_commit().is_err());
+        assert_eq!(d.fence.state(), State::AuthorityUnavailable);
+        view(&d.fence).unwrap();
+        d.fence.verify_before_commit().unwrap();
+        change(&d.memory, |record| record.epoch += 1);
+        assert!(d.fence.verify_before_commit().is_err());
+        for next in [None, Some(State::Draining), Some(State::Stopped)] {
+            if let Some(next) = next {
+                d.fence.transition(next).unwrap();
+            }
+            error(
+                view(&d.fence),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable",
+            );
+        }
+        let (memory, legacy) = setup();
+        view(&legacy).unwrap();
+        for (method, route) in reads.iter().chain(&writes) {
+            legacy.admit(method, route, route).unwrap();
+        }
+        change(&memory, |record| record.epoch += 1);
+        assert!(legacy.verify_before_commit().is_err());
+        error(
+            view(&legacy),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_authority_unavailable",
+        );
+    }
+
+    /// DD-009 S3 (c), fail closed: the meter reserves only the frame right
+    /// after its ledger. A replayed or skipped sequence (a frame committed
+    /// outside the meter) and a byte total beyond `u64` make the position
+    /// unknown and are refused, as is every later frame until a cut taken
+    /// after the mark is confirmed.
+    #[test]
+    fn disposable_meter_refuses_a_frame_the_ledger_did_not_expect() {
+        use crate::{CommitMeter, CommitRefusal};
+        let d = disposable_with(
+            Budget {
+                commits: 10,
+                bytes: u64::MAX,
+            },
+            9,
+        );
+        let meter = Meter(d.fence.clone());
+        d.fence.begin_ledger(4).unwrap();
+        let cut = d.fence.cut_snapshot(4).unwrap();
+        d.fence
+            .confirm_snapshot(&cut, &baseline(&d, &cut, 1))
+            .unwrap();
+        for (set, sequence) in [(2, 4), (3, 6), (4, u64::MAX)] {
+            let unknown = Err(CommitRefusal::ArchivePositionUnknown);
+            assert_eq!(meter.admit(sequence, 1), unknown, "{sequence}");
+            error(
+                d.fence.admit_mutation(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_archive_position_unknown",
+            );
+            assert_eq!(meter.admit(5, 1), unknown, "{sequence}");
+            let cut = d.fence.cut_snapshot(4).unwrap();
+            d.fence
+                .confirm_snapshot(&cut, &baseline(&d, &cut, set))
+                .unwrap();
+        }
+        meter.admit(5, u64::MAX).unwrap();
+        assert_eq!(
+            meter.admit(6, 1),
+            Err(CommitRefusal::ArchivePositionUnknown)
+        );
+        error(
+            d.fence.admit_mutation(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_archive_position_unknown",
+        );
+        assert_eq!(d.fence.cut_snapshot(5).unwrap().bytes(), u64::MAX);
     }
 }
