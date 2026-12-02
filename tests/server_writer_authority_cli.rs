@@ -73,6 +73,78 @@ fn authority_cli_refuses_arguments_and_invalid_targets_without_side_effects() {
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
+/// CR-S5-S2b: `authority init --writer-profile legacy|disposable-v1` is
+/// validated before the target is read. A bad, repeated or missing value is
+/// `invalid_arguments` and is never echoed, `show` refuses the flag, and both
+/// values get as far as reading the target (missing here: `invalid_target`).
+#[test]
+fn authority_init_writer_profile_is_validated_before_the_target_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("missing.json");
+    let target = target.to_str().unwrap();
+    let init = [
+        "authority",
+        "init",
+        "--target-file",
+        target,
+        "--installation-id",
+        "installation",
+        "--scope-id",
+        "scope",
+        "--lineage",
+        "0123456789abcdef",
+    ];
+    let expect = |args: &[&str], code: &str, says: &str| {
+        let error = startup_error(args, &[]);
+        assert!(
+            error.starts_with(&format!("{code}: ")) && error.contains(says),
+            "{args:?}: {error}"
+        );
+    };
+    for value in ["legacy", "disposable-v1"] {
+        expect(
+            &[&init[..], &["--writer-profile", value]].concat(),
+            "invalid_target",
+            "",
+        );
+    }
+    let bad = "--writer-profile must be legacy or disposable-v1";
+    for value in ["bogus", "Disposable-v1", "", "do-not-echo-this-secret"] {
+        expect(
+            &[&init[..], &["--writer-profile", value]].concat(),
+            "invalid_arguments",
+            bad,
+        );
+    }
+    expect(
+        &[&init[..], &["--writer-profile"]].concat(),
+        "invalid_arguments",
+        "--writer-profile needs a value",
+    );
+    expect(
+        &[
+            &init[..],
+            &["--writer-profile", "legacy", "--writer-profile", "legacy"],
+        ]
+        .concat(),
+        "invalid_arguments",
+        "--writer-profile is given more than once",
+    );
+    expect(
+        &[
+            "authority",
+            "show",
+            "--target-file",
+            target,
+            "--writer-profile",
+            "legacy",
+        ],
+        "invalid_arguments",
+        "is not an option of this command",
+    );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn startup_authority_options_are_validated_before_creating_a_database() {
     let directory = tempfile::tempdir().unwrap();
