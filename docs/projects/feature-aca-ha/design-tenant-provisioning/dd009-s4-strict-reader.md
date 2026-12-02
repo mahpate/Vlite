@@ -300,3 +300,69 @@ Azure/Azurite, live fleet attestation, Unix-only symlink behavior on this Window
 host, and encrypted-reader implementation/qualification are not exercised.
 Parent-held handoff, evidence binding, and route CAS remain **NOT done**;
 D1 production freshness remains refused irrespective of local test results.
+
+## Independent review follow-up
+
+Added two test-only regressions at base
+`6005c9dfe93ad5409de536b1d7a1db6d020ffe19`; production code is unchanged.
+`strict_serving_rejects_sequence_below_receipt` directly checks the private
+`serving()` guard with an otherwise identical Serving head at receipt sequence
+minus one, equal, and plus one. The tests include the same `strict.rs` source in
+a test-local module rather than widening production visibility. Call sites also
+refuse rollback through `check_extension` or head equality, so this guard is
+defence in depth.
+
+`strict_enroll_refuses_non_published_head_record_without_applying` changes only
+the selected set record's state to DeletePending, then separately Staging.
+The fake-store hook changes state at resolve's final record read, after the
+authority read and three archive-record reads: changing it earlier is already
+refused by the archive opener with `cloud_set_corrupt`, masking the S4-C guard.
+Both cases require `reader_apply_reseed_required` and the exact message
+`strict enrollment Published record differs`, preserve both old follower slots
+and the existing reader pin, and return no enrolled/stamped reader.
+
+Each initial fault ran in its own external `git clone --shared`, detached at the
+base above, with a separate `CARGO_TARGET_DIR` and `cargo clean -p vlite` first
+(`Removed 0 files` for each). Neither was caught by the existing full library or
+CLI suites. Exact pre-regression result lines:
+
+```text
+S4-A: cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3044 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 164.63s
+S4-A: cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.66s
+S4-C: cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3044 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 660.02s
+S4-C: cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
+```
+
+Final checks on the unmodified production code plus the two regressions:
+
+```text
+cargo fmt --all -- --check
+FMT_EXIT=0
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 10s
+CLIPPY_EXIT=0
+cargo test --locked --features server --lib --no-fail-fast
+test result: ok. 3046 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 98.59s
+cargo test --locked --features server --test server_reader_apply_cli
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+```
+
+With the final test file copied into each isolated fault checkout,
+`cargo test --locked --features server --lib -- reader_apply` detects each fault
+(exit 101), with no other failures:
+
+```text
+S4-A:
+test server::reader_apply::tests::strict_serving_rejects_sequence_below_receipt ... FAILED
+test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 3007 filtered out; finished in 1.32s
+S4-C:
+test server::reader_apply::tests::strict_enroll_refuses_non_published_head_record_without_applying ... FAILED
+test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 3007 filtered out; finished in 0.99s
+```
+
+All requested commands were executed. The ten opt-in library tests remained
+ignored; live Azure/Azurite and Unix-only behavior were **NOT EXECUTED** here.
