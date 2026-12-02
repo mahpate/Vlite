@@ -4616,6 +4616,7 @@ mod epic_004 {
                     chain_sha256: "d".repeat(64),
                 }),
                 claimed_unix_ms: Some(NOW),
+                writer_profile: None,
             }
         }
 
