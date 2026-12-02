@@ -91,3 +91,357 @@ fn reader_apply_refuses_wrong_served_path_before_network_access() {
         "reader_apply_invalid: served path must be slot A",
     );
 }
+
+struct StrictFixture {
+    dir: tempfile::TempDir,
+    config: serde_json::Value,
+}
+
+impl StrictFixture {
+    fn new() -> Self {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = serde_json::json!({
+            "account": "devstoreaccount1",
+            "container": "backups",
+            "prefix": "strict-cli/",
+            "endpoint": "http://127.0.0.1:9/devstoreaccount1",
+            "auth": "emulator_shared_key"
+        })
+        .to_string();
+        let target_file = dir.path().join("target.json");
+        std::fs::write(&target_file, &target).unwrap();
+        let follower = dir.path().join("follower");
+        for slot in ["reader-a", "reader-b"] {
+            let slot_dir = follower.join(slot);
+            std::fs::create_dir_all(&slot_dir).unwrap();
+            std::fs::write(slot_dir.join("database.vlite"), slot.as_bytes()).unwrap();
+        }
+        let set = "20260101T000000Z-0123456789abcdef";
+        let manifest = "a".repeat(64);
+        let config = serde_json::json!({
+            "target_file": target_file,
+            "shared_key_file": dir.path().join("missing-key"),
+            "follower_dir": follower,
+            "capacity_bytes": 1073741824u64,
+            "staleness_bound_ms": 30000,
+            "poll_interval_ms": 1000,
+            "enrollment_target": {
+                "schema": "vlite.reader-enrollment/1",
+                "archive_target_sha256": format!("{:x}", Sha256::digest(target.as_bytes())),
+                "authority_prefix": "strict-cli/",
+                "installation_id": "installation",
+                "scope_id": "scope",
+                "lineage": "0123456789abcdef",
+                "epoch": 2,
+                "writer_id": "1".repeat(32),
+                "claim_revision": "2".repeat(32),
+                "startup_attempt_nonce": "3".repeat(64),
+                "receipt_sha256": "4".repeat(64),
+                "source_revision": "5".repeat(32),
+                "source_etag": "\"publication-etag\"",
+                "baseline_set_id": set,
+                "baseline_manifest_sha256": manifest,
+                "selected_head": {
+                    "epoch": 2,
+                    "set_id": set,
+                    "manifest_sha256": manifest,
+                    "index_sha256": null,
+                    "sequence": 0,
+                    "chain_sha256": "6".repeat(64)
+                },
+                "memory_binding_generation": 0
+            }
+        });
+        Self { dir, config }
+    }
+
+    fn run(&self, options: &[&str]) -> std::process::Output {
+        let config = self.dir.path().join("reader.json");
+        std::fs::write(&config, self.config.to_string()).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        command
+            .arg(
+                self.dir
+                    .path()
+                    .join("follower")
+                    .join("reader-a")
+                    .join("database.vlite"),
+            )
+            .arg("--reader-apply-file")
+            .arg(config)
+            .args([
+                "--serve-mode",
+                "reader",
+                "--insecure-local",
+                "--bind",
+                "127.0.0.1:0",
+            ])
+            .args(options);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("VLITE_") {
+                command.env_remove(name);
+            }
+        }
+        command.output().unwrap()
+    }
+
+    fn assert_refused(&self, output: &std::process::Output, message: &str) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains(message), "expected {message:?}: {stderr}");
+        assert!(!stderr.contains("strict-private-never-echo"), "{stderr}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("LISTENING"),
+            "refused enrollment announced a listener"
+        );
+        for slot in ["reader-a", "reader-b"] {
+            assert_eq!(
+                std::fs::read(
+                    self.dir
+                        .path()
+                        .join("follower")
+                        .join(slot)
+                        .join("database.vlite")
+                )
+                .unwrap(),
+                slot.as_bytes(),
+                "refused enrollment changed {slot}"
+            );
+        }
+    }
+
+    fn refused(&self, message: &str) {
+        self.assert_refused(&self.run(&[]), message);
+    }
+}
+
+#[test]
+fn reader_apply_accepts_explicit_versioned_strict_config_before_enrollment() {
+    let fixture = StrictFixture::new();
+    // A missing explicit key stops enrollment locally, after config validation.
+    fixture.refused("invalid_shared_key:");
+}
+
+#[test]
+fn reader_apply_preserves_legacy_config_absence_behavior() {
+    let mut fixture = StrictFixture::new();
+    fixture
+        .config
+        .as_object_mut()
+        .unwrap()
+        .remove("enrollment_target");
+    fixture.refused("invalid_shared_key:");
+}
+
+#[test]
+fn reader_apply_strict_refuses_unknown_versions() {
+    for schema in [
+        "vlite.reader-enrollment/0",
+        "vlite.reader-enrollment/2",
+        "strict-private-never-echo",
+    ] {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"]["schema"] = schema.into();
+        fixture.refused("reader_apply_invalid: invalid strict enrollment target");
+    }
+}
+
+#[test]
+fn reader_apply_strict_refuses_malformed_objects() {
+    for malformed in [
+        serde_json::json!("strict-private-never-echo"),
+        serde_json::json!([]),
+        serde_json::json!({}),
+        serde_json::json!(true),
+    ] {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"] = malformed;
+        fixture.refused("reader_apply_invalid: configuration fields are invalid");
+    }
+}
+
+#[test]
+fn reader_apply_strict_refuses_missing_required_fields() {
+    let complete = StrictFixture::new().config["enrollment_target"].clone();
+    for field in complete.as_object().unwrap().keys() {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        fixture.refused("reader_apply_invalid: configuration fields are invalid");
+    }
+    for field in [
+        "epoch",
+        "set_id",
+        "manifest_sha256",
+        "sequence",
+        "chain_sha256",
+    ] {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"]["selected_head"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        fixture.refused("reader_apply_invalid: configuration fields are invalid");
+    }
+}
+
+#[test]
+fn reader_apply_strict_refuses_unknown_fields_at_each_level() {
+    for pointer in ["", "/enrollment_target", "/enrollment_target/selected_head"] {
+        let mut fixture = StrictFixture::new();
+        fixture.config.pointer_mut(pointer).unwrap()["strict-private-never-echo"] =
+            serde_json::json!("strict-private-never-echo");
+        fixture.refused("reader_apply_invalid: configuration fields are invalid");
+    }
+}
+
+#[test]
+fn reader_apply_strict_refuses_invalid_identity_before_enrollment() {
+    for (field, value) in [
+        ("epoch", serde_json::json!(0)),
+        ("lineage", serde_json::json!("strict-private-never-echo")),
+        ("writer_id", serde_json::json!("strict-private-never-echo")),
+        (
+            "claim_revision",
+            serde_json::json!("strict-private-never-echo"),
+        ),
+        ("startup_attempt_nonce", serde_json::json!("0".repeat(32))),
+        (
+            "receipt_sha256",
+            serde_json::json!("strict-private-never-echo"),
+        ),
+        ("source_etag", serde_json::json!("")),
+        ("memory_binding_generation", serde_json::json!(1u64 << 53)),
+    ] {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"][field] = value;
+        fixture.refused("reader_apply_invalid: invalid strict enrollment target");
+    }
+}
+
+#[test]
+fn reader_apply_strict_refuses_incoherent_selected_head() {
+    for (field, value) in [
+        ("epoch", serde_json::json!(3)),
+        (
+            "set_id",
+            serde_json::json!("20260101T000000Z-fedcba9876543210"),
+        ),
+        ("manifest_sha256", serde_json::json!("b".repeat(64))),
+        (
+            "index_sha256",
+            serde_json::json!("strict-private-never-echo"),
+        ),
+        (
+            "chain_sha256",
+            serde_json::json!("strict-private-never-echo"),
+        ),
+    ] {
+        let mut fixture = StrictFixture::new();
+        fixture.config["enrollment_target"]["selected_head"][field] = value;
+        fixture.refused("reader_apply_invalid: invalid strict enrollment target");
+    }
+}
+
+#[test]
+fn reader_apply_strict_binds_archive_target_bytes_and_authority_locator() {
+    let mut fixture = StrictFixture::new();
+    fixture.config["enrollment_target"]["archive_target_sha256"] =
+        serde_json::json!("0".repeat(64));
+    fixture.refused("reader_apply_invalid: invalid strict enrollment target");
+
+    let mut fixture = StrictFixture::new();
+    fixture.config["enrollment_target"]["authority_prefix"] =
+        serde_json::json!("another-valid-prefix/");
+    fixture.refused("reader_apply_invalid: invalid strict enrollment target");
+}
+
+#[test]
+fn reader_apply_strict_preserves_encryption_refusal() {
+    let fixture = StrictFixture::new();
+    fixture.assert_refused(
+        &fixture.run(&["--encryption-key-file", "missing-key"]),
+        "a reader that applies the archive cannot open an encrypted database",
+    );
+}
+
+#[test]
+fn reader_apply_strict_missing_authority_never_lists_or_touches_slots() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use sha2::{Digest, Sha256};
+
+    let mut fixture = StrictFixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target_file = fixture.dir.path().join("target.json");
+    let mut target: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&target_file).unwrap()).unwrap();
+    target["endpoint"] =
+        format!("http://{}/devstoreaccount1", listener.local_addr().unwrap()).into();
+    let bytes = target.to_string();
+    std::fs::write(&target_file, &bytes).unwrap();
+    fixture.config["enrollment_target"]["archive_target_sha256"] =
+        format!("{:x}", Sha256::digest(bytes.as_bytes())).into();
+    std::fs::write(fixture.dir.path().join("missing-key"), "AQID").unwrap();
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&stopped);
+    // A loopback HTTP fixture, not Azure/Azurite: every object is missing.
+    let fake = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("loopback accept failed: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            requests.push(request.trim_end().to_owned());
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
+        requests
+    });
+    let output = fixture.run(&[]);
+    stopped.store(true, Ordering::SeqCst);
+    let requests = fake.join().unwrap();
+    fixture.assert_refused(&output, "reader_apply_reseed_required:");
+    assert_eq!(
+        requests,
+        ["GET /devstoreaccount1/backups/strict-cli/authority.json HTTP/1.1"],
+        "strict enrollment must not list Published sets or mutate pins"
+    );
+}
