@@ -95,13 +95,17 @@ use crate::server::tenant_provisioning::reader_inputs;
 use std::rc::Rc;
 
 /// The trusted caller's evidence for one reader change that the control
-/// store cannot supply: a pin-scope proof and a fleet observation source.
+/// store cannot supply: a pin-scope proof, a fleet observation source and,
+/// for Managed tenants, an authenticated coordination port.
 /// Any missing part refuses before the claim. The rest is never a
 /// caller's: the tenant's writer archive, the verified create's writer
 /// apps and the administrator's stored reader approval are always reread
 /// from the store ([`archive_target::for_reader`]). No production source
-/// exists for either part yet: production runs with [`Evidence::none`].
+/// exists for these parts yet: production runs with [`Evidence::none`].
 pub(in crate::server::tenant_provisioning) struct Evidence {
+    /// Opened by the trusted caller for the store-bound tenant archive.
+    pub(in crate::server::tenant_provisioning) coordination:
+        Option<Rc<crate::server::cloud_backup::Sets>>,
     pub(in crate::server::tenant_provisioning) scope: Option<Rc<aca::PinScope>>,
     /// Acquires a fresh observation of the reader app's fleet and the
     /// writer authority (given the reader app's ID). The driver calls it
@@ -119,10 +123,12 @@ impl Evidence {
         permissions: &dyn aca::evidence::EffectivePermissionSource,
         platform: Box<dyn aca::evidence::FleetReadSource>,
         serving: Box<dyn aca::evidence::ServingReadSource>,
+        coordination: Option<Rc<crate::server::cloud_backup::Sets>>,
     ) -> Result<Self, ApiError> {
         let scope = Rc::new(aca::evidence::collect_scope(binding, permissions)?);
         let observing_scope = scope.clone();
         Ok(Self {
+            coordination,
             scope: Some(scope),
             observe: Some(Box::new(move |app| {
                 aca::evidence::collect_fleet(&observing_scope, app, &*platform, &*serving)
@@ -130,12 +136,13 @@ impl Evidence {
         })
     }
 
-    /// What production holds: no pin scope or observation source. The
+    /// What production holds: no coordination port, pin scope or observation source. The
     /// store-bound archive, writer apps and approval are still reread and
-    /// checked, then preflight runs and the missing pin scope refuses
-    /// before the claim.
+    /// checked. Managed dispatch refuses `reader_enrollment_unproven`;
+    /// Legacy runs preflight and refuses its missing pin scope before the claim.
     pub(super) fn none() -> Self {
         Self {
+            coordination: None,
             scope: None,
             observe: None,
         }
@@ -151,6 +158,8 @@ fn blocked(error: ApiError) -> (Outcome, ApiError) {
     (Outcome::Blocked, error)
 }
 
+type Startable = (bool, Fence, reader_inputs::ReaderClass, Option<u64>);
+
 /// The gates every reader attempt shares, before any evidence is read.
 /// Returns whether this attempt already holds the claim (see
 /// [`unclaimed`]) and the fence it would hold once it claims: evidence
@@ -160,7 +169,7 @@ fn startable(
     ops: &Operations,
     loaded: &Loaded,
     attempt: &str,
-) -> Result<(bool, Fence, reader_inputs::ReaderClass), (Outcome, ApiError)> {
+) -> Result<Startable, (Outcome, ApiError)> {
     let intent = &loaded.intent;
     let Payload::SetReaders { fleet, .. } = &intent.payload else {
         return Err(blocked(conflict(
@@ -209,6 +218,9 @@ fn startable(
             epoch: journal.claim_epoch(attempt),
         },
         reader_inputs::classify(&snapshot, &intent.tenant_id),
+        snapshot
+            .record_for(&intent.tenant_id)
+            .map(|route| route.binding_generation),
     ))
 }
 
@@ -252,7 +264,7 @@ pub(in crate::server::tenant_provisioning) fn work_readers(
 /// [`Evidence::none`]) and [`work_readers`]: the tenant's archive, the
 /// verified create's writer apps and the stored reader approval are always
 /// what [`archive_target::for_reader`] rereads, and the retained inputs
-/// resolve against them; `evidence` adds only the pin scope and observer.
+/// resolve against them; `evidence` adds only the coordination port, pin scope and observer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     objects: &Objects,
@@ -265,14 +277,14 @@ pub(super) fn run(
     now: u64,
 ) -> Result<(), (Outcome, ApiError)> {
     let intent = &loaded.intent;
-    let (held, fence, class) = startable(objects, ops, loaded, attempt)?;
+    let (held, fence, class, binding_generation) = startable(objects, ops, loaded, attempt)?;
     let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;
-    let resolved = reader_inputs::dispatch(
+    let (resolved, verified) = reader_inputs::dispatch(
         class,
         loaded,
-        &reader.writer_apps,
-        Some(&reader.archive),
-        reader.approval.as_ref(),
+        &reader,
+        evidence.coordination.as_deref(),
+        binding_generation,
     )
     .map_err(|mut error| {
         error.message = format!("{}; {}", error.message, unclaimed(held));
@@ -378,10 +390,46 @@ pub(super) fn run(
             )));
         }
     }
+    if let Some(verified) = &verified {
+        let port = evidence
+            .coordination
+            .as_deref()
+            .expect("verified through this port");
+        verified
+            .reverify(port)
+            .and_then(|()| {
+                // The shared capability is epoch-stable; this controller
+                // attempt also binds the exact authority observation.
+                let observed = port.read_authority()?;
+                if observed.as_ref().is_some_and(|observed| {
+                    observed.etag == verified.binding().authority_etag
+                        && observed.record.revision == verified.binding().authority_revision
+                }) {
+                    Ok(())
+                } else {
+                    Err(conflict(
+                        "reader_enrollment_stale",
+                        "strict enrollment evidence moved",
+                    ))
+                }
+            })
+            .map_err(|_| {
+                blocked(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "reader_enrollment_stale",
+                    format!("strict enrollment evidence moved; {}", unclaimed(held)),
+                ))
+            })?;
+    }
     // The claim: from here every error leaves the operation claimed.
     let driver =
         aca::Driver::new(ops, &*arm, intent, attempt, None, POLLS).map_err(claim_refused)?;
     let claimed = |error| claimed(ops, intent, attempt, error);
+    if let Some(verified) = &verified {
+        materialization
+            .record_enrollment(ops, driver.fence(), verified)
+            .map_err(claimed)?;
+    }
     // Recorded before any effect: no reservation, route or ARM call
     // precedes it (ha-reader-materialization-journal).
     materialization
@@ -624,7 +672,15 @@ mod tests {
         log: &str,
         edit: impl FnOnce(&mut reader_inputs::Spec),
     ) -> Reader {
-        let reader_inputs::Generated { profile, scaling } = generated(tenant, app, log, edit);
+        accept_generated(w, tenant, app, generated(tenant, app, log, edit))
+    }
+
+    fn accept_generated(
+        w: &World,
+        tenant: &str,
+        app: &str,
+        reader_inputs::Generated { profile, scaling }: reader_inputs::Generated,
+    ) -> Reader {
         let payload = Payload::SetReaders {
             tenant_id: tenant.into(),
             fleet: Fleet::Present {
@@ -712,6 +768,7 @@ mod tests {
         /// approval and writer apps are the store's.
         fn evidence(&self, observe: Observer) -> Evidence {
             Evidence {
+                coordination: None,
                 scope: Some(Rc::new(PinScope::for_test())),
                 observe: Some(observe),
             }
@@ -888,6 +945,358 @@ mod tests {
         let reader = accept(&w, &tenant, &reader_app(), "info");
         environment(&w, &arm, &reader);
         (w, arm, reader)
+    }
+
+    struct Managed {
+        w: World,
+        arm: FakeArm,
+        reader: Reader,
+        port: Rc<crate::server::cloud_backup::Sets>,
+        meta: Arc<Memory>,
+        verified: crate::server::reader_apply::enrollment::VerifiedEnrollment,
+    }
+
+    impl Managed {
+        fn new() -> Self {
+            use crate::server::reader_apply::enrollment::{self, Expect};
+            use crate::server::writer_fence::first_head::{decode_first_head, first_head_name};
+            let (w, arm, legacy) = dd009_setup(true);
+            let (env, _, _) = enrollment::tests::setup_strict_ha();
+            let mut profile: Value = serde_json::from_slice(&legacy.profile).unwrap();
+            let bytes = serde_json::to_vec(&profile["files"][2]["content"]).unwrap();
+            enrollment::tests::publish(&env, &bytes);
+            let route_generation = w
+                .objects
+                .read()
+                .unwrap()
+                .0
+                .record_for(&legacy.tenant)
+                .unwrap()
+                .binding_generation;
+            let epoch = env.sets.read_authority().unwrap().unwrap().record.epoch;
+            let first_name = first_head_name("vlite/prod/", epoch);
+            let mut first = decode_first_head(&env.meta.raw(&first_name).unwrap()).unwrap();
+            first.memory_binding_generation = route_generation;
+            env.meta.set_raw(&first_name, &first.encode().unwrap());
+            let prefix = archive(&legacy.tenant).prefix;
+            for store in [&env.meta, &env.data] {
+                for name in store.names() {
+                    if let Some(suffix) = name.strip_prefix("vlite/prod/") {
+                        store.set_raw(&format!("{prefix}{suffix}"), &store.raw(&name).unwrap());
+                    }
+                }
+            }
+            let port = Rc::new(crate::server::cloud_backup::Sets::new(
+                env.meta.clone(),
+                env.data.clone(),
+                false,
+                prefix.clone(),
+            ));
+            let verified = enrollment::verify(
+                &port,
+                &prefix,
+                &bytes,
+                Expect {
+                    lifecycle: None,
+                    route_binding_generation: route_generation,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{}: {}", error.code, error.message));
+            profile["files"][0]["content"]["enrollment_target"] =
+                serde_json::to_value(verified.target()).unwrap();
+            let reader = accept_generated(
+                &w,
+                &legacy.tenant,
+                &legacy.app,
+                reader_inputs::Generated {
+                    profile: serde_json::to_vec(&profile).unwrap(),
+                    scaling: legacy.scaling,
+                },
+            );
+            Self {
+                w,
+                arm,
+                reader,
+                port,
+                meta: env.meta,
+                verified,
+            }
+        }
+
+        fn evidence(&self) -> Evidence {
+            let mut evidence = self.reader.evidence(observer(&self.arm, &Log::default()));
+            evidence.coordination = Some(self.port.clone());
+            evidence
+        }
+
+        fn authority_name(&self) -> String {
+            format!("{}authority.json", archive(&self.reader.tenant).prefix)
+        }
+
+        fn enrollment_name(&self) -> String {
+            let key = sha256_hex(self.reader.app.to_ascii_lowercase().as_bytes());
+            format!(
+                "{PREFIX}/reader-materializations/{}/{}/g1/enrollment.json",
+                self.reader.tenant,
+                &key[..32]
+            )
+        }
+    }
+
+    #[test]
+    fn dd009_profile_disagreement_or_bad_authority_refuses_without_fallback() {
+        for (case, expected) in [
+            ("unmarked", "reader_profile_mismatch"),
+            ("missing", "writer_authority_missing"),
+            ("invalid", "writer_authority_invalid"),
+            ("unavailable", "writer_authority_unavailable"),
+            ("legacy-profile", "reader_enrollment_required"),
+            ("missing-claim", "reader_enrollment_unproven"),
+            ("route-generation", "reader_enrollment_unproven"),
+        ] {
+            let mut f = Managed::new();
+            let name = f.authority_name();
+            match case {
+                "unmarked" => {
+                    let mut record: Value =
+                        serde_json::from_slice(&f.meta.raw(&name).unwrap()).unwrap();
+                    record.as_object_mut().unwrap().remove("writer_profile");
+                    f.meta.set_raw(&name, &serde_json::to_vec(&record).unwrap());
+                }
+                "missing" => f.meta.remove(&name),
+                "invalid" => f.meta.set_raw(&name, b"{}"),
+                "unavailable" => f.meta.fault(Op::Get, &name, Fault::Refuse, 0, 2),
+                "legacy-profile" => {
+                    f.reader = accept(&f.w, &f.reader.tenant, &f.reader.app, "debug");
+                }
+                "missing-claim" => f.meta.remove(&f.verified.binding().claim.name),
+                "route-generation" => {
+                    let first_name = &f.verified.binding().first_head.name;
+                    let mut first = crate::server::writer_fence::first_head::decode_first_head(
+                        &f.meta.raw(first_name).unwrap(),
+                    )
+                    .unwrap();
+                    first.memory_binding_generation = 42;
+                    f.meta.set_raw(first_name, &first.encode().unwrap());
+                }
+                _ => unreachable!(),
+            }
+            let (store, objects, ops) = recording(&f.w);
+            let calls = f.arm.calls();
+            let adapted = std::cell::Cell::new(0);
+            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                adapted.set(adapted.get() + 1);
+                Ok(Box::new(f.arm.clone()))
+            };
+            reader_inputs::RESOLVE_CALLS.set(0);
+            let done = work_readers(
+                &objects,
+                &ops,
+                &full(),
+                &f.evidence(),
+                &adapter,
+                &f.reader.id,
+                ATTEMPT,
+                NOW,
+            )
+            .unwrap();
+            refused(&done, Outcome::Blocked, expected);
+            if case == "route-generation" {
+                assert!(
+                    done.error
+                        .as_ref()
+                        .unwrap()
+                        .message
+                        .contains("strict enrollment lifecycle or route differs")
+                );
+            }
+            assert_eq!(adapted.get(), 0, "{case}");
+            assert_eq!(reader_inputs::RESOLVE_CALLS.get(), 0, "{case}");
+            assert_eq!(f.arm.calls(), calls);
+            assert!(ops.journal(&f.reader.id).unwrap().attempt.is_none());
+            let binding = aca::evidence::Binding::for_reader(
+                &ops,
+                &objects,
+                &done.intent,
+                ATTEMPT,
+                Some(&f.port),
+            )
+            .unwrap_err();
+            assert_eq!(binding.code, expected, "{case}");
+            assert!(
+                store
+                    .take()
+                    .iter()
+                    .all(|(op, _, _)| matches!(op, Op::Get | Op::List))
+            );
+        }
+    }
+
+    #[test]
+    fn dd009_authority_moving_before_the_claim_is_stale_and_claims_nothing() {
+        for object in ["authority", "claim", "first-head"] {
+            let f = Managed::new();
+            let evidence = f.evidence();
+            let (control, calls) = (f.w.memory.raw(CONTROL), f.arm.calls());
+            let name = match object {
+                "authority" => f.authority_name(),
+                "claim" => f.verified.binding().claim.name.clone(),
+                _ => f.verified.binding().first_head.name.clone(),
+            };
+            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                // Same authentic bytes, a different ETag: never a fresh claim.
+                f.meta.set_raw(&name, &f.meta.raw(&name).unwrap());
+                Ok(Box::new(f.arm.clone()))
+            };
+            let done = work_readers(
+                &f.w.objects,
+                &f.w.ops,
+                &full(),
+                &evidence,
+                &adapter,
+                &f.reader.id,
+                ATTEMPT,
+                NOW,
+            )
+            .unwrap();
+            refused(&done, Outcome::Blocked, "reader_enrollment_stale");
+            assert!(
+                done.error
+                    .unwrap()
+                    .message
+                    .ends_with("; nothing was claimed")
+            );
+            assert!(f.w.ops.journal(&f.reader.id).unwrap().attempt.is_none());
+            assert_eq!((f.w.memory.raw(CONTROL), f.arm.calls()), (control, calls));
+            assert!(
+                !f.w.memory
+                    .names()
+                    .iter()
+                    .any(|name| name.contains("/reader-materializations/"))
+            );
+        }
+    }
+
+    #[test]
+    fn dd009_enrollment_binding_is_recorded_fence_held_after_the_claim() {
+        let f = Managed::new();
+        let evidence = f.evidence();
+        let loaded = f.w.ops.load(&f.reader.id).unwrap();
+        assert!(
+            aca::evidence::Binding::for_reader(
+                &f.w.ops,
+                &f.w.objects,
+                &loaded.intent,
+                ATTEMPT,
+                Some(&f.port),
+            )
+            .is_ok()
+        );
+        let (control, calls) = (f.w.memory.raw(CONTROL), f.arm.calls());
+        let name = f.enrollment_name();
+        let memory = f.w.memory.clone();
+        let id = f.reader.id.clone();
+        let saved_control = control.clone();
+        f.w.memory.hook(Op::Put, &name, move || {
+            let ops = Operations::new(memory.clone(), PREFIX);
+            let journal = ops.journal(&id).unwrap();
+            assert_eq!(journal.attempt.as_deref(), Some(ATTEMPT));
+            ops.holds(
+                &id,
+                &Fence {
+                    attempt: ATTEMPT.into(),
+                    epoch: journal.fence,
+                },
+            )
+            .unwrap();
+            assert!(journal.steps.is_empty());
+            assert_eq!(memory.raw(CONTROL), saved_control);
+        });
+        f.w.memory.fault(Op::Put, &name, Fault::After, 0, 1);
+        f.w.memory
+            .fault(Op::Put, "generation.json", Fault::Refuse, 0, 1);
+        let done = attempt(
+            &f.w,
+            (&full(), &evidence),
+            &f.arm,
+            &f.reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        refused(&done, Outcome::Failed, "operation_store_unavailable");
+        assert_eq!((f.w.memory.raw(CONTROL), f.arm.calls()), (control, calls));
+        let bytes = f.w.memory.raw(&name).unwrap();
+        let record: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut expected = serde_json::to_value(f.verified.binding()).unwrap();
+        expected["schema"] = json!("vlite.reader-enrollment-binding/1");
+        expected["operation_id"] = json!(f.reader.id);
+        assert_eq!(record, expected);
+        assert_eq!(
+            f.w.ops.journal(&f.reader.id).unwrap().attempt.as_deref(),
+            Some(ATTEMPT)
+        );
+        let done = attempt(
+            &f.w,
+            (&full(), &evidence),
+            &f.arm,
+            &f.reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        assert_eq!(one(&done), (Outcome::Applied, None));
+        assert_eq!(f.w.memory.raw(&name), Some(bytes));
+
+        let (w, arm, reader) = setup();
+        let evidence = reader.evidence(observer(&arm, &Log::default()));
+        let done = attempt(
+            &w,
+            (&full(), &evidence),
+            &arm,
+            &reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        assert_eq!(one(&done), (Outcome::Applied, None));
+        assert!(
+            !w.memory
+                .names()
+                .iter()
+                .any(|name| name.ends_with("/enrollment.json"))
+        );
+
+        let f = Managed::new();
+        let (memory, id) = (f.w.memory.clone(), f.reader.id.clone());
+        pause_at(
+            &f.w.memory,
+            Op::Get,
+            &format!("{id}/journal.json"),
+            move || {
+                let ops = Operations::new(memory.clone(), PREFIX);
+                let journal = ops.journal(&id).unwrap();
+                if journal.attempt.as_deref() != Some(ATTEMPT) {
+                    return true;
+                }
+                let stopped = crate::server::tenant_provisioning::ActuatorStopped::proven_for_test(
+                    ATTEMPT,
+                    journal.fence,
+                );
+                ops.claim(&id, "attempt-b", Some(&stopped)).unwrap();
+                false
+            },
+        );
+        let control = f.w.memory.raw(CONTROL);
+        let calls = f.arm.calls();
+        let done = attempt(
+            &f.w,
+            (&full(), &f.evidence()),
+            &f.arm,
+            &f.reader.id,
+            ATTEMPT,
+            &Adapted::default(),
+        );
+        refused(&done, Outcome::Failed, "actuator_fence_stale");
+        assert!(f.w.memory.raw(&f.enrollment_name()).is_none());
+        assert_eq!((f.w.memory.raw(CONTROL), f.arm.calls()), (control, calls));
     }
 
     type StoreCalls = Vec<(Op, String, String)>;
@@ -1108,7 +1517,8 @@ mod tests {
         };
         let loaded = w.ops.load(&reader.id).unwrap();
         let binding =
-            evidence::Binding::for_reader(&w.ops, &w.objects, &loaded.intent, ATTEMPT).unwrap();
+            evidence::Binding::for_reader(&w.ops, &w.objects, &loaded.intent, ATTEMPT, None)
+                .unwrap();
         let fleet_arm = arm.clone();
         let state_arm = arm.clone();
         let fleet_app = reader.app.clone();
@@ -1146,6 +1556,7 @@ mod tests {
                 read.completeness = completeness.get();
                 Ok(read)
             })),
+            None,
         )
         .unwrap()
     }
@@ -2590,6 +3001,7 @@ mod tests {
         let arm = FakeArm::default();
         let adapted = Adapted::default();
         let evidence = Evidence {
+            coordination: None,
             scope: None,
             observe: None,
         };

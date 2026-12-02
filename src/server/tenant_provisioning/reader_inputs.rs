@@ -29,6 +29,7 @@ use crate::server::control_state::{ReadRouting, Source};
 use crate::server::gateway_trust;
 use crate::server::principal_envelope::{Policy, Verifier};
 use crate::server::reader_apply::EnrollmentTarget;
+use crate::server::reader_apply::enrollment::{self, Expect, VerifiedEnrollment};
 use crate::server::unique_json::UniqueJson;
 
 pub(super) struct Legacy(());
@@ -51,17 +52,88 @@ pub(super) fn classify(snapshot: &Snapshot, tenant: &str) -> ReaderClass {
 pub(super) fn dispatch(
     class: ReaderClass,
     loaded: &Loaded,
-    writer_apps: &[String],
-    archive: Option<&Archive>,
-    approval: Option<&Approval>,
-) -> Result<Resolved, ApiError> {
+    stored: &archive_target::Reader,
+    coordination: Option<&cloud_backup::Sets>,
+    route_binding_generation: Option<u64>,
+) -> Result<(Resolved, Option<VerifiedEnrollment>), ApiError> {
     match class {
-        ReaderClass::Legacy(legacy) => resolve(legacy, loaded, writer_apps, archive, approval),
-        ReaderClass::Managed => Err(conflict(
-            "reader_enrollment_unproven",
-            "the strict enrollment verifier is not available",
-        )),
+        ReaderClass::Legacy(legacy) => resolve(
+            legacy,
+            loaded,
+            &stored.writer_apps,
+            Some(&stored.archive),
+            stored.approval.as_ref(),
+        )
+        .map(|resolved| (resolved, None)),
+        ReaderClass::Managed => {
+            let port = coordination.ok_or_else(|| {
+                conflict(
+                    "reader_enrollment_unproven",
+                    "the strict enrollment verifier is not available",
+                )
+            })?;
+            let Payload::SetReaders {
+                fleet: Fleet::Present { reader_profile, .. },
+                ..
+            } = &loaded.intent.payload
+            else {
+                return Err(enrollment_unproven());
+            };
+            let profile = loaded
+                .contents
+                .get(reader_profile)
+                .filter(|bytes| sha256_hex(bytes) == *reader_profile)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "operation_input_unavailable",
+                        "retained operation content is missing or corrupt",
+                    )
+                })?;
+            let bytes = retained_archive_target(profile)?;
+            let verified = enrollment::verify(
+                port,
+                &stored.archive.prefix,
+                &bytes,
+                Expect {
+                    lifecycle: None,
+                    route_binding_generation: route_binding_generation
+                        .ok_or_else(enrollment_unproven)?,
+                },
+            )?;
+            let resolved = resolve_dd009(
+                loaded,
+                &stored.writer_apps,
+                Some(&stored.archive),
+                stored.approval.as_ref(),
+                &verified,
+            )?;
+            Ok((resolved, Some(verified)))
+        }
     }
+}
+
+fn retained_archive_target(profile: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let doc: ProfileDoc = document(profile, MAX_PROFILE_BYTES, PROFILE_SCHEMA, profile_invalid)?;
+    let mut applies = doc
+        .files
+        .iter()
+        .filter(|file| file.kind == FileKind::ReaderApply);
+    let apply = applies
+        .next()
+        .filter(|_| applies.next().is_none())
+        .ok_or_else(|| profile_invalid("the reader profile needs exactly one apply file"))?;
+    let apply: ApplyFile = typed(&apply.content)?;
+    let mut targets = doc
+        .files
+        .iter()
+        .filter(|file| file.path == apply.target_file && file.kind == FileKind::StorageTarget);
+    let target = targets
+        .next()
+        .filter(|_| targets.next().is_none())
+        .ok_or_else(|| unresolved("the reader archive target must resolve exactly once"))?;
+    serde_json::to_vec(&target.content)
+        .map_err(|_| profile_invalid("the reader archive target is invalid"))
 }
 
 #[cfg(test)]
@@ -269,7 +341,7 @@ pub(super) fn resolve(
 ) -> Result<Resolved, ApiError> {
     #[cfg(test)]
     RESOLVE_CALLS.set(RESOLVE_CALLS.get() + 1);
-    resolve_profile(loaded, writer_apps, archive, approval, false)
+    resolve_profile(loaded, writer_apps, archive, approval, None)
 }
 
 fn resolve_profile(
@@ -277,7 +349,7 @@ fn resolve_profile(
     writer_apps: &[String],
     archive: Option<&Archive>,
     approval: Option<&Approval>,
-    dd009: bool,
+    verified: Option<&VerifiedEnrollment>,
 ) -> Result<Resolved, ApiError> {
     let Payload::SetReaders {
         tenant_id,
@@ -455,7 +527,7 @@ fn resolve_profile(
     let body = &bodies[&doc.reader_app_id];
     let process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
-    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, dd009)?;
+    let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, verified)?;
     let identity = Identity {
         resource_id,
         client_id,
@@ -529,18 +601,16 @@ fn resolve_profile(
 /// DD-009's explicitly selected managed-profile boundary. The caller must
 /// select this from trusted tenant state, never from optional retained content.
 ///
-/// CR-S4-1: the lifecycle/admin owner must persist the new-tenant opt-in and
-/// dispatch here before adapter construction or claims; ordinary `resolve`
-/// cannot authorize DD-009. No such trusted discriminator exists in `Archive`.
-/// Until that integration and CR-S4-2 are implemented, this returns no resolved
-/// DD-009 input, even for a structurally valid approved target.
+/// The retained enrollment must equal the authenticated derivation; a profile
+/// cannot authorize itself or bypass any of the later file checks.
 pub(super) fn resolve_dd009(
     loaded: &Loaded,
     writer_apps: &[String],
     archive: Option<&Archive>,
     approval: Option<&Approval>,
+    verified: &VerifiedEnrollment,
 ) -> Result<Resolved, ApiError> {
-    resolve_profile(loaded, writer_apps, archive, approval, true)
+    resolve_profile(loaded, writer_apps, archive, approval, Some(verified))
 }
 
 /// Each projection's prepared [SecretFile]: the retained file it delivers,
@@ -732,6 +802,43 @@ impl Materialization {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn record_enrollment(
+        &self,
+        ops: &Operations,
+        fence: &Fence,
+        verified: &VerifiedEnrollment,
+    ) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Record<'a> {
+            schema: &'static str,
+            operation_id: &'a str,
+            #[serde(flatten)]
+            binding: &'a enrollment::EnrollmentBinding,
+        }
+        let bytes = serde_json::to_vec(&Record {
+            schema: "vlite.reader-enrollment-binding/1",
+            operation_id: &self.operation,
+            binding: verified.binding(),
+        })
+        .expect("a plain record serializes");
+        let name = format!("{}enrollment.json", self.root);
+        ops.holds(&self.operation, fence)?;
+        match ops.store.put(&name, &bytes, Cond::Create) {
+            Ok(_) => return Ok(()),
+            Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
+            Err(_) => return Err(unavailable()),
+        }
+        match ops.store.get(&name, MAX_BYTES) {
+            Ok(blob) if blob.bytes == bytes => Ok(()),
+            Ok(_) => Err(conflict(
+                "reader_materialization_conflict",
+                "the recorded reader enrollment binds this generation differently",
+            )),
+            Err(StoreError::TooLarge) => Err(state_invalid()),
+            Err(_) => Err(indeterminate()),
+        }
     }
 }
 
@@ -1035,11 +1142,27 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
 /// DD-009 generation never silently emits the legacy config without a target.
 /// CR-S4-1 also requires the trusted profile selection to dispatch here.
 pub(super) fn generate_dd009(
-    _spec: &Spec,
-    target: Option<&EnrollmentTarget>,
+    spec: &Spec,
+    verified: &VerifiedEnrollment,
 ) -> Result<Generated, ApiError> {
-    require_enrollment(target)?;
-    Err(enrollment_unproven())
+    let mut generated = generate(spec)?;
+    let bytes = retained_archive_target(&generated.profile)?;
+    if spec.archive.prefix != verified.target().authority_prefix
+        || sha256_hex(&bytes) != verified.target().archive_target_sha256
+    {
+        return Err(enrollment_unproven());
+    }
+    let mut profile: Value = serde_json::from_slice(&generated.profile)
+        .map_err(|_| profile_invalid("the reader profile is invalid"))?;
+    let apply = profile["files"]
+        .as_array_mut()
+        .and_then(|files| files.iter_mut().find(|file| file["kind"] == "reader_apply"))
+        .expect("the generated profile has an apply file");
+    apply["content"]["enrollment_target"] =
+        serde_json::to_value(verified.target()).expect("a plain target serializes");
+    generated.profile = serde_json::to_vec(&profile)
+        .map_err(|_| profile_invalid("the reader profile could not be serialized"))?;
+    Ok(generated)
 }
 
 fn require_enrollment(target: Option<&EnrollmentTarget>) -> Result<&EnrollmentTarget, ApiError> {
@@ -1059,10 +1182,9 @@ fn require_enrollment(target: Option<&EnrollmentTarget>) -> Result<&EnrollmentTa
 }
 
 fn enrollment_unproven() -> ApiError {
-    // Byte validation is not trusted receipt provenance or managed dispatch.
     conflict(
         "reader_enrollment_unproven",
-        "strict reader enrollment trusted dispatch is not available to retained profile resolution",
+        "the retained reader enrollment differs from authenticated enrollment",
     )
 }
 
@@ -1385,7 +1507,7 @@ fn files(
     process: &Process,
     archive: &Archive,
     bound: &ProjectionTarget,
-    dd009: bool,
+    verified: Option<&VerifiedEnrollment>,
 ) -> Result<(Vec<ProjectedFile>, String, u64), ApiError> {
     if doc.files.len() > MAX_FILES {
         return Err(profile_invalid(
@@ -1425,7 +1547,7 @@ fn files(
     if apply.shared_key_file.is_some() {
         return Err(unresolved("a shared key file is not a reader input"));
     }
-    if dd009 {
+    if verified.is_some() {
         require_enrollment(apply.enrollment_target.as_ref())?;
     } else if apply.enrollment_target.is_some() {
         return Err(profile_invalid(
@@ -1466,7 +1588,7 @@ fn files(
         ));
     }
     let client_id = files.target(&apply.target_file, archive_at(archive), archive_mismatch)?;
-    if dd009 {
+    if let Some(verified) = verified {
         let target = require_enrollment(apply.enrollment_target.as_ref())?;
         let content = files.take(&apply.target_file, FileKind::StorageTarget)?;
         let bytes = serde_json::to_vec(content)
@@ -1481,7 +1603,9 @@ fn files(
         target
             .validate_bytes(&bytes)
             .map_err(|_| profile_invalid("the strict reader enrollment target is invalid"))?;
-        return Err(enrollment_unproven());
+        if target != verified.target() {
+            return Err(enrollment_unproven());
+        }
     }
 
     let trust: TrustDoc = typed(files.take(&process.trust_file, FileKind::GatewayTrust)?)?;
@@ -1929,6 +2053,18 @@ mod tests {
         approval: Option<&Approval>,
     ) -> Result<Resolved, ApiError> {
         super::resolve(legacy_for_test(), loaded, writer_apps, archive, approval)
+    }
+
+    fn resolve_dd009(
+        loaded: &Loaded,
+        writer_apps: &[String],
+        archive: Option<&Archive>,
+        approval: Option<&Approval>,
+    ) -> Result<Resolved, ApiError> {
+        let (env, _, bytes) = enrollment::tests::fixture();
+        let verified =
+            enrollment::verify(&env.sets, "vlite/prod/", &bytes, Expect::default()).unwrap();
+        super::resolve_dd009(loaded, writer_apps, archive, approval, &verified)
     }
 
     const SUB: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-t1/providers/Microsoft.App";
@@ -2429,10 +2565,6 @@ mod tests {
                 Case::new(&doc, &scaling()).run_dd009(),
                 "reader_enrollment_unproven",
             );
-            assert_eq!(
-                generate_dd009(&spec(1), Some(&target)).unwrap_err().code,
-                "reader_enrollment_unproven",
-            );
         }
     }
 
@@ -2440,21 +2572,170 @@ mod tests {
     fn dd009_generation_cannot_emit_a_legacy_profile_or_unvalidated_target() {
         let spec = spec(1);
         assert_eq!(
-            generate_dd009(&spec, None).unwrap_err().code,
+            require_enrollment(None).unwrap_err().code,
             "reader_enrollment_required"
         );
-        let target: EnrollmentTarget = serde_json::from_value(
-            strict_profile()["files"][0]["content"]["enrollment_target"].clone(),
-        )
-        .unwrap();
+        let (_env, _, verified) = authenticated();
         assert_eq!(
-            generate_dd009(&spec, Some(&target)).unwrap_err().code,
+            generate_dd009(&spec, &verified).unwrap_err().code,
             "reader_enrollment_unproven"
         );
         assert!(
             generate(&spec).is_ok(),
             "legacy generation must remain valid"
         );
+    }
+
+    fn authenticated() -> (
+        crate::server::cloud_recovery::tests::Env,
+        Spec,
+        crate::server::reader_apply::enrollment::VerifiedEnrollment,
+    ) {
+        use crate::server::reader_apply::enrollment::{self, Expect};
+        let (env, _, _) = enrollment::tests::setup_strict_ha();
+        let mut spec = spec(1);
+        spec.archive.account = "archive".into();
+        spec.archive.container = "data".into();
+        spec.archive.prefix = "vlite/prod/".into();
+        let generated = generate(&spec).unwrap();
+        let doc: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let bytes = serde_json::to_vec(&doc["files"][2]["content"]).unwrap();
+        enrollment::tests::publish(&env, &bytes);
+        let verified =
+            enrollment::verify(&env.sets, &spec.archive.prefix, &bytes, Expect::default()).unwrap();
+        (env, spec, verified)
+    }
+
+    #[test]
+    fn dd009_verified_enrollment_lifts_generation_and_resolution_for_the_derived_target_only() {
+        let (env, spec, verified) = authenticated();
+        let generated = generate_dd009(&spec, &verified).unwrap();
+        let mut case = generated_case(&generated);
+        case.archive = Some(spec.archive.clone());
+        let run = |case: &Case| {
+            super::resolve_dd009(
+                &case.loaded(),
+                &case.writers,
+                case.archive.as_ref(),
+                Some(&case.approval()),
+                &verified,
+            )
+        };
+        assert!(run(&case).is_ok());
+        let original: Value = serde_json::from_slice(&generated.profile).unwrap();
+        for (field, forged) in [
+            ("claim_revision", json!("2".repeat(32))),
+            ("startup_attempt_nonce", json!("3".repeat(32))),
+            ("receipt_etag", json!("\"forged\"")),
+            ("source_revision", json!("4".repeat(32))),
+            ("source_etag", json!("\"forged\"")),
+            ("memory_binding_generation", json!(42)),
+        ] {
+            let mut doc = original.clone();
+            doc["files"][0]["content"]["enrollment_target"][field] = forged;
+            let mut changed = Case::new(&doc, &serde_json::from_slice(&generated.scaling).unwrap());
+            changed.archive = Some(spec.archive.clone());
+            refused(run(&changed), "reader_enrollment_unproven");
+        }
+        for edit in [
+            (|archive: &mut Archive| archive.account = "foreign".into()) as fn(&mut Archive),
+            |archive| archive.container = "foreign".into(),
+            |archive| archive.coordination_container = Some("foreign".into()),
+            |archive| archive.prefix = "foreign/".into(),
+        ] {
+            let mut other = spec.clone();
+            edit(&mut other.archive);
+            assert_eq!(
+                generate_dd009(&other, &verified).unwrap_err().code,
+                "reader_enrollment_unproven"
+            );
+        }
+        let mut other = spec.clone();
+        other.identity.client_id = "22222222-2222-4333-8444-55555555abcd".into();
+        assert_eq!(
+            generate_dd009(&other, &verified).unwrap_err().code,
+            "reader_enrollment_unproven"
+        );
+        let mut bytes = retained_archive_target(&generated.profile).unwrap();
+        bytes.push(b' ');
+        env.meta.remove(&verified.binding().claim.name);
+        env.meta.remove(&verified.binding().first_head.name);
+        enrollment::tests::publish(&env, &bytes);
+        let noncanonical =
+            enrollment::verify(&env.sets, &spec.archive.prefix, &bytes, Expect::default()).unwrap();
+        assert_eq!(
+            generate_dd009(&spec, &noncanonical).unwrap_err().code,
+            "reader_enrollment_unproven"
+        );
+    }
+
+    #[test]
+    fn dd009_strict_resolution_still_runs_every_later_file_check() {
+        let (_env, spec, verified) = authenticated();
+        let generated = generate_dd009(&spec, &verified).unwrap();
+        let original: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let scaling = serde_json::from_slice(&generated.scaling).unwrap();
+        for (edit, code) in [
+            (
+                (|doc: &mut Value| doc["files"][1]["content"]["control_state"] = json!({}))
+                    as fn(&mut Value),
+                "reader_role_unsafe",
+            ),
+            (
+                |doc| doc["files"][1]["content"]["audience"] = json!("foreign"),
+                "reader_input_binding_mismatch",
+            ),
+            (
+                |doc| doc["files"][3]["content"] = json!({}),
+                "reader_profile_invalid",
+            ),
+            (
+                |doc| doc["files"][4]["content"]["prefix"] = json!("foreign/"),
+                "reader_projection_mismatch",
+            ),
+            (
+                |doc| {
+                    doc["files"].as_array_mut().unwrap().push(json!({
+                        "path":"/run/unused.json", "kind":"storage_target", "content":{}
+                    }));
+                },
+                "reader_file_unresolved",
+            ),
+            (
+                |doc| doc["files"][1]["path"] = json!("/elsewhere/trust.json"),
+                "reader_file_unresolved",
+            ),
+            (
+                |doc| {
+                    doc["files"][1]["path"] = json!("/elsewhere/trust.json");
+                    for arg in
+                        generated_body(doc)["properties"]["template"]["containers"][0]["args"]
+                            .as_array_mut()
+                            .unwrap()
+                    {
+                        if arg.as_str() == Some(TRUST) {
+                            *arg = json!("/elsewhere/trust.json");
+                        }
+                    }
+                },
+                "reader_file_undelivered",
+            ),
+        ] {
+            let mut doc = original.clone();
+            edit(&mut doc);
+            let mut case = Case::new(&doc, &scaling);
+            case.archive = Some(spec.archive.clone());
+            refused(
+                super::resolve_dd009(
+                    &case.loaded(),
+                    &case.writers,
+                    case.archive.as_ref(),
+                    Some(&case.approval()),
+                    &verified,
+                ),
+                code,
+            );
+        }
     }
 
     fn with(edit: impl FnOnce(&mut Value)) -> Result<Resolved, ApiError> {
