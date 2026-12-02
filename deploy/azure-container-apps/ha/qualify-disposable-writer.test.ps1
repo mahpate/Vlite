@@ -187,10 +187,15 @@ try {
     $null = New-Item -ItemType Directory (Join-Path $scratch $toolRelative)
     $toolRecord = Write-Record "$toolRelative/vlite-server.exe" 'offline fixture: keygen runs through a fake runner'
     $toolTarget = Join-Path ([IO.Path]::GetTempPath()) "vlite-s8-build-$runId-$('0' * 32)\target"
-    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/1'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
+    # Ruling (b): the receipt names the effective CARGO_HOME and each cargo config file it read.
+    $toolCargoHome = Join-Path ([IO.Path]::GetTempPath()) 'vlite-s8-fixture-home\.cargo'
+    $toolHomeConfig = (Get-VLiteS8CargoConfigPaths (Join-Path (Split-Path -Parent $toolTarget) 'worktree') $toolCargoHome)[-1]
+    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/2'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
         command = @('cargo', 'build', '--locked', '--release', '--features', 'server', '--bin', 'vlite-server', '--target-dir', $toolTarget)
         targetDir = $toolTarget; rustc = 'rustc 1.99.1 (58cf8f9c3 2026-10-13)'; cargo = 'cargo 1.99.1 (5f94df478 2026-08-27)'
-        environmentCleared = @(); binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
+        environmentCleared = @(); cargoHome = $toolCargoHome
+        cargoConfig = @([ordered]@{ path = $toolHomeConfig; bytes = 321; sha256 = ('c' * 64); roots = @('registries', 'source'); inCandidate = $false })
+        binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
         binaryBytes = ([IO.File]::ReadAllBytes((Join-Path $scratch "$toolRelative/vlite-server.exe"))).Length
         startedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-40).ToString('o'); endedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-35).ToString('o') }
     $manifest.tools = @{ vliteServer = $toolRecord; vliteServerBuild = (Write-JsonRecord "$toolRelative/build.json" $toolBuild)
@@ -1565,7 +1570,7 @@ try {
     }
     Test-ToolBuildMutation 'an unknown receipt field' { param($b) $b.rustflags = '-C opt-level=0' } 'must hold exactly'
     Test-ToolBuildMutation 'a missing receipt field' { param($b) $b.Remove('cargo') } 'must hold exactly'
-    Test-ToolBuildMutation 'receipt schema 2' { param($b) $b.schema = 'vlite.s8-tool-build/2' } 'unknown tool build receipt schema'
+    Test-ToolBuildMutation 'receipt schema 1' { param($b) $b.schema = 'vlite.s8-tool-build/1' } 'unknown tool build receipt schema'
     Test-ToolBuildMutation 'another run' { param($b) $b.runId = 'aaaaaaaaaaaa' } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'another candidate' { param($b) $b.candidateSha = 'e' * 40 } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'a worktree at another commit' { param($b) $b.worktreeHead = 'e' * 40 } "not this run's build of candidateSha"
@@ -1590,7 +1595,36 @@ try {
     Test-ToolBuildMutation 'a start without an offset' { param($b) $b.startedAtUtc = '2026-12-02T10:00:00' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
     Test-ToolBuildMutation 'an end that is not a time' { param($b) $b.endedAtUtc = 'soon' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
     Test-ToolBuildMutation 'cleared names as one string' { param($b) $b.environmentCleared = 'RUSTFLAGS' } 'must name only cleared build variables'
-    Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_PROFILE_RELEASE_LTO', 'RUSTC_WRAPPER') } '' -Admit
+    Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_INCREMENTAL', 'CARGO_PROFILE_RELEASE_LTO', 'RUSTC', 'RUSTC_WRAPPER') } '' -Admit
+    foreach ($kept in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR') {
+        Test-ToolBuildMutation "kept $kept recorded as cleared" { param($b) $b.environmentCleared = @($kept) } 'must name only cleared build variables'
+    }
+    # Ruling (b): the effective CARGO_HOME and the config files cargo read, in its order.
+    $toolWorktree = Join-Path (Split-Path -Parent $toolTarget) 'worktree'
+    $toolPaths = Get-VLiteS8CargoConfigPaths $toolWorktree $toolCargoHome
+    $toolInside = [ordered]@{ path = $toolPaths[1]; bytes = 9; sha256 = ('d' * 64); roots = @('build'); inCandidate = $true }
+    $toolAncestor = [ordered]@{ path = $toolPaths[3]; bytes = 9; sha256 = ('e' * 64); roots = @('net'); inCandidate = $false }
+    Test-ToolBuildMutation 'no cargoHome' { param($b) $b.Remove('cargoHome') } 'must hold exactly'
+    Test-ToolBuildMutation 'no cargoConfig' { param($b) $b.Remove('cargoConfig') } 'must hold exactly'
+    Test-ToolBuildMutation 'a relative cargoHome' { param($b) $b.cargoHome = '.cargo' } 'cargoHome must be the absolute effective CARGO_HOME'
+    Test-ToolBuildMutation 'cargoConfig as one object' { param($b) $b.cargoConfig = $b.cargoConfig[0] } 'cargoConfig must be a list'
+    Test-ToolBuildMutation 'a config entry with its contents' { param($b) $b.cargoConfig[0].text = '[source]' } 'entries must hold exactly path, bytes, sha256, roots and inCandidate'
+    Test-ToolBuildMutation 'a config cargo does not read' { param($b) $b.cargoConfig[0].path = Join-Path $toolCargoHome 'credentials.toml' } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'configs out of cargo''s order' { param($b) $b.cargoConfig = @($b.cargoConfig[0], $toolAncestor) } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'a config read twice' { param($b) $b.cargoConfig = @($b.cargoConfig[0], $b.cargoConfig[0]) } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'a negative config size' { param($b) $b.cargoConfig[0].bytes = -1 } 'bytes must be a size'
+    Test-ToolBuildMutation 'a config hash in upper case' { param($b) $b.cargoConfig[0].sha256 = 'C' * 64 } 'cargoConfig sha256 must be lowercase SHA-256'
+    Test-ToolBuildMutation 'a home config marked inside the candidate' { param($b) $b.cargoConfig[0].inCandidate = $true } 'inCandidate must say'
+    Test-ToolBuildMutation 'a candidate config marked outside' { param($b) $b.cargoConfig = @(& { $e = Copy-Doc $toolInside; $e.inCandidate = $false; $e }) } 'inCandidate must say'
+    Test-ToolBuildMutation 'unsorted roots' { param($b) $b.cargoConfig[0].roots = @('source', 'registries') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a root named twice' { param($b) $b.cargoConfig[0].roots = @('source', 'source') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a quoted root' { param($b) $b.cargoConfig[0].roots = @('"source"') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'roots as one string' { param($b) $b.cargoConfig[0].roots = 'source' } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'an unclassified config outside the candidate' { param($b) $b.cargoConfig[0].roots = $null } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a home config setting build' { param($b) $b.cargoConfig[0].roots = @('build', 'source') } 'sets a refused root'
+    Test-ToolBuildMutation 'a candidate config setting build' { param($b) $b.cargoConfig = @($toolInside, $toolAncestor, $b.cargoConfig[0]) } '' -Admit
+    Test-ToolBuildMutation 'an unclassified candidate config' { param($b) $b.cargoConfig = @(& { $e = Copy-Doc $toolInside; $e.roots = $null; $e }) } '' -Admit
+    Test-ToolBuildMutation 'no cargo config at all' { param($b) $b.cargoConfig = @() } '' -Admit
     Test-ToolBuildMutation 'a Linux build' {
         param($b, $m)
         $b.binary = 'vlite-server'
@@ -1633,30 +1667,41 @@ try {
         }
         throw "unexpected build command: $line"
     }
+    # Ruling (b): builds read cargo config files only through this fake (path pattern -> bytes), so the
+    # suite never depends on the machine's own .cargo files.
+    $script:E1Configs = [ordered]@{}
+    $script:E1Probe = { param([string]$Path) foreach ($pattern in @($script:E1Configs.Keys)) { if ($Path -clike $pattern) { return , $script:E1Configs[$pattern] } } }
     function Invoke-E1([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
         $script:E1Change = $Change
         $script:E1Calls.Clear()
-        $arguments = @{ RunId = $runId; CandidateSha = $sha; OutputRoot = $toolOut; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e1Runner }
+        $arguments = @{ RunId = $runId; CandidateSha = $sha; OutputRoot = $toolOut; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e1Runner
+            ConfigProbe = $script:E1Probe }
         foreach ($key in @($Parameters.Keys)) { $arguments[$key] = $Parameters[$key] }
         Invoke-VLiteS8ToolBuild @arguments
     }
-    $savedRustFlags = $env:RUSTFLAGS
-    $savedLto = $env:CARGO_PROFILE_RELEASE_LTO
-    $savedJobs = $env:CARGO_BUILD_JOBS
-    $savedNear = $env:CARGO_BUILDX_E1
-    $env:RUSTFLAGS = 'e1-sentinel-rustflags'
-    $env:CARGO_PROFILE_RELEASE_LTO = 'e1-sentinel-lto'
+    # Ruling (b): every CARGO_* but the home, network, HTTP, registry and terminal ones is cleared,
+    # and so are RUSTC and RUSTC_BOOTSTRAP; names that only look alike are left alone.
+    $e1Cleared = @('RUSTFLAGS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_BUILD_JOBS', 'CARGO_BUILDX_E1', 'CARGO_INCREMENTAL', 'RUSTC', 'RUSTC_BOOTSTRAP')
+    $e1Kept = @('CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_E1_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR', 'CARGOX_E1', 'RUSTX_E1')
+    $e1Home = Join-Path $toolOut 'e1-cargo-home'
+    $e1SavedEnvironment = @{}
+    foreach ($name in $e1Cleared + $e1Kept) { $e1SavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in $e1Cleared + $e1Kept) { [Environment]::SetEnvironmentVariable($name, "e1-sentinel-$name") }
+    $env:CARGO_HOME = $e1Home
+    $env:CARGO_BUILD_JOBS = $null
     $env:cargo_build_jobs = 'e1-sentinel-jobs'
-    $env:CARGO_BUILDX_E1 = 'e1-sentinel-near'
     try {
         $expectedCleared = Get-VLiteS8BuildClearedEnvironment
+        $expectedHome = Get-VLiteS8CargoHome ([Environment]::GetEnvironmentVariables()) 'Q:\unused'
         $toolsBlock = Invoke-E1
     } finally {
-        $env:RUSTFLAGS = $savedRustFlags; $env:CARGO_PROFILE_RELEASE_LTO = $savedLto
-        $env:CARGO_BUILD_JOBS = $savedJobs; $env:CARGO_BUILDX_E1 = $savedNear
+        foreach ($name in @($e1SavedEnvironment.Keys)) {
+            if ($null -eq $e1SavedEnvironment[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
+            else { [Environment]::SetEnvironmentVariable($name, $e1SavedEnvironment[$name]) }
+        }
     }
-    Assert ($expectedCleared -ccontains 'RUSTFLAGS' -and $expectedCleared -ccontains 'CARGO_PROFILE_RELEASE_LTO' -and
-        $expectedCleared -cnotcontains 'CARGO_BUILDX_E1') "The build would not clear exactly RUSTFLAGS and CARGO_PROFILE_*: $($expectedCleared -join ',')"
+    Assert (@($e1Cleared | Where-Object { $expectedCleared -cnotcontains $_ }).Count -eq 0 -and @($e1Kept | Where-Object { $expectedCleared -ccontains $_ }).Count -eq 0) "The build would not clear exactly the ruling-(b) variables: $($expectedCleared -join ',')"
+    Assert ($expectedHome -ceq $e1Home) "CARGO_HOME was not the variable's value: $expectedHome"
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         Assert ($expectedCleared -ccontains 'CARGO_BUILD_JOBS') 'A lower-case Windows name (cargo reads it) was not cleared'
     }
@@ -1687,10 +1732,11 @@ try {
         vliteServer = [ordered]@{ path = "vlite-server-build-$sha/$e1BinaryName"; sha256 = $e1Sha }
         vliteServerBuild = [ordered]@{ path = "vlite-server-build-$sha/build.json"; sha256 = (Get-VLiteS8Sha256 $e1ReceiptBytes) }
         vliteServerCandidateSha = $sha }))) "The tools block differs: $(ConvertTo-VLiteS8Canonical $toolsBlock)"
-    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/1' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
+    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/2' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
         $e1Receipt.worktreeHead -ceq $sha -and ($e1Receipt.command -join ' ') -ceq "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target" -and
         $e1Receipt.targetDir -ceq $e1Target -and $e1Receipt.rustc -ceq 'rustc 1.99.1 (58cf8f9c3 2026-10-13)' -and
         $e1Receipt.cargo -ceq 'cargo 1.99.1 (5f94df478 2026-08-27)' -and (@($e1Receipt.environmentCleared) -join ',') -ceq ($expectedCleared -join ',') -and
+        $e1Receipt.cargoHome -ceq $expectedHome -and $e1Receipt.cargoConfig -is [array] -and $e1Receipt.cargoConfig.Count -eq 0 -and
         $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64) "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
     Assert (-not $utf8.GetString($e1ReceiptBytes).Contains('e1-sentinel')) 'The receipt carries a cleared value'
     Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock }
@@ -1711,7 +1757,7 @@ try {
             "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName)
         $restored = $env:RUSTFLAGS
         $absentAfter = [Environment]::GetEnvironmentVariable($e1AbsentName)
-    } finally { $env:RUSTFLAGS = $savedRustFlags }
+    } finally { $env:RUSTFLAGS = $e1SavedEnvironment['RUSTFLAGS'] }
     $probeState = if ([IO.File]::Exists($probeFile)) { [IO.File]::ReadAllText($probeFile) } else { '<no probe file>' }
     Assert ($probe.ExitCode -eq 3 -and $probe.Stdout.Trim() -ceq 'probe-out' -and $probe.Stderr -match 'probe-error' -and $restored -ceq 'e1-sentinel-probe' -and
         $probeState -ceq 'absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
@@ -1735,6 +1781,8 @@ try {
     $e1PruneFailed = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' }
     $e1BuildFailed = @{ ExitCode = 101; Stdout = ''; Stderr = "   Compiling vlite v0.7.9`nerror[E0425]: cannot find value`nerror: could not compile vlite" }
     $e1NotRemoved = 'the build directory or its worktree was not removed; the run refuses'
+    $e1AncestorBuild = { param([string]$Path) if ($Path -ceq (Join-Path $toolBuildRoot '.cargo\config.toml')) { , $utf8.GetBytes("[build]`nrustflags = [`"-Copt-level=0`"]`n") } }
+    $e1BuildDirTriple = { param([string]$Path) if ($Path -clike '*\vlite-s8-build-*\.cargo\config') { , $utf8.GetBytes("[alias]`nb = `"`"`"build`"`"`"`n") } }
     foreach ($case in @(
         # name, runner changes, parameters, refusal, commands that ran, what is left
         @('malformed runId', @{}, @{ RunId = 'ABCDEF123456' }, 'runId must be 12 lowercase hex characters', 'none', ''),
@@ -1747,6 +1795,8 @@ try {
         @('worktree add failure', @{ 'git -C * worktree add *' = @{ ExitCode = 128; Stdout = ''; Stderr = "fatal: invalid reference: $sha" } }, @{}, '\Agit worktree add failed \(exit 128\); the run refuses: fatal: invalid reference', 'unadded', ''),
         @('worktree at another commit', @{ 'git -C * rev-parse HEAD' = @{ ExitCode = 0; Stdout = ('e' * 40); Stderr = '' } }, @{}, "is at e{40}, not candidateSha", 'added', ''),
         @('dirty worktree', @{ 'git -C * status *' = @{ ExitCode = 0; Stdout = ' M Cargo.lock'; Stderr = '' } }, @{}, 'candidate worktree is not clean', 'added', ''),
+        @('a cargo config in an ancestor setting build', @{}, @{ ConfigProbe = $e1AncestorBuild }, '\Acargo config .*\\\.cargo\\config\.toml sets build; the build refuses \(decision 21 ruling b\)\z', 'added', ''),
+        @('an unclassified cargo config in the build directory', @{}, @{ ConfigProbe = $e1BuildDirTriple }, '\Acargo config .*\\vlite-s8-build-[^\\]+\\\.cargo\\config has a multi-line string; the build refuses', 'added', ''),
         @('missing rustc', @{ 'rustc -V' = @{ ExitCode = 1; Stdout = ''; Stderr = 'rustc: not found' } }, @{}, 'rustc -V failed \(exit 1\); the run refuses: rustc: not found', 'added', ''),
         @('unidentified rustc', @{ 'rustc -V' = @{ ExitCode = 0; Stdout = 'rustup: no default toolchain'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
         @('unidentified cargo', @{ 'cargo -V' = @{ ExitCode = 0; Stdout = 'cargo-nightly'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
@@ -1785,6 +1835,33 @@ try {
         Assert ($outputLeft -eq ($case[5] -ceq 'output')) "Tool build ($($case[0])) output left: $outputLeft"
         if ($outputLeft) { [IO.Directory]::Delete($e1OutputDir, $true) }
     }
+    # Ruling (b): a refused config stops the build before any toolchain command. A config inside the
+    # candidate worktree is candidateSha (recorded, even one setting build), and the Intune-managed
+    # CARGO_HOME shape (crates-io replaced by a feed, plus that registry) is admitted.
+    Refuses { Invoke-E1 @{} @{ ConfigProbe = $e1AncestorBuild } } 'sets build'
+    Assert (@($script:E1Calls | Where-Object { $_.file -cin @('rustc', 'cargo') }).Count -eq 0) 'A refused cargo config still ran the toolchain'
+    $e1RealHome = Get-VLiteS8CargoHome ([Environment]::GetEnvironmentVariables()) 'Q:\unused'
+    $e1Intune = $utf8.GetBytes(("[source]`r`n[source.feed_proxy]`r`nregistry = `"sparse+https://example.invalid/feed/Cargo/index/`"`r`n" +
+        "[source.crates-io]`r`nreplace-with = `"feed_proxy`"`r`n[registries]`r`n[registries.feed_proxy]`r`n" +
+        "index = `"sparse+https://example.invalid/feed/Cargo/index/`"`r`ncredential-provider = [`"cargo:token`"]`r`n"))
+    $e1Inside = $utf8.GetBytes("[build]`nrustflags = [`"-Dwarnings`"]`n")
+    $script:E1Configs = [ordered]@{ '*\worktree\.cargo\config.toml' = $e1Inside; (Join-Path $e1RealHome 'config.toml') = $e1Intune }
+    try { $e1ConfigTools = Invoke-E1 } finally { $script:E1Configs = [ordered]@{} }
+    $e1ConfigWorktree = $script:E1Calls[0].arguments[-2]
+    $e1ConfigReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ((ConvertTo-VLiteS8Canonical $e1ConfigReceipt.cargoConfig) -ceq (ConvertTo-VLiteS8Canonical @(
+        [ordered]@{ path = (Join-Path $e1ConfigWorktree '.cargo\config.toml'); bytes = $e1Inside.Length; sha256 = (Get-VLiteS8Sha256 $e1Inside); roots = @('build'); inCandidate = $true },
+        [ordered]@{ path = (Join-Path $e1RealHome 'config.toml'); bytes = $e1Intune.Length; sha256 = (Get-VLiteS8Sha256 $e1Intune); roots = @('registries', 'source'); inCandidate = $false }))) "The receipt's cargo config records differ: $(ConvertTo-VLiteS8Canonical $e1ConfigReceipt.cargoConfig)"
+    Assert ($e1ConfigReceipt.cargoHome -ceq $e1RealHome -and -not $utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))).Contains('example.invalid')) 'The receipt carries a config value or another CARGO_HOME'
+    Assert-VLiteS8ToolBuild $e1ConfigReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1ConfigTools }
+    [IO.Directory]::Delete($e1OutDir, $true)
+    # A relative CARGO_HOME is cargo's: relative to the build's working directory, the worktree.
+    $e1SavedHome = [Environment]::GetEnvironmentVariable('CARGO_HOME')
+    $env:CARGO_HOME = 'e1-relative-home'
+    try { $null = Invoke-E1 } finally { if ($null -eq $e1SavedHome) { Remove-Item -LiteralPath Env:CARGO_HOME } else { $env:CARGO_HOME = $e1SavedHome } }
+    $e1RelativeReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ($e1RelativeReceipt.cargoHome -ceq (Join-Path $script:E1Calls[0].arguments[-2] 'e1-relative-home')) "A relative CARGO_HOME was not resolved against the worktree: $($e1RelativeReceipt.cargoHome)"
+    [IO.Directory]::Delete($e1OutDir, $true)
     # Tool mode: offline, from the manifest's runId and candidateSha, into the manifest directory.
     # With no build variable set (as on the operator machine), the receipt records [] and is admitted.
     # CI's workflow env sets CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG (cleared names); a
@@ -1802,7 +1879,7 @@ try {
             [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
         }
         $e1Left = Get-VLiteS8BuildClearedEnvironment
-        $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+        $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe { param($Path) $null }
     } finally {
         foreach ($name in @($e1Saved.Keys)) {
             if ($null -eq $e1Saved[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
@@ -1821,9 +1898,134 @@ try {
     Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools }
     [IO.Directory]::Delete((Join-Path $toolOut "vlite-server-build-$sha"), $true)
     foreach ($case in @(@(@(1, 2), 'must be a JSON object'), @(@{ runId = $runId }, 'candidateSha must be a full lowercase Git SHA'))) {
-        $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+        $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe { param($Path) $null }
         Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Tool mode did not refuse: $($case[1])"
     }
+    $toolConfigRefused = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe $e1AncestorBuild
+    Assert ($toolConfigRefused.status -ceq 'S8_REFUSED' -and ($toolConfigRefused.reasons -join '; ') -match 'sets build; the build refuses' -and
+        -not [IO.Directory]::Exists((Join-Path $toolOut "vlite-server-build-$sha"))) "Tool mode did not pass its config probe to the build: $($toolConfigRefused.reasons -join '; ')"
+    # Without a probe, Tool mode reads cargo's real config files: here one in an ancestor of the worktree.
+    $e1RealConfig = Join-Path $toolBuildRoot '.cargo\config.toml'
+    $null = New-Item -ItemType Directory (Split-Path -Parent $e1RealConfig)
+    [IO.File]::WriteAllText($e1RealConfig, "[build]`njobs = 1`n")
+    try { $toolRealRefused = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot }
+    finally { Remove-Item -LiteralPath (Split-Path -Parent $e1RealConfig) -Recurse -Force }
+    Assert ($toolRealRefused.status -ceq 'S8_REFUSED' -and ($toolRealRefused.reasons -join '; ') -match ([regex]::Escape("cargo config $e1RealConfig sets build; the build refuses"))) "Tool mode did not read the real cargo config: $($toolRealRefused.reasons -join '; ')"
+
+    # Decision 21 ruling (b) of 2026-12-02: cargo's config files and environment. Discovery is
+    # cargo's (the working directory, every ancestor to the root, then CARGO_HOME), and the line
+    # scanner refuses anything it cannot classify.
+    foreach ($name in 'CARGO_INCREMENTAL', 'CARGO_BUILD_JOBS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_TARGET_DIR', 'CARGO_ENCODED_RUSTFLAGS',
+        'CARGO_UNSTABLE_BUILD_STD', 'CARGO_HOMEX', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP') {
+        Assert (Test-VLiteS8BuildClearedName $name) "$name is not cleared"
+    }
+    foreach ($name in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_TOKEN', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR',
+        'CARGO', 'CARGOX', 'RUSTUP_TOOLCHAIN', 'RUSTDOC', 'PATH', 'cargo_incremental', 'CARGO_INCREMENTAL=0') {
+        Assert (-not (Test-VLiteS8BuildClearedName $name)) "$name is cleared"
+    }
+    $cfgWorktree = 'Q:\b\s8\wt'
+    $cfgHome = 'C:\vlite-s8-home\.cargo'
+    $cfgPaths = Get-VLiteS8CargoConfigPaths $cfgWorktree $cfgHome
+    Assert (($cfgPaths -join '|') -ceq (@('Q:\b\s8\wt\.cargo\config', 'Q:\b\s8\wt\.cargo\config.toml', 'Q:\b\s8\.cargo\config', 'Q:\b\s8\.cargo\config.toml',
+        'Q:\b\.cargo\config', 'Q:\b\.cargo\config.toml', 'Q:\.cargo\config', 'Q:\.cargo\config.toml', "$cfgHome\config", "$cfgHome\config.toml") -join '|')) "Cargo config discovery differs: $($cfgPaths -join ' | ')"
+    Assert ((Get-VLiteS8CargoConfigPaths $cfgWorktree 'Q:\B\.CARGO').Count -eq 8) 'A CARGO_HOME that is an ancestor''s .cargo was listed twice'
+    foreach ($case in @(
+        @(@{ CARGO_HOME = 'D:\ch'; USERPROFILE = 'C:\Users\u' }, 'D:\ch'),
+        @(@{ cargo_home = 'D:\ch' }, 'D:\ch'),
+        @(@{ CARGO_HOME = 'rel\ch'; USERPROFILE = 'C:\Users\u' }, 'Q:\b\s8\wt\rel\ch'),
+        @(@{ USERPROFILE = 'C:\Users\u' }, 'C:\Users\u\.cargo'),
+        @(@{ CARGO_HOME = ''; USERPROFILE = 'C:\Users\u' }, 'C:\Users\u\.cargo')
+    )) {
+        $got = Get-VLiteS8CargoHome $case[0] $cfgWorktree
+        Assert ($got -ceq $case[1]) "CARGO_HOME from $(ConvertTo-VLiteS8Canonical $case[0]) is $got, not $($case[1])"
+    }
+    foreach ($environment in @(@{}, @{ USERPROFILE = 'relative' }, @{ HOME = 'C:\Users\u' })) {
+        Refuses { Get-VLiteS8CargoHome $environment $cfgWorktree } 'there is no CARGO_HOME and no absolute USERPROFILE'
+    }
+    function Get-TestRoots([string]$Text) { (Get-VLiteS8CargoConfigRoots ($utf8.GetBytes($Text))) -join ',' }
+    $cfgIntune = $utf8.GetString($e1Intune)
+    foreach ($case in @(
+        @($cfgIntune, 'registries,source'),
+        @((([string][char]0xfeff) + $cfgIntune), 'registries,source'),
+        @('', ''),
+        @("# only a comment`n`n   `n", ''),
+        @("net.retry = 3`nterm = { verbose = false } # inline`n[http]`ntimeout = 30`n", 'http,net,term'),
+        @("[alias]`nb = [`n  `"build`", # a comment`n  `"--release`",`n]`n[cache]`nauto-clean-frequency = `"never`"`n", 'alias,cache'),
+        @("[registries]`n`"my-feed`" = { index = `"sparse+https://example.invalid/index/`" }`n", 'registries'),
+        @("[source.crates-io]`nreplace-with = `"a#b`" # a comment, not the value`n", 'source'),
+        @("[ source . 'crates-io' ]`nreplace-with = 'feed'`n", 'source'),
+        @("[source]`nescaped = `"a\`"]`" # an escaped quote`n", 'source'),
+        @(("credential-alias.feed = `"cargo:token`"`ncargo-new.vcs = `"none`"`n[install]`nroot = `"C:\\x`"`n[doc]`nbrowser = `"x`"`n" +
+            "[future-incompat-report]`nfrequency = `"never`"`n[registry]`ndefault = `"feed`"`n"), 'cargo-new,credential-alias,doc,future-incompat-report,install,registry')
+    )) {
+        $got = Get-TestRoots $case[0]
+        Assert ($got -ceq $case[1]) "Cargo config roots of $(ConvertTo-Json -Compress -InputObject $case[0]) are '$got', not '$($case[1])'"
+    }
+    function Get-TestRecords([hashtable]$Files) {
+        Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param([string]$Path) if ($Files.ContainsKey($Path)) { , $utf8.GetBytes($Files[$Path]) } }
+    }
+    $cfgAncestor = 'Q:\b\.cargo\config.toml'
+    foreach ($case in @(
+        @('build', "[build]`nrustflags = [`"-Copt-level=0`"]`n"),
+        @('target', "[target.x86_64-pc-windows-msvc]`nlinker = `"lld-link`"`n"),
+        @('profile', "profile = { release = { lto = false } }`n"),
+        @('env', "[env]`nRUST_LOG = `"trace`"`n"),
+        @('patch', "[patch.crates-io]`nserde = { path = `"../serde`" }`n"),
+        @('paths', "paths = [`"../serde`"]`n"),
+        @('unstable', "unstable.build-std = [`"std`"]`n"),
+        @('host', "[host]`nlinker = `"lld`"`n"),
+        @('include', "include = [`"other.toml`"]`n"),
+        @('gc', "[gc.auto]`nfrequency = `"never`"`n"),
+        @('Build', "[Build]`njobs = 1`n"),
+        @('build', "[source.crates-io]`nreplace-with = `"feed`"`n[[build]]`n")
+    )) {
+        Refuses { Get-TestRecords @{ $cfgAncestor = $case[1] } } ('\Acargo config ' + [regex]::Escape($cfgAncestor) + " sets $($case[0]); the build refuses \(decision 21 ruling b\)\z")
+    }
+    # Outside the candidate every root the ruling allows is admitted (the list is the ruling's, not
+    # read back from the harness).
+    $cfgAllowedRoots = @('alias', 'cache', 'cargo-new', 'credential-alias', 'doc', 'future-incompat-report', 'http', 'install', 'net',
+        'registries', 'registry', 'source', 'term')
+    $cfgAllowedRecords = Get-TestRecords @{ $cfgAncestor = ((@($cfgAllowedRoots | ForEach-Object { "$_.e1 = 1" }) -join "`n") + "`n") }
+    Assert ($cfgAllowedRecords.Count -eq 1 -and (@($cfgAllowedRecords[0].roots) -join ',') -ceq ($cfgAllowedRoots -join ',') -and
+        $cfgAllowedRecords[0].inCandidate -eq $false) "The allowed roots were not all admitted outside the candidate: $(ConvertTo-VLiteS8Canonical $cfgAllowedRecords)"
+    foreach ($case in @(
+        @("alias.b = `"`"`"build`"`"`"`n", 'has a multi-line string'),
+        @("alias.b = '''build'''`n", 'has a multi-line string'),
+        @("[`"build`"]`njobs = 1`n", 'line 1 has a quoted root key'),
+        @("`"build`".jobs = 1`n", 'line 1 has a quoted root key'),
+        @("'build' = { jobs = 1 }`n", 'line 1 has a quoted root key'),
+        @("[source]`nbuild`n", 'line 2 is neither a table header nor a key/value'),
+        @("= 1`n", 'line 1 is neither a table header nor a key/value'),
+        @("[build] jobs = 1`n", 'line 1 is neither a table header nor a key/value'),
+        @("[source]]`n", 'line 1 is neither a table header nor a key/value'),
+        @("[[source]`n", 'line 1 is neither a table header nor a key/value'),
+        @("net.retry = `"3`n", 'line 1 has an unterminated string'),
+        @("net.retry = ]`n", 'line 1 closes a bracket it did not open'),
+        @("alias.b = [`n`"build`"`n", 'has an unterminated value'),
+        @("[source]`rreplace-with = `"x`"`n", 'has a bare carriage return')
+    )) {
+        Refuses { Get-TestRecords @{ $cfgAncestor = $case[0] } } ('\Acargo config ' + [regex]::Escape($cfgAncestor) + ' ' + $case[1] + '; the build refuses \(decision 21 ruling b\)\z')
+    }
+    Refuses { Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param($Path) if ($Path -ceq $cfgAncestor) { , [byte[]](0x5b, 0xff, 0x5d) } } } 'is not UTF-8'
+    Refuses { Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param($Path) if ($Path -ceq $cfgAncestor) { '[build]' } } } 'could not be read; the build refuses'
+    # Inside the candidate worktree a config is recorded whatever it sets, even unclassified.
+    $cfgTriple = "alias.b = `"`"`"x`"`"`"`n"
+    $cfgBuild = "[build]`nrustflags = [`"-Dwarnings`"]`n"
+    $cfgRecords = Get-TestRecords @{ 'Q:\b\s8\wt\.cargo\config' = $cfgTriple; 'Q:\b\s8\wt\.cargo\config.toml' = $cfgBuild; "$cfgHome\config.toml" = $cfgIntune }
+    $cfgRecord = { param([string]$Path, [string]$Text, $Roots, [bool]$Inside) [ordered]@{ path = $Path; bytes = $utf8.GetBytes($Text).Length
+        sha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($Text)); roots = $Roots; inCandidate = $Inside } }
+    Assert ((ConvertTo-VLiteS8Canonical $cfgRecords) -ceq (ConvertTo-VLiteS8Canonical @((& $cfgRecord 'Q:\b\s8\wt\.cargo\config' $cfgTriple $null $true),
+        (& $cfgRecord 'Q:\b\s8\wt\.cargo\config.toml' $cfgBuild @('build') $true), (& $cfgRecord "$cfgHome\config.toml" $cfgIntune @('registries', 'source') $false)))) "Cargo config records differ: $(ConvertTo-VLiteS8Canonical $cfgRecords)"
+    Assert ((Get-TestRecords @{}).Count -eq 0) 'Records were made up without a config file'
+    # The default probe reads exactly a file's bytes, and nothing for a directory or a missing file.
+    $cfgProbeDir = Join-Path $toolOut 'cfg-probe'
+    $null = New-Item -ItemType Directory (Join-Path $cfgProbeDir 'config.toml')
+    [IO.File]::WriteAllBytes((Join-Path $cfgProbeDir 'config'), [byte[]](1, 2, 3))
+    $cfgRead = & $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'config')
+    Assert ($cfgRead -is [byte[]] -and ($cfgRead -join ',') -ceq '1,2,3') 'The default probe did not return the file''s bytes'
+    Assert ($null -eq (& $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'config.toml')) -and
+        $null -eq (& $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'missing'))) 'The default probe read a directory or a missing file'
+    Remove-Item -LiteralPath $cfgProbeDir -Recurse -Force
 
     # Slice E2 (decision 20(d), D3 rulings): image phase 1 under its own manifest and plan. It takes
     # the run's one baseline, creates the ACR through the ledgered path, builds the production target

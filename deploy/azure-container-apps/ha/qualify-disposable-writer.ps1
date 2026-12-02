@@ -1601,7 +1601,7 @@ function Invoke-VLiteS8PostflightMode($Inputs, [string]$InputRoot, [scriptblock]
     return $result
 }
 
-function Invoke-VLiteS8ToolMode($Inputs, [string]$InputRoot, [scriptblock]$Runner, [string]$BuildRoot) {
+function Invoke-VLiteS8ToolMode($Inputs, [string]$InputRoot, [scriptblock]$Runner, [string]$BuildRoot, [scriptblock]$ConfigProbe) {
     # Offline (no Azure call). It needs only runId and candidateSha: the manifest is completed
     # with the tools block it prints (D3 ruling 1).
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @() }
@@ -1609,6 +1609,7 @@ function Invoke-VLiteS8ToolMode($Inputs, [string]$InputRoot, [scriptblock]$Runne
         if ($Inputs -isnot [Collections.IDictionary]) { throw 's8-inputs must be a JSON object' }
         $parameters = @{ RunId = [string]$Inputs.runId; CandidateSha = [string]$Inputs.candidateSha; OutputRoot = $InputRoot; Runner = $Runner }
         if ($BuildRoot) { $parameters.BuildRoot = $BuildRoot }
+        if ($ConfigProbe) { $parameters.ConfigProbe = $ConfigProbe }
         $result.tools = Invoke-VLiteS8ToolBuild @parameters
         $result.status = 'S8_TOOL_BUILT'
     } catch { $result.reasons = @($_.Exception.Message) }
@@ -1617,9 +1618,10 @@ function Invoke-VLiteS8ToolMode($Inputs, [string]$InputRoot, [scriptblock]$Runne
 
 function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     [Collections.IDictionary]$LocalState, [scriptblock]$Transport = { throw 'offline Azure transport forbidden' },
-    [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$BuildRunner = $script:VLiteS8BuildRunner, [string]$BuildRoot) {
+    [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$BuildRunner = $script:VLiteS8BuildRunner, [string]$BuildRoot,
+    [scriptblock]$ConfigProbe = $script:VLiteS8CargoConfigProbe) {
     if ($Mode -ceq 'Postflight') { return (Invoke-VLiteS8PostflightMode $Inputs $InputRoot $Transport $LedgerPath $BaselinePath) }
-    if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot) }
+    if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
     if ($Mode -ceq 'Image') {
         return @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @($script:VLiteS8LiveRefusal) }
     }

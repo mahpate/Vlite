@@ -371,6 +371,52 @@
   - Both counted runs printed their normal pass line.
 - **Earlier records.** The counts match the coordinator's decision-5 record (155 + 42 checks) and the follow-up in `dd009-s7-template.md` (171 refusals).
 
+## 5. Tool-build inputs outside the command (ruling (b))
+
+- **Ruling.** Coordinator ruling (b) on the E1 residual (2026-12-02): the harness's own `vlite-server` build (`s8-build.ps1`, run by `-Mode Tool`) fails closed on cargo configuration and environment that the pinned command doesn't set. This section describes the code in the commit that adds it. Sections 1-4 stay the decision-19 snapshot until slice F.
+- **Config discovery.** `Get-VLiteS8CargoConfigPaths` lists cargo's own set, in cargo's order:
+  - `.cargo\config` and `.cargo\config.toml` in the build's working directory (the candidate worktree) and in every ancestor up to the root;
+  - then `config` and `config.toml` in the effective `CARGO_HOME`.
+  - A file reached both ways is read once. On Windows, paths compare case-insensitively.
+- **Effective `CARGO_HOME`.** `Get-VLiteS8CargoHome` applies cargo's rule (the `home` crate):
+  - a non-empty `CARGO_HOME` (any case on Windows), resolved against the worktree when relative;
+  - otherwise `%USERPROFILE%\.cargo` (`$HOME/.cargo` elsewhere);
+  - with neither, the build refuses.
+- **Files inside the candidate worktree** belong to `candidateSha`. They are recorded and never refused, even one that sets `[build]`. A file the scanner can't classify is recorded with `roots: null`. None exist on HA today.
+- **Files outside it.** Every root table, root dotted key and inline-table root must be one of:
+  - `source`, `registries`, `registry`, `net`, `http`, `credential-alias`, `term`, `alias`;
+  - `cargo-new`, `install`, `doc`, `future-incompat-report`, `cache`.
+  - Any other root refuses the build before any toolchain command runs: `build`, `target`, `profile`, `env`, `patch`, `paths`, `unstable`, `host`, `include`, `gc` and so on.
+  - `source` is allowed because this machine's `CARGO_HOME\config.toml` is Intune-managed. It is exactly `[source]` (crates-io replaced by a package-feed proxy) plus `[registries]`. `--locked` with `Cargo.lock`'s checksums pins crate content wherever it is fetched from. A fixture of that shape is admitted.
+- **Scanner.** `Get-VLiteS8CargoConfigRoots` is a line scanner, not a TOML parser, and it fails closed. It accepts a UTF-8 BOM and CRLF line ends. It refuses:
+  - bytes that are not strict UTF-8, or a bare CR;
+  - `"""` or `'''` anywhere;
+  - a string that doesn't close on its own line;
+  - a line that is neither a table header nor a key/value;
+  - a quoted root key;
+  - an unbalanced bracket or brace.
+  - Values never leave the scanner.
+- **Environment.** For `rustc -V`, `cargo -V` and the build, `Test-VLiteS8BuildClearedName` selects the variables to delete:
+  - every `CARGO_*` except `CARGO_HOME` and the `CARGO_NET_*`, `CARGO_HTTP_*`, `CARGO_REGISTRIES_*`, `CARGO_REGISTRY_*` and `CARGO_TERM_*` families. So `CARGO_INCREMENTAL`, `CARGO_PROFILE_*`, `CARGO_BUILD_*`, `CARGO_TARGET_*` and `CARGO_ENCODED_RUSTFLAGS` are now cleared;
+  - `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, as in E1;
+  - two additions beyond the ruling, for coordinator review: `RUSTC`, because cargo runs it instead of the `rustc` that `rustc -V` reports; and `RUSTC_BOOTSTRAP`, because it enables unstable features on a stable toolchain.
+  - Each variable is deleted, never emptied. PowerShell 7 passes `$null` to `SetEnvironmentVariable` as `""`, so the runner deletes with `[NullString]::Value` and restores an absent variable as absent (fix A, `537f445a`).
+- **Receipt** `vlite.s8-tool-build/2` adds two fields:
+  - `cargoHome`, the effective path;
+  - `cargoConfig`: for each file read, in cargo's order, its `path`, `bytes`, `sha256`, `roots` (sorted names, never values) and `inCandidate`.
+  - `environmentCleared` still lists names only.
+  - Admission (`Assert-VLiteS8ToolBuild`) re-checks all of it. Each path must be one of this build's config paths, in order and at most once, and `inCandidate` must match the path. Outside the candidate, every root must be classified and allowed.
+- **Residual outside the ruling: the C toolchain.**
+  - `ring` 0.17.14 (a direct dependency, and through rustls) compiles C and assembly in its build script through `cc` 1.9.0.
+  - `cc` reads `CC`, `CFLAGS`, `AR` and their `TARGET_`, `HOST_` and per-target forms, and `PATH` selects the C compiler and the linker. None of these is cleared or recorded; the receipt identifies only `rustc` and `cargo`.
+  - This binary is the driver-side tool: it runs `gateway-keygen` on the operator's machine. The deployed image comes from the Dockerfile build in the run ACR (phase 1).
+  - Coordinator decision needed: clear that family and record the C compiler's identity, or accept the residual for a driver-only tool.
+- **Evidence.** Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set:
+  - green: `qualify-disposable-writer.test.ps1` passes 1943 checks on both shells;
+  - red first: the final suite, with its assertions made non-fatal, run against E2 `443b1707`. Both shells evaluated 1897 checks and failed 157. Pwsh threw 40 times and 5.1 41 times; the extra one is .NET Framework refusing a path ("not of a legal form") that .NET accepts;
+  - mutants: 74 mutants of `s8-build.ps1` and its admission. Each is applied to a scratch copy and run against `qualify-disposable-writer.test.ps1` on pwsh. 73 are killed; the survivor is K00, the comment-only control. K02 (dropping `alias` from the allowlist) first survived because its definition was wrong: its replacement equalled the original text. With the definition fixed it is killed, and the mutant runner now rejects a mutant whose replacement equals its original;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the three suites CI runs on 5.1 pass there too (17 runs).
+
 ## Not done
 
 - No Azure call (not even a read), no CI dispatch, and no code or PRD change.
