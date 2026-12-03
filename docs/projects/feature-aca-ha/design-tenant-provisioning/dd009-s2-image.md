@@ -1000,3 +1000,75 @@ C2 is split so the pool builds two pieces in parallel with S2's core. [dd009-s2-
 - C2b: the segmented work journal.
 
 S2 keeps C2c (the register-before-work history) and C2d (the capacity and work wiring, and the integration).
+
+## C2d, part 1: the capacity file, reserve before allocate, and the restore permit
+
+The binary's mandatory `--writer-image-capacity-file` lands with S7a's harness change, in the same batch (coordinator sequencing). This part does not yet install C's `AttemptWork` on the runtime; part 2 does, with the mandatory-port flip.
+
+**The flag.** `--writer-image-capacity-file <json>` is flag only, with no environment variable.
+- `disposable-v1` requires it, after its root, policy and `VLITE_ADMIN_DIR` checks: `invalid_arguments: --writer-profile disposable-v1 requires --writer-image-capacity-file (its measured capacity profile)`.
+- A legacy writer refuses it: `invalid_arguments: --writer-image-capacity-file needs --writer-profile disposable-v1`.
+- It is in `SERVER_FLAGS` after `--writer-image-root`, and the frozen writer-authority help line now ends:
+
+```text
+[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)
+```
+
+**The startup order**, slice C's approved 15 steps (`prepare_image`):
+1. The precheck: one shot, the policy and its budget, no memory bindings, then `CapacityFile::load`. A missing or invalid file refuses 409 `writer_image_capacity_invalid` before anything is created.
+2. `validate_root`.
+3. `check_platform`: a file that is not this binary's measured profile on this root's filesystem refuses 409 `writer_image_capacity_invalid`, before the ledger exists.
+4. `Volume::open` (C1).
+5. The one authority read and its checks.
+6. The exact base's restore plan, from metadata.
+7. `restore_peak`: a plan outside the measured restore envelope refuses 507 `writer_image_space_insufficient`, before any nonce, reservation or payload read.
+8. The nonce and the attempt's paths.
+9. The injection registration (test and fault-barrier builds).
+10. The announcement and its continue gate (S7).
+11. The restore's measured peak is reserved on the ledger by S6's sample CAS: owner = the nonce, work = `restore`. Equality is admitted. No room, or a volume that cannot be measured, refuses 507 before any intent.
+12. `Attempt::allocate`: the intent, then the directory.
+13. `download/`, and S2's own free-space check there (section 8, fail closed), before any pin or payload.
+14. `RestorePermit::new` (B2).
+15. `Sets::restore_permitted`, under the replay barrier's site and the F5 watch, then S2's checks of the fetched base.
+
+Then a restored attempt releases its whole reservation once, before it serves: the restored bytes are in U (S3's review of C1″, items 3 and 4). A failed release is never retried; it quarantines the attempt. A failed restore keeps its charge.
+
+**C1's refusals at startup** (`image::capacity_refusal`):
+
+| C1 answer | Startup refusal |
+|---|---|
+| `Capacity` | 507 `writer_image_space_insufficient` |
+| `Unreadable` while measuring (the reservation) | 507 `writer_image_space_insufficient`: fails closed |
+| `Invalid("capacity file mismatch")` | 409 `writer_image_capacity_invalid`: live charges admitted under another capacity file |
+| `Missing`, `Invalid` or `Unreadable` otherwise | 409 `writer_image_root_unverified`: the volume's lifetime or ledger is unproven |
+| `Changed` (after 4 samples) or `Persistence` | 503 `writer_attempt_work_unavailable` |
+
+`refusal_status` maps `writer_image_capacity_invalid` to 409 and `writer_attempt_work_unavailable` to 503.
+
+**Slice E ruling D7.** S6's `PreparedBinding` and `RestoreBinding` carry the exact native revision, 32 lowercase hex, compared by equality only. A malformed one refuses where the numeric field refused 0. The item evidence digests hash the attempts' Debug text, so their encodings move to `attempt-v3` and `attempt-v4`, and the S6 goldens are re-pinned ([dd009-s6-quarantine.md](dd009-s6-quarantine.md)).
+
+**The F5 watch (S2d decision 4's condition).** Both halves are pinned:
+- the restore's download and replay writes run on the watch's thread: a typed `StorageFull` on either is 507 (`storage_full_on_a_download_or_replay_write_quarantines_at_intent`);
+- a full write on another thread is missed, and the restore's error stays the refusal it was, never 507 and never a success (`a_full_write_on_another_thread_is_missed_and_stays_the_refusal`, new).
+
+**The Azurite bootstrap** (`tests/authority_bootstrap_azurite.rs`) builds its capacity file as the S8 driver does: from the real binary's `writer-image-probe` manifest (C2a).
+
+**LR6b** (`two_starts_at_the_capacity_boundary_reserve_the_restore_once`, same file, Azurite on Linux). Two real `vlite-server` disposable starts share one image root and one capacity file. Its budget holds the overhead and one restore peak (256 MiB), but not two.
+- A test-local TCP proxy in front of Azurite holds the first start's payload download (`GET …/objects/…`). The start sends it only after its reservation and its allocation. While it is held, the test checks the state: one attempt, one intent, and one ledger charge (`restore`, owner = the attempt's nonce, peak 256 MiB).
+- The second start then refuses 507 `writer_image_space_insufficient`. It leaves no intent, attempt directory, download or ledger charge.
+- Released, the first start restores, releases its whole reservation (the ledger is empty again), claims E=2 and listens.
+- The proxy makes the overlap deterministic without a new barrier: only `during-restore-replay` lies between a reservation and its release, and a seed has no checkpoint to replay (coordinator: accepted).
+
+**Runbook** ([HA-ACA.md](../../../HA-ACA.md), writer refusal codes):
+- a new `writer_image_capacity_invalid` row;
+- a new `writer_image_root_unverified` row, with the operator path for `volume identity` and an unprovable volume lifetime;
+- startup meanings added to S3's `writer_attempt_work_unavailable` and `writer_image_space_insufficient` rows. S3's never-clears causes and its decision 31(b) sizing are kept, and its "S2's capacity runbook" now names the two new rows.
+- The probe section names the flag.
+
+**Agent decisions, for confirmation:**
+- 6 (sent earlier). S6's item evidence digests hash the attempt's Debug text, which carries `observed_revision`, so D7 changes a persisted projection: the encodings are versioned (`attempt-v3`, `attempt-v4`) and the goldens re-pinned, per 24(a). Records already persisted still verify: a record's digest covers its items' evidence digests as bytes.
+- 7. The running binary's SHA-256 (`check_platform`, the probe) is computed once per process and kept only on success. A process starts once; a debug test binary is about 730 MB, and hashing it at every start made the disposable flow suite time out.
+- 8. The restore's reservation re-samples up to 4 times, on `Changed` only: another start moved the ledger between the sample and its CAS, or the lock wait ran out. Nothing is charged before the CAS succeeds.
+- 9. The refusal table above.
+- 10. S2's own free-space check at `download/` stays beside B2's strict checks inside `restore_permitted`. They measure through different seams: S2's at the image root, B2's through `cloud_backup::free_bytes`.
+- 11. `restore_permitted` replays the archived checkpoints before S2 checks the fetched base's scope, lineage and epoch; the legacy path checks first. Both fail closed before the claim, and nothing serves or publishes from an unchecked base. B2's permit binds the record's set and manifest to the base before the download.

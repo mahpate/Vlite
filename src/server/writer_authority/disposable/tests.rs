@@ -88,13 +88,17 @@ impl ObjectStore for Counted {
 }
 
 /// A tenant's stores and authority, and a writer image root under a fresh
-/// private directory with plenty of injected free space.
+/// private directory with plenty of injected free space, and a capacity
+/// file that admits every fixture base on it (slice C).
 struct Fixture {
     env: Env,
     store: AuthorityStore,
     counted: Arc<Counted>,
     _parent: tempfile::TempDir,
     root: PathBuf,
+    /// The root's key in C1's injections: its canonical path.
+    key: PathBuf,
+    capacity: PathBuf,
 }
 
 impl Fixture {
@@ -127,12 +131,15 @@ impl Fixture {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("writer-images");
         image::inject_free_bytes(&root, Some(u64::MAX));
+        let capacity = capacity_ready(&root, env.dir.path());
         Self {
             env,
             store,
             counted,
+            key: capacity_key(&root),
             _parent: parent,
             root,
+            capacity,
         }
     }
 
@@ -165,7 +172,39 @@ impl Fixture {
             policy: Some(self.policy(budget)),
             image: None,
             memory_bindings: false,
+            capacity_file: Some(self.capacity.clone()),
         }
+    }
+
+    /// Rewrites this fixture's capacity file from the default with `edit`.
+    fn edit_capacity(&self, edit: impl FnOnce(&mut Value)) {
+        let mut value = capacity_json();
+        edit(&mut value);
+        std::fs::write(&self.capacity, serde_json::to_vec(&value).unwrap()).unwrap();
+    }
+
+    /// What C1 measures at this root from now on (`None`: unmeasurable).
+    fn measure(&self, measured: Option<(u64, u64, u64)>) {
+        image::capacity::inject_measurement(
+            &self.key,
+            measured.map(
+                |(used, available_bytes, available_inodes)| image::capacity::Measured {
+                    used,
+                    available_bytes,
+                    available_inodes,
+                },
+            ),
+        );
+    }
+
+    /// The volume's capacity ledger, `capacity-v1/ledger.json`.
+    fn ledger(&self) -> Value {
+        json_file(
+            &self
+                .root
+                .join(image::capacity::CAPACITY_DIR)
+                .join("ledger.json"),
+        )
     }
 
     fn record(&self) -> Record {
@@ -201,6 +240,76 @@ fn hex(byte: u8) -> String {
     format!("{byte:02x}").repeat(16)
 }
 
+/// The filesystem name C1 reports for every fixture root (injected).
+const FILESYSTEM: &str = "s2-fixture-fs";
+
+/// The SHA-256 of this test binary, which C1's `check_platform` hashes as
+/// the running binary. It is C1's own once-per-process digest, so a fixture
+/// pays for the hash before a startup's barrier clocks run. C1's and C2a's
+/// tests hash the binary independently.
+fn binary_sha256() -> String {
+    image::capacity::running_binary_sha256().expect("the running test binary hashes")
+}
+
+/// The fixture capacity profile's budget C, overhead H and free reserve, and
+/// its constant restore peak P (bytes and inodes).
+const CAPACITY_BUDGET: u64 = 1 << 40;
+const CAPACITY_OVERHEAD: u64 = 1 << 20;
+const CAPACITY_RESERVE: u64 = 1 << 20;
+const PEAK_BYTES: u64 = 1 << 32;
+const PEAK_INODES: u64 = 64;
+
+/// A measured capacity profile (`vlite.writer-image-capacity/1`) for this
+/// test binary, OS and architecture on [`FILESYSTEM`], whose envelope and
+/// peak cover every fixture base and whose budget covers the peak many
+/// times over.
+fn capacity_json() -> Value {
+    json!({
+        "schema": "vlite.writer-image-capacity/1",
+        "writer_profile": "disposable-v1",
+        "measurement_profile_id": "s2-fixture.1",
+        "measurement_sha256": "c".repeat(64),
+        "platform": {
+            "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
+            "filesystem": FILESYSTEM, "binary_sha256": binary_sha256()
+        },
+        "budget_bytes": CAPACITY_BUDGET, "overhead_bytes": CAPACITY_OVERHEAD,
+        "free_reserve_bytes": CAPACITY_RESERVE,
+        "restore_envelope": {
+            "max_database_bytes": 1u64 << 30, "max_bundle_bytes": 1u64 << 30,
+            "max_replay_segment_bytes": 1u64 << 30, "max_restored_bytes": 1u64 << 31,
+            "additional_peak_bytes": PEAK_BYTES, "additional_peak_inodes": PEAK_INODES
+        }
+    })
+}
+
+/// `root`'s key in C1's injections, before it exists: its canonical parent
+/// joined with its name, as C1 canonicalizes the root once it exists.
+fn capacity_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root.parent().unwrap())
+        .unwrap()
+        .join(root.file_name().unwrap())
+}
+
+/// Slice C: makes `root` (not yet created, under an existing parent) a
+/// measurable image root on [`FILESYSTEM`] with ample space, and writes the
+/// matching [`capacity_json`] into `dir`; returns that file.
+pub(in crate::server::writer_authority) fn capacity_ready(root: &Path, dir: &Path) -> PathBuf {
+    let key = capacity_key(root);
+    image::capacity::inject_filesystem(&key, Some(FILESYSTEM));
+    image::capacity::inject_measurement(
+        &key,
+        Some(image::capacity::Measured {
+            used: 0,
+            available_bytes: CAPACITY_BUDGET,
+            available_inodes: 1 << 20,
+        }),
+    );
+    let path = dir.join("capacity.json");
+    std::fs::write(&path, serde_json::to_vec(&capacity_json()).unwrap()).unwrap();
+    path
+}
+
 fn json_file(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
@@ -234,6 +343,16 @@ fn tree(dir: &Path) -> Vec<String> {
 fn refused(error: &str, code: &str) {
     assert!(error.starts_with(&format!("{code}: ")), "{error}");
 }
+
+/// Slice C (C1): what a fresh root holds once its volume's capacity ledger
+/// opened, before any attempt: the ledger's directory, its ledger, its lock
+/// and the volume's lifetime record.
+const LEDGER: [&str; 4] = [
+    "capacity-v1",
+    "capacity-v1/ledger.json",
+    "capacity-v1/ledger.lock",
+    "capacity-v1/volume.json",
+];
 
 /// Opens the prepared attempt's database, as the binary does next, and
 /// enrolls it.
@@ -358,6 +477,62 @@ fn memory_bindings_are_refused_before_the_root_or_the_authority_read() {
     authority.set_memory_bindings(true);
     let report = authority.prepare_database(&database).unwrap().unwrap();
     assert_eq!(report["sequence"], legacy.record().base.unwrap().sequence);
+}
+
+/// Decision 24(d), slice C: a disposable start needs its capacity file and
+/// loads it at the precheck, after the memory-bindings refusal and before
+/// its root is created or the authority is read. A file that is missing,
+/// not a regular file, oversized, malformed or carries an unknown field is
+/// `writer_image_capacity_invalid` (409).
+#[test]
+fn the_capacity_file_is_required_and_loaded_at_the_precheck() {
+    let fixture = Fixture::transferred(DISPOSABLE, false);
+    let mut authority = fixture.authority(BUDGET);
+    authority.set_capacity_file(None);
+    let error = authority.prepare_image(&fixture.root).unwrap_err();
+    assert_eq!(error, NEEDS_CAPACITY);
+    assert_eq!(WriterAuthority::refusal_line(&error)["status"], 400);
+    let dir = fixture.env.dir.path();
+    let directory = dir.join("capacity-directory");
+    std::fs::create_dir(&directory).unwrap();
+    let oversized = dir.join("oversized.json");
+    std::fs::write(&oversized, vec![b' '; 16 * 1024 + 1]).unwrap();
+    let malformed = dir.join("malformed.json");
+    std::fs::write(
+        &malformed,
+        br#"{"schema": "vlite.writer-image-capacity/1"}"#,
+    )
+    .unwrap();
+    let unknown = dir.join("unknown.json");
+    let mut value = capacity_json();
+    value["restore_envelope"]["secret"] = json!(1);
+    std::fs::write(&unknown, serde_json::to_vec(&value).unwrap()).unwrap();
+    for path in [
+        dir.join("missing.json"),
+        directory,
+        oversized,
+        malformed,
+        unknown,
+    ] {
+        let mut authority = fixture.authority(BUDGET);
+        authority.set_capacity_file(Some(path.clone()));
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_capacity_invalid");
+        assert_eq!(
+            WriterAuthority::refusal_line(&error)["status"],
+            409,
+            "{path:?}"
+        );
+        assert!(authority.image_paths().is_none());
+    }
+    // Memory bindings are refused first; the capacity file is not read.
+    let mut authority = fixture.authority(BUDGET);
+    authority.set_memory_bindings(true);
+    authority.set_capacity_file(Some(dir.join("missing.json")));
+    let error = authority.prepare_image(&fixture.root).unwrap_err();
+    refused(&error, "writer_memory_bindings_unsupported");
+    assert!(!fixture.root.exists(), "nothing is created");
+    assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
 }
 
 /// CR-S3-1: a legacy writer binds no enrollment, so a policy carrying a
@@ -525,6 +700,10 @@ fn typed_startup_refusals_name_their_code_and_status() {
         (image::root_unverified("unverified"), 409),
         (image::attempt_exists("directory"), 409),
         (image::check_space(Path::new("."), u64::MAX).unwrap_err(), 507),
+        (
+            image::capacity::CapacityFile::parse(b"{}").unwrap_err(),
+            409,
+        ),
         (mismatch("mismatch"), 409),
         (describe(AuthorityError::Lost), 409),
         (describe(AuthorityError::Unresolved), 503),
@@ -630,6 +809,26 @@ fn only_a_typed_local_full_write_is_space_insufficient() {
     refused(&installed, "writer_image_space_insufficient");
 }
 
+/// The condition on S2d's decision 4 (the F5 watch is per thread): a full
+/// write reported on another thread than the restore's watch is missed, and
+/// the restore's error stays the refusal it was, never 507 and never a
+/// success. The restore's own download and replay writes run on its thread:
+/// a typed `StorageFull` on either is 507
+/// (`storage_full_on_a_download_or_replay_write_quarantines_at_intent`).
+#[test]
+fn a_full_write_on_another_thread_is_missed_and_stays_the_refusal() {
+    let error = "cloud_store_failed: the cloud store refused the request".to_owned();
+    let watch = image::LocalFull::watch();
+    std::thread::spawn(|| {
+        let full = || std::io::Error::from(std::io::ErrorKind::StorageFull);
+        image::note_local_write(&full());
+        image::note_engine_write(&crate::Error::from(full()));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(image::full_volume(&watch, error.clone()), error);
+}
+
 /// Decision 3 (S2c ruling): while the io::Error still exists, a full volume
 /// is recognized from its kind or its raw code, each pinned here (EDQUOT
 /// is no `StorageFull` kind). Any other error still refuses, with
@@ -723,19 +922,26 @@ mod flow {
             .into_iter()
             .filter(|path| !path.contains("/download/"))
             .collect();
-        assert_eq!(
-            layout,
-            [
-                fp.clone(),
-                epoch.clone(),
-                format!("{epoch}/a-{nonce}"),
-                format!("{epoch}/a-{nonce}/database.vlite"),
-                format!("{epoch}/a-{nonce}/download"),
-                format!("{epoch}/a-{nonce}/image.json"),
-                format!("{epoch}/intents"),
-                format!("{epoch}/intents/a-{nonce}.json"),
-            ]
-        );
+        let mut expected: Vec<String> = [
+            fp.clone(),
+            epoch.clone(),
+            format!("{epoch}/a-{nonce}"),
+            format!("{epoch}/a-{nonce}/database.vlite"),
+            format!("{epoch}/a-{nonce}/download"),
+            format!("{epoch}/a-{nonce}/image.json"),
+            format!("{epoch}/intents"),
+            format!("{epoch}/intents/a-{nonce}.json"),
+        ]
+        .into_iter()
+        .chain(LEDGER.map(str::to_owned))
+        .collect();
+        expected.sort();
+        assert_eq!(layout, expected);
+        // Slice C: the restore's reservation was charged before the attempt
+        // and released once it restored: initialized, reserved, released.
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        assert_eq!(ledger["revision"], 3, "{ledger}");
         assert!(
             tree(&attempt.join("download"))
                 .iter()
@@ -817,7 +1023,8 @@ mod flow {
             let error = authority.prepare_image(&fixture.root).unwrap_err();
             refused(&error, code);
             assert!(fixture.root.is_dir(), "{code}");
-            assert!(tree(&fixture.root).is_empty(), "{code}");
+            assert_eq!(tree(&fixture.root), LEDGER, "{code}");
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{code}");
             assert_eq!(fixture.env.meta.raw(AUTHORITY), before, "{code}");
             assert_eq!((fixture.gets(), fixture.puts()), (1, 0), "{code}");
             assert!(authority.image_paths().is_none());
@@ -956,60 +1163,339 @@ mod flow {
         assert!(fixture.record().writer_id.is_none());
     }
 
-    /// Section 8 and decision 24: capacity admission precedes the attempt.
-    /// The free space at the root must cover the exact base's planned peak,
-    /// its archived segments included, and unmeasurable free space fails
-    /// closed. A refusal is 507 from the one observation, before any intent,
-    /// payload read, pin or authority write: nothing is registered, so
-    /// nothing is quarantined.
+    /// Faults every payload object of `fixture`'s base: a start that reads
+    /// one fails with a store error instead of its capacity refusal.
+    fn refuse_payload(fixture: &Fixture) {
+        let base = fixture.record().base.unwrap();
+        let sets = format!("{PREFIX}sets/{}", base.set_id);
+        let manifest: Value = serde_json::from_slice(
+            &fixture
+                .env
+                .data
+                .raw(&format!("{sets}/manifest.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        for entry in manifest["manifest"]["objects"].as_array().unwrap() {
+            let key = format!("{sets}/objects/{}", entry["sha256"].as_str().unwrap());
+            fixture
+                .env
+                .data
+                .fault(Op::Get, &key, Fault::Refuse, 0, usize::MAX);
+        }
+    }
+
+    /// Decision 24(d) and slice C's approved order: once the root validates,
+    /// the capacity file must be the approved profile of this binary, OS and
+    /// architecture and of the root's filesystem. Any drift, or a filesystem
+    /// that cannot be identified, is `writer_image_capacity_invalid` (409)
+    /// before the volume's ledger opens or the authority is read.
     #[test]
-    fn space_refusals_precede_the_attempt_and_any_payload_or_pin() {
-        let needed = |fixture: &Fixture| {
-            let base = fixture.record().base.unwrap();
-            let plan = fixture.env.sets.restore_plan(&base).unwrap();
-            assert!(plan.segments > 0, "an archived base");
-            restore_space_needed(plan.database + plan.segments, plan.bundle)
-        };
-        for (byte, short) in [(0x71, true), (0x72, false)] {
-            let fixture = Fixture::transferred(DISPOSABLE, true);
-            let needed = needed(&fixture);
-            image::inject_free_bytes(&fixture.root, short.then(|| needed - 1));
-            let base = fixture.record().base.unwrap();
-            let sets = format!("{PREFIX}sets/{}", base.set_id);
-            let manifest: Value = serde_json::from_slice(
-                &fixture
-                    .env
-                    .data
-                    .raw(&format!("{sets}/manifest.json"))
-                    .unwrap(),
-            )
-            .unwrap();
-            for entry in manifest["manifest"]["objects"].as_array().unwrap() {
-                let key = format!("{sets}/objects/{}", entry["sha256"].as_str().unwrap());
-                fixture
-                    .env
-                    .data
-                    .fault(Op::Get, &key, Fault::Refuse, 0, usize::MAX);
+    fn capacity_platform_drift_refuses_before_the_ledger_and_the_authority_read() {
+        for drift in [
+            "os",
+            "architecture",
+            "filesystem",
+            "binary_sha256",
+            "unidentified",
+        ] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            if drift == "unidentified" {
+                image::capacity::inject_filesystem(&fixture.key, None);
+            } else {
+                fixture.edit_capacity(|value| {
+                    let field = &mut value["platform"][drift];
+                    *field = match drift {
+                        "binary_sha256" => json!("0".repeat(64)),
+                        _ => json!(format!("{}x", field.as_str().unwrap())),
+                    };
+                });
             }
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_image_capacity_invalid");
+            assert_eq!(
+                WriterAuthority::refusal_line(&error)["status"],
+                409,
+                "{drift}"
+            );
+            assert!(fixture.root.is_dir(), "{drift}: the root validated");
+            assert!(tree(&fixture.root).is_empty(), "{drift}: no ledger");
+            assert_eq!((fixture.gets(), fixture.puts()), (0, 0), "{drift}");
+        }
+    }
+
+    /// C1's approved decision 3: only a fresh root initializes its volume's
+    /// ledger. A root that holds entries but no `capacity-v1` cannot prove
+    /// its volume's lifetime: `writer_image_root_unverified` before the
+    /// authority is read, and every entry is kept as it is.
+    #[test]
+    fn a_root_with_entries_but_no_ledger_is_refused_before_the_authority_read() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        std::fs::create_dir(&fixture.root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fixture.root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(fixture.root.join("stray"), b"kept").unwrap();
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_root_unverified");
+        assert!(error.contains("unprovable volume lifetime"), "{error}");
+        assert_eq!(tree(&fixture.root), ["stray"]);
+        assert_eq!(std::fs::read(fixture.root.join("stray")).unwrap(), b"kept");
+        assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
+    }
+
+    /// Decision 24(d): the exact base's restore plan must lie inside the
+    /// capacity file's measured restore envelope, equality admitted, and the
+    /// constant peak must cover the plan's need. Outside it, the start
+    /// refuses with `writer_image_space_insufficient` (507) from the one
+    /// observation, before any nonce, reservation or payload read: the
+    /// ledger holds no charge.
+    #[test]
+    fn the_restore_envelope_bounds_the_plan_before_any_reservation() {
+        let exact = |fixture: &Fixture| {
+            let plan = fixture
+                .env
+                .sets
+                .restore_plan(&fixture.record().base.unwrap())
+                .unwrap();
+            assert!(plan.segments > 0 && plan.bundle > 0, "an archived base");
+            json!({
+                "max_database_bytes": plan.database, "max_bundle_bytes": plan.bundle,
+                "max_replay_segment_bytes": plan.segments,
+                "max_restored_bytes": plan.database + plan.segments,
+                "additional_peak_bytes": plan.needed(), "additional_peak_inodes": PEAK_INODES
+            })
+        };
+        for field in [
+            "max_database_bytes",
+            "max_bundle_bytes",
+            "max_replay_segment_bytes",
+            "max_restored_bytes",
+            "additional_peak_bytes",
+        ] {
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            let mut envelope = exact(&fixture);
+            envelope[field] = json!(envelope[field].as_u64().unwrap() - 1);
+            fixture.edit_capacity(|value| value["restore_envelope"] = envelope);
+            refuse_payload(&fixture);
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_image_space_insufficient");
+            assert!(
+                error.contains("measured restore envelope"),
+                "{field}: {error}"
+            );
+            assert_eq!(tree(&fixture.root), LEDGER, "{field}");
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{field}");
+            assert_eq!(
+                (fixture.gets(), fixture.puts(), fixture.env.pins()),
+                (1, 0, 0),
+                "{field}"
+            );
+        }
+        // Exactly the plan fits.
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let envelope = exact(&fixture);
+        fixture.edit_capacity(|value| value["restore_envelope"] = envelope);
+        image::queue_nonce([0x21; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        enroll(authority).unwrap();
+    }
+
+    /// Decisions 24(d) and (e): after the announcement and before the attempt
+    /// exists, the restore's measured peak P is reserved in the volume's
+    /// ledger. Each admission holds at equality (U + R + P + H <= C,
+    /// R + P + free reserve <= available bytes, reserved + peak inodes <=
+    /// available inodes); one byte or inode more, or a volume that cannot be
+    /// measured, refuses with `writer_image_space_insufficient` (507) before
+    /// any intent, payload read, pin or authority write. Nothing is
+    /// registered, quarantined or charged.
+    #[test]
+    fn the_restore_reservation_precedes_the_attempt_and_admits_equality() {
+        let used = CAPACITY_BUDGET - PEAK_BYTES - CAPACITY_OVERHEAD;
+        let free = PEAK_BYTES + CAPACITY_RESERVE;
+        let cases = [
+            ("budget", Some((used + 1, free, PEAK_INODES))),
+            ("bytes", Some((used, free - 1, PEAK_INODES))),
+            ("inodes", Some((used, free, PEAK_INODES - 1))),
+            ("unmeasurable", None),
+        ];
+        for (byte, (case, measured)) in (0x22u8..).zip(cases) {
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            fixture.measure(measured);
+            refuse_payload(&fixture);
             image::queue_nonce([byte; 16]);
             let mut authority = fixture.authority(BUDGET);
             let error = authority.prepare_image(&fixture.root).unwrap_err();
             refused(&error, "writer_image_space_insufficient");
-            assert!(tree(&fixture.root).is_empty(), "{error}");
+            assert_eq!(
+                WriterAuthority::refusal_line(&error)["status"],
+                507,
+                "{case}"
+            );
+            assert_eq!(tree(&fixture.root), LEDGER, "{case}: {error}");
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{case}");
+            assert_eq!(
+                (fixture.gets(), fixture.puts(), fixture.env.pins()),
+                (1, 0, 0),
+                "{case}"
+            );
+            assert!(authority.image_paths().is_none());
+        }
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        fixture.measure(Some((used, free, PEAK_INODES)));
+        image::queue_nonce([0x26; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        enroll(authority).unwrap();
+    }
+
+    /// Section 8, retained after the reservation (the S6 wiring plan's
+    /// section 4.1 step 5): the free space measured where the restore lands
+    /// must still cover the plan's need when its `download/` is created, and
+    /// unmeasurable free space fails closed. A refusal is 507 before any
+    /// payload read or pin, and quarantines the attempt at `intent`; the
+    /// restore's charge stays.
+    #[test]
+    fn a_short_volume_at_the_download_quarantines_the_attempt_before_any_payload() {
+        let needed = |fixture: &Fixture| {
+            let base = fixture.record().base.unwrap();
+            let plan = fixture.env.sets.restore_plan(&base).unwrap();
+            restore_space_needed(plan.database + plan.segments, plan.bundle)
+        };
+        for (byte, short) in [(0x27, Some(1)), (0x28, None)] {
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            let free = short.map(|less| needed(&fixture) - less);
+            image::inject_free_bytes(&fixture.root, free);
+            refuse_payload(&fixture);
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_image_space_insufficient");
+            quarantined(
+                &fixture.attempt(&hex(byte)),
+                "writer_image_space_insufficient",
+                "intent",
+            );
             assert_eq!(
                 (fixture.gets(), fixture.puts(), fixture.env.pins()),
                 (1, 0, 0)
             );
-            assert!(authority.image_paths().is_none());
+            let kept = &fixture.ledger()["reservations"];
+            assert_eq!(kept.as_array().unwrap().len(), 1, "{kept}");
+            assert_eq!(kept[0]["owner"], hex(byte));
         }
-        // Exactly the planned peak fits.
+        // Exactly the planned need fits.
         let fixture = Fixture::transferred(DISPOSABLE, true);
-        let needed = needed(&fixture);
-        image::inject_free_bytes(&fixture.root, Some(needed));
-        image::queue_nonce([0x74; 16]);
+        image::inject_free_bytes(&fixture.root, Some(needed(&fixture)));
+        image::queue_nonce([0x29; 16]);
         let mut authority = fixture.authority(BUDGET);
         authority.prepare_image(&fixture.root).unwrap();
         enroll(authority).unwrap();
+    }
+
+    /// S3's review of C1'' (3 and 4): once the restore succeeded its bytes
+    /// are in U, so the attempt releases its whole restore reservation before
+    /// it serves, exactly once. A restore that fails keeps its charge under
+    /// its nonce, and no later start reclaims it (C1 F11: crashed remainders
+    /// stay charged): the next start reserves beside it on the same volume,
+    /// and a capacity file changed under that live charge is
+    /// `writer_image_capacity_invalid`.
+    #[test]
+    fn a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        image::queue_nonce([0x2a; 16]);
+        let staging = fixture.attempt(&hex(0x2a)).join("download");
+        inject::arm(&staging, Phase::DownloadWrite, 1).unwrap();
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_space_insufficient");
+        let ledger = fixture.ledger();
+        let volume = ledger["volume"].clone();
+        let kept = json!([{"owner": hex(0x2a), "work": "restore",
+            "bytes": PEAK_BYTES, "inodes": PEAK_INODES,
+            "peak_bytes": PEAK_BYTES, "peak_inodes": PEAK_INODES}]);
+        let charges = |ledger: &Value| {
+            let mut charges = ledger["reservations"].clone();
+            for charge in charges.as_array_mut().unwrap() {
+                let charge = charge.as_object_mut().unwrap();
+                charge.remove("id");
+                charge.remove("sample_revision");
+            }
+            charges
+        };
+        assert_eq!(charges(&ledger), kept, "{ledger}");
+        assert_eq!(ledger["revision"], 2, "initialized, then reserved");
+
+        // A capacity file changed while a charge is live is refused at the
+        // reservation; the original file admits again.
+        fixture.edit_capacity(|value| value["overhead_bytes"] = json!(CAPACITY_OVERHEAD + 1));
+        image::queue_nonce([0x2b; 16]);
+        let error = fixture
+            .authority(BUDGET)
+            .prepare_image(&fixture.root)
+            .unwrap_err();
+        refused(&error, "writer_image_capacity_invalid");
+        assert!(error.contains("another capacity file"), "{error}");
+        assert!(!fixture.attempt(&hex(0x2b)).exists());
+        fixture.edit_capacity(|_| {});
+
+        // The kept charge counts: one byte more than the budget left beside
+        // it refuses; exactly what is left admits.
+        let left = CAPACITY_BUDGET - 2 * PEAK_BYTES - CAPACITY_OVERHEAD;
+        let free = 2 * PEAK_BYTES + CAPACITY_RESERVE;
+        fixture.measure(Some((left + 1, free, 2 * PEAK_INODES)));
+        image::queue_nonce([0x2c; 16]);
+        let error = fixture
+            .authority(BUDGET)
+            .prepare_image(&fixture.root)
+            .unwrap_err();
+        refused(&error, "writer_image_space_insufficient");
+        assert!(!fixture.attempt(&hex(0x2c)).exists());
+        fixture.measure(Some((left, free, 2 * PEAK_INODES)));
+        image::queue_nonce([0x2d; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["volume"], volume, "one volume lifetime");
+        assert_eq!(charges(&ledger), kept, "{ledger}");
+        assert_eq!(ledger["revision"], 4, "reserved, then released once");
+        enroll(authority).unwrap();
+    }
+
+    /// S3's review of C1'' (4): a restored attempt whose release fails is not
+    /// served and is quarantined, and the release is never retried: what the
+    /// ledger holds stays as it is.
+    #[test]
+    fn a_failed_release_quarantines_the_restored_attempt() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let ledger = fixture
+            .root
+            .join(image::capacity::CAPACITY_DIR)
+            .join("ledger.json");
+        let tampered = ledger.clone();
+        fixture.env.data.hook(Op::Get, "/objects/", move || {
+            std::fs::write(&tampered, b"{}").unwrap();
+        });
+        image::queue_nonce([0x2e; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_root_unverified");
+        assert!(error.contains("release"), "{error}");
+        quarantined(
+            &fixture.attempt(&hex(0x2e)),
+            "writer_image_root_unverified",
+            "restored",
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), b"{}");
+        assert!(authority.image_paths().is_none());
+        assert_eq!(fixture.puts(), 0);
     }
 
     /// A data store whose downloads fail with the text of a full local
@@ -2530,6 +3016,31 @@ mod flow {
                     .is_err_and(|error| error.starts_with("storage_full_late: ")),
                 "the registration closed with the start: {late:?}"
             );
+        }
+
+        /// Slice C's approved order: the restore's reservation follows the
+        /// continue gate, so a volume a harness fills there refuses it, and
+        /// no intent, attempt or charge is made.
+        #[test]
+        fn a_volume_filled_at_the_continue_gate_refuses_the_reservation() {
+            const RUN: &str = "s2-c2-filled";
+            if let Some(journal) = in_child(
+                "a_volume_filled_at_the_continue_gate_refuses_the_reservation",
+                RUN,
+            ) {
+                assert!(journal.contains(r#""event":"continue_gate""#), "{journal}");
+                return;
+            }
+            let client = started(RUN);
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            let (startup, _, site) = announced(&client, &fixture);
+            fixture.measure(Some((CAPACITY_BUDGET, CAPACITY_BUDGET, 1 << 20)));
+            client.continue_attempt(&site).unwrap();
+            let error = startup.join().unwrap().unwrap_err();
+            refused(&error, "writer_image_space_insufficient");
+            assert_eq!(tree(&fixture.root), LEDGER);
+            assert_eq!(fixture.ledger()["reservations"], json!([]));
+            assert_eq!(fixture.puts(), 0);
         }
 
         /// In the child: an `inject-storage-full` of `phase`, armed over the

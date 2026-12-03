@@ -186,23 +186,34 @@ impl CapacityFile {
 pub(in crate::server) fn observe_platform(root: &Path) -> Evidence<Platform> {
     let mismatch = Unknown::Invalid("capacity platform drift");
     let filesystem = filesystem(root).map_err(|_| mismatch.clone())?;
-    let path = std::env::current_exe().map_err(|_| mismatch.clone())?;
-    let mut file = File::open(path).map_err(|_| mismatch.clone())?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).map_err(|_| mismatch.clone())?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
     Ok(Platform {
         os: std::env::consts::OS.into(),
         architecture: std::env::consts::ARCH.into(),
         filesystem,
-        binary_sha256: format!("{:x}", hash.finalize()),
+        binary_sha256: running_binary_sha256().ok_or(mismatch)?,
     })
+}
+
+/// The SHA-256 of the running binary's file, hashed once per process: the
+/// running image cannot change, and a test binary is hundreds of MiB. Only a
+/// successful hash is kept; concurrent first callers wait for it.
+pub(in crate::server) fn running_binary_sha256() -> Option<String> {
+    static DIGEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut digest = DIGEST.lock().ok()?;
+    if digest.is_none() {
+        let mut file = File::open(std::env::current_exe().ok()?).ok()?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).ok()?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+        }
+        *digest = Some(format!("{:x}", hash.finalize()));
+    }
+    digest.clone()
 }
 
 fn invalid(reason: &str) -> String {

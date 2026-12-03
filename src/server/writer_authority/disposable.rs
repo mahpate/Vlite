@@ -20,10 +20,11 @@ use super::super::{
     authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::Policy,
     cloud_backup::{
-        Cond, MAX_DATABASE_BYTES, ObjectStore, StoreError, Target, create_private_subdir,
-        hash_file, sha_hex,
+        Cond, ObjectStore, StoreError, Target, archive::RestorePlan, create_private_subdir,
+        hash_file, sha_hex, work::RestorePermit,
     },
     cloud_recovery::{rename_no_replace, sync_directory},
+    image_quarantine::{self, Context, Peak, Reservation, Unknown},
     tenant_provisioning::guard::Guards,
     writer_fence::{
         State, WriterFence, admission,
@@ -34,18 +35,25 @@ use super::{
     WriterAuthority,
     barrier::{self, Barrier, Site},
     base_refusal, check_profile, describe,
-    image::{self, Attempt, AttemptRecord, BaseRef, Restored},
-    mismatch, restore_base, restore_error,
+    image::{
+        self, Attempt, AttemptRecord, BaseRef, Restored,
+        capacity::{CapacityFile, Volume},
+    },
+    mismatch, restore_error, restore_permitted,
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// CR-S3-1: [`admission::bind`]'s refusals of an enrolled attempt without an
 /// archive policy, or without its budget, made before anything is created so
 /// a configuration error never registers an attempt.
 const NEEDS_POLICY: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs an archive policy file";
 const NEEDS_BUDGET: &str = "invalid_arguments: archive_policy_invalid: a DD-009 disposable writer needs disposable_writer.max_unarchived_commits and max_unarchived_bytes";
+/// Decision 24(d), slice C: the binary requires `--writer-image-capacity-file`
+/// for disposable-v1; a start configured without one is refused at the
+/// precheck all the same.
+const NEEDS_CAPACITY: &str = "invalid_arguments: a DD-009 disposable writer needs --writer-image-capacity-file (its measured capacity profile)";
 
 /// Decision 27: DD-009 v1 tenants are not memory tenants. A bindings file is
 /// installed only after the claim and the bind, so the claim could not bind
@@ -59,6 +67,35 @@ fn memory_bindings_unsupported() -> String {
 
 fn now() -> u64 {
     super::super::admin::now_ms() as u64
+}
+
+/// Samples of the volume's ledger a restore reservation takes when a
+/// concurrent start moves it between its sample and its CAS. Only the sample
+/// is retaken; nothing exists yet that a retry could repeat.
+const RESERVE_SAMPLES: usize = 4;
+
+/// Decision 24(e), slice C: reserves the restore's measured `peak` for the
+/// attempt `owner` (work `restore`) on the volume's ledger, by S6's sample
+/// CAS. Each admission holds at equality; no room, or a volume that cannot
+/// be measured, is 507 before anything is registered.
+fn reserve_restore(
+    volume: &Volume,
+    context: &Context,
+    owner: &AttemptNonce,
+    peak: Peak,
+) -> Result<Reservation, String> {
+    let work = volume.work(&owner.hex(), "restore");
+    let mut samples = 1;
+    loop {
+        match image_quarantine::reserve(&work, context, volume.id(), peak.clone()) {
+            Err(Unknown::Changed) if samples < RESERVE_SAMPLES => samples += 1,
+            result => {
+                return result.map_err(|error| {
+                    image::capacity_refusal("reserve the restore's peak", &error, true)
+                });
+            }
+        }
+    }
 }
 
 /// A disposable writer's restored attempt, between its restore and its one
@@ -87,18 +124,23 @@ impl Drop for PreparedImage {
 
 impl WriterAuthority {
     /// Section 9 for `--writer-profile disposable-v1`, before the database
-    /// is opened, in decision 24's order: refuses a missing policy or budget
-    /// (CR-S3-1) and a memory-bindings file (decision 27), validates `root`
-    /// (creating it if absent), reads the authority once and refuses a
-    /// record this writer cannot claim, plans the exact-base restore from
-    /// metadata and refuses it unless the measured free space at the root
-    /// covers it. Only then does it draw the attempt's nonce, register its
-    /// restore with the injection seam and announce it (test and
-    /// fault-barrier builds; review G6), allocate the fresh attempt (intent,
-    /// then directory; an existing one is `writer_image_attempt_exists`) and
-    /// restore the exact base into it. Returns the restore report. One
-    /// shot: a second call, or one after [`Self::prepare_database`], is
-    /// refused.
+    /// is opened, in decision 24's order with slice C's capacity steps:
+    /// refuses a missing policy or budget (CR-S3-1), a memory-bindings file
+    /// (decision 27) and a missing or invalid capacity file (decision 24(d));
+    /// validates `root` (creating it if absent); refuses a capacity file that
+    /// is not this binary's measured profile on the root's filesystem; opens
+    /// the volume's capacity ledger (C1); reads the authority once and
+    /// refuses a record this writer cannot claim; plans the exact-base
+    /// restore from metadata and refuses a plan outside the capacity file's
+    /// measured restore envelope. Only then does it draw the attempt's nonce,
+    /// register its restore with the injection seam and announce it (test
+    /// and fault-barrier builds; review G6), reserve the restore's measured
+    /// peak on the ledger, allocate the fresh attempt (intent, then
+    /// directory; an existing one is `writer_image_attempt_exists`) and
+    /// restore the exact base into it through C's restore permit. A restored
+    /// attempt releases its whole reservation before it serves; a failed one
+    /// keeps it. Returns the restore report. One shot: a second call, or one
+    /// after [`Self::prepare_database`], is refused.
     #[doc(hidden)]
     pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
         if self.prepared.is_some() || self.image.is_some() {
@@ -115,7 +157,24 @@ impl WriterAuthority {
         if self.memory_bindings {
             return Err(memory_bindings_unsupported());
         }
+        // Decision 24(d), slice C: the measured capacity profile, loaded at
+        // the precheck (strict and bounded), before anything is created.
+        let capacity = match &self.capacity_file {
+            None => return Err(NEEDS_CAPACITY.into()),
+            Some(path) => CapacityFile::load(path)?,
+        };
         let root = image::validate_root(root)?;
+        // Slice C's approved order: this binary's measured profile on this
+        // root's filesystem, then the volume's capacity ledger (C1), both
+        // before the authority is read.
+        capacity.check_platform(&root).map_err(|_| {
+            image::capacity_invalid(
+                "the capacity file is not this binary's measured profile on this root: its OS, architecture, filesystem or binary SHA-256 differs, or one cannot be observed",
+            )
+        })?;
+        let volume = Volume::open(&root, &capacity).map_err(|error| {
+            image::capacity_refusal("open the image volume's capacity ledger", &error, false)
+        })?;
         let observed = self.store.read().map_err(|error| match error {
             AuthorityError::Invalid => mismatch("the archived base authority record is invalid"),
             error => describe(error),
@@ -136,10 +195,16 @@ impl WriterAuthority {
         }
         // Decision 24: capacity admission precedes the attempt, from the
         // exact base's metadata (no pin, no payload) and the same
-        // observation, measured at the validated root. Until S6's
-        // reservation lands this is the fail-closed free-space check.
+        // observation. Slice C: the plan must lie inside the capacity file's
+        // measured restore envelope, whose constant peak is reserved below.
         let plan = self.sets.restore_plan(&base).map_err(restore_error)?;
-        image::check_space(root.path(), plan.needed())?;
+        let peak = capacity.restore_peak(&plan).map_err(|_| {
+            let error = image::space_error(format!(
+                "the restore plan of base {} (database {} bytes, bundle {} bytes, archived segments {} bytes) exceeds the capacity file's measured restore envelope",
+                base.set_id, plan.database, plan.bundle, plan.segments
+            ));
+            format!("{}: {}", error.code, error.message)
+        })?;
         // Review G6: the nonce and the attempt's paths, with no filesystem
         // effect. The restore's injection registration (its staging path
         // only) and the S7 announcement come before the allocation, so a
@@ -172,12 +237,49 @@ impl WriterAuthority {
         let injectable =
             Injectable::open(&site.attempt, &image::planned_download(&root, &planned))?;
         announce(&site, &self.store)?;
+        // Decision 24(e), slice C's approved order: after the announcement
+        // and before the attempt exists, the restore's measured peak is
+        // reserved on the volume's ledger. A refusal registers nothing.
+        let context = Context {
+            writer_profile: "disposable-v1".into(),
+            incarnation: record.installation_id.clone(),
+            scope: record.scope_id.clone(),
+            lineage: record.lineage.clone(),
+            store_prefix: self.target.prefix.clone(),
+            measurement: Some(capacity.measurement()),
+        };
+        let reservation = reserve_restore(&volume, &context, &nonce, peak)?;
         let mut attempt = Attempt::allocate(&root, planned, now())?;
-        let restored = self.restore_image(&mut attempt, &observed, &base, &site);
+        let restored = self.restore_image(
+            &mut attempt,
+            &observed,
+            &base,
+            &site,
+            (nonce, plan, reservation.clone()),
+        );
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         drop(injectable);
         match restored {
             Ok((lineage, report)) => {
+                // S3's review of C1'' (items 3 and 4): the restored bytes
+                // count in U now, so the whole restore reservation is
+                // released, once, before the attempt serves. A failed release
+                // is never retried: the attempt is quarantined, and whatever
+                // the ledger holds stays.
+                if let Err(error) = volume.release(
+                    &reservation.id,
+                    reservation.peak.additional_bytes,
+                    reservation.peak.inodes,
+                ) {
+                    return Err(attempt.quarantine(
+                        image::capacity_refusal(
+                            "release the restore's capacity reservation",
+                            &error,
+                            false,
+                        ),
+                        now(),
+                    ));
+                }
                 self.image = Some(PreparedImage {
                     attempt,
                     observed,
@@ -189,37 +291,59 @@ impl WriterAuthority {
                 });
                 Ok(report)
             }
+            // The restore's charge stays: its bytes may be on the volume.
             Err(error) => Err(attempt.quarantine(error, now())),
         }
     }
 
     /// Section 9 step 6 inside the allocated attempt, after its S7
     /// announcement: the verified restore installed as the attempt's
-    /// database. Each archived checkpoint it replays reaches
-    /// `during-restore-replay` at the attempt's site (decision 22(d), S2d
-    /// ruling). A full volume on the way is `writer_image_space_insufficient`
-    /// (decisions 16a and 22). Returns the restored lineage and the report.
+    /// database. Its `download/` is checked for the plan's need (section 8,
+    /// retained after the reservation), then the base is restored through
+    /// C's restore permit (CR-S3-7). Each archived checkpoint it replays
+    /// reaches `during-restore-replay` at the attempt's site (decision 22(d),
+    /// S2d ruling). A full volume on the way is
+    /// `writer_image_space_insufficient` (decisions 16a and 22). Returns the
+    /// restored lineage and the report.
     fn restore_image(
         &self,
         attempt: &mut Attempt,
         observed: &Observed,
         base: &HeadRef,
         site: &Site,
+        (nonce, plan, reservation): (AttemptNonce, RestorePlan, Reservation),
     ) -> Result<(u64, Value), String> {
         let download = attempt.download();
         create_private_subdir(&download)
             .map_err(|error| image::io_refusal("create the restore staging directory", error))?;
+        // The S6 wiring plan's section 4.1 step 5: the free space measured
+        // where the restore lands still covers the plan's need, and fails
+        // closed, before any pin or payload.
+        image::check_space(&download, plan.needed())?;
+        let permit = RestorePermit::new(
+            nonce,
+            observed.record.epoch,
+            base.clone(),
+            plan,
+            reservation,
+            download.clone(),
+        )
+        .map_err(|error| match error {
+            Unknown::Capacity => {
+                image::capacity_refusal("permit the restore of its plan", &Unknown::Capacity, true)
+            }
+            error => format!("internal_error: the restore permit was refused: {error:?}"),
+        })?;
         let restored = {
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             let _replay = super::super::writer_fence::barrier_site::enter(Some(site.clone()));
             let watch = image::LocalFull::watch();
-            restore_base(
+            restore_permitted(
                 &self.sets,
                 &observed.record,
                 base,
-                &download,
+                permit,
                 "writer image restore",
-                MAX_DATABASE_BYTES,
             )
             .map_err(|error| image::full_volume(&watch, error))
         };

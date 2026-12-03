@@ -41,6 +41,27 @@ fn refused(args: &[&str], code: &str) {
     assert!(error.starts_with(&format!("{code}: ")), "{error}");
 }
 
+/// A well-formed measured capacity profile (`vlite.writer-image-capacity/1`,
+/// decision 24(d)) whose platform is no real one: it parses, and any start
+/// that reaches its platform comparison refuses it.
+fn capacity_document() -> Value {
+    serde_json::json!({
+        "schema": "vlite.writer-image-capacity/1",
+        "writer_profile": "disposable-v1",
+        "measurement_profile_id": "cli-fixture.1",
+        "measurement_sha256": "c".repeat(64),
+        "platform": {"os": "none", "architecture": "none", "filesystem": "none",
+            "binary_sha256": "0".repeat(64)},
+        "budget_bytes": 1u64 << 40, "overhead_bytes": 1u64 << 20,
+        "free_reserve_bytes": 1u64 << 20,
+        "restore_envelope": {
+            "max_database_bytes": 1u64 << 30, "max_bundle_bytes": 1u64 << 30,
+            "max_replay_segment_bytes": 1u64 << 30, "max_restored_bytes": 1u64 << 31,
+            "additional_peak_bytes": 1u64 << 32, "additional_peak_inodes": 64
+        }
+    })
+}
+
 #[test]
 fn authority_cli_refuses_arguments_and_invalid_targets_without_side_effects() {
     let directory = tempfile::tempdir().unwrap();
@@ -298,22 +319,27 @@ fn archive_policy_startup_refusals_precede_listening_and_database_creation() {
 /// DD-009 S2 section 1 and decisions 11 and 22c: the writer profile and its
 /// image root are validated before any side effect. The flag wins over
 /// `VLITE_WRITER_PROFILE`; `disposable-v1` takes no database path, never
-/// creates one, and needs its image root, the writer authority and an
-/// archive policy (its budget); the image root is refused without it. A
-/// complete start whose root cannot be verified (its parent is missing)
-/// refuses with its typed status before the authority store is contacted,
-/// anything is created or any listener binds.
+/// creates one, and needs its image root, the writer authority, an archive
+/// policy (its budget) and, from slice C (decision 24(d)), its capacity file;
+/// the image root and the capacity file are refused without it. A complete
+/// start whose root cannot be verified (its parent is missing) refuses with
+/// its typed status before the authority store is contacted, anything is
+/// created or any listener binds.
 #[test]
 fn writer_profile_is_validated_before_any_side_effect() {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
-    let (root, target, policy, key, database) = (
+    let (root, target, policy, key, database, capacity) = (
         path("missing/writer-images"),
         path("target.json"),
         path("policy.json"),
         path("emulator.key"),
         path("never-created.vlite"),
+        path("capacity.json"),
     );
+    // A well-formed capacity file: the root is refused before its platform
+    // is compared.
+    std::fs::write(&capacity, capacity_document().to_string()).unwrap();
     // Never contacted: every case stops before the authority is read.
     let target_value = serde_json::json!({
         "account":"devstoreaccount1", "container":"data",
@@ -337,7 +363,12 @@ fn writer_profile_is_validated_before_any_side_effect() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bind = held.local_addr().unwrap().to_string();
     let profile = ["--writer-profile", "disposable-v1"];
-    let image = ["--writer-image-root", root.as_str()];
+    let image = [
+        "--writer-image-root",
+        root.as_str(),
+        "--writer-image-capacity-file",
+        capacity.as_str(),
+    ];
     let rest = [
         "--serve-mode",
         "writer",
@@ -391,7 +422,7 @@ fn writer_profile_is_validated_before_any_side_effect() {
         expect(&args, &[], invalid, bad_value);
     }
     expect(&["--writer-profile"], &[], invalid, "needs a value");
-    for repeated in [&profile[..], &image] {
+    for repeated in [&profile[..], &image[..2], &image[2..]] {
         expect(
             &[&complete[..], repeated].concat(),
             &[],
@@ -399,12 +430,14 @@ fn writer_profile_is_validated_before_any_side_effect() {
             "duplicate",
         );
     }
-    expect(
-        &[&complete[..], &["--writer-image-root"]].concat(),
-        &[],
-        invalid,
-        "needs a value",
-    );
+    for flag in ["--writer-image-root", "--writer-image-capacity-file"] {
+        expect(
+            &[&complete[..], &[flag]].concat(),
+            &[],
+            invalid,
+            "needs a value",
+        );
+    }
     let bad_env = "VLITE_WRITER_PROFILE must be legacy or disposable-v1";
     for value in ["bogus", "do-not-echo-this-secret"] {
         let env = [("VLITE_WRITER_PROFILE", value)];
@@ -428,7 +461,7 @@ fn writer_profile_is_validated_before_any_side_effect() {
         target.as_str(),
     ];
     let says = "--writer-image-root needs --writer-profile disposable-v1";
-    let legacy = [&legacy_writer[..], &image].concat();
+    let legacy = [&legacy_writer[..], &image[..2]].concat();
     expect(&legacy, &[], invalid, says);
     expect(
         &legacy,
@@ -436,6 +469,12 @@ fn writer_profile_is_validated_before_any_side_effect() {
         invalid,
         says,
     );
+    let flag_legacy = [&legacy[..], &["--writer-profile", "legacy"]].concat();
+    expect(&flag_legacy, &env, invalid, says);
+    // So does the capacity file (slice C): a legacy writer never reads one.
+    let says = "--writer-image-capacity-file needs --writer-profile disposable-v1";
+    let legacy = [&legacy_writer[..], &image[2..]].concat();
+    expect(&legacy, &[], invalid, says);
     let flag_legacy = [&legacy[..], &["--writer-profile", "legacy"]].concat();
     expect(&flag_legacy, &env, invalid, says);
     // Legacy keeps its database path first.
@@ -473,6 +512,12 @@ fn writer_profile_is_validated_before_any_side_effect() {
         invalid,
         "requires --writer-image-root",
     );
+    expect(
+        &[&profile[..], &image[..2], &rest].concat(),
+        &[],
+        invalid,
+        "requires --writer-image-capacity-file",
+    );
     let without_policy = [&profile[..], &image, &rest[..5]].concat();
     expect(
         &without_policy,
@@ -508,7 +553,12 @@ fn writer_profile_is_validated_before_any_side_effect() {
     left.sort();
     assert_eq!(
         left,
-        ["emulator.key", "policy.json", "target.json"],
+        [
+            "capacity.json",
+            "emulator.key",
+            "policy.json",
+            "target.json"
+        ],
         "nothing was created"
     );
 }
@@ -517,18 +567,19 @@ fn writer_profile_is_validated_before_any_side_effect() {
 /// start with a memory-bindings file, from `--memory-bindings-file` or
 /// `VLITE_MEMORY_BINDINGS_FILE` (the profile from the flag or the
 /// environment), refuses with its typed 409 before the image root is
-/// created, the authority store is contacted or any listener binds; the
-/// bindings file is never read.
+/// created, the authority store is contacted or any listener binds; neither
+/// the bindings file nor the capacity file is read.
 #[test]
 fn disposable_writers_refuse_memory_bindings_before_any_side_effect() {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
-    let (root, target, policy, key, bindings) = (
+    let (root, target, policy, key, bindings, capacity) = (
         path("writer-images"),
         path("target.json"),
         path("policy.json"),
         path("emulator.key"),
         path("bindings.json"),
+        path("never-read-capacity.json"),
     );
     // Never contacted: every case stops before the authority is read.
     let target_value = serde_json::json!({
@@ -554,6 +605,8 @@ fn disposable_writers_refuse_memory_bindings_before_any_side_effect() {
     let rest = [
         "--writer-image-root",
         root.as_str(),
+        "--writer-image-capacity-file",
+        capacity.as_str(),
         "--serve-mode",
         "writer",
         "--insecure-local",
@@ -602,4 +655,100 @@ fn disposable_writers_refuse_memory_bindings_before_any_side_effect() {
         ],
         "nothing was created"
     );
+}
+
+/// Decision 24(d), slice C: a disposable-v1 start loads its capacity file at
+/// the precheck, and compares the file's platform with this binary on the
+/// root's filesystem, both before the authority store is contacted or any
+/// listener binds. Each refusal is `writer_image_capacity_invalid` (409) and
+/// never echoes the file.
+/// - A missing, non-regular, malformed or oversized file refuses before the
+///   root exists.
+/// - A well-formed file for another platform refuses once the root has
+///   validated, before the volume's capacity ledger exists. Only where a
+///   root can validate: Linux, and fault-barrier builds.
+#[test]
+fn disposable_capacity_files_are_checked_before_the_authority_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    let (root, target, policy, key, capacity) = (
+        path("writer-images"),
+        path("target.json"),
+        path("policy.json"),
+        path("emulator.key"),
+        path("capacity.json"),
+    );
+    // Never contacted: every case stops before the authority is read.
+    let target_value = serde_json::json!({
+        "account":"devstoreaccount1", "container":"data",
+        "coordination_container":"coordination", "prefix":"writer/",
+        "endpoint":"http://127.0.0.1:10010/devstoreaccount1", "auth":"emulator_shared_key"
+    });
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(
+        &key,
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+    )
+    .unwrap();
+    let disposable_policy = serde_json::json!({
+        "target": target_value, "enabled": true, "drill_every": 0,
+        "archive": {"enabled": true},
+        "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576},
+    });
+    std::fs::write(&policy, disposable_policy.to_string()).unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap().to_string();
+    let args = [
+        "--writer-profile",
+        "disposable-v1",
+        "--writer-image-root",
+        root.as_str(),
+        "--writer-image-capacity-file",
+        capacity.as_str(),
+        "--serve-mode",
+        "writer",
+        "--insecure-local",
+        "--authority-target-file",
+        target.as_str(),
+        "--archive-policy-file",
+        policy.as_str(),
+        "--authority-shared-key-file",
+        key.as_str(),
+        "--bind",
+        bind.as_str(),
+    ];
+    let capacity_refused = |case: &str| {
+        let line = startup_line(&args, &[]);
+        assert_eq!(
+            line["code"], "writer_image_capacity_invalid",
+            "{case}: {line}"
+        );
+        assert_eq!(line["status"], 409, "{case}: {line}");
+    };
+    capacity_refused("missing");
+    std::fs::create_dir(&capacity).unwrap();
+    capacity_refused("a directory");
+    std::fs::remove_dir(&capacity).unwrap();
+    let mut unknown = capacity_document();
+    unknown["platform"]["secret"] = serde_json::json!("do-not-echo-this-secret");
+    for (case, bytes) in [
+        ("malformed", b"{\"do-not-echo-this-secret\"".to_vec()),
+        ("oversized", vec![b' '; 16 * 1024 + 1]),
+        ("an unknown field", unknown.to_string().into_bytes()),
+    ] {
+        std::fs::write(&capacity, bytes).unwrap();
+        capacity_refused(case);
+    }
+    assert!(
+        !std::path::Path::new(&root).exists(),
+        "the root is not created"
+    );
+    #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
+    {
+        std::fs::write(&capacity, capacity_document().to_string()).unwrap();
+        capacity_refused("another platform");
+        let created: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        assert!(created.is_empty(), "no capacity ledger: {created:?}");
+    }
+    drop(held);
 }

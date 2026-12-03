@@ -91,7 +91,9 @@ pub(in crate::server) enum Stage {
 pub(in crate::server) struct PreparedBinding {
     pub key: AttemptKey,
     pub root: RootLocator,
-    pub observed_revision: u64,
+    /// The authority's exact native revision the attempt observed (32
+    /// lowercase hex): compared by equality only, never parsed or hashed.
+    pub observed_revision: String,
     pub observed_etag: String,
     pub base_set: String,
     pub base_digest: String,
@@ -132,7 +134,8 @@ pub(in crate::server) struct ProvisionalKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) struct RestoreBinding {
-    pub observed_revision: u64,
+    /// As [`PreparedBinding::observed_revision`].
+    pub observed_revision: String,
     pub observed_etag: String,
     pub base_set: String,
     pub base_digest: String,
@@ -243,7 +246,7 @@ pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> E
         let binding = attempt.prepared.as_ref().map_err(Clone::clone)?;
         if binding.key != attempt.key
             || binding.root != attempt.root
-            || binding.observed_revision == 0
+            || !native_revision(&binding.observed_revision)
             || binding.observed_etag.is_empty()
             || binding.base_set.is_empty()
             || binding.base_epoch > attempt.key.epoch
@@ -277,7 +280,7 @@ pub(super) fn validate(roster: &Roster, context: &Context, operation: &str) -> E
             _ => None,
         };
         if let Some(binding) = restore
-            && (binding.observed_revision == 0
+            && (!native_revision(&binding.observed_revision)
                 || binding.observed_etag.is_empty()
                 || binding.base_set.is_empty()
                 || binding.base_digest.is_empty()
@@ -358,4 +361,14 @@ pub(super) fn nonempty(value: &Evidence<String>) -> Evidence<()> {
         Ok(_) => Err(Unknown::Missing("evidence digest")),
         Err(reason) => Err(reason.clone()),
     }
+}
+
+/// Slice E ruling D7: the authority's exact native revision is 32 lowercase
+/// hex. Its form is checked; it is compared by equality only, never parsed
+/// or hashed.
+fn native_revision(revision: &str) -> bool {
+    revision.len() == 32
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
