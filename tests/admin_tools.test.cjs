@@ -1667,12 +1667,13 @@ async function tenantDeploymentWriteTests() {
   // Raised only by the cloud worker, actuators, migration and rollback, or control-state setup: never by the routes this panel calls.
   // (Credential delivery codes are raised by the delivery actions, which this panel now calls, so they need hints.)
   // actuator_fence_stale needs a fenced caller presenting its claim epoch; the panel's reads and actions never present one.
+  // operation_suffix_only (DD-009 slice E) refuses the generic claim, journal changes and seal of a transfer its suffix owns.
   // lifecycle_managed_tenant (DD-009 CR-S5-L5) refuses legacy control edits and the legacy admin tenant deletion, never a deployment route.
   // The transfer and lifecycle codes (DD-009 decision 23(a)) come only from the command line's transfer verbs: no route accepts a
   // transfer. The cancel route refuses one with transfer_cli_only before anything is recorded, so that code is explained.
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
     "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_cancellation_requested", "lifecycle_guard_held",
-    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released",
+    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "operation_suffix_only",
     "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_refused",
     "transfer_target_not_managed"]);

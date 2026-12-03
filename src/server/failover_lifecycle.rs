@@ -511,9 +511,12 @@ impl TransferReceipt {
 /// receipt; S3: baseline, head, data admission and route; S4 and S6:
 /// readers and abandoned attempts). Not implemented in this slice. Never
 /// called while a cancellation is requested; an implementation re-checks
-/// its own preconditions before each of its effects.
+/// its own preconditions before each of its effects. A run ends Pending or
+/// Complete ([`suffix::SuffixResult`]), never in a unit success. Slice E
+/// runs the production suffix under suffix-only ownership instead
+/// (`suffix`, ruling D1).
 pub(super) trait Suffix {
-    fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<(), Error>;
+    fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<suffix::SuffixResult, Error>;
 }
 
 impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
@@ -551,7 +554,7 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
         &mut self,
         id: &str,
         suffix: &mut impl Suffix,
-    ) -> Result<(), Error> {
+    ) -> Result<suffix::SuffixResult, Error> {
         let receipt = self.transferred(id)?;
         self.adapter.check_after_transfer(false)?;
         suffix.after_transfer(&receipt)
@@ -1050,6 +1053,9 @@ fn lifecycle_refusal(code: &'static str) -> ApiError {
         "lifecycle_transfer_write_enabled" => {
             "writes are enabled on the target, so no transfer is admitted"
         }
+        "operation_suffix_only" => {
+            "T landed and the transfer's suffix owns the operation, so no step up to T runs again"
+        }
         _ => "the transfer's lifecycle owner check refused it; read the operation's status",
     };
     let status = if code.ends_with("_unavailable") || code.ends_with("_indeterminate") {
@@ -1059,3 +1065,8 @@ fn lifecycle_refusal(code: &'static str) -> ApiError {
     };
     ApiError::new(status, code, message)
 }
+
+// DD-009 slice E: the production suffix of a managed transfer (steps 7-10),
+// behind its facade.
+#[path = "failover_suffix.rs"]
+pub(in crate::server) mod suffix;
