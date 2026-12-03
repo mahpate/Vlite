@@ -1324,7 +1324,7 @@ pub(in crate::server) struct RestorePermit { /* private: attempt, epoch, base, p
 impl RestorePermit {
     /// Refuses `Unknown::Invalid` for an all-zero nonce, E = 0, a base that
     /// does not precede E, an empty reservation id, sample revision 0 or no
-    /// inode; and `Unknown::Capacity` for a peak below `plan.needed()`.
+    /// inode; and `Unknown::Capacity` for a peak below the plan's exact peak, or past `u64`.
     pub(in crate::server) fn new(attempt: AttemptNonce, epoch: u64, base: HeadRef,
         plan: RestorePlan, reservation: Reservation, destination: PathBuf) -> Evidence<Self>;
 }
@@ -1395,7 +1395,7 @@ impl Runtime {
    - After a successful restore, and before serving, C releases the whole restore reservation, whose bytes are then in U. On failure it stays charged (C1″ review, ruling 4).
    - `RestorePermit::new` binds the pre-claim attempt (A1): its nonce and E, never `AttemptIdentity`, which needs the claim's writer. After the claim, C builds the `AttemptWork` port on the same ledger handle, and its `attempt().attempt` equals the permit's nonce. It refuses:
      - `Unknown::Invalid` for an all-zero nonce, E = 0, a base whose epoch is not below E, an empty reservation id, sample revision 0, or no inode (A3);
-     - `Unknown::Capacity` for a reservation peak below `plan.needed()` (equality admitted).
+     - `Unknown::Capacity` for a reservation peak below the plan's exact peak, 2(D + S_seg) + B + 64 MiB (equality admitted), or for a plan whose exact peak exceeds `u64`, where `plan.needed()` saturates (review 852b99d6, below).
    - Before creating anything, `restore_permitted` checks:
      - the destination is an existing, real, empty directory;
      - the plan, re-derived from the base's metadata, equals the permit's exactly. The record must also name the base's manifest, and its database and bundle must have the plan's sizes;
@@ -1725,9 +1725,30 @@ impl Runtime {
       - with `server ha-fault-barriers`: 152 passed, 0 failed, 1 ignored. These include the three `flow::gate` tests (`an_attempt_occupied_at_the_continue_gate_is_refused_and_kept`, `a_download_write_injection_armed_at_the_continue_gate_is_consumed` and `a_replay_write_injection_armed_at_the_continue_gate_is_consumed`), S2's C1 tests (`only_a_typed_local_full_write_is_space_insufficient`, `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient`, `storage_full_on_a_download_or_replay_write_quarantines_at_intent` and `the_replay_barrier_is_reached_once_per_archived_checkpoint`), B2's 17 tests and (f)'s golden;
       - with `server`: 150 passed, 0 failed, 1 ignored, again with B2's 17 tests and the golden.
 
+### Review 852b99d6: the permit's exact peak (2026-12-03)
+
+Pool review 852b99d6 of S2's C2d part 1 (report `reports/852b99d63ce14b00aa2608d0da0d6e2a/fa8c9ae9c341407ea342212cf798dae1.md`, commit `a75cd023`) tested a pre-existing gap in this slice's permit. S2 and the coordinator routed it to S3 as low-priority hardening.
+
+- **Finding.** `RestorePermit::new` compared the reserved peak with `RestorePlan::needed`, which saturates. A direct call with D = `u64::MAX`, S_seg = 1, B = 0 and a reserved peak of `u64::MAX` was admitted, although the exact peak, 2(D + S_seg) + B + 64 MiB = 36893488147486212096, exceeds `u64`. Production was already guarded earlier: S2's `CapacityFile::restore_peak` proves the same sum with checked arithmetic before any nonce or reservation, and that guard stays. So this is defense in depth.
+- **Change** (`cloud_backup/work.rs`). The permit computes the plan's exact peak with checked arithmetic (`exact_peak`: D + S_seg, doubled, plus B, plus the margin). It refuses `Unknown::Capacity` when that sum overflows or exceeds the reserved peak; equality is still admitted. A permit's plan therefore never saturates, so the later space checks of `Space::Permit`, which use `needed()`, see the exact value. `RestorePlan::needed` is unchanged.
+- **New test, `b2_a_restore_permit_refuses_a_peak_beyond_u64`** (`backup_policy_b2_tests.rs`). It is the review's `review_restore_permit_rejects_an_overflowing_peak`, adapted to B2's permit tests; it needs no fixture.
+  - A plan whose exact peak is exactly `u64::MAX` (D = (`u64::MAX` - margin - 1) / 2, S_seg 0, B 1) is admitted with a reserved peak of `u64::MAX`, and refused `Capacity` with one byte less.
+  - Five plans overflow, one at each step of the sum: the review's probe (D + S_seg), 2(D + S_seg), the bundle, the margin one byte past `u64::MAX`, and the margin with S_seg counted twice. For each, `needed()` saturates to `u64::MAX`, and the permit refuses `Capacity` with a reserved peak of `u64::MAX`.
+- **Red** on Windows, on the unchanged permit, selector `server::backup_policy::b2_tests::b2_a_restore_permit`: `test result: FAILED. 1 passed; 1 failed`. `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at D + S_seg (the review's probe)`, `left: None`, `right: Some(Capacity)`.
+  - **Not failing-first:** the exact-`u64::MAX` admission and its one-byte-short refusal held before the change; the test failed at its first overflow.
+- **Green.** Selector `server::backup_policy::b2_tests::b2_a_restore_permit server::backup_policy::b2_tests::b2_restore`: 4 passed, 0 failed on Windows.
+- **Mutations**, on Linux (WSL, stable 1.99.1), through `mutate.py` in its own mirror and target dir; it restores every file and re-checks its SHA-256. Selector `server::backup_policy::b2_tests::b2_a_restore_permit` (2 tests). Both are killed.
+
+  | ID | Condition | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|---|
+  | P-a | The review's ask: the saturating compare restored | The `exact_peak` match became `if reservation.peak.additional_bytes < plan.needed() { return Err(Unknown::Capacity); }` | 1 passed, 1 failed | `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at D + S_seg (the review's probe)`, `left: None` |
+  | P-b | The exact peak counts S_seg once | `checked_add(plan.segments)` moved after `checked_mul(2)` | 0 passed, 2 failed | `b2_a_restore_permit_binds_the_attempt_and_covers_the_plan`: the one-byte-short peak admitted (`left: None`); `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at the margin, with S_seg counted twice`, `left: None` |
+
+  - P-b shows that the exact peak is pinned to `needed()` wherever neither overflows: B2's equality and one-byte-short cases fail as soon as the two formulas differ.
+
 ## S7 rows: A01, A02 and B04-B09 (coordinator row split, 2026-12-02)
 
-- **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)". It is STATIC: no row code exists yet, because every row needs the E=1 to E=2 bootstrap (S2's `authority prepare-transfer` adapter, then S7a's helper). It gives each row's steps, exact oracles and watched effects, 37 mutants with the step each must fail, 14 requests to S7a, and three points for a ruling.
+- **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)": each row's steps, exact oracles and watched effects, the mutants with the step each must fail, the requests to S7a, and the points for a ruling. **Status (2026-12-03):** A01 (its fallback), A02 (two of its four tests) and B04 to B09 are implemented in `tests/ha_disposable_writer_admission.rs` and green on Linux, with their mutants killed; that section's status and its evidence ledger are current. A02's byte caps and A01's full form wait on S7a's requests 12 and 7. The rest of this section is the record of 2026-12-02, before any row code existed.
 - **B04 needs a re-freeze.** The scenario table expects B04's A to bind after the transfer and fail its first archive. A disposable start installs its archive policy, which checks ownership, inside `configure_then_bind`, before the listener binds. So a transfer during the pre-bind park refuses the start: 503 `writer_authority_unavailable`, with no listener. The design pins that, and adds a post-bind test at `@2`, where the table's outcome does occur.
 - **S7a's answers (2026-12-02).** S7a accepted all 14 requests:
   - Three are amended: request 1 becomes `Fixture::bootstrap`; 9 gives a scratch database copy only after its writer has exited; and in 11 the policy has no installation field.
