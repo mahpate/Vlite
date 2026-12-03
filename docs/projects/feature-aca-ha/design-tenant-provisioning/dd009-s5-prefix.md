@@ -2568,6 +2568,24 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
           - the next append without the re-read, killed by (b): the next event lands without its predecessor;
           - adopting without comparing the tail, killed by (b);
           - stopping even when the tail is the event, killed by (a).
+      - **E7 entry requirements.** Each must hold before any production adapter or runner is wired (D9); they were added after E5 v2.
+        - **Per-grant single-flight, enforced** (E6 review `8323edf5`, ruling 3).
+          - The rule above is a precondition the code does not yet enforce: both runner entry points take a shared `&SuffixOwned`, and `close_transfer_suffix` (`journal.rs:477-511`) does not assert the log tail it observed.
+          - E7 must enforce it per grant, with a controlled concurrent-schedule test of a competing seal and release on the same grant.
+        - **The E5 driver review's obligations** (pool `f1a65202`, report `92483d6a`, "Single-flight and remaining `work_transfer` obligations"):
+          1. Serialize the runners, resolvers and sealers of one grant, and use unique attempt identities. Never advance after an ambiguous append until its exact tail is settled. Keep E6's appends out of a concurrent driver run.
+          2. Settle or read T and claim suffix-only ownership; never re-enter prefix work.
+             - Supply authentic, stable reservation, context and profile values.
+             - Fence every external effect at its resource's final compare-and-swap. A journal ownership read alone fences neither the guard, nor the route, nor K3, nor S6.
+          3. Make the claim, the handoff, the publication and the classification read-first adoptions of effects already applied: no second startup claim, no blind publication, and no duplicate ledger effect after an unknown result. Resume K3 under a fenced takeover, keeping its holds; F1's adoption (`8e763de8`) is the driver's part.
+          4. Build `rounds` from a closed, complete registered-volume roster, in its native order and revisions, and map every S6 `Unknown` to Pending. Plain `ReceiptRef` fields prevent neither an omitted inaccessible volume nor a fabricated committed receipt.
+          5. Keep custody on every Pending or error.
+             - Pass E6 only the current resolved completion; never use the low-level journal close in place of E6's seal.
+             - Keep the live cancellation and resource-owner checks in the adapters and the seal: `SuffixOwned` captures cancellation at claim time.
+        - **A resumer journals T** (the coordinator's ruling on the E5-W residual).
+          - Before `claim_suffix`, a resumer journals T read-first and idempotently: it adopts an existing exact record, and otherwise appends one; an uncertain append is settled by reading back.
+          - The alternative is a written argument that nothing downstream reads the journal's T record.
+          - Today the path is test-only, because production cannot resume under D9, so there is no code change yet.
       - **E5's write scope.** Nothing else; S5 owns E6's seal and release and the `work_transfer` wiring, and production ports stay absent (D9).
         - `failover_suffix/driver.rs`, and a new `failover_suffix/driver_tests.rs` declared from it with `#[cfg(test)] #[path]`;
         - the three files `31800ef0` touches;
@@ -3145,11 +3163,112 @@ The coordinator's review of the seed facade (`review-seed.md`, on the pool's `9d
 - **Residuals and reports.**
   - **The suffix log grows per claim.** E5's driver matches earlier events per identity, and every `work` claims the suffix again under a new fence, so each run of a Pending suffix appends its events again (one `LandedBound` per claim when it stops at the handoff). E1's bound (`suffix_capacity`, the journal's size limit) stops it, after which the claim refuses. A long-Pending suffix in production would reach it. This belongs to E1 and E5's design; options are to re-claim only from a stale owner, or to keep the identity for the same attempt.
   - **E5's mutants.** E5's evidence re-ran only D-M7 after the pool hardened the append tail; the other 19 were killed on the code before. This wiring does not change the driver.
-  - **No completion through `work` with E5's driver.** `Driven` shows the driver's durable Pending through `work`. A completion through `work` with the real driver needs route ports that publish through E4; E5's `Fake` is private and fakes publication. The completing path is covered by `Runner::Completes`, which commits the completion E5 resolves.
-  - **A resumed T that its sender never recorded stays unrecorded.** The suffix's claim moves the fence past the sender's, and the suffix state carries T's receipt, so `journal_recorded: false` is the final answer for such a transfer.
+  - **No completion through `work` with E5's driver.** *(Resolved by `f7730f7b`: see "E6 review ruling 1" below.)* `Driven` shows the driver's durable Pending through `work`. A completion through `work` with the real driver needs route ports that publish through E4; E5's `Fake` is private and fakes publication. The completing path is covered by `Runner::Completes`, which commits the completion E5 resolves.
+  - **A resumed T that its sender never recorded stays unrecorded.** The suffix's claim moves the fence past the sender's, and the suffix state carries T's receipt, so `journal_recorded: false` is the final answer for such a transfer. *(Now an E7 entry requirement: before `claim_suffix`, a resumer journals T read-first; see "Slice E0", the E7 entry requirements.)*
 
 ### Seed review B3: the arm's removal, held back for WP-B1
 
 - CR-S5-8 (`7528c6a4`, batch 32) makes `resolve_ha_baseline` report an oversized Published record as `cloud_set_corrupt`, which `recovery_error` maps to `seed_publish_receipt_mismatch`. The arm matching the store's "larger than expected" message is then unused.
 - Its removal is written and tested. Without that arm, `review_b3_an_oversized_published_record_is_a_receipt_mismatch` passes through the `cloud_set_corrupt` arm. SB-B3b (that arm removed too) fails it, with `recovery_refuses_another_epoch` and `review_b2_recovery_refuses_a_manifest_naming_another_database`.
 - It is not in this push. WP-B1 (pool plan `41520354`) owns `seed/bootstrap.rs` and `dd009-seed-publish.md` until it lands, so the removal and its sentence in `dd009-seed-publish.md` follow WP-B1. Until then the unused arm stays; B3's behaviour is the same either way.
+
+### E6 review ruling 1: E5's driver composed with K3, E4 and E6 through `work` (`f7730f7b`)
+
+- **Basis.** The E6 review (pool `8323edf5`, report `a6891449`), ruling 1: a real driver-produced completion (real K3 replay plus E4 publication, no forged manifest) goes through `work_transfer` into `end_suffix`, for both closure kinds, a Pending classification and an empty roster; Pending and an empty roster produce no terminal and no custody release. This is the driver-to-E6 integration pin the review found missing.
+- **The runner** (test-only: `admin/tests/transfer_composition.rs`, declared by `#[path]` at the end of `transfer_verbs.rs`). `Composed` is `work`'s `SuffixRunner` over E5's real `driver::run_suffix`. Its ports act for real wherever this crate can:
+  - the handoff: the guard's `enable_writes` for the seeded target, under T's operation;
+  - K3: `closure::begin`, `resume`, `finish` and `reresolve` over the reader-enrollment fixture's authentic records (`enrollment::tests::fixture`, at K3 epoch 2, which is the Lab's T epoch), with K3's own index and journal;
+  - E4: `Snapshot::transfer_route` on the Lab's control state at the K3 plan's generation, read back from the slot's receipt. The plan's route generation is the control state's generation plus one at its first read.
+  - Only the successor's claim, its first head, its admission and the volumes' classification are fixtures. Nothing forges the completion: the driver resolves it, `work` hands it to E6 (`end_suffix`), and E6 seals it against the slot.
+- **Tests** (selector `server::tenant_provisioning::admin::tests::transfer_verbs::composition`):
+  - `dd009_compose_a_driver_completion_ends_the_transfer_through_work`, for the reader-fleet handoff and for `NoReadersRequired` (none desired): one `work` runs T, claims the suffix and runs the driver through the 14 event kinds of `COMPLETED` (D3's order, ending with E6's `SealPrepared`). E6 seals `Succeeded` with the slot's receipt of exactly the published route, closes the suffix, and releases the guard and then the slot. K3 released the old readers' references and still holds the replacement's. Later work writes nothing.
+  - `dd009_compose_a_pending_classification_keeps_custody_until_it_commits`: after the route was published and K3 closed, a pending volume ends the work with exit 0 and `suffix_pending`. Nothing is sealed, the guard and the slot stay held, and the log ends with `PendingClassification`. Once the volumes commit, another attempt resumes K3's Closed closure, reads the route back (it publishes nothing) and ends the transfer.
+  - `dd009_compose_an_empty_roster_never_completes`: the driver stops pending after K3 closed, with no round, no classification and no completion. No terminal and no custody release, and a second run finds it the same.
+  - These pin the integration and passed when written (slice A alone, `f7730f7b`: clippy 1.100 clean, `server::tenant_provisioning::admin::tests` 108 passed). They are not a red; the epoch tests below are this runner's reds.
+- **Closes the E5-W residual** "No completion through `work` with E5's driver".
+
+### The startup epoch check (`39409982`)
+
+- **Basis.** The coordinator approved a driver check that startup evidence names T's epoch, on condition that a legitimate startup claim's epoch equals T's landed epoch on every path (fresh, resumed and re-claimed), shown by file and line, with a red-first test (a startup port returning an epoch above every floor but not T's), the check and a mutant.
+- **The precondition holds by construction** (lines at `39409982`):
+  - T writes the successor at `current.epoch + 1`, with no writer and phase `Recovering` (`AuthorityStore::transfer_exact`, `authority.rs:488-530`, the epoch at 494-498).
+  - The one successor claim requires no writer and `Recovering` (`authority.rs:335`) and claims at the record's epoch unchanged (`AuthorityStore::claim`, `authority.rs:329-361`, the epoch at 340). It is one-shot.
+  - `TransferLanded` has one constructor, `minted` (`transfer.rs:504-526`), from `Stage::Landed`, whose sealed candidate sets `epoch: candidate.epoch` (`failover_lifecycle.rs` `sealed`, 835-867, at 860). Every path reaches it:
+    - fresh: `landed` → `stage` (`failover_lifecycle.rs:952-970`) → `sealed`;
+    - resumed: `settle_landed` → `resume::settle` (`failover_lifecycle_resume.rs:139-182`) → `sealed`;
+    - re-claimed: the suffix identity must match T's receipt (`journal.rs:79-84`, and `same_landed` in `claim_suffix`), so it carries the same `TransferLanded`.
+- **The check.** `driver.rs` `at_t(landed, startup)`: startup evidence whose epoch is not `landed.epoch()` is `Changed` (Pending). `drive` checks the claim before it records `ClaimObserved` and the first head before it records `FirstHeadObserved`. `completion` needs no second check: it `require`s those recorded events.
+- **Tests** (`transfer_composition.rs`, the composed runner):
+  - `dd009_compose_a_startup_claim_not_at_ts_epoch_is_never_acted_on`: the old writer served E=2 (`served_at_two`), so T lands at 3, while the claim, K3's binding and the route all name 2. That is above every floor of this never-routed tenant, so E4 would publish it and E6 would seal it. The driver stops pending after the guard handoff (T's own effect); K3 began nothing, no route, no seal.
+  - `dd009_compose_a_first_head_not_at_ts_epoch_is_never_acted_on`: the claim is at T's epoch, the first head names 3; the driver stops pending before it records the first head.
+- **Red** (`epoch-red.txt`, the tests without the check): the claim test's transfer ended `Succeeded` with its route at 2 while T landed at 3 (`left: (Bool(true), Null)`); the first-head test ran on into K3 (`ReaderPlanPrepared`). Green (`epoch-green.txt`): `server::tenant_provisioning` and `server::failover`, 1245 passed.
+- **Mutants** (`mutations-f1.ps1` over `mutate2.ps1`, in the side tree at `8e763de8`; selector `-- server::failover server::reader_apply server::tenant_provisioning`):
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | EC-M1 | drop the claim's check, `at_t(landed, &claim)?` | killed: `dd009_compose_a_startup_claim_not_at_ts_epoch_is_never_acted_on` |
+  | EC-M2 | drop the first head's check, `at_t(landed, &startup)?` | killed: `dd009_compose_a_first_head_not_at_ts_epoch_is_never_acted_on` |
+  | EC-M3 | the check always passes (`if true`) | killed: both tests |
+  | EC-M4 | `==` becomes `>=`, so a later epoch passes | killed: the first-head test (its head names 3, above T's 2) |
+  | EC-M5 | `==` becomes `<=`, so an earlier epoch passes | killed: the claim test (its claim names 2, below T's 3) |
+
+### E5 driver review F1: a same-owner replay adopts its own unrecorded supersession (`8e763de8`)
+
+- **Basis.** The E5 driver review (pool `f1a65202`, report `92483d6a`), F1 (medium, recovery):
+  - K3 durably supersedes P1 with P2 (`driver.rs` conflict path).
+  - The process then crashes, or the `ReaderPlanPrepared(P2)` append is unapplied or unknown, before E1 records P2.
+  - Every same-owner retry resumes P2 from K3, meets P1 under the same identity in `record()`, returns `Changed`, and stays Pending forever. Only a fresh claim (a new identity) recovers.
+- **Ruling:** option 1, adopted. On replay, when K3's resumed Prepared differs from the recorded one, the driver appends it only if all of these hold:
+  - it is exactly one validated supersession step from the recorded checkpoint;
+  - the binding and the owner are the same;
+  - the holds are retained;
+  - no publication or closure evidence for the old plan conflicts.
+  Anything else keeps the refusal, and `record()`'s equality is not relaxed for arbitrary plans.
+- **K3** (CR-E3-2's surface, `reader_apply/closure.rs`, `closure/journal.rs`, `closure/replay.rs`):
+  - `closure::Supersession { predecessor, owner }`, with read-only accessors: the validated Prepared-to-Prepared step (CR-E3-1) that installed a Prepared checkpoint. `predecessor` is the checkpoint it superseded; `owner` is the owner whose index entry appended it (never the owner that later loads it).
+  - `journal::load` sets `History::superseded` at each chained step it validates (`closure/journal.rs` Prepared→Prepared arm), so it names the step behind the latest Prepared checkpoint.
+  - `ParentHeld::superseded()`: `None` from `begin`; the step from `supersede` in the run; `History::superseded` from `resume`. A run and its replay agree.
+  - The encodings, the chain validation and the hold checks are unchanged.
+- **Driver** (`driver.rs` `held_prepared`, the Prepared arm of `drive`). Under cancellation it records nothing, as `prepared()` does. Otherwise it appends K3's resumed checkpoint as `ReaderPlanPrepared` only when:
+  - K3 names a step (`held.superseded()` is `Some`);
+  - the step's owner is this run's K3 owner (`owner(identity, owned)`);
+  - this identity's last event is a `ReaderPlanPrepared` whose receipt is `checkpoint(binding, step.predecessor())`. That receipt names the binding, and K3's load binds every entry of the chain to it. Being the last event also rules out any `RouteObserved`, `ReaderClosed` or later evidence after the old plan.
+  - The holds: `resume` returned `Prepared` only after `require_held` on every old and replacement hold.
+  - Otherwise the arm falls through to `prepared()` and `record()`, unchanged.
+  - The adoption is an ordinary acting append: an unknown outcome stops the run `Unresolved`, as every append does.
+- **Driver fake aligned with real K3** (`driver_tests.rs` `Fake::supersede`): it now calls the real `ParentHeld::supersede` with the route generation bumped, so K3's own index gains one chained step and the inventory is kept. It no longer resets the index or rewrites the inventory revision. `publish_conflict_supersedes_or_stays_pending_without_retrying_another_a` asserts that shape: the index's first two checkpoints are the chain, the route generation is 9 and the inventory revision is the original.
+- **Tests** (selector `server::failover::operations::phase_two::lifecycle::suffix::driver`; K3: `server::reader_apply::closure::supersede_tests`):
+  - `a_same_owner_retry_adopts_the_supersession_a_crash_left_unrecorded`: the report's regression, adapted to the fix. The first run stops at publication; `supersede_unrecorded` performs a real K3 supersession that no run recorded. The same owner's retry completes: E1 records P1 then P2 (14 events), the route is published at generation 9, and K3 began once.
+  - `an_unapplied_supersession_append_is_adopted_by_the_same_owner_retry`: a publication conflict, and `Fault::Before` on the run's own P2 append (journal write 6). The run stops `suffix effect unresolved` with nothing published. The retry adopts and completes, with one K3 begin, one supersession and the route at 9.
+  - `an_unapplied_adoption_stops_unresolved_then_the_next_retry_adopts`: `Fault::Before` on the adoption's own append. The run stops `suffix effect unresolved` before any route; the next retry adopts.
+  - `replay_refuses_every_supersession_but_its_own_single_step`, five cases. Each retry stays `suffix evidence pending` with the log, the published route and the holds unchanged:
+    - `two-steps`: K3 is two steps ahead of the recorded plan.
+    - `other-owner`: the first owner began P1; the second owner resumed and recorded P1; then the first owner's late step landed in K3.
+    - `binding`: the binding changed (K3's load refuses).
+    - `released-hold`: a hold is gone (K3's resume refuses).
+    - `route-observed`: P1's route was published and observed before K3 superseded.
+  - `superseded_names_the_one_step_behind_each_prepared_in_run_and_on_resume` (K3): `None` for the first checkpoint, in the run and on resume. After each of two steps, the immediate predecessor and the appending owner, equal on resume. A loader at a higher fence still sees the appending owner.
+- **Red** (`f1-red.txt`): the side tree at `39409982` with only the new `driver_tests.rs` (the fix and the K3 accessor absent), `-- suffix::driver`: 3 failed, 20 passed.
+  - The regression and the in-run append test got `Pending(SuffixPending { reason: "suffix evidence pending" })` from the retry.
+  - The adoption-fault test got the same reason instead of `suffix effect unresolved`: no append was attempted.
+  - The refusal table and the aligned conflict test pass before the fix, as expected: they pin that the fix adopts nothing else, and the mutants below show their teeth. The K3 test needs the new accessor, so it has no pre-change red; F1-M5 to F1-M8 kill through it.
+- **Green** (`f1-green.txt`): `-- server::failover server::reader_apply server::tenant_provisioning`, 1200 passed. Clippy 1.100 (all targets, all features) and fmt are clean.
+- **Mutants** (`mutations-f1.ps1`, side tree at `8e763de8`, same selector; base 1200 passed):
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | F1-M1 | adopt a step of any owner (`step.owner() == owner` becomes `true`) | killed: the refusal table, its `other-owner` case |
+  | F1-M2 | adopt without the chain check (`*receipt == checkpoint(binding, step.predecessor())` becomes `true`) | killed: the refusal table, its `two-steps` case |
+  | F1-M3 | compare the identity's last `ReaderPlanPrepared` instead of its last event | killed: the refusal table, its `route-observed` case |
+  | F1-M4 | never adopt (`if false && adopt`) | killed: the three adoption tests |
+  | F1-M5 | K3's load names the loader, not the appending owner, as the step's owner | killed: the refusal table (`other-owner`) and the K3 test |
+  | F1-M6 | `supersede` installs the checkpoint without naming the step | killed: the K3 test (the driver adopts only on resume, from K3's load) |
+  | F1-M7 | K3's load never names the step (`History::superseded` stays `None`) | killed: the three adoption tests and the K3 test |
+  | F1-M8 | K3's load names the new checkpoint as its own predecessor | killed: the three adoption tests and the K3 test |
+
+### E6 review ruling 2: `plan_digest` is authenticated by the driver, not by E6
+
+- E6's `binds` (`suffix_seal.rs:161-176`) compares the completion's route with the slot's receipt: the locator, the receipt's digest, the decimal revision, the generation A, the route digest, and the startup epoch. It does not compare `RouteBinding::plan_digest`.
+- The driver does. `route_binding` (`driver.rs:467-498`) rebuilds the whole expected `RouteBinding`, including `plan_digest` from K3's `ParentHeld::plan_digest` or `ResolvedClosure::plan_digest`, and requires equality before it records `RouteObserved` (in the drive) and again in `completion` (`driver.rs:810`), before it resolves.
+- So `plan_digest` is authenticated only transitively: E6 trusts that a `ResolvedSuffixCompletion` comes from the driver. `ResolvedSuffixCompletion` (`failover_suffix.rs:58-76`) has private fields. Its only production constructor is `driver::resolve_completion` (`driver.rs:139-166`); `for_test` exists only under `cfg(test)`.
+- **Dependency, recorded:** if anything ever needs a second production constructor of `ResolvedSuffixCompletion`, E6 must compare `plan_digest` itself (against K3's Prepared plan), in the same change.
