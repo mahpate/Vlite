@@ -1,7 +1,7 @@
 //! Bounded frame readers, a bounded ring of recent frames, and strict parsers
 //! for the child's protocol lines: `LISTENING` (the data port),
-//! `CONTROL_READY` (the control port, wired by S2d) and the
-//! `vlite.ha-control/1` journal on stderr.
+//! `CONTROL_READY` (S2d's control port), and on stderr the
+//! `vlite.ha-control/1` journal and the decision-22(c) startup refusal line.
 
 use super::ha_control::Site;
 use super::{HarnessError, HarnessResult, Kind};
@@ -20,6 +20,7 @@ const JOURNAL_KEYS: [&str; 8] = [
     "command", "detail", "event", "id", "pid", "run", "schema", "site",
 ];
 const SITE_KEYS: [&str; 4] = ["attempt", "epoch", "request", "tenant"];
+const REFUSAL_KEYS: [&str; 3] = ["code", "error", "status"];
 const LISTENING: &str = "LISTENING";
 const CONTROL_READY: &str = "CONTROL_READY";
 
@@ -355,16 +356,48 @@ pub enum StdoutEvent {
     Other,
 }
 
+/// Which order of announcements a child's stdout must follow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Announcements {
+    /// Synthetic frames only: protocol lines may appear anywhere.
+    #[default]
+    AnyOrder,
+    /// A child spawned with a control capability: S2d prints
+    /// `CONTROL_READY` and holds at go before any data listener, so it comes
+    /// first.
+    ControlFirst,
+    /// A child spawned without a capability never offers a control port.
+    NoControl,
+}
+
 /// The stdout protocol of one child: one data listener and at most one
-/// control port, distinct, each announced on a complete line. Protocol lines
-/// may appear anywhere in the stream.
+/// control port, distinct, each announced on a complete line, in the order
+/// its `Announcements` require.
 #[derive(Debug, Default)]
 pub struct StdoutProtocol {
+    order: Announcements,
     data: Option<SocketAddr>,
     control: Option<u16>,
 }
 
 impl StdoutProtocol {
+    /// The protocol a real child must follow, by whether it was spawned with
+    /// a control capability.
+    pub fn for_child(controlled: bool) -> Self {
+        Self {
+            order: if controlled {
+                Announcements::ControlFirst
+            } else {
+                Announcements::NoControl
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn order(&self) -> Announcements {
+        self.order
+    }
+
     pub fn observe(&mut self, frame: &Frame) -> HarnessResult<StdoutEvent> {
         if frame.stream != Stream::Stdout {
             return Err(protocol(format!(
@@ -405,10 +438,25 @@ impl StdoutProtocol {
                     "LISTENING {address} reuses the control port"
                 )));
             }
+            if self.order == Announcements::ControlFirst && self.control.is_none() {
+                return Err(protocol(format!(
+                    "stdout frame {} announces LISTENING {address} before CONTROL_READY: a \
+                     child spawned with a control capability offers its control port and holds \
+                     at go before any data listener",
+                    frame.seq
+                )));
+            }
             self.data = Some(address);
             return Ok(StdoutEvent::Listening(address));
         }
         if let Some(port) = parse_control_ready(text)? {
+            if self.order == Announcements::NoControl {
+                return Err(protocol(format!(
+                    "stdout frame {} announces CONTROL_READY {port} from a child spawned without \
+                     a control capability",
+                    frame.seq
+                )));
+            }
             if let Some(previous) = self.control {
                 return Err(protocol(format!(
                     "a second CONTROL_READY frame ({port} after {previous}): one control port per \
@@ -592,4 +640,81 @@ pub fn announced_site(event: &JournalEvent, expected: &AttemptExpectation) -> Ha
         ));
     }
     site_from_value(&event.detail, expected)
+}
+
+/// A writer's startup failure line on stderr (decision 22(c)): its error
+/// text, and for a typed refusal its exact code and HTTP status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupRefusal {
+    pub code: Option<String>,
+    pub status: Option<u16>,
+    pub error: String,
+}
+
+impl StartupRefusal {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({"code": self.code, "status": self.status, "error": self.error})
+    }
+}
+
+/// A refusal code as the server spells it: lowercase ASCII, digits and
+/// underscores.
+pub fn valid_code(code: &str) -> bool {
+    !code.is_empty()
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// `None` unless `line` is a JSON object with an `error` key and no key but
+/// `code`, `error` and `status`. Such a line must be exactly a startup
+/// refusal: a nonempty error, and either neither code nor status, or both,
+/// with the error text starting `<code>: ` and a status in 100..=599.
+pub fn parse_refusal_line(line: &str) -> HarnessResult<Option<StartupRefusal>> {
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(line) else {
+        return Ok(None);
+    };
+    if !object.contains_key("error")
+        || !object
+            .keys()
+            .all(|key| REFUSAL_KEYS.contains(&key.as_str()))
+    {
+        return Ok(None);
+    }
+    let refuse = |why: &str| {
+        protocol(format!(
+            "startup refusal line refused: {why}: {:?}",
+            clip(line)
+        ))
+    };
+    let error = object["error"]
+        .as_str()
+        .filter(|error| !error.is_empty())
+        .ok_or_else(|| refuse("error is not a nonempty string"))?;
+    let (code, status) = match (object.get("code"), object.get("status")) {
+        (None, None) => (None, None),
+        (Some(code), Some(status)) => {
+            let code = code
+                .as_str()
+                .filter(|code| valid_code(code))
+                .ok_or_else(|| refuse("code is not a lowercase refusal code"))?;
+            let status = status
+                .as_u64()
+                .filter(|status| (100..=599).contains(status))
+                .ok_or_else(|| refuse("status is not an HTTP status"))?;
+            if !error
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(": "))
+            {
+                return Err(refuse("the error text does not start with its code"));
+            }
+            (Some(code.to_owned()), Some(status as u16))
+        }
+        _ => return Err(refuse("a typed refusal names both its code and its status")),
+    };
+    Ok(Some(StartupRefusal {
+        code,
+        status,
+        error: error.to_owned(),
+    }))
 }

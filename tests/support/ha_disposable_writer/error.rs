@@ -23,6 +23,13 @@ pub enum Kind {
     Watchdog,
     /// A deliberately injected self-test failure.
     Injected,
+    /// S2d's private control channel: a transport failure, a command the
+    /// server refused (its exact code), a bounded wait that ended, or a
+    /// command the harness refused to send.
+    Control,
+    /// The child refused its startup with a typed refusal (decision 22(c));
+    /// the code and status are attached.
+    Refused,
 }
 
 /// A harness failure. The harness composes every message itself and never
@@ -31,6 +38,8 @@ pub struct HarnessError {
     kind: Kind,
     message: String,
     pid: Option<u32>,
+    code: Option<String>,
+    status: Option<u16>,
 }
 
 impl HarnessError {
@@ -39,7 +48,32 @@ impl HarnessError {
             kind,
             message: message.into(),
             pid: None,
+            code: None,
+            status: None,
         }
+    }
+
+    /// The exact code the server answered with: a control refusal's code, or
+    /// a startup refusal's.
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// A startup refusal's HTTP status (decision 22(c)).
+    #[must_use]
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        self.status
     }
 
     pub fn io(kind: Kind, what: &str, error: &std::io::Error) -> Self {
@@ -74,7 +108,13 @@ impl HarnessError {
 
 impl fmt::Display for HarnessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.kind, self.message)?;
+        write!(f, "{:?}", self.kind)?;
+        match (&self.code, self.status) {
+            (Some(code), Some(status)) => write!(f, " ({code}, {status})")?,
+            (Some(code), None) => write!(f, " ({code})")?,
+            _ => {}
+        }
+        write!(f, ": {}", self.message)?;
         if let Some(pid) = self.pid {
             write!(f, " (pid {pid})")?;
         }

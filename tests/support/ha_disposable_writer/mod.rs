@@ -1,15 +1,16 @@
-//! DD-009 S7 harness support (S7a infrastructure). One fixture per case owns
-//! a fresh Azurite container pair with a durable ownership roster, a private
-//! temporary root outside the checkout, control capability files, owned
-//! `vlite-server` children with separate bounded output drains, an outer
-//! watchdog, and the evidence packaging of a failure.
+//! DD-009 S7 harness support: S7a's infrastructure and S7b's control-client
+//! wiring. One fixture per case owns a fresh Azurite container pair with a
+//! durable ownership roster, a private temporary root outside the checkout,
+//! control capability files, owned `vlite-server` children with separate
+//! bounded output drains, an outer watchdog, and the evidence packaging of a
+//! failure. A child spawned with a capability gets one `control::Control`
+//! over S2d's private channel (D2), and its stderr drain captures the
+//! control journal and any startup refusal into the evidence.
 //!
 //! Std plus the crate's existing dependencies only. Azurite on loopback
-//! only; no Azure and no cloud credentials. Design: section "S7a
-//! implementation" of
+//! only; no Azure and no cloud credentials. Design: sections "S7a
+//! implementation" and "S7b implementation" of
 //! docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s7-harness.md.
-//! The real control handshake (go, wait-attempt, continue) is S2d's (D2):
-//! only its frames are parsed here.
 // Scenario rows use parts of this layer that its self-tests do not.
 #![allow(dead_code)]
 
@@ -18,6 +19,8 @@ pub mod ha_control;
 
 pub mod blob;
 pub mod capability;
+pub mod capture;
+pub mod control;
 pub mod endpoint;
 pub mod evidence;
 pub mod fixture;
