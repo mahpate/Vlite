@@ -642,6 +642,91 @@ fn startup_policy_refuses_target_and_persisted_installation_mismatches() {
     );
 }
 
+/// DD-009 S5 23(c), wired by S2: `authority seed-publish` against Blob
+/// storage prints the facade's receipt, and `authority show` then reads the
+/// new disposable-v1 authority claimed once at E=1 with the seed as its
+/// head. A rerun prints the same receipt without a second claim.
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn seed_publish_prints_its_receipt_and_a_rerun_reconstructs_it() {
+    let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
+    let key_text =
+        std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let containers = Containers {
+        endpoint: endpoint.trim_end_matches('/').into(),
+        key: base64::engine::general_purpose::STANDARD
+            .decode(key_text.trim())
+            .unwrap(),
+        names: [
+            format!("vlite-seed-{unique:x}-data"),
+            format!("vlite-seed-{unique:x}-coord"),
+        ],
+    };
+    for name in &containers.names {
+        assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let target_value = json!({
+        "account":ACCOUNT,"container":containers.names[0],
+        "coordination_container":containers.names[1],"prefix":"e2e/seed/",
+        "endpoint":containers.endpoint,"auth":"emulator_shared_key"
+    });
+    let target = directory.path().join("target.json");
+    let key = directory.path().join("emulator.key");
+    let policy = directory.path().join("policy.json");
+    let staging = directory.path().join("staging");
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(&key, key_text.trim()).unwrap();
+    std::fs::write(
+        &policy,
+        json!({
+            "target":target_value,"enabled":true,"drill_every":0,
+            "archive":{"enabled":true,"interval_secs":60},
+            "disposable_writer":{"max_unarchived_commits":8,"max_unarchived_bytes":1048576}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(&staging).unwrap();
+    let seed = "0123456789abcdef0123456789abcdef";
+    let args = [
+        "--installation-id",
+        "0123456789abcdef",
+        "--scope-id",
+        "seed",
+        "--archive-policy-file",
+        policy.to_str().unwrap(),
+        "--staging-dir",
+        staging.to_str().unwrap(),
+        "--seed-id",
+        seed,
+        "--dimensions",
+        "3",
+    ];
+    let printed = operator(&["authority", "seed-publish"], &target, &key, &args);
+    assert_eq!(printed["schema"], "vlite.tenant-seed-publish-receipt/1");
+    assert_eq!(printed["epoch"], 1);
+    let shown = operator(&["authority", "show"], &target, &key, &[]);
+    assert_eq!(shown["writer_profile"], "disposable-v1");
+    assert_eq!(shown["phase"], "serving");
+    assert_eq!(shown["epoch"], 1);
+    assert_eq!(shown["writer_present"], true);
+    assert_eq!(shown["base"], Value::Null);
+    assert_eq!(shown["head"], printed["head"]);
+    let receipt = staging.join(format!("{seed}.seed-publish-receipt.json"));
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(on_disk, printed);
+    assert_eq!(
+        operator(&["authority", "seed-publish"], &target, &key, &args),
+        printed
+    );
+    assert_eq!(operator(&["authority", "show"], &target, &key, &[]), shown);
+}
+
 #[test]
 fn nonpersistent_authority_startup_refuses_before_target_access() {
     let directory = tempfile::tempdir().unwrap();

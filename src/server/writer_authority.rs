@@ -24,7 +24,7 @@ pub(in crate::server) mod image;
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(in crate::server) mod request_site;
 
-const AUTHORITY_USAGE: &str = "vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]";
+const AUTHORITY_USAGE: &str = "vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]";
 
 fn describe(error: AuthorityError) -> String {
     let error = ApiError::from(error);
@@ -74,37 +74,48 @@ fn check_profile(record: &Record, profile: Option<WriterProfile>) -> Result<(), 
 
 /// Blocking operator command; call off the async runtime.
 pub fn authority_command(args: &[OsString]) -> Result<Value, String> {
-    authority_command_with(args, |target, key| {
-        WriterAuthority::connect(target, key).map(|authority| authority.store)
-    })
+    authority_command_with(args, WriterAuthority::connect)
 }
 
-/// [`authority_command`] with the store connection injected, so tests can
-/// use a fake store. `connect` runs only after every argument is valid.
+/// [`authority_command`] with the target connection injected, so tests can
+/// use fake stores. `connect` runs only after every argument is valid.
 fn authority_command_with(
     args: &[OsString],
-    connect: impl FnOnce(&Path, Option<&Path>) -> Result<AuthorityStore, String>,
+    connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
 ) -> Result<Value, String> {
     let verb = match args.first().and_then(|arg| arg.to_str()) {
         Some("init") => "init",
         Some("show") => "show",
+        Some("seed-publish") => "seed-publish",
         _ => "invalid",
     };
     let result = (|| {
         let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {AUTHORITY_USAGE}");
         if verb == "invalid" {
-            return Err(usage("the verb must be init or show"));
+            return Err(usage("the verb must be init, show or seed-publish"));
         }
         let mut allowed = vec!["--target-file", "--shared-key-file"];
-        if verb == "init" {
-            allowed.extend([
+        match verb {
+            "init" => allowed.extend([
                 "--installation-id",
                 "--scope-id",
                 "--lineage",
                 "--writer-profile",
-            ]);
+            ]),
+            "seed-publish" => allowed.extend([
+                "--installation-id",
+                "--scope-id",
+                "--archive-policy-file",
+                "--staging-dir",
+                "--seed-id",
+                "--dimensions",
+            ]),
+            _ => {}
         }
         let mut values = flags(&args[1..], &allowed, AUTHORITY_USAGE)?;
+        if verb == "seed-publish" {
+            return seed_publish(values, connect);
+        }
         let profile = match values.remove("--writer-profile") {
             None => None,
             Some(value) => match value.to_str() {
@@ -129,7 +140,7 @@ fn authority_command_with(
             None
         };
         let key = values.remove("--shared-key-file").map(PathBuf::from);
-        let store = connect(&target, key.as_deref())?;
+        let store = connect(&target, key.as_deref())?.store;
         let observed = match init {
             Some((installation, scope, lineage)) => {
                 store.create_profiled(&installation, &scope, &lineage, profile)
@@ -149,6 +160,75 @@ fn authority_command_with(
         json!({"event": "authority_command", "verb": verb, "outcome": outcome}).to_string(),
     );
     result
+}
+
+/// `authority seed-publish` (DD-009 S5 23(c)): every input is validated and
+/// the archive policy admitted against the connected target before the
+/// facade seeds or writes anything. The lineage and the writer ID are the
+/// protocol's outputs, so neither is an input, and the seed is never
+/// encrypted. It prints the facade's receipt; nothing serves or listens.
+fn seed_publish(
+    mut values: std::collections::BTreeMap<&'static str, OsString>,
+    connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
+) -> Result<Value, String> {
+    let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {AUTHORITY_USAGE}");
+    let api = |error: ApiError| format!("{}: {}", error.code, error.message);
+    let mut required = |name: &str| {
+        values
+            .remove(name)
+            .ok_or_else(|| usage(&format!("{name} is required")))
+    };
+    let target = PathBuf::from(required("--target-file")?);
+    let installation = utf8("--installation-id", required("--installation-id")?)?;
+    let scope = utf8("--scope-id", required("--scope-id")?)?;
+    let policy = PathBuf::from(required("--archive-policy-file")?);
+    let staging = PathBuf::from(required("--staging-dir")?);
+    let seed_id = required("--seed-id")?
+        .into_string()
+        .ok()
+        .filter(|id| super::tenant_provisioning::is_hex(id, 32))
+        .ok_or_else(|| usage("--seed-id must be 32 lowercase hexadecimal characters"))?;
+    // Any run of digits parses; one too large for usize is refused below as
+    // unsupported dimensions, like any other count out of range.
+    let dimensions = required("--dimensions")?
+        .into_string()
+        .ok()
+        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .ok_or_else(|| usage("--dimensions must be a decimal integer"))?
+        .parse::<usize>()
+        .unwrap_or(usize::MAX);
+    let publication = super::tenant_provisioning::SeedPublication::new(
+        installation,
+        scope,
+        staging,
+        seed_id,
+        dimensions,
+    )
+    .map_err(api)?;
+    let key = values.remove("--shared-key-file").map(PathBuf::from);
+    let authority = connect(&target, key.as_deref())?;
+    // Admitted as a disposable writer's start admits it (CR-S3-1), and
+    // captured as its runtime captures it, with this admission as the
+    // revision.
+    let policy = super::backup_policy::read_writer_policy(&policy).map_err(|e| e.to_string())?;
+    super::backup_policy::check_writer_target(&policy.target, &authority.target).map_err(api)?;
+    if policy.disposable_writer.is_none() {
+        return Err("invalid_arguments: archive_policy_invalid: seed publication needs a disposable writer policy (disposable_writer.max_unarchived_commits and max_unarchived_bytes)".into());
+    }
+    let capture = super::backup_policy::Admitted {
+        policy,
+        revision: Some(super::admin::now_ms() as u64),
+    }
+    .capture()
+    .map_err(api)?;
+    publication
+        .publish(
+            &authority.store,
+            &authority.sets,
+            &Guards::of(&authority.store),
+            &capture,
+        )
+        .map_err(api)
 }
 
 /// Unclaimed authority connection used only by the server binary.
@@ -870,7 +950,7 @@ mod tests {
         let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
         let run = |memory: &Arc<Memory>, args: &[&str]| {
             authority_command_with(&os(args), |_, _| {
-                Ok(AuthorityStore::new(memory.clone(), "test/".into()))
+                Ok(connected(memory, &Arc::new(Memory::default())))
             })
         };
         let init = [
@@ -925,7 +1005,7 @@ mod tests {
 
         let refused = |args: &[&str], says: &str| {
             let error =
-                authority_command_with(&os(args), |_, _| -> Result<AuthorityStore, String> {
+                authority_command_with(&os(args), |_, _| -> Result<WriterAuthority, String> {
                     panic!("refused arguments must not reach the store")
                 })
                 .unwrap_err();
@@ -948,6 +1028,385 @@ mod tests {
             &[&show[..], &["--writer-profile", "legacy"]].concat(),
             "is not an option of this command",
         );
+    }
+
+    fn os(args: &[impl AsRef<str>]) -> Vec<OsString> {
+        args.iter()
+            .map(|arg| OsString::from(arg.as_ref()))
+            .collect()
+    }
+
+    /// A fake emulator target whose coordination prefix is `test/`.
+    fn target_json() -> Value {
+        json!({"account":"devstoreaccount1","container":"vlite-data",
+            "coordination_container":"vlite-meta","prefix":"test/",
+            "endpoint":"http://127.0.0.1:1/devstoreaccount1","auth":"emulator_shared_key"})
+    }
+
+    /// What [`WriterAuthority::connect`] builds for [`target_json`], over
+    /// fake coordination (`meta`) and data stores.
+    fn connected(meta: &Arc<Memory>, data: &Arc<Memory>) -> WriterAuthority {
+        WriterAuthority {
+            store: AuthorityStore::new(meta.clone(), "test/".into()),
+            target: serde_json::from_value(target_json()).unwrap(),
+            sets: Sets::new(meta.clone(), data.clone(), false, "test/".into()),
+            prepared: None,
+            policy: None,
+            image: None,
+            memory_bindings: false,
+        }
+    }
+
+    const SEED: &str = "0123456789abcdef0123456789abcdef";
+
+    /// One `authority seed-publish`'s inputs: an empty fake target, its
+    /// target file, a disposable writer's archive policy file for that
+    /// target and an empty staging directory.
+    struct Seeding {
+        dir: tempfile::TempDir,
+        meta: Arc<Memory>,
+        data: Arc<Memory>,
+    }
+
+    impl Seeding {
+        fn new() -> Self {
+            let seeding = Self {
+                dir: tempfile::tempdir().unwrap(),
+                meta: Arc::new(Memory::default()),
+                data: Arc::new(Memory::default()),
+            };
+            std::fs::create_dir(seeding.dir.path().join("staging")).unwrap();
+            std::fs::write(
+                seeding.dir.path().join("target.json"),
+                target_json().to_string(),
+            )
+            .unwrap();
+            seeding.policy(|_| {});
+            seeding
+        }
+
+        /// Writes `policy.json`: a disposable writer's archive policy for
+        /// this target, as `edit` changes it.
+        fn policy(&self, edit: impl FnOnce(&mut Value)) {
+            let mut policy = json!({"target": target_json(), "enabled": true, "drill_every": 0,
+                "archive": {"enabled": true, "interval_secs": 60},
+                "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576}});
+            edit(&mut policy);
+            std::fs::write(self.dir.path().join("policy.json"), policy.to_string()).unwrap();
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).to_str().unwrap().to_owned()
+        }
+
+        /// The arguments of a valid publication.
+        fn args(&self) -> Vec<String> {
+            let (target, policy, staging) = (
+                self.path("target.json"),
+                self.path("policy.json"),
+                self.path("staging"),
+            );
+            [
+                "seed-publish",
+                "--target-file",
+                &target,
+                "--installation-id",
+                "installation",
+                "--scope-id",
+                "scope",
+                "--archive-policy-file",
+                &policy,
+                "--staging-dir",
+                &staging,
+                "--seed-id",
+                SEED,
+                "--dimensions",
+                "3",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        }
+
+        /// [`Self::args`] with `flag`'s value replaced by `value`.
+        fn with(&self, flag: &str, value: &str) -> Vec<String> {
+            let mut args = self.args();
+            let at = args.iter().position(|arg| arg == flag).unwrap();
+            args[at + 1] = value.to_owned();
+            args
+        }
+
+        /// Runs `args` against this fake target.
+        fn run(&self, args: &[String]) -> Result<Value, String> {
+            authority_command_with(&os(args), |target, key| {
+                assert_eq!(target, self.dir.path().join("target.json"));
+                assert!(key.is_none());
+                Ok(connected(&self.meta, &self.data))
+            })
+        }
+
+        fn authority(&self) -> AuthorityStore {
+            AuthorityStore::new(self.meta.clone(), "test/".into())
+        }
+
+        /// The staging directory's entries, sorted.
+        fn staged(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(self.dir.path().join("staging"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Nothing was seeded or written: the staging directory and both
+        /// stores are still empty.
+        fn untouched(&self) -> bool {
+            self.staged().is_empty() && self.meta.names().is_empty() && self.data.names().is_empty()
+        }
+    }
+
+    /// DD-009 S5 23(c), wired by S2: `authority seed-publish` seeds the
+    /// staging directory, creates the disposable-v1 authority, claims it once
+    /// at E=1, publishes the seed head under the admitted policy and prints
+    /// the facade's receipt, the same as its create-only receipt file. A
+    /// rerun prints that receipt again without a claim or any write.
+    #[test]
+    fn authority_seed_publish_prints_the_receipt_of_one_disposable_claim() {
+        let seeding = Seeding::new();
+        let printed = seeding.run(&seeding.args()).unwrap();
+        assert_eq!(printed["schema"], "vlite.tenant-seed-publish-receipt/1");
+        assert_eq!(printed["epoch"], 1);
+        let observed = seeding.authority().read().unwrap();
+        let record = &observed.record;
+        assert_eq!(
+            (record.installation_id.as_str(), record.scope_id.as_str()),
+            ("installation", "scope")
+        );
+        assert_eq!(record.writer_profile, Some(WriterProfile::DisposableV1));
+        assert_eq!((record.phase, record.epoch), (Phase::Serving, 1));
+        assert!(record.base.is_none());
+        assert_eq!(record.writer_id.as_deref(), printed["writer_id"].as_str());
+        assert_eq!(json!(record.head), printed["head"]);
+        let receipt = format!("{SEED}.seed-publish-receipt.json");
+        assert_eq!(
+            seeding.staged(),
+            [
+                receipt.clone(),
+                format!("{SEED}.seed-receipt.json"),
+                format!("{SEED}.vlite")
+            ]
+        );
+        let file = std::fs::read(seeding.dir.path().join("staging").join(&receipt)).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&file).unwrap(), printed);
+        // The seed set names the admitted policy, as a writer's runtime does.
+        let policy = super::super::backup_policy::read_writer_policy(
+            &seeding.dir.path().join("policy.json"),
+        )
+        .unwrap();
+        let (_, _, ha) = connected(&seeding.meta, &seeding.data)
+            .sets
+            .resolve_ha_baseline(&seeding.authority())
+            .unwrap()
+            .unwrap();
+        let captured = &ha.manifest.policy;
+        assert_eq!(
+            captured.sha256,
+            super::super::cloud_backup::sha_hex(&serde_json::to_vec(&policy).unwrap())
+        );
+        assert_eq!(
+            (
+                captured.retention_enabled,
+                captured.keep_sets,
+                captured.keep_days
+            ),
+            (policy.retention_enabled, policy.keep_sets, policy.keep_days)
+        );
+        assert!(captured.revision_unix_ms.is_some());
+
+        let objects = (seeding.meta.names(), seeding.data.names());
+        assert_eq!(seeding.run(&seeding.args()).unwrap(), printed);
+        assert_eq!(seeding.authority().read().unwrap(), observed);
+        assert_eq!((seeding.meta.names(), seeding.data.names()), objects);
+    }
+
+    /// Seed publication's arguments are refused before the target is read
+    /// and before anything is seeded or written: a missing required flag;
+    /// the protocol's own outputs (`--lineage`, a writer ID), a profile or
+    /// an encryption choice, or a listener; a seed ID that is not 32
+    /// lowercase hex; and dimensions that are not a supported decimal
+    /// integer. No refused value is echoed.
+    #[test]
+    fn authority_seed_publish_refuses_its_arguments_before_any_effect() {
+        let seeding = Seeding::new();
+        let refused = |args: &[String], says: &str| {
+            let error =
+                authority_command_with(&os(args), |_, _| -> Result<WriterAuthority, String> {
+                    panic!("refused arguments must not reach the target")
+                })
+                .unwrap_err();
+            assert!(error.starts_with(says), "{args:?}: {error}");
+            assert!(!error.contains("do-not-echo-this-secret"), "{error}");
+        };
+        for flag in [
+            "--target-file",
+            "--installation-id",
+            "--scope-id",
+            "--archive-policy-file",
+            "--staging-dir",
+            "--seed-id",
+            "--dimensions",
+        ] {
+            let mut args = seeding.args();
+            let at = args.iter().position(|arg| arg == flag).unwrap();
+            args.drain(at..at + 2);
+            refused(&args, &format!("invalid_arguments: {flag} is required"));
+        }
+        for flag in [
+            "--lineage",
+            "--writer-id",
+            "--writer-profile",
+            "--encryption-key-file",
+            "--secret-ref",
+            "--bind",
+        ] {
+            let args = [
+                seeding.args(),
+                vec![flag.into(), "do-not-echo-this-secret".into()],
+            ]
+            .concat();
+            refused(&args, "invalid_arguments: argument 15 is not an option");
+        }
+        for seed_id in [
+            SEED.to_uppercase(),
+            SEED[1..].to_owned(),
+            format!("{SEED}0"),
+            format!("g{}", &SEED[1..]),
+            "do-not-echo-this-secret".to_owned(),
+        ] {
+            refused(
+                &seeding.with("--seed-id", &seed_id),
+                "invalid_arguments: --seed-id must be 32 lowercase hexadecimal characters",
+            );
+        }
+        for dimensions in ["", "x", "-1", "+3", "3.0", " 3", "do-not-echo-this-secret"] {
+            refused(
+                &seeding.with("--dimensions", dimensions),
+                "invalid_arguments: --dimensions must be a decimal integer",
+            );
+        }
+        for dimensions in ["0", "65537", "99999999999999999999999"] {
+            refused(
+                &seeding.with("--dimensions", dimensions),
+                "seed_configuration_unsupported: seed dimensions are unsupported",
+            );
+        }
+        assert!(seeding.untouched());
+    }
+
+    /// Seed publication runs under a disposable writer's archive policy for
+    /// its own target, admitted as a writer's start admits it, before
+    /// anything is seeded or written: an unreadable or disabled policy, one
+    /// without a disposable budget and one for another target are refused,
+    /// and the staging directory and both stores stay empty.
+    #[test]
+    fn authority_seed_publish_admits_only_a_disposable_policy_of_its_own_target() {
+        type Edit = fn(&mut Value);
+        let cases: [(Edit, &str); 4] = [
+            (
+                |policy| *policy = json!("not a policy"),
+                "invalid_arguments: archive_policy_invalid: invalid or unavailable archive policy file",
+            ),
+            (
+                |policy| {
+                    policy["enabled"] = json!(false);
+                    policy.as_object_mut().unwrap().remove("disposable_writer");
+                },
+                "invalid_arguments: archive_policy_invalid: enabled and archive.enabled must both be true",
+            ),
+            (
+                |policy| {
+                    policy.as_object_mut().unwrap().remove("disposable_writer");
+                },
+                "invalid_arguments: archive_policy_invalid: seed publication needs a disposable writer policy",
+            ),
+            (
+                |policy| policy["target"]["prefix"] = json!("other/"),
+                "writer_authority_target_mismatch: ",
+            ),
+        ];
+        for (edit, says) in cases {
+            let seeding = Seeding::new();
+            seeding.policy(edit);
+            let error = seeding.run(&seeding.args()).unwrap_err();
+            assert!(error.starts_with(says), "{error}");
+            assert!(seeding.untouched(), "{says}");
+        }
+        let seeding = Seeding::new();
+        std::fs::remove_file(seeding.dir.path().join("policy.json")).unwrap();
+        let error = seeding.run(&seeding.args()).unwrap_err();
+        assert!(
+            error.starts_with("invalid_arguments: archive_policy_invalid: "),
+            "{error}"
+        );
+        assert!(seeding.untouched());
+    }
+
+    /// The CLI checks the lifecycle guard beside the authority record, as a
+    /// writer's claim does: a guard holding writes refuses the publication
+    /// before its claim, and nothing is published until it is released.
+    #[test]
+    fn authority_seed_publish_is_refused_while_the_lifecycle_guard_holds_writes() {
+        use crate::server::tenant_provisioning::guard::{
+            Guards,
+            tests::{OPERATION, TENANT, held},
+        };
+        let seeding = Seeding::new();
+        held(&seeding.meta, "test/", false);
+        let error = seeding.run(&seeding.args()).unwrap_err();
+        assert!(error.starts_with("lifecycle_write_disabled: "), "{error}");
+        let record = seeding.authority().read().unwrap().record;
+        assert_eq!(
+            (record.writer_id, record.phase, record.head),
+            (None, Phase::Recovering, None)
+        );
+        assert!(seeding.data.names().is_empty(), "nothing was published");
+        Guards::new(seeding.meta.clone(), "test/")
+            .release(TENANT, OPERATION)
+            .unwrap();
+        let printed = seeding.run(&seeding.args()).unwrap();
+        assert_eq!(printed["epoch"], 1);
+    }
+
+    /// The S7 R02 path in memory: a seed publication, then the managed
+    /// transfer at T (`prepare_transfer`: the seed head becomes the E=2
+    /// base), then a disposable-v1 start restores exactly that seed into a
+    /// fresh attempt: no records, at the seed's dimensions.
+    #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
+    #[test]
+    fn a_published_seed_is_the_base_a_disposable_writer_restores_after_the_transfer() {
+        let seeding = Seeding::new();
+        let printed = seeding.run(&seeding.args()).unwrap();
+        let store = seeding.authority();
+        let observed = store.read().unwrap();
+        store
+            .prepare_transfer(&observed, 1, &observed.record.revision)
+            .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("writer-images");
+        image::inject_free_bytes(&root, Some(u64::MAX));
+        let mut authority = connected(&seeding.meta, &seeding.data);
+        authority
+            .validate_archive_policy(&seeding.dir.path().join("policy.json"))
+            .unwrap();
+        let report = authority.prepare_image(&root).unwrap();
+        let head = &printed["head"];
+        assert_eq!(report["set_id"], head["set_id"]);
+        assert_eq!(report["epoch"], 1);
+        assert_eq!(report["sequence"], head["sequence"]);
+        let (database, _) = authority.image_paths().unwrap();
+        let restored = crate::Database::open(&database).unwrap();
+        assert!(restored.is_empty());
+        assert_eq!(restored.dimensions(), 3);
     }
 
     /// CR-S5-S2a: a legacy writer refuses a record marked `disposable-v1`
