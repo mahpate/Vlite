@@ -1935,11 +1935,14 @@ mod tests {
         ];
         for (headers, accepted) in cases {
             let writer = upstream(StatusCode::ACCEPTED, headers.clone(), Duration::ZERO).await;
-            let (gateway, token) = routed_gateway(
+            let (mut gateway, token) = routed_gateway(
                 &writer.endpoint,
                 &writer.endpoint,
                 control_state::ReadRouting::WriterOnly,
             );
+            // The subject is the epoch check, not the upstream timeout: under CPU load the
+            // local round trip can outlast the helpers' 100 ms and answer backend_timeout.
+            Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(10);
             let response = routed_request(gateway, &token, false).await;
             if accepted {
                 assert_eq!(response.status(), StatusCode::ACCEPTED);

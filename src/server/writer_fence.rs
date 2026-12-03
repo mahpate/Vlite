@@ -20,6 +20,8 @@ use super::{
 /// DD-009 S3: the disposable-writer data latch and unarchived budget.
 #[path = "archive_admission.rs"]
 pub(super) mod admission;
+#[path = "writer_admission.rs"]
+pub(super) mod admission_record;
 /// DD-009 S2 -> S3 handoff: one startup attempt's identity.
 #[path = "writer_attempt.rs"]
 pub(super) mod attempt;
@@ -336,14 +338,23 @@ impl WriterFence {
             });
             published.map_err(|why| admission::position_unknown(why.reason()))?;
         }
-        let outcome = self.verify_then(false, |gate, _| {
+        let outcome = self.verify_then(false, |gate, observed| {
             let Some(admission) = gate.admission.as_mut() else {
                 return Err("not_disposable");
             };
             let known = admission.position_known();
             let confirmed = admission.confirm_snapshot(cut, receipt);
             match confirmed {
-                Ok(true) => inner.archive_event("writer_archive_baseline_confirmed", admission),
+                Ok(true) => {
+                    inner.archive_event("writer_archive_baseline_confirmed", admission);
+                    if let Err(reason) = admission.build_admission_record(receipt, observed) {
+                        inner.archive_event_because(
+                            "writer_admission_unrecordable",
+                            admission,
+                            reason,
+                        );
+                    }
+                }
                 // DD-009 S3 (e): a later baseline makes an unknown position
                 // known again.
                 Ok(false) if !known => {
@@ -357,7 +368,10 @@ impl WriterFence {
         match outcome {
             Err(()) => Err(AuthorityError::Unavailable.into()),
             Ok(Err(reason)) => Err(admission::position_unknown(reason)),
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(_)) => {
+                self.retry_admission_record(Instant::now(), false);
+                Ok(())
+            }
         }
     }
 
@@ -452,8 +466,51 @@ impl WriterFence {
         match outcome {
             Err(()) => Err(AuthorityError::Unavailable.into()),
             Ok(Err(reason)) => Err(admission::position_unknown(reason)),
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                self.retry_admission_record(Instant::now(), false);
+                Ok(())
+            }
         }
+    }
+
+    pub(super) fn retry_admission_record(&self, now: Instant, paced: bool) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let bytes = {
+            let mut gate = inner.gate.lock().unwrap();
+            if gate.state != State::Serving || gate.uncertain {
+                return;
+            }
+            gate.admission
+                .as_mut()
+                .and_then(|admission| admission.admission_record.pending(now, paced))
+        };
+        let Some(bytes) = bytes else {
+            return;
+        };
+        let name = admission_record::admission_name(inner.store.prefix(), inner.claim.epoch);
+        let result = admission_record::publish(&*inner.store.objects(), &name, &bytes);
+        self.with_admission(|inner, admission| {
+            if !admission.admission_record.settle(&bytes, result) {
+                return;
+            }
+            match result {
+                Ok(()) => inner.archive_event("writer_admission_published", admission),
+                Err(first_head::Unpublished::Conflict) => {
+                    inner.archive_event("writer_admission_conflict", admission);
+                }
+                Err(why) => inner.archive_event_because(
+                    "writer_admission_unpublished",
+                    admission,
+                    match why {
+                        first_head::Unpublished::Failed => "failed",
+                        first_head::Unpublished::Unresolved => "unresolved",
+                        first_head::Unpublished::Conflict => unreachable!(),
+                    },
+                ),
+            }
+        });
     }
 
     pub(super) fn state(&self) -> State {
@@ -2112,8 +2169,9 @@ mod tests {
     /// DD-009 CR-S4-1b (I-5, I-6): the first baseline writes this attempt's
     /// first-head receipt, create-only and read back exactly, while the
     /// latch is still closed, and only then opens it. The receipt is exactly
-    /// the claim's facts and the head CAS's observation. A later baseline
-    /// writes nothing more.
+    /// the claim's facts and the head CAS's observation. The opening then
+    /// writes this attempt's admission record beside it
+    /// (`writer_admission.rs`). A later baseline writes neither again.
     #[test]
     fn disposable_first_head_is_published_before_the_latch_opens() {
         let d = disposable();
@@ -2144,17 +2202,23 @@ mod tests {
         let expected = first_head_of(&d, 9, &first);
         assert_eq!(first_head::decode_first_head(&bytes), Ok(expected.clone()));
         assert_eq!(bytes, expected.encode().unwrap());
+        let admission = admission_record::admission_name("test/", d.claim.epoch);
+        let opened = d
+            .memory
+            .raw(&admission)
+            .expect("the opening wrote its admission record");
         let later = d.fence.cut_snapshot(4).unwrap();
         d.fence
             .confirm_snapshot(&later, &baseline(&d, &later, 2))
             .unwrap();
         assert_eq!(d.memory.raw(&name), Some(bytes));
+        assert_eq!(d.memory.raw(&admission), Some(opened));
         let attempts = d.memory.names();
         let attempts: Vec<_> = attempts
             .iter()
             .filter(|name| name.contains("writer-attempts/"))
             .collect();
-        assert_eq!(attempts, [&name]);
+        assert_eq!(attempts, [&admission, &name]);
     }
 
     /// DD-009 CR-S4-1b (I-6): a refused or unresolved receipt write keeps the

@@ -367,6 +367,26 @@ pub(in crate::server) struct ParentHeld {
     receipt: Box<ReaderReferenceClosureReceipt>,
     owner: Owner,
     checkpoint: String,
+    superseded: Option<Supersession>,
+}
+
+/// The validated Prepared-to-Prepared step (CR-E3-1) that installed a
+/// Prepared checkpoint: the checkpoint it superseded, and the owner whose
+/// index entry appended it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Supersession {
+    predecessor: String,
+    owner: Owner,
+}
+
+impl Supersession {
+    pub(in crate::server) fn predecessor(&self) -> &str {
+        &self.predecessor
+    }
+
+    pub(in crate::server) fn owner(&self) -> &Owner {
+        &self.owner
+    }
 }
 
 pub(in crate::server) fn begin(
@@ -441,6 +461,7 @@ pub(in crate::server) fn begin(
         receipt: Box::new(receipt),
         owner: owner.clone(),
         checkpoint,
+        superseded: None,
     })
 }
 
@@ -455,6 +476,11 @@ impl ParentHeld {
 
     pub(in crate::server) fn plan_digest(&self) -> Result<String> {
         Ok(cloud::sha_hex(&encode(&self.receipt.plan)?))
+    }
+
+    /// The step that installed this checkpoint; `None` for the first one.
+    pub(in crate::server) fn superseded(&self) -> Option<&Supersession> {
+        self.superseded.as_ref()
     }
 
     pub(in crate::server) fn supersede(
@@ -507,7 +533,10 @@ impl ParentHeld {
         {
             require_held(port, held)?;
         }
-        self.checkpoint = checkpoint;
+        self.superseded = Some(Supersession {
+            predecessor: std::mem::replace(&mut self.checkpoint, checkpoint),
+            owner: self.owner.clone(),
+        });
         Ok(self)
     }
 

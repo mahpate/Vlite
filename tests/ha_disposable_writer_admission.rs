@@ -1,0 +1,733 @@
+//! DD-009 S7 rows owned by S3 (coordinator row split, 2026-12-02): A01, A02
+//! and B04-B09, the disposable writer's admission across real processes. Each
+//! row starts from S7a's bootstrap, R(2) = (2, recovering, no head, base H1,
+//! no writer), and follows the rules, oracles and mutants of "S7 rows (S3)"
+//! in docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s7-harness.md.
+//!
+//! Everything a row asserts is already in HA, so a row's first green run
+//! proves nothing by itself: its red evidence is the server mutants of that
+//! section, each applied to a scratch copy of the tree.
+//!
+//! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
+//! Blob endpoint:
+//!
+//! ```text
+//! VLITE_AZURITE_BLOB_ENDPOINT=http://127.0.0.1:10000/devstoreaccount1 \
+//!   cargo test --locked --features server,ha-fault-barriers \
+//!   --test ha_disposable_writer_admission -- --ignored --test-threads=1
+//! ```
+#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]
+
+#[path = "support/ha_disposable_writer/mod.rs"]
+mod ha_disposable_writer;
+
+use ha_disposable_writer::blob::BlobItem;
+use ha_disposable_writer::bootstrap::{self, AuthorityView, Head, Phase};
+use ha_disposable_writer::capture::LogEvent;
+use ha_disposable_writer::control::{BarrierPoint, BarrierScope, ParkTask};
+use ha_disposable_writer::fixture::{AuthorityFiles, Fixture, PolicyOptions, run_case};
+use ha_disposable_writer::frames::{self, AttemptExpectation, Stream};
+use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestSpec};
+use ha_disposable_writer::image_root;
+use ha_disposable_writer::process::WriterProcess;
+use ha_disposable_writer::refusals::{self, WRITER_AUTHORITY_UNAVAILABLE};
+use ha_disposable_writer::{HarnessResult, registered_tests, s7_test};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
+use vlite::server::{AttemptOutcome, AttemptView};
+
+/// Every registered test of this target, sorted. A row lands by adding its
+/// test here, so a cfg'd-out, renamed or unignored test fails the run.
+const EXPECTED_TESTS: [&str; 6] = [
+    "a01_admission_before_baseline",
+    "a02_count_cap_is_exact",
+    "a02_zero_caps_admit_no_write",
+    "b04_claim_is_not_readiness",
+    "b04_post_bind_claim_is_not_readiness",
+    "registered_tests_match_the_static_expectation",
+];
+
+/// The read probe's ID, which no row writes (rule 14).
+const ABSENT: u64 = 9_000_001;
+/// The successor's designated write (rule 11).
+const SUCCESSOR_PUT: u64 = 9_000_002;
+/// A row's own first write.
+const NEW: u64 = 1;
+/// The manual snapshot that decision 12a admits on ownership alone.
+const RUN: &str = "/v1/admin/cloud-backup/run";
+/// The archive status view that decision 12c admits before the baseline.
+const STATUS: &str = "/v1/admin/cloud-backup";
+
+/// A02's refusal, at request admission or at a frame's reservation, once
+/// the unarchived budget has no room for one more commit.
+const EXCEEDED: Option<&str> = Some("writer_unarchived_budget_exceeded");
+
+fn soon(seconds: u64) -> Instant {
+    Instant::now() + Duration::from_secs(seconds)
+}
+
+fn vector(id: u64) -> String {
+    format!("/v1/vectors/{id}")
+}
+
+/// `PUT /v1/vectors/{id}` with a seed-dimension vector.
+fn put(id: u64) -> RequestSpec {
+    RequestSpec::put_json(&vector(id), &json!({"vector": [1.0, 2.0, 3.0]}))
+}
+
+fn search() -> RequestSpec {
+    RequestSpec::post_json("/v1/search", &json!({"vector": [1.0, 2.0, 3.0], "k": 1}))
+}
+
+/// An HTTP oracle (rule 2): the status, the body's `error.code` (none for a
+/// success or an empty body) and `x-vlite-epoch`.
+fn answer(response: &HttpObservation) -> (u16, Option<String>, Option<String>) {
+    let code = response
+        .json()
+        .ok()
+        .and_then(|body| body["error"]["code"].as_str().map(str::to_owned));
+    let epoch = response.header("x-vlite-epoch").map(str::to_owned);
+    (response.status, code, epoch)
+}
+
+/// The oracle of an answer `status` with `code`, at `epoch`.
+fn expect(status: u16, code: Option<&str>, epoch: u64) -> (u16, Option<String>, Option<String>) {
+    (status, code.map(str::to_owned), Some(epoch.to_string()))
+}
+
+/// Sends `request` alone and asserts its exact oracle (rule 2).
+fn probe(
+    port: &DataPort,
+    request: RequestSpec,
+    status: u16,
+    code: Option<&str>,
+    epoch: u64,
+) -> HarnessResult<HttpObservation> {
+    let what = format!("{request:?}");
+    let response = port.call(&request, soon(10))?;
+    assert_eq!(
+        answer(&response),
+        expect(status, code, epoch),
+        "{what}: {response:?}"
+    );
+    Ok(response)
+}
+
+/// The writer's database file length and valid log end, from `GET /metrics`
+/// (rule 12). Any appended frame moves the log end.
+fn database_size(port: &DataPort) -> HarnessResult<(u64, u64)> {
+    let metrics = port.call(&RequestSpec::get("/metrics"), soon(10))?;
+    assert_eq!(metrics.status, 200, "{metrics:?}");
+    let metrics = metrics.json()?;
+    let field = |name: &str| {
+        metrics[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{name}: {metrics}"))
+    };
+    Ok((field("database_bytes"), field("database_valid_bytes")))
+}
+
+/// A bounded poll of the archive status view (decision 12c) until its
+/// archive's `last_checkpoint_sequence` is `sequence`. The runtime records
+/// it only after the checkpoint's receipt was confirmed.
+fn checkpointed(port: &DataPort, sequence: u64, epoch: u64) -> HarnessResult<Value> {
+    let deadline = soon(30);
+    loop {
+        let view = probe(port, RequestSpec::get(STATUS), 200, None, epoch)?.json()?;
+        if view["status"]["archive"]["last_checkpoint_sequence"].as_u64() == Some(sequence) {
+            return Ok(view);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint at {sequence}: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Both of the fixture's containers, listed whole, by container and name.
+type Listing = BTreeMap<(String, String), BlobItem>;
+
+/// Rule 7's checkpoint: every object of both containers.
+fn listing(fixture: &Fixture) -> HarnessResult<Listing> {
+    let mut objects = Listing::new();
+    for container in fixture.containers().names() {
+        for item in fixture.list_blobs(container, "")? {
+            objects.insert((container.to_owned(), item.name.clone()), item);
+        }
+    }
+    Ok(objects)
+}
+
+/// Rule 7: nothing listed at `earlier` is gone. A data object is written
+/// only by create, so it also keeps its ETag and length. The coordination
+/// container's records (the authority record and set records) are updated
+/// in place by conditional writes, so only their presence is checked.
+fn nothing_deleted(fixture: &Fixture, earlier: &Listing, what: &str) -> HarnessResult<()> {
+    let now = listing(fixture)?;
+    let data = fixture.containers().data().to_owned();
+    for (key, item) in earlier {
+        let later = now
+            .get(key)
+            .unwrap_or_else(|| panic!("{what}: {}/{} was deleted", key.0, key.1));
+        if key.0 == data {
+            assert_eq!(later, item, "{what}: data object {} changed", key.1);
+        }
+    }
+    Ok(())
+}
+
+/// The authority's object prefix, from its target file.
+fn prefix(files: &AuthorityFiles) -> String {
+    let target: Value = serde_json::from_slice(&std::fs::read(&files.target).unwrap()).unwrap();
+    target["prefix"]
+        .as_str()
+        .expect("the target's prefix")
+        .to_owned()
+}
+
+/// Epoch `epoch`'s first-head receipt (`writer_first_head::first_head_name`).
+fn first_head_name(files: &AuthorityFiles, epoch: u64) -> String {
+    format!(
+        "{}writer-attempts/v1/e-{epoch:020}/first-head.json",
+        prefix(files)
+    )
+}
+
+/// The serving tuple S_A(E,H) over `claimed`: serving at `head`, with the
+/// revision and ETag `served` read.
+fn serving(claimed: &AuthorityView, head: &Head, served: &AuthorityView) -> AuthorityView {
+    AuthorityView {
+        phase: Phase::Serving,
+        head: Some(head.clone()),
+        revision: served.revision.clone(),
+        etag: served.etag.clone(),
+        ..claimed.clone()
+    }
+}
+
+/// How many of `events` are `name`.
+fn named_count(events: &[LogEvent], name: &str) -> usize {
+    events.iter().filter(|event| event.event == name).count()
+}
+
+/// `writer`'s stdout frames so far, in order.
+fn stdout_frames(writer: &WriterProcess) -> Vec<String> {
+    writer
+        .ring()
+        .frames
+        .into_iter()
+        .filter(|frame| frame.stream == Stream::Stdout)
+        .map(|frame| frame.text)
+        .collect()
+}
+
+/// Whether `writer` printed a data listener.
+fn listening(writer: &WriterProcess) -> bool {
+    stdout_frames(writer)
+        .iter()
+        .any(|frame| frame.starts_with("LISTENING"))
+}
+
+/// The stderr frame number of `writer`'s startup refusal line. Its ring must
+/// have kept every frame, so the number orders it against the log events.
+fn refusal_seq(writer: &WriterProcess) -> u64 {
+    let ring = writer.ring();
+    assert_eq!(ring.dropped, 0, "{}", ring.report());
+    let lines: Vec<u64> = ring
+        .frames
+        .iter()
+        .filter(|frame| frame.stream == Stream::Stderr)
+        .filter(|frame| matches!(frames::parse_refusal_line(&frame.text), Ok(Some(_))))
+        .map(|frame| frame.seq)
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("exactly one refusal line: {lines:?}\n{}", ring.tail(20))
+    };
+    *line
+}
+
+/// The one attempt at `epoch`: claimed (R present), never quarantined (no Q).
+fn the_claimed_attempt(
+    files: &AuthorityFiles,
+    lineage: &str,
+    epoch: u64,
+) -> HarnessResult<AttemptView> {
+    let attempts = image_root::attempts(files, lineage, epoch)?;
+    let [attempt] = attempts.as_slice() else {
+        panic!("exactly one attempt at E={epoch}: {attempts:#?}")
+    };
+    assert!(
+        matches!(&attempt.outcome, AttemptOutcome::Claimed(claim) if claim.claim_epoch == epoch),
+        "R present and no Q at E={epoch}: {attempt:#?}"
+    );
+    Ok(attempt.clone())
+}
+
+/// T(X): the transfer's exact outcome, recovering at the next epoch with no
+/// writer and no head, and `x` frozen as the base.
+fn transferred_to(current: &AuthorityView, x: &Head, after: &AuthorityView) -> AuthorityView {
+    AuthorityView {
+        epoch: current.epoch + 1,
+        phase: Phase::Recovering,
+        writer_present: false,
+        head: None,
+        base: Some(x.clone()),
+        revision: after.revision.clone(),
+        etag: after.etag.clone(),
+        ..current.clone()
+    }
+}
+
+/// Rule 11's successor B: no control, at the transferred epoch, from the base
+/// the transfer froze. It reaches S_B(E+1,H_B;X): `LISTENING`, its confirmed
+/// baseline, `/ready` 200, the absent read 404 and a write read back, each
+/// with the new epoch; then `show` is exactly S_B, and R_B is its one
+/// attempt. B keeps serving until the fixture stops it.
+fn successor(
+    fixture: &mut Fixture,
+    files: &AuthorityFiles,
+    lineage: &str,
+    transferred: &AuthorityView,
+) -> HarnessResult<WriterProcess> {
+    let epoch = transferred.epoch;
+    let x = transferred.base.clone().expect("the transfer froze a base");
+    let mut b = fixture.spawn_writer("writer-b", files.disposable())?;
+    let port = b.wait_listening(soon(60))?;
+    let confirmed = b
+        .wait_event(soon(60), "writer_archive_baseline_confirmed", |_| true)?
+        .fields;
+    assert_eq!(confirmed["epoch"].as_u64(), Some(epoch), "{confirmed}");
+    let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+    assert_eq!(
+        answer(&ready),
+        expect(200, None, epoch),
+        "B's /ready: {ready:?}"
+    );
+    let absent = port.call(&RequestSpec::get(&vector(ABSENT)), soon(10))?;
+    assert_eq!(
+        answer(&absent),
+        expect(404, Some("not_found"), epoch),
+        "{absent:?}"
+    );
+    let put = RequestSpec::put_json(&vector(SUCCESSOR_PUT), &json!({"vector": [1.0, 2.0, 3.0]}));
+    let put = port.call(&put, soon(10))?;
+    assert_eq!(answer(&put), expect(204, None, epoch), "{put:?}");
+    let read = port.call(&RequestSpec::get(&vector(SUCCESSOR_PUT)), soon(10))?;
+    assert_eq!(answer(&read), expect(200, None, epoch), "{read:?}");
+    let served = fixture.show("show-successor", files)?;
+    let h_b = served.head.clone().expect("H_B");
+    let s_b = AuthorityView {
+        phase: Phase::Serving,
+        writer_present: true,
+        head: Some(h_b.clone()),
+        revision: served.revision.clone(),
+        etag: served.etag.clone(),
+        ..transferred.clone()
+    };
+    assert_eq!(served, s_b, "S_B(E+1,H_B;X)");
+    assert!(h_b.epoch == epoch && h_b.set_id != x.set_id, "{h_b:?}");
+    let r_b = the_claimed_attempt(files, lineage, epoch)?;
+    assert_eq!(
+        (&r_b.base_set_id, r_b.base_epoch, r_b.base_sequence),
+        (&x.set_id, x.epoch, x.sequence),
+        "R_B restored X"
+    );
+    Ok(b)
+}
+
+s7_test! {
+    /// A01, admission before the baseline, under its fallback until request 7: A's post-bind
+    /// worker parks before its first head (`after-claim-before-first-head@2`) while A listens.
+    /// Before any receipt every data route, `/ready`, and every wrong method or path near the
+    /// two exemptions answers 503 `writer_archive_not_ready` with epoch 2; only the status view,
+    /// the diagnostics and the manual run are admitted. The run publishes and confirms H_A at C0
+    /// with its first-head receipt; released, the worker takes its own baseline; then the data
+    /// path opens. A stops cleanly, having confirmed its baseline once, and nothing is deleted.
+    fn a01_admission_before_baseline() {
+        run_case("a01", |fixture| {
+            let files = fixture.authority_files("a01")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let c0 = h1.sequence;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("a01-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            let site = control.wait_attempt(&expected, soon(30))?;
+            // Step 1 (fallback): only the post-bind worker's park.
+            let worker = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::new(2).unwrap())?;
+            control.continue_attempt()?;
+            // Step 2: A listens while its worker is parked before the run slot.
+            let port = a.wait_listening(soon(30))?;
+            control.wait_arrival(&worker, soon(30))?;
+            let claimed = fixture.show("show-claimed", &files)?;
+            let c_a = AuthorityView { writer_present: true, revision: claimed.revision.clone(), etag: claimed.etag.clone(), ..boot.recovering.clone() };
+            assert_eq!(claimed, c_a, "C_A(2)");
+            let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+            assert_eq!((&r_a.nonce, &r_a.base_set_id), (&site.attempt, &h1.set_id), "R_A binds A's nonce and H1");
+            let listed = listing(fixture)?;
+            // Step 3: closed before any receipt, one request at a time.
+            let closed = [
+                RequestSpec::get(&vector(ABSENT)),
+                put(NEW),
+                search(),
+                RequestSpec::get("/v1/database"),
+                RequestSpec::get("/v1/admin/cloud-backup/sets"),
+                RequestSpec::get("/ready"),
+                RequestSpec::new(Method::Put, RUN),
+                RequestSpec::get(RUN),
+                RequestSpec::post_empty(&format!("{RUN}/")),
+                RequestSpec::post_empty(STATUS),
+                RequestSpec::new(Method::Put, STATUS),
+                RequestSpec::get(&format!("{STATUS}/")),
+            ];
+            for request in closed {
+                probe(&port, request, 503, Some("writer_archive_not_ready"), epoch)?;
+            }
+            let head = probe(&port, RequestSpec::head(STATUS), 503, None, epoch)?;
+            assert!(head.body.is_empty(), "{head:?}");
+            let view = probe(&port, RequestSpec::get(STATUS), 200, None, epoch)?.json()?;
+            assert_eq!(view["status"]["published"], 0, "{view}");
+            let caps = json!({"max_unarchived_commits": 32, "max_unarchived_bytes": 8 * 1024 * 1024});
+            assert_eq!(view["policy"]["disposable_writer"], caps, "{view}");
+            for path in ["/health", "/metrics", "/v1/admin/serve-status"] {
+                probe(&port, RequestSpec::get(path), 200, None, epoch)?;
+            }
+            // Steps 4 and 5 (fallback): the manual run, then its answer's oracles.
+            let run = probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?.json()?;
+            let served = fixture.show("show-first-head", &files)?;
+            let h_a = served.head.clone().expect("H_A");
+            assert_eq!(served, serving(&c_a, &h_a, &served), "S_A(2,H_A)");
+            assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0), "H_A is epoch 2's head at C0");
+            assert_eq!(run["set_id"].as_str(), Some(h_a.set_id.as_str()), "{run}");
+            let published = a.wait_event(soon(10), "writer_first_head_published", |_| true)?;
+            let confirmed = a.wait_event(soon(10), "writer_archive_baseline_confirmed", |_| true)?;
+            assert!(published.seq < confirmed.seq, "the receipt precedes the confirmation");
+            assert_eq!(confirmed.fields["archived_sequence"].as_u64(), Some(c0), "{}", confirmed.fields);
+            let receipt = fixture.get_blob(fixture.containers().coord(), &first_head_name(&files, epoch))?;
+            let receipt: Value = serde_json::from_slice(&receipt.bytes).expect("the first-head receipt is JSON");
+            let bound = (receipt["epoch"].as_u64(), receipt["attempt_nonce"].as_str(), receipt["head"]["set_id"].as_str(), receipt["head"]["sequence"].as_u64());
+            assert_eq!(bound, (Some(epoch), Some(site.attempt.as_str()), Some(h_a.set_id.as_str()), Some(c0)), "{receipt}");
+            // Step 6: released, the worker takes its own baseline.
+            control.release(&worker, soon(30))?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let rebased = fixture.show("show-worker-baseline", &files)?;
+            let h_a2 = rebased.head.clone().expect("H_A2");
+            assert_eq!(rebased, serving(&c_a, &h_a2, &rebased), "S_A(2,H_A2)");
+            assert!(h_a2.epoch == epoch && h_a2.set_id != h_a.set_id, "{h_a2:?}");
+            // Step 7: open.
+            probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+            probe(&port, RequestSpec::get(&vector(ABSENT)), 404, Some("not_found"), epoch)?;
+            probe(&port, put(NEW), 204, None, epoch)?;
+            probe(&port, RequestSpec::get(&vector(NEW)), 200, None, epoch)?;
+            // Step 8: A stops cleanly; it confirmed its baseline once and was never fenced.
+            let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+            let events = a.events_after_exit()?;
+            assert_eq!(named_count(&events, "writer_archive_baseline_confirmed"), 1);
+            assert_eq!(named_count(&events, "writer_fenced"), 0);
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A and no Q_A");
+            nothing_deleted(fixture, &listed, "A01")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// A02's count cap, at 3 commits and 8 MiB. After the worker's baseline H_A at C0, three PUTs
+    /// fill the cap exactly; the fourth, and `/ready`, answer 503 `writer_unarchived_budget_exceeded`
+    /// without appending a frame, while reads stay open. A whole ownership recheck frees nothing
+    /// and moves no head. Only a receipt frees budget: the manual run's snapshot (decision 12a,
+    /// admitted at an exhausted cap) moves the head to C0+3, and a triggered checkpoint, once its
+    /// receipt is in the status view, to C0+6. A stops cleanly, having confirmed its baseline
+    /// once, and nothing is deleted.
+    fn a02_count_cap_is_exact() {
+        run_case("a02-count", |fixture| {
+            let caps = PolicyOptions { max_unarchived_commits: 3, max_unarchived_bytes: 8 * 1024 * 1024, ..PolicyOptions::default() };
+            let files = fixture.authority_files_with("a02c", &caps)?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, lineage, c0) = (boot.epoch(), boot.lineage().to_owned(), boot.base().sequence);
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("a02c-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            // Rule 13: a baseline from the worker.
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let served = fixture.show("show-baseline", &files)?;
+            let h_a = served.head.clone().expect("H_A");
+            let claimed = AuthorityView { writer_present: true, ..boot.recovering.clone() };
+            let s_a = serving(&claimed, &h_a, &served);
+            assert_eq!(served, s_a, "S_A(2,H_A)");
+            assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0));
+            let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+            let listed = listing(fixture)?;
+            // Step 1: three commits fill the cap exactly.
+            for id in 1..=3 {
+                probe(&port, put(id), 204, None, epoch)?;
+            }
+            // Step 2: a fourth is refused before any frame; reads stay open.
+            probe(&port, RequestSpec::get("/ready"), 503, EXCEEDED, epoch)?;
+            let size = database_size(&port)?;
+            probe(&port, put(4), 503, EXCEEDED, epoch)?;
+            assert_eq!(database_size(&port)?, size, "no frame was appended");
+            probe(&port, RequestSpec::get(&vector(4)), 404, Some("not_found"), epoch)?;
+            for request in [RequestSpec::get(&vector(1)), search(), RequestSpec::get("/v1/database")] {
+                probe(&port, request, 200, None, epoch)?;
+            }
+            // Step 3: a whole recheck after step 2 frees nothing.
+            let cursor = control.journal_cursor();
+            control.monitor_rechecked(cursor, soon(15))?;
+            probe(&port, put(4), 503, EXCEEDED, epoch)?;
+            // Step 4: no receipt, no new head.
+            assert_eq!(fixture.show("show-exhausted", &files)?, s_a, "still S_A(2,H_A)");
+            // Step 5: a snapshot receipt.
+            let run = probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?.json()?;
+            let snapshot = fixture.show("show-snapshot", &files)?;
+            let h_a2 = snapshot.head.clone().expect("H_A2");
+            assert_eq!(snapshot, serving(&claimed, &h_a2, &snapshot), "S_A(2,H_A2)");
+            assert_eq!((h_a2.epoch, h_a2.sequence), (epoch, c0 + 3), "{h_a2:?}");
+            assert_eq!(run["set_id"].as_str(), Some(h_a2.set_id.as_str()), "{run}");
+            probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+            probe(&port, put(4), 204, None, epoch)?;
+            // Step 6: a checkpoint receipt.
+            for id in [5, 6] {
+                probe(&port, put(id), 204, None, epoch)?;
+            }
+            probe(&port, put(7), 503, EXCEEDED, epoch)?;
+            control.archive_trigger(soon(30))?;
+            let view = checkpointed(&port, c0 + 6, epoch)?;
+            assert_eq!(view["status"]["archive"]["baseline_set"].as_str(), Some(h_a2.set_id.as_str()), "{view}");
+            let checkpoint = fixture.show("show-checkpoint", &files)?;
+            let h_a3 = checkpoint.head.clone().expect("the checkpoint's head");
+            assert_eq!(checkpoint, serving(&claimed, &h_a3, &checkpoint), "S_A(2,H_A3)");
+            assert_eq!((h_a3.epoch, h_a3.set_id.as_str(), h_a3.sequence), (epoch, h_a2.set_id.as_str(), c0 + 6), "{h_a3:?}");
+            probe(&port, put(7), 204, None, epoch)?;
+            // A stops cleanly: one baseline confirmation, never fenced.
+            let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+            let events = a.events_after_exit()?;
+            assert_eq!(named_count(&events, "writer_archive_baseline_confirmed"), 1);
+            assert_eq!(named_count(&events, "writer_fenced"), 0);
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A and no Q_A");
+            nothing_deleted(fixture, &listed, "A02 count cap")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// A02 with caps 0 and 0: the worker's baseline confirms, and reads stay open, but no write
+    /// is ever admitted. Every PUT and `/ready` answer 503 `writer_unarchived_budget_exceeded`;
+    /// the manual run is still admitted (decision 12a) and frees nothing, because nothing is
+    /// unarchived. The database file never grows, R_A stays claimed with no Q_A, and nothing is
+    /// deleted.
+    fn a02_zero_caps_admit_no_write() {
+        run_case("a02-zero", |fixture| {
+            let caps = PolicyOptions { max_unarchived_commits: 0, max_unarchived_bytes: 0, ..PolicyOptions::default() };
+            let files = fixture.authority_files_with("a02z", &caps)?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, lineage, c0) = (boot.epoch(), boot.lineage().to_owned(), boot.base().sequence);
+            let mut a = fixture.spawn_writer("writer-a", files.disposable())?;
+            let port = a.wait_listening(soon(30))?;
+            // Rule 13: a baseline from the worker.
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let served = fixture.show("show-baseline", &files)?;
+            let h_a = served.head.clone().expect("H_A");
+            let claimed = AuthorityView { writer_present: true, ..boot.recovering.clone() };
+            assert_eq!(served, serving(&claimed, &h_a, &served), "S_A(2,H_A)");
+            assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0));
+            let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+            let listed = listing(fixture)?;
+            let size = database_size(&port)?;
+            probe(&port, RequestSpec::get(&vector(ABSENT)), 404, Some("not_found"), epoch)?;
+            probe(&port, search(), 200, None, epoch)?;
+            for id in [NEW, NEW + 1] {
+                probe(&port, put(id), 503, EXCEEDED, epoch)?;
+            }
+            probe(&port, RequestSpec::get("/ready"), 503, EXCEEDED, epoch)?;
+            assert_eq!(database_size(&port)?, size, "no frame was appended");
+            probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?;
+            probe(&port, put(NEW), 503, EXCEEDED, epoch)?;
+            probe(&port, RequestSpec::get("/ready"), 503, EXCEEDED, epoch)?;
+            assert_eq!(database_size(&port)?, size, "still no frame");
+            probe(&port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch)?;
+            let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+            assert_eq!(named_count(&a.events_after_exit()?, "writer_fenced"), 0);
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A and no Q_A");
+            nothing_deleted(fixture, &listed, "A02 zero caps")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B04 at `@1`, the pre-bind claim: a claim is not readiness. A, parked after its claim and
+    /// before it binds, is exactly C_A(2) with R_A and no Q_A, and has no listener. The control
+    /// transfers the authority to T(H1). Released, A's start refuses before it binds: its archive
+    /// policy's ownership check (`configure_then_bind`) finds the authority moved, so A fences
+    /// (2, 3), prints the 503 `writer_authority_unavailable` refusal line and exits 1, having
+    /// archived nothing. `show` stays T(H1), and R_A stays claimed with no Q_A, until B, from H1,
+    /// reaches S_B(3,H_B;H1).
+    fn b04_claim_is_not_readiness() {
+        run_case("b04-pre-bind", |fixture| {
+            let files = fixture.authority_files("b04")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("b04-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            let site = control.wait_attempt(&expected, soon(30))?;
+            let parked = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            control.continue_attempt()?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 1: claimed, with no listener; stdout holds only CONTROL_READY.
+            let frames = stdout_frames(&a);
+            assert!(matches!(frames.as_slice(), [ready] if ready.starts_with("CONTROL_READY ")), "{frames:?}");
+            let claimed = fixture.show("show-claimed", &files)?;
+            let c_a = AuthorityView { writer_present: true, revision: claimed.revision.clone(), etag: claimed.etag.clone(), ..boot.recovering.clone() };
+            assert_eq!(claimed, c_a, "C_A(2)");
+            let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+            assert_eq!((&r_a.nonce, &r_a.base_set_id), (&site.attempt, &h1.set_id), "R_A binds A's nonce and H1");
+            // The control transfers the authority: T(H1).
+            let transfer = control.prepare_transfer(&claimed)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&claimed, &transfer, &after), Ok(()));
+            let t_h1 = transferred_to(&claimed, &h1, &after);
+            assert_eq!(after, t_h1, "T(H1)");
+            assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["transfer"], "applied");
+            let listed = listing(fixture)?;
+            // Step 2: released, A refuses its start and never binds. Its ownership monitor starts
+            // only after the bind, so the start's own check is the first to see the transfer.
+            control.release(&parked, soon(30))?;
+            let refused = a.wait_listening(soon(30)).expect_err("A never binds");
+            assert_eq!(refusals::reported(&refused), WRITER_AUTHORITY_UNAVAILABLE.expected(), "{refused}");
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            let fenced: Vec<_> = events.iter().filter(|event| event.event == "writer_fenced").collect();
+            let [fenced] = fenced.as_slice() else { panic!("one writer_fenced: {fenced:?}") };
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            assert!(fenced.seq < refusal_seq(&a), "writer_fenced precedes the refusal line");
+            assert!(!listening(&a), "no listener");
+            // Step 3: A archived nothing.
+            let archived: Vec<&str> = events
+                .iter()
+                .map(|event| event.event.as_str())
+                .filter(|event| matches!(*event, "writer_archive_initial_base_failed" | "writer_first_head_published" | "cloud_backup_failed" | "writer_archive_baseline_confirmed"))
+                .collect();
+            assert!(archived.is_empty(), "{archived:?}");
+            // After A: T(H1) until B claims, and R_A still claimed with no Q_A.
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            successor(fixture, &files, &lineage, &t_h1)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B04")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B04 at `@2`, the post-bind worker: a claim is not readiness after the bind either. A
+    /// listens while its worker is parked before the first head; its monitor and shutdown are
+    /// parked. Before and after the control's transfer to T(H1), data and `/ready` answer 503
+    /// `writer_archive_not_ready`: with the monitor parked A still holds ownership, and its latch
+    /// is closed. Released, the first archive's own ownership check fences A (2, 3) and the
+    /// worker's baseline fails with `writer_authority_unavailable`; every route then answers that
+    /// 503 while the shutdown is parked. Unparked, A exits 1 with no first head. `show` stays
+    /// T(H1), and R_A stays claimed with no Q_A, until B, from H1, reaches S_B(3,H_B;H1).
+    fn b04_post_bind_claim_is_not_readiness() {
+        run_case("b04-post-bind", |fixture| {
+            let files = fixture.authority_files("b04p")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("b04p-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            let site = control.wait_attempt(&expected, soon(30))?;
+            let worker = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::new(2).unwrap())?;
+            control.continue_attempt()?;
+            // Step 1: A listens with its worker parked; park the monitor and the shutdown.
+            let port = a.wait_listening(soon(30))?;
+            control.wait_arrival(&worker, soon(30))?;
+            let claimed = fixture.show("show-claimed", &files)?;
+            let c_a = AuthorityView { writer_present: true, revision: claimed.revision.clone(), etag: claimed.etag.clone(), ..boot.recovering.clone() };
+            assert_eq!(claimed, c_a, "C_A(2)");
+            let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+            assert_eq!((&r_a.nonce, &r_a.base_set_id), (&site.attempt, &h1.set_id), "R_A binds A's nonce and H1");
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            for request in [RequestSpec::get(&vector(ABSENT)), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_archive_not_ready"), epoch)?;
+            }
+            // Step 2: the control transfers the authority: T(H1). A still serves ownership.
+            let transfer = control.prepare_transfer(&claimed)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&claimed, &transfer, &after), Ok(()));
+            let t_h1 = transferred_to(&claimed, &h1, &after);
+            assert_eq!(after, t_h1, "T(H1)");
+            let listed = listing(fixture)?;
+            for request in [RequestSpec::get(&vector(ABSENT)), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_archive_not_ready"), epoch)?;
+            }
+            // Step 3: released, the first archive's own ownership check fences A.
+            control.release(&worker, soon(30))?;
+            let fenced = a.wait_event(soon(30), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            let failed = a.wait_event(soon(30), "writer_archive_initial_base_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the baseline's failure");
+            // Step 4: the fence stops A; its shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            let refused = [RequestSpec::get(&vector(ABSENT)), put(NEW), RequestSpec::get("/ready"), RequestSpec::post_empty(RUN), RequestSpec::get(STATUS)];
+            for request in refused {
+                probe(&port, request, 503, Some("writer_authority_unavailable"), epoch)?;
+            }
+            // Step 5: unparked, A exits 1, having published no first head.
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            assert_eq!(named_count(&events, "writer_fenced"), 1);
+            for name in ["writer_first_head_published", "writer_archive_baseline_confirmed"] {
+                assert_eq!(named_count(&events, name), 0, "{name}");
+            }
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            successor(fixture, &files, &lineage, &t_h1)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B04 post-bind")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn registered_tests_match_the_static_expectation() {
+        let mut expected = EXPECTED_TESTS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
+        assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
+        assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
+    }
+}

@@ -32,6 +32,7 @@ pub(in crate::server) fn resume(
                 checkpoint: history
                     .digest
                     .ok_or(ClosureError::Invalid("checkpoint absent"))?,
+                superseded: history.superseded,
             }))
         }
         Phase::Drained => Ok(Resumed::Drained(finish_drained(
