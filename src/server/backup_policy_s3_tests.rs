@@ -7,6 +7,8 @@ use super::*;
 use crate::CommitRefusal;
 use crate::server::authority::{AuthorityStore, HeadRef, WriterProfile};
 use crate::server::cloud_backup::fake::{Fault, Op};
+use crate::server::cloud_backup::work::AttemptWork;
+use crate::server::cloud_backup::work::fake::{Events, Fake};
 use crate::server::writer_authority::barrier::{self, Barrier, Site};
 use crate::server::writer_fence::admission::{
     Budget,
@@ -155,10 +157,16 @@ pub(super) const INSTALLATION_ID: &str = "0123456789abcdef";
 /// A file-backed runtime whose service is a serving DD-009 disposable
 /// writer with `budget`, claimed on the runtime's target and started as S2
 /// starts one: serve mode writer, and the commit meter installed on the
-/// database before it serves (CR-S3-1 step 3). The archive policy is not
-/// configured yet, and the data latch is closed.
+/// database before it serves (CR-S3-1 step 3). The runtime has the
+/// attempt's work port (the test fake; port-mandatory since CR-S3-7). The
+/// archive policy is not configured yet, and the data latch is closed.
 pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
     setup_disposable_as(budget, 5)
+}
+
+/// The test fake's work port for `identity`, as slice C installs its own.
+pub(super) fn fake_port(identity: &AttemptIdentity) -> Arc<dyn AttemptWork> {
+    Arc::new(Fake::new(identity.clone(), Events::default()))
 }
 
 /// `setup_disposable` for the startup attempt `[nonce; 16]`: tests that arm
@@ -187,6 +195,9 @@ pub(super) fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityS
         writer_id: claim.writer_id.clone(),
         attempt: AttemptNonce::new([nonce; 16]),
     };
+    Arc::get_mut(&mut env.runtime)
+        .expect("the fixture's runtime is not shared yet")
+        .work = Some(fake_port(&identity));
     let fence = WriterFence::disposable(
         AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
         claim,
@@ -1548,6 +1559,11 @@ fn attempt_runtime(
         connector,
     )
     .unwrap()
+    .with_attempt_work(fake_port(
+        &h.writer_fence
+            .attempt()
+            .expect("a disposable writer's fence"),
+    ))
     .with_trigger(trigger);
     assert_eq!(runtime.site, h.writer_fence.barrier_site(), "attempt site");
     runtime.seed_installation(INSTALLATION_ID).unwrap();
@@ -2540,8 +2556,9 @@ fn disposable_successor_baseline_never_continues_old_index() {
             ))
         })
     };
-    let runtime =
-        Runtime::open_attempt_with(dir.path().join("backup-state"), &identity, connector).unwrap();
+    let runtime = Runtime::open_attempt_with(dir.path().join("backup-state"), &identity, connector)
+        .unwrap()
+        .with_attempt_work(fake_port(&identity));
     runtime.seed_installation(INSTALLATION_ID).unwrap();
     let h2 = Handle::new(&successor);
     runtime

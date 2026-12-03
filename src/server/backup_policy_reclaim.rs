@@ -5,9 +5,10 @@
 //! cycle, the port settled it as materialized, and its file's identity was
 //! read when it was copied. Each confirmed snapshot supersedes the recorded
 //! spool, so the record holds at most one: the latest. The superseded spool
-//! is journaled through the port, then checked, and unlinked only after the
-//! fence is rechecked. Any refusal keeps it for the attempt's life. Nothing
-//! here scans a directory, and a runtime without a port records nothing.
+//! is journaled through the port, the fence is rechecked, and the file is
+//! checked immediately before its unlink. Any refusal keeps it for the
+//! attempt's life. Nothing here scans a directory, and a runtime without a
+//! port records nothing.
 use super::*;
 use crate::server::cloud_backup::work::{AttemptWork, Reclamation, Spool, Superseding};
 
@@ -166,9 +167,15 @@ impl Spools {
 
 /// Reclaims `earlier`, superseded by `by`, and logs the outcome:
 /// 1. the port journals the reclamation;
-/// 2. the file must still be the recorded spool;
-/// 3. the fence is rechecked, immediately before
+/// 2. the fence is rechecked;
+/// 3. the file must still be the recorded spool, checked immediately before
 /// 4. the unlink and the directory sync.
+///
+/// No remote I/O sits between the identity check and the unlink (review
+/// 9e5b16c8 F1): a spool renamed aside and replaced while the fence reads
+/// the authority is caught by the check. Only local syscalls separate the
+/// fence from the unlink. A transfer in that window deletes an already
+/// superseded own spool, the accepted residual.
 ///
 /// The first refusal keeps the spool. Nothing is retried.
 fn reclaim(fence: &writer_fence::WriterFence, earlier: &Confirmed, by: &Superseding) {
@@ -186,11 +193,11 @@ fn reclaim(fence: &writer_fence::WriterFence, earlier: &Confirmed, by: &Supersed
             .work
             .reclaim_spool(&reclamation)
             .map_err(|error| ("journal", format!("{error:?}")))?;
-        unchanged(&reclamation.path, settled.bytes, settled.identity)
-            .map_err(|detail| ("identity", detail))?;
         fence
             .archive_authorized()
             .map_err(|error| ("fence", error.code.to_owned()))?;
+        unchanged(&reclamation.path, settled.bytes, settled.identity)
+            .map_err(|detail| ("identity", detail))?;
         unlink(&reclamation.path).map_err(|detail| ("unlink", detail))
     })();
     let (level, event) = match outcome {
