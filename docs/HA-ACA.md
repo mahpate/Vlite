@@ -1286,12 +1286,17 @@ Together with `authority_prefix` it names exactly one authority.
    journal. A headless transfer of a never-routed tenant then ends in the
    same `work`: it is sealed `succeeded`, this operation's custody of the
    guard ends and the reservation is released, so the tenant may be reserved
-   again. Each attempt appends a `tenant_deployment_attempt` audit event.
+   again. Any other transfer stays reserved until its suffix (steps 7-10)
+   seals it `succeeded` with its successor's route receipt; the suffix does
+   not run in production yet (DD-009 slice E, ruling D9). Once it did, a
+   `work` by any attempt finishes the transfer with no claim and no T: it
+   releases this operation's guard, then the reservation. Each attempt
+   appends a `tenant_deployment_attempt` audit event.
    Outcomes:
 
    | Outcome | Exit | Meaning | What to do |
    |---------|------|---------|------------|
-   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, writes are enabled and the operation journal records T. `transfer.ended: true` means the transfer ended (headless, never-routed tenant); otherwise it stays reserved. | The successor writer may claim the new epoch. A transfer that stays reserved waits for the steps after T; do not cancel it (refused). |
+   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, writes are enabled and the operation journal records T. `transfer.ended: true` means the transfer ended (headless, never-routed tenant, or sealed by its suffix); otherwise it stays reserved. | The successor writer may claim the new epoch. A transfer that stays reserved waits for the steps after T; do not cancel it (refused). |
    | `transferred` | 1 | T landed, but this attempt failed after it (enabling writes, recording T in the operation journal, or ending the transfer), or a later attempt was refused (`actuator_fence_unproven`, or `operation_terminal` once the transfer ended). T never runs twice. | Do not cancel. If the message says T "is recorded, but the transfer did not end", run `work` again: it finishes the end with no claim and no T. Otherwise read `status` and escalate. |
    | `blocked` | 1 | T was not dispatched and none can follow: this attempt claimed the transfer and its own check refused, or the operation is sealed cancelled. | Resolve the code. If the transfer is still reserved, cancel it and submit a new one from a fresh report. |
    | `unknown` | 1 | T was dispatched and its outcome is not settled, the transfer's records could not be read, or another attempt claimed the transfer (`actuator_fence_unproven`) and may still send T. T may have landed, or may yet land. | Do not rerun. Read `status`. If the claiming attempt ended before T was dispatched, cancel the transfer (the cancel refuses once T was dispatched) and submit a new one from a fresh report; otherwise escalate. |
@@ -1329,9 +1334,12 @@ Together with `authority_prefix` it names exactly one authority.
 | `lifecycle_cancellation_requested` | 409 | Cancellation was requested, so the transfer takes no new step and binds no target. | Finish the cancel. |
 | `lifecycle_guard_held` | 409 | Another operation holds the target's lifecycle guard, so the transfer cannot bind it. | Wait for that operation to end. |
 | `lifecycle_transfer_write_enabled` | 409 | Writes are already enabled on the target, so no transfer is admitted: T never runs twice. | Read `status`. |
-| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change or seal applies, and no step up to T runs again. The suffix is not available yet (DD-009 slice E), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
+| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change, seal (or replay of the suffix's terminal record) or cancellation applies, and no step up to T runs again. The suffix does not run in production yet (DD-009 slice E, ruling D9), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
+| `suffix_completion_mismatch` | 409 | The transfer suffix's completion is not the one its log committed last under its current owner, or it does not name the route receipt the reservation holds, so the transfer was not sealed. Nothing was written. | Read `status`. The suffix resolves its completion again on its next run; never edit the operation journal; escalate if this repeats. |
+| `operation_cancelled` | 409 | A cancellation was requested after T (it raced the suffix's claim), so the transfer is neither sealed nor cancelled and its reservation stays held: nothing goes back past T (DD-009 ruling D5). Nothing was written. | Read `status`. Do not edit the control state or rerun the cancel; escalate: recovering it forward needs a separate decision. |
 
 Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
+`src/server/tenant_provisioning/suffix_seal.rs`,
 `src/server/failover_lifecycle.rs` and
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
