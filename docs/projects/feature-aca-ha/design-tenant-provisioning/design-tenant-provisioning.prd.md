@@ -3200,7 +3200,11 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - a standalone module with no production source, constructor or caller;
     - 27 fixtures; lib 3452/0/10; 10 of 10 mutants killed.
   - Neither is on HA `8d2c7cd5` yet.
-  - The production ABSENT producer is unassigned. The candidate is the S4 child `bb285b84`, design first.
+  - Production ABSENT assignments (Dec 2 design-B work-package split):
+    - WP-B1: the C1 seed ABSENT approval, which writes `…/no-readers-authorization.json`, and its verifier. Owners: S5 (facade) and S2 (CLI flags).
+    - WP-B2: the K3 v2 authority union. Pool, done: `8e088582`, in batch 31.
+    - WP-B3: the seeded-ABSENT evidence module. Pool, done: `1ea5d332`, in batch 30.
+    - WP-B4: the production adapter and its integration. Owner: S5, with E7.
   - Gates stay NOT PASSED.
   - **Production no-reader K3 closure for seeded disposable-v1 tenants: design B**, a restricted unreachability proof for never-materialized, never-routable tenants with an explicitly ABSENT seed approval. It is valid only while all six conditions hold:
     - **C1 — authentic seed ABSENT genesis:** explicit, versioned approval is bound into the seed intent and receipt to the tenant, lineage and target.
