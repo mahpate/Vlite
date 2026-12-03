@@ -191,12 +191,14 @@ try {
     $base = [ordered]@{ epoch = 1; set_id = '20261202T090000Z-0123456789abcdef'; manifest_sha256 = ('c' * 64)
         index_sha256 = ('d' * 64); sequence = 5; chain_sha256 = ('e' * 64) }
     $show = [ordered]@{ schema = 'vlite.writer-authority/1'; installation_id = 'installation-1'; scope_id = 'scope-1'
-        lineage = '0123456789abcdef'; epoch = 2; revision = ('f' * 32); phase = 'serving'; writer_present = $true
-        base = $base; head = $head; writer_profile = 'disposable-v1' }
+        lineage = '0123456789abcdef'; epoch = 2; revision = ('f' * 32); etag = '"0x8DC0123456789AB"'; phase = 'serving'
+        writer_present = $true; base = $base; head = $head; writer_profile = 'disposable-v1' }
     $showText = ConvertTo-Json -InputObject $show -Depth 10
     $observed = Test-VLiteS8AuthorityShow $showText $identity
     Assert ($observed.writerProfile -ceq 'disposable-v1' -and $observed.epoch -eq 2 -and $observed.phase -ceq 'serving' -and
         $observed.head.sequence -eq 7 -and $observed.base.epoch -eq 1) 'Authority show summary lost the marker, epoch, base or head'
+    # DD-009 S7 bootstrap: `show` prints the ETag it observed, the third part of one expectation.
+    Assert ($observed.etag -ceq '"0x8DC0123456789AB"') 'Authority show summary lost the ETag'
     $recovering = Copy-Doc $show
     $recovering.phase = 'recovering'; $recovering.head = $null; $recovering.writer_present = $false
     Assert ((Test-VLiteS8AuthorityShow (ConvertTo-Json -InputObject $recovering -Depth 10) $identity).phase -ceq 'recovering') 'Recovering authority refused'
@@ -212,6 +214,10 @@ try {
         @({ param($s) $s.schema = 'vlite.writer-authority/2' }, 'schema'),
         @({ param($s) $s.profile_path = '/run/vlite/profile.json' }, 'unknown authority field'),
         @({ param($s) $s.Remove('revision') }, 'missing revision'),
+        @({ param($s) $s.Remove('etag') }, 'missing etag'),
+        @({ param($s) $s.etag = '' }, 'etag'),
+        @({ param($s) $s.etag = "a`nb" }, 'etag'),
+        @({ param($s) $s.etag = 1 }, 'etag'),
         @({ param($s) $s.epoch = 0 }, 'epoch'),
         @({ param($s) $s.epoch = '2' }, 'epoch'),
         @({ param($s) $s.revision = 'f' * 31 }, 'revision'),

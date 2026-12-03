@@ -23,6 +23,7 @@ use crate::Database;
 pub(in crate::server) mod closure;
 pub(in crate::server) mod enrollment;
 mod follower;
+pub(in crate::server) mod no_readers;
 pub(in crate::server) use follower::pin_reason;
 #[allow(unused_imports)] // Named API for sibling handoff producers.
 pub use follower::{EnrollmentHead, EnrollmentTarget};

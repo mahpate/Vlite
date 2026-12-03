@@ -183,6 +183,9 @@ pub(in crate::server) struct ReaderReferenceClosureReceipt {
 pub(in crate::server) struct ResolvedClosure {
     digest: String,
     kind: ClosureKind,
+    route: Route,
+    plan_digest: String,
+    prepared_checkpoint: String,
 }
 
 impl ResolvedClosure {
@@ -192,6 +195,18 @@ impl ResolvedClosure {
 
     pub(in crate::server) fn kind(&self) -> &ClosureKind {
         &self.kind
+    }
+
+    pub(in crate::server) fn route(&self) -> &Route {
+        &self.route
+    }
+
+    pub(in crate::server) fn plan_digest(&self) -> &str {
+        &self.plan_digest
+    }
+
+    pub(in crate::server) fn prepared_checkpoint(&self) -> &str {
+        &self.prepared_checkpoint
     }
 }
 
@@ -303,6 +318,18 @@ pub(in crate::server) fn begin(
 }
 
 impl ParentHeld {
+    pub(in crate::server) fn route(&self) -> &Route {
+        &self.receipt.plan.route
+    }
+
+    pub(in crate::server) fn checkpoint(&self) -> &str {
+        &self.checkpoint
+    }
+
+    pub(in crate::server) fn plan_digest(&self) -> Result<String> {
+        Ok(cloud::sha_hex(&encode(&self.receipt.plan)?))
+    }
+
     /// Route publication is allowed only after `begin` returns this owned state.
     pub(in crate::server) fn finish(
         mut self,
@@ -443,6 +470,11 @@ pub(in crate::server) fn reresolve(
     journal::check_owner(index, expected, owner)?;
     Ok(ResolvedClosure {
         digest: digest.into(),
+        route: receipt.plan.route.clone(),
+        plan_digest: cloud::sha_hex(&encode(&receipt.plan)?),
+        prepared_checkpoint: history
+            .prepared
+            .ok_or(ClosureError::Invalid("prepared checkpoint absent"))?,
         kind: receipt.kind,
     })
 }

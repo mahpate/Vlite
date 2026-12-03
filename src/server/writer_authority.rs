@@ -16,6 +16,10 @@ use super::{
 };
 
 pub(in crate::server) mod barrier;
+/// DD-009 S7 bootstrap: the one trusted prepare-transfer CAS, shared by the
+/// S2d control and `authority prepare-transfer`; never in a release build.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+mod bootstrap;
 /// DD-009 S2c: the disposable writer's startup.
 mod disposable;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
@@ -24,7 +28,35 @@ pub(in crate::server) mod image;
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(in crate::server) mod request_site;
 
-const AUTHORITY_USAGE: &str = "vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]";
+/// DD-009 S7 bootstrap: `prepare-transfer` and its flags exist only in test
+/// and fault-barrier builds, so a release build's usage never names them.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+macro_rules! bootstrap_usage {
+    (verb) => {
+        "|prepare-transfer"
+    };
+    (flags) => {
+        " [prepare-transfer only (test and fault-barrier builds), all required: --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>]"
+    };
+}
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+macro_rules! bootstrap_usage {
+    ($part:ident) => {
+        ""
+    };
+}
+
+const AUTHORITY_USAGE: &str = concat!(
+    "vlite-server authority init|show|seed-publish",
+    bootstrap_usage!(verb),
+    " --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]",
+    bootstrap_usage!(flags),
+);
+
+#[cfg(not(any(test, feature = "ha-fault-barriers")))]
+const AUTHORITY_VERBS: &str = "the verb must be init, show or seed-publish";
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+const AUTHORITY_VERBS: &str = "the verb must be init, show, seed-publish or prepare-transfer";
 
 fn describe(error: AuthorityError) -> String {
     let error = ApiError::from(error);
@@ -87,12 +119,14 @@ fn authority_command_with(
         Some("init") => "init",
         Some("show") => "show",
         Some("seed-publish") => "seed-publish",
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        Some("prepare-transfer") => "prepare-transfer",
         _ => "invalid",
     };
     let result = (|| {
         let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {AUTHORITY_USAGE}");
         if verb == "invalid" {
-            return Err(usage("the verb must be init, show or seed-publish"));
+            return Err(usage(AUTHORITY_VERBS));
         }
         let mut allowed = vec!["--target-file", "--shared-key-file"];
         match verb {
@@ -110,11 +144,17 @@ fn authority_command_with(
                 "--seed-id",
                 "--dimensions",
             ]),
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            "prepare-transfer" => allowed.extend(bootstrap::FLAGS),
             _ => {}
         }
         let mut values = flags(&args[1..], &allowed, AUTHORITY_USAGE)?;
         if verb == "seed-publish" {
             return seed_publish(values, connect);
+        }
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if verb == "prepare-transfer" {
+            return bootstrap::command(values, connect);
         }
         let profile = match values.remove("--writer-profile") {
             None => None,
@@ -148,7 +188,11 @@ fn authority_command_with(
             None => store.read(),
         }
         .map_err(describe)?;
-        Ok(summary(&observed.record))
+        // DD-009 S7 bootstrap: the ETag as observed, so one `show` gives
+        // `prepare-transfer` its whole expectation.
+        let mut printed = summary(&observed.record);
+        printed["etag"] = json!(observed.etag);
+        Ok(printed)
     })();
     let outcome = match &result {
         Ok(_) => "ok",
@@ -851,7 +895,10 @@ mod tests {
     use super::*;
     use crate::server::{
         authority::{Record, WriterProfile},
-        cloud_backup::fake::{Fault, Memory, Op},
+        cloud_backup::{
+            Blob, Cond, ObjectStore, StoreError,
+            fake::{Fault, Memory, Op},
+        },
         cloud_recovery::tests::{Env, checkpoint_ha, setup_ha, setup_ha_profiled},
     };
     use std::sync::Arc;
@@ -945,6 +992,8 @@ mod tests {
     /// creation (`legacy`, the default, writes none), and `init` and `show`
     /// print `writer_profile` only for a marked record, so legacy output and
     /// record bytes are unchanged. A refused value never reaches the store.
+    /// DD-009 S7 bootstrap: both also print the record's ETag as observed,
+    /// which is not part of the record's bytes.
     #[test]
     fn authority_init_writes_the_requested_profile_and_show_names_it() {
         let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
@@ -973,6 +1022,7 @@ mod tests {
         let legacy = [
             "base",
             "epoch",
+            "etag",
             "head",
             "installation_id",
             "lineage",
@@ -988,7 +1038,15 @@ mod tests {
             assert_eq!(keys(&created), legacy, "{profile:?}");
             let raw = String::from_utf8(memory.raw(KEY).unwrap()).unwrap();
             assert!(!raw.contains("writer_profile"), "{raw}");
-            assert_eq!(keys(&run(&memory, &show).unwrap()), legacy, "{profile:?}");
+            assert!(!raw.contains("etag"), "{raw}");
+            let etag = AuthorityStore::new(memory.clone(), "test/".into())
+                .read()
+                .unwrap()
+                .etag;
+            assert_eq!(created["etag"], etag, "{profile:?}");
+            let shown = run(&memory, &show).unwrap();
+            assert_eq!(keys(&shown), legacy, "{profile:?}");
+            assert_eq!(shown["etag"], etag, "{profile:?}");
         }
         let memory = Arc::new(Memory::default());
         let created = run(
@@ -1407,6 +1465,422 @@ mod tests {
         let restored = crate::Database::open(&database).unwrap();
         assert!(restored.is_empty());
         assert_eq!(restored.dimensions(), 3);
+    }
+
+    /// Counts the authority record's writes over a fake store.
+    struct Puts {
+        memory: Arc<Memory>,
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ObjectStore for Puts {
+        fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
+            self.memory.get(name, max)
+        }
+
+        fn download(
+            &self,
+            name: &str,
+            out: &mut dyn std::io::Write,
+            max: u64,
+        ) -> Result<u64, StoreError> {
+            self.memory.download(name, out, max)
+        }
+
+        fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+            if name.ends_with("authority.json") {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.memory.put(name, bytes, cond)
+        }
+
+        fn put_file(&self, name: &str, path: &Path, cond: Cond<'_>) -> Result<String, StoreError> {
+            self.put(name, &std::fs::read(path).unwrap(), cond)
+        }
+
+        fn delete(&self, name: &str) -> Result<(), StoreError> {
+            self.memory.delete(name)
+        }
+
+        fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            self.memory.list(prefix)
+        }
+    }
+
+    impl Seeding {
+        /// `authority show` of this fake target.
+        fn show(&self) -> Value {
+            self.run(&[
+                "show".into(),
+                "--target-file".into(),
+                self.path("target.json"),
+            ])
+            .unwrap()
+        }
+
+        /// The (epoch, revision, ETag) one `show` prints.
+        fn expected(shown: &Value) -> (String, String, String) {
+            (
+                shown["epoch"].to_string(),
+                shown["revision"].as_str().unwrap().to_owned(),
+                shown["etag"].as_str().unwrap().to_owned(),
+            )
+        }
+
+        /// `authority prepare-transfer` with `expected` (epoch, revision,
+        /// ETag) against this fake target, and how many times it wrote the
+        /// authority record.
+        fn prepare_transfer(
+            &self,
+            (epoch, revision, etag): (&str, &str, &str),
+        ) -> (Result<Value, String>, usize) {
+            let puts = Arc::new(Puts {
+                memory: self.meta.clone(),
+                count: Default::default(),
+            });
+            let target = self.path("target.json");
+            let args = [
+                "prepare-transfer",
+                "--target-file",
+                &target,
+                "--expected-epoch",
+                epoch,
+                "--expected-revision",
+                revision,
+                "--expected-etag",
+                etag,
+            ];
+            let result = authority_command_with(&os(&args), |target, key| {
+                assert_eq!(target, self.dir.path().join("target.json"));
+                assert!(key.is_none());
+                let mut authority = connected(&self.meta, &self.data);
+                authority.store = AuthorityStore::new(puts.clone(), "test/".into());
+                Ok(authority)
+            });
+            (result, puts.count.load(std::sync::atomic::Ordering::SeqCst))
+        }
+    }
+
+    /// DD-009 S7 bootstrap (coordinator ruling): `authority prepare-transfer`
+    /// takes the epoch, revision and ETag of one `authority show` and makes
+    /// exactly one transfer CAS: E+1, `Recovering`, the head frozen as the
+    /// base, no writer. It prints the CAS's result and its readback, equal,
+    /// which the next `show` prints too. The same expectation again is
+    /// stale: refused before any write.
+    #[test]
+    fn authority_prepare_transfer_is_one_cas_from_one_show() {
+        let seeding = Seeding::new();
+        let printed = seeding.run(&seeding.args()).unwrap();
+        let shown = seeding.show();
+        assert_eq!(shown["etag"], seeding.authority().read().unwrap().etag);
+        let (epoch, revision, etag) = Seeding::expected(&shown);
+        let expected = (epoch.as_str(), revision.as_str(), etag.as_str());
+        let (result, puts) = seeding.prepare_transfer(expected);
+        let result = result.unwrap();
+        assert_eq!(puts, 1);
+        assert_eq!(result["cas"], result["readback"]);
+        let record = &result["readback"]["record"];
+        assert_eq!(record["epoch"], 2);
+        assert_eq!(record["phase"], "recovering");
+        assert_eq!(record["base"], printed["head"]);
+        for absent in ["head", "writer_id", "claimed_unix_ms"] {
+            assert_eq!(record[absent], Value::Null, "{absent}");
+        }
+        assert_eq!(record["writer_profile"], "disposable-v1");
+        let after = seeding.authority().read().unwrap();
+        assert_eq!(
+            result["readback"],
+            json!({"record": after.record, "etag": after.etag})
+        );
+        let again = seeding.show();
+        assert_eq!(again["epoch"], 2);
+        assert_eq!(again["phase"], "recovering");
+        assert_eq!(again["etag"], result["readback"]["etag"]);
+        let (stale, puts) = seeding.prepare_transfer(expected);
+        let error = stale.unwrap_err();
+        assert!(error.starts_with("authority_mismatch: "), "{error}");
+        assert_eq!(puts, 0);
+        assert_eq!(seeding.authority().read().unwrap(), after);
+    }
+
+    /// The shared CAS (DD-009 S7 bootstrap) the S2d control also runs: what
+    /// its caller does not admit is refused before any write, like a stale
+    /// expectation, and the steps the control journals arrive in order (the
+    /// observation, the CAS, its readback), with nothing after a refusal.
+    #[test]
+    fn the_shared_transfer_cas_refuses_what_its_caller_does_not_admit_and_reports_each_step() {
+        use super::bootstrap::{Expected, Refused, Step, prepare_transfer_once};
+        use std::sync::atomic::Ordering::SeqCst;
+        let seeding = Seeding::new();
+        seeding.run(&seeding.args()).unwrap();
+        let observed = seeding.authority().read().unwrap();
+        let puts = Arc::new(Puts {
+            memory: seeding.meta.clone(),
+            count: Default::default(),
+        });
+        let store = AuthorityStore::new(puts.clone(), "test/".into());
+        let expected = Expected {
+            epoch: observed.record.epoch,
+            revision: &observed.record.revision,
+            etag: &observed.etag,
+        };
+        let name = |step: Step<'_>| match step {
+            Step::Observed(_) => "observed",
+            Step::Cas(_) => "cas",
+            Step::Readback(_) => "readback",
+        };
+        let mut steps = Vec::new();
+        let refused = prepare_transfer_once(
+            &store,
+            &expected,
+            |seen| {
+                assert_eq!(*seen, observed);
+                false
+            },
+            |step| steps.push(name(step)),
+        );
+        assert!(
+            matches!(&refused, Err(Refused::Mismatch(seen)) if *seen == observed),
+            "{refused:?}"
+        );
+        assert_eq!(steps, ["observed"]);
+        assert_eq!(puts.count.load(SeqCst), 0);
+        steps.clear();
+        let (cas, readback) =
+            prepare_transfer_once(&store, &expected, |_| true, |step| steps.push(name(step)))
+                .unwrap();
+        assert_eq!(cas, readback);
+        assert_eq!(cas.record.epoch, 2);
+        assert_eq!(steps, ["observed", "cas", "readback"]);
+        assert_eq!(puts.count.load(SeqCst), 1);
+    }
+
+    /// A stale expectation, in its epoch, its revision or only its ETag, is
+    /// `authority_mismatch` (the S2d control's code) before any write. Only
+    /// this comparison refuses a stale ETag: the CAS itself is conditioned on
+    /// the ETag it reads.
+    #[test]
+    fn authority_prepare_transfer_refuses_a_stale_expectation_before_any_write() {
+        let seeding = Seeding::new();
+        seeding.run(&seeding.args()).unwrap();
+        let (epoch, revision, etag) = Seeding::expected(&seeding.show());
+        let observed = seeding.authority().read().unwrap();
+        let other = "f".repeat(32);
+        assert_ne!(other, revision);
+        for (case, expected) in [
+            ("epoch", ("2", revision.as_str(), etag.as_str())),
+            ("revision", (epoch.as_str(), other.as_str(), etag.as_str())),
+            ("etag", (epoch.as_str(), revision.as_str(), "\"0x0\"")),
+        ] {
+            let (result, puts) = seeding.prepare_transfer(expected);
+            let error = result.unwrap_err();
+            assert!(error.starts_with("authority_mismatch: "), "{case}: {error}");
+            assert_eq!(puts, 0, "{case}");
+            assert_eq!(seeding.authority().read().unwrap(), observed, "{case}");
+        }
+    }
+
+    /// An unknown outcome is `transfer_unresolved` and is never retried: the
+    /// CAS's answer lost and every read after it refused, or the CAS
+    /// confirmed and its readback refused. Either way exactly one write was
+    /// sent, and it applied.
+    #[test]
+    fn authority_prepare_transfer_reports_an_unknown_outcome_without_retrying() {
+        for answer_lost in [true, false] {
+            let seeding = Seeding::new();
+            seeding.run(&seeding.args()).unwrap();
+            let (epoch, revision, etag) = Seeding::expected(&seeding.show());
+            if answer_lost {
+                seeding.meta.fault(Op::Put, KEY, Fault::After, 0, 1);
+            }
+            // The observation is read; every read after the CAS is refused.
+            let refused_reads = if answer_lost { 2 } else { 1 };
+            seeding
+                .meta
+                .fault(Op::Get, KEY, Fault::Refuse, 1, refused_reads);
+            let (result, puts) = seeding.prepare_transfer((&epoch, &revision, &etag));
+            let error = result.unwrap_err();
+            assert!(
+                error.starts_with("transfer_unresolved: "),
+                "{answer_lost}: {error}"
+            );
+            assert!(error.contains("never retried"), "{error}");
+            assert_eq!(puts, 1, "{answer_lost}");
+            let after = seeding.authority().read().unwrap().record;
+            assert_eq!((after.epoch, after.phase), (2, Phase::Recovering));
+        }
+    }
+
+    /// A CAS lost to a rival is `authority_cas`, a refusal, not an unknown
+    /// outcome; a record changed between the CAS and its readback is
+    /// `readback_changed`. Neither is retried.
+    #[test]
+    fn authority_prepare_transfer_reports_a_lost_cas_and_a_changed_readback_once() {
+        for changed in [false, true] {
+            let seeding = Seeding::new();
+            seeding.run(&seeding.args()).unwrap();
+            let (epoch, revision, etag) = Seeding::expected(&seeding.show());
+            let rival = seeding.authority();
+            let advance = move || {
+                let current = rival.read().unwrap();
+                rival
+                    .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                    .unwrap();
+            };
+            if changed {
+                // After the observation (0) and the CAS (1), before the readback.
+                seeding.meta.hook_nth(2, advance);
+            } else {
+                seeding.meta.hook(Op::Put, KEY, advance);
+            }
+            let (result, puts) = seeding.prepare_transfer((&epoch, &revision, &etag));
+            let error = result.unwrap_err();
+            let code = if changed {
+                "readback_changed: "
+            } else {
+                "authority_cas: Lost; "
+            };
+            assert!(error.starts_with(code), "{error}");
+            assert_eq!(puts, 1, "{changed}");
+            let epoch = seeding.authority().read().unwrap().record.epoch;
+            assert_eq!(epoch, if changed { 3 } else { 2 });
+        }
+    }
+
+    /// `authority prepare-transfer`'s arguments are checked before the target
+    /// is read: each of its four required flags; an epoch that is not a
+    /// positive decimal integer; a revision that is not 32 lowercase hex; an
+    /// ETag that is empty, longer than 256 characters or holds a control
+    /// character; another verb's option; a repeated flag.
+    #[test]
+    fn authority_prepare_transfer_refuses_its_arguments_before_the_store() {
+        let complete: Vec<String> = [
+            "prepare-transfer",
+            "--target-file",
+            "target.json",
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            "0123456789abcdef0123456789abcdef",
+            "--expected-etag",
+            "\"0x1\"",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let run = |args: &[String]| {
+            authority_command_with(&os(args), |_, _| -> Result<WriterAuthority, String> {
+                Err("reached the store".into())
+            })
+        };
+        let refused = |args: &[String], says: &str| {
+            let error = run(args).unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments: ") && error.contains(says),
+                "{args:?}: {error}"
+            );
+        };
+        let with = |flag: &str, value: &str| {
+            let mut args = complete.clone();
+            let at = args.iter().position(|arg| arg == flag).unwrap();
+            args[at + 1] = value.to_owned();
+            args
+        };
+        assert_eq!(run(&complete).unwrap_err(), "reached the store");
+        for at in [1, 3, 5, 7] {
+            let mut args = complete.clone();
+            let flag = args.remove(at);
+            args.remove(at);
+            refused(&args, &format!("{flag} is required"));
+        }
+        for epoch in [
+            "0",
+            "-1",
+            "+1",
+            "1.0",
+            "",
+            " 1",
+            "x",
+            "18446744073709551616",
+        ] {
+            refused(
+                &with("--expected-epoch", epoch),
+                "--expected-epoch must be a positive decimal integer",
+            );
+        }
+        for revision in [
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "g123456789abcdef0123456789abcdef",
+            "",
+        ] {
+            refused(
+                &with("--expected-revision", revision),
+                "--expected-revision must be 32 lowercase hexadecimal characters",
+            );
+        }
+        let long = "e".repeat(257);
+        for etag in ["", long.as_str(), "\"0x1\"\n", "\"0x\t1\""] {
+            refused(
+                &with("--expected-etag", etag),
+                "--expected-etag must be 1 to 256 characters without controls",
+            );
+        }
+        assert_eq!(
+            run(&with("--expected-etag", &long[1..])).unwrap_err(),
+            "reached the store"
+        );
+        let extra = |more: &[&str]| {
+            let mut args = complete.clone();
+            args.extend(more.iter().map(|arg| (*arg).to_owned()));
+            args
+        };
+        refused(
+            &extra(&["--lineage", "0123456789abcdef"]),
+            "is not an option of this command",
+        );
+        refused(
+            &extra(&["--expected-epoch", "1"]),
+            "is given more than once",
+        );
+        refused(
+            &extra(&["--expected-etag"]),
+            "--expected-etag needs a value",
+        );
+    }
+
+    /// The S7 R02 bootstrap in memory, through the commands: a seed
+    /// publication, one `show`, `prepare-transfer` from it, then a
+    /// disposable-v1 start at E=2 restores the seed and claims once.
+    #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
+    #[test]
+    fn a_seed_published_and_transferred_by_the_commands_is_restored_and_claimed() {
+        let seeding = Seeding::new();
+        let printed = seeding.run(&seeding.args()).unwrap();
+        let (epoch, revision, etag) = Seeding::expected(&seeding.show());
+        seeding
+            .prepare_transfer((&epoch, &revision, &etag))
+            .0
+            .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("writer-images");
+        image::inject_free_bytes(&root, Some(u64::MAX));
+        let mut authority = connected(&seeding.meta, &seeding.data);
+        authority
+            .validate_archive_policy(&seeding.dir.path().join("policy.json"))
+            .unwrap();
+        let report = authority.prepare_image(&root).unwrap();
+        assert_eq!(report["set_id"], printed["head"]["set_id"]);
+        let (database, _) = authority.image_paths().unwrap();
+        let service = enroll(&database, authority).unwrap();
+        assert_eq!(service.writer_fence.epoch(), Some(2));
+        // Claimed: the phase stays `recovering` until the first head.
+        let shown = seeding.show();
+        assert_eq!(shown["epoch"], 2);
+        assert_eq!(shown["phase"], "recovering");
+        assert_eq!(shown["writer_present"], true);
+        assert_eq!(shown["base"], printed["head"]);
+        assert_eq!(shown["head"], Value::Null);
     }
 
     /// CR-S5-S2a: a legacy writer refuses a record marked `disposable-v1`
