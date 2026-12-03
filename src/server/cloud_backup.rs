@@ -32,6 +32,7 @@
 //! whose authority record names a writer profile, or that holds any object
 //! under `{p}writer-attempts/`, before it reads the catalog or changes
 //! anything. Every destructive step takes the resulting [`Janitor`].
+use super::writer_authority::image::{LocalWrites, note_local_write};
 use super::*;
 use crate::maintenance;
 use serde::{Serialize, de::DeserializeOwned};
@@ -44,6 +45,9 @@ pub(super) mod azure;
 /// `StorageFull`, in test and fault-barrier builds only.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(super) mod inject;
+/// DD-009 S6 slice B2: a disposable writer's archive work, accounted to its
+/// startup attempt through slice C's port.
+pub(super) mod work;
 
 pub(super) const RECORD_SCHEMA: &str = "vlite.cloud-backup-record/1";
 pub(super) const MANIFEST_SCHEMA: &str = "vlite.cloud-backup-manifest/1";
@@ -1182,6 +1186,9 @@ pub(super) struct Sets {
     data: Arc<dyn ObjectStore>,
     shared: bool,
     prefix: String,
+    /// DD-009 S6 slice B2: the attempt whose HA uploads this `Sets`
+    /// registers ([`Sets::with_attempt_work`]); `None` registers nothing.
+    work: Option<Arc<dyn work::AttemptWork>>,
 }
 
 impl Sets {
@@ -1196,6 +1203,7 @@ impl Sets {
             data,
             shared,
             prefix,
+            work: None,
         }
     }
 
@@ -1341,6 +1349,9 @@ impl Sets {
 
     /// Prepares an immutable HA baseline and a Published record. Only the CAS
     /// against the original authority observation commits it to HA history.
+    /// A `Sets` with an attempt's port registers the baseline's uploads
+    /// before its first write and settles them after it ends, whatever its
+    /// outcome (DD-009 S6 slice B2).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn publish_ha(
         &self,
@@ -1350,6 +1361,33 @@ impl Sets {
         uploads: &[Upload],
         now: u64,
         authorize: Authorize<'_>,
+    ) -> Result<super::authority::Observed, HaPublicationError> {
+        let mut step = work::Step::new(self.work.clone());
+        let published = self.publish_ha_step(
+            authority, claim, manifest, uploads, now, authorize, &mut step,
+        );
+        step.settle(match &published {
+            Ok(_) => work::Ended::Advanced,
+            Err(HaPublicationError::Authority(error))
+                if matches!(**error, super::authority::AuthorityError::Unresolved) =>
+            {
+                work::Ended::Unresolved
+            }
+            Err(_) => work::Ended::Failed,
+        });
+        published
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_ha_step(
+        &self,
+        authority: &super::authority::AuthorityStore,
+        claim: &super::authority::Claim,
+        manifest: &HaManifest,
+        uploads: &[Upload],
+        now: u64,
+        authorize: Authorize<'_>,
+        step: &mut work::Step,
     ) -> Result<super::authority::Observed, HaPublicationError> {
         use super::authority::{AuthorityError, HeadRef};
 
@@ -1388,11 +1426,33 @@ impl Sets {
             verified_unix_ms: None,
             delete_reason: None,
         };
+        // DD-009 S6 slice B2: every data-store object this step can create,
+        // registered before its first write.
+        step.register(|| work::UploadBatch {
+            set_id: id.clone(),
+            kind: work::UploadKind::Baseline,
+            objects: uploads
+                .iter()
+                .map(|upload| work::UploadEntry {
+                    name: self.object_key(id, &upload.sha256),
+                    role: upload.role,
+                    sha256: upload.sha256.clone(),
+                    bytes: upload.bytes,
+                })
+                .chain(std::iter::once(work::UploadEntry {
+                    name: self.manifest_key(id),
+                    role: work::ROLE_MANIFEST,
+                    sha256: manifest_sha256.clone(),
+                    bytes: manifest_bytes.len() as u64,
+                }))
+                .collect(),
+        })?;
         authorize()?;
         let etag = create_verified(&*self.meta, &self.record_key(id), &encode(&staging)?)?;
         for upload in uploads {
             authorize()?;
             self.upload(id, upload)?;
+            step.confirm(self.object_key(id, &upload.sha256));
         }
         // DD-009 D-S8-1: the payload is uploaded and nothing is published.
         #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -1405,6 +1465,7 @@ impl Sets {
         if self.data.get(&key, META_MAX).map_err(ApiError::from)?.bytes != manifest_bytes {
             return Err(corrupt("the HA manifest readback does not match the capture").into());
         }
+        step.confirm(key);
         let pending = Pending {
             set_id: id.clone(),
             manifest_sha256: manifest_sha256.clone(),
@@ -1412,7 +1473,13 @@ impl Sets {
         };
         let published = match self.finish(&pending, Some((staging, etag)), now, authorize)? {
             Publication::Published(record) => record,
-            Publication::Pending(_) => return Err(AuthorityError::Unresolved.into()),
+            // The same answer as an unresolved head CAS, but this
+            // publication never tried its CAS: only that CAS answers
+            // `Authority(Unresolved)`, which leaves a DD-009 writer's
+            // archived position unknown (S3 (e)).
+            Publication::Pending(_) => {
+                return Err(ApiError::from(AuthorityError::Unresolved).into());
+            }
         };
         let key = self.record_key(id);
         let readback = self.meta.get(&key, META_MAX).map_err(ApiError::from)?;
@@ -1427,19 +1494,17 @@ impl Sets {
             super::writer_authority::barrier::Barrier::BeforeHeadCas,
         );
         // Never retry with a newer observation, even for this same writer.
+        let head = HeadRef {
+            epoch: claim.epoch,
+            set_id: id.clone(),
+            manifest_sha256,
+            index_sha256: None,
+            sequence: inner.database.commits,
+            chain_sha256: database.sha256.clone(),
+        };
+        step.head_cas(&head);
         authority
-            .advance_head(
-                claim,
-                &observed,
-                HeadRef {
-                    epoch: claim.epoch,
-                    set_id: id.clone(),
-                    manifest_sha256,
-                    index_sha256: None,
-                    sequence: inner.database.commits,
-                    chain_sha256: database.sha256.clone(),
-                },
-            )
+            .advance_head(claim, &observed, head)
             .map_err(Into::into)
     }
 
@@ -2014,6 +2079,19 @@ impl Sets {
         dir: &FilePath,
         capacity_bytes: u64,
     ) -> Result<Fetched, ApiError> {
+        self.fetch_in(id, pin_id, dir, capacity_bytes, work::Space::Legacy)
+    }
+
+    /// The one download body: [`Sets::fetch_with`], and a permitted
+    /// restore's download with its strict space check (S6 slice B2).
+    fn fetch_in(
+        &self,
+        id: &str,
+        pin_id: &str,
+        dir: &FilePath,
+        capacity_bytes: u64,
+        space: work::Space<'_>,
+    ) -> Result<Fetched, ApiError> {
         let key = self.record_key(id);
         let blob = match self.meta.get(&key, META_MAX) {
             Err(StoreError::NotFound) => {
@@ -2067,27 +2145,35 @@ impl Sets {
                 "the backup set's database is larger than this reader's capacity ceiling",
             ));
         }
-        check_restore_space(
-            free_bytes(dir),
-            restore_space_needed(db.bytes, bundle_entry.bytes),
-        )?;
+        space.before_download(&record, db, bundle_entry, dir)?;
 
         let database = dir.join("database.vlite");
-        let file = create_private_file(&database).map_err(internal)?;
+        let file = create_private_file(&database)
+            .inspect_err(note_local_write)
+            .map_err(internal)?;
         let mut writer = Hashing::new(BufWriter::new(file));
         let key = self.object_key(id, &db.sha256);
+        // Review F5: each local write of the download reports its failure,
+        // still typed, to a watching restore.
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         let downloaded = self.data.download(
             &key,
-            &mut inject::DownloadWriter::new(&mut writer, dir),
+            &mut LocalWrites(&mut inject::DownloadWriter::new(&mut writer, dir)),
             db.bytes,
         );
         #[cfg(not(any(test, feature = "ha-fault-barriers")))]
-        let downloaded = self.data.download(&key, &mut writer, db.bytes);
+        let downloaded = self
+            .data
+            .download(&key, &mut LocalWrites(&mut writer), db.bytes);
         downloaded.map_err(missing)?;
         let (buffered, sha, bytes) = writer.finish();
-        let file = buffered.into_inner().map_err(internal)?;
-        file.sync_all().map_err(internal)?;
+        let file = buffered
+            .into_inner()
+            .inspect_err(|error| note_local_write(error.error()))
+            .map_err(internal)?;
+        file.sync_all()
+            .inspect_err(note_local_write)
+            .map_err(internal)?;
         drop(file);
         if bytes != db.bytes || sha != db.sha256 {
             return Err(corrupt("the database object does not match its hash"));

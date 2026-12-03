@@ -380,6 +380,17 @@ pub(super) struct Journal {
     /// Set by the sealing CAS once no step is uncertain; no further action
     /// may be recorded (so none can be dispatched) after it.
     pub(super) closed: bool,
+    /// DD-009 slice E (decision 23(e), ruling D1): the transfer suffix's
+    /// state (`suffix_journal::SuffixState`). The suffix's own claim sets it
+    /// and nothing clears it: from then on the operation is owned in
+    /// suffix-only mode, so the generic claim, every generic journal
+    /// mutation (fenced or by attempt), [`Operations::holds`] and the
+    /// generic seal refuse it (`operation_suffix_only`), and only the
+    /// suffix's own methods change it. Absent on every other journal, whose
+    /// bytes it leaves unchanged. A binary that predates it refuses a
+    /// journal that has it (an unknown field), which fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) suffix: Option<suffix_journal::SuffixState>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -506,6 +517,17 @@ pub(super) enum TerminalOutcome {
     /// EPIC-004 ITEM-011: a `retire` operation removed the route and
     /// stopped the tenant's apps. Data is always retained.
     Retired,
+    /// DD-009 decision 28: a headless transfer (T moved a record with no
+    /// head) of a never-routed tenant ended once T landed.
+    /// `transfer_receipt` is the SHA-256 of the exact sealed
+    /// `TransferPrepared` bytes of its phase two, read fresh when the
+    /// outcome is sealed and read again when the slot is released. Older
+    /// binaries refuse this record (an unknown variant), which fails
+    /// closed: every control-state reader must be upgraded before any
+    /// managed lifecycle record exists.
+    Transferred {
+        transfer_receipt: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,8 +674,12 @@ fn current(journal: &Journal, mark: u64, epoch: Option<u64>) -> Result<(), ApiEr
 
 /// The journal is owned by `attempt` and, for a fenced caller, still at
 /// its fence generation `epoch`. A superseded generation is refused first,
-/// whoever owns the journal now.
+/// whoever owns the journal now. An operation its transfer suffix owns is
+/// owned by no generic caller (`operation_suffix_only`, ruling D1).
 fn owned(journal: &Journal, attempt: &str, epoch: Option<u64>) -> Result<(), ApiError> {
+    if journal.suffix.is_some() {
+        return Err(suffix_only());
+    }
     if epoch.is_some_and(|epoch| epoch != journal.fence) {
         return Err(fence_stale());
     }
@@ -661,6 +687,16 @@ fn owned(journal: &Journal, attempt: &str, epoch: Option<u64>) -> Result<(), Api
         return Err(not_owner());
     }
     Ok(())
+}
+
+/// DD-009 slice E (ruling D1): a generic claim, journal change or seal of
+/// an operation its transfer suffix owns. Only the suffix's own methods
+/// act on it.
+fn suffix_only() -> ApiError {
+    conflict(
+        "operation_suffix_only",
+        "the operation is owned by its transfer suffix (T landed), and only the suffix's own steps may claim, change or seal it",
+    )
 }
 
 fn step_conflict() -> ApiError {
@@ -1068,6 +1104,7 @@ impl Operations {
                     fence: 0,
                     steps: Vec::new(),
                     closed: false,
+                    suffix: None,
                 },
                 None,
             ),
@@ -1175,7 +1212,10 @@ impl Operations {
     /// owner's later journal mutations whatever its identity or token. The
     /// fence high-water mark is raised after the journal write (review R1);
     /// if that fails the claim reports an error and a retry by the same
-    /// attempt raises it without changing the journal.
+    /// attempt raises it without changing the journal. An operation its
+    /// transfer suffix owns is never claimed here, by its owner or with a
+    /// proof (`operation_suffix_only`, ruling D1): only the suffix's own
+    /// claim takes it over.
     pub(super) fn claim(
         &self,
         operation_id: &str,
@@ -1191,6 +1231,7 @@ impl Operations {
         };
         let held =
             self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
+                _ if journal.suffix.is_some() => Err(suffix_only()),
                 Some(owner) if owner == attempt => Ok((None, fence(journal.claim_epoch(attempt)))),
                 Some(owner)
                     if prior.is_none_or(|proof| {
@@ -1483,6 +1524,21 @@ impl Operations {
                 {
                     TerminalOutcome::Retired
                 }
+                // DD-009 decision 28: a headless transfer (T moved a record
+                // with no head) of an unrouted tenant ends once T landed,
+                // read from its phase two now (`transfer::landed`). A
+                // routed tenant's transfer, or one with a head, keeps its
+                // slot for the suffix (slice E, decision 23(f)).
+                None if *kind == Kind::Transfer
+                    && snapshot.record_for(&intent.tenant_id).is_none() =>
+                {
+                    match transfer::landed(self, intent)? {
+                        Some(landed) if landed.headless() => TerminalOutcome::Transferred {
+                            transfer_receipt: landed.receipt().to_owned(),
+                        },
+                        _ => return Err(not_terminal()),
+                    }
+                }
                 None => return Err(not_terminal()),
             },
             // EPIC-005: withdrawn before it ever reserved; it never acted.
@@ -1499,8 +1555,13 @@ impl Operations {
             transfer::check_cancellable(self, intent)?;
         }
         // Close the journal by CAS so no action can be recorded (and so
-        // dispatched) between this check and the terminal write.
+        // dispatched) between this check and the terminal write. A journal
+        // its transfer suffix owns is sealed by the suffix alone (ruling
+        // D1; slice E's transfer seal): this generic seal refuses it.
         self.update_journal(&intent.operation_id, |journal| {
+            if journal.suffix.is_some() {
+                return Err(suffix_only());
+            }
             if journal
                 .steps
                 .iter()
@@ -1543,6 +1604,9 @@ impl Operations {
 
     /// Seals the terminal record, then releases the lifecycle slot. A
     /// withdrawn operation (EPIC-005) holds none: the slot stays as it is.
+    /// DD-009 decision 28: a `Transferred` release reads T again on every
+    /// compare-and-swap attempt ([`transfer::landed`]), never from the
+    /// seal, and the slot must match it (`release_lifecycle`).
     pub(super) fn release(
         &self,
         objects: &Objects,
@@ -1563,7 +1627,13 @@ impl Operations {
             objects,
             now,
             |snapshot| released(snapshot, &sealed),
-            |current| current.release_lifecycle(&sealed, now),
+            |current| {
+                let landed = match sealed.outcome() {
+                    TerminalOutcome::Transferred { .. } => transfer::landed(self, intent)?,
+                    _ => None,
+                };
+                current.release_lifecycle(&sealed, landed.as_ref(), now)
+            },
         )?;
         Ok(sealed)
     }
@@ -2835,6 +2905,12 @@ pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+// DD-009 slice E: the transfer suffix's journal methods. The file sits with
+// the suffix's other files, but the module is this one's child, so it
+// shares the journal's private compare-and-swap, fence and high-water
+// helpers instead of keeping a second owner store (ruling D1).
+#[path = "failover_suffix/journal.rs"]
+mod suffix_journal;
 mod transfer;
 mod worker;
 
@@ -2842,6 +2918,61 @@ pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use transfer::TransferLanded;
+
+/// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
+/// over the private seed types (S2 owns its parsing and policy admission).
+/// The seed is always unencrypted and initialized from the empty manifest.
+pub(super) struct SeedPublication {
+    installation: String,
+    scope: String,
+    staging: std::path::PathBuf,
+    seed_id: String,
+    config: seed::SeedConfig,
+}
+
+impl SeedPublication {
+    /// Refuses unsupported dimensions before any effect.
+    pub(super) fn new(
+        installation: String,
+        scope: String,
+        staging: std::path::PathBuf,
+        seed_id: String,
+        dimensions: usize,
+    ) -> Result<Self, ApiError> {
+        let config =
+            seed::SeedConfig::new(dimensions, seed::Encryption::None, br#"{"mode":"empty"}"#)?;
+        Ok(Self {
+            installation,
+            scope,
+            staging,
+            seed_id,
+            config,
+        })
+    }
+
+    /// Runs the facade and returns its serialized receipt.
+    pub(super) fn publish(
+        &self,
+        authority: &AuthorityStore,
+        sets: &super::cloud_backup::Sets,
+        guards: &Guards,
+        policy: &super::cloud_backup::PolicyCapture,
+    ) -> Result<serde_json::Value, ApiError> {
+        let receipt = seed::bootstrap::seed_publish(&seed::bootstrap::Publish {
+            authority,
+            sets,
+            guards,
+            policy,
+            installation: &self.installation,
+            scope: &self.scope,
+            staging: &self.staging,
+            seed_id: &self.seed_id,
+            config: &self.config,
+        })?;
+        serde_json::to_value(receipt).map_err(internal)
+    }
+}
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {

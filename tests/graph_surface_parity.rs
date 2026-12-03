@@ -168,6 +168,17 @@ const APPROVED_OPENAPI_ADDITION_EDITS: &[(&str, &str)] = &[
         "retirement_required; pin_scope_unproven; withdrawal_capacity",
         "retirement_required; pin_scope_unproven; transfer_cli_only (cancel of a DD-009 transfer: only vlite-server tenant-deployment cancel on the command line, over the target's coordination store, cancels one; nothing is persisted); withdrawal_capacity",
     ),
+    // DD-009 S3 (coordinator decision 12b and slice (c); REG-008 opt-in edit
+    // approved 2026-12-02 under the user's delegation): a disposable writer
+    // refuses the drill and restore routes with their own 409 codes.
+    (
+        r##"cloud_backup_busy or cloud_set_unavailable (not published)"}"##,
+        r##"cloud_backup_busy, cloud_set_unavailable (not published) or cloud_backup_drill_disabled (a DD-009 disposable writer never drills)"}"##,
+    ),
+    (
+        r##"cloud_set_unavailable (not published) or encrypted_cloud_backup_unqualified"}"##,
+        r##"cloud_set_unavailable (not published), encrypted_cloud_backup_unqualified or cloud_backup_restore_disabled (a DD-009 disposable writer never restores)"}"##,
+    ),
 ];
 
 /// The baseline capture with every `APPROVED_OPENAPI_EDITS` entry applied.

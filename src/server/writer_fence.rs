@@ -226,6 +226,11 @@ impl WriterFence {
         self.budget().is_some()
     }
 
+    /// A disposable writer's startup attempt; `None` for any other fence.
+    pub(super) fn attempt(&self) -> Option<attempt::AttemptIdentity> {
+        self.with_admission(|_, admission| admission.identity().clone())
+    }
+
     /// The disposable writer's unarchived budget, fixed for the attempt.
     pub(super) fn budget(&self) -> Option<admission::Budget> {
         self.inner.as_ref().and_then(|inner| inner.budget)
@@ -335,9 +340,15 @@ impl WriterFence {
             let Some(admission) = gate.admission.as_mut() else {
                 return Err("not_disposable");
             };
+            let known = admission.position_known();
             let confirmed = admission.confirm_snapshot(cut, receipt);
             match confirmed {
                 Ok(true) => inner.archive_event("writer_archive_baseline_confirmed", admission),
+                // DD-009 S3 (e): a later baseline makes an unknown position
+                // known again.
+                Ok(false) if !known => {
+                    inner.archive_event("writer_archive_position_recovered", admission);
+                }
                 Ok(false) => {}
                 Err(_) => inner.archive_event("writer_archive_receipt_refused", admission),
             }
@@ -355,6 +366,17 @@ impl WriterFence {
     pub(super) fn mark_archive_unknown(&self, reason: &'static str) {
         self.with_admission(|inner, admission| {
             if admission.mark_unknown(reason) {
+                inner.archive_event("writer_archive_position_unknown", admission);
+            }
+        });
+    }
+
+    /// DD-009 S3 (e): an archive publication observed `current` in place of
+    /// the head it expected; a head that left the archived position makes it
+    /// unknown (`Admission::head_moved`). A no-op for other writers.
+    pub(super) fn archive_head_moved(&self, current: &Observed) {
+        self.with_admission(|inner, admission| {
+            if admission.head_moved(current) {
                 inner.archive_event("writer_archive_position_unknown", admission);
             }
         });
@@ -838,6 +860,15 @@ impl crate::CommitMeter for Meter {
         let reserved = admission.reserve(sequence, bytes);
         if known && !admission.position_known() {
             inner.archive_event("writer_archive_position_unknown", admission);
+        }
+        // DD-009 decision 22(d), S2d: a request's reserved frame, before its
+        // append, with the gate released.
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        if reserved.is_ok() {
+            drop(gate);
+            super::writer_authority::request_site::reach_entered(
+                super::writer_authority::barrier::Barrier::BeforeLocalFlush,
+            );
         }
         reserved
     }

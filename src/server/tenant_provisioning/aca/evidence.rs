@@ -76,6 +76,7 @@ impl Binding {
         objects: &Objects,
         intent: &Intent,
         attempt: &str,
+        coordination: Option<&crate::server::cloud_backup::Sets>,
     ) -> Result<Self, ApiError> {
         let loaded = ops.load(&intent.operation_id)?;
         if loaded.intent != *intent {
@@ -87,12 +88,14 @@ impl Binding {
             epoch: ops.journal(&intent.operation_id)?.claim_epoch(attempt),
         };
         let (snapshot, _) = objects.read()?;
-        let resolved = reader_inputs::dispatch(
+        let (resolved, _) = reader_inputs::dispatch(
             reader_inputs::classify(&snapshot, &intent.tenant_id),
             &loaded,
-            &stored.writer_apps,
-            Some(&stored.archive),
-            stored.approval.as_ref(),
+            &stored,
+            coordination,
+            snapshot
+                .record_for(&intent.tenant_id)
+                .map(|route| route.binding_generation),
         )?;
         Self::from_snapshot(&snapshot, intent, &fence, &stored, &resolved)
     }

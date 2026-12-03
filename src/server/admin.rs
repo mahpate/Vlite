@@ -280,6 +280,41 @@ pub fn configured_admin_router(
     configured_with_control(service, options, None)
 }
 
+/// DD-009 review F1 (decision 22c): a disposable writer configures its router
+/// before its data listener binds. The configuration runs off the runtime and
+/// opens the attempt's archive runtime once, through `Runtime::open_attempt`;
+/// only then is `bind` called. A refused configuration, such as retained
+/// backup state (`writer_archive_state_not_fresh`), therefore returns without
+/// any listener bound. A failed `bind` closes the configured service, which
+/// stops its scheduler, webhooks and archive runtime and closes the database,
+/// before the error returns. After any `Err` the caller still closes its own
+/// service, as for `configured_admin_router`; a second close changes nothing.
+pub async fn configure_then_bind<T, F>(
+    service: Service,
+    options: ServerOptions,
+    bind: impl FnOnce() -> F,
+) -> std::io::Result<(Router, T)>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let (configured, router) = tokio::task::spawn_blocking(move || {
+        options.validate()?;
+        configured_service(service, options, None)
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::other("internal_error: archive policy startup stopped unexpectedly")
+    })??;
+    match bind().await {
+        Ok(bound) => Ok((router, bound)),
+        Err(error) => {
+            drop(router);
+            let _ = configured.close().await;
+            Err(error)
+        }
+    }
+}
+
 /// Loads the database-independent control state (tokens, accounts and
 /// sessions, credentials, tenants, audit log) before any database opens, so
 /// sign-in and status work while the database is unavailable (ITEM-020). A
@@ -436,10 +471,20 @@ pub(super) fn configured_service(
                 "invalid_arguments: archive policy requires a private runtime directory",
             )
         })?;
-        if !directory.try_exists()? {
-            super::cloud_backup::create_private_subdir(directory)?;
-        }
-        let runtime = super::backup_policy::Runtime::open(directory.clone())?;
+        // S3's `open_attempt` CR: a disposable writer's runtime opens on its
+        // attempt's own backup-state, which it creates, only while that is
+        // fresh. Retained state there refuses the start and is kept.
+        let runtime = match &service.writer_attempt {
+            Some(attempt) => {
+                super::backup_policy::Runtime::open_attempt(directory.clone(), attempt)?
+            }
+            None => {
+                if !directory.try_exists()? {
+                    super::cloud_backup::create_private_subdir(directory)?;
+                }
+                super::backup_policy::Runtime::open(directory.clone())?
+            }
+        };
         control.cloud.set(Arc::new(runtime)).map_err(|_| {
             std::io::Error::other("invalid_arguments: archive runtime is already configured")
         })?;

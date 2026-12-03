@@ -41,9 +41,12 @@
 //!   steps 2-6 over [`Managed`] wrapping the production [`AuthorityAdapter`]
 //!   on the production slot port [`ControlSlots`] (CR-S5-L1), then the
 //!   handoff. It is the only production constructor of [`Managed`]. The
-//!   only other production phase-two driver is [`stage`]'s, over an adapter
-//!   that reads and writes nothing: it reads a transfer's journal for its
-//!   cancel and its status.
+//!   other production phase-two drivers are [`stage`]'s, over an adapter
+//!   that reads and writes nothing (it reads a transfer's journal for its
+//!   cancel and its status), and [`resume::settle`]'s (decision 23(e),
+//!   slice E), over an adapter that reads the authority and checks custody
+//!   and nothing else: it settles a T whose attempt ended after dispatching
+//!   it, sealing only G4's exact `Landed`.
 
 use std::sync::Arc;
 
@@ -203,14 +206,32 @@ fn lifecycle(error: ApiError) -> Error {
 /// and, unless the step only settles (`settling`), no cancellation is
 /// requested.
 fn check_slot(slots: &impl LifecycleSlots, owner: &Owner, settling: bool) -> Result<Slot, Error> {
+    check_holder(
+        slots,
+        &owner.tenant,
+        &owner.operation_id,
+        &owner.target,
+        settling,
+    )
+}
+
+/// [`check_slot`] for lifecycle operation `operation_id` of `tenant` on
+/// `target`, whichever attempt asks.
+fn check_holder(
+    slots: &impl LifecycleSlots,
+    tenant: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+    settling: bool,
+) -> Result<Slot, Error> {
     let slot = slots
-        .slot(&owner.tenant)
+        .slot(tenant)
         .map_err(|SlotUnavailable| Error::Lifecycle("lifecycle_slot_unavailable"))?
         .ok_or(Error::Lifecycle("lifecycle_slot_not_held"))?;
-    if slot.tenant != owner.tenant || slot.operation_id != owner.operation_id {
+    if slot.tenant != tenant || slot.operation_id != operation_id {
         return Err(Error::Lifecycle("lifecycle_slot_foreign"));
     }
-    if slot.target.as_ref() != Some(&owner.target) {
+    if slot.target.as_ref() != Some(target) {
         return Err(Error::Lifecycle("lifecycle_target_mismatch"));
     }
     if slot.cancellation_requested && !settling {
@@ -511,9 +532,12 @@ impl TransferReceipt {
 /// receipt; S3: baseline, head, data admission and route; S4 and S6:
 /// readers and abandoned attempts). Not implemented in this slice. Never
 /// called while a cancellation is requested; an implementation re-checks
-/// its own preconditions before each of its effects.
+/// its own preconditions before each of its effects. A run ends Pending or
+/// Complete ([`suffix::SuffixResult`]), never in a unit success. Slice E
+/// runs the production suffix under suffix-only ownership instead
+/// (`suffix`, ruling D1).
 pub(super) trait Suffix {
-    fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<(), Error>;
+    fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<suffix::SuffixResult, Error>;
 }
 
 impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
@@ -551,7 +575,7 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
         &mut self,
         id: &str,
         suffix: &mut impl Suffix,
-    ) -> Result<(), Error> {
+    ) -> Result<suffix::SuffixResult, Error> {
         let receipt = self.transferred(id)?;
         self.adapter.check_after_transfer(false)?;
         suffix.after_transfer(&receipt)
@@ -585,12 +609,19 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
 
 /// DD-009 decision 23(a): the identity of a target's coordination store as
 /// a transfer binds it (`TargetBinding.authority_store_id`). Every transfer
-/// verb derives it here from the `--authority-target-file` it connected
+/// verb derives it here from the `--authority-target-file` it connects
 /// with: the blob endpoint in canonical URL form (lower-case scheme and
 /// host, no default port, no trailing slash; the account's
 /// `https://{account}.blob.core.windows.net` when the target names none),
 /// then `/` and the coordination container. With `authority_prefix` it
 /// names exactly one authority record.
+///
+/// Review 69104bc4 F3: the connector sends every request under the
+/// endpoint as written (`{endpoint}/{container}/{blob}`, parsed per
+/// request), so the ID must name the location those requests reach. An
+/// endpoint whose text, once joined, reaches another path than its
+/// canonical form (a final backslash or space, which parsing the endpoint
+/// alone drops) is refused rather than given another location's ID.
 pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
     let endpoint = target.endpoint_url()?;
     let url = reqwest::Url::parse(&endpoint)
@@ -599,7 +630,14 @@ pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
         .coordination_container
         .as_deref()
         .unwrap_or(&target.container);
-    let id = format!("{}/{container}", url.as_str().trim_end_matches('/'));
+    let canonical = url.as_str().trim_end_matches('/');
+    let id = format!("{canonical}/{container}");
+    let joined = |base: &str| reqwest::Url::parse(&format!("{base}/")).map(String::from);
+    if joined(&format!("{endpoint}/{container}")) != joined(&id) {
+        return Err(format!(
+            "the authority endpoint does not name one path: write it as {canonical}"
+        ));
+    }
     if id.len() > 512 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("the authority store's endpoint is too long to bind".to_owned());
     }
@@ -755,7 +793,12 @@ pub(in crate::server) fn transfer(run: TransferRun<'_>) -> Result<Transferred, A
         .map_err(refusal)?;
     }
     let receipt = driver.hand_over(&id).map_err(refusal)?;
-    let (_, digest) = sealed(&journal, &id).map_err(refusal)?;
+    let Stage::Landed {
+        receipt: digest, ..
+    } = sealed(&journal, &id).map_err(refusal)?
+    else {
+        return Err(refusal(Error::Invalid));
+    };
     Ok(Transferred {
         phase_two_id: id,
         receipt: digest,
@@ -783,10 +826,13 @@ fn acknowledged(
     }
 }
 
-/// Phase-two operation `id`'s sealed `TransferPrepared` record, read back:
-/// T's epoch and the SHA-256 of the record's exact bytes (decision 28's
-/// transfer receipt). Any other record is `Invalid`.
-fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String), Error> {
+/// Phase-two operation `id`'s sealed `TransferPrepared` record, read back,
+/// as [`Stage::Landed`]: T's epoch, the SHA-256 of the record's exact bytes
+/// (decision 28's transfer receipt), whether T was headless (the record it
+/// moved, the one its compare-and-swap was conditioned on, had no head:
+/// decision 23(c)), and T's candidate record. Any other record is
+/// `Invalid`.
+fn sealed(journal: &OperationJournal, id: &str) -> Result<Stage, Error> {
     let name = journal.object_name(id)?;
     let blob = journal
         .store
@@ -797,13 +843,25 @@ fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String), Error> 
         })?;
     let record = decode_record(&blob.bytes)?;
     validate_record(&record, id)?;
-    let epoch = match (&record.status.terminal, &record.execution) {
-        (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => {
-            execution.candidate.as_ref().ok_or(Error::Invalid)?.epoch
-        }
+    let (candidate, headless) = match (&record.status.terminal, &record.execution) {
+        (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => (
+            execution.candidate.as_ref().ok_or(Error::Invalid)?,
+            execution
+                .expected
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .record
+                .head
+                .is_none(),
+        ),
         _ => return Err(Error::Invalid),
     };
-    Ok((epoch, format!("{:x}", Sha256::digest(&blob.bytes))))
+    Ok(Stage::Landed {
+        epoch: candidate.epoch,
+        receipt: format!("{:x}", Sha256::digest(&blob.bytes)),
+        headless,
+        record: Box::new(candidate.clone()),
+    })
 }
 
 /// DD-009 decision 23(a): where a lifecycle transfer's phase two stands,
@@ -816,9 +874,17 @@ pub(in crate::server) enum Stage {
     NotDispatched,
     /// T was dispatched (`Reconciling`) and its outcome is not settled.
     Dispatched,
-    /// T landed and is sealed: the epoch it moved to and the transfer
-    /// receipt (the SHA-256 of the sealed record's exact bytes).
-    Landed { epoch: u64, receipt: String },
+    /// T landed and is sealed: the epoch it moved to, the transfer receipt
+    /// (the SHA-256 of the sealed record's exact bytes), whether T was
+    /// headless (the record it moved had no head: decision 23(c)), and T's
+    /// candidate record (E+1, base frozen, no writer), which step 7 binds
+    /// to, never T's version.
+    Landed {
+        epoch: u64,
+        receipt: String,
+        headless: bool,
+        record: Box<Record>,
+    },
 }
 
 impl Stage {
@@ -901,10 +967,7 @@ pub(in crate::server) fn stage(
     };
     match reader.history(&id) {
         Ok(TransferHistory::NotDispatched) => Ok(Stage::NotDispatched),
-        Ok(TransferHistory::Landed) => {
-            let (epoch, receipt) = sealed(&journal, &id).map_err(refusal)?;
-            Ok(Stage::Landed { epoch, receipt })
-        }
+        Ok(TransferHistory::Landed) => sealed(&journal, &id).map_err(refusal),
         // `Unread` answers no authority read, which only the history of a
         // dispatched (`Reconciling`) operation makes.
         Err(Error::Indeterminate) if current.status.phase == OperationPhase::Reconciling => {
@@ -936,7 +999,7 @@ pub(in crate::server) fn view(
         .map(|accepted| accepted.status);
     let stage = stage(store, prefix, principal, operation_id, target)?;
     let (epoch, receipt) = match &stage {
-        Stage::Landed { epoch, receipt } => (Some(*epoch), Some(receipt.clone())),
+        Stage::Landed { epoch, receipt, .. } => (Some(*epoch), Some(receipt.clone())),
         _ => (None, None),
     };
     Ok(serde_json::json!({
@@ -1014,6 +1077,9 @@ fn lifecycle_refusal(code: &'static str) -> ApiError {
         "lifecycle_transfer_write_enabled" => {
             "writes are enabled on the target, so no transfer is admitted"
         }
+        "operation_suffix_only" => {
+            "T landed and the transfer's suffix owns the operation, so no step up to T runs again"
+        }
         _ => "the transfer's lifecycle owner check refused it; read the operation's status",
     };
     let status = if code.ends_with("_unavailable") || code.ends_with("_indeterminate") {
@@ -1023,3 +1089,13 @@ fn lifecycle_refusal(code: &'static str) -> ApiError {
     };
     ApiError::new(status, code, message)
 }
+
+// DD-009 slice E (E2): the exact landed gate, a resumer's settlement of a
+// dispatched T.
+#[path = "failover_lifecycle_resume.rs"]
+pub(in crate::server) mod resume;
+
+// DD-009 slice E: the production suffix of a managed transfer (steps 7-10),
+// behind its facade.
+#[path = "failover_suffix.rs"]
+pub(in crate::server) mod suffix;

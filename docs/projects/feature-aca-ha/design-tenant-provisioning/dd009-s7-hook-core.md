@@ -18,6 +18,10 @@ exit code: 101
 Integration into the real server is an explicit owner handoff: this patch does
 not edit startup, authority, archive, monitor or shutdown callers.
 
+Status (2026-12-02): S2d now applies that wiring (S2 branch `795e5558`, HA
+batch 20). Handoff item 5 is done by S3 at `backup_policy.rs:387` (S2d review
+N1). The sentence above describes this patch at its base.
+
 ## Contract and limitations
 
 The entire `barrier::control` module is behind
@@ -351,5 +355,9 @@ no external-service suite was enabled or silently treated as a pass.
   exclusive scope. The tests exercise real in-process loopback transport,
   the existing registry, and the real authority CAS with the private Memory
   ObjectStore, not an already-wired real server binary.
+  Status (2026-12-02): the owner wiring is now applied by S2d (S2 branch
+  `795e5558`, HA batch 20), and handoff item 5 by S3 at `backup_policy.rs:387`.
+  This patch's own scope and results above are unchanged; a real-server
+  integration run is still S7's work.
 - Azurite, two-process S7 scenarios and ACA/live operations: not run; no
   infrastructure was started or modified.

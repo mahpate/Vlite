@@ -26,6 +26,7 @@
 // `vlite-server control-state publish|update`.
 use super::authority::WriterProfile;
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
+use super::failover::api::DecimalU64;
 use super::*;
 use serde::Serialize;
 use std::io::Read as _;
@@ -1784,15 +1785,154 @@ impl Snapshot {
         Ok(next)
     }
 
+    /// DD-009 slice E4: a `transfer` publishes its successor route together
+    /// with the receipt that describes it, in one generation (the receipt a
+    /// suffix seals as `Succeeded { receipt }`). `operation_id` must hold
+    /// the slot at `lifecycle_generation` (L) for an uncancelled transfer
+    /// of a DD-009 managed tenant (its writer profile is marked).
+    /// `expected_route` names the route this publication replaces, which
+    /// must be the published one: on the first publication the route the
+    /// reservation found (None: the bootstrap of a tenant never activated),
+    /// on a later one the route of the transfer's own receipt.
+    ///
+    /// The route is dedicated, authoritative and writer-only. A first
+    /// publication over an activated predecessor needs an authoritative
+    /// dedicated predecessor and keeps its lineage and audience. Its epoch
+    /// is above every epoch the lineage ever published (the directory and
+    /// the retained G9 floors), so a transfer route never reuses or rolls
+    /// back an epoch. A later publication changes only the reader endpoint.
+    ///
+    /// `route_generation` is A, the control-state generation the route is
+    /// planned to publish at (K3's `Plan.route.generation`). It must be this
+    /// snapshot's next: a compare-and-swap retried after another write
+    /// refuses `control_state_generation_mismatch` rather than publish at a
+    /// generation K3 did not plan. The receipt records A and `proof_digest`,
+    /// which binds only the startup, admission and plan evidence from
+    /// before the publication (D4).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn transfer_route(
+        &self,
+        tenant: &str,
+        operation_id: &str,
+        lifecycle_generation: u64,
+        expected_route: Option<&str>,
+        route: &Route,
+        route_generation: u64,
+        proof_digest: &str,
+    ) -> Result<Self, ApiError> {
+        let index = self.slot_index(tenant, operation_id)?;
+        let Slot::Reserved {
+            kind,
+            request_digest,
+            expected_route: reserved,
+            cancellation_requested,
+            receipt,
+            ..
+        } = &self.lifecycle[index].slot
+        else {
+            unreachable!("slot_index returns reserved slots");
+        };
+        if *cancellation_requested {
+            return Err(lifecycle_error(
+                "operation_cancelled",
+                "cancellation was requested before the transfer's route was published",
+            ));
+        }
+        if self.generation.checked_add(1) != Some(route_generation) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "control_state_generation_mismatch",
+                format!(
+                    "control state is at generation {}, so the route cannot publish at its planned generation {route_generation}; nothing was published",
+                    self.generation
+                ),
+            ));
+        }
+        let anchor = match receipt {
+            Some(receipt) => Some(receipt.route_digest.as_str()),
+            None => reserved.as_deref(),
+        };
+        let current = self.record_for(tenant);
+        let shape = route.tenant == tenant
+            && route.kind == Kind::Dedicated
+            && route.authority_mode.is_none()
+            && route.read_routing == ReadRouting::WriterOnly
+            && route.epoch.is_some_and(|epoch| epoch > 0)
+            && hex_id(proof_digest, 64);
+        let follows = match (current, receipt) {
+            // The bootstrap: the tenant was never activated.
+            (None, None) => true,
+            (Some(previous), None) => {
+                previous.kind == Kind::Dedicated
+                    && previous.authority_mode.is_none()
+                    && previous.lineage == route.lineage
+                    && previous.audience == route.audience
+            }
+            (Some(previous), Some(_)) => {
+                let mut kept = route.clone();
+                kept.reader.clone_from(&previous.reader);
+                kept == *previous
+            }
+            (None, Some(_)) => false,
+        };
+        let fresh = receipt.is_some()
+            || self.epoch_floors().all(|floor| {
+                floor.tenant != tenant
+                    || floor.lineage != route.lineage
+                    || route.epoch.is_some_and(|epoch| epoch > floor.epoch)
+            });
+        if *kind != OperationKind::Transfer
+            || self.lifecycle[index].generation != lifecycle_generation
+            || self.writer_profile(tenant).is_none()
+            || expected_route != anchor
+            || current.map(route_digest).as_deref() != anchor
+            || !shape
+            || !follows
+            || !fresh
+        {
+            return Err(lifecycle_error(
+                "lifecycle_transition_unavailable",
+                "the route or slot does not allow this transfer route",
+            ));
+        }
+        let receipt = Receipt {
+            operation_id: operation_id.to_owned(),
+            request_digest: request_digest.clone(),
+            generation: route_generation,
+            route_digest: route_digest(route),
+            lineage: route.lineage,
+            epoch: route.epoch.unwrap_or_default(),
+            proof_digest: proof_digest.to_owned(),
+        };
+        let mut next = self.clone();
+        match next.directory.iter_mut().find(|r| r.tenant == tenant) {
+            Some(published) => *published = route.clone(),
+            None => next.directory.push(route.clone()),
+        }
+        if let Slot::Reserved { receipt: slot, .. } = &mut next.lifecycle[index].slot {
+            *slot = Some(receipt);
+        }
+        Ok(next)
+    }
+
     /// Releases the slot. Only a sealed terminal record (`Sealed`, which
     /// only `tenant_provisioning` seals) can do this, and its outcome must
     /// match the slot.
     /// ITEM-010: releasing a cancelled operation revokes any candidate it
     /// published that is still live (a state written before cancellation
     /// revoked them), so the released slot leaves none behind.
+    /// DD-009 decision 28(a): a `Transferred` outcome releases only an
+    /// uncancelled transfer's slot of an unrouted tenant that holds no
+    /// receipt, and only with `landed`, the caller's own read of T for this
+    /// release (`TransferLanded`, which only that read makes): the same
+    /// operation, the slot's lifecycle generation, and the transfer receipt
+    /// the terminal sealed. Anything else refuses
+    /// `operation_terminal_conflict`.
     pub(super) fn release_lifecycle(
         &self,
         sealed: &tenant_provisioning::Sealed,
+        landed: Option<&tenant_provisioning::TransferLanded>,
         now: u64,
     ) -> Result<Self, ApiError> {
         let index = self.slot_index(sealed.tenant_id(), sealed.operation_id())?;
@@ -1817,6 +1957,18 @@ impl Snapshot {
                     && !*cancellation_requested
                     && receipt.is_none()
                     && self.record_for(sealed.tenant_id()).is_none()
+            }
+            tenant_provisioning::TerminalOutcome::Transferred { transfer_receipt } => {
+                *kind == OperationKind::Transfer
+                    && !*cancellation_requested
+                    && receipt.is_none()
+                    && self.record_for(sealed.tenant_id()).is_none()
+                    && landed.is_some_and(|landed| {
+                        landed.operation_id() == sealed.operation_id()
+                            && landed.lifecycle_generation()
+                                == DecimalU64::from(self.lifecycle[index].generation)
+                            && landed.receipt() == transfer_receipt
+                    })
             }
         };
         if !matches {
@@ -4513,5 +4665,508 @@ mod tests {
             &restored.lifecycle(T1).unwrap().slot,
             Slot::Reserved { receipt: Some(receipt), .. } if receipt.route_digest == planned
         ));
+    }
+
+    /// DD-009 slice E4: the transfer whose route these tests publish.
+    const TRANSFER: &str = "66666666666666666666666666666666";
+
+    /// DD-009 slice E4: T1 created managed and routed at `epoch` without a
+    /// reader (generation 3, lifecycle generation 1), then reserved by the
+    /// transfer `TRANSFER` (generation 4, lifecycle generation 2).
+    fn transferring(w: &World, epoch: u64) -> (Objects, Route) {
+        let mut route = Route::dedicated_for_test(T1, epoch);
+        route.reader = None;
+        let objects = managed(w, vec![route.clone()]);
+        objects
+            .update(4, |s| {
+                s.reserve(T1, TRANSFER, OperationKind::Transfer, &"5".repeat(64))
+            })
+            .unwrap();
+        (objects, route)
+    }
+
+    /// `previous`'s successor at E+1: the next writer and its binding.
+    fn successor(previous: &Route) -> Route {
+        let mut route = previous.clone();
+        route.epoch = previous.epoch.map(|epoch| epoch + 1);
+        route.writer = format!("https://writer-{T1}-next.internal");
+        route.binding_generation += 1;
+        route
+    }
+
+    /// One `transfer_route` call for T1, with the arguments a case edits.
+    #[derive(Clone)]
+    struct Call {
+        operation: String,
+        lifecycle: u64,
+        expected: Option<String>,
+        route: Route,
+        generation: u64,
+        proof: String,
+    }
+
+    impl Call {
+        fn on(&self, s: &Snapshot) -> Result<Snapshot, ApiError> {
+            s.transfer_route(
+                T1,
+                &self.operation,
+                self.lifecycle,
+                self.expected.as_deref(),
+                &self.route,
+                self.generation,
+                &self.proof,
+            )
+        }
+
+        fn with(&self, edit: impl FnOnce(&mut Self)) -> Self {
+            let mut call = self.clone();
+            edit(&mut call);
+            call
+        }
+    }
+
+    fn refused(s: &Snapshot, call: &Call, code: &str, name: &str) {
+        let error = call
+            .on(s)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: published"));
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, code),
+            "{name}"
+        );
+    }
+
+    /// DD-009 slice E4: a transfer publishes its successor route and the
+    /// receipt that describes it in one generation, the one it planned:
+    /// over its activated predecessor (E to E+1, the same lineage and
+    /// audience), then again with only the reader endpoint changed, against
+    /// its own receipt, which the second publication replaces. A seeded
+    /// tenant that was never activated is routed the same way (the
+    /// bootstrap). The published state parses back, the lineage's G9 floor
+    /// rises to E+1, and a cancel now refuses: nothing goes back past the
+    /// route.
+    #[test]
+    fn dd009_e4_a_transfer_publishes_its_route_with_its_receipt() {
+        let (digest, proof, later) = ("5".repeat(64), "7".repeat(64), "8".repeat(64));
+        let w = world();
+        let (objects, previous) = transferring(&w, 4);
+        let next = successor(&previous);
+        let reserved = route_digest(&previous);
+        let published = objects
+            .update(5, |s| {
+                s.transfer_route(T1, TRANSFER, 2, Some(&reserved), &next, 5, &proof)
+            })
+            .unwrap();
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&read).unwrap(),
+            serde_json::to_vec(&published).unwrap()
+        );
+        assert_eq!(read.generation(), 5);
+        assert_eq!(read.record_for(T1), Some(&next));
+        let held = |receipt: Receipt| Lifecycle {
+            tenant: T1.to_owned(),
+            generation: 2,
+            slot: Slot::Reserved {
+                operation_id: TRANSFER.to_owned(),
+                kind: OperationKind::Transfer,
+                request_digest: digest.clone(),
+                expected_route: Some(reserved.clone()),
+                cancellation_requested: false,
+                receipt: Some(receipt),
+            },
+        };
+        let first = Receipt {
+            operation_id: TRANSFER.to_owned(),
+            request_digest: digest.clone(),
+            generation: 5,
+            route_digest: route_digest(&next),
+            lineage: next.lineage,
+            epoch: 5,
+            proof_digest: proof.clone(),
+        };
+        assert_eq!(read.lifecycle(T1), Some(&held(first.clone())));
+        assert_eq!(
+            serde_json::to_value(&read.route_epoch_floors).unwrap(),
+            json!([{"tenant": T1, "lineage": next.lineage, "epoch": 5}])
+        );
+
+        // A later publication changes only the reader endpoint, against the
+        // transfer's own receipt, and replaces that receipt.
+        let mut readers = next.clone();
+        readers.reader = Some(format!("https://reader-{T1}-next.internal"));
+        let routed = route_digest(&next);
+        objects
+            .update(6, |s| {
+                s.transfer_route(T1, TRANSFER, 2, Some(&routed), &readers, 6, &later)
+            })
+            .unwrap();
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.record_for(T1), Some(&readers));
+        assert_eq!(
+            read.lifecycle(T1),
+            Some(&held(Receipt {
+                generation: 6,
+                route_digest: route_digest(&readers),
+                proof_digest: later,
+                ..first
+            }))
+        );
+        let error = read.request_cancel(T1, TRANSFER, 9).err().unwrap();
+        assert_eq!(error.code, "retirement_required");
+
+        // The bootstrap: a seeded tenant never activated, marked by its
+        // transfer's reservation.
+        let w = world();
+        let objects = w.objects();
+        objects.create(w.import(), 1).unwrap();
+        objects
+            .update(2, |s| {
+                s.reserve(T1, TRANSFER, OperationKind::Transfer, &digest)?
+                    .mark_writer_profile(T1, TRANSFER, PROFILE)
+            })
+            .unwrap();
+        let mut route = Route::dedicated_for_test(T1, 2);
+        route.reader = None;
+        objects
+            .update(3, |s| {
+                s.transfer_route(T1, TRANSFER, 1, None, &route, 3, &proof)
+            })
+            .unwrap();
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.record_for(T1), Some(&route));
+        assert_eq!(
+            read.lifecycle(T1).unwrap().slot,
+            Slot::Reserved {
+                operation_id: TRANSFER.to_owned(),
+                kind: OperationKind::Transfer,
+                request_digest: digest.clone(),
+                expected_route: None,
+                cancellation_requested: false,
+                receipt: Some(Receipt {
+                    operation_id: TRANSFER.to_owned(),
+                    request_digest: digest,
+                    generation: 3,
+                    route_digest: route_digest(&route),
+                    lineage: route.lineage,
+                    epoch: 2,
+                    proof_digest: proof,
+                }),
+            }
+        );
+    }
+
+    /// DD-009 slice E4: a transfer route is refused, and nothing is
+    /// returned to publish, unless the transfer holds its exact slot (the
+    /// operation, the kind, L, uncancelled, a marked tenant), names the
+    /// route it replaces and that route is the published one, plans this
+    /// generation, and the route is a dedicated, authoritative, writer-only
+    /// successor whose epoch is fresh for its lineage, over an
+    /// authoritative dedicated predecessor (or none). A later publication
+    /// changes only the reader endpoint.
+    #[test]
+    fn dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold() {
+        const UNAVAILABLE: &str = "lifecycle_transition_unavailable";
+        let (digest, proof) = ("5".repeat(64), "7".repeat(64));
+        let w = world();
+        let (objects, previous) = transferring(&w, 4);
+        let (s, _) = objects.read().unwrap();
+        let reserved = route_digest(&previous);
+        let next = successor(&previous);
+        let base = Call {
+            operation: TRANSFER.to_owned(),
+            lifecycle: 2,
+            expected: Some(reserved.clone()),
+            route: next.clone(),
+            generation: 5,
+            proof: proof.clone(),
+        };
+        base.on(&s).unwrap();
+
+        // The slot.
+        refused(
+            &s,
+            &base.with(|c| c.operation = "9".repeat(32)),
+            "lifecycle_not_reserved",
+            "another operation",
+        );
+        for kind in [
+            OperationKind::Create,
+            OperationKind::SetReaders,
+            OperationKind::Migrate,
+            OperationKind::Retire,
+        ] {
+            let mut other = s.clone();
+            if let Slot::Reserved { kind: held, .. } = &mut other.lifecycle[0].slot {
+                *held = kind;
+            }
+            refused(&other, &base, UNAVAILABLE, &format!("{kind:?}"));
+        }
+        for lifecycle in [1, 3] {
+            refused(
+                &s,
+                &base.with(|c| c.lifecycle = lifecycle),
+                UNAVAILABLE,
+                &format!("lifecycle generation {lifecycle}"),
+            );
+        }
+        let cancelled = s.request_cancel(T1, TRANSFER, 9).unwrap();
+        refused(&cancelled, &base, "operation_cancelled", "cancelled");
+        let mut unmarked = s.clone();
+        unmarked.writer_profiles.clear();
+        refused(&unmarked, &base, UNAVAILABLE, "an unmarked tenant");
+
+        // The route it replaces, and the plan's generation.
+        for expected in [None, Some("8".repeat(64)), Some(route_digest(&next))] {
+            refused(
+                &s,
+                &base.with(|c| c.expected = expected.clone()),
+                UNAVAILABLE,
+                &format!("expected {expected:?}"),
+            );
+        }
+        let mut moved = s.clone();
+        moved.directory[0].reader = Some("https://moved.internal".to_owned());
+        refused(&moved, &base, UNAVAILABLE, "the route moved");
+        let moved_route = route_digest(&moved.directory[0]);
+        refused(
+            &moved,
+            &base.with(|c| c.expected = Some(moved_route)),
+            UNAVAILABLE,
+            "the moved route named",
+        );
+        for generation in [4, 6] {
+            refused(
+                &s,
+                &base.with(|c| c.generation = generation),
+                "control_state_generation_mismatch",
+                &format!("generation {generation}"),
+            );
+        }
+
+        // The route.
+        let route = |edit: fn(&mut Route)| base.with(|c| edit(&mut c.route));
+        refused(
+            &s,
+            &route(|r| r.tenant = T2.to_owned()),
+            UNAVAILABLE,
+            "another tenant",
+        );
+        refused(
+            &s,
+            &route(|r| r.kind = Kind::SharedPool),
+            UNAVAILABLE,
+            "shared",
+        );
+        refused(
+            &s,
+            &route(|r| r.authority_mode = Some(AuthorityMode::Off)),
+            UNAVAILABLE,
+            "authority off",
+        );
+        refused(
+            &s,
+            &route(|r| r.read_routing = ReadRouting::Readers),
+            UNAVAILABLE,
+            "reader routing",
+        );
+        refused(
+            &s,
+            &route(|r| r.lineage += 1),
+            UNAVAILABLE,
+            "another lineage",
+        );
+        refused(
+            &s,
+            &route(|r| r.audience = "backend-other".to_owned()),
+            UNAVAILABLE,
+            "another audience",
+        );
+        refused(&s, &route(|r| r.epoch = Some(4)), UNAVAILABLE, "E again");
+        refused(&s, &route(|r| r.epoch = Some(3)), UNAVAILABLE, "below E");
+        for proof in ["7".repeat(63), "A".repeat(64), "g".repeat(64)] {
+            refused(
+                &s,
+                &base.with(|c| c.proof = proof.clone()),
+                UNAVAILABLE,
+                &format!("proof {proof}"),
+            );
+        }
+
+        // A later publication: against its own receipt, the reader only.
+        objects.update(5, |s| base.on(s)).unwrap();
+        let (s1, _) = objects.read().unwrap();
+        let mut readers = next.clone();
+        readers.reader = Some("https://reader-next.internal".to_owned());
+        let chained = base.with(|c| {
+            c.expected = Some(route_digest(&next));
+            c.route = readers;
+            c.generation = 6;
+        });
+        chained.on(&s1).unwrap();
+        refused(
+            &s1,
+            &chained.with(|c| c.expected = Some(reserved.clone())),
+            UNAVAILABLE,
+            "the reserved route after a receipt",
+        );
+        let later = |edit: fn(&mut Route)| chained.with(|c| edit(&mut c.route));
+        refused(
+            &s1,
+            &later(|r| r.epoch = Some(6)),
+            UNAVAILABLE,
+            "a later epoch",
+        );
+        refused(
+            &s1,
+            &later(|r| r.writer = "https://writer-other.internal".to_owned()),
+            UNAVAILABLE,
+            "another writer",
+        );
+        refused(
+            &s1,
+            &later(|r| r.binding_generation += 1),
+            UNAVAILABLE,
+            "another binding",
+        );
+
+        // A predecessor that is not an authoritative dedicated route.
+        let shared = Route {
+            audience: format!("backend-{T1}"),
+            ..Route::shared_for_test(T1)
+        };
+        let off = Route {
+            epoch: None,
+            reader: None,
+            authority_mode: Some(AuthorityMode::Off),
+            ..Route::dedicated_for_test(T1, 1)
+        };
+        for (name, previous) in [("shared", shared), ("authority off", off)] {
+            let w = world();
+            let objects = w.objects();
+            objects
+                .create(w.import().with_directory(vec![previous.clone()]), 1)
+                .unwrap();
+            objects
+                .update(2, |s| {
+                    s.reserve(T1, TRANSFER, OperationKind::Transfer, &digest)?
+                        .mark_writer_profile(T1, TRANSFER, PROFILE)
+                })
+                .unwrap();
+            let (s, _) = objects.read().unwrap();
+            let mut route = Route::dedicated_for_test(T1, 1);
+            route.audience.clone_from(&previous.audience);
+            route.reader = None;
+            refused(
+                &s,
+                &Call {
+                    operation: TRANSFER.to_owned(),
+                    lifecycle: 1,
+                    expected: Some(route_digest(&previous)),
+                    route,
+                    generation: 3,
+                    proof: proof.clone(),
+                },
+                UNAVAILABLE,
+                name,
+            );
+        }
+
+        // The bootstrap: the lineage's retained floor still binds it.
+        let w = epoch_world(5);
+        let objects = w.objects();
+        objects.apply(2, &Edit::Directory, Some(&[]), None).unwrap();
+        objects
+            .update(3, |s| {
+                s.reserve(T1, TRANSFER, OperationKind::Transfer, &digest)?
+                    .mark_writer_profile(T1, TRANSFER, PROFILE)
+            })
+            .unwrap();
+        let (s, _) = objects.read().unwrap();
+        let mut first = Route::dedicated_for_test(T1, 6);
+        first.reader = None;
+        let boot = Call {
+            operation: TRANSFER.to_owned(),
+            lifecycle: 1,
+            expected: None,
+            route: first,
+            generation: 4,
+            proof,
+        };
+        boot.on(&s).unwrap();
+        for epoch in [5, 4] {
+            refused(
+                &s,
+                &boot.with(|c| c.route.epoch = Some(epoch)),
+                UNAVAILABLE,
+                &format!("bootstrap epoch {epoch}"),
+            );
+        }
+        refused(
+            &s,
+            &boot.with(|c| c.expected = Some(reserved.clone())),
+            UNAVAILABLE,
+            "a bootstrap naming a route",
+        );
+        // Another lineage has its own floors (none): any positive epoch.
+        let other = boot.with(|c| {
+            c.route.lineage = 0x9999;
+            c.route.epoch = Some(1);
+        });
+        other.on(&s).unwrap();
+        for epoch in [Some(0), None] {
+            refused(
+                &s,
+                &other.with(|c| c.route.epoch = epoch),
+                UNAVAILABLE,
+                &format!("bootstrap epoch {epoch:?}"),
+            );
+        }
+    }
+
+    /// DD-009 slice E4, K3's plan barrier: a route is published only at the
+    /// generation its plan named. When another write wins the race, the
+    /// compare-and-swap's retry refuses `control_state_generation_mismatch`
+    /// on the winner and publishes nothing; a fresh plan at the winner's
+    /// next generation publishes.
+    #[test]
+    fn dd009_e4_a_retried_route_cas_never_publishes_at_an_unplanned_generation() {
+        let proof = "7".repeat(64);
+        let w = world();
+        let (objects, previous) = transferring(&w, 4);
+        let reserved = route_digest(&previous);
+        let next = successor(&previous);
+        let other = w.memory.clone();
+        w.memory.hook(Op::Put, NAME, move || {
+            Objects::new(other, NAME)
+                .apply(5, &revoke("cccccccccccc"), None, None)
+                .unwrap();
+        });
+        let error = objects
+            .update(6, |s| {
+                s.transfer_route(T1, TRANSFER, 2, Some(&reserved), &next, 5, &proof)
+            })
+            .err()
+            .expect("the retry must refuse the unplanned generation");
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "control_state_generation_mismatch")
+        );
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.generation(), 5, "only the winner published");
+        assert_eq!(read.record_for(T1), Some(&previous));
+        assert!(matches!(
+            &read.lifecycle(T1).unwrap().slot,
+            Slot::Reserved { receipt: None, .. }
+        ));
+        objects
+            .update(7, |s| {
+                s.transfer_route(T1, TRANSFER, 2, Some(&reserved), &next, 6, &proof)
+            })
+            .unwrap();
+        let (read, _) = objects.read().unwrap();
+        assert_eq!(read.generation(), 6);
+        assert_eq!(read.record_for(T1), Some(&next));
     }
 }

@@ -2798,10 +2798,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (d) The eleven barrier-site placements are frozen as in the report's "Site placement contract" (section 2). Owners: S2d for startup, restore, claim and local I/O; S3 (d) for `before-head-cas`, `after-upload-before-response` and `after-first-head-before-ready`. A deviation requires re-freezing with the coordinator, including its expected public result.
   - (e) The first baseline publication starts after the data listener binds (a post-bind first-head worker), so A01 observes HTTP. B04 remains the pre-bind ordering test.
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
-  - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target).
+  - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target). Amended by decision 29 below (S7 split): the S7a support layer and CI lane start now, and the scenario rows stay gated here.
   - (h) `after-claim-before-first-head` has two ordered placements with one site identity (scope, nonce, E):
-    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it before `go`, so their `@1` is this occurrence and no listener exists.
-    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head.
+    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it after `wait-attempt` and before `continue` (the go gate refuses every other op before `go`, and the site exists only after `go`), so their `@1` is this occurrence and no listener exists. (Wording corrected 2026-12-02 from "arm it before `go`"; S2d review N2.)
+    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head. Amended by the decision 22 addendum (i) below: an arm after bind can miss this occurrence, so A01 pre-arms `@2` before `continue`, with no worker gate.
     Occurrence counting stays "since arm". The enum is unchanged and the eleven sites stay frozen.
 - **Decision 23 (2026-12-02, production managed transfer and seeded install; source: [S5 "Decision 23 design note"](https://github.com/mahpate/Vlite/blob/32b5a959f8b1f103d6046dfdf6146b1bef966b8e/docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md#L1288) at `32b5a959` on `mahpate-ha-s5-prefix`; cited, not copied):**
   - (a) Approved: `OperationKind::Transfer` on `tenant-deployment`.
@@ -2836,6 +2836,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - S8-06 case B, the S8-08 residual and S8-10 run in S7.
     - S8-03 runs as the seeded install.
     - Owners: S5 child (L1 plus the core and the seed-publish facade); S2 (the seed-publish CLI wiring); the CI child (S8 driver steps).
+  - The decision 23 addendum below (twin bootstrap for seeded installs) says how a seeded install gets the L5 twin.
 - **Decision 24 (2026-12-02, S6 production wiring; source: pool report `1a63162b`, preserved verbatim in [the S6 wiring plan](dd009-s6-wiring.md); this decision settles its section 7 questions):**
   - (a) Early-failure evidence is a versioned sum type: a registered provisional key (context, E, nonce, root) plus one of `PreparationFailed` | `ClaimNotStarted` | `ClaimOutcomeUnknown` | `Prepared` | `Claimed`.
     - Only `Prepared`/`Claimed` carry the restore binding, and only a confirmed claim carries the writer.
@@ -2955,7 +2956,8 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - The refusal happens during configuration validation, before any listener, authority read, pin or slot.
     - Legacy readers and writers are unchanged. K1b's `with_reader_apply` check remains the backstop.
   - Also: reader refusals from `EnrollmentTarget::authenticate` keep `reader_apply_reseed_required` but append the verifier's code, so a head that moved during verification is distinguishable from forged receipts.
-  - Implementer: pool K1c (plan `2c0fd1af`, base `fe6f9287`); mutants C1-C5. K1c doesn't edit the S4 docs and can run in parallel with K2b. Its evidence, relayed by the coordinator, goes into a K1c section of the [S4 strict reader plan](dd009-s4-strict-reader.md) (pending).
+  - Implementer: pool K1c (plan `2c0fd1af`, base `fe6f9287`); mutants C1-C5. K1c doesn't edit the S4 docs and can run in parallel with K2b.
+  - K1c accepted (2026-12-02): result `dd6fb81d` on base `fe6f9287`, reviewed by the coordinator and merged locally into batch 17 (not yet on HA). Its evidence, relayed by the coordinator, is in the "K1c" section of the [S4 strict reader plan](dd009-s4-strict-reader.md): RED 3; GREEN lib 3221/0/10 and reader CLI 19; mutants C1-C5 all killed.
 - **K1b accepted (2026-12-02):** pool plan `b0118529`, commit `c303e66d`, base `6f7c5da9`; merged into HA batch 16 at `fe6f9287`.
   - Scope: all within the K1 row. `verify`/`reverify` follow [CR-S4-1 design section 3.3](dd009-s4-cr1-design.md).
   - Both objects are authenticated (`follower.rs:330`) before any pin release, pin or slot removal (`follower.rs:393-425`).
@@ -2965,6 +2967,64 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Coordination port: an optional `cloud_backup::Sets` on `Evidence`; production `Evidence::none()` keeps refusing `reader_enrollment_unproven`.
   - `Expect.route_binding_generation` is the tenant route's `binding_generation` from `startable`'s snapshot.
   - Mutants K2-M5 to M9.
+- **Decision 23 addendum (2026-12-02, twin bootstrap for seeded installs; coordinator ruling, from S5's verbs slice):**
+  - Finding: a seeded install (S8-03) never runs a create, and seed-publish writes no control state, so no reservation sets the L5 twin (`Snapshot.writer_profiles`). A rule of "refuse when the twin is absent" would block its bootstrap transfer and would leave `refuse_managed` unprotected.
+  - Ruling: only the `transfer` verb's reserve CAS may add the `DisposableV1` twin, in the same CAS as the slot. It may do so only after that invocation's single authority observation shows both:
+    - the marker (`Profile::of == Managed`);
+    - installation, scope, lineage and (`authority_store_id`, prefix) equal to the slot's `TargetBinding`.
+  - Never:
+    - `work`, cancel, seal and every other path never write the twin;
+    - the twin only goes `None -> DisposableV1`; a cancel or withdrawal never unsets it;
+    - a twin that is already `DisposableV1` gets no write (its bytes stay pinned);
+    - a different twin refuses;
+    - an unmarked authority refuses `transfer_target_not_managed` with no control-state write.
+  - Required tests:
+    - seeded plus marked sets the twin, after which classify is Managed and `refuse_managed` refuses;
+    - an unmarked authority writes nothing;
+    - a binding mismatch is `lifecycle_target_mismatch`;
+    - a present twin keeps its bytes.
+  - Mutants: set the twin without the marker check; set it from `work` or cancel; unset it on cancel; skip the binding comparison.
+  - Why it is race-free: there is one slot per tenant. The reader backstop (`reader_enrollment_required`) still covers any legacy-configured reader on a marked authority.
+  - This names the only production writer of the twin. Decision 26 addendum 2's "no production code sets the twin yet" holds until S5's verbs slice lands.
+  - Approved conditions, also from S5's verbs slice:
+    - one canonical `authority_store_id` function, shared by the binding producer and the CLI: `{endpoint}/{coordination container}`, with the endpoint lower-cased and no trailing slash, read via `connect_explicit`;
+    - REG-008 docs for `transfer_cli_only` on the REST cancel route;
+    - runbook rows for `transfer_cli_only`, `transfer_dispatched`, `transfer_target_not_managed`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate` and `transfer_refused`, landing with S5's verbs slice (see "Runbook codes" below);
+    - a recorded residual: a pre-check passed before the flag, with Reconciling persisted after the re-read, leaves the slot held. T cannot land, and 23(e) settles it.
+- **Decision 29 (2026-12-02, S7 split; amends 22(g)):**
+  - S7a starts now, based on HA `2fe62062`, in the child session "HA S7 harness" (`0eca6574`). It covers:
+    - the harness support layer (`tests/support/ha_disposable_writer/**`);
+    - the new target `tests/ha_disposable_writer_azurite.rs`, holding only harness self-tests: the endpoint gate, the owned container pair and roster, evidence retention and sanitization, the 0600 capability file, the process guard/drains/reap/watchdog, request-id tracking against a real legacy writer, and synthetic `CONTROL_READY` parsing;
+    - the CI lane from section 5 ("CI integration") of the [S7 harness design](dd009-s7-harness.md): `ha-azurite`, job 60 min, run step 45 min, features `server,ha-fault-barriers` for the new target only.
+  - The scenario rows (B01-B11, C01, R01-R03, N01, F01-F02, A01-A02) stay gated by 22(g). Each lands individually once its D0-D8 dependencies land. No placeholder or trivially passing row is ever added.
+  - The D6 assertions stay labelled incomplete until the S6 wiring lands.
+  - The real control handshake waits for S2d (D2).
+  - Reason: the support layer and CI lane don't depend on S2d, S3 (d) or S6. Starting them now takes them off the end of the critical path, and no gate changes.
+  - The S7 child owns the S7a section of the S7 harness design. Gates remain NOT PASSED.
+- **Decision 22 addendum (2026-12-02; sources: the S2d review, pool `4230861c`, report on `4255d0a9`, findings F3, F6, N1 and N2; the S7/S8 gap audit, pool `c4c34fb9`, report on `2bc99d57`, gaps G6, G7, G9, G12 and G13):**
+  - (i) A01 pre-arms `after-claim-before-first-head` occurrence `@2` before `continue`. The pre-bind occurrence passes as `@1`, and the post-bind worker occurrence parks as `@2`. There is no worker gate. This is S2's interface section 11 ruling (a), at `795e5558`, and it amends 22(h) item 2. Reason (F6, G7): the first-head worker is spawned once the listener is bound and reaches its placement at once, so an arm after `LISTENING` could miss it and the first head would be published unpaused.
+  - (ii) N01: the disposable start announces its attempt before allocating it. No caller-supplied nonce. The order is:
+    1. observation and early refusals;
+    2. the capacity plan;
+    3. derive the nonce and paths, with no filesystem effect;
+    4. register the injection in memory;
+    5. announce, and wait for `continue`;
+    6. allocate create-new; a collision refuses with a typed error and keeps the existing bytes;
+    7. restore.
+    Reason (G6): the S2d start allocated the attempt before announcing it.
+  - (iii) A control failure (a park timeout) disarms the run's owned barriers, as `Drop` does. Barriers only delay and never grant, so every released effect still passes its own authority checks. The run stays failed. Reason (F3): a park timeout left the barriers armed.
+  - (iv) `during-restore-replay` is reached once per verified archived checkpoint, before its batch applies (G9). Injection occurrences (22(b)) count writes within their phase.
+  - Status: (ii) and (iii) are being implemented (S2 and the pool). The S7 harness design's site placement contract and the B11 row follow (iv). Gates remain NOT PASSED.
+- **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
+  - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
+  - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
+  - The worker's evidence is the "CR-S4-1 K2b evidence" section of the [S4 strict reader plan](dd009-s4-strict-reader.md), which arrives with batch 18.
+- **K3 accepted (2026-12-02; CR-S4-1 K3 = S6 slice D, decisions 24 and 26):** pool plan `a372787e`, result `9e7d56e2` on base `9641b24b` (K2b-finish); on HA once batch 19 lands.
+  - Scope: `src/server/reader_apply/closure.rs`, `closure_tests.rs`, the `reader_apply.rs` mod-visibility line, and the new `dd009-s6-slice-d-closure.md` (the worker's design and evidence, arriving with batch 19).
+  - Worker evidence: RED 0/8, GREEN 8/8; mutants K3-M1..M8 killed; fmt and Clippy passed; lib 3233/0/10, reader CLI 17, `api_reference` 952.
+  - API: `ParentHeld::begin`, then `finish`; `ReaderReferenceClosureReceipt::decode`/`reresolve` returns an opaque proof for `Lifecycle.reader`; a `ClosurePort` trait.
+  - Production gaps, handed to S5 slice E: the fenced journal adapter and replay, authoritative inventories and readbacks, the root-identity resolver, and lifecycle wiring. The fake-port tests don't lift decision 24(k)'s production suffix gate.
+  - Gates stay NOT PASSED.
 - **S2 requirements from S6** (report `d9d5d267`, section 3.2 and H-S2), all carried by the S2 freeze:
   - a 128-bit nonce from `getrandom`, because `random_hex()` gives only 64 bits (`cloud_backup.rs:368-372`);
   - an attempt root that is not an auto-removing `TempDir` (`cloud_backup.rs:464-490`) and not in the restore-staging janitor's namespace (`cloud_recovery.rs:427-513`);
@@ -2982,7 +3042,8 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
   - `route_epoch_regression` (`control_state.rs:811`, raised from `update_guarded` and `apply`): `docs/HA-ACA.md`, control-state verify, with the dashboard hint and the OpenAPI 409. It is a directory code, not a failover code, so it is not in helper item 7.
   - `cloud_backup_collection_disabled` (409; lands with S6 slice B1, the S3 child; not yet in code or `docs/HA-ACA.md`): collection on a missing or unmarked authority refuses when `{prefix}writer-attempts/` holds any object (managed history), and a List error there also refuses. Legacy-visible change with B1: an unreadable or invalid authority refuses `Sets::collect` before `catalog()`, so the old partial janitor pass no longer runs. See the decision 24 addendum.
-  - `reader_memory_bindings_unsupported` (lands with K1c; not yet in code or `docs/HA-ACA.md`): a reader with a strict enrollment target refuses a configured memory-bindings file during configuration validation. See decision 27 addendum 1.
+  - `reader_memory_bindings_unsupported` (409; implemented by K1c `dd6fb81d`, which adds the `docs/HA-ACA.md` row; merged locally into batch 17, and on HA once batch 17 lands): a reader with a strict enrollment target refuses a configured memory-bindings file during configuration validation. See decision 27 addendum 1.
+  - `transfer_cli_only`, `transfer_dispatched`, `transfer_target_not_managed`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate` and `transfer_refused` (land with S5's verbs slice; not yet in `docs/HA-ACA.md`): the `transfer` verb refusals and outcomes. `lifecycle_target_mismatch` already exists in the slot primitive (`failover_lifecycle.rs:120`) but has no production caller; the others are not yet in code. `transfer_cli_only` also gets REG-008 docs on the REST cancel route. See the decision 23 addendum.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 

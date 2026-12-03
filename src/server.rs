@@ -95,7 +95,9 @@ mod writer_authority;
 mod writer_fence;
 #[cfg(test)]
 mod writer_fence_bench;
-pub use admin::{ServerOptions, configured_admin_router, read_token_file, selected_database};
+pub use admin::{
+    ServerOptions, configure_then_bind, configured_admin_router, read_token_file, selected_database,
+};
 pub use cloud_recovery::{CloudRestore, RecoveryError, RestoreMode, cloud_restore, cloud_sets};
 pub use compaction::{Managed, ManagedHandle};
 pub use failover::failover_command;
@@ -112,6 +114,32 @@ pub use writer_authority::{WriterAuthority, authority_command};
 pub use writer_authority::image::reader::{
     AttemptClaim, AttemptOutcome, AttemptView, read_attempt, read_attempts,
 };
+
+/// DD-009 S7 hook item 1, fault-barrier builds only: starts the private HA
+/// control channel named by `VLITE_HA_CONTROL` (if any), holding until its
+/// `go` gate.
+#[cfg(feature = "ha-fault-barriers")]
+#[doc(hidden)]
+pub fn start_ha_control() -> Result<(), String> {
+    writer_authority::barrier::control::start()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// DD-009 S7 hook item 1, fault-barrier builds only: an active control's
+/// shutdown park point, before the drain begins.
+#[cfg(feature = "ha-fault-barriers")]
+#[doc(hidden)]
+pub async fn park_ha_shutdown() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| match writer_authority::barrier::control::active() {
+        Some(control) => control
+            .park_point(writer_authority::barrier::control::Task::Shutdown)
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
 
 /// Emit a legacy stderr line and also capture it in the bounded server log buffer.
 pub fn log_stderr(level: &'static str, target: &'static str, message: impl Into<String>) {
@@ -277,6 +305,11 @@ pub struct Service {
     /// EPIC-002: serve mode and drain flag, shared across generations.
     serve: Arc<serve_mode::State>,
     writer_fence: writer_fence::WriterFence,
+    /// DD-009 S2: a disposable writer's claimed attempt, the identity its
+    /// fence was built with. Its archive runtime opens only on that
+    /// attempt's fresh backup-state (`Runtime::open_attempt`). Unset for
+    /// every other server.
+    writer_attempt: Option<Arc<writer_fence::attempt::AttemptIdentity>>,
     /// feature-aca-ha ITEM-010/014: when set, the backend trusts only a
     /// signed gateway principal envelope checked against its own fresh
     /// control state; standalone servers leave it unset.
@@ -387,6 +420,7 @@ impl Service {
             metrics_with_memory: false,
             serve: Arc::default(),
             writer_fence: writer_fence::WriterFence::disabled(),
+            writer_attempt: None,
             trust: None,
             reader: None,
             tenant_deployments: None,
@@ -644,6 +678,17 @@ impl Service {
         Ok(self)
     }
 
+    /// DD-009 S2: records a disposable writer's claimed attempt, the
+    /// identity `with_writer_fence`'s fence was built with, for its archive
+    /// runtime (`admin::configured_service`).
+    pub(in crate::server) fn with_writer_attempt(
+        mut self,
+        attempt: writer_fence::attempt::AttemptIdentity,
+    ) -> Self {
+        self.writer_attempt = Some(Arc::new(attempt));
+        self
+    }
+
     /// Internal authority stop notification, absent for existing deployments.
     #[doc(hidden)]
     pub fn writer_stop_signal(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
@@ -761,9 +806,13 @@ impl Service {
         })?;
         let hidden = guard::current();
         let fence = self.writer_fence.clone();
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        let site = writer_authority::request_site::current();
         let result = group
             .submit(bytes, permit, move |db| {
                 fence.verify_before_commit()?;
+                #[cfg(any(test, feature = "ha-fault-barriers"))]
+                let _section = writer_authority::request_site::commit_section(site);
                 guard::within(hidden, || operation(db))
             })
             .await?;
@@ -792,13 +841,19 @@ impl Service {
         let metrics = self.metrics.clone();
         let hidden = guard::current();
         let fence = self.writer_fence.clone();
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        let site = writer_authority::request_site::current();
         let result = tokio::task::spawn_blocking(move || {
             // The permit stays with the worker even if the HTTP client disconnects.
             let _permit = permit;
             let mut owner = database.write().map_err(internal)?;
             let db = owner.as_mut().ok_or_else(unavailable)?;
             fence.verify_before_commit()?;
-            let result = guard::within(hidden, || operation(db));
+            let result = {
+                #[cfg(any(test, feature = "ha-fault-barriers"))]
+                let _section = writer_authority::request_site::commit_section(site);
+                guard::within(hidden, || operation(db))
+            };
             if result
                 .as_ref()
                 .is_err_and(|error| error.code == "commit_indeterminate")
@@ -1710,6 +1765,16 @@ async fn observe(
     }
     let mutation = !read_request(request.method(), &route, &request_path);
     let enabled = service.writer_fence.epoch().is_some();
+    // DD-009 decision 22(d), test and fault-barrier builds only: a
+    // disposable writer's request is a barrier site under its own id.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    let site = service
+        .writer_fence
+        .barrier_site()
+        .map(|site| writer_authority::barrier::Site {
+            request: Some(request_id.clone()),
+            ..site
+        });
     let mut hidden = false;
     let handling = async {
         if public {
@@ -1744,7 +1809,7 @@ async fn observe(
                 )
                 .into_response(),
                 Ok(Some(role)) => {
-                    match rate_limit(&service, role)
+                    let admitted = rate_limit(&service, role)
                         .and_then(|()| {
                             authorize(
                                 &service,
@@ -1761,14 +1826,22 @@ async fn observe(
                                 &route,
                                 request.uri().path(),
                             )
-                        })
-                        .and_then(|()| {
-                            service.writer_fence.admit(
-                                request.method(),
-                                &route,
-                                request.uri().path(),
-                            )
-                        }) {
+                        });
+                    // A selected write, authorized, before the writer's own
+                    // admission (decision 22(d)).
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    if admitted.is_ok() && mutation {
+                        writer_authority::request_site::reach(
+                            writer_authority::barrier::Barrier::BeforeNewWriteAdmission,
+                            site.clone(),
+                        )
+                        .await;
+                    }
+                    match admitted.and_then(|()| {
+                        service
+                            .writer_fence
+                            .admit(request.method(), &route, request.uri().path())
+                    }) {
                         Err(error) => error.into_response(),
                         Ok(()) => {
                             request.extensions_mut().insert(role.clone());
@@ -1781,6 +1854,8 @@ async fn observe(
             }
         }
     };
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    let handling = writer_authority::request_site::scope(site.clone(), handling);
     let (mut response, receipt) = if enabled {
         writer_fence::track_request(writer_fence::diagnostic(&request_path), handling).await
     } else {
@@ -1802,6 +1877,16 @@ async fn observe(
         } else if !service.writer_fence.ready() {
             response = gateway::ambiguous_write().into_response();
         }
+    }
+    // The selected write passed its last authority verification and local
+    // guard; only its acknowledgement remains (decision 22(d)).
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    if enabled && mutation && response.status().is_success() {
+        writer_authority::request_site::reach(
+            writer_authority::barrier::Barrier::AfterFinalAuthorityCheckBeforeAck,
+            site,
+        )
+        .await;
     }
     if response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(

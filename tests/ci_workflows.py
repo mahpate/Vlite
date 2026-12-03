@@ -493,6 +493,61 @@ class Policy(unittest.TestCase):
             with self.subTest(test=name):
                 self.assertTrue(any(re.search(rf"\bfn {function}\b", source) for source in sources), name)
 
+    def test_the_s7_harness_joins_the_azurite_lane_with_only_its_own_feature(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = text.split("\n  ha-azurite:\n", 1)[1].split("\n  wasm:\n", 1)[0]
+        self.assertIn("    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n", job)
+        targets = re.search(r"\n      HA_AZURITE_TARGETS: (.+)\n", job).group(1).split()
+        self.assertEqual(targets, ["cloud_backup_azurite", "gateway_azurite", "reader_apply_azurite",
+                                   "writer_authority_azurite", "ha_chaos_azurite", "ha_disposable_writer_azurite"])
+        steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
+        # The legacy targets keep their ordinary `server` build; only the S7 target adds the test-only feature.
+        build = steps["name: Build the Azurite test targets"]
+        self.assertIn("if [ \"$target\" != ha_disposable_writer_azurite ]; then legacy+=(\"$target\"); fi", build)
+        self.assertIn('cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"\n', build)
+        self.assertIn("cargo test --locked --features server,ha-fault-barriers --no-run \\\n"
+                      "            --test ha_disposable_writer_azurite", build)
+        self.assertEqual(build.count("ha-fault-barriers"), 1)
+        run = steps["name: Run every Azurite target against Azurite 3.38.0, then fail if any failed"]
+        self.assertTrue(run.startswith("name: Run every Azurite target against Azurite 3.38.0, then fail if any "
+                                       "failed\n        timeout-minutes: 45\n"), run[:200])
+        self.assertIn('            if [ "$target" = ha_disposable_writer_azurite ]; then\n'
+                      "              features=server,ha-fault-barriers\n", run)
+        # The evidence directory reaches the S7 cargo process alone; inherited VLITE_* settings stay cleared.
+        self.assertEqual(run.count("VLITE_HA_S7_EVIDENCE_DIR"), 1)
+        self.assertIn('evidence=("VLITE_HA_S7_EVIDENCE_DIR=$logs/$target")\n', run)
+        self.assertIn("for name in $(compgen -e | grep -E '^(VLITE_|AZURITE_)' || true); do unset \"$name\"; done",
+                      run)
+        # One cargo invocation per target: never retried or excused, and a pass needs a nonzero count.
+        self.assertIn('env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \\\n'
+                      '              -- --ignored --test-threads=1 2>&1 | tee "$log"\n'
+                      "            code=${PIPESTATUS[0]}\n", run)
+        self.assertEqual(run.count("cargo test"), 1)
+        self.assertEqual(run.count("set +e"), 1)
+        self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -gt 0 ]; then', run)
+        # Capability and key files never reach the artifact, whatever their content: the sanitizer edits a
+        # staged copy only, and fails closed.
+        sanitize = steps["name: Sanitize the Azurite and test logs"]
+        self.assertTrue(sanitize.startswith("name: Sanitize the Azurite and test logs\n        id: sanitize\n"
+                                            "        if: failure()\n"), sanitize[:200])
+        self.assertIn("          set -euo pipefail\n", sanitize)
+        copy = 'cp -R "$logs" "$staged"\n'
+        special = "find \"$staged\" -mindepth 1 ! -type f ! -type d -delete\n"
+        delete = "find \"$staged\" -type f \\( -name '*.capability' -o -name '*.key' \\) -delete\n"
+        verify = 'if [ -n "$left" ]; then echo "::error::the sanitizer left entries it must remove"; exit 1; fi'
+        for line in (copy, special, delete, verify):
+            self.assertIn(line, sanitize)
+        self.assertLess(sanitize.index(copy), sanitize.index(special))
+        self.assertLess(sanitize.index(special), sanitize.index(delete))
+        self.assertLess(sanitize.index(delete), sanitize.index("sed -i -E"))
+        self.assertLess(sanitize.index("sed -i -E"), sanitize.index(verify))
+        self.assertNotIn('find "$logs"', sanitize, "the raw logs are copied, never edited")
+        # A failed sanitizer withholds the upload, and only the sanitized copy is ever uploaded.
+        upload = steps["uses: actions/upload-artifact@v4"]
+        self.assertIn("        if: failure() && steps.sanitize.outcome == 'success'\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/ha-azurite-artifact\n", upload)
+        self.assertNotIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
+
 
 class MutantsWorkflow(unittest.TestCase):
     """.github/workflows/mutants.yml: a dispatch-only, read-only fan-out of a mutant ledger."""

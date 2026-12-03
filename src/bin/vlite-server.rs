@@ -13,14 +13,15 @@ use vlite::{
     server::{
         BearerToken, CloudRestore, GatewayTrust, GatewayTrustConfig, GroupCommitConfig, Managed,
         ManagedHandle, ReaderApply, ReaderApplyConfig, RecoveryError, RestoreMode, ServeMode,
-        ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configured_admin_router,
-        read_token_file, secret_projection::SecretProjection, selected_database,
+        ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configure_then_bind,
+        configured_admin_router, read_token_file, secret_projection::SecretProjection,
+        selected_database,
     },
 };
 
 const USAGE: &str = "usage: vlite-server <database-path> [--providers-file <path> | VLITE_PROVIDERS_FILE] [--memory-bindings-file <path> | VLITE_MEMORY_BINDINGS_FILE] [--create-if-missing <dimensions> [--create-format 3|4|5]] (default 5: graph-enabled; 3 and 4 create plain vector files) [--bind <ip:port>] [--tls-cert <pem> --tls-key <pem>] [--otlp-endpoint <url>] [--grpc-bind <ip:port> [--grpc-tls-cert <pem> --grpc-tls-key <pem> [--grpc-tls-client-ca <pem>]]] [--allow-remote] [--ann-snapshot] [--lock-held-reads] [--group-commit [--group-commit-requests <1..16>] [--group-commit-bytes <1024..268435456>] [--group-commit-delay-ms <0..100>]] [--durability periodic|full|none] (default periodic) [--flush-interval-ms <1..60000>] (periodic only, default 60000; none keeps the database in memory only, needs --create-if-missing and loses all data when the server stops) [--encryption-key-file <path> | VLITE_ENCRYPTION_KEY | VLITE_ENCRYPTION_KEY_HEX] [--token-file <path> | --insecure-local]; admin: VLITE_AUTH_TOKEN or VLITE_AUTH_TOKEN_FILE; optional read-only: VLITE_READ_ONLY_TOKEN or VLITE_READ_ONLY_TOKEN_FILE; backups/credentials/persistent audit: VLITE_ADMIN_DIR; off-by-default schedules: VLITE_AUTO_MAINTENANCE_INTERVAL_SECS, VLITE_BACKUP_INTERVAL_SECS, VLITE_BACKUP_RETENTION_ENABLED=1, VLITE_BACKUP_RETAIN_LAST, VLITE_BACKUP_RETAIN_DAYS, VLITE_BACKUP_DRILL_EVERY, VLITE_BACKUP_DRILL_MAX_BYTES; VLITE_SLOW_QUERY_MS; VLITE_METRICS_WITH_MEMORY=1 (serve /metrics and the metrics summary while agent memory is configured; their totals then include memory data); dashboard sign-in (needs VLITE_ADMIN_DIR and an admin token): VLITE_TRUSTED_PROXY=1 behind a proxy that sets X-Forwarded-Proto/For, VLITE_SESSION_IDLE_MINUTES (default 30), VLITE_SESSION_MAX_HOURS (default 8), optional first super admin: VLITE_ADMIN_USERNAME with VLITE_ADMIN_PASSWORD_FILE; [--log-buffer <n>] (default 2000, maximum 100000); [--serve-mode standalone|writer|reader | VLITE_SERVE_MODE] (default standalone; reader serves an existing file read-only and refuses writes, creation, durability, group commit, ANN snapshots, gRPC and VLITE_ADMIN_DIR); [--reader-apply-file <json>] (reader mode only, no environment variable; JSON requires target_file, follower_dir, capacity_bytes (1..1073741824, 1 GiB cap), staleness_bound_ms (1..3600000), poll_interval_ms (positive and below the staleness bound); optional shared_key_file and isolated_pins (default false; pins with reader pin objects instead of set record writes); two private follower slots <follower_dir>/reader-a|reader-b; positional path must be <follower_dir>/reader-a/database.vlite; encrypted databases refused); opt-in Azure Blob cloud backup policy: PUT /v1/admin/cloud-backup (emulator shared key: VLITE_CLOUD_BACKUP_SHARED_KEY_FILE); offline isolated cloud restore: vlite-server cloud-sets | cloud-restore (run either without arguments for its usage); [--gateway-trust-file <json>] (feature-aca-ha gateway-trusted backend: data requests are authorized only by gateway-signed principal envelopes checked against the shared control state; refuses --insecure-local, --grpc-bind, --durability none and VLITE_ADMIN_DIR); DB-free gateway: vlite-server gateway --config <json>; its keys: vlite-server gateway-keygen; its shared control state: vlite-server control-state publish|update (run either without arguments for its usage; a database literally named gateway, gateway-keygen, control-state, failover, authority or tenant-deployment needs a ./ prefix); managed tenant deployments (offline; no cloud action): vlite-server tenant-deployment create|readers|migrate|retire|status|resume|cancel|... (run without a verb for usage); [--tenant-deployments-file <json>] (opt-in admin REST routes /v1/admin/tenant-deployments and /v1/admin/tenant-deployment-operations, intent-only with no cloud action; JSON requires target_file and object, optional shared_key_file; needs VLITE_ADMIN_DIR and an admin token, refuses --insecure-local and --durability none, and holds the admin directory so the offline tenant-deployment and control-state commands answer admin_dir_busy while it runs)\n\
 vlite-server failover report|execute --target-file <json> [options] (run without a verb for usage; execute requires the old writer at zero replicas and the exact report acknowledgement); unqualified automatic failover (GATE-005 open, off by default): vlite-server failover auto --config <json> | failover policy show|enable|disable --target-file <json> [options]\n\
-vlite-server authority init|show --target-file <json> [options] (run without a verb for usage)\n\
+vlite-server authority init|show|seed-publish --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
 Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)";
 
@@ -753,6 +754,16 @@ fn config() -> Result<Config, Box<dyn Error>> {
         .as_deref()
         .map(|file| ReaderApplyConfig::load(file, Path::new(&path)))
         .transpose()?;
+    if memory_bindings_file.is_some()
+        && reader_apply
+            .as_ref()
+            .is_some_and(|config| config.enrollment_target.is_some())
+    {
+        return Err(
+            "reader_memory_bindings_unsupported: strict readers cannot configure a memory-bindings file"
+                .into(),
+        );
+    }
     if usize::from(encryption_key_file.is_some())
         + usize::from(env_key.is_some())
         + usize::from(env_hex.is_some())
@@ -1056,6 +1067,11 @@ async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>, health: Option<Gr
 
 async fn run() -> Result<i32, Box<dyn Error>> {
     let mut config = config()?;
+    // DD-009 S7 hook item 2, fault-barrier builds only: with
+    // `VLITE_HA_CONTROL`, the private control channel starts first and holds
+    // the startup at its `go` gate, before any authority, listener or file.
+    #[cfg(feature = "ha-fault-barriers")]
+    tokio::task::spawn_blocking(vlite::server::start_ha_control).await??;
     #[cfg(feature = "otel")]
     let telemetry = vlite::server::telemetry::configure(config.otlp_endpoint.as_deref())?;
     #[cfg(not(feature = "otel"))]
@@ -1347,25 +1363,21 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         }
         None => service,
     };
-    let listener = match listener {
-        Some(listener) => listener,
-        None => match TcpListener::bind(config.bind).await {
-            Ok(listener) => listener,
+    // Review F1 (decision 22c): a disposable writer binds its data listener
+    // only once its router is configured (`configure_then_bind` below), so a
+    // refusal there, such as retained backup state, never binds one.
+    let disposable = config.writer_image_root.is_some();
+    let bound = if disposable {
+        None
+    } else {
+        match bind_data(listener, config.bind).await {
+            Ok(bound) => Some(bound),
             Err(error) => {
                 stop_apply(apply.take()).await;
                 let _ = service.close().await;
                 stop_trust(trust).await;
                 return Err(error.into());
             }
-        },
-    };
-    let address = match listener.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            stop_apply(apply.take()).await;
-            let _ = service.close().await;
-            stop_trust(trust).await;
-            return Err(error.into());
         }
     };
     let service = match &trust {
@@ -1401,7 +1413,17 @@ async fn run() -> Result<i32, Box<dyn Error>> {
     let started = match managed {
         Some(managed) => managed
             .serve(service.clone(), active, config.durability)
-            .map(|(router, handle)| (router, Some(handle))),
+            .map(|(router, handle)| (router, Some(handle), None)),
+        None if disposable => {
+            let bind = config.bind;
+            configure_then_bind(
+                service.clone(),
+                options(&config, database_path),
+                move || bind_data(None, bind),
+            )
+            .await
+            .map(|(router, bound)| (router, None, Some(bound)))
+        }
         None if config.archive_policy_file.is_some() => {
             let configuring = service.clone();
             let options = options(&config, database_path);
@@ -1413,12 +1435,12 @@ async fn run() -> Result<i32, Box<dyn Error>> {
                     )
                 })
                 .and_then(|result| result)
-                .map(|router| (router, None))
+                .map(|router| (router, None, None))
         }
         None => configured_admin_router(service.clone(), options(&config, database_path))
-            .map(|router| (router, None)),
+            .map(|router| (router, None, None)),
     };
-    let (router, handle) = match started {
+    let (router, handle, late) = match started {
         Ok(started) => started,
         Err(error) => {
             // Never leave a scheduler or the database open on failed startup.
@@ -1428,8 +1450,18 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             return Err(error.into());
         }
     };
+    let (listener, address) = bound
+        .or(late)
+        .expect("the data listener is bound before or after the router");
     if config.archive_policy_file.is_some() {
-        service.initialize_archive_base().await;
+        if config.writer_image_root.is_some() {
+            // Decision 22(e): a disposable writer's first baseline publication
+            // runs on a detached post-bind worker, so its listener serves
+            // while the data latch is still closed.
+            drop(service.spawn_initial_archive_base());
+        } else {
+            service.initialize_archive_base().await;
+        }
     }
     if let Some(apply) = &mut apply {
         apply.start(service.clone());
@@ -1450,6 +1482,19 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         )
         .await,
     )
+}
+
+/// The data listener, already bound or bound now, and its address.
+async fn bind_data(
+    listener: Option<TcpListener>,
+    bind: SocketAddr,
+) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(bind).await?,
+    };
+    let address = listener.local_addr()?;
+    Ok((listener, address))
 }
 
 /// Stops a gateway trust's control-state poller (blocking join, off the
@@ -1521,6 +1566,14 @@ async fn serve(
                 result = signals.recv() => (result, false),
                 () = authority_stop => (Ok(()), true),
             };
+            // DD-009 S7 hook item 4, fault-barrier builds only: an active
+            // control may park the shutdown here, before the drain begins. A
+            // control failure still stops the listeners.
+            #[cfg(feature = "ha-fault-barriers")]
+            if let Err(error) = vlite::server::park_ha_shutdown().await {
+                let _ = stop_tx.send(true);
+                return Err(std::io::Error::other(error));
+            }
             // Writer/reader: `/ready` answers 503 `draining` from here on.
             if let Some(service) = &draining {
                 service.begin_drain();

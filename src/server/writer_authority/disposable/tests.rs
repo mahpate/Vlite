@@ -26,6 +26,15 @@ use crate::server::{
     logs,
 };
 
+/// The S7 harness's own control client, for the gate tests that drive a
+/// started control channel over the wire. `barrier::control_tests` loads the
+/// same file as its own private module, which is intended: each test module
+/// keeps its copy private.
+#[cfg(all(unix, any(target_os = "linux", feature = "ha-fault-barriers")))]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../tests/support/ha_control/mod.rs"]
+mod client;
+
 const AUTHORITY: &str = "vlite/prod/authority.json";
 const PREFIX: &str = "vlite/prod/";
 /// Decision 26: the claim receipt of the transferred fixtures' epoch 2.
@@ -92,9 +101,15 @@ impl Fixture {
     /// A target created for `profile` whose published HA base (archived
     /// commits 5 and 6 included when `archived`) was transferred to E=2.
     fn transferred(profile: Option<WriterProfile>, archived: bool) -> Self {
+        Self::chained(profile, u64::from(archived))
+    }
+
+    /// [`Self::transferred`] whose base chain holds `checkpoints` archived
+    /// checkpoints of two commits each (5 and 6, then 7 and 8, ...).
+    fn chained(profile: Option<WriterProfile>, checkpoints: u64) -> Self {
         let (env, store, claim) = setup_ha_profiled(profile);
-        if archived {
-            checkpoint_ha(&env, &store, &claim, 5..=6);
+        for n in 0..checkpoints {
+            checkpoint_ha(&env, &store, &claim, 5 + 2 * n..=6 + 2 * n);
         }
         let observed = store.read().unwrap();
         store
@@ -223,12 +238,25 @@ fn refused(error: &str, code: &str) {
 /// Opens the prepared attempt's database, as the binary does next, and
 /// enrolls it.
 fn enroll(authority: WriterAuthority) -> Result<Service, String> {
+    enroll_with(authority, None)
+}
+
+/// `enroll`, with group commit configured first when `group` is set, as the
+/// binary configures it before the writer authority.
+fn enroll_with(
+    authority: WriterAuthority,
+    group: Option<crate::server::GroupCommitConfig>,
+) -> Result<Service, String> {
     let (database, _) = authority.image_paths().expect("a prepared image");
-    Service::try_new(crate::Database::open(&database).unwrap())
+    let service = Service::try_new(crate::Database::open(&database).unwrap())
         .unwrap()
         .with_serve_mode(ServeMode::Writer)
-        .unwrap()
-        .with_writer_authority(authority)
+        .unwrap();
+    let service = match group {
+        Some(config) => service.with_group_commit(config).unwrap(),
+        None => service,
+    };
+    service.with_writer_authority(authority)
 }
 
 /// The attempt is quarantined with `reason` at `stage` (section 7).
@@ -495,6 +523,7 @@ fn typed_startup_refusals_name_their_code_and_status() {
     let lines = [
         (image::base_missing(), 409),
         (image::root_unverified("unverified"), 409),
+        (image::attempt_exists("directory"), 409),
         (image::check_space(Path::new("."), u64::MAX).unwrap_err(), 507),
         (mismatch("mismatch"), 409),
         (describe(AuthorityError::Lost), 409),
@@ -511,6 +540,11 @@ fn typed_startup_refusals_name_their_code_and_status() {
         ),
         (NEEDS_BUDGET.to_owned(), 400),
         (memory_bindings_unsupported(), 409),
+        (
+            "writer_archive_state_not_fresh: the attempt's backup-state holds retained backup state"
+                .to_owned(),
+            409,
+        ),
     ];
     for (error, expected) in lines {
         let code = error.split_once(": ").unwrap().0;
@@ -531,52 +565,118 @@ fn typed_startup_refusals_name_their_code_and_status() {
     }
 }
 
-/// Decision 16a: a full volume reported by the download or the replay is
-/// `writer_image_space_insufficient`; any other error is unchanged.
+/// Decision 16a and review F5: a restore is `writer_image_space_insufficient`
+/// only when one of its own local writes reported a full volume, typed, to
+/// its watch: each platform code and `StorageFull`, also inside an engine
+/// error. Its error text is never read: a store's message that mentions a
+/// full volume, contextual or quoted, is unchanged, and so is a local write
+/// that failed otherwise or a full one reported while nothing watched.
 #[cfg(any(unix, windows))]
 #[test]
-fn a_full_volume_is_space_insufficient() {
+fn only_a_typed_local_full_write_is_space_insufficient() {
     #[cfg(unix)]
     let codes = [libc::ENOSPC, libc::EDQUOT];
     #[cfg(windows)]
     let codes = [112, 39];
+    let full = std::io::Error::from_raw_os_error;
+    let error =
+        "writer_authority_base_mismatch: the archived segments do not extend the baseline: I/O error"
+            .to_owned();
     for code in codes {
-        let error = format!(
-            "cloud_store_failed: the cloud store refused the request (local write failed: {})",
-            std::io::Error::from_raw_os_error(code)
-        );
-        let mapped = image::full_volume(error.clone());
+        let watch = image::LocalFull::watch();
+        image::note_local_write(&full(code));
+        let mapped = image::full_volume(&watch, error.clone());
         refused(&mapped, "writer_image_space_insufficient");
         assert!(mapped.ends_with(&error), "{mapped}");
     }
-    let replay = format!(
-        "writer_authority_base_mismatch: the archived segments do not extend the baseline: {}",
-        crate::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
-    );
-    refused(
-        &image::full_volume(replay),
-        "writer_image_space_insufficient",
-    );
-    let denied = format!(
-        "writer_authority_unavailable: cannot install the archived base: {}",
-        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
-    );
-    for other in [
-        "cloud_store_failed: the cloud store refused the request (injected refusal)",
-        denied.as_str(),
+    for engine in [
+        crate::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+        crate::Error::CommitIndeterminate(full(codes[0])),
     ] {
-        assert_eq!(image::full_volume(other.to_owned()), other);
+        let watch = image::LocalFull::watch();
+        image::note_engine_write(&engine);
+        refused(
+            &image::full_volume(&watch, error.clone()),
+            "writer_image_space_insufficient",
+        );
     }
-    let full = image::io_refusal(
+    let contextual = format!(
+        "cloud_store_failed: the cloud store refused the request (local write failed: {})",
+        full(codes[0])
+    );
+    let quoted = format!(
+        "writer_authority_base_mismatch: the archived segments do not extend the baseline: \"{}\"",
+        full(codes[1])
+    );
+    let remote = format!(
+        "cloud_store_unavailable: the cloud store did not confirm the request (HTTP 507: {}); retry",
+        std::io::Error::from(std::io::ErrorKind::StorageFull)
+    );
+    let watch = image::LocalFull::watch();
+    for text in [contextual, quoted, remote] {
+        assert_eq!(image::full_volume(&watch, text.clone()), text);
+    }
+    image::note_local_write(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    image::note_engine_write(&crate::Error::Locked);
+    assert_eq!(image::full_volume(&watch, error.clone()), error);
+    drop(watch);
+    image::note_local_write(&full(codes[0]));
+    let watch = image::LocalFull::watch();
+    assert_eq!(image::full_volume(&watch, error.clone()), error);
+    let installed = image::io_refusal(
         "install the restored database",
         std::io::Error::from(std::io::ErrorKind::StorageFull),
     );
-    refused(&full, "writer_image_space_insufficient");
+    refused(&installed, "writer_image_space_insufficient");
+}
+
+/// Decision 3 (S2c ruling): while the io::Error still exists, a full volume
+/// is recognized from its kind or its raw code, each pinned here (EDQUOT
+/// is no `StorageFull` kind). Any other error still refuses, with
+/// another code.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_io_error_is_full_by_its_kind_or_its_platform_code() {
+    #[cfg(target_os = "linux")]
+    let codes = [(libc::ENOSPC, 28), (libc::EDQUOT, 122)];
+    #[cfg(target_os = "macos")]
+    let codes = [(libc::ENOSPC, 28), (libc::EDQUOT, 69)];
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    let codes = [(libc::ENOSPC, libc::ENOSPC), (libc::EDQUOT, libc::EDQUOT)];
+    #[cfg(windows)]
+    let codes = [(112, 112), (39, 39)];
+    for (code, pinned) in codes {
+        assert_eq!(code, pinned);
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(image::is_full(&error), "{code}");
+        refused(
+            &image::io_refusal("write image.json", error),
+            "writer_image_space_insufficient",
+        );
+    }
+    assert!(image::is_full(&std::io::Error::from(
+        std::io::ErrorKind::StorageFull
+    )));
+    #[cfg(unix)]
+    let unrecognized = [libc::EFBIG, libc::EACCES, libc::EIO];
+    // ERROR_FILE_TOO_LARGE, ERROR_ACCESS_DENIED, ERROR_WRITE_FAULT.
+    #[cfg(windows)]
+    let unrecognized = [223, 5, 29];
+    for code in unrecognized {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(!image::is_full(&error), "{code}");
+        refused(
+            &image::io_refusal("write image.json", error),
+            "writer_authority_unavailable",
+        );
+    }
 }
 
 #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
 mod flow {
     use std::time::Duration;
+
+    use axum::http::StatusCode;
 
     use super::*;
     use crate::server::{
@@ -912,10 +1012,11 @@ mod flow {
         enroll(authority).unwrap();
     }
 
-    /// A data store whose downloads fail as a full local volume does.
-    struct FullVolume(Arc<Memory>);
+    /// A data store whose downloads fail with the text of a full local
+    /// volume, though no local write failed.
+    struct SaysFullVolume(Arc<Memory>);
 
-    impl ObjectStore for FullVolume {
+    impl ObjectStore for SaysFullVolume {
         fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
             self.0.get(name, max)
         }
@@ -950,31 +1051,26 @@ mod flow {
         }
     }
 
-    /// Decision 16a: a volume that fills during the download is 507 and
-    /// quarantines the attempt; the pin is still released.
+    /// Review F5: a store error that only says a local write failed for a
+    /// full volume, while none of this restore's local writes failed, is no
+    /// full volume. The start refuses with the store's own code and
+    /// quarantines the attempt under it; the pin is still released.
     #[test]
-    fn a_volume_that_fills_during_the_restore_quarantines_the_attempt() {
+    fn a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient() {
         let fixture = Fixture::transferred(DISPOSABLE, false);
         let mut authority = fixture.authority(BUDGET);
         let (meta, _) = fixture.env.sets.coordination();
         authority.sets = Sets::new(
             meta,
-            Arc::new(FullVolume(fixture.env.data.clone())),
+            Arc::new(SaysFullVolume(fixture.env.data.clone())),
             false,
             PREFIX.into(),
         );
         image::queue_nonce([0x81; 16]);
         let error = authority.prepare_image(&fixture.root).unwrap_err();
-        refused(&error, "writer_image_space_insufficient");
-        assert!(
-            error.contains("the volume filled during the restore"),
-            "{error}"
-        );
-        quarantined(
-            &fixture.attempt(&hex(0x81)),
-            "writer_image_space_insufficient",
-            "intent",
-        );
+        refused(&error, "cloud_store_failed");
+        assert!(error.contains("(local write failed: "), "{error}");
+        quarantined(&fixture.attempt(&hex(0x81)), "cloud_store_failed", "intent");
         assert_eq!((fixture.env.pins(), fixture.puts()), (0, 0));
     }
 
@@ -983,7 +1079,7 @@ mod flow {
     /// last durable stage, `intent`; the pin is still released.
     #[test]
     fn storage_full_on_a_download_or_replay_write_quarantines_at_intent() {
-        for (byte, phase) in [(0xd1, Phase::DownloadWrite), (0xd2, Phase::ReplayWrite)] {
+        for (byte, phase) in [(0xe3, Phase::DownloadWrite), (0xe4, Phase::ReplayWrite)] {
             let fixture = Fixture::transferred(DISPOSABLE, true);
             let attempt = fixture.attempt(&hex(byte));
             let staging = attempt.join("download");
@@ -1414,5 +1510,1109 @@ mod flow {
         barrier::release(RUN, Barrier::AfterClaimBeforeFirstHead, &site, WAIT).unwrap();
 
         assert_eq!(startup.join().unwrap(), Ok(Some(2)));
+    }
+
+    const S2D_WAIT: Duration = Duration::from_secs(30);
+
+    /// The attempt site of nonce `byte` at the transferred fixtures' E=2.
+    fn site_of(fixture: &Fixture, byte: u8) -> Site {
+        Site {
+            tenant: fixture.record().scope_id,
+            attempt: hex(byte),
+            epoch: 2,
+            request: None,
+        }
+    }
+
+    /// `prepare_image` of nonce `byte` on its own thread; the receiver gets
+    /// its outcome.
+    fn prepare_on_thread(
+        fixture: &Fixture,
+        byte: u8,
+    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        std::thread::spawn(move || {
+            image::queue_nonce([byte; 16]);
+            let _ = tx.send(authority.prepare_image(&root).map(drop));
+        });
+        rx
+    }
+
+    /// Waits for `done`, which must come without a pause at `barrier`; a
+    /// paused thread is resumed before the failure is reported.
+    #[track_caller]
+    fn done_unpaused<T: std::fmt::Debug>(
+        done: &std::sync::mpsc::Receiver<T>,
+        run: &str,
+        barrier: Barrier,
+        site: &Site,
+    ) -> T {
+        match done.recv_timeout(S2D_WAIT) {
+            Ok(value) => value,
+            Err(error) => {
+                let paused = barrier::wait_arrival(run, barrier, site, Duration::ZERO).is_ok();
+                barrier::disarm(run, barrier, site);
+                panic!("{barrier:?} paused: {paused} ({error})");
+            }
+        }
+    }
+
+    /// Decision 22(d), as the coordinator confirmed it: a replay frame is
+    /// one archived checkpoint of the base's chain, so `during-restore-replay`
+    /// is reached once per checkpoint, verified and not yet applied, before
+    /// the restored witness. Three checkpoints reach it exactly three times.
+    #[test]
+    fn the_replay_barrier_is_reached_once_per_archived_checkpoint() {
+        const RUN: &str = "s2d-replay-frames";
+        let fixture = Fixture::chained(DISPOSABLE, 3);
+        assert_eq!(fixture.record().base.unwrap().sequence, 10);
+        let third = site_of(&fixture, 0xf1);
+        barrier::arm(RUN, Barrier::DuringRestoreReplay, third.clone(), 3).unwrap();
+        let startup = prepare_on_thread(&fixture, 0xf1);
+        if let Err(error) =
+            barrier::wait_arrival(RUN, Barrier::DuringRestoreReplay, &third, S2D_WAIT)
+        {
+            barrier::disarm(RUN, Barrier::DuringRestoreReplay, &third);
+            panic!("the third checkpoint was not reached: {error}");
+        }
+        let attempt = fixture.attempt(&hex(0xf1));
+        assert_eq!(json_file(&attempt.join("image.json"))["stage"], "intent");
+        assert!(!attempt.join("database.vlite").exists());
+        barrier::release(RUN, Barrier::DuringRestoreReplay, &third, S2D_WAIT).unwrap();
+        startup.recv_timeout(S2D_WAIT).unwrap().unwrap();
+
+        let fourth = site_of(&fixture, 0xf2);
+        barrier::arm(RUN, Barrier::DuringRestoreReplay, fourth.clone(), 4).unwrap();
+        let startup = prepare_on_thread(&fixture, 0xf2);
+        done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &fourth).unwrap();
+        assert!(
+            barrier::disarm(RUN, Barrier::DuringRestoreReplay, &fourth),
+            "a fourth occurrence never came"
+        );
+    }
+
+    /// A snapshot-only base has no archived checkpoint to replay, so its
+    /// restore never reaches `during-restore-replay`.
+    #[test]
+    fn a_snapshot_base_reaches_no_replay_barrier() {
+        const RUN: &str = "s2d-replay-snapshot";
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let site = site_of(&fixture, 0xf3);
+        barrier::arm(RUN, Barrier::DuringRestoreReplay, site.clone(), 1).unwrap();
+        let startup = prepare_on_thread(&fixture, 0xf3);
+        done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &site).unwrap();
+        assert!(barrier::disarm(RUN, Barrier::DuringRestoreReplay, &site));
+        assert_eq!(
+            json_file(&fixture.attempt(&hex(0xf3)).join("image.json"))["stage"],
+            "restored"
+        );
+    }
+
+    /// Only the disposable restore enters its site. On a thread whose
+    /// disposable restore just used the site (now armed), a legacy startup
+    /// restore, a cloud recovery replay and a reader's follow of chains
+    /// with checkpoints reach nothing.
+    #[test]
+    fn only_the_disposable_restore_reaches_the_replay_barrier() {
+        use crate::server::cloud_backup::{
+            PinKind,
+            archive::{ArchiveTarget, Follow},
+        };
+        const RUN: &str = "s2d-replay-others";
+        let fixture = Fixture::chained(DISPOSABLE, 2);
+        let legacy = Fixture::chained(None, 2);
+        let base = fixture.record().base.unwrap();
+        let site = site_of(&fixture, 0xf4);
+        let (armed, arming) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut disposable = fixture.authority(BUDGET);
+        let mut startup = legacy.authority(None);
+        let (root, sets) = (fixture.root.clone(), fixture.env.sets.clone());
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            image::queue_nonce([0xf4; 16]);
+            disposable.prepare_image(&root).unwrap();
+            done.send("disposable").unwrap();
+            arming.recv().unwrap();
+            let restored = startup.prepare_database(&dir.join("legacy.vlite")).unwrap();
+            assert_eq!(restored.unwrap()["sequence"], 8);
+            let pin = sets
+                .pin(&base.set_id, "s2d replay", PinKind::Operation, now())
+                .unwrap();
+            let fetch = |name: &str| {
+                let at = dir.join(name);
+                create_private_subdir(&at).unwrap();
+                (sets.fetch(&base.set_id, &pin.id, &at).unwrap(), at)
+            };
+            let (fetched, at) = fetch("recovery");
+            let replayed = sets
+                .replay_archive_ha(&fetched, ArchiveTarget::Sequence(8), &at, &base)
+                .unwrap();
+            assert_eq!(replayed.segments, 2);
+            let (fetched, _) = fetch("reader");
+            let followed = sets
+                .follow_archive_ha(&fetched.record, &fetched.manifest, &fetched.database, &base)
+                .unwrap();
+            assert_eq!(
+                followed,
+                Follow::Applied {
+                    sequence: 8,
+                    segments: 2
+                }
+            );
+            sets.release(&base.set_id, &pin.id, now()).unwrap();
+            done.send("others").unwrap();
+        });
+        assert_eq!(finished.recv_timeout(S2D_WAIT).unwrap(), "disposable");
+        barrier::arm(RUN, Barrier::DuringRestoreReplay, site.clone(), 1).unwrap();
+        armed.send(()).unwrap();
+        assert_eq!(
+            done_unpaused(&finished, RUN, Barrier::DuringRestoreReplay, &site),
+            "others"
+        );
+        worker.join().unwrap();
+        assert!(barrier::disarm(RUN, Barrier::DuringRestoreReplay, &site));
+    }
+
+    /// The archive runtime a disposable writer's archive policy installs, as
+    /// `admin::configured_service` does: opened through `open_attempt` with
+    /// the claimed attempt's identity on its private backup-state (decision
+    /// 22a), seeded and configured, over this fixture's stores.
+    fn archive_runtime(
+        fixture: &Fixture,
+        service: &Service,
+        database: &Path,
+        backup_state: &Path,
+    ) -> Arc<crate::server::backup_policy::Runtime> {
+        use crate::server::{
+            backup_policy::{Handle, Runtime},
+            ops::Schedule,
+        };
+        service
+            .ops
+            .configure(
+                None,
+                Some(database.to_path_buf()),
+                None,
+                &Schedule::default(),
+            )
+            .unwrap();
+        let (meta, data) = (fixture.env.meta.clone(), fixture.env.data.clone());
+        let attempt = service.writer_attempt.clone().expect("a claimed attempt");
+        let runtime = Runtime::open_attempt_with(
+            backup_state.to_path_buf(),
+            &attempt,
+            Box::new(move |target: &Target| {
+                Ok(Sets::new(
+                    meta.clone(),
+                    data.clone(),
+                    false,
+                    target.prefix.clone(),
+                ))
+            }),
+        )
+        .unwrap();
+        let handle = Handle::new(service);
+        let installation = fixture.record().installation_id;
+        runtime.seed_installation(&installation).unwrap();
+        runtime
+            .configure(fixture.policy(BUDGET), &handle, now())
+            .unwrap();
+        Arc::new(runtime)
+    }
+
+    /// Decision 22(h): `after-claim-before-first-head` has two ordered
+    /// placements with one site identity. Armed for occurrence 1 before the
+    /// attempt continues, the startup's pre-bind placement pauses with the
+    /// claim receipt published and no first head, before the startup has
+    /// returned a service, so before any listener can bind. The release
+    /// ends the arming, so the post-bind first-head worker's occurrence
+    /// passes unarmed and publishes this attempt's first head.
+    #[test]
+    fn the_pre_bind_claim_barrier_parks_before_any_service_and_the_worker_passes_unarmed() {
+        use crate::server::backup_policy::Handle;
+        const RUN: &str = "s2d-22h";
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let site = site_of(&fixture, 0xf5);
+        barrier::arm(RUN, Barrier::AfterClaimBeforeFirstHead, site.clone(), 1).unwrap();
+        let (tx, started) = std::sync::mpsc::channel();
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        std::thread::spawn(move || {
+            image::queue_nonce([0xf5; 16]);
+            let service = authority.prepare_image(&root).and_then(|_| {
+                let paths = authority.image_paths().unwrap();
+                enroll(authority).map(|service| (service, paths))
+            });
+            let _ = tx.send(service);
+        });
+        if let Err(error) =
+            barrier::wait_arrival(RUN, Barrier::AfterClaimBeforeFirstHead, &site, S2D_WAIT)
+        {
+            barrier::disarm(RUN, Barrier::AfterClaimBeforeFirstHead, &site);
+            panic!("the pre-bind placement was not reached: {error}");
+        }
+        assert!(started.try_recv().is_err(), "no service while paused");
+        assert!(fixture.env.meta.raw(CLAIM).is_some());
+        assert!(fixture.record().head.is_none());
+        barrier::release(RUN, Barrier::AfterClaimBeforeFirstHead, &site, S2D_WAIT).unwrap();
+        let (service, (database, backup_state)) = started.recv_timeout(S2D_WAIT).unwrap().unwrap();
+        assert_eq!(service.writer_fence.first_head_site(), Some(site.clone()));
+        assert!(!service.writer_fence.ready());
+
+        let runtime = archive_runtime(&fixture, &service, &database, &backup_state);
+        let handle = Handle::new(&service);
+        let (tx, worked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            runtime.initial_base(&handle);
+            let _ = tx.send(());
+        });
+        done_unpaused(&worked, RUN, Barrier::AfterClaimBeforeFirstHead, &site);
+        assert!(service.writer_fence.ready());
+        let head = fixture.record().head.unwrap();
+        assert_eq!((head.epoch, head.index_sha256), (2, None));
+    }
+
+    /// Decision 22(e): a disposable writer's first baseline publication runs
+    /// on a post-bind worker. Spawning it returns at once while the worker
+    /// waits at its `after-claim-before-first-head` placement, so the served
+    /// router answers before any baseline: data and `/ready` are 503
+    /// `writer_archive_not_ready`, while the exact run trigger is admitted
+    /// on ownership and its run publishes the first head (A01). Released,
+    /// the worker finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_head_worker_runs_beside_the_served_router() {
+        use crate::server::{admin::AdminState, backup_policy::Handle};
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        const RUN: &str = "s2d-22e";
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        let (mut service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            image::queue_nonce([0xf6; 16]);
+            authority.prepare_image(&root).unwrap();
+            let paths = authority.image_paths().unwrap();
+            (enroll(authority).unwrap(), paths)
+        })
+        .await
+        .unwrap();
+        let runtime = archive_runtime(&fixture, &service, &database, &backup_state);
+        let state = AdminState::default();
+        let _ = state.cloud.set(runtime.clone());
+        service.admin = Arc::new(state);
+        service.ops.configure_cloud(runtime, Handle::new(&service));
+        let site = service.writer_fence.first_head_site().unwrap();
+        assert_eq!(site, site_of(&fixture, 0xf6));
+        let _armed = Disarming::arm(RUN, &[Barrier::AfterClaimBeforeFirstHead], &site);
+        let worker = service.spawn_initial_archive_base();
+        let arrived = {
+            let site = site.clone();
+            tokio::task::spawn_blocking(move || {
+                barrier::wait_arrival(RUN, Barrier::AfterClaimBeforeFirstHead, &site, S2D_WAIT)
+            })
+            .await
+            .unwrap()
+        };
+        if let Err(error) = arrived {
+            barrier::disarm(RUN, Barrier::AfterClaimBeforeFirstHead, &site);
+            panic!("no post-bind worker reached its placement: {error}");
+        }
+        assert!(!worker.is_finished());
+        let router = crate::server::configured_routes(service.clone());
+        let call = |method: &str, path: &str, body: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body["error"]["code"].as_str().map(str::to_owned))
+            }
+        };
+        let not_ready = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("writer_archive_not_ready".to_owned()),
+        );
+        assert_eq!(call("GET", "/ready", "").await, not_ready);
+        assert_eq!(
+            call("PUT", "/v1/vectors/10", r#"{"vector":[1.0,0.5,-1.0]}"#).await,
+            not_ready
+        );
+        assert_eq!(
+            call("POST", "/v1/admin/cloud-backup/run", "").await,
+            (StatusCode::CREATED, None)
+        );
+        assert!(service.writer_fence.ready());
+        assert_eq!(call("GET", "/ready", "").await, (StatusCode::OK, None));
+        tokio::task::spawn_blocking(move || {
+            barrier::release(RUN, Barrier::AfterClaimBeforeFirstHead, &site, S2D_WAIT)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(S2D_WAIT, worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    const VECTOR: &str = r#"{"vector":[1.0,0.5,-1.0]}"#;
+
+    /// One request through `router`: its status, headers and JSON body.
+    async fn call(
+        router: &axum::Router,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A disposable writer of nonce `byte` that serves: its first baseline
+    /// was published by an exact run and confirmed, and its router.
+    async fn serving(byte: u8) -> (Fixture, Service, axum::Router) {
+        serving_with(byte, None).await
+    }
+
+    /// `serving`, with group commit on when `group` is set.
+    async fn serving_with(
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) -> (Fixture, Service, axum::Router) {
+        use crate::server::{admin::AdminState, backup_policy::Handle};
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        let (mut service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            image::queue_nonce([byte; 16]);
+            authority.prepare_image(&root).unwrap();
+            let paths = authority.image_paths().unwrap();
+            (enroll_with(authority, group).unwrap(), paths)
+        })
+        .await
+        .unwrap();
+        let runtime = archive_runtime(&fixture, &service, &database, &backup_state);
+        let state = AdminState::default();
+        let _ = state.cloud.set(runtime.clone());
+        service.admin = Arc::new(state);
+        let handle = Handle::new(&service);
+        tokio::task::spawn_blocking(move || runtime.run_now(&handle))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(service.writer_fence.ready());
+        let router = crate::server::configured_routes(service.clone());
+        (fixture, service, router)
+    }
+
+    fn sequence(service: &Service) -> u64 {
+        service.database.read().unwrap().as_ref().unwrap().sequence
+    }
+
+    /// The site of the next request on `router`, whose generated id follows
+    /// that of one more request answered now (S7: arm the next counter).
+    async fn next_request_site(router: &axum::Router, service: &Service) -> Site {
+        let (status, headers, _) = call(router, "GET", "/health", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let (pid, counter) = headers["x-request-id"]
+            .to_str()
+            .unwrap()
+            .split_once('-')
+            .unwrap();
+        Site {
+            request: Some(format!("{pid}-{}", counter.parse::<u64>().unwrap() + 1)),
+            ..service.writer_fence.barrier_site().unwrap()
+        }
+    }
+
+    async fn wait_arrival_async(run: &'static str, barrier: Barrier, site: &Site) {
+        let at = site.clone();
+        let arrived =
+            tokio::task::spawn_blocking(move || barrier::wait_arrival(run, barrier, &at, S2D_WAIT))
+                .await
+                .unwrap();
+        if let Err(error) = arrived {
+            barrier::disarm(run, barrier, site);
+            panic!("{barrier:?} was not reached: {error}");
+        }
+    }
+
+    async fn release_async(run: &'static str, barrier: Barrier, site: &Site) {
+        let at = site.clone();
+        tokio::task::spawn_blocking(move || barrier::release(run, barrier, &at, S2D_WAIT))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Barriers a test armed, all disarmed when it ends, also when it fails:
+    /// a request or worker paused at one would otherwise never resume, and a
+    /// tokio test's runtime waits for its blocking threads.
+    struct Disarming(&'static str, Vec<(Barrier, Site)>);
+
+    impl Disarming {
+        fn arm(run: &'static str, barriers: &[Barrier], site: &Site) -> Self {
+            for &barrier in barriers {
+                barrier::arm(run, barrier, site.clone(), 1).unwrap();
+            }
+            Self(
+                run,
+                barriers
+                    .iter()
+                    .map(|&barrier| (barrier, site.clone()))
+                    .collect(),
+            )
+        }
+    }
+
+    impl Drop for Disarming {
+        fn drop(&mut self) {
+            for (barrier, site) in &self.1 {
+                barrier::disarm(self.0, *barrier, site);
+            }
+        }
+    }
+
+    /// Moves the authority to E+1 with the exact observation, as a transfer
+    /// does while the old writer is paused.
+    fn transfer(fixture: &Fixture) {
+        let observed = fixture.store.read().unwrap();
+        fixture
+            .store
+            .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+            .unwrap();
+    }
+
+    /// Decision 22(d): a selected write reaches its request-scoped barriers
+    /// at its own generated request id, in order: at admission (nothing
+    /// committed, no lock), after the pre-commit verification and at its
+    /// frame's flush (both inside the commit section, which holds the owner
+    /// lock), and after its last authority verification (committed, lock
+    /// released). Released, it succeeds (204) under that id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_selected_write_reaches_its_request_barriers_in_order() {
+        request_barriers_in_order("s2d-request-order", 0xf7, None).await;
+    }
+
+    /// The group-commit leg of decision 22(d): with group commit on, the
+    /// request's site is captured in its task and moved into its job, so the
+    /// job reaches the same barriers in the same order on the committing
+    /// thread, after the job's own pre-commit verification.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_committed_write_reaches_its_request_barriers_in_order() {
+        let group = Some(crate::server::GroupCommitConfig::default());
+        request_barriers_in_order("s2d-group-order", 0xe6, group).await;
+    }
+
+    async fn request_barriers_in_order(
+        run: &'static str,
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) {
+        let grouped = group.is_some();
+        let (_fixture, service, router) = serving_with(byte, group).await;
+        assert_eq!(service.group_commit.is_some(), grouped);
+        let site = next_request_site(&router, &service).await;
+        let order = [
+            Barrier::BeforeNewWriteAdmission,
+            Barrier::AfterCommitCheckBeforeLocalMutation,
+            Barrier::BeforeLocalFlush,
+            Barrier::AfterFinalAuthorityCheckBeforeAck,
+        ];
+        let _armed = Disarming::arm(run, &order, &site);
+        let c0 = sequence(&service);
+        let pending = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, "PUT", "/v1/vectors/10", VECTOR).await }
+        });
+        for barrier in order {
+            wait_arrival_async(run, barrier, &site).await;
+            let locked = service.database.try_read().is_err();
+            let committing = matches!(
+                barrier,
+                Barrier::AfterCommitCheckBeforeLocalMutation | Barrier::BeforeLocalFlush
+            );
+            assert_eq!(locked, committing, "{barrier:?}");
+            if !committing {
+                let committed = barrier == Barrier::AfterFinalAuthorityCheckBeforeAck;
+                assert_eq!(sequence(&service), c0 + u64::from(committed), "{barrier:?}");
+            }
+            release_async(run, barrier, &site).await;
+        }
+        let (status, headers, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            headers["x-request-id"],
+            site.request.clone().unwrap().as_str()
+        );
+        assert_eq!(sequence(&service), c0 + 1);
+    }
+
+    /// `after-commit-check-before-local-mutation` (S7 B08): the pause comes
+    /// after the pre-commit verification, so a transfer during it still lets
+    /// the old attempt commit into its own database, and the final
+    /// verification answers 502 `write_outcome_unknown`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transfer_after_the_commit_check_leaves_the_outcome_unknown() {
+        transfer_after_the_commit_check("s2d-b08", 0xf8, None).await;
+    }
+
+    /// B08 on the group-commit leg: the job's pause also comes after its own
+    /// pre-commit verification.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_committed_transfer_after_the_commit_check_leaves_the_outcome_unknown() {
+        let group = Some(crate::server::GroupCommitConfig::default());
+        transfer_after_the_commit_check("s2d-group-b08", 0xe7, group).await;
+    }
+
+    async fn transfer_after_the_commit_check(
+        run: &'static str,
+        byte: u8,
+        group: Option<crate::server::GroupCommitConfig>,
+    ) {
+        let barrier = Barrier::AfterCommitCheckBeforeLocalMutation;
+        let grouped = group.is_some();
+        let (fixture, service, router) = serving_with(byte, group).await;
+        assert_eq!(service.group_commit.is_some(), grouped);
+        let site = next_request_site(&router, &service).await;
+        let _armed = Disarming::arm(run, &[barrier], &site);
+        let c0 = sequence(&service);
+        let pending = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, "PUT", "/v1/vectors/10", VECTOR).await }
+        });
+        wait_arrival_async(run, barrier, &site).await;
+        transfer(&fixture);
+        release_async(run, barrier, &site).await;
+        let (status, _, body) = pending.await.unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("write_outcome_unknown")),
+            "{body}"
+        );
+        assert_eq!(
+            sequence(&service),
+            c0 + 1,
+            "committed into its own database"
+        );
+    }
+
+    /// `after-final-authority-check-before-ack` (S7 B02): the pause comes
+    /// after the selected write's last authority verification, so a transfer
+    /// during it is the permitted residual: the write still succeeds (204).
+    /// The next write is checked again and refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transfer_after_the_final_check_is_the_permitted_residual() {
+        const RUN: &str = "s2d-b02";
+        let barrier = Barrier::AfterFinalAuthorityCheckBeforeAck;
+        let (fixture, service, router) = serving(0xf9).await;
+        let site = next_request_site(&router, &service).await;
+        let _armed = Disarming::arm(RUN, &[barrier], &site);
+        let c0 = sequence(&service);
+        let pending = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, "PUT", "/v1/vectors/10", VECTOR).await }
+        });
+        wait_arrival_async(RUN, barrier, &site).await;
+        transfer(&fixture);
+        release_async(RUN, barrier, &site).await;
+        let (status, _, body) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(sequence(&service), c0 + 1);
+        let (status, _, body) = call(&router, "PUT", "/v1/vectors/11", VECTOR).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("writer_authority_unavailable")
+            ),
+            "{body}"
+        );
+    }
+
+    /// S2d `inject-storage-full` (decision 22(b)): the restore registers its
+    /// staging directory under its nonce before the announcement and closes
+    /// it when the restore ends. An injection armed while the attempt
+    /// replays fails that replay's write with 507 and is reported consumed
+    /// (S7 F02); one armed after the restore ended is late.
+    #[test]
+    fn an_attempt_injection_lives_exactly_as_long_as_its_restore() {
+        const RUN: &str = "s2d-inject";
+        let fixture = Fixture::chained(DISPOSABLE, 2);
+        let nonce = hex(0xfa);
+        let site = site_of(&fixture, 0xfa);
+        barrier::arm(RUN, Barrier::DuringRestoreReplay, site.clone(), 2).unwrap();
+        let startup = prepare_on_thread(&fixture, 0xfa);
+        if let Err(error) =
+            barrier::wait_arrival(RUN, Barrier::DuringRestoreReplay, &site, S2D_WAIT)
+        {
+            barrier::disarm(RUN, Barrier::DuringRestoreReplay, &site);
+            panic!("the second checkpoint was not reached: {error}");
+        }
+        let (consumed, consumption) = std::sync::mpsc::channel();
+        let armed = inject::arm_attempt(
+            &nonce,
+            Phase::ReplayWrite,
+            1,
+            Box::new(move || consumed.send(()).unwrap()),
+        );
+        barrier::release(RUN, Barrier::DuringRestoreReplay, &site, S2D_WAIT).unwrap();
+        armed.unwrap();
+        let error = startup.recv_timeout(S2D_WAIT).unwrap().unwrap_err();
+        refused(&error, "writer_image_space_insufficient");
+        consumption
+            .try_recv()
+            .expect("the consumption was reported");
+        let attempt = fixture.attempt(&nonce);
+        quarantined(&attempt, "writer_image_space_insufficient", "intent");
+        assert!(!attempt.join("database.vlite").exists());
+        let late = inject::arm_attempt(&nonce, Phase::ReplayWrite, 1, Box::new(|| {}));
+        assert!(
+            late.as_ref()
+                .is_err_and(|error| error.starts_with("storage_full_late: ")),
+            "{late:?}"
+        );
+    }
+
+    /// The router options the binary passes a disposable writer: this
+    /// target's archive policy file, the attempt's database, and its
+    /// private backup-state as the archive runtime directory (decision 22a).
+    fn archive_options(
+        fixture: &Fixture,
+        database: &Path,
+        backup_state: &Path,
+    ) -> crate::server::ServerOptions {
+        let file = fixture.root.with_file_name("archive-policy.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture.policy(BUDGET)).unwrap()).unwrap();
+        crate::server::ServerOptions {
+            database_path: Some(database.to_path_buf()),
+            archive_policy_file: Some(file),
+            archive_runtime_directory: Some(backup_state.to_path_buf()),
+            ..Default::default()
+        }
+    }
+
+    /// S3's `Runtime::open_attempt` CR: a disposable writer's archive
+    /// runtime is opened on its attempt's own backup-state only while that
+    /// directory is fresh. Anything already there, such as a retained
+    /// staging download, refuses the start with
+    /// `writer_archive_state_not_fresh` and is kept byte for byte, where a
+    /// legacy runtime would clear it.
+    #[test]
+    fn a_disposable_start_refuses_retained_backup_state_and_keeps_it() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        image::queue_nonce([0xfe; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let (database, backup_state) = authority.image_paths().unwrap();
+        let service = enroll(authority).unwrap();
+        let retained = backup_state.join("staging").join("database.vlite");
+        std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        std::fs::write(&retained, b"a retained download").unwrap();
+        let options = archive_options(&fixture, &database, &backup_state);
+        let error = crate::server::configured_admin_router(service, options)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        refused(&error, "writer_archive_state_not_fresh");
+        assert_eq!(WriterAuthority::refusal_line(&error)["status"], 409);
+        assert_eq!(std::fs::read(&retained).unwrap(), b"a retained download");
+        assert_eq!(tree(&backup_state), ["staging", "staging/database.vlite"]);
+    }
+
+    /// The same start on a fresh attempt: the runtime is opened on the
+    /// attempt's backup-state, which it creates, with the identity the
+    /// fence was built with, and the router reports the configured policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disposable_start_opens_its_runtime_on_its_fresh_backup_state() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        let (service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            image::queue_nonce([0xe5; 16]);
+            authority.prepare_image(&root).unwrap();
+            let paths = authority.image_paths().unwrap();
+            (enroll(authority).unwrap(), paths)
+        })
+        .await
+        .unwrap();
+        let attempt = service.writer_attempt.clone().expect("the claimed attempt");
+        assert_eq!(
+            Some(attempt.barrier_site(None)),
+            service.writer_fence.barrier_site()
+        );
+        assert!(!backup_state.exists());
+        let options = archive_options(&fixture, &database, &backup_state);
+        let configuring = service.clone();
+        let router = tokio::task::spawn_blocking(move || {
+            crate::server::configured_admin_router(configuring, options)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let state = tree(&backup_state);
+        for name in ["installation-id", "staging", "state.json"] {
+            assert!(state.iter().any(|path| path == name), "{state:?}");
+        }
+        let (status, _, body) = call(&router, "GET", "/v1/admin/cloud-backup", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], true, "{body}");
+        assert_eq!(
+            body["installation_id"],
+            json!(fixture.record().installation_id)
+        );
+        let _ = service.close().await;
+    }
+
+    /// A claimed disposable writer on `byte`'s attempt, with its database
+    /// and backup-state paths, prepared and enrolled off the runtime.
+    async fn claimed(fixture: &Fixture, byte: u8) -> (Service, PathBuf, PathBuf) {
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        tokio::task::spawn_blocking(move || {
+            image::queue_nonce([byte; 16]);
+            authority.prepare_image(&root).unwrap();
+            let (database, backup_state) = authority.image_paths().unwrap();
+            (enroll(authority).unwrap(), database, backup_state)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Review F1 (decision 22c): the binary configures a disposable writer's
+    /// router before it binds. A refusal while configuring, here retained
+    /// backup-state, returns without running the bind step, so no listener
+    /// is bound, and the retained bytes are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_disposable_configuration_never_reaches_its_bind() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe8).await;
+        let retained = backup_state.join("staging").join("database.vlite");
+        std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        std::fs::write(&retained, b"a retained download").unwrap();
+        let options = archive_options(&fixture, &database, &backup_state);
+        let binds = Arc::new(AtomicUsize::new(0));
+        let counted = binds.clone();
+        let error =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        refused(&error, "writer_archive_state_not_fresh");
+        assert_eq!(
+            binds.load(Ordering::SeqCst),
+            0,
+            "a refused start bound a listener"
+        );
+        assert_eq!(std::fs::read(&retained).unwrap(), b"a retained download");
+        assert_eq!(tree(&backup_state), ["staging", "staging/database.vlite"]);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: on a fresh attempt the bind step runs once, only after the
+    /// configuration opened the attempt's archive runtime (its backup-state
+    /// is then populated), and its value comes back with the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disposable_start_binds_only_after_its_runtime_is_open() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe9).await;
+        assert!(!backup_state.exists());
+        let options = archive_options(&fixture, &database, &backup_state);
+        let observed = backup_state.clone();
+        let (router, at_bind) =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                Ok(tree(&observed))
+            })
+            .await
+            .unwrap();
+        for name in ["installation-id", "staging", "state.json"] {
+            assert!(
+                at_bind.iter().any(|path| path == name),
+                "bound before the runtime opened: {at_bind:?}"
+            );
+        }
+        let (status, _, body) = call(&router, "GET", "/v1/admin/cloud-backup", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], true, "{body}");
+        drop(router);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: a bind that fails after the router is configured closes
+    /// the configured service before the error returns: its scheduler is
+    /// stopped and its database closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_bind_after_configuration_closes_the_service() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xea).await;
+        let options = archive_options(&fixture, &database, &backup_state);
+        let error = crate::server::configure_then_bind(service.clone(), options, || async {
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "the data address is in use",
+            ))
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+        assert!(service.ops.stopped(), "the scheduler still runs");
+        assert!(
+            service.database.read().unwrap().is_none(),
+            "the database is still open"
+        );
+    }
+
+    /// Review G6 and the D7 asks, through the real control channel: a
+    /// startup is announced, with its restore registered for injection,
+    /// before its attempt is allocated. Each test runs again in a child
+    /// process whose control channel starts as the binary starts it (one
+    /// run per process); the parent then checks the child's journal.
+    #[cfg(unix)]
+    mod gate {
+        use std::{os::unix::fs::PermissionsExt, time::Instant};
+
+        use super::super::client::{Client, Site as WireSite};
+        use super::*;
+
+        const TOKEN: &str = "5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0";
+        const CHILD: &str = "VLITE_S2D_GATE_CHILD";
+
+        /// In the parent: runs this module's `test` again in a child process
+        /// whose `VLITE_HA_CONTROL` names a 0600 capability file for `run`,
+        /// and returns the child's stderr (its control journal) once that one
+        /// test passed there. `None` in the child.
+        fn in_child(test: &str, run: &str) -> Option<String> {
+            if std::env::var_os(CHILD).is_some() {
+                return None;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("control.json");
+            std::fs::write(&file, format!(r#"{{"run":"{run}","token":"{TOKEN}"}}"#)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("server::writer_authority::disposable::tests::flow::gate::{test}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("VLITE_HA_CONTROL", &file)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran {test}: {stdout}"
+            );
+            Some(stderr)
+        }
+
+        /// In the child: the control channel, started as the binary starts
+        /// it, with its `go` gate opened over the wire.
+        fn started(run: &str) -> Client {
+            let starting = std::thread::spawn(|| {
+                barrier::control::start()
+                    .map(|control| control.is_some())
+                    .map_err(|error| error.to_string())
+            });
+            let deadline = Instant::now() + S2D_WAIT;
+            let control = loop {
+                if let Some(control) = barrier::control::active() {
+                    break control;
+                }
+                assert!(Instant::now() < deadline, "the control did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let client =
+                Client::new(control.address().port(), run.into(), TOKEN.into(), S2D_WAIT).unwrap();
+            client.go().unwrap();
+            assert_eq!(starting.join().unwrap(), Ok(true));
+            client
+        }
+
+        /// `prepare_image` of `fixture` on its own thread, and the site its
+        /// startup announced, as the wire reports it.
+        fn announced(
+            client: &Client,
+            fixture: &Fixture,
+        ) -> (std::thread::JoinHandle<Result<(), String>>, Value, WireSite) {
+            let mut authority = fixture.authority(BUDGET);
+            let root = fixture.root.clone();
+            let startup = std::thread::spawn(move || authority.prepare_image(&root).map(drop));
+            let reply: Value = serde_json::from_str(&client.wait_attempt(10_000).unwrap()).unwrap();
+            let site = WireSite {
+                tenant: reply["tenant"].as_str().unwrap().into(),
+                attempt: reply["attempt"].as_str().unwrap().into(),
+                epoch: reply["epoch"].as_u64().unwrap(),
+                request: None,
+            };
+            (startup, reply, site)
+        }
+
+        /// Review G6 (S7 N01): the startup is announced before its attempt
+        /// is allocated, so a harness at the continue gate can occupy it. An
+        /// occupied attempt refuses with `writer_image_attempt_exists`, keeps
+        /// every byte there, and closes its restore's registration.
+        #[test]
+        fn an_attempt_occupied_at_the_continue_gate_is_refused_and_kept() {
+            const RUN: &str = "s2d-g6-occupied";
+            if let Some(journal) = in_child(
+                "an_attempt_occupied_at_the_continue_gate_is_refused_and_kept",
+                RUN,
+            ) {
+                for event in ["attempt_announced", "continue_gate"] {
+                    assert!(
+                        journal.contains(&format!(r#""event":"{event}""#)),
+                        "{journal}"
+                    );
+                }
+                return;
+            }
+            let client = started(RUN);
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            let (startup, _, site) = announced(&client, &fixture);
+            let attempt = fixture.attempt(&site.attempt);
+            let intent = fixture
+                .epoch_dir()
+                .join(format!("intents/a-{}.json", site.attempt));
+            assert!(!attempt.exists(), "announced before the allocation");
+            assert!(!intent.exists(), "announced before the intent");
+            std::fs::create_dir_all(&attempt).unwrap();
+            std::fs::write(attempt.join("foreign"), b"occupied").unwrap();
+            client.continue_attempt(&site).unwrap();
+            let error = startup.join().unwrap().unwrap_err();
+            refused(&error, "writer_image_attempt_exists");
+            assert_eq!(tree(&attempt), ["foreign"]);
+            assert_eq!(std::fs::read(attempt.join("foreign")).unwrap(), b"occupied");
+            assert!(intent.is_file(), "the intent still precedes the directory");
+            assert_eq!(fixture.puts(), 0);
+            let late = inject::arm_attempt(&site.attempt, Phase::DownloadWrite, 1, Box::new(|| {}));
+            assert!(
+                late.as_ref()
+                    .is_err_and(|error| error.starts_with("storage_full_late: ")),
+                "the registration closed with the start: {late:?}"
+            );
+        }
+
+        /// In the child: an `inject-storage-full` of `phase`, armed over the
+        /// wire at the continue gate before the attempt exists, is accepted,
+        /// and the restore's real write of that phase consumes it: the
+        /// attempt is quarantined at `intent` with
+        /// `writer_image_space_insufficient`.
+        #[cfg(feature = "ha-fault-barriers")]
+        fn filled_at_the_gate(run: &str, fixture: Fixture, phase: &str) {
+            let client = started(run);
+            let (startup, wire, site) = announced(&client, &fixture);
+            let attempt = fixture.attempt(&site.attempt);
+            assert!(!attempt.exists(), "armed before the attempt is allocated");
+            client
+                .command(&format!(
+                    r#""op":"inject-storage-full","site":{wire},"phase":"{phase}","occurrence":1"#
+                ))
+                .unwrap();
+            client.continue_attempt(&site).unwrap();
+            let error = startup.join().unwrap().unwrap_err();
+            refused(&error, "writer_image_space_insufficient");
+            quarantined(&attempt, "writer_image_space_insufficient", "intent");
+            assert!(!attempt.join("database.vlite").exists());
+        }
+
+        /// In the parent: the child's journal armed the injection, then
+        /// consumed it, once each, at the same announced site.
+        #[cfg(feature = "ha-fault-barriers")]
+        fn armed_then_consumed(journal: &str, phase: &str) {
+            let events: Vec<Value> = journal
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|event| {
+                    matches!(
+                        event["event"].as_str(),
+                        Some("storage_full_armed" | "storage_full_consumed")
+                    )
+                })
+                .collect();
+            assert_eq!(events.len(), 2, "{journal}");
+            for (event, name) in events
+                .iter()
+                .zip(["storage_full_armed", "storage_full_consumed"])
+            {
+                assert_eq!(event["event"], name, "{journal}");
+                assert_eq!(event["detail"], json!({"phase": phase, "occurrence": 1}));
+            }
+            assert!(events[0]["site"]["attempt"].is_string(), "{journal}");
+            assert_eq!(events[0]["site"], events[1]["site"]);
+        }
+
+        /// S7 F01 through the wire: a download write fills the volume.
+        #[cfg(feature = "ha-fault-barriers")]
+        #[test]
+        fn a_download_write_injection_armed_at_the_continue_gate_is_consumed() {
+            const RUN: &str = "s2d-g6-f01";
+            if let Some(journal) = in_child(
+                "a_download_write_injection_armed_at_the_continue_gate_is_consumed",
+                RUN,
+            ) {
+                armed_then_consumed(&journal, "download-write");
+                return;
+            }
+            filled_at_the_gate(
+                RUN,
+                Fixture::transferred(DISPOSABLE, true),
+                "download-write",
+            );
+        }
+
+        /// S7 F02 through the wire: a replay write fills the volume.
+        #[cfg(feature = "ha-fault-barriers")]
+        #[test]
+        fn a_replay_write_injection_armed_at_the_continue_gate_is_consumed() {
+            const RUN: &str = "s2d-g6-f02";
+            if let Some(journal) = in_child(
+                "a_replay_write_injection_armed_at_the_continue_gate_is_consumed",
+                RUN,
+            ) {
+                armed_then_consumed(&journal, "replay-write");
+                return;
+            }
+            filled_at_the_gate(RUN, Fixture::chained(DISPOSABLE, 2), "replay-write");
+        }
     }
 }

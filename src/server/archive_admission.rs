@@ -247,6 +247,11 @@ impl Admission {
         }
     }
 
+    /// The attempt this admission belongs to.
+    pub(crate) fn identity(&self) -> &AttemptIdentity {
+        &self.identity
+    }
+
     pub(crate) fn budget(&self) -> Budget {
         self.budget
     }
@@ -357,6 +362,29 @@ impl Admission {
         let known = matches!(self.position, Position::Known { .. });
         self.position = Position::Unknown(reason);
         known
+    }
+
+    /// DD-009 S3 (e): `current` is the authority record an archive
+    /// publication observed in place of the head it expected (a lost head
+    /// CAS). It still names this writer and epoch, so the head moved without
+    /// a transfer. A head at the archived position's sequence keeps the
+    /// position: a provisioning hold rewrites the same record, and another
+    /// set at that sequence archives the same frames. Any other head makes
+    /// it unknown, because the authority no longer names a position this
+    /// attempt confirmed. Returns whether it was known.
+    pub(crate) fn head_moved(&mut self, current: &Observed) -> bool {
+        let Position::Known { sequence, .. } = self.position else {
+            return false;
+        };
+        if current
+            .record
+            .head
+            .as_ref()
+            .is_some_and(|head| head.sequence == sequence)
+        {
+            return false;
+        }
+        self.mark_unknown("head_moved")
     }
 
     /// Cuts the ledger for a snapshot of a database whose sequence was read

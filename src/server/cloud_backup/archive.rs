@@ -27,6 +27,7 @@
 //! cover the archive with the baseline it depends on.
 use super::*;
 use crate::server::authority::{AuthorityError, AuthorityStore, Claim, HeadRef, Observed, Phase};
+use crate::server::writer_authority::image::note_engine_write;
 use crate::{LogSegment, ReplicaFollower};
 
 pub(in crate::server) const ARCHIVE_SCHEMA: &str = "vlite.cloud-backup-archive/1";
@@ -572,6 +573,10 @@ impl Sets {
         Ok(())
     }
 
+    /// Appends one checkpoint to an HA archive. A `Sets` with an attempt's
+    /// port registers its segment, bundle and index uploads before its first
+    /// write and settles them after it ends, whatever its outcome (DD-009 S6
+    /// slice B2).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::server) fn append_checkpoint_ha(
@@ -583,6 +588,30 @@ impl Sets {
         authorize: Authorize<'_>,
         authority: &AuthorityStore,
         claim: &Claim,
+    ) -> Result<HaCheckpoint, HaArchiveError> {
+        let mut step = work::Step::new(self.work.clone());
+        let appended = self.append_checkpoint_ha_step(
+            archive, segment, bundle, now, authorize, authority, claim, &mut step,
+        );
+        step.settle(match &appended {
+            Ok(_) => work::Ended::Advanced,
+            Err(HaArchiveError::Authority(AuthorityError::Unresolved)) => work::Ended::Unresolved,
+            Err(_) => work::Ended::Failed,
+        });
+        appended
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_checkpoint_ha_step(
+        &self,
+        archive: &HaArchive,
+        segment: &LogSegment,
+        bundle: &dyn Fn(&str) -> Result<Vec<u8>, ApiError>,
+        now: u64,
+        authorize: Authorize<'_>,
+        authority: &AuthorityStore,
+        claim: &Claim,
+        step: &mut work::Step,
     ) -> Result<HaCheckpoint, HaArchiveError> {
         let observed = authority.verify_writer(claim)?;
         Self::check_archive_authority(archive, &observed)?;
@@ -697,10 +726,26 @@ impl Sets {
             chain_sha256: checkpoint.checkpoint.chain_sha256.clone(),
         };
         next.check(id, &archive.manifest, &head)?;
+        // DD-009 S6 slice B2: every data-store object this step can create,
+        // registered before its first write.
+        step.register(|| work::UploadBatch {
+            set_id: id.clone(),
+            kind: work::UploadKind::Checkpoint,
+            objects: [&segment_upload, &bundle_upload, &index_upload]
+                .into_iter()
+                .map(|upload| work::UploadEntry {
+                    name: self.object_key(id, &upload.sha256),
+                    role: upload.role,
+                    sha256: upload.sha256.clone(),
+                    bytes: upload.bytes,
+                })
+                .collect(),
+        })?;
         authorize()?;
-        self.upload(id, &segment_upload)?;
-        self.upload(id, &bundle_upload)?;
-        self.upload(id, &index_upload)?;
+        for upload in [&segment_upload, &bundle_upload, &index_upload] {
+            self.upload(id, upload)?;
+            step.confirm(self.object_key(id, &upload.sha256));
+        }
         // DD-009 D-S8-1: the payload is uploaded and the head has not moved.
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         crate::server::writer_fence::barrier_site::reach(
@@ -716,6 +761,7 @@ impl Sets {
         );
         // Never retry with a successor ETag. AuthorityStore reconciles Unknown
         // only against its exact intended bytes, retaining typed CAS failures.
+        step.head_cas(&head);
         authority.advance_head(claim, &observed, head)?;
         Ok(checkpoint)
     }
@@ -943,6 +989,7 @@ impl Sets {
             &index.header_sha256,
             index.baseline_sequence,
             &index.checkpoints,
+            work::Space::Legacy,
         )
     }
 
@@ -953,6 +1000,17 @@ impl Sets {
         target: ArchiveTarget,
         dir: &FilePath,
         head: &HeadRef,
+    ) -> Result<Replayed, ApiError> {
+        self.replay_archive_ha_in(fetched, target, dir, head, work::Space::Legacy)
+    }
+
+    fn replay_archive_ha_in(
+        &self,
+        fetched: &Fetched,
+        target: ArchiveTarget,
+        dir: &FilePath,
+        head: &HeadRef,
+        space: work::Space<'_>,
     ) -> Result<Replayed, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
         archive.check_fetched(fetched)?;
@@ -974,6 +1032,7 @@ impl Sets {
             &index.header_sha256,
             index.baseline_sequence,
             &checkpoints,
+            space,
         )
     }
 
@@ -985,8 +1044,20 @@ impl Sets {
         dir: &FilePath,
         head: &HeadRef,
     ) -> Result<Option<Replayed>, ApiError> {
+        self.restore_ha_head_in(fetched, dir, head, work::Space::Legacy)
+    }
+
+    /// [`Sets::restore_ha_head`], and a permitted restore's replay with its
+    /// strict space check (S6 slice B2).
+    pub(super) fn restore_ha_head_in(
+        &self,
+        fetched: &Fetched,
+        dir: &FilePath,
+        head: &HeadRef,
+        space: work::Space<'_>,
+    ) -> Result<Option<Replayed>, ApiError> {
         if head.index_sha256.is_some() {
-            self.replay_archive_ha(fetched, ArchiveTarget::Latest, dir, head)
+            self.replay_archive_ha_in(fetched, ArchiveTarget::Latest, dir, head, space)
                 .map(Some)
         } else {
             self.open_archive_ha_at(head)?.check_fetched(fetched)?;
@@ -994,6 +1065,7 @@ impl Sets {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replay_checkpoints(
         &self,
         fetched: &Fetched,
@@ -1002,6 +1074,7 @@ impl Sets {
         header_sha256: &str,
         baseline_sequence: u64,
         checkpoints: &[Checkpoint],
+        space: work::Space<'_>,
     ) -> Result<Replayed, ApiError> {
         let id = &fetched.record.set_id;
         let manifest = &fetched.manifest;
@@ -1024,12 +1097,11 @@ impl Sets {
         };
         let path = &checkpoints[..=position];
         let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
-        check_restore_space(
-            free_bytes(dir),
-            restore_space_needed(fetched.verification.bytes.saturating_add(needed), 0),
-        )?;
-        let mut follower = ReplicaFollower::open(&fetched.database, None)
-            .map_err(|e| corrupt(format!("the baseline cannot be replayed: {e}")))?;
+        space.before_replay(fetched.verification.bytes, needed, dir)?;
+        let mut follower = ReplicaFollower::open(&fetched.database, None).map_err(|e| {
+            note_engine_write(&e);
+            corrupt(format!("the baseline cannot be replayed: {e}"))
+        })?;
         if follower.applied_sequence() != baseline_sequence
             || follower.db().lineage().map(lineage_hex) != manifest.source_lineage
         {
@@ -1251,6 +1323,13 @@ impl Sets {
             {
                 return Err(corrupt("an archived segment does not match its checkpoint"));
             }
+            // DD-009 decision 22(d), S2d ruling: one replay frame is one
+            // archived checkpoint, downloaded and verified but not yet
+            // applied. Only a disposable writer's restore enters a site.
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            super::super::writer_fence::barrier_site::reach(
+                super::super::writer_authority::barrier::Barrier::DuringRestoreReplay,
+            );
             match &mut batch {
                 Some(open) => {
                     open.frames.extend_from_slice(&segment.frames);
@@ -1266,7 +1345,10 @@ impl Sets {
                     .is_some_and(|b| b.frames.len() >= REPLAY_BATCH)
             {
                 let ready = batch.take().expect("a batch is open");
+                // Review F5: a replay write's failure is reported, still
+                // typed, to a watching restore.
                 let extend = |e: crate::Error| {
+                    note_engine_write(&e);
                     corrupt(format!(
                         "the archived segments do not extend the baseline: {e}"
                     ))
@@ -1311,10 +1393,10 @@ fn seal(
     if follower.applied_sequence() != sequence {
         return Err(corrupt("the replay did not reach the checkpoint"));
     }
-    follower
-        .promote()
-        .close()
-        .map_err(|e| corrupt(format!("the replayed database cannot be closed: {e}")))?;
+    follower.promote().close().map_err(|e| {
+        note_engine_write(&e);
+        corrupt(format!("the replayed database cannot be closed: {e}"))
+    })?;
     let verification = maintenance::verify(database)
         .map_err(|e| corrupt(format!("the replayed database failed verification: {e}")))?;
     let detail = maintenance::inspect_detail(database)

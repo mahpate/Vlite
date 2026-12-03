@@ -15,7 +15,13 @@
 //!   compare-and-swap (the decision-23 addendum), and [`bind`] records the
 //!   target (CR-S5-L1). The authority is never written.
 //! - `work --operation <id>` runs [`work`]: the lifecycle entry point, steps
-//!   1-6 to T, then the guard handoff.
+//!   1-6 to T, then the guard handoff. T is journaled ([`record`]). A
+//!   headless transfer (T moved a record with no head) of a never-routed
+//!   tenant then ends in the same invocation (decision 28, [`end`]): it
+//!   seals `Transferred`, releases the guard and then the slot. A later
+//!   `work` by any attempt finishes an end that a failure interrupted
+//!   ([`finishable`]), with no claim and no T. Any other transfer keeps its
+//!   slot for its suffix (slice E, decision 23(f)).
 //! - [`cancel`]: a transfer is cancelled only while its phase two never
 //!   dispatched T ([`check_cancellable`], which the seal runs too), and its
 //!   target's guard is fenced before the seal, so the old writer may claim
@@ -27,11 +33,14 @@
 //! (`transfer_cli_only`).
 use super::*;
 use crate::server::{
-    authority::{AuthorityStore, Observed, WriterProfile},
+    authority::{AuthorityStore, Observed, Record, WriterProfile},
     backup_policy, cloud_backup, cloud_recovery,
     failover::{
         self, Profile,
-        operations::phase_two::lifecycle::{self, ControlSlots, Stage, TransferRun, Transferred},
+        operations::phase_two::lifecycle::{
+            self, ControlSlots, Stage, TransferRun, Transferred,
+            resume::{self, Settle},
+        },
     },
 };
 use guard::Guards;
@@ -50,9 +59,13 @@ pub(super) struct Authority {
 impl Authority {
     /// Connects to the store `--authority-target-file` names, with
     /// `--authority-shared-key-file`, or else the target's managed identity,
-    /// never an ambient key (`connect_explicit`). The file is read before
-    /// and after connecting and must not change, so the store ID derived
-    /// from it names the store connected to. Blocking.
+    /// never an ambient key (`connect_explicit`). The store ID is derived
+    /// from the file's bytes before connecting, so an endpoint whose ID
+    /// would not name the location connected to is refused first (review
+    /// 69104bc4 F3; a file that does not parse or validate is left to
+    /// `connect_explicit` to describe). The file is read again after
+    /// connecting and must not have changed, so the ID names the store
+    /// connected to. Blocking.
     pub(super) fn connect(
         target: &std::path::Path,
         key: Option<&std::path::Path>,
@@ -63,6 +76,13 @@ impl Authority {
         let bytes = backup_policy::read_limited(target)
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
+        let store_id = match serde_json::from_slice::<cloud_backup::Target>(&bytes) {
+            Ok(parsed) if parsed.validate().is_ok() => Some(
+                lifecycle::store_id(&parsed)
+                    .map_err(|message| format!("invalid_target: {message}"))?,
+            ),
+            _ => None,
+        };
         let sets = cloud_recovery::connect_explicit(target, key)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         if backup_policy::read_limited(target)
@@ -72,9 +92,7 @@ impl Authority {
         {
             return Err(invalid());
         }
-        let parsed: cloud_backup::Target = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let store_id =
-            lifecycle::store_id(&parsed).map_err(|message| format!("invalid_target: {message}"))?;
+        let store_id = store_id.ok_or_else(invalid)?;
         let (store, prefix) = sets.coordination();
         Ok(Self {
             store,
@@ -347,21 +365,32 @@ pub(super) fn work(
     })
 }
 
+/// The operation-journal action that records T of the transfer `intent`:
+/// its target's authority (`authority:<store id>/<prefix>`, the one
+/// [`Authority::names`] admits) and its phase-two operation `phase_two`.
+fn t_action(intent: &Intent, phase_two: &str) -> Result<Action, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    Ok(Action {
+        resource: format!(
+            "authority:{}/{}",
+            target.authority_store_id, target.authority_prefix
+        ),
+        operation: "transfer".to_owned(),
+        request_digest: phase_two.to_owned(),
+        destructive: true,
+    })
+}
+
 /// Records T in the transfer's operation journal, settled with its receipt
 /// digest: one step of the attempt that claimed it, fenced, naming the
-/// authority and the phase-two operation. A retry finds it settled.
+/// authority and the phase-two operation ([`t_action`]). A retry finds it
+/// settled.
 pub(super) fn record(
     ops: &Operations,
     intent: &Intent,
-    authority: &Authority,
     transferred: &Transferred,
 ) -> Result<(), ApiError> {
-    let action = Action {
-        resource: format!("authority:{}/{}", authority.store_id, authority.prefix),
-        operation: "transfer".to_owned(),
-        request_digest: transferred.phase_two_id.clone(),
-        destructive: true,
-    };
+    let action = t_action(intent, &transferred.phase_two_id)?;
     let sequence = match ops.record_fenced(&intent.operation_id, &transferred.fence, &action)? {
         Decision::Dispatch(sequence) | Decision::Reconcile(sequence) => sequence,
         Decision::Settled(_) => return Ok(()),
@@ -403,6 +432,244 @@ pub(super) fn view(ops: &Operations, intent: &Intent) -> Result<Option<Value>, A
         target,
     )
     .map(Some)
+}
+
+/// DD-009 decision 28: T of a transfer, landed and sealed, as one read of
+/// its phase two found it ([`landed`], or [`settle_landed`] after settling
+/// it): the lifecycle operation, the lifecycle generation its target binds,
+/// its phase-two operation, the epoch T moved to, the transfer receipt (the
+/// SHA-256 of the exact sealed `TransferPrepared` bytes), whether T was
+/// headless (the record it moved had no head, decision 23(c)), and T's
+/// candidate record. Only that read makes one ([`minted`]), and it is
+/// neither stored nor deserialized, so the seal and the release each act
+/// on a read of their own.
+#[derive(Debug)]
+pub(in crate::server) struct TransferLanded {
+    operation_id: String,
+    lifecycle_generation: DecimalU64,
+    phase_two_id: String,
+    epoch: u64,
+    receipt: String,
+    headless: bool,
+    record: Record,
+}
+
+impl TransferLanded {
+    pub(in crate::server) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    pub(in crate::server) fn lifecycle_generation(&self) -> DecimalU64 {
+        self.lifecycle_generation
+    }
+
+    pub(in crate::server) fn receipt(&self) -> &str {
+        &self.receipt
+    }
+
+    pub(in crate::server) fn phase_two_id(&self) -> &str {
+        &self.phase_two_id
+    }
+
+    pub(in crate::server) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// T moved a record with no head: a headless transfer, which ends at T
+    /// when its tenant is unrouted (decision 23(c)). A transfer with a
+    /// head keeps its slot until its suffix completes (decision 23(f)).
+    pub(in crate::server) fn headless(&self) -> bool {
+        self.headless
+    }
+
+    /// T's candidate record: E+1, its base frozen, no writer. Step 7 binds
+    /// to this record, never to T's version, which a barrier may retire.
+    pub(in crate::server) fn record(&self) -> &Record {
+        &self.record
+    }
+}
+
+/// The one constructor of [`TransferLanded`]: `Some` for a phase two read
+/// back sealed (`Stage::Landed`, which only the read of the sealed record
+/// makes), `None` for any other stage.
+fn minted(intent: &Intent, stage: Stage) -> Result<Option<TransferLanded>, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    let Stage::Landed {
+        epoch,
+        receipt,
+        headless,
+        record,
+    } = stage
+    else {
+        return Ok(None);
+    };
+    Ok(Some(TransferLanded {
+        operation_id: intent.operation_id.clone(),
+        lifecycle_generation: target.lifecycle_generation,
+        phase_two_id: lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?,
+        epoch,
+        receipt,
+        headless,
+        record: *record,
+    }))
+}
+
+/// DD-009 decision 28: reads the transfer `intent`'s phase two now
+/// ([`stage`]): `Some` once T landed and is sealed; `None` while no
+/// phase-two operation exists, T was never dispatched, or it was
+/// dispatched and is not settled. A history that cannot be settled
+/// refuses.
+pub(super) fn landed(
+    ops: &Operations,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
+    minted(intent, stage(ops, intent)?)
+}
+
+/// DD-009 decision 23(e), slice E (E2): [`landed`] for a resumer, which
+/// settles a dispatched T first, so a T whose attempt ended before sealing
+/// it still yields its `TransferLanded`. The phase two is settled read-only
+/// over the target's authority `authority` (`failover_lifecycle::resume`):
+/// sealed `TransferPrepared` only on G4's exact `Landed`, with the
+/// reservation claim, the tenant's slot and the guard (by this operation,
+/// with no fence) checked, then read back. `None` while no phase-two
+/// operation exists or T was never dispatched. A dispatched T that is not
+/// settled yet refuses `transfer_indeterminate`; one that did not land, or
+/// that the authority moved past, refuses `transfer_refused`; neither is
+/// sealed. It never reserves, reports, acknowledges, prepares, dispatches,
+/// retires a version or issues T, and grants nothing: the suffix claims
+/// with the `TransferLanded` it returns (E1).
+pub(super) fn settle_landed(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let (store, prefix) = journal(ops);
+    let stage = resume::settle(Settle {
+        slots: ControlSlots::new(objects, ops),
+        journal: (store, prefix),
+        authority: authority.store.clone(),
+        store_id: authority.store_id.clone(),
+        tenant: intent.tenant_id.clone(),
+        principal: intent.principal.clone(),
+        operation_id: intent.operation_id.clone(),
+        target: target.clone(),
+    })?;
+    minted(intent, stage)
+}
+
+/// Whether `journal`, the transfer `intent`'s operation journal, records
+/// its T settled with `receipt`: the step [`record`] writes.
+pub(super) fn journaled(
+    intent: &Intent,
+    journal: &Journal,
+    receipt: &str,
+) -> Result<bool, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    let phase_two = lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?;
+    let action = t_action(intent, &phase_two)?;
+    let settled = StepOutcome::Settled {
+        observed: receipt.to_owned(),
+    };
+    Ok(journal
+        .steps
+        .iter()
+        .any(|step| step.action == action && step.outcome == settled))
+}
+
+/// DD-009 decision 28: T of the transfer `intent` when `work` may end the
+/// transfer with no claim and no T ([`end`]): the tenant is unrouted, the
+/// operation holds its slot for this uncancelled transfer with no receipt,
+/// its phase two shows T landed (read now) and headless, and its operation
+/// journal records T settled with that receipt. `None` otherwise: before
+/// T; a routed tenant's transfer or one with a head (its slot stays held
+/// for the suffix, slice E: decision 23(f)); an ended or cancelled one; or
+/// one whose T is not journaled (the attempt that sent T failed before
+/// recording it; only that attempt can record it, so the slot stays held
+/// until decision 23(e)'s resume settles it).
+pub(super) fn finishable(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
+    let (snapshot, _) = objects.read()?;
+    let held = matches!(
+        holds(&snapshot, intent),
+        Some(Slot::Reserved {
+            kind: Kind::Transfer,
+            cancellation_requested: false,
+            receipt: None,
+            ..
+        })
+    );
+    if !held || snapshot.record_for(&intent.tenant_id).is_some() {
+        return Ok(None);
+    }
+    let Some(landed) = landed(ops, intent)?.filter(TransferLanded::headless) else {
+        return Ok(None);
+    };
+    let journal = ops.journal(&intent.operation_id)?;
+    Ok(journaled(intent, &journal, landed.receipt())?.then_some(landed))
+}
+
+/// DD-009 decision 28: ends the headless transfer `intent` once its T
+/// landed, in this order, each step idempotent: seals `Transferred` (the
+/// seal reads T again and requires it headless and the tenant unrouted),
+/// ends custody by releasing this operation's guard on the target (`WriteEnabled` to
+/// `Released`: the next transfer's `bind_target` admits only an absent or
+/// released guard, while `check_write_enable` refuses only `Held`, so the
+/// successor keeps writing), and only then releases the slot (the release
+/// reads T once more). The guard is released by tenant and operation: a
+/// guard another operation holds is never touched, its release refuses
+/// (`lifecycle_guard_held`) and the slot stays held. `authority` must be
+/// the target's.
+pub(super) fn end(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    now: u64,
+) -> Result<Sealed, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let (snapshot, _) = objects.read()?;
+    let sealed = ops.seal(intent, &snapshot, now)?;
+    if !matches!(sealed.outcome(), TerminalOutcome::Transferred { .. }) {
+        return Err(conflict(
+            "operation_terminal_conflict",
+            "a different terminal record is already sealed",
+        ));
+    }
+    authority
+        .guards()
+        .release(&intent.tenant_id, &intent.operation_id)?;
+    ops.release(objects, intent, now)
+}
+
+/// DD-009 decision 23(a) (review 69104bc4 F2): whether no T of the
+/// transfer `intent` can follow once its phase two showed no dispatch to
+/// `attempt`, read after `attempt` stopped. Only the attempt that claimed
+/// the operation can dispatch T (OD-002), so none can when `attempt` is
+/// that claimant (it refused and stopped), or once the operation is sealed
+/// `Cancelled` (sealed only after a read that followed the cancellation
+/// request showed no dispatch, so a later dispatch's owner check refuses;
+/// a released slot implies a sealed terminal). Otherwise the claimant may
+/// still dispatch T: a sample showing no dispatch proves nothing while it
+/// may act, and neither does a record that cannot be read.
+pub(super) fn no_t_follows(ops: &Operations, intent: &Intent, attempt: &str) -> bool {
+    let id = &intent.operation_id;
+    matches!(
+        ops.terminal(id),
+        Ok(Some(Terminal {
+            outcome: TerminalOutcome::Cancelled,
+            ..
+        }))
+    ) || ops
+        .journal(id)
+        .is_ok_and(|journal| journal.attempt.as_deref() == Some(attempt))
 }
 
 /// DD-009 decision 23(a): a transfer seals `Cancelled` only while its phase
@@ -527,6 +794,23 @@ mod tests {
         ] {
             assert_eq!(lifecycle::store_id(&target).unwrap(), id, "{target:?}");
         }
+        for endpoint in [
+            "http://localhost:10000/devstoreaccount1\\",
+            "http://localhost:10000/devstoreaccount1/\\",
+            "http://localhost:10000/devstoreaccount1 ",
+        ] {
+            let target = target(
+                "devstoreaccount1",
+                Some("coord"),
+                Some(endpoint),
+                EmulatorSharedKey,
+            );
+            assert_eq!(
+                lifecycle::store_id(&target).unwrap_err(),
+                "the authority endpoint does not name one path: write it as http://localhost:10000/devstoreaccount1",
+                "{endpoint:?}"
+            );
+        }
     }
 
     /// DD-009 decision 23(a), condition 1: a transfer verb connects exactly
@@ -574,5 +858,121 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.starts_with("invalid_target"), "{error}");
+    }
+
+    /// A loopback blob endpoint: answers every request `404` and keeps its
+    /// request line in `lines`, until `stop` is set.
+    fn not_found(
+        listener: std::net::TcpListener,
+        lines: &std::sync::Mutex<Vec<String>>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        listener.set_nonblocking(true).unwrap();
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    lines.lock().unwrap().push(line.trim_end().to_owned());
+                    let mut header = String::from("-");
+                    while !(header == "\r\n" || header.is_empty()) {
+                        header.clear();
+                        reader.read_line(&mut header).unwrap();
+                    }
+                    (&stream)
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// Sets its flag when dropped, so a failed assertion still stops the
+    /// endpoint thread a scope waits for.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Review 69104bc4 F3, end to end: the store ID names exactly the path
+    /// a transfer verb's connection reads. Spellings of one emulator
+    /// endpoint that reach one path (a final slash, an upper-case scheme, a
+    /// dot segment) connect with one ID, and the authority read goes to
+    /// that ID's path, then the prefix and `authority.json`. Spellings that
+    /// would reach another path than their ID names (a final backslash,
+    /// slash and backslash, or space) are refused before any request.
+    #[test]
+    fn dd009_the_store_id_names_the_path_the_connection_reads() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (lines, stop) = (
+            std::sync::Mutex::new(Vec::new()),
+            std::sync::atomic::AtomicBool::new(false),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        std::fs::write(&key, "c2VjcmV0LWtleS1ub3QtZWNob2Vk").unwrap();
+        let canonical = format!("http://{host}/devstoreaccount1");
+        let id = format!("{canonical}/coord");
+        let read = "GET /devstoreaccount1/coord/p/authority.json HTTP/1.1".to_owned();
+        std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            scope.spawn(|| not_found(listener, &lines, &stop));
+            for (endpoint, one_path) in [
+                (canonical.clone(), true),
+                (format!("{canonical}/"), true),
+                (format!("HTTP://{host}/devstoreaccount1"), true),
+                (format!("http://{host}/x/../devstoreaccount1"), true),
+                (format!("{canonical}\\"), false),
+                (format!("{canonical}/\\"), false),
+                (format!("{canonical} "), false),
+            ] {
+                let path = directory.path().join("target.json");
+                std::fs::write(
+                    &path,
+                    json!({"account": "devstoreaccount1", "container": "vlite-data",
+                        "coordination_container": "coord", "prefix": "p/",
+                        "endpoint": endpoint, "auth": "emulator_shared_key"})
+                    .to_string(),
+                )
+                .unwrap();
+                let before = lines.lock().unwrap().len();
+                match Authority::connect(&path, Some(&key)) {
+                    Ok(authority) => {
+                        assert!(one_path, "{endpoint:?} connected");
+                        assert_eq!(authority.store_id, id, "{endpoint:?}");
+                        let _ = authority.read();
+                        let sent = lines.lock().unwrap()[before..].to_vec();
+                        assert!(
+                            !sent.is_empty() && sent.iter().all(|line| *line == read),
+                            "{endpoint:?}: {sent:?}"
+                        );
+                    }
+                    Err(error) => {
+                        assert!(!one_path, "{endpoint:?}: {error}");
+                        assert_eq!(
+                            error,
+                            format!(
+                                "invalid_target: the authority endpoint does not name one path: write it as {canonical}"
+                            ),
+                            "{endpoint:?}"
+                        );
+                        assert_eq!(lines.lock().unwrap().len(), before, "{endpoint:?}");
+                    }
+                }
+            }
+        });
     }
 }

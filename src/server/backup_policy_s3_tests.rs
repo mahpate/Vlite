@@ -150,7 +150,7 @@ fn disposable_policy_needs_drill_every_zero() {
     writer_policy(dir.path(), None, json!({"drill_every": 24})).unwrap();
 }
 
-const INSTALLATION_ID: &str = "0123456789abcdef";
+pub(super) const INSTALLATION_ID: &str = "0123456789abcdef";
 
 /// A file-backed runtime whose service is a serving DD-009 disposable
 /// writer with `budget`, claimed on the runtime's target and started as S2
@@ -164,7 +164,7 @@ pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
 /// `setup_disposable` for the startup attempt `[nonce; 16]`: tests that arm
 /// a barrier or read the process-wide log use their own attempt. The target's
 /// authority record is created `disposable-v1`, as for every managed target.
-fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
+pub(super) fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
     let mut env = setup();
     env.runtime.seed_installation(INSTALLATION_ID).unwrap();
     let store = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
@@ -337,7 +337,7 @@ fn configured_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore, Handle) {
     (env, store, h)
 }
 
-fn head(store: &AuthorityStore) -> Option<HeadRef> {
+pub(super) fn head(store: &AuthorityStore) -> Option<HeadRef> {
     store.read().unwrap().record.head
 }
 
@@ -352,7 +352,7 @@ fn sequence(env: &Env) -> u64 {
 }
 
 /// One record written straight to the engine, through its meter.
-fn write(env: &Env, id: u64) -> crate::Result<()> {
+pub(super) fn write(env: &Env, id: u64) -> crate::Result<()> {
     let mut owner = env.service.database.write().unwrap();
     owner
         .as_mut()
@@ -619,7 +619,10 @@ fn disposable_cut_receipt_releases_only_captured_bytes() {
 
 // ------------------------------- DD-009 S3 (d) first-head fault barriers
 
-const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Generous: a loaded full-lib run can hold a first-head worker for more
+/// than ten seconds before it reaches its barrier. Only a failing run waits
+/// this long.
+const BARRIER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Arms `barrier` at `site` for one arrival and disarms it when dropped, so
 /// a failing assertion never leaves a run parked (a parked blocking task
@@ -1425,3 +1428,1262 @@ const LEGACY_REPORT: &str = r#"{"ok":true,"result":{"decision":null,"deleted":[]
 const LEGACY_STATUS: &str = r#"{"ok":true,"result":{"decision":null,"deleted":{"count":0,"sample":[],"truncated":false},"failures":{"count":0,"sample":[],"truncated":false},"orphans_deleted":{"count":1,"sample":["ORPHAN"],"truncated":false},"resumed":{"count":0,"sample":[],"truncated":false},"skipped":{"count":0,"sample":[],"truncated":false},"swept":{"count":0,"sample":[],"truncated":false},"unreadable":{"count":0,"sample":[],"truncated":false}},"retention_enabled":false,"unix_ms":0}"#;
 const LEGACY_AUDIT: &[&str] =
     &[r#"{"deleted":0,"event":"cloud_backup_collected","ok":true,"unix_ms":0}"#];
+
+// ------------------------ DD-009 S7 hook item 5: the harness's archive poll
+
+/// The budget of the archive poll tests' writers.
+const POLL_BUDGET: Budget = Budget {
+    commits: 5,
+    bytes: 1 << 20,
+};
+
+/// A stand-in for the harness's control (`barrier::control`): a trigger the
+/// test fires, an optional scripted control error, and every consume it
+/// saw.
+#[derive(Default)]
+struct Trigger {
+    pending: AtomicBool,
+    error: Mutex<Option<String>>,
+    seen: Mutex<Vec<Consumed>>,
+    locks: Option<Locks>,
+}
+
+/// The service locks a probing stand-in checks at every consume, held
+/// weakly: the runtime that holds the stand-in is held by that service.
+struct Locks {
+    ops: Weak<ops::Ops>,
+    database: Weak<RwLock<Option<Database>>>,
+}
+
+impl Trigger {
+    /// A trigger that also checks `env`'s service locks at every consume.
+    fn probing(env: &Env) -> Self {
+        let service = &env.service;
+        Self {
+            locks: Some(Locks {
+                ops: Arc::downgrade(&service.ops),
+                database: Arc::downgrade(&service.database),
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn fire(&self) {
+        assert!(
+            !self.pending.swap(true, Ordering::SeqCst),
+            "already pending"
+        );
+    }
+
+    fn pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    fn fail(&self, error: Option<&str>) {
+        *self.error.lock().unwrap() = error.map(str::to_owned);
+    }
+
+    fn seen(&self) -> Vec<Consumed> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// One consume the stand-in saw: its site and, for a probing stand-in,
+/// whether the ops worker's lock and the database lock were free and
+/// whether the worker was already stopped.
+#[derive(Clone, Debug)]
+struct Consumed {
+    site: Site,
+    ops_free: bool,
+    database_free: bool,
+    stopped: bool,
+}
+
+impl ArchiveTrigger for Trigger {
+    fn consume(&self, site: &Site) -> Result<bool, String> {
+        let (ops_free, database_free, stopped) =
+            self.locks.as_ref().map_or((true, true, false), |locks| {
+                let ops = locks.ops.upgrade().expect("ops worker dropped");
+                let database = locks.database.upgrade().expect("database dropped");
+                let free = database.try_write().is_ok();
+                (ops.lock_free(), free, ops.stopped())
+            });
+        self.seen.lock().unwrap().push(Consumed {
+            site: site.clone(),
+            ops_free,
+            database_free,
+            stopped,
+        });
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(self.pending.swap(false, Ordering::SeqCst)),
+        }
+    }
+}
+
+/// The archive runtime S2d builds for `env`'s disposable writer
+/// (`Runtime::open_attempt`) under `root`, on `env`'s stores, with `trigger`
+/// standing in for the harness's control. It is seeded and configured as
+/// `configured_as` configures `env.runtime`, at the current time, so no
+/// scheduled snapshot or checkpoint is due for a minute.
+fn attempt_runtime(
+    env: &Env,
+    h: &Handle,
+    root: &FilePath,
+    nonce: u8,
+    trigger: Arc<Trigger>,
+) -> Arc<Runtime> {
+    let (meta, data) = (env.meta.clone(), env.data.clone());
+    let connector: Connector = Box::new(move |target: &Target| {
+        Ok(Sets::new(
+            meta.clone(),
+            data.clone(),
+            false,
+            target.prefix.clone(),
+        ))
+    });
+    let runtime = Runtime::open_attempt_with(
+        root.join("backup-state"),
+        &attempt_identity(nonce),
+        connector,
+    )
+    .unwrap()
+    .with_trigger(trigger);
+    assert_eq!(runtime.site, h.writer_fence.barrier_site(), "attempt site");
+    runtime.seed_installation(INSTALLATION_ID).unwrap();
+    runtime
+        .configure(
+            disposable_policy(POLL_BUDGET.commits, POLL_BUDGET.bytes),
+            h,
+            now(),
+        )
+        .unwrap();
+    Arc::new(runtime)
+}
+
+/// Waits for the archive cycle a poll started on its own thread.
+fn join_cycle(runtime: &Runtime) {
+    let cycle = runtime
+        .operation
+        .lock()
+        .unwrap()
+        .take()
+        .expect("no archive cycle was started");
+    cycle.join().unwrap();
+}
+
+/// DD-009 S7 hook item 5 (decision 22(d)): the poll consults the harness's
+/// trigger at the attempt's site and does nothing while none is pending. A
+/// pending trigger is consumed once and runs one real archive cycle on its
+/// own thread, as a scheduled archive runs, holding the run slot until it
+/// ends: before the first baseline, it publishes that baseline at C0 and
+/// the latch opens on its confirmed receipt. The next poll finds nothing.
+/// Without a control (or a stand-in), an attempt's runtime does not poll,
+/// and a legacy runtime never consults a trigger.
+#[test]
+fn disposable_archive_trigger_runs_one_real_archive_cycle() {
+    const RUN: &str = "s3-i5-trigger";
+    const AT: Barrier = Barrier::AfterFirstHeadBeforeReady;
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc1);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc1, trigger.clone());
+    let site = h.writer_fence.barrier_site().unwrap();
+    let first_head = h.writer_fence.first_head_site().unwrap();
+    let c0 = sequence(&env);
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(runtime.operation.lock().unwrap().is_none());
+    let parked = Armed::new(RUN, AT, &first_head);
+    trigger.fire();
+    assert!(runtime.poll_ha_archive(&h), "the trigger was not consumed");
+    assert!(!trigger.pending());
+    barrier::wait_arrival(RUN, AT, &first_head, BARRIER_WAIT).unwrap();
+    assert_eq!(code(runtime.try_busy().map(drop)), "cloud_backup_busy");
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(!h.writer_fence.ready());
+    barrier::release(RUN, AT, &first_head, BARRIER_WAIT).unwrap();
+    join_cycle(&runtime);
+    drop(parked);
+    let baseline = head(&store).unwrap();
+    assert_eq!(
+        (baseline.sequence, baseline.index_sha256.clone()),
+        (c0, None)
+    );
+    assert!(h.writer_fence.ready());
+    assert_eq!(runtime.view().unwrap()["status"]["archive"]["runs"], 1);
+    assert!(!runtime.poll_ha_archive(&h));
+    assert!(runtime.operation.lock().unwrap().is_none());
+    assert_eq!(head(&store), Some(baseline));
+    let seen = trigger.seen();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen.iter().all(|seen| seen.site == site), "{seen:?}");
+    assert!(runtime.polls_ha_archive());
+
+    let plain = Runtime::open_attempt_with(
+        root.path().join("plain"),
+        &attempt_identity(0xc1),
+        unconnected(),
+    )
+    .unwrap();
+    assert!(!plain.polls_ha_archive());
+    assert!(!Arc::new(plain).poll_ha_archive(&h));
+
+    let legacy_trigger = Arc::new(Trigger::default());
+    legacy_trigger.fire();
+    let legacy = Runtime::open_with(root.path().join("legacy"), unconnected())
+        .unwrap()
+        .with_trigger(legacy_trigger.clone());
+    let legacy = Arc::new(legacy);
+    assert!(!legacy.polls_ha_archive());
+    assert!(!legacy.poll_ha_archive(&h));
+    assert!(legacy_trigger.seen().is_empty());
+    assert!(legacy_trigger.pending());
+}
+
+/// Hook core item 5: the poll takes the runtime's active and busy guards
+/// before it consumes the trigger. While another operation holds the run
+/// slot, the trigger is not consulted and stays pending; a later poll
+/// consumes it and runs the cycle. Once the runtime shuts down, a trigger is
+/// never consumed.
+#[test]
+fn a_busy_or_closed_runtime_leaves_the_archive_trigger_pending() {
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc2);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc2, trigger.clone());
+    trigger.fire();
+    let busy = runtime.try_busy().unwrap();
+    assert!(!runtime.poll_ha_archive(&h), "consumed while busy");
+    assert!(trigger.pending());
+    assert!(trigger.seen().is_empty(), "consulted while busy");
+    drop(busy);
+    assert!(
+        runtime.poll_ha_archive(&h),
+        "a later poll did not consume it"
+    );
+    join_cycle(&runtime);
+    assert!(head(&store).is_some());
+    trigger.fire();
+    assert!(runtime.shutdown(std::time::Duration::from_secs(10)));
+    assert!(!runtime.poll_ha_archive(&h), "consumed after shutdown");
+    assert!(trigger.pending());
+    assert_eq!(trigger.seen().len(), 1);
+}
+
+/// Hook core item 5: a control error takes the archive's existing error
+/// path. It counts as a failed archive run, becomes the archive's last
+/// error with code `ha_control_failed`, and is logged as
+/// `cloud_backup_archive_failed`; the run slot is released. The same error
+/// on the next poll is not recorded again (a poisoned control fails every
+/// poll). A different error is, and so is the same one after a poll that
+/// succeeded.
+#[test]
+fn a_control_error_takes_the_archive_error_path_once() {
+    const POISONED: &str = "not_started: go gate is not open";
+    const MISMATCH: &str = "attempt_mismatch: site was not announced by this server";
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc3);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::default());
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc3, trigger.clone());
+    let (_, _, _, since) = logs::buffer().snapshot();
+    let recorded = || {
+        let archive = runtime.view().unwrap()["status"]["archive"].clone();
+        let (entries, ..) = logs::buffer().snapshot();
+        let logged = entries
+            .iter()
+            .filter(|entry| entry.seq > since)
+            .filter(|entry| entry.fields["event"] == "cloud_backup_archive_failed")
+            .filter(|entry| entry.fields["code"] == "ha_control_failed")
+            .count();
+        (
+            archive["failures"].as_u64().unwrap_or(0),
+            logged,
+            archive["last_error"].clone(),
+        )
+    };
+    trigger.fail(Some(POISONED));
+    trigger.fire();
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, last) = recorded();
+    assert_eq!((failures, logged), (1, 1), "{last}");
+    assert_eq!(last["code"], "ha_control_failed");
+    assert_eq!(last["message"], POISONED);
+    drop(runtime.try_busy().expect("the run slot was kept"));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, _) = recorded();
+    assert_eq!(
+        (failures, logged),
+        (1, 1),
+        "the repeated error was recorded"
+    );
+    trigger.fail(Some(MISMATCH));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, last) = recorded();
+    assert_eq!((failures, logged), (2, 2));
+    assert_eq!(last["message"], MISMATCH);
+    trigger.fail(None);
+    assert!(runtime.poll_ha_archive(&h), "the pending trigger was lost");
+    join_cycle(&runtime);
+    assert!(head(&store).is_some());
+    trigger.fail(Some(MISMATCH));
+    assert!(!runtime.poll_ha_archive(&h));
+    let (failures, logged, _) = recorded();
+    assert_eq!((failures, logged), (3, 3), "the error after a success");
+    assert_eq!(trigger.seen().len(), 5);
+}
+
+/// Hook core item 5 through the ops worker: with nothing scheduled due, the
+/// worker still polls the trigger on every wake (every 500 ms at most), at
+/// the attempt's site, with neither its own lock nor the database lock
+/// held. A fired trigger is consumed by the next poll, and the cycle it
+/// starts publishes the first baseline and opens the latch. Stopped while it
+/// waits, the worker polls no more: `Service::close` stops it before the
+/// archive runtime, so a late poll could start a cycle during shutdown.
+#[test]
+fn the_ops_worker_polls_the_archive_trigger_on_every_wake_outside_its_locks() {
+    let (env, store) = setup_disposable_as(POLL_BUDGET, 0xc4);
+    let h = Handle::new(&env.service);
+    let root = tempfile::tempdir().unwrap();
+    let trigger = Arc::new(Trigger::probing(&env));
+    let runtime = attempt_runtime(&env, &h, root.path(), 0xc4, trigger.clone());
+    let site = h.writer_fence.barrier_site().unwrap();
+    env.service.ops.configure_cloud(runtime.clone(), h.clone());
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait("fewer than three idle polls", &|| trigger.seen().len() >= 3);
+    assert!(runtime.view().unwrap()["status"]["archive"].is_null());
+    assert!(head(&store).is_none() && !h.writer_fence.ready());
+    trigger.fire();
+    wait("the trigger never published the first baseline", &|| {
+        h.writer_fence.ready()
+    });
+    assert!(!trigger.pending());
+    assert!(head(&store).is_some());
+    let seen = trigger.seen();
+    assert!(
+        seen.iter()
+            .all(|seen| seen.site == site && seen.ops_free && seen.database_free),
+        "{seen:?}"
+    );
+    // One more idle poll, then stop the worker while it waits for the next.
+    let polls = trigger.seen().len();
+    wait("no idle poll after the cycle", &|| {
+        trigger.seen().len() > polls
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    env.service.ops.shutdown();
+    let seen = trigger.seen();
+    assert!(
+        seen.iter().all(|seen| !seen.stopped),
+        "a stopped worker polled: {seen:?}"
+    );
+    assert!(runtime.shutdown(std::time::Duration::from_secs(10)));
+}
+
+// ------------- DD-009 S3 (e): the archived position becomes unknown, and
+// ------------- only a new confirmed snapshot recovers it
+
+const AUTHORITY: &str = "vlite/prod/authority.json";
+
+/// `configured_as` with a confirmed first baseline at C0 and then one write:
+/// the archived position is known at C0, with one frame charged.
+fn archived(budget: Budget, nonce: u8) -> (Env, AuthorityStore, Handle) {
+    let (env, store, h) = configured_as(budget, nonce);
+    env.runtime.initial_base(&h);
+    assert!(env.service.writer_fence.ready());
+    write(&env, 10).unwrap();
+    (env, store, h)
+}
+
+/// A snapshot (`run_now`) or an archive checkpoint (`archive_now`).
+fn archive(env: &Env, h: &Handle, snapshot: bool) -> Result<Value, ApiError> {
+    if snapshot {
+        env.runtime.run_now(h)
+    } else {
+        env.runtime.archive_now(h)
+    }
+}
+
+#[track_caller]
+fn position_unknown(env: &Env, what: &str) {
+    let admitted = env.service.writer_fence.admit_mutation();
+    assert_eq!(
+        admitted.err().map(|error| error.code),
+        Some("writer_archive_position_unknown"),
+        "{what}"
+    );
+}
+
+#[track_caller]
+fn position_known(env: &Env, what: &str) {
+    if let Err(error) = env.service.writer_fence.admit_mutation() {
+        panic!("{what}: {} {}", error.code, error.message);
+    }
+}
+
+/// The attempt `[nonce; 16]` in hex, as its events name it.
+fn attempt_hex(nonce: u8) -> String {
+    format!("{nonce:02x}").repeat(16)
+}
+
+/// The reason of every position-unknown event the process-wide log holds
+/// for the attempt `[nonce; 16]`, in order.
+fn unknown_reasons(nonce: u8) -> Vec<String> {
+    let prefix = format!("{nonce:02x}").repeat(4);
+    let (entries, ..) = logs::buffer().snapshot();
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.fields["attempt_prefix"] == prefix.as_str()
+                && entry.fields["event"] == "writer_archive_position_unknown"
+        })
+        .map(|entry| {
+            entry.fields["unknown_reason"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Leaves the next publication's set record commit unconfirmed: once its
+/// manifest exists, the record's Staging-to-Published write and the read
+/// that would resolve it both have unknown outcomes, so the publication
+/// fails before it ever tries its head CAS.
+pub(super) fn unconfirmed_set_record(env: &Env) {
+    let meta = env.meta.clone();
+    env.data.hook(Op::Put, "/manifest.json", move || {
+        meta.fault(Op::Put, "/record.json", Fault::Before, 0, 1);
+        meta.fault(Op::Get, "/record.json", Fault::Before, 0, 1);
+    });
+}
+
+/// Lands the next head CAS, then makes its readback unreadable: the CAS
+/// outcome cannot be resolved (`writer_authority_unresolved`), though the
+/// store holds the new head.
+pub(super) fn unresolved_head_cas(env: &Env) {
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, AUTHORITY, move || {
+        meta.fault(Op::Get, AUTHORITY, Fault::Before, 0, 1);
+    });
+    env.meta.fault(Op::Put, AUTHORITY, Fault::After, 0, 1);
+}
+
+/// Lands the next head CAS, and its readback shows that head under another
+/// authority revision: a head that resembles the CAS but is not its exact
+/// record (`writer_rebase_required`).
+fn resembling_head_cas(env: &Env) {
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, AUTHORITY, move || {
+        let inner = meta.clone();
+        meta.hook(Op::Get, AUTHORITY, move || {
+            let mut record: Value = serde_json::from_slice(&inner.raw(AUTHORITY).unwrap()).unwrap();
+            record["revision"] = json!("ef".repeat(16));
+            inner.set_raw(AUTHORITY, &serde_json::to_vec(&record).unwrap());
+        });
+    });
+    env.meta.fault(Op::Put, AUTHORITY, Fault::After, 0, 1);
+}
+
+/// DD-009 S3 (e), design 3.3 and 4.2 row 305, at the serving boundary. A
+/// head CAS whose outcome cannot be resolved makes the archived position
+/// unknown, though the store now holds the new head.
+/// - A tenant write and `/ready` answer 503
+///   `writer_archive_position_unknown`; reads stay served; the underlying
+///   `writer_authority_unresolved` stays the run's recorded error.
+/// - Neither cached status that reports all is well nor successful
+///   periodic ownership rechecks clear it.
+/// - The owner's archiver still runs, and only its new confirmed snapshot
+///   recovers the position, with one recovery event.
+///
+/// For a checkpoint and for a snapshot.
+#[tokio::test]
+async fn disposable_unresolved_head_refuses_writes_until_a_new_confirmed_snapshot() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    const PUT: (&str, &str, &str) = ("PUT", "/v1/vectors/20", r#"{"vector":[1.0,0.5,-1.0]}"#);
+    for (snapshot, nonce) in [(false, 0x42), (true, 0x43)] {
+        let (env, store, h) = archived(
+            Budget {
+                commits: 5,
+                bytes: 1 << 20,
+            },
+            nonce,
+        );
+        let router = crate::server::router(env.service.clone());
+        let call = |(method, path, body): (&str, &str, &'static str)| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body["error"]["code"].as_str().map(str::to_owned))
+            }
+        };
+        let c1 = sequence(&env);
+        let baseline = head(&store).unwrap();
+        unresolved_head_cas(&env);
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "writer_authority_unresolved",
+            "{snapshot}"
+        );
+        let landed = head(&store).unwrap();
+        assert_ne!(landed, baseline, "{snapshot}");
+        assert_eq!(landed.sequence, c1, "{snapshot}");
+        let status = env.runtime.view().unwrap()["status"].clone();
+        let cause = if snapshot {
+            &status["last_error"]
+        } else {
+            &status["archive"]["last_error"]
+        };
+        assert_eq!(cause["code"], "writer_authority_unresolved", "{status}");
+        env.runtime
+            .update(|loaded| {
+                let status = &mut loaded.status;
+                status.published = 99;
+                status.last_error = None;
+                status.last_set = Some(landed.set_id.clone());
+                let archive = status.archive.get_or_insert_with(Default::default);
+                archive.last_error = None;
+                archive.baseline_set = Some(landed.set_id.clone());
+                archive.last_checkpoint_sequence = Some(landed.sequence);
+            })
+            .unwrap();
+        let fence = env.service.writer_fence.clone();
+        let checks = fence.measurements().count;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let recheck = tokio::spawn(crate::server::writer_authority::recheck_for_measurement(
+            fence.clone(),
+            std::time::Duration::from_millis(5),
+            stopped,
+        ));
+        while fence.measurements().count < checks + 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        stop.send(true).unwrap();
+        recheck.await.unwrap().unwrap();
+        assert_eq!(fence.state(), FenceState::Serving);
+        let refused = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("writer_archive_position_unknown".to_owned()),
+        );
+        assert_eq!(call(PUT).await, refused, "{snapshot}");
+        assert_eq!(call(("GET", "/ready", "")).await, refused, "{snapshot}");
+        assert_eq!(
+            call(("GET", "/v1/vectors/1", "")).await,
+            (StatusCode::OK, None)
+        );
+        assert_eq!(sequence(&env), c1);
+        let report = env.runtime.archive_now(&h).unwrap();
+        let recovered = head(&store).unwrap();
+        assert_eq!(report["set_id"], recovered.set_id.as_str());
+        assert_ne!(recovered.set_id, landed.set_id);
+        assert_eq!((recovered.sequence, recovered.index_sha256), (c1, None));
+        assert_eq!(
+            call(PUT).await,
+            (StatusCode::NO_CONTENT, None),
+            "{snapshot}"
+        );
+        assert_eq!(sequence(&env), c1 + 1);
+        assert_eq!(unknown_reasons(nonce), ["head_unresolved"], "{snapshot}");
+        let transitions: Vec<_> = attempt_events(&attempt_hex(nonce), 0)
+            .into_iter()
+            .filter(|event| event.starts_with("writer_archive_position"))
+            .collect();
+        assert_eq!(
+            transitions,
+            [
+                "writer_archive_position_unknown",
+                "writer_archive_position_recovered"
+            ],
+            "{snapshot}"
+        );
+    }
+}
+
+/// DD-009 S3 (e): only an unresolved head CAS makes the position unknown. A
+/// publication whose set record commit cannot be confirmed fails with the
+/// same 503 `writer_authority_unresolved`, but it never tried its head CAS:
+/// the authority still names the archived position, which stays known.
+#[test]
+fn disposable_unconfirmed_set_record_keeps_the_archived_position() {
+    let (env, store, h) = archived(
+        Budget {
+            commits: 5,
+            bytes: 1 << 20,
+        },
+        0x44,
+    );
+    let baseline = head(&store).unwrap();
+    unconfirmed_set_record(&env);
+    assert_eq!(code(env.runtime.run_now(&h)), "writer_authority_unresolved");
+    assert_eq!(head(&store).unwrap(), baseline);
+    position_known(&env, "an unconfirmed set record");
+    write(&env, 11).unwrap();
+    assert!(unknown_reasons(0x44).is_empty());
+}
+
+/// DD-009 S3 (e), the coordinator's wire pin for the `publish_ha` change: a
+/// legacy HA writer's publication whose set record commit cannot be
+/// confirmed answers exactly as before, through the router. Same status
+/// and body bytes, the same recorded error, and an untouched authority.
+#[tokio::test]
+async fn a_legacy_unconfirmed_set_record_answers_the_same_bytes() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (env, store) = super::tests::setup_ha();
+    let mut service = env.service.clone();
+    let state = admin::AdminState::default();
+    let _ = state.cloud.set(env.runtime.clone());
+    service.admin = Arc::new(state);
+    let router = crate::server::configured_routes(service);
+    let before = store.read().unwrap();
+    unconfirmed_set_record(&env);
+    let request = Request::post("/v1/admin/cloud-backup/run")
+        .body(Body::empty())
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        r#"{"error":{"code":"writer_authority_unresolved","message":"the writer authority update could not be confirmed"}}"#
+    );
+    assert_eq!(
+        env.runtime.view().unwrap()["status"]["last_error"],
+        json!({"code":"writer_authority_unresolved",
+            "message":"the writer authority update could not be confirmed"})
+    );
+    assert_eq!(store.read().unwrap(), before);
+}
+
+/// DD-009 S3 (e), design 3.3: once a head CAS is confirmed, a receipt that
+/// cannot be applied leaves the archived position unknown, because the
+/// authority now names a head this attempt has not confirmed. The first
+/// authority read after the CAS fails:
+/// - in a snapshot's selected-head check;
+/// - in a snapshot's confirmation;
+/// - in a checkpoint's confirmation.
+///
+/// In the confirmations the fence turns AuthorityUnavailable. A successful
+/// recheck restores ownership but not the position; only a new confirmed
+/// snapshot recovers it.
+#[test]
+fn disposable_confirmed_head_without_its_receipt_makes_the_position_unknown() {
+    for (snapshot, skip, nonce) in [(true, 0, 0x45), (true, 1, 0x46), (false, 0, 0x47)] {
+        let what = format!("snapshot {snapshot}, authority reads passed {skip}");
+        let (env, store, h) = archived(
+            Budget {
+                commits: 5,
+                bytes: 1 << 20,
+            },
+            nonce,
+        );
+        let c1 = sequence(&env);
+        let meta = env.meta.clone();
+        env.meta.hook(Op::Put, AUTHORITY, move || {
+            meta.fault(Op::Get, AUTHORITY, Fault::Refuse, skip, 1);
+        });
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "writer_authority_unavailable",
+            "{what}"
+        );
+        let landed = head(&store).unwrap();
+        assert_eq!(landed.sequence, c1, "{what}");
+        env.service.writer_fence.verify_before_commit().unwrap();
+        assert_eq!(env.service.writer_fence.state(), FenceState::Serving);
+        position_unknown(&env, &what);
+        env.runtime.archive_now(&h).unwrap();
+        let recovered = head(&store).unwrap();
+        assert_ne!(recovered.set_id, landed.set_id, "{what}");
+        assert_eq!((recovered.sequence, recovered.index_sha256), (c1, None));
+        position_known(&env, &what);
+        assert_eq!(unknown_reasons(nonce), ["receipt_unapplied"], "{what}");
+    }
+}
+
+/// DD-009 S3 (e), design 3.3: a head that names no intact archive leaves no
+/// archived position to continue. Its set's manifest is corrupt
+/// (`cloud_set_corrupt`), or the head was rolled back from under the writer
+/// (`pitr_baseline_missing`, an out-of-band mutation): the position becomes
+/// unknown, and the next archive cycle takes a new snapshot instead of
+/// failing checkpoints for good. A manifest that merely cannot be read
+/// keeps the position, and the next checkpoint succeeds.
+#[test]
+fn disposable_unusable_archived_head_makes_the_position_unknown() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = archived(budget, 0x48);
+    let baseline = head(&store).unwrap();
+    let manifest = format!("vlite/prod/sets/{}/manifest.json", baseline.set_id);
+    let mut bytes = env.data.raw(&manifest).unwrap();
+    bytes[0] ^= 0xff;
+    env.data.set_raw(&manifest, &bytes);
+    assert_eq!(code(env.runtime.archive_now(&h)), "cloud_set_corrupt");
+    position_unknown(&env, "a corrupt manifest at the head");
+    env.runtime.archive_now(&h).unwrap();
+    let recovered = head(&store).unwrap();
+    assert_ne!(recovered.set_id, baseline.set_id);
+    assert!(recovered.index_sha256.is_none());
+    position_known(&env, "recovered from a corrupt manifest");
+    assert_eq!(unknown_reasons(0x48), ["archive_head_unusable"]);
+
+    let (env, store, h) = archived(budget, 0x49);
+    let mut record: Value = serde_json::from_slice(&env.meta.raw(AUTHORITY).unwrap()).unwrap();
+    record["phase"] = json!("recovering");
+    record["head"] = Value::Null;
+    record["revision"] = json!("ab".repeat(16));
+    env.meta
+        .set_raw(AUTHORITY, &serde_json::to_vec(&record).unwrap());
+    assert_eq!(code(env.runtime.archive_now(&h)), "pitr_baseline_missing");
+    position_unknown(&env, "a head rolled back");
+    env.runtime.archive_now(&h).unwrap();
+    assert!(head(&store).unwrap().index_sha256.is_none());
+    position_known(&env, "recovered from a rolled-back head");
+    assert_eq!(unknown_reasons(0x49), ["archive_head_unusable"]);
+
+    let (env, store, h) = archived(budget, 0x4a);
+    let baseline = head(&store).unwrap();
+    env.data.fault(
+        Op::Get,
+        &format!("sets/{}/manifest.json", baseline.set_id),
+        Fault::Refuse,
+        0,
+        1,
+    );
+    assert_eq!(code(env.runtime.archive_now(&h)), "cloud_store_failed");
+    position_known(&env, "an unreadable manifest");
+    env.runtime.archive_now(&h).unwrap();
+    let next = head(&store).unwrap();
+    assert_eq!(
+        (next.set_id.as_str(), next.sequence),
+        (baseline.set_id.as_str(), baseline.sequence + 1)
+    );
+    assert!(next.index_sha256.is_some());
+    assert!(unknown_reasons(0x4a).is_empty());
+}
+
+/// DD-009 S3 (e), design 3.3 and 4.1 row 11: a head CAS that loses keeps
+/// the archived position only while the authority's head is still at it.
+/// - A provisioning hold rewrites the same record
+///   (`AuthorityStore::barrier`): `writer_rebase_required`, the position is
+///   kept and the budget is unchanged.
+/// - A head moved by this same writer and epoch to another sequence (out of
+///   band here) names a position this attempt never confirmed.
+/// - So does this CAS's own head read back under another revision: a head
+///   that resembles the CAS is not its confirmation.
+///
+/// Both make the position unknown until a new confirmed snapshot. For a
+/// checkpoint and for a snapshot.
+#[test]
+fn disposable_lost_head_cas_keeps_the_position_only_at_an_unmoved_head() {
+    let budget = Budget {
+        commits: 2,
+        bytes: 1 << 20,
+    };
+    for (snapshot, nonces) in [(false, [0x4b, 0x4c, 0x4d]), (true, [0x4e, 0x4f, 0x56])] {
+        let (env, store, h) = archived(budget, nonces[0]);
+        let baseline = head(&store).unwrap();
+        let holder = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+        env.meta.hook(Op::Put, AUTHORITY, move || {
+            holder.barrier().unwrap();
+        });
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "writer_rebase_required",
+            "{snapshot}"
+        );
+        assert_eq!(head(&store).unwrap(), baseline, "{snapshot}");
+        position_known(&env, "a hold");
+        write(&env, 11).unwrap();
+        refused(write(&env, 12), CommitRefusal::UnarchivedBudgetExceeded);
+        assert!(unknown_reasons(nonces[0]).is_empty(), "{snapshot}");
+
+        let (env, store, h) = archived(budget, nonces[1]);
+        let rival = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
+        let claim = env.service.writer_fence.authority().unwrap().1.clone();
+        env.meta.hook(Op::Put, AUTHORITY, move || {
+            let current = rival.read().unwrap();
+            let at = current.record.head.clone().unwrap();
+            let moved = HeadRef {
+                set_id: crate::server::cloud_backup::new_set_id(BASE + 7_000).unwrap(),
+                manifest_sha256: "ab".repeat(32),
+                index_sha256: None,
+                sequence: at.sequence + 1,
+                chain_sha256: "cd".repeat(32),
+                ..at
+            };
+            rival.advance_head(&claim, &current, moved).unwrap();
+        });
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "writer_rebase_required",
+            "{snapshot}"
+        );
+        position_unknown(&env, &format!("a moved head, snapshot {snapshot}"));
+        env.runtime.archive_now(&h).unwrap();
+        assert!(head(&store).unwrap().index_sha256.is_none());
+        position_known(&env, "recovered from a moved head");
+        assert_eq!(unknown_reasons(nonces[1]), ["head_moved"], "{snapshot}");
+
+        let (env, store, h) = archived(budget, nonces[2]);
+        let c1 = sequence(&env);
+        resembling_head_cas(&env);
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "writer_rebase_required",
+            "{snapshot}"
+        );
+        let landed = head(&store).unwrap();
+        assert_eq!(landed.sequence, c1, "{snapshot}");
+        position_unknown(&env, &format!("a resembling head, snapshot {snapshot}"));
+        env.runtime.archive_now(&h).unwrap();
+        assert_ne!(head(&store).unwrap().set_id, landed.set_id);
+        position_known(&env, "recovered from a resembling head");
+        assert_eq!(unknown_reasons(nonces[2]), ["head_moved"], "{snapshot}");
+    }
+}
+
+/// DD-009 S3 (e), design 3.3 and 4.2 row 306: a definite refusal before the
+/// head CAS keeps the archived position. Every run's first object upload is
+/// refused: the run fails, the head and the position stay where they were,
+/// writes use only the budget left, and a later checkpoint releases
+/// exactly its cut. For a checkpoint and for a snapshot. A regression guard
+/// against marking every failed run.
+#[test]
+fn disposable_upload_refusal_keeps_the_position_and_the_remaining_budget() {
+    for (snapshot, nonce) in [(false, 0x57), (true, 0x58)] {
+        let (env, store, h) = archived(
+            Budget {
+                commits: 3,
+                bytes: 1 << 20,
+            },
+            nonce,
+        );
+        let baseline = head(&store).unwrap();
+        env.data.fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+        assert_eq!(
+            code(archive(&env, &h, snapshot)),
+            "cloud_store_failed",
+            "{snapshot}"
+        );
+        assert_eq!(head(&store).unwrap(), baseline, "{snapshot}");
+        position_known(&env, "a refused upload");
+        write(&env, 11).unwrap();
+        write(&env, 12).unwrap();
+        refused(write(&env, 13), CommitRefusal::UnarchivedBudgetExceeded);
+        env.runtime.archive_now(&h).unwrap();
+        let next = head(&store).unwrap();
+        assert_eq!(next.sequence, baseline.sequence + 3, "{snapshot}");
+        assert!(next.index_sha256.is_some(), "{snapshot}");
+        write(&env, 13).unwrap();
+        assert!(unknown_reasons(nonce).is_empty(), "{snapshot}");
+    }
+}
+
+/// DD-009 S3 (e), design 4.1 rows 5, 6, 10 and 11: before the first
+/// baseline, no failed or unconfirmed first publication opens the latch,
+/// even when the store holds a head that matches it. Each keeps its own
+/// error, and the next run captures a new set and opens the latch.
+/// Regression guards: the latch never opened on these before this slice.
+#[test]
+fn disposable_unconfirmed_first_publications_never_open_the_latch() {
+    fn object_readback_differs(env: &Env) {
+        let data = env.data.clone();
+        env.data.hook(Op::Get, "/objects/", move || {
+            let name = data
+                .names()
+                .into_iter()
+                .find(|name| name.contains("/objects/"))
+                .unwrap();
+            let mut bytes = data.raw(&name).unwrap();
+            bytes[0] ^= 0xff;
+            data.set_raw(&name, &bytes);
+        });
+    }
+    fn manifest_readback_differs(env: &Env) {
+        let data = env.data.clone();
+        env.data.hook(Op::Get, "/manifest.json", move || {
+            let name = data
+                .names()
+                .into_iter()
+                .find(|name| name.ends_with("/manifest.json"))
+                .unwrap();
+            let mut bytes = data.raw(&name).unwrap();
+            bytes[0] ^= 0xff;
+            data.set_raw(&name, &bytes);
+        });
+    }
+    fn head_not_applied(env: &Env) {
+        env.meta.fault(Op::Put, AUTHORITY, Fault::Before, 0, 1);
+    }
+    type Inject = fn(&Env);
+    let cases: [(&str, Inject, &str, u8); 5] = [
+        (
+            "an object readback differs (row 5)",
+            object_readback_differs,
+            "cloud_object_mismatch",
+            0x59,
+        ),
+        (
+            "the manifest readback differs (row 6)",
+            manifest_readback_differs,
+            "cloud_set_corrupt",
+            0x5b,
+        ),
+        (
+            "the head CAS is not applied (row 10)",
+            head_not_applied,
+            "writer_rebase_required",
+            0x5d,
+        ),
+        (
+            "the head CAS landed and cannot be read back (row 10)",
+            unresolved_head_cas,
+            "writer_authority_unresolved",
+            0x5e,
+        ),
+        (
+            "the head reads back under another revision (row 11)",
+            resembling_head_cas,
+            "writer_rebase_required",
+            0x5f,
+        ),
+    ];
+    for (what, inject, expected, nonce) in cases {
+        let (env, store, h) = configured_as(
+            Budget {
+                commits: 5,
+                bytes: 1 << 20,
+            },
+            nonce,
+        );
+        inject(&env);
+        assert_eq!(code(env.runtime.run_now(&h)), expected, "{what}");
+        assert_eq!(
+            code(env.service.writer_fence.admit_mutation()),
+            "writer_archive_not_ready",
+            "{what}"
+        );
+        assert!(!env.service.writer_fence.ready(), "{what}");
+        let landed = head(&store);
+        env.runtime.run_now(&h).unwrap();
+        let baseline = head(&store).unwrap();
+        assert!(
+            landed.is_none_or(|landed| landed.set_id != baseline.set_id),
+            "{what}"
+        );
+        position_known(&env, what);
+    }
+}
+
+// --------------- DD-009 S3 (f): only HA objects, and a successor's own set
+
+/// Every object of both stores, by store and name.
+fn objects(env: &Env) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut objects = std::collections::BTreeMap::new();
+    for (store, memory) in [("meta", &env.meta), ("data", &env.data)] {
+        for name in memory.names() {
+            objects.insert(format!("{store} {name}"), memory.raw(&name).unwrap());
+        }
+    }
+    objects
+}
+
+/// Waits for the next wall-clock second, so that the next set id sorts after
+/// every earlier one (set ids carry seconds and a random suffix).
+fn next_second() {
+    let now = crate::current_time_ms();
+    std::thread::sleep(std::time::Duration::from_millis(1_010 - now % 1_000));
+}
+
+/// DD-009 S3 (f), design 4.1 row 13: a successor's first baseline never
+/// continues its predecessor's archive.
+/// - Epoch E archives a baseline at C0 and a checkpoint at C0+1, then commits
+///   one more record that it never archives. The transfer freezes E's head
+///   as the base of epoch E+1.
+/// - E+1 restores that exact base with the calls writer startup makes
+///   (`restore_base`: pin, fetch, `restore_ha_head`, release): E's archived
+///   records, lineage and sequence, without the unarchived record. It
+///   claims and runs an archive cycle before it has any head.
+/// - The cycle publishes a new set at the restored sequence, which is E's
+///   head sequence, under E+1 and its own writer and with no archive index.
+///   It changes none of E's objects, and only then does E+1 serve data.
+#[test]
+fn disposable_successor_baseline_never_continues_old_index() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = archived(budget, 0x64);
+    let c0 = sequence(&env) - 1;
+    let report = env.runtime.archive_now(&h).unwrap();
+    assert_eq!(report["checkpoint"]["sequence"], c0 + 1);
+    let frozen = head(&store).unwrap();
+    assert!(frozen.index_sha256.is_some());
+    write(&env, 99).unwrap();
+    let observed = store.read().unwrap();
+    store
+        .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+        .unwrap();
+    let recovering = store.read().unwrap();
+    assert_eq!(recovering.record.base.as_ref(), Some(&frozen));
+    assert!(recovering.record.head.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let sets = Sets::new(
+        env.meta.clone(),
+        env.data.clone(),
+        false,
+        "vlite/prod/".into(),
+    );
+    let now = crate::current_time_ms();
+    let pin = sets
+        .pin(
+            &frozen.set_id,
+            "successor base",
+            cloud::PinKind::Operation,
+            now,
+        )
+        .unwrap();
+    let download = dir.path().join("download");
+    cloud::create_private_subdir(&download).unwrap();
+    let fetched = sets
+        .fetch_with(&frozen.set_id, &pin.id, &download, 1 << 30)
+        .unwrap();
+    sets.restore_ha_head(&fetched, &download, &frozen).unwrap();
+    sets.release(&frozen.set_id, &pin.id, now).unwrap();
+    let detail = maintenance::inspect_detail(&fetched.database).unwrap();
+    assert_eq!(
+        (detail.inspection.commits, detail.lineage),
+        (frozen.sequence, env.service.lineage)
+    );
+    {
+        let restored = Database::open_read_only(&fetched.database).unwrap();
+        let owner = env.service.database.read().unwrap();
+        let original = owner.as_ref().unwrap();
+        for id in [1, 2, 3, 4, 10] {
+            assert_eq!(restored.get(id).unwrap(), original.get(id).unwrap(), "{id}");
+        }
+        assert!(original.get(99).unwrap().is_some());
+        assert!(restored.get(99).unwrap().is_none());
+    }
+
+    let (claim, _) = store.claim(&recovering, BASE).unwrap();
+    assert_eq!(claim.epoch, frozen.epoch + 1);
+    let writer_id = claim.writer_id.clone();
+    let identity = AttemptIdentity {
+        installation_id: INSTALLATION_ID.into(),
+        scope_id: "runtime".into(),
+        lineage: lineage_hex(env.service.lineage).unwrap(),
+        target: serde_json::from_value(target()).unwrap(),
+        epoch: claim.epoch,
+        writer_id: claim.writer_id.clone(),
+        attempt: AttemptNonce::new([0x65; 16]),
+    };
+    let fence = WriterFence::disposable(
+        AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+        claim,
+        identity.clone(),
+        claim_linkage(),
+        budget,
+    )
+    .unwrap();
+    fence.transition(FenceState::Recovering).unwrap();
+    fence.transition(FenceState::Serving).unwrap();
+    let mut successor = Service::new(Database::open(&fetched.database).unwrap());
+    successor
+        .ops
+        .configure(
+            None,
+            Some(fetched.database.clone()),
+            None,
+            &ops::Schedule::default(),
+        )
+        .unwrap();
+    Arc::get_mut(&mut successor.serve).unwrap().mode = crate::server::ServeMode::Writer;
+    fence
+        .install_meter(successor.database.write().unwrap().as_mut().unwrap())
+        .unwrap();
+    successor.writer_fence = fence;
+    let connector: Connector = {
+        let (meta, data) = (env.meta.clone(), env.data.clone());
+        Box::new(move |target: &Target| {
+            Ok(Sets::new(
+                meta.clone(),
+                data.clone(),
+                false,
+                target.prefix.clone(),
+            ))
+        })
+    };
+    let runtime =
+        Runtime::open_attempt_with(dir.path().join("backup-state"), &identity, connector).unwrap();
+    runtime.seed_installation(INSTALLATION_ID).unwrap();
+    let h2 = Handle::new(&successor);
+    runtime
+        .configure(disposable_policy(budget.commits, budget.bytes), &h2, BASE)
+        .unwrap();
+    assert_eq!(
+        code(successor.writer_fence.admit_mutation()),
+        "writer_archive_not_ready"
+    );
+
+    let before = objects(&env);
+    let report = runtime.archive_now(&h2).unwrap();
+    let new = head(&store).unwrap();
+    assert_ne!(new.set_id, frozen.set_id);
+    assert_eq!(report["set_id"], new.set_id.as_str());
+    assert_eq!(
+        (new.epoch, new.sequence, new.index_sha256.as_deref()),
+        (frozen.epoch + 1, frozen.sequence, None)
+    );
+    let manifest = env
+        .data
+        .raw(&format!("vlite/prod/sets/{}/manifest.json", new.set_id))
+        .unwrap();
+    let manifest = cloud::parse_ha_manifest(&manifest).unwrap();
+    assert_eq!(
+        (manifest.authority.epoch, manifest.authority.writer_id),
+        (frozen.epoch + 1, writer_id)
+    );
+    assert_eq!(manifest.manifest.database.commits, frozen.sequence);
+    let after = objects(&env);
+    for (name, bytes) in &before {
+        if name != "meta vlite/prod/authority.json" {
+            assert_eq!(after.get(name), Some(bytes), "{name} changed");
+        }
+    }
+    let first_head = format!("meta vlite/prod/writer-attempts/v1/e-{:020}/", new.epoch);
+    for name in after.keys().filter(|name| !before.contains_key(*name)) {
+        assert!(
+            name.contains(&format!("/sets/{}/", new.set_id)) || name.starts_with(&first_head),
+            "{name}"
+        );
+    }
+    assert!(successor.writer_fence.ready());
+    let mut owner = successor.database.write().unwrap();
+    owner
+        .as_mut()
+        .unwrap()
+        .put(11, &[11.0, 0.25, 1.0], b"s3")
+        .unwrap();
+}
+
+/// DD-009 S3 (f), design 4.1 row 14: a disposable writer publishes only HA
+/// objects, and only the head its authority selects counts.
+/// - Its first baseline, a later snapshot whose head CAS is not applied, and
+///   a checkpoint publish HA manifests naming this epoch, scope and writer,
+///   and an HA index. No legacy manifest and no legacy `archive.json` is ever
+///   written.
+/// - The failed snapshot leaves a newer Published set that the authority never
+///   selected, listed first and recorded as the runtime's last set. The
+///   checkpoint still extends the authority's head set and adds nothing to
+///   the orphan.
+#[test]
+fn disposable_publishes_only_ha_objects() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = archived(budget, 0x66);
+    let first = head(&store).unwrap();
+    let writer_id = store.read().unwrap().record.writer_id.unwrap();
+    next_second();
+    env.meta.fault(Op::Put, AUTHORITY, Fault::Before, 0, 1);
+    assert_eq!(code(env.runtime.run_now(&h)), "writer_rebase_required");
+    assert_eq!(head(&store).unwrap(), first);
+    let listing = env.runtime.list().unwrap();
+    let orphan = listing["sets"][0]["set_id"].as_str().unwrap().to_owned();
+    assert_ne!(orphan, first.set_id);
+    assert_eq!(listing["sets"][0]["record"]["state"], "published");
+    assert_eq!(listing["sets"][1]["set_id"], first.set_id.as_str());
+    env.runtime
+        .update(|loaded| loaded.status.last_set = Some(orphan.clone()))
+        .unwrap();
+    let orphaned = |objects: &std::collections::BTreeMap<String, Vec<u8>>| {
+        objects
+            .keys()
+            .filter(|name| name.contains(&format!("/sets/{orphan}/")))
+            .count()
+    };
+    let before = orphaned(&objects(&env));
+    write(&env, 11).unwrap();
+    let report = env.runtime.archive_now(&h).unwrap();
+    assert_eq!(report["set_id"], first.set_id.as_str());
+    let extended = head(&store).unwrap();
+    assert_eq!(
+        (extended.set_id.as_str(), extended.sequence),
+        (first.set_id.as_str(), first.sequence + 2)
+    );
+    assert_eq!(orphaned(&objects(&env)), before);
+    let mut manifests = Vec::new();
+    for name in env.data.names() {
+        assert!(!name.ends_with("/archive.json"), "{name}");
+        if name.ends_with("/manifest.json") {
+            let bytes = env.data.raw(&name).unwrap();
+            assert!(
+                serde_json::from_slice::<Manifest>(&bytes).is_err(),
+                "{name}"
+            );
+            let manifest = cloud::parse_ha_manifest(&bytes).unwrap();
+            assert_eq!(
+                (
+                    manifest.schema.as_str(),
+                    manifest.authority.epoch,
+                    manifest.authority.writer_id.as_str(),
+                    manifest.authority.scope_id.as_str(),
+                ),
+                (
+                    "vlite.cloud-backup-ha-manifest/1",
+                    first.epoch,
+                    writer_id.as_str(),
+                    "runtime"
+                ),
+                "{name}"
+            );
+            manifests.push(manifest.manifest.set_id);
+        }
+    }
+    manifests.sort();
+    let mut expected = vec![first.set_id.clone(), orphan];
+    expected.sort();
+    assert_eq!(manifests, expected);
+    let index = env
+        .data
+        .raw(&format!(
+            "vlite/prod/sets/{}/objects/{}",
+            first.set_id,
+            extended.index_sha256.unwrap()
+        ))
+        .unwrap();
+    assert_eq!(
+        cloud::archive::parse_ha_index(&index).unwrap().set_id,
+        first.set_id
+    );
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    assert_ne!(index["schema"], cloud::archive::ARCHIVE_SCHEMA);
+}

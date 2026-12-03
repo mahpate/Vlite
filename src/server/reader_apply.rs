@@ -20,7 +20,7 @@ use serde_json::json;
 use super::{ApiError, Service, log_stderr};
 use crate::Database;
 
-mod closure;
+pub(in crate::server) mod closure;
 pub(in crate::server) mod enrollment;
 mod follower;
 pub(in crate::server) use follower::pin_reason;
@@ -452,6 +452,45 @@ pub(in crate::server) mod tests {
                 "reader_apply_reseed_required"
             );
             strict_assert_preserved(&env, &pin);
+        }
+    }
+
+    #[test]
+    fn strict_authenticate_preserves_verifier_error_code_in_message() {
+        for stale in [false, true] {
+            let (env, authority, _) = setup_strict_ha();
+            let config = strict_config(&env);
+            let observed = env.sets.read_authority().unwrap().unwrap();
+            if stale {
+                env.meta.hook(Op::Get, "first-head.json", move || {
+                    let current = authority.read().unwrap();
+                    authority
+                        .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                        .unwrap();
+                });
+            } else {
+                env.meta.set_raw(
+                    &crate::server::writer_authority::image::coordination_name(
+                        "vlite/prod/",
+                        observed.record.epoch,
+                        "claim.json",
+                    ),
+                    b"forged",
+                );
+            }
+            let error = strict_attempt(&env, config).err().unwrap();
+            assert_eq!(error.code, "reader_apply_reseed_required");
+            assert_eq!(
+                error.message,
+                format!(
+                    "strict enrollment receipts are unproven: {}",
+                    if stale {
+                        "reader_enrollment_stale"
+                    } else {
+                        "reader_enrollment_unproven"
+                    }
+                )
+            );
         }
     }
 
@@ -1213,7 +1252,8 @@ pub(in crate::server) mod tests {
             let error = strict_attempt(&env, config).err().unwrap();
             assert_eq!(error.code, "reader_apply_reseed_required", "{state:?}");
             assert_eq!(
-                error.message, "strict enrollment receipts are unproven",
+                error.message,
+                "strict enrollment receipts are unproven: reader_enrollment_unproven",
                 "{state:?}"
             );
             for name in ["reader-a", "reader-b"] {

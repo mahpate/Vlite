@@ -295,13 +295,13 @@ pub(super) struct Job {
 
 /// The policy a job runs under and its revision, read together when the
 /// job is admitted so the manifest names the policy actually used.
-struct Admitted {
-    policy: Policy,
-    revision: Option<u64>,
+pub(super) struct Admitted {
+    pub(super) policy: Policy,
+    pub(super) revision: Option<u64>,
 }
 
 impl Admitted {
-    fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
+    pub(super) fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
         let document = serde_json::to_vec(&self.policy).map_err(internal)?;
         Ok(cloud::PolicyCapture {
             revision_unix_ms: self.revision,
@@ -370,6 +370,25 @@ struct Loaded {
 
 type Connector = Box<dyn Fn(&Target) -> Result<Sets, ApiError> + Send + Sync>;
 
+/// DD-009 S7 hook item 5 (decision 22(d)): the fault harness's archive
+/// trigger for one writer attempt. The process-wide control
+/// (`barrier::control::active`) is the real source; tests stand in for it,
+/// because the test binary cannot bind that control.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(super) trait ArchiveTrigger: Send + Sync {
+    /// Takes the trigger pending at `site`: true once per trigger. An error
+    /// is a control failure, never an archive outcome.
+    fn consume(&self, site: &barrier::Site) -> Result<bool, String>;
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+impl ArchiveTrigger for barrier::control::Control {
+    fn consume(&self, site: &barrier::Site) -> Result<bool, String> {
+        self.consume_archive_trigger(site)
+            .map_err(|error| error.to_string())
+    }
+}
+
 pub(super) struct Runtime {
     dir: PathBuf,
     state: Mutex<Loaded>,
@@ -393,6 +412,21 @@ pub(super) struct Runtime {
     /// which reaches no barrier.
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     site: Option<barrier::Site>,
+    /// A test's stand-in for the harness's control ([`ArchiveTrigger`]).
+    #[cfg(test)]
+    trigger: Option<Arc<dyn ArchiveTrigger>>,
+    /// The control error the archive poll recorded last: an identical
+    /// error on the next poll is not recorded again.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    poll_error: Mutex<Option<String>>,
+    /// DD-009 S6 slice B2: the attempt work port slice C installs on a
+    /// disposable writer's runtime ([`Runtime::with_attempt_work`]). `None`
+    /// until C (the interim keeps its spools uncharged) and for every other
+    /// runtime.
+    work: Option<Arc<dyn cloud::work::AttemptWork>>,
+    /// Set by [`Runtime::open_attempt`]: every file of this runtime is the
+    /// attempt's work, so its state writes never unlink (24(j)).
+    retain: bool,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -400,6 +434,88 @@ struct Unwinding<'a> {
     runtime: &'a Runtime,
     handle: &'a Handle,
     id: &'a str,
+}
+
+/// A snapshot's copy, made under the database lock.
+enum Copied {
+    /// A legacy snapshot's temporary file.
+    Temp(tempfile::NamedTempFile),
+    /// A disposable writer's spool, settled outside the lock.
+    Spool(Spooling),
+}
+
+/// A disposable writer's spool and its copy's outcome, before its
+/// reservation settles.
+struct Spooling {
+    spool: cloud::work::Spool,
+    charge: Option<(
+        Arc<dyn cloud::work::AttemptWork>,
+        super::image_quarantine::Reservation,
+    )>,
+    copied: Result<u64, ApiError>,
+}
+
+/// A snapshot's staged copy.
+enum Staged {
+    /// A legacy snapshot's temporary file, removed when dropped.
+    Temp(tempfile::NamedTempFile),
+    /// A disposable writer's retained spool, which nothing removes (24(j)).
+    Spool(PathBuf),
+}
+
+impl Copied {
+    fn settle(self) -> Result<Staged, ApiError> {
+        match self {
+            Self::Temp(temp) => Ok(Staged::Temp(temp)),
+            Self::Spool(spooling) => spooling.settle().map(Staged::Spool),
+        }
+    }
+}
+
+impl Spooling {
+    /// Settles the spool's reservation after the copy, outside the database
+    /// lock: materialized only when the spool holds exactly the database's
+    /// bytes, otherwise unsettled, which keeps the reservation charged. A
+    /// failed settle is only logged; an unwind before it settles nothing.
+    /// Returns the spool's path, or the copy's error.
+    fn settle(self) -> Result<PathBuf, ApiError> {
+        let Self {
+            spool,
+            charge,
+            copied,
+        } = self;
+        let copied = copied.and_then(|bytes| {
+            if bytes == spool.source_bytes {
+                Ok(bytes)
+            } else {
+                Err(internal(format!(
+                    "the snapshot spool {} holds {bytes} bytes, not the database's {}",
+                    spool.name, spool.source_bytes
+                )))
+            }
+        });
+        if let Some((work, reservation)) = charge {
+            let outcome = match &copied {
+                Ok(bytes) => cloud::work::SpoolOutcome::Materialized { bytes: *bytes },
+                Err(_) => cloud::work::SpoolOutcome::Unsettled {
+                    reason: "spool_copy_failed",
+                },
+            };
+            if let Err(error) = work.settle_spool(&spool, &reservation, outcome) {
+                cloud::work::unsettled("spool", &spool.name, &error);
+            }
+        }
+        copied.map(|_| spool.path)
+    }
+}
+
+impl Staged {
+    fn path(&self) -> &FilePath {
+        match self {
+            Self::Temp(temp) => temp.path(),
+            Self::Spool(path) => path,
+        }
+    }
 }
 
 impl Loaded {
@@ -475,6 +591,15 @@ struct Busy<'a>(&'a AtomicBool);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Busy<'_> {
+    /// Hands the flag to the thread that runs the claimed operation, which
+    /// releases it ([`Runtime::spawn_claimed`]).
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn hand_over(self) {
+        std::mem::forget(self);
     }
 }
 
@@ -576,6 +701,22 @@ impl Handle {
         match self.writer_fence.archive_authorized() {
             Ok(()) => error.into(),
             Err(error) => error,
+        }
+    }
+
+    /// DD-009 S3 (e): what a failed head CAS leaves of a disposable writer's
+    /// archived position. An unresolved CAS leaves it unknown, since the
+    /// head may have landed. A CAS that lost keeps it only while the head it
+    /// lost to is still at the archived position. A no-op for other writers.
+    fn head_outcome(&self, error: &authority::AuthorityError) {
+        match error {
+            authority::AuthorityError::Unresolved => {
+                self.writer_fence.mark_archive_unknown("head_unresolved");
+            }
+            authority::AuthorityError::HeadMoved(current) => {
+                self.writer_fence.archive_head_moved(current);
+            }
+            _ => {}
         }
     }
 }
@@ -754,6 +895,44 @@ fn write_atomic(dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError
         return Err(internal("injected write fault"));
     }
     admin::sync_directory(dir)
+}
+
+/// DD-009 S6 slice B2 (decision 24(j)): an attempt runtime's atomic
+/// replacement of `name`, which never unlinks anything. A new owner-only
+/// temp in the same directory, `.{name}.{32 hex}.tmp`, is written and
+/// synced, then renamed over `name`. A failure leaves the temp in place,
+/// unlike `NamedTempFile`, whose drop removes it. The test faults fail the
+/// write after its temp is synced (`false`) or after its rename (`true`).
+fn write_retained(dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
+    #[cfg(test)]
+    let fault = WRITE_FAULT
+        .with(|f| f.take())
+        .or_else(|| dir_fault(dir, |f| f.0.take()).flatten());
+    let temp = dir.join(format!(".{name}.{}.tmp", cloud::work::work_id()?));
+    let mut file = cloud::create_private_file(&temp).map_err(internal)?;
+    file.write_all(bytes).map_err(internal)?;
+    file.sync_all().map_err(internal)?;
+    drop(file);
+    #[cfg(test)]
+    if fault == Some(false) {
+        return Err(internal("injected write fault"));
+    }
+    std::fs::rename(&temp, dir.join(name)).map_err(internal)?;
+    #[cfg(test)]
+    if fault == Some(true) {
+        return Err(internal("injected write fault"));
+    }
+    admin::sync_directory(dir)
+}
+
+/// The runtime's state and installation writes: retained for an attempt
+/// runtime, a `NamedTempFile` replacement otherwise.
+fn write_file(retain: bool, dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
+    if retain {
+        write_retained(dir, name, bytes)
+    } else {
+        write_atomic(dir, name, bytes)
+    }
 }
 
 fn real_directory(path: &FilePath) -> std::io::Result<bool> {
@@ -955,7 +1134,7 @@ impl Runtime {
                 ))
             };
         }
-        write_atomic(&self.dir, INSTALLATION, id.as_bytes())?;
+        write_file(self.retain, &self.dir, INSTALLATION, id.as_bytes())?;
         loaded.installation = Some(id.to_owned());
         Ok(())
     }
@@ -997,7 +1176,7 @@ impl Runtime {
         } else {
             cloud::create_private_subdir(&dir)?;
         }
-        Self::load(dir, connector).map(|runtime| runtime.at_site(attempt))
+        Self::load(dir, connector, true).map(|runtime| runtime.at_site(attempt))
     }
 
     /// The attempt's barrier site: its tenant scope, nonce and epoch, with
@@ -1024,11 +1203,11 @@ impl Runtime {
         if real_directory(&staging)? {
             std::fs::remove_dir_all(&staging)?;
         }
-        Self::load(dir, connector)
+        Self::load(dir, connector, false)
     }
 
     /// Opens the runtime on `dir`, whose staging directory is absent.
-    fn load(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
+    fn load(dir: PathBuf, connector: Connector, retain: bool) -> std::io::Result<Self> {
         let staging = dir.join(STAGING);
         cloud::create_private_subdir(&staging)?;
         let (policy, mut status) = match read_document(&dir)? {
@@ -1038,7 +1217,7 @@ impl Runtime {
         // A job saved by a process that stopped mid-run: record it once.
         if let Some(job) = interrupt(&mut status, None, now()) {
             let bytes = encode(policy.as_ref(), &status).map_err(|e| io_error(e.message))?;
-            write_atomic(&dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
+            write_file(retain, &dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
             logs::stderr(
                 "warn",
                 "cloud_backup",
@@ -1073,7 +1252,7 @@ impl Runtime {
         if reconcile_clock(&mut loaded, now()) {
             let bytes =
                 encode(loaded.policy.as_ref(), &loaded.status).map_err(|e| io_error(e.message))?;
-            write_atomic(&dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
+            write_file(retain, &dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
         }
         Ok(Self {
             dir,
@@ -1087,7 +1266,28 @@ impl Runtime {
             connector,
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             site: None,
+            #[cfg(test)]
+            trigger: None,
+            #[cfg(any(test, feature = "ha-fault-barriers"))]
+            poll_error: Mutex::default(),
+            work: None,
+            retain,
         })
+    }
+
+    /// DD-009 S6 slice B2: slice C installs its attempt work port on a
+    /// disposable writer's runtime, before the runtime is shared (CR-S3-7).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_attempt_work(mut self, work: Arc<dyn cloud::work::AttemptWork>) -> Self {
+        self.work = Some(work);
+        self
+    }
+
+    /// Tests: `trigger` stands in for the harness's control.
+    #[cfg(test)]
+    pub(super) fn with_trigger(mut self, trigger: Arc<dyn ArchiveTrigger>) -> Self {
+        self.trigger = Some(trigger);
+        self
     }
 
     /// Whether the scheduler should run: also while the policy is uncertain,
@@ -1122,6 +1322,62 @@ impl Runtime {
 
     fn staging(&self) -> PathBuf {
         self.dir.join(STAGING)
+    }
+
+    /// DD-009 S6 slice B2: the attempt work port, for a disposable writer's
+    /// fence only. A port that accounts for another attempt refuses 503
+    /// `writer_attempt_work_unavailable`; `None` is the interim until C, and
+    /// every other runtime.
+    fn attempt_work(
+        &self,
+        handle: &Handle,
+    ) -> Result<Option<Arc<dyn cloud::work::AttemptWork>>, ApiError> {
+        let (Some(work), Some(attempt)) = (&self.work, handle.writer_fence.attempt()) else {
+            return Ok(None);
+        };
+        if *work.attempt() != attempt {
+            return Err(cloud::work::unavailable(
+                "the archive runtime's attempt work port accounts for another attempt",
+            ));
+        }
+        Ok(Some(work.clone()))
+    }
+
+    /// `sets`, registering its HA uploads with the attempt's port, if any.
+    fn attach(&self, handle: &Handle, sets: Sets) -> Result<Sets, ApiError> {
+        Ok(match self.attempt_work(handle)? {
+            Some(work) => sets.with_attempt_work(work),
+            None => sets,
+        })
+    }
+
+    /// DD-009 S6 slice B2, under the database lock and after the cut: a
+    /// disposable writer's snapshot spool (port section, item 1). The
+    /// database is checked and synced, then its length is the spool's. Its
+    /// peak is reserved and must bind before the file exists; then it is
+    /// created (create-new, owner-only) and copied. It settles outside the
+    /// lock ([`Spooling::settle`]). Without a port (until C) it is retained
+    /// but not charged.
+    fn spool(&self, handle: &Handle, db: &mut Database) -> Result<Spooling, ApiError> {
+        ops::prepare_snapshot(db)?;
+        let bytes = db.file.0.metadata().map_err(internal)?.len();
+        let spool = cloud::work::Spool::new(&self.staging(), bytes)?;
+        let charge = match self.attempt_work(handle)? {
+            Some(work) => {
+                let reservation = work
+                    .reserve_spool(&spool)
+                    .map_err(|error| cloud::work::refusal(&error, "the snapshot spool"))?;
+                spool.check(&reservation)?;
+                Some((work, reservation))
+            }
+            None => None,
+        };
+        let copied = ops::copy_retained(db, &spool.path);
+        Ok(Spooling {
+            spool,
+            charge,
+            copied,
+        })
     }
 
     /// Pins a set for a restore or drill run by this process. The pin is
@@ -1199,7 +1455,7 @@ impl Runtime {
         if let Some(site) = &self.site {
             barrier::reach(Barrier::BeforeBackupStateWrite, site);
         }
-        write_atomic(&self.dir, STATE, &bytes)
+        write_file(self.retain, &self.dir, STATE, &bytes)
     }
 
     /// `update` whose persistence failure is logged: the in-memory status is
@@ -1293,7 +1549,7 @@ impl Runtime {
                 let mut bytes = [0u8; 8];
                 getrandom::fill(&mut bytes).map_err(internal)?;
                 let id = hex(&bytes);
-                write_atomic(&self.dir, INSTALLATION, id.as_bytes())?;
+                write_file(self.retain, &self.dir, INSTALLATION, id.as_bytes())?;
                 loaded.installation = Some(id);
             }
             handle.check_authority(&policy.target, loaded.installation.as_deref())?;
@@ -1302,7 +1558,7 @@ impl Runtime {
             let abandoned = if changed { status.pending.take() } else { None };
             status.policy_updated_unix_ms = Some(now);
             let bytes = encode(Some(&policy), &status)?;
-            if let Err(error) = write_atomic(&self.dir, STATE, &bytes) {
+            if let Err(error) = write_file(self.retain, &self.dir, STATE, &bytes) {
                 logs::stderr(
                     "error",
                     "cloud_backup",
@@ -1397,6 +1653,12 @@ impl Runtime {
             return;
         };
         let archive = self.archive_claim.swap(false, Ordering::AcqRel);
+        self.spawn_claimed(active, handle, archive);
+    }
+
+    /// Runs a claimed cycle, an archive checkpoint when `archive`, on its
+    /// own thread, which releases the claim. The caller holds the run slot.
+    fn spawn_claimed(self: &Arc<Self>, active: Active, handle: Handle, archive: bool) {
         let runtime = self.clone();
         let spawned = std::thread::Builder::new()
             .name("vlite-cloud-backup".into())
@@ -1535,6 +1797,88 @@ impl Runtime {
         self.archive_cycle(handle)
     }
 
+    /// The harness's trigger: the process-wide control when one is active,
+    /// or a test's stand-in.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    fn trigger(&self) -> Option<Arc<dyn ArchiveTrigger>> {
+        #[cfg(test)]
+        if let Some(trigger) = &self.trigger {
+            return Some(trigger.clone());
+        }
+        barrier::control::active().map(|control| control.clone() as Arc<dyn ArchiveTrigger>)
+    }
+
+    /// DD-009 S7 hook item 5: whether this runtime polls the fault harness's
+    /// archive trigger. Only a disposable writer attempt's runtime does, and
+    /// only while a control is active.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn polls_ha_archive(&self) -> bool {
+        self.site.is_some() && self.trigger().is_some()
+    }
+
+    /// DD-009 S7 hook item 5 (decision 22(d)), polled by the ops worker on
+    /// every wake, outside its lock and the database lock.
+    ///
+    /// The active and busy guards come before the trigger is consumed, so a
+    /// closed or busy runtime leaves it pending for a later poll. A consumed
+    /// trigger hands the run slot to an archive cycle on its own thread,
+    /// exactly as a scheduled archive runs: the cycle keeps its admission
+    /// and fence checks and records its own outcome. A control error takes
+    /// the archive error path, once while the same error repeats (a
+    /// poisoned control fails every poll). Returns whether a cycle started.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub(super) fn poll_ha_archive(self: &Arc<Self>, handle: &Handle) -> bool {
+        let Some(site) = self.site.as_ref() else {
+            return false;
+        };
+        let Some(trigger) = self.trigger() else {
+            return false;
+        };
+        let Ok(active) = self.enter() else {
+            return false;
+        };
+        let Ok(busy) = self.try_busy() else {
+            return false;
+        };
+        let consumed = trigger.consume(site);
+        let repeated = {
+            let mut last = self
+                .poll_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let error = consumed.as_ref().err();
+            let repeated = error.is_some() && last.as_ref() == error;
+            *last = error.cloned();
+            repeated
+        };
+        match consumed {
+            Ok(true) => {
+                busy.hand_over();
+                self.spawn_claimed(active, handle.clone(), true);
+                true
+            }
+            Ok(false) => false,
+            Err(message) => {
+                drop(busy);
+                if !repeated {
+                    let error = ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "ha_control_failed",
+                        message,
+                    );
+                    self.archive_failed(handle, &error);
+                }
+                false
+            }
+        }
+    }
+
+    /// Ordinary builds poll no archive trigger.
+    #[cfg(not(any(test, feature = "ha-fault-barriers")))]
+    pub(super) fn poll_ha_archive(self: &Arc<Self>, _: &Handle) -> bool {
+        false
+    }
+
     /// One continuous-archive checkpoint of the latest published set
     /// (blob-pitr ITEM-PITR-001). Its outcome is recorded in
     /// `status.archive` and audited; snapshot counters are untouched.
@@ -1601,28 +1945,32 @@ impl Runtime {
                         "set_id":report["set_id"],"sequence":checkpoint["sequence"]}));
                 }
             }
-            Err(error) => {
-                self.note(|l| {
-                    let a = l.status.archive.get_or_insert_with(Default::default);
-                    bump(&mut a.runs);
-                    bump(&mut a.failures);
-                    a.last_error = Some(LastError {
-                        code: error.code.into(),
-                        message: clip(&error.message),
-                    });
-                });
-                handle.audit(
-                    json!({"event":"cloud_backup_archive_failed","code":error.code,
-                    "message":error.message}),
-                );
-                logs::stderr(
-                    "error",
-                    "cloud_backup",
-                    json!({"event":"cloud_backup_archive_failed","code":error.code}).to_string(),
-                );
-            }
+            Err(error) => self.archive_failed(handle, error),
         }
         outcome
+    }
+
+    /// Records a failed archive run: counted, kept as the archive's last
+    /// error, audited and logged.
+    fn archive_failed(&self, handle: &Handle, error: &ApiError) {
+        self.note(|l| {
+            let a = l.status.archive.get_or_insert_with(Default::default);
+            bump(&mut a.runs);
+            bump(&mut a.failures);
+            a.last_error = Some(LastError {
+                code: error.code.into(),
+                message: clip(&error.message),
+            });
+        });
+        handle.audit(
+            json!({"event":"cloud_backup_archive_failed","code":error.code,
+            "message":error.message}),
+        );
+        logs::stderr(
+            "error",
+            "cloud_backup",
+            json!({"event":"cloud_backup_archive_failed","code":error.code}).to_string(),
+        );
     }
 
     /// Cuts the log after the archive's last checkpoint (or the baseline)
@@ -1659,7 +2007,7 @@ impl Runtime {
         }
         handle.check_authority(&admitted.policy.target, Some(installation))?;
         let authorize = || self.authorized(handle);
-        let sets = (self.connector)(&admitted.policy.target)?;
+        let sets = self.attach(handle, (self.connector)(&admitted.policy.target)?)?;
         authorize()?;
         sets.ensure_owner(installation, now)?;
         enum OpenArchive {
@@ -1668,13 +2016,25 @@ impl Runtime {
         }
         let archive = match handle.writer_fence.authority() {
             Some((store, claim)) => {
-                sets.resolve_ha_baseline(store)
-                    .map_err(|error| handle.ha_error(error))?
-                    .ok_or_else(missing_baseline)?;
-                OpenArchive::Ha(Box::new(
-                    sets.open_archive_ha(store, claim)
-                        .map_err(|error| handle.ha_error(error))?,
-                ))
+                let opened = sets
+                    .resolve_ha_baseline(store)
+                    .map_err(|error| handle.ha_error(error))
+                    .and_then(|resolved| resolved.ok_or_else(missing_baseline))
+                    .and_then(|_| {
+                        sets.open_archive_ha(store, claim)
+                            .map_err(|error| handle.ha_error(error))
+                    });
+                // DD-009 S3 (e): a head that names no intact archive leaves
+                // no archived position to continue, so the next archive
+                // cycle takes a new snapshot instead of failing checkpoints.
+                if let Err(error) = &opened
+                    && matches!(error.code, "cloud_set_corrupt" | "pitr_baseline_missing")
+                {
+                    handle
+                        .writer_fence
+                        .mark_archive_unknown("archive_head_unusable");
+                }
+                OpenArchive::Ha(Box::new(opened?))
             }
             None => OpenArchive::Legacy(Box::new(
                 sets.open_archive(&baseline.ok_or_else(missing_baseline)?)?,
@@ -1783,16 +2143,30 @@ impl Runtime {
                         archive, &segment, &bundle, now, &authorize, store, claim,
                     )
                 }
-                .map_err(|error| handle.ha_error(error))?;
-                // DD-009 S3: the checkpoint releases exactly its cut.
+                .map_err(|error| {
+                    if let cloud::archive::HaArchiveError::Authority(error) = &error {
+                        handle.head_outcome(error);
+                    }
+                    handle.ha_error(error)
+                })?;
+                // DD-009 S3: the checkpoint releases exactly its cut. Its head
+                // CAS is confirmed, so a receipt that cannot be applied leaves
+                // the archived position unknown (S3 (e)).
                 if let Some(cut) = &cut {
-                    handle.writer_fence.confirm_checkpoint(
-                        cut,
-                        &writer_fence::admission::CheckpointReceipt {
-                            set_id: archive.set_id.clone(),
-                            checkpoint: appended.checkpoint.clone(),
-                        },
-                    )?;
+                    handle
+                        .writer_fence
+                        .confirm_checkpoint(
+                            cut,
+                            &writer_fence::admission::CheckpointReceipt {
+                                set_id: archive.set_id.clone(),
+                                checkpoint: appended.checkpoint.clone(),
+                            },
+                        )
+                        .inspect_err(|_| {
+                            handle
+                                .writer_fence
+                                .mark_archive_unknown("receipt_unapplied");
+                        })?;
                 }
                 appended.checkpoint
             }
@@ -1959,7 +2333,7 @@ impl Runtime {
         let capture = admitted.capture()?;
         let authority = handle.check_authority(&admitted.policy.target, Some(installation))?;
         let authorize = || self.authorized(handle);
-        let sets = (self.connector)(&admitted.policy.target)?;
+        let sets = self.attach(handle, (self.connector)(&admitted.policy.target)?)?;
         // The connector can block (token, network): recheck after it returns.
         authorize()?;
         sets.ensure_owner(installation, now)?;
@@ -2005,8 +2379,16 @@ impl Runtime {
             } else {
                 None
             };
-            (ops::snapshot(db, &self.staging())?.1, memory, cut)
+            // DD-009 S6 slice B2: after the cut, a disposable writer's copy is
+            // its attempt's retained spool.
+            let copied = if cut.is_some() {
+                Copied::Spool(self.spool(handle, db)?)
+            } else {
+                Copied::Temp(ops::snapshot(db, &self.staging())?.1)
+            };
+            (copied, memory, cut)
         };
+        let staged = staged.settle()?;
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
         drop(admin);
@@ -2062,35 +2444,51 @@ impl Runtime {
                 let _site = writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
                 sets.publish_ha(store, claim, &ha, &uploads, now, &authorize)
             }
-            .map_err(|error| handle.ha_error(error))?;
-            let (_, record, _) = sets
-                .resolve_ha_baseline(store)
-                .map_err(|error| handle.ha_error(error))?
-                .filter(|(_, record, _)| record.set_id == set_id)
-                .ok_or_else(|| {
-                    conflict(
-                        "writer_rebase_required",
-                        "the authority head moved after publication; take a new snapshot",
-                    )
-                })?;
-            // DD-009 S3: only this attempt's exact head CAS for this cut
-            // confirms the baseline, opening the data latch the first time.
-            if let Some(cut) = &cut {
-                // D-S8-1, S2 interface section 9 step 13: the first head is
-                // at the authority, its receipt not yet applied to the latch.
-                #[cfg(any(test, feature = "ha-fault-barriers"))]
-                if let Some(site) = handle.writer_fence.first_head_site() {
-                    barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
+            .map_err(|error| {
+                if let cloud::HaPublicationError::Authority(error) = &error {
+                    handle.head_outcome(error);
                 }
-                handle.writer_fence.confirm_snapshot(
-                    cut,
-                    &writer_fence::admission::SnapshotReceipt {
-                        observed: committed,
-                        set_id,
-                        database_sha256,
-                    },
-                )?;
-            }
+                handle.ha_error(error)
+            })?;
+            // DD-009 S3 (e): the head names this set now. Until its receipt
+            // is applied, the archived position is not the one the authority
+            // names, so a receipt that cannot be applied leaves it unknown.
+            let confirmed: Result<cloud::Record, ApiError> = (|| {
+                let (_, record, _) = sets
+                    .resolve_ha_baseline(store)
+                    .map_err(|error| handle.ha_error(error))?
+                    .filter(|(_, record, _)| record.set_id == set_id)
+                    .ok_or_else(|| {
+                        conflict(
+                            "writer_rebase_required",
+                            "the authority head moved after publication; take a new snapshot",
+                        )
+                    })?;
+                // DD-009 S3: only this attempt's exact head CAS for this cut
+                // confirms the baseline, opening the data latch the first time.
+                if let Some(cut) = &cut {
+                    // D-S8-1, S2 interface section 9 step 13: the first head is
+                    // at the authority, its receipt not yet applied to the latch.
+                    #[cfg(any(test, feature = "ha-fault-barriers"))]
+                    if let Some(site) = handle.writer_fence.first_head_site() {
+                        barrier::reach(Barrier::AfterFirstHeadBeforeReady, &site);
+                    }
+                    handle.writer_fence.confirm_snapshot(
+                        cut,
+                        &writer_fence::admission::SnapshotReceipt {
+                            observed: committed,
+                            set_id,
+                            database_sha256,
+                        },
+                    )?;
+                }
+                Ok(record)
+            })();
+            let record = confirmed.inspect_err(|_| {
+                handle
+                    .writer_fence
+                    .mark_archive_unknown("receipt_unapplied")
+            })?;
             return Ok((sets, record, settled));
         }
         let publication = sets.publish(&manifest, &uploads, now, &authorize)?;
@@ -2674,6 +3072,14 @@ async fn unpin(
 mod s3_tests;
 
 #[cfg(test)]
+#[path = "backup_policy_legacy_tests.rs"]
+mod legacy_tests;
+
+#[cfg(test)]
+#[path = "backup_policy_b2_tests.rs"]
+mod b2_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::cloud_backup::fake::{Fault, Memory, Op};
     use super::*;
@@ -3178,6 +3584,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(saved(&env)["status"]["job"].is_null());
         assert!(status(&runtime)["job"].is_null());
+        // A legacy runtime's failed write leaves no temp behind; only an
+        // attempt runtime keeps one (S6 slice B2, decision 24(j)).
+        let temps: Vec<String> = std::fs::read_dir(env.root.join("cloud-backup"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(temps.is_empty(), "{temps:?}");
         // Renamed but unconfirmed: the job is on disk, nothing remote ran,
         // and the next start records it.
         WRITE_FAULT.with(|f| f.set(Some(true)));
@@ -4681,7 +5095,7 @@ mod tests {
             .map(|bytes| serde_json::from_slice(&bytes).unwrap())
     }
 
-    fn setup_ha() -> (Env, super::super::authority::AuthorityStore) {
+    pub(super) fn setup_ha() -> (Env, super::super::authority::AuthorityStore) {
         use super::super::{authority::AuthorityStore, writer_fence::WriterFence};
         let mut env = setup();
         let h = Handle::new(&env.service);

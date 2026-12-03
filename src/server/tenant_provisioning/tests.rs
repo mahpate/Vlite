@@ -1688,6 +1688,138 @@ fn journal_is_strict() {
     }
 }
 
+/// DD-009 slice E0 (ruling D1): an operation its transfer suffix owns (its
+/// journal has a `suffix` state, which only the suffix's claim sets) is
+/// owned by no generic caller. The generic claim refuses it to its owner,
+/// to another attempt and to a proven takeover; `holds` and every generic
+/// journal mutation, fenced or by attempt, refuse it; and so does the
+/// generic seal, so no terminal is written and the slot stays reserved.
+/// Nothing is written.
+#[test]
+fn dd009_e0_a_suffix_owned_journal_refuses_every_generic_path() {
+    let w = world();
+    let intent = w.intent_for_t(KEY);
+    let id = intent.operation_id.clone();
+    reserve(&w.ops, &w.objects, &intent, NOW).unwrap();
+    activate(
+        &w.ops,
+        &w.objects,
+        &intent,
+        &writer_route(T),
+        &sha(b"p"),
+        NOW,
+    )
+    .unwrap();
+    let owner = w.ops.claim(&id, "worker-a", None).unwrap();
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let mut journal: Value = serde_json::from_slice(&w.memory.raw(&name).unwrap()).unwrap();
+    journal["suffix"] = json!({
+        "schema": "vlite.tenant-deployment.transfer-suffix.v1",
+        "phase_two_id": "a".repeat(32),
+        "lifecycle_generation": 1,
+        "transfer_receipt": "b".repeat(64),
+    });
+    w.memory
+        .set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+    let (bytes, control) = (w.memory.raw(&name).unwrap(), w.memory.raw(CONTROL).unwrap());
+    let stopped = ActuatorStopped::proven_for_test("worker-a", 1);
+    let delete = action("delete_app", true);
+    let refused: Vec<(&str, ApiError)> = vec![
+        ("claim", w.ops.claim(&id, "worker-a", None).unwrap_err()),
+        (
+            "claim other",
+            w.ops.claim(&id, "worker-b", None).unwrap_err(),
+        ),
+        (
+            "claim proven",
+            w.ops.claim(&id, "worker-b", Some(&stopped)).unwrap_err(),
+        ),
+        ("holds", w.ops.holds(&id, &owner).unwrap_err()),
+        (
+            "record_fenced",
+            w.ops.record_fenced(&id, &owner, &delete).unwrap_err(),
+        ),
+        (
+            "record",
+            w.ops.record(&id, "worker-a", &delete).unwrap_err(),
+        ),
+        (
+            "observe_fenced",
+            w.ops
+                .observe_fenced(&id, &owner, 1, "arm-op-1")
+                .unwrap_err(),
+        ),
+        (
+            "settle_fenced",
+            w.ops.settle_fenced(&id, &owner, 1, "absent").unwrap_err(),
+        ),
+        (
+            "settle",
+            w.ops.settle(&id, "worker-a", 1, "absent").unwrap_err(),
+        ),
+        ("seal", w.ops.release(&w.objects, &intent, NOW).unwrap_err()),
+    ];
+    for (path, error) in refused {
+        assert_eq!(error.code, "operation_suffix_only", "{path}");
+    }
+    assert_eq!(w.memory.raw(&name).unwrap(), bytes, "the journal changed");
+    assert_eq!(w.memory.raw(CONTROL).unwrap(), control, "the slot moved");
+    assert!(w.ops.terminal(&id).unwrap().is_none());
+    assert!(matches!(
+        w.snapshot().lifecycle(T).unwrap().slot,
+        Slot::Reserved { .. }
+    ));
+}
+
+/// DD-009 slice E0: a journal with no transfer suffix is written without
+/// the field, so an operation with no suffix keeps its exact bytes (a
+/// binary that predates the field refuses one that has it). The suffix
+/// state itself is strict.
+#[test]
+fn dd009_e0_a_journal_without_a_suffix_keeps_its_bytes() {
+    let w = world();
+    let id = accepted_id(&w);
+    let owner = w.ops.claim(&id, "worker-a", None).unwrap();
+    w.ops
+        .record_fenced(&id, &owner, &action("create_app", false))
+        .unwrap();
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let written: Value = serde_json::from_slice(&w.memory.raw(&name).unwrap()).unwrap();
+    let mut keys: Vec<&str> = written
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "attempt",
+            "closed",
+            "fence",
+            "generation",
+            "operation_id",
+            "schema",
+            "steps"
+        ]
+    );
+    let mut stray = written.clone();
+    stray["suffix"] = json!({
+        "schema": "vlite.tenant-deployment.transfer-suffix.v1",
+        "phase_two_id": "a".repeat(32),
+        "lifecycle_generation": 1,
+        "transfer_receipt": "b".repeat(64),
+        "extra": 1,
+    });
+    w.memory
+        .set_raw(&name, &serde_json::to_vec(&stray).unwrap());
+    assert_eq!(
+        w.ops.journal(&id).unwrap_err().code,
+        "operation_state_invalid"
+    );
+}
+
 /// ITEM-008 assessment fixture on the real set protocol: a reader's
 /// operation pin rewrites the whole set record, in the same coordination
 /// store and prefix as the writer authority and the lifecycle guard. No
@@ -5052,6 +5184,57 @@ mod epic_004 {
                 .unwrap_err();
             assert_eq!(refused.code, "readers_unanchored");
             assert!(w.snapshot().lifecycle(OTHER).is_none());
+        }
+
+        /// DD-009 decision 28 (`aca` arm 1): a slot a transfer released
+        /// anchors no later change. The activated tenant's slot is
+        /// rewritten raw as released by a sealed `Transferred` operation: a
+        /// reader change of the tenant refuses (`readers_unanchored`)
+        /// before any cloud call, as after a retirement.
+        #[test]
+        fn dd009_a_slot_a_transfer_released_anchors_nothing() {
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let operation_id = "e".repeat(32);
+            let terminal = Terminal {
+                schema: SCHEMA.to_owned(),
+                operation_id: operation_id.clone(),
+                tenant_id: T.to_owned(),
+                request_digest: "f".repeat(64),
+                outcome: TerminalOutcome::Transferred {
+                    transfer_receipt: "a".repeat(64),
+                },
+                sealed_unix_ms: NOW,
+            };
+            let bytes = serde_json::to_vec(&terminal).unwrap();
+            w.memory.set_raw(
+                &format!("{PREFIX}/operations/{operation_id}/terminal.json"),
+                &bytes,
+            );
+            let mut state: Value = serde_json::from_slice(&w.memory.raw(CONTROL).unwrap()).unwrap();
+            for entry in state["lifecycle"].as_array_mut().unwrap() {
+                if entry["tenant"] == T {
+                    entry["slot"] = json!({
+                        "state": "released",
+                        "operation_id": operation_id,
+                        "terminal_digest": sha(&bytes),
+                    });
+                }
+            }
+            w.memory
+                .set_raw(CONTROL, &serde_json::to_vec(&state).unwrap());
+            let intent = readers(&w, "readers-after-transfer", present(1, 2));
+            let calls = arm.calls().len();
+            let refused = driver(&w, &arm, &intent)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap_err();
+            assert_eq!(refused.code, "readers_unanchored");
+            assert_eq!(arm.calls().len(), calls, "no cloud call");
+            assert!(matches!(
+                w.snapshot().lifecycle(T).map(|e| &e.slot),
+                Some(Slot::Released { operation_id: held, .. }) if *held == operation_id
+            ));
         }
 
         /// ITEM-011 withdrawn cleanup, reader variant: a reader change whose

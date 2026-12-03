@@ -38,6 +38,7 @@ use super::super::{
     writer_fence::attempt::AttemptNonce,
 };
 
+pub(in crate::server) mod capacity;
 mod root;
 #[cfg(test)]
 mod tests;
@@ -121,10 +122,31 @@ fn space_insufficient(message: impl Into<String>) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
+/// The platform's own full-volume and quota error codes: `ENOSPC` and
+/// `EDQUOT` (122 on Linux, 69 on macOS), or Windows `ERROR_DISK_FULL` (112)
+/// and `ERROR_HANDLE_DISK_FULL` (39).
+#[cfg(unix)]
+const FULL_CODES: [i32; 2] = [libc::ENOSPC, libc::EDQUOT];
+#[cfg(windows)]
+const FULL_CODES: [i32; 2] = [112, 39];
+#[cfg(not(any(unix, windows)))]
+const FULL_CODES: [i32; 0] = [];
+
+/// Decision 16a and the decision-3 conditions (S2c ruling): a full volume
+/// or quota, recognized from the io::Error itself while it still exists, by
+/// its kind or its raw platform code. Anything else still refuses, under
+/// another code.
+pub(in crate::server) fn is_full(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || error
+            .raw_os_error()
+            .is_some_and(|code| FULL_CODES.contains(&code))
+}
+
 /// A local file failure: a full volume is `writer_image_space_insufficient`,
 /// anything else `writer_authority_unavailable`, as for a legacy base install.
 pub(in crate::server) fn io_refusal(action: &str, error: std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::StorageFull {
+    if is_full(&error) {
         space_insufficient(format!("cannot {action}: {error}"))
     } else {
         format!("writer_authority_unavailable: cannot {action}: {error}")
@@ -141,30 +163,98 @@ pub(in crate::server) fn base_missing() -> String {
     )
 }
 
-/// Decision 16a: a full volume during the download or the replay is
-/// `writer_image_space_insufficient`. Those steps report a local io failure
-/// only as text, so this matches the rendering of a `StorageFull` error and
-/// of the platform's own full-volume errors; any other error is returned
+/// `writer_image_attempt_exists` (review G6): the attempt's intent or
+/// directory already exists. Neither is ever opened, adopted or written.
+pub(in crate::server) fn attempt_exists(what: &str) -> String {
+    refusal(
+        StatusCode::CONFLICT,
+        "writer_image_attempt_exists",
+        format!(
+            "the attempt's {what} already exists; it is kept as it is and this start never uses it"
+        ),
+    )
+}
+
+/// Decision 16a and review F5: a restore whose own local download or replay
+/// write reported a full volume to `watch` ([`note_local_write`], while the
+/// io::Error was still typed) is `writer_image_space_insufficient`, whatever
+/// its error text. Text is never read: an error that only mentions a full
+/// volume, such as a remote store's message or a quoted reason, is returned
 /// unchanged.
-pub(in crate::server) fn full_volume(error: String) -> String {
-    #[cfg(unix)]
-    let codes = [libc::ENOSPC, libc::EDQUOT];
-    // ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL.
-    #[cfg(windows)]
-    let codes = [112, 39];
-    #[cfg(not(any(unix, windows)))]
-    let codes: [i32; 0] = [];
-    let full = std::iter::once(std::io::Error::from(std::io::ErrorKind::StorageFull))
-        .chain(
-            codes
-                .iter()
-                .map(|&code| std::io::Error::from_raw_os_error(code)),
-        )
-        .any(|full| error.contains(&full.to_string()));
-    if full {
+pub(in crate::server) fn full_volume(watch: &LocalFull, error: String) -> String {
+    if watch.seen() {
         space_insufficient(format!("the volume filled during the restore: {error}"))
     } else {
         error
+    }
+}
+
+thread_local! {
+    /// Review F5: whether the restore watching this thread saw one of its
+    /// local writes fail with a full volume; `None` while none watches.
+    static LOCAL_FULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Review F5: a disposable restore's watch over the local writes of its own
+/// thread, where the download and the replay run. Each local write site
+/// reports its failure through [`note_local_write`] or [`note_engine_write`]
+/// while the error is still typed; only a full volume is recorded, and only
+/// while a watch is open.
+pub(in crate::server) struct LocalFull(());
+
+impl LocalFull {
+    pub(in crate::server) fn watch() -> Self {
+        LOCAL_FULL.with(|seen| seen.set(Some(false)));
+        Self(())
+    }
+
+    /// Whether a local write failed with a full volume since [`Self::watch`].
+    pub(in crate::server) fn seen(&self) -> bool {
+        LOCAL_FULL.with(|seen| seen.get() == Some(true))
+    }
+}
+
+impl Drop for LocalFull {
+    fn drop(&mut self) {
+        LOCAL_FULL.with(|seen| seen.set(None));
+    }
+}
+
+/// Reports a failed local restore write on this thread: a full volume
+/// ([`is_full`]) is recorded for the watching restore, if any.
+pub(in crate::server) fn note_local_write(error: &std::io::Error) {
+    if is_full(error) {
+        LOCAL_FULL.with(|seen| {
+            if seen.get().is_some() {
+                seen.set(Some(true));
+            }
+        });
+    }
+}
+
+/// [`note_local_write`] for an engine error that carries the io error of a
+/// local write.
+pub(in crate::server) fn note_engine_write(error: &crate::Error) {
+    match error {
+        crate::Error::Io(error)
+        | crate::Error::CommitIndeterminate(error)
+        | crate::Error::RepairIndeterminate(error)
+        | crate::Error::PublicationIndeterminate { source: error, .. } => note_local_write(error),
+        _ => {}
+    }
+}
+
+/// A local restore writer whose failures are reported, typed, to the
+/// watching restore ([`note_local_write`]); the error itself is unchanged.
+pub(in crate::server) struct LocalWrites<'a>(pub(in crate::server) &'a mut dyn Write);
+
+impl Write for LocalWrites<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes).inspect_err(note_local_write)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().inspect_err(note_local_write)
     }
 }
 
@@ -180,6 +270,27 @@ pub(in crate::server) fn fingerprint(
 
 fn epoch_name(epoch: u64) -> String {
     format!("e-{epoch:020}")
+}
+
+/// Section 4's lineage, epoch and attempt directories of `attempt` under
+/// `root`. Pure: nothing on disk is read or changed (review G6).
+fn layout(root: &Root, attempt: &AttemptRecord) -> [PathBuf; 3] {
+    let lineage = root.path().join(fingerprint(
+        &attempt.installation_id,
+        &attempt.scope_id,
+        &attempt.lineage,
+    ));
+    let epoch = lineage.join(epoch_name(attempt.epoch));
+    let dir = epoch.join(format!("a-{}", attempt.nonce));
+    [lineage, epoch, dir]
+}
+
+/// Review G6: where `attempt`'s restore stages its download
+/// ([`Attempt::download`] once allocated), derived before the attempt is
+/// allocated, with no filesystem effect, for the injection seam.
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) fn planned_download(root: &Root, attempt: &AttemptRecord) -> PathBuf {
+    layout(root, attempt)[2].join(DOWNLOAD)
 }
 
 #[cfg(test)]
@@ -343,25 +454,30 @@ impl Attempt {
     /// and directory), and only then creates the attempt directory
     /// (create_new, owner-only) and its `image.json` at stage `intent`. An
     /// attempt directory without an intent is therefore foreign, and a crash
-    /// before the intent implies no claim. A failure once the directory
-    /// exists quarantines the attempt.
+    /// before the intent implies no claim. An intent or directory already
+    /// there is `writer_image_attempt_exists` and is never opened or written
+    /// (review G6; an intent written before a foreign directory stays, an
+    /// attempt that never existed). A failure once the directory exists
+    /// quarantines the attempt.
     pub(in crate::server) fn allocate(
         root: &Root,
         attempt: AttemptRecord,
         now_ms: u64,
     ) -> Result<Self, String> {
         attempt.validate().map_err(internal)?;
-        let lineage = root.path().join(fingerprint(
-            &attempt.installation_id,
-            &attempt.scope_id,
-            &attempt.lineage,
-        ));
-        let epoch = lineage.join(epoch_name(attempt.epoch));
+        let [lineage, epoch, dir] = layout(root, &attempt);
         let intents = epoch.join(INTENTS);
         for dir in [&lineage, &epoch, &intents] {
             ensure_private_dir(dir)
                 .map_err(|error| io_refusal("create the writer image layout", error))?;
         }
+        let exists = |what: &str, action: &str, error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                attempt_exists(what)
+            } else {
+                io_refusal(action, error)
+            }
+        };
         let name = format!("a-{}", attempt.nonce);
         let intent = Intent {
             schema: witness::INTENT_SCHEMA.into(),
@@ -373,10 +489,9 @@ impl Attempt {
             &format!("{name}.json"),
             &witness::encode(&intent)?,
         )
-        .map_err(|error| io_refusal("register the attempt intent", error))?;
-        let dir = epoch.join(&name);
+        .map_err(|error| exists("intent", "register the attempt intent", error))?;
         create_private_subdir(&dir)
-            .map_err(|error| io_refusal("create the attempt directory", error))?;
+            .map_err(|error| exists("directory", "create the attempt directory", error))?;
         let mut allocated = Self {
             dir,
             image: Image {

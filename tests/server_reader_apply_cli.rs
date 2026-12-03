@@ -161,6 +161,15 @@ impl StrictFixture {
     }
 
     fn run(&self, options: &[&str]) -> std::process::Output {
+        self.run_with_env(options, &[], "127.0.0.1:0")
+    }
+
+    fn run_with_env(
+        &self,
+        options: &[&str],
+        env: &[(&str, &Path)],
+        bind: &str,
+    ) -> std::process::Output {
         let config = self.dir.path().join("reader.json");
         std::fs::write(&config, self.config.to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
@@ -174,23 +183,18 @@ impl StrictFixture {
             )
             .arg("--reader-apply-file")
             .arg(config)
-            .args([
-                "--serve-mode",
-                "reader",
-                "--insecure-local",
-                "--bind",
-                "127.0.0.1:0",
-            ])
+            .args(["--serve-mode", "reader", "--insecure-local", "--bind", bind])
             .args(options);
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("VLITE_") {
                 command.env_remove(name);
             }
         }
+        command.envs(env.iter().copied());
         command.output().unwrap()
     }
 
-    fn assert_refused(&self, output: &std::process::Output, message: &str) {
+    fn assert_failure(&self, output: &std::process::Output, message: &str) {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains(message), "expected {message:?}: {stderr}");
@@ -199,6 +203,10 @@ impl StrictFixture {
             !String::from_utf8_lossy(&output.stdout).contains("LISTENING"),
             "refused enrollment announced a listener"
         );
+    }
+
+    fn assert_refused(&self, output: &std::process::Output, message: &str) {
+        self.assert_failure(output, message);
         for slot in ["reader-a", "reader-b"] {
             assert_eq!(
                 std::fs::read(
@@ -407,7 +415,7 @@ fn reader_apply_legacy_config_on_marked_authority_refuses() {
 }
 
 fn authority_refusal(fixture: StrictFixture, authority: Option<serde_json::Value>, message: &str) {
-    linkage_refusal(fixture, authority, None, message);
+    linkage_refusal(fixture, authority, None, message, None);
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -463,8 +471,57 @@ fn reader_apply_strict_v2_authenticates_real_claim_and_first_head_bytes() {
             Some(authority),
             Some(case),
             "reader_apply_reseed_required:",
+            None,
         );
     }
+}
+
+struct MemoryBindings {
+    via_env: bool,
+    strict: bool,
+}
+
+#[test]
+fn strict_reader_refuses_memory_bindings_before_any_effect() {
+    for via_env in [false, true] {
+        memory_bindings_refusal(via_env, true);
+    }
+}
+
+#[test]
+fn legacy_reader_with_memory_bindings_is_unchanged() {
+    for via_env in [false, true] {
+        memory_bindings_refusal(via_env, false);
+    }
+}
+
+fn memory_bindings_refusal(via_env: bool, strict: bool) {
+    let fixture = StrictFixture::new();
+    let target = &fixture.config["enrollment_target"];
+    let authority = serde_json::json!({
+        "schema": "vlite.writer-authority/1",
+        "installation_id": target["installation_id"],
+        "scope_id": target["scope_id"], "lineage": target["lineage"],
+        "writer_id": target["writer_id"], "epoch": 2, "revision": "8".repeat(32),
+        "phase": "serving", "base": {
+            "epoch": 1, "set_id": "20251231T000000Z-0123456789abcdef",
+            "manifest_sha256": "a".repeat(64), "index_sha256": null,
+            "sequence": 0, "chain_sha256": "6".repeat(64)
+        },
+        "head": target["selected_head"], "claimed_unix_ms": 1000,
+        "writer_profile": "disposable-v1"
+    });
+    linkage_refusal(
+        fixture,
+        Some(authority),
+        Some("authentic"),
+        if strict {
+            "reader_memory_bindings_unsupported:"
+        } else {
+            "reader_enrollment_required:"
+        },
+        Some(MemoryBindings { via_env, strict }),
+    );
 }
 
 fn linkage_refusal(
@@ -472,6 +529,7 @@ fn linkage_refusal(
     authority: Option<serde_json::Value>,
     linkage: Option<&str>,
     message: &str,
+    memory_bindings: Option<MemoryBindings>,
 ) {
     use std::{
         io::{BufRead, BufReader, Write},
@@ -557,6 +615,21 @@ fn linkage_refusal(
         }
     }
     std::fs::write(fixture.dir.path().join("missing-key"), "AQID").unwrap();
+    let bindings_file = fixture.dir.path().join("bindings.json");
+    if let Some(bindings) = &memory_bindings {
+        std::fs::write(&bindings_file, r#"{"version":1,"bindings":[]}"#).unwrap();
+        std::fs::remove_dir_all(fixture.dir.path().join("follower")).unwrap();
+        expected = if bindings.strict {
+            Vec::new()
+        } else {
+            fixture
+                .config
+                .as_object_mut()
+                .unwrap()
+                .remove("enrollment_target");
+            vec!["GET /devstoreaccount1/backups/strict-cli/authority.json HTTP/1.1".into()]
+        };
+    }
 
     let stopped = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&stopped);
@@ -572,6 +645,9 @@ fn linkage_refusal(
                 }
                 Err(error) => panic!("loopback accept failed: {error}"),
             };
+            // Windows accepts inherit the listener's nonblocking mode, and a nonblocking
+            // read_line fails WouldBlock whenever it runs ahead of the client's request.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -617,10 +693,47 @@ fn linkage_refusal(
         }
         requests
     });
-    let output = fixture.run(&[]);
+    let output = match &memory_bindings {
+        Some(bindings) if bindings.via_env => fixture.run_with_env(
+            &[],
+            &[("VLITE_MEMORY_BINDINGS_FILE", &bindings_file)],
+            "127.0.0.1:0",
+        ),
+        Some(_) => fixture.run(&["--memory-bindings-file", bindings_file.to_str().unwrap()]),
+        None => fixture.run(&[]),
+    };
+    if let Some(bindings) = &memory_bindings
+        && bindings.strict
+    {
+        fixture.assert_failure(&output, message);
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bind = occupied.local_addr().unwrap().to_string();
+        let blocked = if bindings.via_env {
+            fixture.run_with_env(
+                &[],
+                &[("VLITE_MEMORY_BINDINGS_FILE", &bindings_file)],
+                &bind,
+            )
+        } else {
+            fixture.run_with_env(
+                &["--memory-bindings-file", bindings_file.to_str().unwrap()],
+                &[],
+                &bind,
+            )
+        };
+        fixture.assert_failure(&blocked, message);
+    }
     stopped.store(true, Ordering::SeqCst);
     let requests = fake.join().unwrap();
-    fixture.assert_refused(&output, message);
+    if memory_bindings.is_some() {
+        fixture.assert_failure(&output, message);
+        assert!(
+            !fixture.dir.path().join("follower").exists(),
+            "refused startup created follower slots"
+        );
+    } else {
+        fixture.assert_refused(&output, message);
+    }
     assert_eq!(
         requests, expected,
         "refused enrollment must not list Published sets or mutate pins"
