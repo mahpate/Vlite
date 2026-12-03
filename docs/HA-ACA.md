@@ -111,7 +111,7 @@ backend has no admin path); files without a v4 lineage are refused.
 Stop that server before starting the authority-enabled writer.
 
 ```text
-vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]
+vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]
 ```
 
 ```powershell
@@ -276,6 +276,20 @@ protocol. It then prints the publication receipt
 `writer_id` and `epoch`, and the `head`), and writes the same receipt
 create-only as `<seed-id>.seed-publish-receipt.json` in the staging directory.
 It starts no writer and binds no listener.
+
+For a **fresh** seed only, add both `--tenant-id <32 lowercase hex>` and
+`--approve-no-readers absent-v1` to explicitly capture an immutable ABSENT
+origin policy before seeding. This returns a separate strict `/2`
+publication receipt and retains the approval request, exact engine receipt,
+finalized intent, publication receipt and authorization under the connected
+coordination prefix's `seed-origins/v1/<tenant>/`. Success requires final
+authorization readback and historical seed-publication verification.
+Neither option is valid on another authority verb. Omitting both retains
+the ordinary `/1` path; it does not authorize ABSENT closure. Approval
+cannot be added to an existing seed or authority, and an approved origin
+cannot resume without the same explicit pair. Preserve disputed artifacts;
+never backfill or overwrite evidence. This is C1 only: WP-B4's authenticated
+tenant provenance and C2-C6 remain required. Gates stay **NOT PASSED**.
 
 ```powershell
 vlite-server authority seed-publish --target-file C:\private\authority-target.json `
