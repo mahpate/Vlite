@@ -44,9 +44,11 @@
   | `5ceaf8a4` | CI (batch 24): the name-lookup scan reads modules declared inside inline test modules |
   | `a813042f` | Seed-publish integration: the runbook rows and test 6's transfer end to end |
   | `80565cb5` | Slice E0: the suffix facade and suffix-only ownership |
-  | (this commit) | Seed-publish integration, the scan fix and slice E0: their evidence (red, mutants, validation) and E0's published signatures |
+  | `4716f71c` | Seed-publish integration, the scan fix and slice E0: their evidence (red, mutants, validation) and E0's published signatures |
+  | `4c19b287` | Slice E2: the exact landed gate |
+  | (this commit) | Slice E2: its evidence (red, mutants, validation) |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`) and `11f15d17` (`d386fc1b`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly. Other merges: `481948b2` merges the pool's seed-publish facade `9d105054`, which is built on HA `b417e420` (batch 21) and so brings it too; `61dfa9b2` merges `5ceaf8a4`, pushed alone on `324fb40c` for batch 24. Both merged cleanly.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`), `11f15d17` (`d386fc1b`) and `185c102f` (`700a5a96`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly. `185c102f` brought one row of `docs/HA-ACA.md` (S2's `writer_image_attempt_exists`) and the UI's `tests/admin_tools.test.cjs` change (`d7b37d6a`), beside which E0's `operation_suffix_only` lines merged unchanged, as checked at E0; it touched no code file these slices edit. Other merges: `481948b2` merges the pool's seed-publish facade `9d105054`, which is built on HA `b417e420` (batch 21) and so brings it too; `61dfa9b2` merges `5ceaf8a4`, pushed alone on `324fb40c` for batch 24. Both merged cleanly.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -2419,7 +2421,7 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   | E0-M5 | every journal is written with the field (`"suffix":null`, which a binary that predates it refuses) | killed: `dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` |
   | E0-M6 | `SuffixState` accepts unknown fields | killed: `dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` |
 
-### Validation of this push
+### Validation of the push of `4716f71c`
 
 - Seed-publish integration, full lib at `a813042f` (`cargo test --locked --features server --lib`; `seed-a813-fulllib.txt`): 3323 passed, 0 failed, 10 ignored.
 - The scan fix: its section above (CI's suite at `5ceaf8a4`, 5980 of 5980).
@@ -2429,3 +2431,94 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e0-clippy.txt`). `cargo fmt --check`: clean.
   - `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e0-checks.txt`).
   - `guard.rs` is unchanged since `3850c547`, so `server_guard_differential` was not re-run.
+
+### Slice E2: the exact landed gate (`4c19b287`)
+
+- **Basis.** Ruling D1 C on slice E's design report: post-T resume uses an opaque `TransferLanded`, made only from a sealed, read-back `TransferPrepared`, and `Reconciling` settles only to an exact G4 `Landed`. E2's signatures are E0's published ones, unchanged: `TransferLanded::{record, phase_two_id, epoch, headless}` and `transfer::settle_landed(ops, objects, authority, intent)`. The residual it addresses is decision 28's "T landed but unrecorded" and verbs evidence F6: when the attempt that dispatched T ends before sealing it, only that attempt holds the operation's fence (OD-002), so no later work can settle the T.
+- **What changes.**
+  - Phase two (`failover_phase_two.rs`):
+    - G4's judgement of one authority read is factored out of `history` into `verdict`, unchanged. The execution-less case is factored into `unreserved`. `history` now calls both.
+    - `reconcile`'s seal is factored into `seal_landed`, unchanged: the step-4 safety re-checked (settling), then the `TransferPrepared` terminal with the observation it read, its terminal digest, and the journal compare-and-swap.
+    - New `Driver::settle(id, owner) -> TransferHistory`: the resumer's settlement (described below).
+  - `failover_lifecycle_resume.rs`, new (`lifecycle::resume`, declared with `#[path]` in `failover_lifecycle.rs`):
+    - the `Settler` adapter;
+    - `Settle`, which carries the production slot port, the phase-two journal and the target's store and identity;
+    - `settle(Settle) -> Stage`.
+  - `failover_lifecycle.rs`:
+    - `Stage::Landed` gains `record: Box<Record>`, T's candidate.
+    - `sealed()` returns the `Stage` it read back.
+    - `check_slot` is split so `check_holder` checks the slot for an operation, whichever attempt asks.
+    - The module docs name the third production phase-two driver.
+  - `guard.rs`: the holder check of `check_owner` is factored into `held_by`, unchanged. New `check_custody(tenant, operation_id)` reads the guard `Held` by that operation, with no fence.
+  - `transfer.rs`:
+    - `TransferLanded` gains `record` (T's candidate: E+1, base frozen, no writer), and its accessors are widened to `pub(in crate::server)`.
+    - `minted` is its one constructor, and it takes only a `Stage::Landed`.
+    - `landed` mints through it.
+    - New `settle_landed`.
+- **Behaviour.**
+  - **What it settles.** `settle_landed` refuses another kind (`operation_state_invalid`) and an authority that is not the target's (`lifecycle_target_mismatch`) before any read. It then runs `resume::settle`:
+    - `Absent` (no phase two) and `NotDispatched` answer `None`.
+    - A sealed `TransferPrepared` answers once its reservation claim reads back as current.
+    - A dispatched (`Reconciling`) T is judged by G4 from one authority read. Only an exact `Landed` (this operation's candidate under a version its CAS was not conditioned on) is sealed, through `seal_landed`. An unretired version, or an authority that cannot be read, refuses `transfer_indeterminate`. `Lost` and `Overtaken` refuse `transfer_refused` and stay unsealed.
+    - A reservation claim superseded by a newer reservation refuses `transfer_refused`: only `history` reads such an operation (F2). A missing or invalid claim refuses `transfer_refused` too.
+    - The sealed record is then read back (`sealed()`), and `minted` makes the `TransferLanded` from it: its receipt is the SHA-256 of those bytes.
+    - `Stage::Dispatched` is never returned.
+  - **The seal's conditions.** They are `reconcile`'s, except the fence:
+    - the reservation claim;
+    - the managed step-4 evidence (`ManagedEvidence`, minted from the record's own observation and report);
+    - custody, through `Settler::check_guard` and only while settling: the tenant's slot held by exactly this operation on exactly this target (`check_holder`), then the guard `Held` by it (`check_custody`).
+  - **Why no fence.** A resumer is a different attempt by definition, so it cannot hold the fence. The seal only records an exact outcome, and it is a compare-and-swap on the phase-two record: if the attempt that sent T is still alive, one of the two seals wins, the other reads a conflict, and a rerun reads the seal.
+  - **What custody admits.** A requested cancellation does not stop the seal (D5, FR-006: exact outcomes are settled). A write-enabled guard is refused, because the handoff only follows a seal.
+  - **What `Settler` refuses.** Everything but the authority read and custody: reserve, the legacy step-4 proofs (`MissingProof`, so a legacy T is never sealed here), owner checks, custody for new work, the barrier and the CAS. So no settlement can issue T or any step before it.
+  - **Nothing else changes.** It claims nothing: the operation journal and its fence are unchanged, so a fresh attempt's work is still refused `actuator_fence_unproven`. It writes no authority, hands nothing over and releases nothing. It grants nothing either: E1's `claim_suffix` takes the `TransferLanded`, and E6 wires the settlement into `work`. Until then, decision 28's residual is unchanged for the operator.
+  - **The sealed record outlives the authority.** After the handoff, the successor's claim at E+1 and its first head, a settlement still mints the same `TransferLanded` from the sealed record, and reads no authority.
+- **Tests.**
+  - `failover_phase_two_tests.rs`, over the recording fixture:
+    - `dd009_e2_settle_seals_only_an_exact_g4_landed`: the unretired version (`Indeterminate`), `Lost`, `Overtaken` and each of `history`'s nine refusals write nothing and issue no CAS. A lost exclusion proof stops the seal. The candidate delivered late is sealed with the observation read (record and version), `reconcile` then reads that seal, and a second settlement writes nothing.
+    - `dd009_e2_settle_answers_only_the_current_reservation`: a foreign owner is refused before any read. A superseded claim is `Stale` for an unlanded T, a landed one and a sealed one. Every undispatched phase, and the accepted and the cancelled records, are `NotDispatched`, read-only.
+  - `failover_lifecycle_tests.rs`, over the production adapter:
+    - `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`: eight custody rows each refuse with nothing written (the slot unreadable, not held, held by another operation, or bound to another generation; the guard absent, released, held by another operation, or write-enabled). Under a requested cancellation, a settlement by an attempt that never owned the operation seals the T. It leaves the operation journal, the guard and the authority untouched, and the owner then reads the same receipt.
+    - `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t`: every acting adapter method refuses with the authority unchanged, another target is refused before any read, and a legacy T is refused `MissingProof`.
+  - `transfer_verbs.rs`, end to end through the CLI's stores:
+    - `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes`: the seal write is refused after T landed, so the work fails `transfer_indeterminate`. The settlement then mints every field from the sealed bytes, with no claim, authority write, handoff or release. A fresh attempt is still refused, and a second settlement writes nothing. The attempt that sent T finishes with the same receipt. After the successor claims and publishes a head, a settlement mints the same `TransferLanded`.
+    - `dd009_e2_only_an_exact_landed_t_settles`: absent and not dispatched answer `None`; a CAS outcome unknown and unapplied is `transfer_indeterminate`; the old writer's head at E (`Lost`) and another operation's T at E+1 (`Overtaken`) are `transfer_refused`, each with its reason. None of them writes.
+    - `dd009_e2_a_settlement_refuses_what_it_cannot_prove`: the guard released, the guard held by another operation, the slot held by another operation, the claim removed, the claim superseded, and another prefix each refuse with nothing written. A requested cancellation settles, and a sealed record changed afterwards no longer mints.
+  - `dd009_a_work_reports_blocked_only_when_no_t_can_follow` builds a `Stage::Landed`, which now carries a record.
+- **Red** (`red-e2.ps1`; `e2-red.txt`). The scaffold keeps every E2 signature and none of its behaviour: phase two's `settle` answers `history` (no owner, claim, custody or seal), and `settle_landed` mints only a T already sealed (`landed`). It compiles, and all seven tests fail on assertions:
+  - The two phase-two tests: a lost proof was settled `Ok(Landed)` instead of `MissingProof`, and a foreign owner got `Err(Indeterminate)` instead of `Ownership`.
+  - The two lifecycle tests: an unreadable slot, and a legacy T, were settled `Ok(Landed)`.
+  - The three end-to-end tests: `settle_landed` answered `Ok(None)` for a landed T ("T landed"), for an unretired version (expected `transfer_indeterminate`) and for a guard released raw (expected `operation_terminal`).
+- **Mutants** (`mutations-e2-a.ps1` on the branch, `mutations-e2-b.ps1` on a side worktree, both at `4c19b287`; selector `-- server::failover server::tenant_provisioning::admin::tests::transfer_verbs server::tenant_provisioning::guard`; each base 232 passed; `mutations-e2-a.txt`, `mutations-e2-b.txt`). Nineteen killed, one equivalent; no E2-M20 was defined.
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | E2-M1 | R-M4: phase two's `settle` seals a dispatched T whatever G4 says | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed`, `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M2 | R-M5: `verdict` ignores the candidate's content (the epoch alone) | killed: the same two, and six G4 tests (`phase_two_history_never_guesses_an_old_transfer`, `phase_two_history_rejects_matching_revision_with_foreign_base`, `phase_two_landed_needs_this_expected_etag`, `…_operation_id`, `…_report_id`, `…_reservation`) |
+  | E2-M3 | R-M5: `verdict` ignores whether the expected version is retired | killed: the same two, `phase_two_history_never_guesses_an_old_transfer`, `phase_two_history_refuses_what_it_cannot_attribute` |
+  | E2-M4 | R-M6: `settle` sends T again on an unchanged expected version | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed` (no CAS may be issued) |
+  | E2-M5 | `settle` reads a dispatched record's authority without its claim | killed: `dd009_e2_settle_answers_only_the_current_reservation` |
+  | E2-M6 | `settle` answers a sealed record without its claim | killed: the same test |
+  | E2-M7 | `settle` answers any owner | killed: the same test |
+  | E2-M8 | the shared seal (`seal_landed`) skips the step-4 safety | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed`, `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, and four existing tests (`dd009_a_transfer_receipt_is_not_lifecycle_success`, `phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer`, `phase_two_history_never_guesses_an_old_transfer`, `phase_two_matching_authority_does_not_replace_missing_exclusion_on_recovery`) |
+  | E2-M9 | the settlement's custody skips the slot | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove` |
+  | E2-M10 | the settlement's custody skips the guard | killed: the same two |
+  | E2-M11 | the guard's custody read admits a write-enabled guard | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody` |
+  | E2-M12 | `Settler` grants custody to new work (not only while settling) | killed: `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t` |
+  | E2-M13 | `Settler`'s compare-and-swap delegates (it transfers) | killed: the same test |
+  | E2-M14 | `Settler`'s barrier delegates (it retires a version) | killed: the same test |
+  | E2-M15 | `Settler::safety` delegates to the production adapter | survived, equivalent: `AuthorityAdapter::safety` refuses `MissingProof` unconditionally (`failover_lifecycle.rs`, line 448), as `Settler` does. `Settler`'s own refusal keeps a legacy T unsealable if that adapter ever gains a proof. |
+  | E2-M16 | R-M1: `settle_landed` mints from the stage it reads (`landed`), without settling | killed: `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M17 | `settle_landed` skips `authority.names`, so it settles over an authority it never checked is the target's | killed: `dd009_e2_a_settlement_refuses_what_it_cannot_prove` (another prefix) |
+  | E2-M18 | a `Lost` T is answered `NotDispatched` | killed: `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M19 | an `Overtaken` T is read as sealed | killed: the same test |
+  | E2-M21 | the guard's `held_by` ignores the holder's identity | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, and three existing guard tests (`dd009_the_holder_transfers_while_every_other_path_is_refused`, `dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer`, `only_the_holder_at_its_current_fence_may_transfer_while_it_holds`) |
+
+### Validation of this push
+
+At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktree (`validate-push.ps1`):
+
+- CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e2-nextest.txt`): 6044 tests run, 6044 passed (14 slow), 29 skipped.
+- Full lib (`cargo test --locked --features server --lib`; `e2-fulllib.txt`): 3355 passed, 0 failed, 10 ignored.
+- `guard.rs` changed, so `cargo test --locked --features server --test server_guard_differential` ran: 23 passed (`e2-guard.txt`).
+- Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e2-clippy.txt`). `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py` (6 tests), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e2-checks.txt`).
