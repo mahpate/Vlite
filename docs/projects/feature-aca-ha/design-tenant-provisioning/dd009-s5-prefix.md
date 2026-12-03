@@ -2773,6 +2773,10 @@ At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktre
   | E4-M17 | the route published without its receipt | publishes, refuses |
   | E4-M18 | the route added beside its predecessor instead of replacing it | all three |
 
+- **Independent replay** (pool `5da4c5ea`, base `f530e149`; synthesis report at commit `41b9dd48`, `reports/5da4c5ea598b43d4bf1753f88b979e8b/ec234e96283f47ef9db523e421bb2783.md`). The pool defined its own 20 mutants; both baselines were 822 passed and 0 failed. 19 were killed, and its M20 survived as an equivalent mutant.
+  - M20 turns the `(None, Some(_))` arm of `follows` (`control_state.rs:1877`) to `true`. With a receipt, the anchor is `Some(receipt.route_digest)` (`:1852-1855`). So when the tenant has no current route, `current.map(route_digest).as_deref() != anchor` (`:1889`) already refuses that arm. The explicit `false` arm stays, so the arm does not rely on that later check.
+  - The replay's selector `server::failover_suffix` matched no tests, because that module is `server::failover_lifecycle::suffix`. No verdict depends on it. This section's selector, `server::control_state`, is unaffected.
+
 ### Validation of this push (`8c6f9b9e`)
 
 - The head is E4 (`5c2e2672`), with the pool's E1 (`e881bc10`, merged as `a74c85da`) and HA `ab294867` (batch 26b, merged as `8c6f9b9e`).
