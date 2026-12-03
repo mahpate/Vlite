@@ -135,7 +135,11 @@ fn review_f2_a_text_is_at_most_2048_utf8_bytes() {
         (format!("{wide}xx"), true),
         (format!("{wide}xxx"), false),
     ] {
-        let name = format!("{} bytes, {} characters", subject.len(), subject.chars().count());
+        let name = format!(
+            "{} bytes, {} characters",
+            subject.len(),
+            subject.chars().count()
+        );
         assert_eq!(valid_text(&subject), accepted, "{name}");
         let value = with_subject(subject);
         assert_eq!(value.encode().is_ok(), accepted, "{name}");

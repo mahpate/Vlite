@@ -1023,7 +1023,8 @@ fn review_f6_close_refuses_a_readback_without_its_exact_completion_digest() {
         lab.memory.hook(Op::Put, "journal.json", move || {
             let store = memory.clone();
             memory.hook(Op::Get, "journal.json", move || {
-                let mut journal: Value = serde_json::from_slice(&store.raw(&name).unwrap()).unwrap();
+                let mut journal: Value =
+                    serde_json::from_slice(&store.raw(&name).unwrap()).unwrap();
                 let state = journal["suffix"].as_object_mut().unwrap();
                 let bytes = match variant {
                     "another digest" => {

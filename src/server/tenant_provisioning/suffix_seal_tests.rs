@@ -421,7 +421,8 @@ impl Lab {
                 .last_mut()
                 .unwrap();
             let old = event(last["digest"].as_str().unwrap());
-            let mut payload: Value = serde_json::from_slice(&self.memory.raw(&old).unwrap()).unwrap();
+            let mut payload: Value =
+                serde_json::from_slice(&self.memory.raw(&old).unwrap()).unwrap();
             edit(&mut payload);
             bytes = serde_json::to_vec(&payload).unwrap();
             let digest = sha256_hex(&bytes);
@@ -882,11 +883,14 @@ fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
             slot["request_digest"] = json!("0".repeat(64));
             slot["receipt"]["request_digest"] = json!("0".repeat(64));
         }),
-        ("the slot for another operation, with the same request", |state| {
-            let slot = &mut state["lifecycle"][0]["slot"];
-            slot["operation_id"] = json!(NEXT);
-            slot["receipt"]["operation_id"] = json!(NEXT);
-        }),
+        (
+            "the slot for another operation, with the same request",
+            |state| {
+                let slot = &mut state["lifecycle"][0]["slot"];
+                slot["operation_id"] = json!(NEXT);
+                slot["receipt"]["operation_id"] = json!(NEXT);
+            },
+        ),
     ];
     for (name, edit) in rows {
         let lab = Lab::new();
@@ -984,9 +988,7 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
     lab.memory
         .fault(Op::Put, "journal.json", Fault::Refuse, 1, 1);
     lab.end(&owned, &completion, NOW).unwrap_err();
-    lab.edit_journal(|journal| {
-        journal["suffix"]["completion_digest"] = json!(completion.digest())
-    });
+    lab.edit_journal(|journal| journal["suffix"]["completion_digest"] = json!(completion.digest()));
     let before = lab.stores();
     assert_eq!(lab.finish(NOW).unwrap_err().code, "operation_not_terminal");
     assert_eq!(lab.stores(), before, "an open suffix: nothing written");
