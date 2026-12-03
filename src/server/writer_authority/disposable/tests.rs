@@ -2144,19 +2144,22 @@ mod flow {
         }
     }
 
-    /// `prepare_image` of nonce `byte` on its own thread; the receiver gets
-    /// its outcome.
+    /// `prepare_image` of nonce `byte` on its own thread. The receiver gets
+    /// its outcome with the writer itself: an unclaimed prepared image is
+    /// quarantined when its writer drops, so the test decides when that
+    /// happens, never the thread racing its reads.
     fn prepare_on_thread(
         fixture: &Fixture,
         byte: u8,
-    ) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    ) -> std::sync::mpsc::Receiver<(Result<(), String>, WriterAuthority)> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         std::thread::spawn(move || {
             measurable_restores();
             image::queue_nonce([byte; 16]);
-            let _ = tx.send(authority.prepare_image(&root).map(drop));
+            let prepared = authority.prepare_image(&root).map(drop);
+            let _ = tx.send((prepared, authority));
         });
         rx
     }
@@ -2164,7 +2167,7 @@ mod flow {
     /// Waits for `done`, which must come without a pause at `barrier`; a
     /// paused thread is resumed before the failure is reported.
     #[track_caller]
-    fn done_unpaused<T: std::fmt::Debug>(
+    fn done_unpaused<T>(
         done: &std::sync::mpsc::Receiver<T>,
         run: &str,
         barrier: Barrier,
@@ -2202,12 +2205,14 @@ mod flow {
         assert_eq!(json_file(&attempt.join("image.json"))["stage"], "intent");
         assert!(!attempt.join("database.vlite").exists());
         barrier::release(RUN, Barrier::DuringRestoreReplay, &third, S2D_WAIT).unwrap();
-        startup.recv_timeout(S2D_WAIT).unwrap().unwrap();
+        startup.recv_timeout(S2D_WAIT).unwrap().0.unwrap();
 
         let fourth = site_of(&fixture, 0xf2);
         barrier::arm(RUN, Barrier::DuringRestoreReplay, fourth.clone(), 4).unwrap();
         let startup = prepare_on_thread(&fixture, 0xf2);
-        done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &fourth).unwrap();
+        done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &fourth)
+            .0
+            .unwrap();
         assert!(
             barrier::disarm(RUN, Barrier::DuringRestoreReplay, &fourth),
             "a fourth occurrence never came"
@@ -2215,7 +2220,8 @@ mod flow {
     }
 
     /// A snapshot-only base has no archived checkpoint to replay, so its
-    /// restore never reaches `during-restore-replay`.
+    /// restore never reaches `during-restore-replay`. The writer stays held
+    /// until the stage is read: its drop would quarantine the attempt.
     #[test]
     fn a_snapshot_base_reaches_no_replay_barrier() {
         const RUN: &str = "s2d-replay-snapshot";
@@ -2223,7 +2229,8 @@ mod flow {
         let site = site_of(&fixture, 0xf3);
         barrier::arm(RUN, Barrier::DuringRestoreReplay, site.clone(), 1).unwrap();
         let startup = prepare_on_thread(&fixture, 0xf3);
-        done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &site).unwrap();
+        let (prepared, _writer) = done_unpaused(&startup, RUN, Barrier::DuringRestoreReplay, &site);
+        prepared.unwrap();
         assert!(barrier::disarm(RUN, Barrier::DuringRestoreReplay, &site));
         assert_eq!(
             json_file(&fixture.attempt(&hex(0xf3)).join("image.json"))["stage"],
@@ -2813,7 +2820,7 @@ mod flow {
         );
         barrier::release(RUN, Barrier::DuringRestoreReplay, &site, S2D_WAIT).unwrap();
         armed.unwrap();
-        let error = startup.recv_timeout(S2D_WAIT).unwrap().unwrap_err();
+        let error = startup.recv_timeout(S2D_WAIT).unwrap().0.unwrap_err();
         refused(&error, "writer_image_space_insufficient");
         consumption
             .try_recv()
