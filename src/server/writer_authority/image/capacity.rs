@@ -128,10 +128,14 @@ impl CapacityFile {
     }
 
     pub(in crate::server) fn check_platform(&self, root: &Root) -> Evidence<()> {
+        self.check_platform_path(root.path())
+    }
+
+    fn check_platform_path(&self, root: &Path) -> Evidence<()> {
         let mismatch = Unknown::Invalid("capacity platform drift");
         if self.platform.os != std::env::consts::OS
             || self.platform.architecture != std::env::consts::ARCH
-            || self.platform.filesystem != filesystem(root.path()).map_err(|_| mismatch.clone())?
+            || self.platform.filesystem != filesystem(root).map_err(|_| mismatch.clone())?
         {
             return Err(mismatch);
         }
@@ -695,6 +699,20 @@ pub(in crate::server) fn inject_measurement(root: &Path, measured: Option<Measur
         .insert(root.to_path_buf(), measured);
 }
 
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+type FilesystemInjections = std::collections::HashMap<PathBuf, Option<String>>;
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+static FILESYSTEMS: std::sync::LazyLock<std::sync::Mutex<FilesystemInjections>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(FilesystemInjections::new()));
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) fn inject_filesystem(root: &Path, name: Option<&str>) {
+    FILESYSTEMS
+        .lock()
+        .expect("capacity filesystem injection poisoned")
+        .insert(root.to_path_buf(), name.map(str::to_owned));
+}
+
 fn measure(root: &Path) -> Evidence<Usage> {
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     if let Some(value) = MEASUREMENTS
@@ -785,8 +803,22 @@ fn identity(root: &Path) -> Evidence<Identity> {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn filesystem(root: &Path) -> Evidence<String> {
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    if let Some(value) = FILESYSTEMS
+        .lock()
+        .map_err(|_| Unknown::Unreadable("filesystem injection"))?
+        .get(root)
+    {
+        return value
+            .clone()
+            .ok_or(Unknown::Unreadable("injected filesystem"));
+    }
+    native_filesystem(root)
+}
+
+#[cfg(target_os = "linux")]
+fn native_filesystem(root: &Path) -> Evidence<String> {
     let magic = statfs(root)?.f_type as u64;
     Ok(match magic {
         0xef53 => "ext4".into(),
@@ -799,7 +831,7 @@ fn filesystem(root: &Path) -> Evidence<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn filesystem(_: &Path) -> Evidence<String> {
+fn native_filesystem(_: &Path) -> Evidence<String> {
     Err(Unknown::Unreadable("Linux filesystem identity required"))
 }
 

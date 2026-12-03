@@ -244,12 +244,38 @@ fn fresh_volume_is_durable_and_incomplete_or_nonempty_roots_refuse() {
         Err(Unknown::Missing(_))
     ));
     let incomplete = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(incomplete.path().join(CAPACITY_DIR))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
     fs::create_dir(incomplete.path().join(CAPACITY_DIR)).unwrap();
     private_file(&incomplete.path().join(CAPACITY_DIR).join("ledger.lock")).unwrap();
     assert!(matches!(
         Volume::open_path(incomplete.path(), &profile()),
         Err(Unknown::Missing(_))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn capacity_directory_with_public_permissions_refuses_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let capacity = dir.path().join(CAPACITY_DIR);
+    fs::create_dir(&capacity).unwrap();
+    private_file(&capacity.join("ledger.lock")).unwrap();
+    fs::set_permissions(&capacity, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        Volume::open_path(dir.path(), &profile()),
+        Err(Unknown::Invalid(_))
+    ));
+    assert!(!capacity.join("volume.json").exists());
+    assert!(!capacity.join("ledger.json").exists());
 }
 
 #[test]
@@ -632,6 +658,74 @@ fn walk_includes_subtrees_temporary_files_and_deduplicates_hardlinks() {
     )
     .unwrap();
     assert!(native_measure(dir.path()).unwrap().used >= before + allocated);
+}
+
+fn check_injected_platform(file: &CapacityFile, path: &Path) -> Evidence<()> {
+    let result = file.check_platform_path(path);
+    #[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = super::super::validate_root(path).unwrap();
+        assert_eq!(file.check_platform(&root), result);
+    }
+    result
+}
+
+fn executable_profile() -> CapacityFile {
+    let mut file = profile();
+    file.platform.os = std::env::consts::OS.into();
+    file.platform.architecture = std::env::consts::ARCH.into();
+    file.platform.filesystem = "ext4".into();
+    file.platform.binary_sha256 = digest(&fs::read(std::env::current_exe().unwrap()).unwrap());
+    file
+}
+
+#[test]
+fn injected_filesystem_matches_platform_and_latest_value_wins_per_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let file = executable_profile();
+    inject_filesystem(dir.path(), Some("different"));
+    inject_filesystem(other.path(), None);
+    inject_filesystem(dir.path(), Some(&file.platform.filesystem));
+    assert_eq!(filesystem(dir.path()), Ok(file.platform.filesystem.clone()));
+    assert_eq!(check_injected_platform(&file, dir.path()), Ok(()));
+    assert!(matches!(
+        filesystem(other.path()),
+        Err(Unknown::Unreadable(_))
+    ));
+}
+
+#[test]
+fn injected_filesystem_drift_refuses_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = executable_profile();
+    inject_filesystem(dir.path(), Some(&file.platform.filesystem));
+    inject_filesystem(dir.path(), Some("different"));
+    assert!(matches!(
+        check_injected_platform(&file, dir.path()),
+        Err(Unknown::Invalid(_))
+    ));
+}
+
+#[test]
+fn injected_unreadable_filesystem_refuses_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = executable_profile();
+    inject_filesystem(dir.path(), Some(&file.platform.filesystem));
+    inject_filesystem(dir.path(), None);
+    assert!(matches!(
+        filesystem(dir.path()),
+        Err(Unknown::Unreadable(_))
+    ));
+    assert!(matches!(
+        check_injected_platform(&file, dir.path()),
+        Err(Unknown::Invalid(_))
+    ));
 }
 
 #[cfg(target_os = "linux")]
