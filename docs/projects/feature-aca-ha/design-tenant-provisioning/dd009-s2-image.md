@@ -788,3 +788,205 @@ fn inject_storage_full_is_one_shot_and_attempt_scoped() {
 ```
 
 The fixture's attempt nonce must be unique among the crate's tests: the seam's registry is process-global and an attempt registers once.
+
+## S7 bootstrap: `authority prepare-transfer` (coordinator ruling, 2026-12-02)
+
+All 20 S7 rows (S7a and S3) waited on the E=1 → E=2 bootstrap after `authority seed-publish`:
+- a disposable start on a seeded record refuses `writer_authority_claimed` before it announces, so no process could host the S2d control's `prepare-transfer`;
+- `mod authority` is private;
+- `failover execute --old-replicas 0` would be fabricated evidence.
+
+The ruling: a bootstrap adapter that exists only in fault-barrier builds, the S7 doc section 1's "dedicated trusted bootstrap adapter exposing only that same CAS". It is pushed alone, before C2, on `32ba1249` (HA `700a5a96` merged into `6988d6b7`).
+
+Code:
+- `src/server/writer_authority/bootstrap.rs` (new; compiled only with `test` or `ha-fault-barriers`).
+  - `prepare_transfer_once(store, expected, admits, step)` runs, in order:
+    1. one read;
+    2. `Mismatch` unless the epoch, revision and ETag all equal the expectation and the caller's `admits` accepts the observation;
+    3. one `AuthorityStore::prepare_transfer`;
+    4. one readback, which must equal the CAS's result.
+  - Nothing is retried. `step` reports the observation, the CAS and the readback as each happens.
+  - `command` is the CLI verb.
+- `src/server/writer_authority/barrier/control.rs` (pool-owned; the coordinator's "factor one shared function that both call").
+  - `transfer()` now calls `prepare_transfer_once`. Its site checks (the expected epoch is the site's epoch; the record's tenant is the site's tenant) are its `admits`. Its `transfer_observed`, `transfer_cas` and `transfer_readback` journal events are its `step`.
+  - Its codes are unchanged: `authority_read`, `authority_mismatch`, `authority_cas`, `authority_readback`, `readback_changed`.
+  - Its duplicate `observation()` is gone. `control_tests.rs` is untouched and passes.
+- `src/server/writer_authority.rs`:
+  - The verb, its flags and their usage text exist only with `test` or `ha-fault-barriers`: `AUTHORITY_USAGE` is `concat!`ed from a cfg'd macro, and the verb list in the refusal is cfg'd.
+  - `init` and `show` print `etag` in every build (the coordinator's item 1): the ETag that read observed, which is not part of the record.
+- `src/bin/vlite-server.rs`, barrier builds only (`cfg!`) and keyed to this verb: one compact JSON line, and exit 4 (`TRANSFER_UNRESOLVED_EXIT`) for an unknown outcome.
+- `Cargo.toml`: `[[test]] authority_bootstrap_azurite` with `required-features = ["server", "ha-fault-barriers"]`, as for the S7 harness.
+- CI: the `ha-azurite` job builds and runs the new target with `server,ha-fault-barriers`. `tests/ci_workflows.py` pins that.
+- S8 (S8-owned; a minimal edit): `s8-disposable-writer-evidence.ps1` accepts and requires `etag` in `authority show`, checked like the witness ETag (1-256 characters, no control character), and returns it. Its test sample carries one, with three refusal cases.
+- `docs/HA-ACA.md`: `init` and `show` print the ETag. No runbook row for the verb: it is a test tool.
+
+The verb:
+
+```text
+vlite-server authority prepare-transfer --target-file <json> [--shared-key-file <path>] --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>
+```
+
+- Explicit files only; no environment variable is read.
+- Every argument is checked before the target is read:
+  - each of the four flags is required;
+  - the epoch is a positive decimal integer: digits only, within `u64`, above 0;
+  - the revision is 32 lowercase hex;
+  - the ETag is 1-256 characters without a control character;
+  - another verb's flag is "not an option of this command".
+- S7 takes all three expectations from ONE `authority show`. A second read (a Blob HEAD) would be another observation.
+- Success: exit 0 and one JSON line, `{"cas":{"record":…,"etag":…},"readback":{"record":…,"etag":…}}`, whose two halves are equal. After it, the record is at E+1, `recovering`, its head frozen as the base, with no writer and a fresh revision.
+- Refusals, as `{"error":"<code>: …"}` on stderr:
+  - `authority_read` (exit 1): the record could not be read. Nothing was sent.
+  - `authority_mismatch` (exit 1): the record is not the expected one. Nothing was sent; the message carries the observation.
+  - `authority_cas` (exit 1): the CAS was refused definitely (`Lost`, `Invalid` or `Unavailable`). The message carries the readback.
+  - `readback_changed` (exit 1): the CAS applied and a different record was read back.
+  - `transfer_unresolved` (exit 4): the outcome is unknown. Either the CAS's answer was lost and its own readback failed (`Unresolved`), or the CAS applied and the readback that would confirm it failed. Never retried.
+
+Agent decisions, for confirmation:
+1. Exit 4 means `transfer_unresolved`. Exit 3 is cloud-restore's `CLEANUP_FAILED_EXIT`; 4 was unused.
+2. The unknown outcomes are only a CAS `Unresolved` and a confirmed CAS whose readback failed. The ruling names both ("answer or readback lost"). The control still reports the second as `authority_readback`, unchanged.
+3. A known gap, unchanged. `AuthorityStore::prepare_transfer` maps an `Unknown` put whose readback differs to `Lost`, although the request may still land. Review `69104bc4` F4 fixed this only for `transfer_exact`. The control and the CLI share the CAS, so both inherit it. Only a rival writing in between makes it observable, and R02 runs without one.
+4. `etag` is printed by `init` and `show` in every build, so legacy output gains one key; the record's bytes are unchanged. The S8 parser now requires it.
+5. The binary's top-level usage line still lists `init|show|seed-publish` in every build. The verb is a test tool, not an operator verb, and only the `authority` usage of a barrier build names it. `python tests/api_reference.py` does not inventory `vlite-server` verbs, so there is no `api.html` row.
+6. A new Azurite target, rather than a case in `ha_disposable_writer_azurite` (S7-owned, with its own registered-test list) or in `writer_authority_azurite` (built without barriers).
+7. The control's own site checks had no control test before this change, and still have none: mutant M8 survives. `control_tests.rs` is pool-owned, so the test is offered below for its owner. It was run only in a scratch copy.
+
+Red (Windows, `server ha-fault-barriers`, the new tests written before the wiring):
+- First red: `5 passed; 7 failed`.
+  - `authority_init_writes_the_requested_profile_and_show_names_it` failed on the key list: no `etag`.
+  - Four tests failed at `show`'s missing `etag`.
+  - `authority_prepare_transfer_refuses_its_arguments_before_the_store` failed with `the verb must be init, show or seed-publish`.
+- Second red, with `show`'s ETag wired and the verb not yet: `6 passed; 6 failed`. Each of the six prepare-transfer tests failed on `the verb must be init, show or seed-publish`.
+- S8: `s8-disposable-writer-evidence.test.ps1` with the new sample failed on `unknown authority field: etag`.
+
+Green (tests in `writer_authority::tests` unless noted):
+- `authority_prepare_transfer_is_one_cas_from_one_show`:
+  - one CAS (one authority write) from one `show`'s epoch, revision and ETag;
+  - E=2, `recovering`, the base the seed head, no head, writer or claim time;
+  - CAS equals readback, and equals the next read, whose `show` prints the same ETag;
+  - the same expectation again is `authority_mismatch` with no write.
+- `authority_prepare_transfer_refuses_a_stale_expectation_before_any_write`: a stale epoch, revision or ETag alone each refuse with no write. Only this comparison refuses a stale ETag; the CAS uses the ETag it read.
+- `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying`: `transfer_unresolved` with exactly one write, which applied, in two cases:
+  - the CAS's answer lost and every later read refused;
+  - the CAS confirmed and its readback refused.
+- `authority_prepare_transfer_reports_a_lost_cas_and_a_changed_readback_once`:
+  - a rival's transfer just before the CAS gives `authority_cas: Lost` (E=2, the rival's);
+  - a rival's transfer between the CAS and the readback gives `readback_changed` (E=3);
+  - one write each.
+- `authority_prepare_transfer_refuses_its_arguments_before_the_store`: each missing flag, eight bad epochs, five bad revisions, four bad ETags, another verb's flag, a repeated flag and a missing value. A 256-character ETag reaches the store.
+- `the_shared_transfer_cas_refuses_what_its_caller_does_not_admit_and_reports_each_step`:
+  - an unadmitted observation is `Mismatch` with no write, and only the observation step is reported;
+  - an admitted one reports the observation, the CAS and the readback, in that order.
+- `a_seed_published_and_transferred_by_the_commands_is_restored_and_claimed` (Linux or `ha-fault-barriers`): `seed-publish`, `show`, `prepare-transfer`, then a disposable start restores the seed and claims E=2. `show` then reads `recovering` with a writer present; `recovering` lasts until the first head.
+- `authority_init_writes_the_requested_profile_and_show_names_it`: `init` and `show` print the record's ETag, which is not in its bytes.
+- `barrier::control_tests::prepare_transfer_*` (the control's transfer tests): pass unchanged on the shared function.
+- `tests/server_cli.rs`, with `ha-fault-barriers`. A fake Blob endpoint serves one E=1 record and logs every request:
+  - `authority_prepare_transfer_prints_one_line_of_one_cas_and_a_rerun_is_stale`: exit 0 and one line, with requests GET, PUT, GET. The rerun exits 1 with `authority_mismatch` after one more GET.
+  - `authority_prepare_transfer_exits_4_on_an_unknown_outcome_and_never_retries`: the PUT and everything after it is left unanswered. The command exits 4 with `transfer_unresolved` and exactly one PUT, followed only by readback GETs. A stale ETag first exits 1 after one GET.
+  - `authority_prepare_transfer_refuses_its_arguments_before_reading_the_target`: exit 1 for each refusal, then `invalid_target` for a valid argument set with no target file.
+  - `authority_usage_lists_exactly_the_flags_each_verb_accepts` is build-aware: it also checks the verb's three `prepare-transfer only` flags.
+- `tests/server_cli.rs`, release surface (`server` only): `a_release_build_refuses_authority_prepare_transfer_as_an_unknown_verb`. The refusal is "the verb must be init, show or seed-publish", exit 1. Neither the usage nor `--help` names the verb or an `--expected-` flag.
+- `tests/authority_bootstrap_azurite.rs` `prepare_transfer_from_one_show_bootstraps_a_disposable_writer_at_e2` (ignored; the `ha-azurite` lane): the real binary against Azurite 3.38.0 runs:
+  1. `seed-publish`;
+  2. `show`: E=1, `serving`, the seed head;
+  3. `prepare-transfer` from that `show`: exit 0, one line; the CAS equals the readback; E=2, `recovering`, the seed head as the base;
+  4. `show` again: the readback's revision and ETag, no writer;
+  5. a rerun with the old expectation: exit 1, `authority_mismatch`, `show` unchanged;
+  6. a `--writer-profile disposable-v1` start at E=2: it listens and claims. `show` reads E=2 with a writer present and the seed as the base.
+  - Its one attempt under `e-00000000000000000002` has `image.json` at `claimed`, a receipt with `claim_epoch` 2 and no quarantine.
+  - The receipt's attempt observation is exactly the transfer's readback revision and ETag, and its base is the seed head.
+- `s8-disposable-writer-evidence.test.ps1`: 173 checks passed.
+- `python tests/ci_workflows.py`: 72 tests OK.
+
+Offered to the owner of `control_tests.rs` (verified in a scratch copy only; see the validation below):
+
+```rust
+/// The control's own site checks (its `admits`): an expectation for another
+/// epoch than the site's, or a record of another tenant, is
+/// `authority_mismatch` before any write, even when the record is exactly the
+/// expected one.
+#[test]
+fn prepare_transfer_refuses_a_site_mismatch_before_any_write() {
+    for case in ["epoch", "tenant"] {
+        let (control, site) = fixture();
+        activate(&control, &site);
+        let memory = Arc::new(Memory::default());
+        let store = Arc::new(AuthorityStore::new(memory.clone(), "hook-site/".into()));
+        let scope = if case == "tenant" { "another-scope" } else { "scope" };
+        let mut observed = store
+            .create("installation", scope, "0123456789abcdef")
+            .unwrap();
+        if case == "epoch" {
+            // The record is at E=2, as expected; the site is at E=1.
+            observed = store
+                .prepare_transfer(&observed, 1, &observed.record.revision)
+                .unwrap();
+        }
+        control.attach_authority(&site, store.clone()).unwrap();
+        let before = memory.raw("hook-site/authority.json");
+        let error = request(
+            &control,
+            json!({"op":"prepare-transfer","site":wire(&site),
+            "expected_epoch":observed.record.epoch,"expected_revision":observed.record.revision,
+            "expected_etag":observed.etag}),
+        )
+        .unwrap_err();
+        assert!(error.contains("authority_mismatch"), "{case}: {error}");
+        assert_eq!(memory.raw("hook-site/authority.json"), before, "{case}");
+    }
+}
+```
+
+Mutants: single edits in a source copy outside the checkout (`Q:\Temp`), on Windows.
+- Lanes:
+  - the lib lane, `server ha-fault-barriers`, over the prepare-transfer, shared-CAS, init/show and control `prepare_transfer` tests;
+  - `tests/server_cli.rs` with `ha-fault-barriers` (`prepare_transfer::`);
+  - `tests/server_cli.rs` with `server` alone (`authority`).
+- Each lane starts with an unmutated baseline (M0), which must pass.
+- The table holds the results so far. The lanes are still running; the next commit of this record completes it.
+
+| ID | Single edit | Result |
+|---|---|---|
+| M0 | none (lib lane baseline) | passes |
+| M1a | the ETag comparison dropped | killed by `authority_prepare_transfer_refuses_a_stale_expectation_before_any_write` (the ETag-only case writes) |
+| M1b | the epoch comparison dropped | killed by the same test (`authority_cas: Invalid` instead of `authority_mismatch`) |
+| M1c | the revision comparison dropped | killed by the same test |
+| M1d | the whole comparison dropped (a mismatch still reaches the CAS) | killed by `authority_prepare_transfer_is_one_cas_from_one_show` and `the_shared_transfer_cas_…` |
+| M1e | the caller's `admits` ignored | killed by `the_shared_transfer_cas_refuses_what_its_caller_does_not_admit_and_reports_each_step` |
+| M2a | a failed or unknown CAS retried once | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` and `…_a_lost_cas_and_a_changed_readback_once` |
+| M2b | a failed readback retried once | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` (the second read succeeds and the command answers) |
+| M8 | the control's site checks dropped (its `admits` always true) | survives the branch's tests, as expected (no control test). Killed in a scratch copy by the offered control test (Linux: `3 passed; 1 failed`, `prepare_transfer_refuses_a_site_mismatch_before_any_write`); the same copy passes 4 of 4 without the mutant. |
+
+Pending in the lanes: M3 (the readback equality skipped), M7 (no ETag in `show`), M9a and M9b (an unknown outcome reported as an ordinary refusal), M10a-e (the epoch, revision and ETag argument checks), and, through the binary:
+- M5 (exit 1 instead of 4);
+- M6 (pretty-printed output);
+- a CAS retry seen as a second PUT;
+- M4a, c and d (the verb, its usage or its refusal text in a release build).
+
+## Validation (S7 bootstrap, `32ba1249` plus the adapter)
+
+- `cargo fmt --all -- --check`: clean (Windows and Linux).
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` on Linux, stable 1.99.1 and 1.100.1. The first run failed on `clippy::result_large_err` at `prepare_transfer_once`. Its refusals keep whole observations, so it takes the `allow` that `AuthorityStore` uses for `HeadMoved`.
+- `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV, Linux): clean.
+- `cargo test --locked --features server --lib --no-fail-fast` (Linux): 3417 passed, 0 failed, 10 ignored.
+- `server::writer_authority` (the module, control tests included), with all its tests:
+  - Linux with `ha-fault-barriers`: 119 passed;
+  - Linux with `server` alone: 115 passed;
+  - Windows with `ha-fault-barriers`: 114 passed, before the shared-CAS test was added. That test passed in the mutant lane's baseline.
+- `tests/server_cli.rs -- authority`: 5 passed with `ha-fault-barriers` and 3 with `server` alone, on Windows and on Linux.
+- Azurite 3.38.0 (Linux, a private container):
+  - `tests/authority_bootstrap_azurite.rs -- --ignored --test-threads=1`: 1 passed;
+  - `tests/writer_authority_azurite.rs -- --ignored --test-threads=1`: 5 passed, now with the ETag in `show`.
+- `python tests/ci_workflows.py`: 72 tests OK.
+- `pwsh s8-disposable-writer-evidence.test.ps1`: 173 checks passed.
+- `python tests/api_reference.py`: OK, 952 public API items, unchanged.
+- `python tests/graph_build_boundary.py`: OK, 10 tests.
+- HA moved to `43222806` during this work (batch 27: C1′ and C1″, B2 `ab4af157`, the D7 control-test deflake, E3′, S8 F1 and the S5, E1, S7a and CI child merges). It is merged at the start of C2, not into this push.
+
+## Slice C2: the split (coordinator ruling, 2026-12-02)
+
+C2 is split so the pool builds two pieces in parallel with S2's core. [dd009-s2-c2-split.md](dd009-s2-c2-split.md) freezes the pool's two slices on this branch after HA `43222806`:
+- C2a: `vlite-server writer-image-probe`, the read-only measurement probe;
+- C2b: the segmented work journal.
+
+S2 keeps C2c (the register-before-work history) and C2d (the capacity and work wiring, and the integration).

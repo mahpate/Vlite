@@ -653,16 +653,18 @@ jobs:
   # a sanitized copy of the emulator and test logs, only once the sanitizer succeeded (otherwise nothing is
   # uploaded and the job stays failed). Test executables run in a directory under RUNNER_TEMP because the
   # cloud-backup and gateway fixtures create directories in ".". The DD-009 S7 harness target
-  # ha_disposable_writer_azurite is the only one built and run with `--features server,ha-fault-barriers`;
-  # its fixture roots live under TMPDIR, and a failed case copies its secret-scanned evidence into
-  # ha-azurite-logs/ha_disposable_writer_azurite/ through VLITE_HA_S7_EVIDENCE_DIR, set for that cargo only.
+  # ha_disposable_writer_azurite and the S7 bootstrap target authority_bootstrap_azurite (`authority
+  # prepare-transfer` exists only in fault-barrier builds) are the only ones built and run with
+  # `--features server,ha-fault-barriers`. The harness's fixture roots live under TMPDIR, and a failed case
+  # copies its secret-scanned evidence into ha-azurite-logs/ha_disposable_writer_azurite/ through
+  # VLITE_HA_S7_EVIDENCE_DIR, set for that cargo only.
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite
+      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite authority_bootstrap_azurite
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -679,11 +681,15 @@ jobs:
           read -ra targets <<<"$HA_AZURITE_TARGETS"
           legacy=()
           for target in "${targets[@]}"; do
-            if [ "$target" != ha_disposable_writer_azurite ]; then legacy+=("$target"); fi
+            case "$target" in
+              ha_disposable_writer_azurite | authority_bootstrap_azurite) ;;
+              *) legacy+=("$target") ;;
+            esac
           done
           cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"
+          # The fault-barrier-only targets (DD-009 S7 and its bootstrap verb).
           cargo test --locked --features server,ha-fault-barriers --no-run \
-            --test ha_disposable_writer_azurite
+            --test ha_disposable_writer_azurite --test authority_bootstrap_azurite
       - name: Run every Azurite target against Azurite 3.38.0, then fail if any failed
         timeout-minutes: 45
         run: |
@@ -741,6 +747,9 @@ jobs:
               features=server,ha-fault-barriers
               # Only this cargo process learns the evidence directory; inherited VLITE_* stay cleared.
               evidence=("VLITE_HA_S7_EVIDENCE_DIR=$logs/$target")
+            elif [ "$target" = authority_bootstrap_azurite ]; then
+              # DD-009 S7 bootstrap: `authority prepare-transfer` exists only in barrier builds.
+              features=server,ha-fault-barriers
             fi
             env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
               -- --ignored --test-threads=1 2>&1 | tee "$log"

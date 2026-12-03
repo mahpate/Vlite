@@ -165,6 +165,14 @@ required-features = ["server", "compaction-test-hooks"]
 name = "ha_disposable_writer_azurite"
 required-features = ["server", "ha-fault-barriers"]
 
+# DD-009 S7 bootstrap: `authority prepare-transfer` (a fault-barrier-only
+# verb) then a disposable-v1 start at E=2 over Azurite (#[ignore]d: run with
+# --ignored and VLITE_AZURITE_BLOB_ENDPOINT). Like the S7 harness, a build
+# without the barrier feature refuses the target.
+[[test]]
+name = "authority_bootstrap_azurite"
+required-features = ["server", "ha-fault-barriers"]
+
 [[test]]
 name = "grpc"
 required-features = ["grpc"]
