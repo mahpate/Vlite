@@ -143,8 +143,8 @@ impl PolicyOptions {
     }
 }
 
-/// A live child with a barrier still armed or unresolved: it is killed at
-/// finish, never terminated into a possibly paused shutdown.
+/// A live child with a barrier or park still outstanding or unresolved: it
+/// is killed at finish, never terminated into a possibly paused shutdown.
 fn outstanding_in_live(writer: &WriterHandle) -> Option<Vec<String>> {
     let outstanding = writer.ledger()?.outstanding();
     (!outstanding.is_empty() && matches!(writer.cell().exited(), Ok(None))).then_some(outstanding)
@@ -902,7 +902,7 @@ impl Fixture {
     /// Success: stops every child, removes secret files and the owned
     /// containers, then exactly the owned tree. Any problem on the way is a
     /// failure, and its evidence is retained. A live child with an
-    /// outstanding barrier, or a broken journal, is such a problem.
+    /// outstanding barrier or park, or a broken journal, is such a problem.
     pub fn finish(mut self) -> HarnessResult<()> {
         self.finished = true;
         let mut problems = Vec::new();
@@ -911,7 +911,8 @@ impl Fixture {
             let stopped = match outstanding_in_live(writer) {
                 Some(outstanding) => {
                     problems.push(format!(
-                        "{} still had outstanding barriers at finish, so it was killed: {}",
+                        "{} still had outstanding barriers or parks at finish, so it was killed: \
+                         {}",
                         writer.cell().describe(),
                         outstanding.join(", ")
                     ));
@@ -1014,7 +1015,7 @@ impl Fixture {
             let outstanding = outstanding_in_live(writer);
             if let Some(outstanding) = &outstanding {
                 problems.push(format!(
-                    "{} still had outstanding barriers, so it was killed: {}",
+                    "{} still had outstanding barriers or parks, so it was killed: {}",
                     cell.describe(),
                     outstanding.join(", ")
                 ));

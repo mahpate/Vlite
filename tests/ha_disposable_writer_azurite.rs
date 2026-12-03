@@ -34,7 +34,9 @@ use ha_disposable_writer::bootstrap::{self, AuthorityView, Phase, SeedReceipt, T
 use ha_disposable_writer::capability::{Capability, RunId};
 use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
-use ha_disposable_writer::control::{self, BarrierPoint, BarrierScope, Control};
+use ha_disposable_writer::control::{
+    self, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+};
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
 use ha_disposable_writer::fixture::{
@@ -72,8 +74,9 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 67] = [
+const EXPECTED_TESTS: [&str; 72] = [
     "announced_attempt_parses_into_an_exact_site",
+    "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
     "blob_listing_xml_parses_strictly_with_entities_and_markers",
     "blob_reader_lists_and_gets_only_the_fixtures_own_containers",
@@ -114,12 +117,16 @@ const EXPECTED_TESTS: [&str; 67] = [
     "guard_is_installed_immediately_after_spawn",
     "head_responses_end_at_their_headers_and_never_wait_for_a_body",
     "image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links",
+    "journal_reads_find_commands_rechecks_and_consumed_triggers",
     "listening_frames_parse_and_validate_a_loopback_port",
     "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
     "operator_stdout_bytes_are_kept_exactly_as_printed",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
+    "park_states_are_decided_from_the_journal_alone",
+    "parks_hold_the_monitor_and_shutdown_until_unparked",
+    "parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal",
     "r02_an_already_claimed_start_is_refused_before_it_allocates",
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
@@ -3347,7 +3354,7 @@ s7_test! {
         control.wait_arrival(&parked, soon(30)).unwrap();
         let root = fixture.root().to_path_buf();
         let failed = fixture.finish().expect_err("an outstanding barrier fails finish");
-        let why = "still had outstanding barriers at finish, so it was killed: after-claim-before-first-head@1 (armed)";
+        let why = "still had outstanding barriers or parks at finish, so it was killed: after-claim-before-first-head@1 (armed)";
         assert!(failed.message().contains(why), "{failed}");
         let status = writer.exit_status().unwrap().expect("finish reaped the parked writer");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
@@ -3938,6 +3945,570 @@ s7_test! {
         });
     }
 }
+
+// S3 requests 3 and 4: parks of the monitor and the shutdown, decided from
+// the journal alone, and archive triggers waited for until consumed.
+
+/// A synthetic control journal line.
+fn journal_line(event: &str, command: Value, detail: Value) -> JournalEvent {
+    JournalEvent {
+        event: event.into(),
+        id: None,
+        site: Value::Null,
+        command,
+        detail,
+    }
+}
+
+/// A synthetic `park_point_entered` of `task`.
+fn park_entered(task: &str) -> JournalEvent {
+    journal_line("park_point_entered", json!({"task": task}), Value::Null)
+}
+
+/// A synthetic `park_point_completed` of `task`.
+fn park_completed(task: &str, ok: bool) -> JournalEvent {
+    journal_line(
+        "park_point_completed",
+        json!({"task": task}),
+        json!({"ok": ok}),
+    )
+}
+
+/// A synthetic successful `command_completed` of `op` for `task`.
+fn task_done(op: &str, task: &str) -> JournalEvent {
+    journal_line(
+        "command_completed",
+        json!({"op": op, "task": task}),
+        json!({"ok": true, "result": null}),
+    )
+}
+
+/// The index of the first event at `from` or later that matches `predicate`.
+fn position(
+    events: &[JournalEvent],
+    from: usize,
+    predicate: impl Fn(&JournalEvent) -> bool,
+) -> usize {
+    events
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, event)| predicate(event))
+        .map(|(index, _)| index)
+        .expect("the journal holds the event")
+}
+
+s7_test! {
+    /// Request 3's decisions, on synthetic journals. S2d journals every line under the lock that
+    /// guards its park flags, and sets a flag before it journals the park's completion: an entry
+    /// after that completion waits, an entry before it is unsettled until an unpark, and anything
+    /// out of turn is refused.
+    fn park_states_are_decided_from_the_journal_alone() {
+        use control::ParkTask::{Monitor, Shutdown};
+        let park = || task_done("park", "monitor");
+        let state = |events: &[JournalEvent], applied| control::park_state(events, Monitor, applied);
+        // Never entered, or the last entry completed before or after the park: the next entry waits.
+        assert_eq!(state(&[park()], 0), Ok(ParkState::Pending));
+        assert_eq!(state(&[park_entered("monitor"), park_completed("monitor", true), park()], 2), Ok(ParkState::Pending));
+        assert_eq!(state(&[park_entered("monitor"), park(), park_completed("monitor", true)], 1), Ok(ParkState::Pending));
+        // An entry after the park's completion waits there.
+        assert_eq!(state(&[park(), park_entered("monitor")], 0), Ok(ParkState::Parked(1)));
+        assert_eq!(state(&[park_entered("monitor"), park(), park_completed("monitor", true), park_entered("monitor")], 1), Ok(ParkState::Parked(3)));
+        // An entry before it, not completed, raced the park.
+        assert_eq!(state(&[park_entered("monitor"), park()], 1), Ok(ParkState::Unsettled(0)));
+        // The other task's lines and other events are not this task's.
+        let received = journal_line("command_received", json!({"op": "park", "task": "monitor"}), Value::Null);
+        let mixed = [park_entered("shutdown"), received, park(), park_entered("monitor")];
+        assert_eq!(state(&mixed, 2), Ok(ParkState::Parked(3)));
+        assert_eq!(control::park_state(&mixed, Shutdown, 2), Ok(ParkState::Unsettled(0)));
+        let malformed = |event: &str, command: Value, detail: Value| vec![journal_line(event, command, detail), park()];
+        for (events, applied, why) in [
+            (vec![park(), park_entered("monitor"), park_completed("monitor", true)], 0, "the monitor passed its park point at journal event 2 while parked: it entered at 1, after the park at 0"),
+            (vec![park_entered("monitor"), park_completed("monitor", false), park()], 2, "the monitor park point entered at journal event 0 failed at 1: the control failed"),
+            (vec![park_entered("monitor"), park_entered("monitor"), park()], 2, "the monitor entered its park point again at journal event 1, without completing its entry at 0"),
+            (vec![park_completed("monitor", true), park()], 1, "the monitor completed a park point at journal event 0 that it never entered"),
+            (malformed("park_point_entered", json!({"task": "monitor", "extra": 1}), Value::Null), 1, "journal event 0 (park_point_entered) has a malformed command"),
+            (malformed("park_point_entered", json!({"task": "reader"}), Value::Null), 1, "has a malformed command"),
+            (malformed("park_point_completed", Value::Null, json!({"ok": true})), 1, "has a malformed command"),
+            (malformed("park_point_entered", json!({"task": "monitor"}), json!({})), 1, "has a malformed detail"),
+            (malformed("park_point_completed", json!({"task": "monitor"}), json!({"ok": "yes"})), 1, "has a malformed detail"),
+            (malformed("park_point_completed", json!({"task": "monitor"}), json!({"ok": true, "extra": 1})), 1, "has a malformed detail"),
+            (vec![park_entered("monitor"), park()], 0, "journal event 0 is park_point_entered, not a command_completed"),
+            (vec![park()], 1, "journal event 1 is not in the journal (1 events)"),
+        ] {
+            let refused = state(&events, applied).unwrap_err();
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+        // The shutdown passes its park point once: an entry before its park is found.
+        let early = [park_entered("shutdown"), park_completed("shutdown", true), task_done("park", "shutdown")];
+        assert_eq!(control::entered_before(&early, Shutdown, 2), Ok(Some(0)));
+        assert_eq!(control::entered_before(&early, Shutdown, 0), Ok(None));
+        assert_eq!(control::entered_before(&early, Monitor, 3), Ok(None));
+        let refused = control::entered_before(&malformed("park_point_entered", json!({}), Value::Null), Shutdown, 2).unwrap_err();
+        assert!(refused.contains("has a malformed command"), "{refused}");
+        // An unsettled entry's completion, once journaled.
+        let raced = [park_entered("monitor"), park(), task_done("unpark", "monitor"), park_entered("shutdown"), park_completed("shutdown", true), park_completed("monitor", true)];
+        assert_eq!(control::entry_completed(&raced[..5], Monitor, 0), None);
+        assert_eq!(control::entry_completed(&raced, Monitor, 0), Some(Ok(5)));
+        let failed = control::entry_completed(&[park_entered("monitor"), park(), park_completed("monitor", false)], Monitor, 0);
+        assert!(failed.unwrap().unwrap_err().contains("failed at 2: the control failed"));
+    }
+}
+
+s7_test! {
+    /// The rest of requests 3 and 4's journal reads, on synthetic journals: a task command's own
+    /// completion at a cursor or later, two monitor completions as the proof of a whole recheck,
+    /// and a trigger consumed at the attempt's site. A journal decision waits for its journal, ends
+    /// at once when stderr closed without it, and is refused once the journal dropped an event.
+    fn journal_reads_find_commands_rechecks_and_consumed_triggers() {
+        let park = json!({"op": "park", "task": "monitor"});
+        let refused = json!({"ok": false, "code": "not_started", "error": "go gate is not open"});
+        let commands = [
+            task_done("park", "monitor"),
+            task_done("park", "shutdown"),
+            journal_line("command_completed", park.clone(), refused),
+            journal_line("command_received", park.clone(), Value::Null),
+            task_done("unpark", "monitor"),
+            task_done("park", "monitor"),
+        ];
+        assert_eq!(control::command_completed(&commands, 0, &park), Some((0, true)));
+        assert_eq!(control::command_completed(&commands, 1, &park), Some((2, false)));
+        assert_eq!(control::command_completed(&commands, 3, &park), Some((5, true)));
+        assert_eq!(control::command_completed(&commands, 6, &park), None);
+        assert_eq!(control::command_completed(&commands, 0, &json!({"op": "unpark", "task": "shutdown"})), None);
+        // Two monitor completions at the cursor or later prove one whole recheck after it.
+        let cycles = [
+            park_entered("monitor"), park_completed("monitor", true), park_entered("shutdown"), park_entered("monitor"),
+            park_completed("monitor", true), park_completed("shutdown", true), park_entered("monitor"), park_completed("monitor", true),
+        ];
+        assert_eq!(control::rechecked(&cycles, 0), Some(Ok(4)));
+        assert_eq!(control::rechecked(&cycles, 1), Some(Ok(4)));
+        assert_eq!(control::rechecked(&cycles, 2), Some(Ok(7)));
+        assert_eq!(control::rechecked(&cycles[..7], 2), None, "the shutdown's completion is not the monitor's");
+        assert_eq!(control::rechecked(&cycles, 5), None);
+        let failed = control::rechecked(&[park_completed("monitor", true), park_completed("monitor", false)], 0);
+        assert!(failed.unwrap().unwrap_err().contains("the monitor's park point failed at journal event 1"));
+        let malformed = control::rechecked(&[journal_line("park_point_completed", json!({"task": "monitor"}), Value::Null)], 0);
+        assert!(malformed.unwrap().unwrap_err().contains("has a malformed detail"));
+        // A consumed trigger names the attempt's site.
+        let site = ha_control::Site { tenant: "scope-1".into(), attempt: "ab".repeat(16), epoch: 2, request: None };
+        let consumed = |site: &ha_control::Site| {
+            let detail = json!({"tenant": site.tenant, "attempt": site.attempt, "epoch": site.epoch, "request": null});
+            journal_line("archive_trigger_consumed", Value::Null, detail)
+        };
+        let other = ha_control::Site { epoch: 3, ..site.clone() };
+        let triggers = [consumed(&site), task_done("park", "monitor"), consumed(&site), consumed(&other)];
+        assert_eq!(control::trigger_consumed(&triggers, 0, &site), Some(Ok(0)));
+        assert_eq!(control::trigger_consumed(&triggers, 1, &site), Some(Ok(2)));
+        assert!(control::trigger_consumed(&triggers, 3, &site).unwrap().unwrap_err().contains("journal event 3 consumed an archive trigger at"));
+        assert_eq!(control::trigger_consumed(&triggers, 4, &site), None);
+        // A decision on the captured journal.
+        let run = RunId::new("s7-decide-1").unwrap();
+        let frame = |seq: u64, event: &str| Frame {
+            stream: Stream::Stderr,
+            seq,
+            text: format!(
+                r#"{{"command":null,"detail":null,"event":"{event}","id":null,"pid":4242,"run":"s7-decide-1","schema":"vlite.ha-control/1","site":null}}"#
+            ),
+            truncated: false,
+            terminated: true,
+        };
+        let journal = Capture::new(Some(run.clone()), 4242, None);
+        journal.observe(&frame(1, "control_bound"));
+        assert_eq!(journal.journal_len(), 1);
+        assert_eq!(journal.decide(Instant::now(), |events| (events.len() == 1).then_some("one")), Ok("one"));
+        assert_eq!(journal.decide(Instant::now(), |events| (events.len() == 2).then_some("two")), Err(LogMiss::Deadline));
+        journal.close();
+        let started = Instant::now();
+        assert_eq!(journal.decide(soon(30), |events| (events.len() == 2).then_some("two")), Err(LogMiss::Closed));
+        assert!(started.elapsed() < Duration::from_secs(5), "a closed journal never waits out its deadline");
+        let full = Capture::new(Some(run), 4242, None);
+        for seq in 1..=(capture::MAX_EVENTS as u64) {
+            full.observe(&frame(seq, "command_received"));
+        }
+        assert_eq!(full.decide(Instant::now(), |events| (events.len() == capture::MAX_EVENTS).then_some(())), Ok(()));
+        full.observe(&frame(capture::MAX_EVENTS as u64 + 1, "command_completed"));
+        let started = Instant::now();
+        assert_eq!(full.decide(soon(30), |_| Some(())), Err(LogMiss::Incomplete), "no decision once the journal dropped an event");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// Selects the scripted control child of
+/// `parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal`.
+const SCRIPTED_CONTROL_VAR: &str = "VLITE_HA_S7_SCRIPTED_CONTROL";
+const SCRIPTED_CONTROL_TEST: &str =
+    "parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal";
+
+/// A journal line the scripted control writes: its event, command and detail.
+type ScriptLine = (&'static str, Value, Value);
+
+/// One command the scripted control expects: its op and task, the journal lines it writes
+/// before and after the command's completion, the code it refuses with, if any, and whether it
+/// replies at all.
+struct ScriptStep {
+    op: &'static str,
+    task: Option<&'static str>,
+    before: Vec<ScriptLine>,
+    after: Vec<ScriptLine>,
+    refusal: Option<&'static str>,
+    reply: bool,
+}
+
+/// The scripted control child: it reads its capability, binds a loopback control port, prints
+/// `CONTROL_READY`, and answers its script's commands in turn, journaling each command's lines
+/// as S2d does, all before its reply. A command off the script is refused.
+fn scripted_control() -> ! {
+    let path = std::env::var_os(process::CONTROL_VAR).expect("the capability path");
+    let capability: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("the capability")).expect("its JSON");
+    let run = capability["run"].as_str().expect("its run").to_owned();
+    let pid = std::process::id();
+    let journal = |event: &str, id: Option<u64>, command: &Value, detail: &Value| {
+        let line = json!({"schema": "vlite.ha-control/1", "event": event, "run": run, "pid": pid, "id": id, "site": null, "command": command, "detail": detail});
+        eprintln!("{line}");
+    };
+    let entry = |task: &str| ("park_point_entered", json!({"task": task}), Value::Null);
+    let completion = |task: &str| {
+        (
+            "park_point_completed",
+            json!({"task": task}),
+            json!({"ok": true}),
+        )
+    };
+    let step = |op, task, before, after, refusal, reply| ScriptStep {
+        op,
+        task,
+        before,
+        after,
+        refusal,
+        reply,
+    };
+    let script = vec![
+        step("go", None, vec![], vec![], None, true),
+        // A refused park, and one whose refusal's reply is lost.
+        step(
+            "park",
+            Some("shutdown"),
+            vec![],
+            vec![],
+            Some("not_started"),
+            true,
+        ),
+        step(
+            "park",
+            Some("shutdown"),
+            vec![],
+            vec![],
+            Some("not_started"),
+            false,
+        ),
+        // A park that races the monitor's entry, and the unpark that settles it.
+        step(
+            "park",
+            Some("monitor"),
+            vec![entry("monitor")],
+            vec![],
+            None,
+            true,
+        ),
+        step(
+            "unpark",
+            Some("monitor"),
+            vec![],
+            vec![completion("monitor")],
+            None,
+            true,
+        ),
+        step(
+            "park",
+            Some("monitor"),
+            vec![],
+            vec![entry("monitor")],
+            None,
+            true,
+        ),
+        // An unpark whose reply is lost.
+        step(
+            "unpark",
+            Some("monitor"),
+            vec![],
+            vec![completion("monitor")],
+            None,
+            false,
+        ),
+        step(
+            "park",
+            Some("monitor"),
+            vec![],
+            vec![entry("monitor")],
+            None,
+            true,
+        ),
+        // A shutdown that entered its park point before its park.
+        step(
+            "park",
+            Some("shutdown"),
+            vec![entry("shutdown")],
+            vec![],
+            None,
+            true,
+        ),
+    ];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback control port");
+    let port = listener.local_addr().expect("its address").port();
+    // A newline first: the test harness may have left a partial line.
+    print!("\nCONTROL_READY {port}\n");
+    std::io::stdout().flush().expect("stdout");
+    let mut steps = script.into_iter();
+    for stream in listener.incoming() {
+        let mut stream = stream.expect("a control connection");
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+            .expect("a request line");
+        let request: Value = serde_json::from_str(&line).expect("a JSON request");
+        let id = request["id"].as_u64();
+        let mut command = request.clone();
+        for key in ["run", "token", "id"] {
+            command.as_object_mut().expect("an object").remove(key);
+        }
+        journal("command_received", id, &command, &Value::Null);
+        let next = steps
+            .next()
+            .filter(|step| request["op"] == step.op && request["task"].as_str() == step.task);
+        let Some(step) = next else {
+            journal(
+                "command_completed",
+                id,
+                &command,
+                &json!({"ok": false, "code": "off_script", "error": "off the script"}),
+            );
+            stream
+                .write_all(b"ERR off_script \"off the script\"\n")
+                .expect("the refusal");
+            continue;
+        };
+        for (event, command, detail) in &step.before {
+            journal(event, None, command, detail);
+        }
+        let reply = match step.refusal {
+            None => {
+                journal(
+                    "command_completed",
+                    id,
+                    &command,
+                    &json!({"ok": true, "result": null}),
+                );
+                "OK null\n".to_owned()
+            }
+            Some(code) => {
+                journal(
+                    "command_completed",
+                    id,
+                    &command,
+                    &json!({"ok": false, "code": code, "error": "refused"}),
+                );
+                format!("ERR {code} \"refused\"\n")
+            }
+        };
+        for (event, command, detail) in &step.after {
+            journal(event, None, command, detail);
+        }
+        if step.reply {
+            stream.write_all(reply.as_bytes()).expect("the reply");
+        }
+    }
+    panic!("the scripted control's listener closed");
+}
+
+s7_test! {
+    /// Request 3's control side, against a scripted control child that journals each command as
+    /// S2d does, so every case is exact. A refused park changes nothing, even when its reply is
+    /// lost. A park that raced the monitor's entry is settled by an unpark, then sent again, and
+    /// returns the entry after it. An unpark whose reply is lost is settled by its journaled
+    /// completion. A shutdown that entered its park point before its park is not parked. Parks
+    /// still outstanding at finish kill the child. Local refusals send nothing.
+    fn parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal() {
+        if std::env::var_os(SCRIPTED_CONTROL_VAR).is_some() {
+            scripted_control();
+        }
+        let mut fixture = Fixture::with_options("scripted-parks", no_artifacts()).unwrap();
+        let capability = fixture.capability("scripted").unwrap();
+        let args = [SCRIPTED_CONTROL_TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"];
+        let spec = WriterSpec::self_test_program(std::env::current_exe().unwrap(), args)
+            .control(&capability)
+            .with_env(SCRIPTED_CONTROL_VAR, "1");
+        let mut child = fixture.spawn_writer("scripted", spec).unwrap();
+        let mut control = child.wait_control(soon(30)).unwrap();
+        let ledger = child.handle().ledger().expect("the child's ledger").clone();
+        let local = |error: HarnessError, why: &str| {
+            let message = error.message();
+            assert!(error.kind() == Kind::Control && message.contains(why) && message.contains("nothing was sent"), "{why}: {error}");
+        };
+        local(control.park(ParkTask::Monitor, soon(10)).unwrap_err(), "park before go");
+        control.go().unwrap();
+        let refused = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!((refused.kind(), refused.code()), (Kind::Control, Some("not_started")), "{refused}");
+        assert!(ledger.outstanding().is_empty(), "a refusal changes nothing: {:?}", ledger.outstanding());
+        let lost = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!(lost.kind(), Kind::Control, "{lost}");
+        assert!(lost.message().contains("refused park shutdown (journal event 5); its reply was lost"), "{lost}");
+        assert!(ledger.outstanding().is_empty(), "a refusal settled by the journal changes nothing: {:?}", ledger.outstanding());
+        local(control.unpark(ParkTask::Shutdown).unwrap_err(), "the shutdown is not parked");
+        local(control.wait_parked(ParkTask::Shutdown, soon(10)).unwrap_err(), "the shutdown is not parked");
+        // The park raced the monitor's entry: an unpark settles it, and the park is sent again.
+        let parked = control.park(ParkTask::Monitor, soon(10)).unwrap();
+        let names: Vec<String> = child.journal_events().into_iter().map(|event| event.event).collect();
+        assert_eq!(
+            names[6..15],
+            [
+                "command_received", "park_point_entered", "command_completed",
+                "command_received", "command_completed", "park_point_completed",
+                "command_received", "command_completed", "park_point_entered",
+            ],
+            "the raced park, the unpark, the entry's completion, and the park sent again: {names:?}"
+        );
+        assert_eq!(parked, Parked { task: ParkTask::Monitor, applied: 13, entered: Some(14) });
+        assert_eq!(control.wait_parked(ParkTask::Monitor, soon(10)).unwrap(), 14);
+        assert_eq!(ledger.outstanding(), ["monitor parked"]);
+        local(control.park(ParkTask::Monitor, soon(10)).unwrap_err(), "the monitor is already parked");
+        local(control.monitor_rechecked(control.journal_cursor(), soon(10)).unwrap_err(), "the monitor is parked");
+        // A lost reply is settled by the journal.
+        assert_eq!(control.unpark(ParkTask::Monitor).unwrap(), 16, "the unpark's journaled completion");
+        assert!(ledger.outstanding().is_empty(), "{:?}", ledger.outstanding());
+        assert_eq!(ledger.summary()["parks"], json!({"monitor": "unparked", "shutdown": null}));
+        let parked = control.park(ParkTask::Monitor, soon(10)).unwrap();
+        assert_eq!(parked, Parked { task: ParkTask::Monitor, applied: 19, entered: Some(20) });
+        // A shutdown that entered its park point before its park is not parked.
+        let late = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!(late.kind(), Kind::Protocol, "{late}");
+        assert!(late.message().contains("entered its park point at journal event 22, before the park at 23: it is not parked"), "{late}");
+        assert_eq!(ledger.outstanding(), ["monitor parked", "shutdown parked"]);
+        assert!(child.journal_violations().is_empty(), "{:?}", child.journal_violations());
+        let root = fixture.root().to_path_buf();
+        let failed = fixture.finish().expect_err("outstanding parks fail finish");
+        let why = "still had outstanding barriers or parks at finish, so it was killed: monitor parked, shutdown parked";
+        assert!(failed.message().contains(why), "{failed}");
+        let status = child.exit_status().unwrap().expect("finish reaped the child");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+s7_test! {
+    /// Request 3 against the real binary: a disposable A at E, serving, its monitor rechecking
+    /// every 500 ms. Two monitor completions after a cursor prove a recheck. Parked, the monitor
+    /// waits at an entry after its park; a transfer to E+1 then leaves A serving, and a recheck
+    /// proof is refused. Unparked, the monitor completes that entry only after the unpark
+    /// arrived, and its recheck fences A. The shutdown, parked earlier, then waits at its park
+    /// point while A answers 503 `writer_authority_unavailable`, and A exits only once it is
+    /// unparked.
+    fn parks_hold_the_monitor_and_shutdown_until_unparked() {
+        run_case("parks", |fixture| {
+            let files = fixture.authority_files("parks")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let epoch = boot.epoch();
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("parks")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            let cursor = control.journal_cursor();
+            let proof = control.monitor_rechecked(cursor, soon(15))?;
+            assert!(proof > cursor, "{proof} after {cursor}");
+            // Parked, the monitor waits at an entry after the park's completion.
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            let entered = monitor.entered.expect("the monitor waits at its park point");
+            assert!(entered > monitor.applied, "{monitor:?}");
+            let events = a.journal_events();
+            assert_eq!((events[monitor.applied].event.as_str(), &events[monitor.applied].command), ("command_completed", &json!({"op": "park", "task": "monitor"})));
+            assert_eq!((events[entered].event.as_str(), &events[entered].command), ("park_point_entered", &json!({"task": "monitor"})));
+            let refused = control.monitor_rechecked(control.journal_cursor(), soon(15)).expect_err("parked");
+            assert!(refused.message().contains("the monitor is parked") && refused.message().contains("nothing was sent"), "{refused}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            // A transfer to E+1: the parked monitor cannot recheck, so A still serves.
+            let current = fixture.show("show-serving", &files)?;
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.header("x-vlite-epoch")), (200, Some(epoch.to_string().as_str())), "{ready:?}");
+            let (logged, missed) = a.handle().capture().log_events();
+            assert!(missed == 0 && !logged.iter().any(|event| event.event == "writer_fenced"), "no fence while the monitor is parked");
+            // Unparked, the monitor completes its entry only after the unpark arrived, and its
+            // recheck fences A.
+            control.unpark(ParkTask::Monitor)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?.fields;
+            assert_eq!((fenced["local_epoch"].as_u64(), fenced["observed_epoch"].as_u64()), (Some(epoch), Some(epoch + 1)), "{fenced}");
+            let events = a.journal_events();
+            let unpark = position(&events, monitor.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "monitor"}));
+            let completion = position(&events, entered + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "monitor"}));
+            assert!(unpark < completion, "the entry at {entered} completed at {completion}, before the unpark arrived at {unpark}");
+            assert_eq!(events[completion].detail, json!({"ok": true}));
+            // The fence stops A: its shutdown waits at its park point, and A answers meanwhile.
+            let waiting = control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            assert!(waiting > shutdown.applied, "{waiting} after {shutdown:?}");
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.json()?["error"]["code"].as_str()), (503, Some("writer_authority_unavailable")), "{ready:?}");
+            assert_eq!(a.exit_status()?, None, "A runs while its shutdown is parked");
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.journal_events();
+            let unpark = position(&events, shutdown.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "shutdown"}));
+            let completion = position(&events, waiting + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "shutdown"}));
+            assert!(unpark < completion, "the shutdown completed its park point at {completion}, before the unpark arrived at {unpark}");
+            let ledger = a.handle().ledger().expect("A's control ledger").summary();
+            assert_eq!(ledger["parks"], json!({"monitor": "unparked", "shutdown": "unparked"}));
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 4 against the real binary: A at E, serving, with a frame to archive and
+    /// `after-upload-before-response@1` armed at its site. `archive_trigger` is refused before
+    /// the announcement, with nothing sent; then it returns once the journal shows the trigger
+    /// consumed at A's site, and the consumed trigger's cycle reaches the barrier. Released, the
+    /// cycle ends, and a second trigger is consumed after the first: one consumption per trigger.
+    fn archive_trigger_waits_for_its_consumption_at_the_attempt_site() {
+        run_case("archive-trigger", |fixture| {
+            let files = fixture.authority_files("trigger")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("trigger")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            let early = control.archive_trigger(soon(10)).expect_err("before the announcement");
+            assert!(early.message().contains("names the announced attempt") && early.message().contains("nothing was sent"), "{early}");
+            let site = control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &json!({"vector": [1.0, 0.0, 0.0]})), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let upload = control.arm(BarrierPoint::AfterUploadBeforeResponse, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let consumed = control.archive_trigger(soon(30))?;
+            let events = a.journal_events();
+            assert_eq!(events[consumed].event, "archive_trigger_consumed");
+            assert_eq!(events[consumed].detail, json!({"tenant": site.tenant, "attempt": site.attempt, "epoch": site.epoch, "request": null}));
+            control.wait_arrival(&upload, soon(30))?;
+            control.release(&upload, soon(30))?;
+            let again = control.archive_trigger(soon(30))?;
+            assert!(again > consumed, "{again} after {consumed}");
+            let consumptions = a.journal_events().iter().filter(|event| event.event == "archive_trigger_consumed").count();
+            assert_eq!(consumptions, 2, "one consumption per trigger");
+            assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["archive_triggers"], 2);
+            Ok(())
+        });
+    }
+}
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -4055,6 +4626,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 67);
+        assert_eq!(EXPECTED_TESTS.len(), 72);
     }
 }
