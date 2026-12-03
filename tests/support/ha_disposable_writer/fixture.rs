@@ -16,7 +16,7 @@
 //! serve the self-tests and the rows; the harness never fabricates
 //! authority JSON.
 
-use super::blob::{BlobClient, ContainerApi, ContainerPair};
+use super::blob::{BlobClient, BlobItem, BlobObject, BlobReader, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
@@ -33,6 +33,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 /// Where failed cases copy their evidence for the CI artifact.
@@ -562,6 +563,31 @@ fn private_dir(path: &Path) -> HarnessResult<()> {
     })
 }
 
+/// A failed operator command as `Kind::Refused`, with the code its error
+/// line names, if any.
+fn operator_failure(label: &str, tool: &WriterProcess, status: &ExitStatus) -> HarnessError {
+    let error = tool
+        .refusal()
+        .map(|refusal| refusal.error)
+        .unwrap_or_else(|| "it printed no error line".into());
+    let mut failure = HarnessError::new(
+        Kind::Refused,
+        format!(
+            "operator {label} failed ({}): {}",
+            exit_text(status),
+            frames::clip(&error)
+        ),
+    )
+    .with_pid(tool.pid());
+    if let Some((code, _)) = error
+        .split_once(": ")
+        .filter(|(code, _)| frames::valid_code(code))
+    {
+        failure = failure.with_code(code);
+    }
+    failure
+}
+
 /// The root's private subdirectories and the emulator key file.
 fn prepare(root: &Path, emulator: &Emulator) -> HarnessResult<PathBuf> {
     for dir in ["logs", "control", "secrets"] {
@@ -688,6 +714,24 @@ impl Fixture {
 
     pub fn containers(&self) -> &ContainerPair {
         &self.pair
+    }
+
+    /// A read-only view of this fixture's two containers, its requests
+    /// journaled with the fixture's client and bounded by its deadline.
+    pub fn blobs(&self) -> BlobReader {
+        BlobReader::new(&self.blob, &self.pair, self.deadline)
+    }
+
+    /// Every blob under `prefix` in `container`, one of this fixture's two:
+    /// [`BlobReader::list`].
+    pub fn list_blobs(&self, container: &str, prefix: &str) -> HarnessResult<Vec<BlobItem>> {
+        self.blobs().list(container, prefix)
+    }
+
+    /// The exact bytes and ETag of `name` in `container`, one of this
+    /// fixture's two: [`BlobReader::get`].
+    pub fn get_blob(&self, container: &str, name: &str) -> HarnessResult<BlobObject> {
+        self.blobs().get(container, name)
     }
 
     /// `secrets/emulator.key`, removed before any packaging.
@@ -833,26 +877,7 @@ impl Fixture {
         let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
         let (status, stdout) = tool.wait_tool(self.deadline)?;
         if !status.success() {
-            let error = tool
-                .refusal()
-                .map(|refusal| refusal.error)
-                .unwrap_or_else(|| "it printed no error line".into());
-            let mut failure = HarnessError::new(
-                Kind::Refused,
-                format!(
-                    "operator {label} failed ({}): {}",
-                    exit_text(&status),
-                    frames::clip(&error)
-                ),
-            )
-            .with_pid(tool.pid());
-            if let Some((code, _)) = error
-                .split_once(": ")
-                .filter(|(code, _)| frames::valid_code(code))
-            {
-                failure = failure.with_code(code);
-            }
-            return Err(failure);
+            return Err(operator_failure(label, &tool, &status));
         }
         serde_json::from_str(&stdout).map_err(|error| {
             HarnessError::new(
@@ -861,6 +886,17 @@ impl Fixture {
             )
             .with_pid(tool.pid())
         })
+    }
+
+    /// [`Self::operator`], returning the exact bytes the command printed on
+    /// stdout, for a caller that hashes them.
+    pub fn operator_bytes(&mut self, label: &str, args: &[OsString]) -> HarnessResult<Vec<u8>> {
+        let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
+        let (status, stdout) = tool.wait_tool_bytes(self.deadline)?;
+        if !status.success() {
+            return Err(operator_failure(label, &tool, &status));
+        }
+        Ok(stdout)
     }
 
     /// Success: stops every child, removes secret files and the owned
