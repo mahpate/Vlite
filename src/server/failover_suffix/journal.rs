@@ -70,6 +70,43 @@ impl SuffixOwned {
     pub(in crate::server) fn cancellation_requested(&self) -> bool {
         self.cancellation_requested
     }
+
+    pub(in crate::server) fn identity(
+        &self,
+        landed: &TransferLanded,
+        context: &crate::server::failover::operations::phase_two::lifecycle::suffix::driver::IdentityContext,
+    ) -> Result<contract::SuffixIdentity, ApiError> {
+        if landed.operation_id() != self.operation_id()
+            || landed.lifecycle_generation() != DecimalU64::from(self.lifecycle_generation())
+            || landed.receipt() != self.transfer_receipt()
+        {
+            return Err(invalid("suffix landed transfer does not match its owner"));
+        }
+        let Payload::Transfer { target, .. } = &self.intent.payload else {
+            return Err(state_invalid());
+        };
+        let identity = contract::SuffixIdentity {
+            tenant: self.intent.tenant_id.clone(),
+            operation_id: self.operation_id().to_owned(),
+            phase_two_id: self.state.phase_two_id.clone(),
+            request_digest: self.intent.request_digest.clone(),
+            target_digest: sha256_hex(&serde_json::to_vec(target).map_err(|_| state_invalid())?),
+            authority_store_id: target.authority_store_id.clone(),
+            authority_prefix: target.authority_prefix.clone(),
+            lifecycle_generation: self.lifecycle_generation(),
+            attempt: self.attempt().to_owned(),
+            fence: self.fence_generation(),
+            reservation_id: context.reservation_id.clone(),
+            reservation_generation: context.reservation_generation,
+            transfer_receipt: self.transfer_receipt().to_owned(),
+            context_digest: context.context_digest.clone(),
+            measurement_profile: context.measurement_profile.clone(),
+        };
+        if !identity_matches(&identity, &self.intent, &self.state)? {
+            return Err(invalid("suffix identity does not match its owner"));
+        }
+        Ok(identity)
+    }
 }
 
 const SUFFIX_SCHEMA: &str = "vlite.tenant-deployment.transfer-suffix.v1";
