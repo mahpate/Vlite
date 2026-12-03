@@ -143,8 +143,8 @@ impl PolicyOptions {
     }
 }
 
-/// A live child with a barrier still armed or unresolved: it is killed at
-/// finish, never terminated into a possibly paused shutdown.
+/// A live child with a barrier or park still outstanding or unresolved: it
+/// is killed at finish, never terminated into a possibly paused shutdown.
 fn outstanding_in_live(writer: &WriterHandle) -> Option<Vec<String>> {
     let outstanding = writer.ledger()?.outstanding();
     (!outstanding.is_empty() && matches!(writer.cell().exited(), Ok(None))).then_some(outstanding)
@@ -902,7 +902,7 @@ impl Fixture {
     /// Success: stops every child, removes secret files and the owned
     /// containers, then exactly the owned tree. Any problem on the way is a
     /// failure, and its evidence is retained. A live child with an
-    /// outstanding barrier, or a broken journal, is such a problem.
+    /// outstanding barrier or park, or a broken journal, is such a problem.
     pub fn finish(mut self) -> HarnessResult<()> {
         self.finished = true;
         let mut problems = Vec::new();
@@ -911,7 +911,8 @@ impl Fixture {
             let stopped = match outstanding_in_live(writer) {
                 Some(outstanding) => {
                     problems.push(format!(
-                        "{} still had outstanding barriers at finish, so it was killed: {}",
+                        "{} still had outstanding barriers or parks at finish, so it was killed: \
+                         {}",
                         writer.cell().describe(),
                         outstanding.join(", ")
                     ));
@@ -1014,7 +1015,7 @@ impl Fixture {
             let outstanding = outstanding_in_live(writer);
             if let Some(outstanding) = &outstanding {
                 problems.push(format!(
-                    "{} still had outstanding barriers, so it was killed: {}",
+                    "{} still had outstanding barriers or parks, so it was killed: {}",
                     cell.describe(),
                     outstanding.join(", ")
                 ));
@@ -1335,11 +1336,21 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a non-string panic".into())
 }
 
-/// Runs `body` in a fresh fixture: success finishes it, an error or a panic
-/// fails it (retaining evidence) and fails the test. What it prints is
-/// redacted.
+/// Runs `body` in a fresh fixture with the default options
+/// ([`run_case_with`]).
 pub fn run_case(case: &str, body: impl FnOnce(&mut Fixture) -> HarnessResult<()>) {
-    let mut fixture = Fixture::with_options(case, FixtureOptions::default())
+    run_case_with(case, FixtureOptions::default(), body);
+}
+
+/// Runs `body` in a fresh fixture made with `options`: success finishes it,
+/// an error or a panic fails it (retaining evidence) and fails the test.
+/// What it prints is redacted.
+pub fn run_case_with(
+    case: &str,
+    options: FixtureOptions,
+    body: impl FnOnce(&mut Fixture) -> HarnessResult<()>,
+) {
+    let mut fixture = Fixture::with_options(case, options)
         .unwrap_or_else(|error| panic!("S7 case {case}: the fixture refused: {error}"));
     match panic::catch_unwind(AssertUnwindSafe(|| body(&mut fixture))) {
         Ok(Ok(())) => {
