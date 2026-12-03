@@ -771,7 +771,10 @@ The environment, Azurite and the target command are as in S7a's ledger.
 
 ## S7 rows (S3)
 
-**Status (2026-12-02): STATIC design. No row code exists.** The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap: S7a's `Fixture::bootstrap`, which needs S2's `authority prepare-transfer` adapter to run. So no row is written before that adapter lands. Until then, this section is the design the rows implement: each row's fixture, steps, exact oracles, the effects it watches and the mutants it must kill. The requests to S7a with S7a's answers, and the points that need a ruling, are at the end. Code facts are from the S3 branch at `5a4bf2a2`, which merges S7a `0865fd44` into S3 `78046b88`; both are on HA `700a5a96`.
+**Status (2026-12-03): five rows implemented and green on Linux; the rest follow.** The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap, S7a's `Fixture::bootstrap`.
+- **Implemented**, on the S3 branch with S7a `b2024845` (requests 3 and 4) merged: `a01_admission_before_baseline` (its fallback, until request 7), `a02_count_cap_is_exact`, `a02_zero_caps_admit_no_write`, `b04_claim_is_not_readiness` (`@1`) and `b04_post_bind_claim_is_not_readiness` (`@2`), with `registered_tests_match_the_static_expectation`. Each successor B runs through a row-local `successor` helper until request 13 lands. All 21 mutants run so far are killed, and Linux fmt and clippy pass. The evidence is in "Evidence ledger (S3 rows)" at the end of this section.
+- **Next:** B05 and B06 (parks, the archive trigger and attempt-scoped barriers), then B07, B08 and B09 (request-scoped barriers on a pending request, and a scratch copy of A's database after A exits). A02's two byte-cap tests wait on request 12: the calibration needs a legacy writer on a copy of H1's file, and the grouped test needs `--group-commit`.
+- This section is the design the rows implement: each row's fixture, steps, exact oracles, the effects it watches and the mutants it must kill. The requests to S7a with S7a's answers, and the points that need a ruling, are at the end. The design's code facts are from the S3 branch at `5a4bf2a2`, which merges S7a `0865fd44` into S3 `78046b88`; both are on HA `700a5a96`.
 
 **Failing first.** Everything these rows assert is already in HA, so each row passes against the real server on its first run, and a first green run proves nothing by itself. The red evidence is by mutation, as in S7b's ledger: each mutant listed below is written into a scratch copy of the tree, and its row must fail at the named step, with the real assertion output kept.
 
@@ -783,7 +786,7 @@ The environment, Azurite and the target command are as in S7a's ledger.
 4. **Events.** Server events are raw JSON lines on stderr with an `event` field (`logs::stderr`). A row waits for an event to appear. It asserts absence, and exact counts, only over A's whole stderr after A has exited and its drains have finished, never within a time window.
 5. **After a fence.** A probe that expects `writer_authority_unavailable` goes out only after the `writer_fenced` event with `local_epoch` E and `observed_epoch` E+1. A row that probes A after the fence parks A's shutdown first. Once unparked, a fenced A exits with status 1. An A stopped by TERM without a fence exits 0: `WriterFence::exit_code` is 1 only once a fence has set `authority_stop`, and otherwise `vlite-server` exits 0.
 6. **Bounded holds.** A barrier hold or a park ends within the server's control timeout (30 s). A park that outlasts it fails the control, which fences A (`ha_control_failed`). A row that starts B while A is parked keeps B's start inside that bound.
-7. **Zero deletes.** At its checkpoints a row lists both of the fixture's containers. Every object listed persists to the end of the row with the same ETag and length. Decision 31(c) adds only local spool reclamations, so this Blob rule stands after it.
+7. **Zero deletes.** At its checkpoints a row lists both of the fixture's containers, and every object listed persists to the end of the row. A data-container object is written only by create, so it also keeps its ETag and length. The coordination container's records (the authority record, set records and the catalog) are rewritten in place by conditional writes, so for them only presence is checked. The one conditional put on the data container (`cloud_backup/archive.rs`, the legacy archive index) is not on an HA writer's path. Decision 31(c) adds only local spool reclamations, so this Blob rule stands after it.
 8. **Authority.** Every tuple is read with `authority show`, through S7a's strict `AuthorityView`, and compared whole with `assert_eq!`: epoch, phase, whether a writer is present (`show` never prints its ID), head and base, with the revision and ETag recorded. A transfer takes its expected epoch, revision and ETag from the `show` just before it, never from a constant.
 9. **Witnesses.** R_A is A's claim receipt: `receipt.json` in A's attempt and `claim.json` in the coordination container. Q_A is A's `quarantine.json`. Both are read through `AttemptView`. S2 quarantines a failure inside its claim step. A start that fails after that step has returned, in the router's configuration for example, leaves the image at stage `claimed` with its receipt and no Q.
 10. **Request-scoped barriers** are armed for the request ID that `DataPort::next_request_id` predicts, before the request is sent.
@@ -819,7 +822,7 @@ Four tests. Each takes a baseline from the worker without a barrier (rule 13). I
 3. Wait until the monitor has completed two park points after step 2, so that a whole recheck ran. PUT id 4 is still 503 `writer_unarchived_budget_exceeded`.
 4. `show` is still S_A(2,H_A).
 5. A snapshot receipt: `POST /v1/admin/cloud-backup/run` is 201, because decision 12a admits it at an exhausted cap. `show` is S_A(2,H_A2) at C0+3, and `writer_archive_baseline_confirmed` has still appeared once. `GET /ready` is 200 and PUT id 4 is 204.
-6. A checkpoint receipt: PUT ids 5 and 6 are 204, and PUT id 7 is 503 `writer_unarchived_budget_exceeded`. `archive-trigger` answers `OK`, the journal shows `archive_trigger_consumed`, and stderr shows `cloud_backup_archived` with `sequence` C0+6. `show`'s head is that checkpoint. PUT id 7 is 204.
+6. A checkpoint receipt: PUT ids 5 and 6 are 204, and PUT id 7 is 503 `writer_unarchived_budget_exceeded`. `archive-trigger` answers `OK` and the journal shows `archive_trigger_consumed`. A bounded poll of the archive status view (`GET /v1/admin/cloud-backup`, admitted by decision 12c) then sees its archive `last_checkpoint_sequence` reach C0+6, with `baseline_set` H_A2's set. `show`'s head is that checkpoint: epoch 2, H_A2's set, sequence C0+6. PUT id 7 is 204. (`cloud_backup_archived` is written only to the admin audit log, never to stderr, so no stderr oracle can name it; S7a, 2026-12-03.)
 
 **`a02_byte_cap_is_exact`:**
 1. Calibrate. A legacy writer (request 12) serves a copy of `seed.database()`, H1's database file, through the same `put_in` path. It receives the PUTs that A will append, with the same IDs: ids 1 and 2 with 8-byte payloads (`payload_base64`), then id 3 with a 7-byte payload. Read `database_bytes` around each PUT. Both 8-byte PUTs must grow it by the same f, and the 7-byte PUT by g = f - 1. Then the row stops that server.
@@ -842,14 +845,14 @@ Two tests, one for each placement of `after-claim-before-first-head` (decision 2
 **`b04_claim_is_not_readiness`**, at `@1`, the pre-bind occurrence:
 1. At the arrival there is no `LISTENING`; stdout holds only `CONTROL_READY`.
 2. After the transfer, release. A refuses its start and never binds. Its decision-22(c) refusal line names `writer_authority_unavailable` and 503 (`Kind::Refused`), and A exits 1. Before that line, stderr shows `writer_fenced` (local 2, observed 3). A disposable start installs its archive policy, with an ownership check, inside `configure_then_bind`, before the listener binds. After a transfer that check refuses, so no post-bind worker starts (see "Points for a ruling").
-3. A's stderr has no `writer_archive_initial_base_failed`, `writer_first_head_published`, `cloud_backup_published` or `writer_archive_baseline_confirmed`.
+3. A's stderr has no `writer_archive_initial_base_failed`, `writer_first_head_published`, `cloud_backup_failed` or `writer_archive_baseline_confirmed`. (`cloud_backup_published` is audit-only, so it is not a stderr oracle.)
 
 **`b04_post_bind_claim_is_not_readiness`**, at `@2`, the post-bind worker:
 1. At the arrival, `LISTENING` has happened. Park the monitor and shutdown. `GET /v1/vectors/{absent}` and `GET /ready` are 503 `writer_archive_not_ready`.
 2. After the transfer, the same two probes are still 503 `writer_archive_not_ready`: with the monitor parked, A still serves ownership, and its latch is closed.
 3. Release. stderr shows `writer_fenced` (local 2, observed 3), then `writer_archive_initial_base_failed` with `code` `writer_authority_unavailable`: the first archive's own ownership check fenced A.
 4. Probe, with epoch 2: `GET /v1/vectors/{absent}`, `PUT /v1/vectors/{new}`, `GET /ready`, `POST /v1/admin/cloud-backup/run` and `GET /v1/admin/cloud-backup` are each 503 `writer_authority_unavailable`.
-5. Unpark both; A exits 1. A's stderr has no `writer_first_head_published`, `cloud_backup_published` or `writer_archive_baseline_confirmed`.
+5. Unpark both; A exits 1. A's stderr has no `writer_first_head_published` or `writer_archive_baseline_confirmed`, and `show` is still T(H1) until B claims.
 
 ### B05: a late first receipt
 
@@ -872,14 +875,14 @@ Two tests, each after a baseline H_A from the worker. In both, A's stderr has no
 **`b06_uploaded_checkpoint_is_not_a_head`:**
 1. PUT id 1: 204, which gives the archive a frame. Arm `after-upload-before-response@1` on A's site and park the monitor and shutdown. `archive-trigger` answers `OK`, and the journal shows `archive_trigger_consumed`. Wait for the arrival.
 2. List both containers. Transfer: `show` is T(H_A).
-3. Release. stderr shows `writer_fenced` (local 2, observed 3), then `cloud_backup_archive_failed` with `code` `writer_authority_unavailable`. `cloud_backup_archived` never appears.
+3. Release. stderr shows `writer_fenced` (local 2, observed 3), then `cloud_backup_archive_failed` with `code` `writer_authority_unavailable`.
 4. `show` is still T(H_A). Every object listed at step 2 persists, the uploaded checkpoint objects among them.
 5. Probes are 503 `writer_authority_unavailable`. Unpark; A exits 1. B's `GET` of id 1 is 404 `not_found`: the unarchived frame is the accepted tail loss.
 
 **`b06_uploaded_snapshot_is_not_a_head`:**
 1. List both containers. Arm `after-upload-before-response@1` and park the monitor and shutdown. Send `POST /v1/admin/cloud-backup/run`, leave it pending, and wait for the arrival.
 2. List again: there is exactly one new set record, in `Staging`. Transfer: `show` is T(H_A).
-3. Release. The run answers 503 `writer_authority_unavailable` with epoch 2, never 201. stderr shows `writer_fenced` and no `cloud_backup_published`.
+3. Release. The run answers 503 `writer_authority_unavailable` with epoch 2, never 201. stderr shows `writer_fenced`, then `cloud_backup_failed` with that code.
 4. The new set's record is still `Staging`, and it has no manifest object. `show` is T(H_A). Zero deletes.
 5. Probes are 503 `writer_authority_unavailable`. Unpark; A exits 1.
 
@@ -912,7 +915,7 @@ Each mutant is applied to a scratch copy only, and its row must fail at the name
 
 | Mutant | Change | Fails at |
 |---|---|---|
-| A01-a | `Admission::new` starts with the baseline confirmed | A01 step 3: the absent `GET` answers 404 |
+| A01-a | `Admission::new` starts with the baseline confirmed | A01 step 2: the worker never reaches `after-claim-before-first-head` (`ha_fault_barrier_not_arrived`), because a confirmed baseline has no first-head site (`first_head_site`). A01-m and A01-n kill step 3's oracles on their own |
 | A01-b | `ready` skips `admit_mutation` | A01 step 3: `GET /ready` answers 200 |
 | A01-c | The status exemption matches the route by prefix | A01 step 3: `GET .../sets` is admitted |
 | A01-d | The trigger exemption drops its POST check | A01 step 3: `PUT .../run` answers 405 |
@@ -923,20 +926,22 @@ Each mutant is applied to a scratch copy only, and its row must fail at the name
 | A01-i | `x-vlite-epoch` set on successes only | A01 step 3 |
 | A01-j | The worker's barrier moved after `try_busy` | A01 step 4: 409 `cloud_backup_busy` |
 | A01-k | S2d's E2: the binary awaits the first baseline before it binds | A01 step 2: no `LISTENING` |
-| A01-l | `confirm_snapshot` skips the first-head receipt | A01 step 5 |
+| A01-l | `confirm_snapshot` skips the first-head receipt | A01 step 5: the run answers 503 `writer_archive_position_unknown` |
+| A01-m | `admit_reads` admits before the baseline | A01 step 3: the absent `GET` answers 404 `not_found` |
+| A01-n | `unarchived` drops its baseline check | A01 step 3: `PUT /v1/vectors/{new}` answers 503 `writer_archive_position_unknown` |
 | A02-a | `reserve` refuses equality | byte cap, step 4 |
-| A02-b | `reserve` admits one commit over the cap | count cap, step 2 |
+| A02-b | `admit_data` and `reserve` both admit one commit over the cap (`>` for `>=`). A change to `reserve` alone cannot fail a sequential row, because request admission refuses first; `server::writer_fence::meter_tests::disposable_group_and_queued_writes_cannot_oversubscribe` covers it in-process | count cap, step 2: `GET /ready` answers 200 |
 | A02-c | `admit_data` ignores bytes | byte cap, step 5: `GET /ready` answers 200 |
-| A02-d | `commit_frame_with_sync` skips the meter | count cap, step 2 |
+| A02-d | `commit_frame_with_sync` skips the meter | count cap, step 2: `GET /ready` answers 200 |
 | A02-e | `reserve` compares the backlog without this frame | byte cap, step 3 |
 | A02-f | The meter is consulted after the append | byte cap, step 3: `database_bytes` grows |
 | A02-g | Group frames reserved only after their group | grouped byte cap, step 3: `database_bytes` grows |
-| A02-h | A later snapshot confirmation leaves the position | count cap, step 5 |
-| A02-i | `confirm_checkpoint` leaves the position | count cap, step 6 |
-| A02-j | A successful recheck resets the backlog | count cap, step 3 |
-| A02-k | `bind` reads a zero cap as unlimited | zero caps |
-| A02-l | Once the baseline is confirmed, the trigger route takes `admit_mutation` | count cap, step 5: the run answers 503 |
-| B04-a | `archive_authorized` returns `Ok` without a check | pre-bind step 2: `writer_fenced` (409) in the refusal line; post-bind step 3: no `writer_fenced` event |
+| A02-h | A later snapshot confirmation leaves the position | count cap, step 5: `GET /ready` answers 503 `writer_unarchived_budget_exceeded` |
+| A02-i | `confirm_checkpoint` leaves the position | count cap, step 6: PUT id 7 answers 503 after the checkpoint |
+| A02-j | A successful recheck resets the backlog: a test-only hook, called after each successful check in the monitor's `recheck_parked`, sets the archived position to the ledger | count cap, step 3: PUT id 4 answers 204 |
+| A02-k | `bind` reads a zero cap as unlimited | zero caps: the first PUT answers 204 |
+| A02-l | Once the baseline is confirmed, the trigger route takes `admit_mutation` | count cap, step 5: the run answers 503 `writer_unarchived_budget_exceeded` |
+| B04-a | `archive_authorized` returns `Ok` without a check | pre-bind step 2: the refusal line names `writer_fenced` (409); post-bind step 3: `writer_fenced` names no observed epoch (`reason` `authority_lost`). The worker's first archive failed 409 `writer_fenced` (its head CAS lost) without fencing A, so A was fenced only when the parked monitor's control deadline expired (`ha_control_failed`) |
 | B05-a | `confirm_snapshot` opens without revalidating ownership | `b05_late_first_receipt_never_opens_the_latch` step 2 |
 | B05-b | `confirm_snapshot`'s first check accepts a fenced gate | `b05_fenced_writer_refuses_its_first_receipt` step 2: `writer_first_head_published` |
 | B05-c | `after-first-head-before-ready` reached after the confirmation | both B05 tests, before the transfer: `GET /ready` answers 200 |
@@ -981,4 +986,42 @@ S7a also confirms rule 3: a PUT answers 204, and section 2's "PUT 200" is an err
 
 1. **B04's oracle (re-freeze).** The scenario table expects B04's A to bind after the transfer, and its first archive to refuse with 503 `writer_authority_unavailable`. At `5a4bf2a2`, `configure_then_bind` installs the archive policy, whose `check_authority` verifies ownership, before the listener binds. So a transfer during the pre-bind park refuses A's start: a refusal line with 503 `writer_authority_unavailable`, no listener, exit 1. The invariant holds either way: no HTTP, no head, R_A retained. This design pins the code's behaviour in `b04_claim_is_not_readiness` and adds `b04_post_bind_claim_is_not_readiness` at `@2`, where the table's outcome does occur. Section 2 requires the coordinator to re-freeze any deviation with its public result.
 2. **Request 7 (settled by S7a; no ruling needed).** S7a adds it last. Until then, A01 runs the fallback written under its table.
-3. **Charges.** B06's uploads stay charged only once C2's ledger exists. Until then the port-less runtime charges nothing (ruling (a)), and the rows assert no charge.
+3. **Charges.** The rows assert no charge. On this branch the runtime has no port, so it charges nothing (ruling (a)'s interim). The flip (`mahpate-ha-s3-flip`, `dc0b9a5e`) ends that interim and lands only with S2's C2d part 2, whose port charges every spool to C2's ledger. The rows' oracles do not change, but they must be re-run on the batch that lands both: on the flip alone, a disposable writer never opens its latch.
+
+### Evidence ledger (S3 rows)
+
+The tree is the S3 branch at `bd81ebe5` (S3 `e2ccfce8`, which contains HA `ee1d9ac7`, merged with S7a `b2024845`) plus this target and this section. Everything ran in WSL Ubuntu 24.04 against Azurite 3.38.0 (container `s3-azurite` on 127.0.0.1:10031). The tests ran on WSL's stable rustc 1.99.1 and the lint on 1.100.0, CI's lint toolchain. Times are UTC on 2026-12-03.
+
+- **EXECUTED, green (run 4).** `cargo test --locked --features server,ha-fault-barriers --test ha_disposable_writer_admission -- --ignored --test-threads=1` printed `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.05s`, after a fresh `Compiling vlite v0.7.12`.
+- **EXECUTED, mutants (21:00 to 21:32).** 21 mutants. Each was applied to its own mirror of the tree (`mutree`) with its own target dir, so no mutant's binary is ever left where the rows build. Each log shows `Compiling vlite`, and each mutant's files were restored and their SHA-256 re-checked after its run. All 21 are killed. The table quotes the decisive fields of each failing assertion; the full output is kept in the S3 session's evidence. Every observation carries `x-vlite-epoch: 2` except A01-i's.
+
+| Mutant | Test | Step and request | Observed | Expected |
+|---|---|---|---|---|
+| A01-a | A01 | step 2, `wait-arrival` for `after-claim-before-first-head@2` | refused, `ha_fault_barrier_not_arrived` | the arrival |
+| A01-b | A01 | step 3, `GET /ready` | 200 | 503 `writer_archive_not_ready` |
+| A01-c | A01 | step 3, `GET /v1/admin/cloud-backup/sets` | 200 | 503 `writer_archive_not_ready` |
+| A01-d | A01 | step 3, `PUT /v1/admin/cloud-backup/run` | 405 | 503 `writer_archive_not_ready` |
+| A01-e | A01 | step 3, `HEAD /v1/admin/cloud-backup` | 200 | 503 |
+| A01-f | A01 | step 4, `POST /v1/admin/cloud-backup/run` | 503 `writer_archive_not_ready` | 201 |
+| A01-g | A01 | step 3, `GET /v1/admin/cloud-backup` | 503 `writer_archive_not_ready` | 200 |
+| A01-i | A01 | step 3, `GET /v1/vectors/{absent}` | 503 `writer_archive_not_ready` without `x-vlite-epoch` | the same with `x-vlite-epoch: 2` |
+| A01-j | A01 | step 4, `POST /v1/admin/cloud-backup/run` | 409 `cloud_backup_busy` | 201 |
+| A01-k | A01 | step 2 | no `LISTENING` frame before the deadline | `LISTENING` |
+| A01-l | A01 | step 5, the run's answer | 503 `writer_archive_position_unknown` | 201 |
+| A01-m | A01 | step 3, `GET /v1/vectors/{absent}` | 404 `not_found` | 503 `writer_archive_not_ready` |
+| A01-n | A01 | step 3, `PUT /v1/vectors/{new}` | 503 `writer_archive_position_unknown` | 503 `writer_archive_not_ready` |
+| A02-b | count cap | step 2, `GET /ready` | 200 | 503 `writer_unarchived_budget_exceeded` |
+| A02-d | count cap | step 2, `GET /ready` | 200 | 503 `writer_unarchived_budget_exceeded` |
+| A02-h | count cap | step 5, `GET /ready` | 503 `writer_unarchived_budget_exceeded` | 200 |
+| A02-i | count cap | step 6, PUT id 7 | 503 `writer_unarchived_budget_exceeded` | 204 |
+| A02-j | count cap | step 3, PUT id 4 | 204 | 503 `writer_unarchived_budget_exceeded` |
+| A02-k | zero caps | PUT id 1 | 204 | 503 `writer_unarchived_budget_exceeded` |
+| A02-l | count cap | step 5, `POST /v1/admin/cloud-backup/run` | 503 `writer_unarchived_budget_exceeded` | 201 |
+| B04-a | both B04 tests | pre-bind step 2, the refusal line; post-bind step 3, `writer_fenced` | `writer_fenced` (409); no observed epoch, `reason` `authority_lost` | `writer_authority_unavailable` (503); observed epoch 3 |
+
+- **EXECUTED, lint.** On Linux, where the target compiles, `cargo +1.100.0 fmt --check` exits 0 and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` exits 0 (229 s). The target's dep-info lists this file and the whole support layer, so its in-file `cfg` was on and clippy linted it. On Windows the target compiles empty.
+- **INVALIDATED.** Row and mutant runs from 17:28 to 19:00 are discarded. `rsync -a` kept the Windows files' older mtimes, so cargo reused a binary built from a mutant's bytes. Since then `rows-setup.sh` touches every file it transfers, mutants run in their own mirror and target, and every recorded run shows `Compiling vlite`.
+- **NOT FAILING-FIRST.** Every assertion here already holds on HA, so the first green proves nothing by itself; the red evidence is the mutants above.
+- **Observed, not asserted.** Under B04-a, the worker's first archive lost its head CAS to the transfer and failed 409 `writer_fenced` while A's fence stayed serving, until the parked monitor's control deadline fenced A (`ha_control_failed`). Unmutated, the archive's own ownership check fences A first (post-bind step 3).
+- **NOT RUN.** The flip without S2's C2d part 2 (point 3 above). CI: the target is not yet in the `ha-azurite` job; `.github` is not S3's to edit, so it is asked of S7a.
+- **PENDING.** A02's two byte-cap tests (request 12), B05 to B09, and A01's full form (request 7). Their mutants (A01-h, A02-a, A02-c, A02-e to A02-g, and B05-a to B09-a) run with their rows.
