@@ -59,6 +59,26 @@ impl Frame {
     }
 }
 
+/// A frame's structured log event: the whole line as a JSON object, unless
+/// the line was truncated or is not one.
+pub fn log_event(frame: &Frame) -> Option<Value> {
+    if frame.truncated {
+        return None;
+    }
+    serde_json::from_str::<Value>(&frame.text)
+        .ok()
+        .filter(Value::is_object)
+}
+
+/// Whether `frame` is the structured log event `event`: a whole stderr line
+/// that is a JSON object whose `event` field is `event`, as the server's
+/// `log_stderr` prints them. A control journal frame never is.
+pub fn is_log_event(frame: &Frame, event: &str) -> bool {
+    frame.stream == Stream::Stderr
+        && !frame.is_journal()
+        && log_event(frame).is_some_and(|value| value["event"] == event)
+}
+
 /// Splits a byte stream into bounded frames. Memory stays bounded by `max`
 /// however long a line is.
 pub struct FrameReader<R> {

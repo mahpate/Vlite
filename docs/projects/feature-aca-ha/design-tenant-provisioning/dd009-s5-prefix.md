@@ -40,9 +40,17 @@
   | `908e7f3f` | Review ac151bd1 tests 1, 2, 4, 5 and 6 |
   | `f4ac40fb` | Slice E ruling D5 on the headless path |
   | `82cf6ccb` | Decision 28: the node parity test lists `transferred` as an outcome |
-  | (this commit) | The verbs slice, decision 28 and the review fixes: their evidence (red, mutants, validation) |
+  | `324fb40c` | The verbs slice, decision 28 and the review fixes: their evidence (red, mutants, validation) |
+  | `5ceaf8a4` | CI (batch 24): the name-lookup scan reads modules declared inside inline test modules |
+  | `a813042f` | Seed-publish integration: the runbook rows and test 6's transfer end to end |
+  | `80565cb5` | Slice E0: the suffix facade and suffix-only ownership |
+  | `4716f71c` | Seed-publish integration, the scan fix and slice E0: their evidence (red, mutants, validation) and E0's published signatures |
+  | `4c19b287` | Slice E2: the exact landed gate |
+  | `9b075959` | Slice E2: its evidence (red, mutants, validation) |
+  | `5c2e2672` | Slice E4: the transfer route |
+  | (this commit) | Slice E4: its evidence (red, mutants, validation), and the freeze of E5's signatures |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`) and `11f15d17` (`d386fc1b`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`), `11f15d17` (`d386fc1b`), `185c102f` (`700a5a96`) and `8c6f9b9e` (`ab294867`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly. `185c102f` brought one row of `docs/HA-ACA.md` (S2's `writer_image_attempt_exists`) and the UI's `tests/admin_tools.test.cjs` change (`d7b37d6a`), beside which E0's `operation_suffix_only` lines merged unchanged, as checked at E0; it touched no code file these slices edit. `8c6f9b9e` (batch 26b: S6 C1's capacity module, E3′'s K3 replay tests, S8 harness inputs and a D7 deflake) touched no file in this scope. Other merges: `481948b2` merges the pool's seed-publish facade `9d105054`, which is built on HA `b417e420` (batch 21) and so brings it too; `61dfa9b2` merges `5ceaf8a4`, pushed alone on `324fb40c` for batch 24; and `a74c85da` merges the pool's E1 `e881bc10` (built on `4716f71c`; it adds only `failover_suffix*` files and its own `dd009-e1-suffix-journal.md`). All three merged cleanly.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1609,17 +1617,19 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 
 - **B1 (recommended): a one-shot `seed-publish`, then a bootstrap `transfer`.** This is the owner's leaning (`dd009-s2-interface.md:136`), split the way the request names.
   1. `authority seed-publish` is a new verb. Its logic lives in a facade I own (`tenant_provisioning/seed/bootstrap.rs`); S2 adds only the flag parsing.
-     - **Inputs.** The writer's existing authority and archive target flags, the installation and scope, a staging directory, a 32-hex seed ID (the `operation_id` of `seed::seed`), the seed configuration (dimensions and encryption) and a writer ID.
+     - **Inputs.** The writer's existing authority and archive target flags, the installation and scope, a staging directory, a 32-hex seed ID (the `operation_id` of `seed::seed`) and the seed configuration (dimensions; an encrypted seed is refused `seed_configuration_unsupported` before any write, ruling R2).
+     - **Ruling R1 (HA-COORD 2026-12-02): there is no writer-ID input.** `AuthorityStore::claim` is unchanged and generates the writer ID, and the receipt records the `writer_id` that claim generated. The lineage is an output too (step 2).
      - **Behaviour.** It is idempotent and create-only, and runs in this order:
        1. **The seed comes first.** It runs the offline seed, or verifies an existing one (`seed::seed`, which verifies when an artifact exists, `seed.rs:326-327`), with the create-only receipt `vlite.tenant-seed-receipt/1`. The seed's lineage is random (`format::new_lineage`, `lib.rs:1456`), so the authority record must be created from it, not before it.
        2. **The record.** It creates the record with the seed's lineage and the `disposable-v1` marker (`create_profiled`, create-only). An existing record must match the installation, scope, lineage and marker, or it is refused `authority_identity_mismatch`. A matching record that is `Serving` with a head and no base goes straight to the receipt recovery (the last row of the crash table). Otherwise it must be `Recovering` with no writer, no base and no head, at any E, or it is refused `seed_publish_claimed` (a writer) or `seed_publish_base_present` (a base or a head).
           - This mirrors the existing create's `establish_authority` (`tenant_provisioning.rs:1965-2022`). That function creates the record from the seed's lineage (`:2004`), refuses `authority_identity_mismatch`, and enables writes on its guard before the writer claims (`:2020`).
           - So a later DD-009 `create` can run this facade under its own guard, enabling writes first just as the existing create does.
-       3. **The claim.** It checks `Guards::check_write_enable` exactly as writer startup does, then makes one `AuthorityStore::claim` (`authority.rs:329`). An unknown outcome counts only on an exact-bytes readback, and an unconfirmed one is refused `seed_publish_claimed`.
+       3. **The claim.** It checks `Guards::check_write_enable` exactly as writer startup does, then makes one `AuthorityStore::claim` (`authority.rs:329`). An unknown outcome counts only on an exact-bytes readback, and an unconfirmed one is refused `seed_publish_claimed`. Only `Lost` maps to `seed_publish_claimed`; every other authority error propagates (R1).
        4. **The first head.** It publishes the verified bytes as the first HA baseline through the writer's own path, `Sets::publish_ha` (`cloud_backup.rs:1312`; its production caller is `backup_policy.rs:1932-1942`). That moves the record from `Recovering` to `Serving` (`cloud_backup.rs:3065`).
-       5. **The receipt.** It writes a create-only receipt `{seed receipt digest, writer_id, epoch, head tuple}` and exits. It never binds a listener and never serves. The receipt has no claim revision: `advance_head` replaces the revision (`authority.rs:400`) and the HA manifest does not keep it (`cloud_backup.rs:651-656`), so a receipt written after a crash could not carry it.
+       5. **The receipt.** It writes a create-only receipt `{seed receipt digest, writer_id, epoch, head tuple}`, whose `writer_id` is the one its claim generated (R1), and exits. It never binds a listener and never serves. The receipt has no claim revision: `advance_head` replaces the revision (`authority.rs:400`) and the HA manifest does not keep it (`cloud_backup.rs:651-656`), so a receipt written after a crash could not carry it.
   2. `transfer-report`, `transfer` and `work` then move E to E+1 with the seed set as the base. This is an ordinary transfer on an unrouted tenant, admitted by the same managed step-4 evidence (23.2). It needs no bootstrap-specific admission.
   3. After the guard handoff, the disposable writer restores the seed base at E+1 and claims it (S2c). A true fresh install, with no seed, still refuses `writer_image_base_missing` (decision 16c).
+- **Implemented** (the seed-publish integration, below). The facade is pool commit `9d105054` (`seed/bootstrap.rs`), merged at `481948b2`. Item 2 is pinned end to end by `dd009_a_published_seed_is_the_base_of_its_first_transfer`, and the crash after the claim by `dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again`. Item 3, the disposable writer's restore and claim, is S2c's.
 - **The loss report stays `Unknown`.** `report_from(.., None, None)` never states zero loss (`failover.rs:523-535`), and changing the bootstrap report alone would change its digest, so the acknowledgement would no longer match. In fact nothing can have been acknowledged at that E. The only possible claimant of a marked record without a base is the non-serving seed-publisher:
   - a disposable writer refuses a record without a base before it claims (`dd009-s2-interface.md:31`);
   - a legacy writer refuses the marker (CR-S5-S2a);
@@ -2213,3 +2223,481 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
 - `tests/server_cli.rs` `tenant_deployment_transfer_verbs_take_no_ambient_shared_key` (F3 changed `Authority::connect`): passed (`push-82cf-server-cli.txt`). `graph_surface_parity`: 7 passed (`push-82cf-parity.txt`).
 - `node --test tests/admin_tools.test.cjs`: 1 passed (after `82cf6ccb`). `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass. Since `3850c547` this branch changed no surface file: `src/openapi.json` and `tests/graph_surface_parity.rs` differ only by HA's merged S3 and S4 lines, and `site/`, `src/dashboard/` and `docs/API.md` are unchanged.
 - `guard.rs` is unchanged since `3850c547`, so `server_guard_differential` was not re-run.
+
+### Seed-publish integration (`9d105054`, merged at `481948b2`; `a813042f`)
+
+- **Basis.** Decision 23.3(b) item 1 (the seed-publish facade), moved to pool plan `f25a0b82` and delivered as `9d105054` on HA `b417e420` (its evidence: `dd009-seed-publish.md`), with rulings R1 (no writer-ID input) and R2 (the ordinary baseline protocol). The coordinator's integration asks (HA-COORD 2026-12-02): merge it and review it as owner, add its runbook rows, skip its `NOT_FROM_PANEL_ROUTES` lines, add test 6's transfer end-to-end cases, and amend 23.3(b) with R1 (done above).
+- **Merge.** `481948b2` merges `9d105054`, and with it HA `b417e420` (batch 21), cleanly: the facade adds only `seed/bootstrap.rs`, `seed/bootstrap_tests.rs`, three module lines in `seed.rs` and its record, and batch 21 touches no file the slices above edit.
+- **Owner review of `seed/bootstrap.rs`.** No change requested.
+  - Admission is complete before any remote write. The policy capture is checked and the seed is run or verified first. The record is created only from the seed's lineage with the marker (a concurrent creation is read back and checked), and the identity check covers installation, scope, lineage and marker. Recovery is taken only for `Serving` with a head and no base. Then a writer refuses `seed_publish_claimed`, a base or head `seed_publish_base_present`, and anything but `Recovering` `seed_publish_receipt_mismatch`.
+  - The guard is read (`check_write_enable`), never written, before the single claim; a `Lost` claim is `seed_publish_claimed` and every other error propagates (R1). Publication is authorized by `verify_writer` against that claim, so a T that lands after the claim fences it (the publication fails, and a rerun at E+1 starts again from an empty record).
+  - Recovery never claims or republishes, and the receipt is create-only with a strict comparison on an existing one.
+  - Note, no change: a claim lost to a concurrent T is also reported `seed_publish_claimed`, whose text says the authority is already claimed. That fails closed, and the rerun after the T publishes at E+1.
+- **Runbook** (`docs/HA-ACA.md`, "Publish a seed to a managed target"): the facade's steps and outputs, that it is not a command until S2's wrapper, and the codes `seed_publish_claimed`, `seed_publish_base_present`, `seed_publish_receipt_mismatch`, `authority_identity_mismatch`, `lifecycle_write_disabled`, `seed_artifact_unverified` and `seed_configuration_unsupported`. `transfer_target_not_managed` is already in the transfer table. No `NOT_FROM_PANEL_ROUTES` entry: `tests/admin_tools.test.cjs` scans only the files that raise panel-reachable codes, and the `seed_publish_*` codes are raised only in `seed/bootstrap.rs`, so listing them would fail its "codes no longer raised" check.
+- **Tests** (review ac151bd1 test 6, `transfer_verbs::`; `Lab::build_over` lets a test set up the target's authority, here with the facade itself):
+  1. `dd009_a_published_seed_is_the_base_of_its_first_transfer`: seed-publish creates the managed authority from the seed's lineage and publishes the seed at E=1 (the receipt names the record's writer and head). The transfer verbs move it to E=2 with the seed head as the base, no writer, the lineage and marker kept; the slot stays held and writes are enabled. The seed publisher's claim is fenced, and a rerun of seed-publish refuses `seed_publish_base_present` with nothing written.
+  2. `dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again`: the first archive upload is refused, so seed-publish stops after its claim (E=1, a writer, no head or base); a rerun refuses `seed_publish_claimed` with nothing written. The transfer is headless, so it ends at T (E=2, sealed `Transferred`, guard released). Seed-publish then publishes at E=2 under a fresh claim whose writer ID the receipt names (R1), without writing the guard. A second transfer reserves generation 2 and moves the authority to E=3 with the seed head as the base, keeping its slot.
+- **Red.** Both tests compose behaviour already implemented and tested on each side (the facade's 17 tests and the transfer verbs'), so they pass on first run; their mutants below show they detect a break in the composition.
+- **Mutants** (`mutations-seed-1.ps1` at `a813042f`, selector `-- server::tenant_provisioning`; base 755 passed):
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | SEED-M1 | `transfer::end` never releases the slot (the headless end refuses after the guard release) | killed by 5: both of test 6's (`dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again`: the second transfer cannot reserve), `dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant`, `dd009_a_transferred_release_reads_t_again_on_every_attempt`, `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t` and `dd009_headless_transfer_releases_only_exact_transferprepared_bytes` |
+  | SEED-M2 | seed-publish admits a claimed authority (the `writer_id.is_some()` refusal removed) | killed by 2: `dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again` (the rerun after the stop must refuse `seed_publish_claimed` with nothing written) and `bootstrap_tests::crash_after_claim_requires_headless_transfer_then_resumes_at_next_epoch` |
+  | SEED-M3 | R1: the receipt names another writer than its claim generated | killed by 5: both of test 6's and `bootstrap_tests::{claim_unknown_requires_exact_readback_and_other_errors_propagate, happy_path_binds_seed_identity_head_and_create_only_receipt, valid_but_differently_bound_receipts_are_never_overwritten}` |
+
+### CI: the name-lookup scan reads modules declared inside inline test modules (`5ceaf8a4`)
+
+- **Ask.** Batch 24 (`6e2434c7`, carrying `324fb40c`) was red in CI 46998155548. `tests/server_name_lookup_scan.rs::no_server_code_looks_a_name_up_outside_the_guard` reported 28 `.reserved(` findings, all in `src/server/tenant_provisioning/admin/tests/transfer_verbs.rs`. The coordinator ruled: fix the scanner, not `ALLOWED` and not the test calls.
+- **Cause.** The scan's module discovery (`module_declarations`) collected only out-of-line `mod x;` items at a file's top level. `admin.rs` declares `mod custody; mod transfer_verbs;` inside its inline `#[cfg(test)] mod tests { .. }`, so both files were scanned as server code; `custody.rs` passed only because it makes no flagged call.
+- **Change.** `5ceaf8a4` sits directly on `324fb40c` and edits only `tests/server_name_lookup_scan.rs`:
+  - Discovery descends into inline module bodies (`mod a { .. }`, with any visibility), never into function or other item bodies. An out-of-line module inside an inline module that is `cfg(test)` or `cfg(all(test, ..))`, directly or through an ancestor, is test-only. A non-test inline module keeps its files scanned.
+  - Files resolve by Rust's rules: the declaring file's module directory plus the inline modules' names (`admin/tests/transfer_verbs.rs` or `.../transfer_verbs/mod.rs`), and a `#[path]` inside an inline module resolves there too. A top-level `#[path]` stays relative to the declaring file's directory.
+  - Any visibility is read: a top-level `#[cfg(test)] pub(in ..) mod tests;` was missed before.
+  - `ALLOWED` is unchanged and no rule is relaxed. The real tree now skips five more files, each reachable only from test code, and drops none (38 files before, 43 after):
+    - `cloud_backup/tests/quarantine.rs` (inside `cloud_backup.rs`'s inline test module);
+    - `tenant_provisioning/aca/evidence/tests.rs` (a top-level `#[cfg(test)] pub(in crate::server::tenant_provisioning) mod tests;`);
+    - `admin/tests/custody.rs` and `admin/tests/transfer_verbs.rs`;
+    - `seed_tests/create/publication/filerest.rs` (inside an inline module of the test-only `seed_tests.rs`).
+- **Red first** at `324fb40c` with the new self-test added (`scanfix-red.txt`): `files_declared_inside_inline_test_modules_are_test_only` failed (`left: []`), and the real-tree test failed with the `transfer_verbs.rs` findings.
+  - The self-test covers the four asked cases: `#[cfg(test)] mod tests { mod x; }` (x and x's own child are test-only); `mod inner { mod y; }` (y is still scanned); depth, `#[cfg(test)] mod a { mod b { mod z; } }`; and a `#[path]` inside an inline `cfg(test)` module.
+  - It also covers `cfg(all(test, ..))` and `cfg(any(test, ..))` inline modules in a `mod.rs` file, and a module declared in a function body, which is not descended into.
+  - `module_declarations_carry_their_cfg_and_path` had pinned the missed descent. It now expects `#[cfg(test)] mod inline { mod hidden; }` to declare `hidden`, test-only and inside `inline`.
+- **Green**: 23 of 23 (`scanfix-green.txt`), also on Rust 1.89.0 (`scanfix-189.txt`). Clippy 1.100.0 (`--test server_name_lookup_scan -- -D warnings`) and `cargo fmt --check`: clean.
+- **Mutants** (`mutations-scan-1.ps1`, `cargo test --locked --test server_name_lookup_scan`; base 23 passed):
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | SCAN-M1 | no descent into inline modules (the coordinator's mutant) | killed by 3: the real-tree test (`transfer_verbs.rs` flagged again), the new self-test and `module_declarations_carry_their_cfg_and_path` |
+  | SCAN-M2 | no `cfg(test)` inheritance into an inline module | killed by the same 3 |
+  | SCAN-M3 | an inline module passes on only its own `cfg`, not an ancestor's | killed by the new self-test (the depth case) |
+  | SCAN-M4 | a `#[path]` inside an inline module resolves like a top-level one | killed by the new self-test |
+  | SCAN-M5 | the inline modules' names are left out of the directory | killed by 2: the new self-test and the real-tree test |
+  | SCAN-M6 | every inline module counts as test-only | killed by the new self-test (the still-scanned case) |
+
+- **CI's suite** at `5ceaf8a4` (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0` for disk space; `scanfix-nextest.txt`): 5980 tests run, 5980 passed (18 slow), 29 skipped, in 1178 s. The scan's 23 tests are among them.
+
+### Slice E0: the suffix facade, suffix-only ownership and the published signatures
+
+- **Basis.** Ruling D10 on slice E's design report (`8e76c355`, `reports/6e3fe312cf804b7bba1b2bddea83e23a/ad2a4a36766543c3aaabb4982c6e4bb4.md`): S5 owns E0. It reconciles decision 28 and the verbs with the report's terms, declares the suffix facade and publishes the port signatures below. The pool then takes E1 and E5 (new files); S5 keeps E2, E4 and E6. The rulings applied are D1 C, D2 B, D3 B, D4 B, D5 B, D6 B, D7 C, D8 A, D9 B and D10 B.
+- **What E0 changes.** Nothing sets the new state, so no production behaviour changes, and no suffix runs (D9).
+  - **Module layout.** Each file is registered from an existing S5 file with `#[path]`:
+
+    | Module | File | Declared in | Owner after E0 |
+    |---|---|---|---|
+    | `failover::operations::phase_two::lifecycle::suffix` (the facade) | `src/server/failover_suffix.rs` | `failover_lifecycle.rs` | E1 (pool) |
+    | `…::suffix::contract` | `src/server/failover_suffix/contract.rs` | `failover_suffix.rs` | E1 |
+    | `…::suffix::driver` | `src/server/failover_suffix/driver.rs` | `failover_suffix.rs` | E5 (pool) |
+    | `tenant_provisioning::suffix_journal` | `src/server/failover_suffix/journal.rs` | `tenant_provisioning.rs` | E1 |
+    | `…::lifecycle::resume` (E2, not yet declared) | `src/server/failover_lifecycle_resume.rs` | `failover_lifecycle.rs` | S5 |
+
+    `suffix_journal` is a child of `tenant_provisioning`, so it shares the journal's private compare-and-swap, fence and high-water helpers (`update_journal_at`, `read_journal_at`, `read_mark`, `raise_mark`, `current`) rather than a second owner store (D1). New modules inside these files need an explicit `#[path]`: rustc resolves a plain `mod x;` in a file loaded through `#[path]` beside that file, not in a subdirectory. A `#[path]` is relative to the declaring file's directory: `failover_suffix/x.rs` from `failover_suffix.rs`, and plain `x.rs` from a file already in `failover_suffix/`. Each file under `operations` inherits `failover.rs`'s `#[allow(dead_code)]`, and `suffix_journal` inherits `tenant_provisioning`'s.
+  - **Suffix-only ownership, persisted (D1).** `Journal` gains `suffix: Option<suffix_journal::SuffixState>`. It is written only when set, so a journal without a suffix keeps its exact bytes; a binary that predates the field refuses a journal that has it, which fails closed. `SuffixState` is strict, with the schema `vlite.tenant-deployment.transfer-suffix.v1` and the fields `schema`, `phase_two_id`, `lifecycle_generation` (L) and `transfer_receipt`. E1 may add fields, each optional, so a state written with these four still reads.
+    - Once the state is set, every generic path refuses the operation with `operation_suffix_only` (409): `claim` (by its owner, by another attempt, and with an `ActuatorStopped` proof), `holds`, `record`, `record_fenced`, `observe_fenced`, `settle`, `settle_fenced` and the generic `seal`.
+    - The guard's owner checks (`check_owner_transfer`, `check_owner_after_transfer`) read `holds`. So the prefix's grants, `transfer::work`'s step 1 and decision 28's `end` refuse a suffix-owned operation, and T never runs again.
+    - Refusing a proven general takeover is deliberate. Production never builds `ActuatorStopped`, and an ARM step inside a suffix would need its own reviewed grant (D2: ARM always needs `ActuatorStopped`). No suffix step in v1 is an ARM step: the platform restarts the writer.
+  - **No unit success.** The facade has `SuffixResult::{Pending(SuffixPending), Complete(ResolvedSuffixCompletion)}`.
+    - `ResolvedSuffixCompletion`'s fields are private to the facade and its children: only the driver makes one (E5), and only the transfer seal takes it (E6).
+    - `SuffixPending { reason: &'static str }` grants nothing. The durable Pending record is the journal's (E1).
+    - The prefix's `Suffix::after_transfer` and `Driver::after_transfer` now return `Result<SuffixResult, Error>`, and the T8 tests' suffixes report Pending. That seam stays test-only until E5 replaces it with the suffix-owned entry, and E5 re-pins its T8 properties there (no T re-run; a cancellation refuses new work).
+  - **Operator surface.** The runbook's transfer table (`docs/HA-ACA.md`) lists `operation_suffix_only`, and `failover_lifecycle.rs`'s `lifecycle_refusal` explains it. `tests/admin_tools.test.cjs` lists it in `NOT_FROM_PANEL_ROUTES`, edited on lines that merge cleanly with UI commit `d7b37d6a` (checked with `git merge-file`).
+- **Reconciliation with decision 28 and the verbs.**
+  - **One landed proof.** `tenant_provisioning::TransferLanded` (`transfer.rs`) is the report's opaque `TransferLanded`. Only `transfer::landed` makes one, from `stage()`: G4 `history` shows `Landed`, then `sealed()` reads the sealed `TransferPrepared` bytes back. It is never stored or deserialized and has no other constructor.
+    - E2 adds the second path, the Reconciling settlement. It seals `Reconciling` to `TransferPrepared` only on an exact G4 `Landed`, reads the exact bytes back, then mints through the same read.
+    - E2 also adds `TransferLanded::record()`, T's candidate record (E+1, base frozen, no writer), which `sealed()` will return beside the digest. Step 7 binds to that record, never to T's ETag.
+  - **Two digests, never compared.** `TransferLanded::receipt()` is the SHA-256 of the exact sealed phase-two record bytes: decision 28's `transfer_receipt`, the operation journal's settled T step (`transfer::record`) and `SuffixState.transfer_receipt`. Phase two's `execution.terminal_digest` digests a defined tuple (`failover_phase_two.rs` `seal`, line 387, checked at line 505) and stays inside phase two.
+  - **Generations.** L is `TargetBinding.lifecycle_generation` = `TransferLanded::lifecycle_generation()` = `SuffixState.lifecycle_generation`. It is never the control-state route generation A, the phase-two reservation generation or the journal fence.
+  - **Verbs dispatch.** `work_transfer` runs decision 28's `finishable` and `end` first, else `transfer::work`, then `record`, then `finishable` and `end` again. E6 adds the suffix branch: an operation whose journal has a suffix, or whose T landed and cannot end under decision 28, resumes its suffix instead of calling `transfer::work`. Before E6, `transfer::work` on a suffix-owned operation refuses `operation_suffix_only` at step 1.
+  - **D8.** Decision 28's `end` already runs terminal, then guard (by tenant and operation), then slot, each idempotent. E6's release follows the same order.
+  - **D5.** `hand_over` refuses under a cancellation flag and `transferred` settles. A suffix claimed on a transfer cancelled after T may settle and persist Pending only.
+- **Published signatures.** E1, E2, E5 and E6 build against these. Identifiers are binding; a parameter list may gain a context argument (an `&Objects`, a clock) if the owner records it here.
+  - **E1 (pool)**, in `failover_suffix/journal.rs` (`impl Operations`) and `failover_suffix/contract.rs`:
+
+    ```rust
+    // journal.rs
+    pub(in crate::server) struct SuffixPredecessor { /* private: attempt, fence, journal generation */ }
+    pub(in crate::server) struct SuffixOwned { /* private: operation_id, Fence, SuffixState, cancellation_requested */ }
+    impl SuffixOwned {
+        pub(in crate::server) fn operation_id(&self) -> &str;
+        pub(in crate::server) fn attempt(&self) -> &str;
+        pub(in crate::server) fn lifecycle_generation(&self) -> u64;
+        pub(in crate::server) fn transfer_receipt(&self) -> &str;
+        pub(in crate::server) fn cancellation_requested(&self) -> bool;
+    }
+    impl Operations {
+        pub(in crate::server) fn suffix_predecessor(&self, operation_id: &str) -> Result<SuffixPredecessor, ApiError>;
+        pub(in crate::server) fn claim_suffix(&self, objects: &Objects, intent: &Intent, attempt: &str,
+            landed: &TransferLanded, expected: &SuffixPredecessor) -> Result<SuffixOwned, ApiError>;
+        pub(in crate::server) fn suffix_holds(&self, owned: &SuffixOwned) -> Result<(), ApiError>;
+        pub(in crate::server) fn append_suffix_event(&self, owned: &SuffixOwned, event: &contract::SuffixEvent)
+            -> Result<contract::EventRef, ApiError>;
+        pub(in crate::server) fn read_suffix_events(&self, operation_id: &str) -> Result<contract::SuffixLog, ApiError>;
+        pub(in crate::server) fn close_transfer_suffix(&self, owned: &SuffixOwned,
+            completion: &ResolvedSuffixCompletion) -> Result<(), ApiError>;
+    }
+    // contract.rs: SuffixIdentity, SuffixEvent (LandedBound, HandoffConfirmed, ClaimObserved, FirstHeadObserved,
+    // AdmissionConfirmed, ReaderPlanPrepared, RouteObserved, ReaderClosed, RoundClosed, PendingClassification,
+    // QuarantineCommitted, CompletionResolved, SealPrepared), EventRef, SuffixLog, ReceiptRef, StartupBinding,
+    // RouteBinding, VolumeRoundRef, SuffixCompletion.
+    ```
+
+    Required behaviour:
+    - `SuffixPredecessor` is the journal owner and fence a resumer read. It is opaque, so a caller never builds a `Fence`.
+    - `claim_suffix` admits only a `Transfer` intent whose `TransferLanded` names this operation. The tenant's slot must hold it (`kind` `Transfer`) at L. Decision 28's headless end must not apply (a headless T of an unrouted tenant refuses).
+    - The journal's attempt and fence must still be `expected`'s: otherwise one of two concurrent resumers loses `actuator_fence_stale`, and never takes over the winner.
+    - It sets the attempt and fence + 1 by compare-and-swap. Its first claim sets `suffix`; a later one keeps it byte-equal, and another receipt, L or phase-two operation refuses. Nothing clears it.
+    - It raises the high-water mark and reads the journal back before returning the grant: no acting grant before the readback (R-M9).
+    - A cancellation flag does not refuse the claim (D5: settling and Pending stay possible). `SuffixOwned` records the flag, and every acting method refuses it.
+    - The suffix methods check their own ownership (`attempt`, fence, `suffix` present, not closed); generic `owned()` refuses them by design.
+    - Events are immutable bounded payload objects under the operation's namespace. Their digest, sequence and parent digest enter the journal's fenced compare-and-swap, so a payload the committed journal does not index is not an event (E-M3).
+    - The Pending decoder is independent of S6's classification decoder, with strict owned-string categories (`Missing`, `Unreadable`, `Invalid`, `Changed`, `Persistence`, `Capacity`). `image_quarantine::Unknown` is never persisted: its `Deserialize` always fails.
+    - Bounds refuse, never truncate.
+    - `close_transfer_suffix` closes the journal by compare-and-swap. It needs no step to be `Uncertain`, and it records the completion's digest in `SuffixState` for the seal to read back.
+  - **E2 (S5)**, in `failover_phase_two.rs`, `transfer.rs` and the new `failover_lifecycle_resume.rs`:
+
+    ```rust
+    impl TransferLanded {
+        pub(in crate::server) fn record(&self) -> &authority::Record;   // T's candidate: E+1, base frozen, no writer
+        pub(in crate::server) fn phase_two_id(&self) -> &str;
+        pub(in crate::server) fn epoch(&self) -> u64;
+        pub(in crate::server) fn headless(&self) -> bool;
+    }
+    // transfer.rs: settles a dispatched T read-only and mints its TransferLanded; never reserves, reports,
+    // acknowledges, prepares, dispatches, refreshes an observation or issues T. `pub(super)`: it takes the
+    // module's `Authority`.
+    pub(super) fn settle_landed(ops: &Operations, objects: &Objects, authority: &Authority,
+        intent: &Intent) -> Result<Option<TransferLanded>, ApiError>;
+    ```
+
+    `Reconciling` settles only to an exact G4 `Landed`. An unchanged expected ETag stays indeterminate. The same E with other bytes is `Lost`, and a later non-candidate record is `Overtaken`; both remain Pending, never minted.
+  - **E5 (pool)**, in `failover_suffix/driver.rs`. **Frozen** against E1 `e881bc10`, K3 with E3 and E3′ (HA `ab294867`) and E4 `5c2e2672`. The identifiers and parameter lists below are binding. E5 may add private helpers, test fakes and the additive accessors listed after the code. Each port returns typed evidence built from the existing verifiers, never a caller string. No port gets a production constructor before D9's prerequisites, so E5's tests fake every port.
+
+    ```rust
+    use crate::server::{control_state, reader_apply::closure};
+    use crate::server::tenant_provisioning::{Operations, SuffixOwned, TransferLanded};
+    use super::{ResolvedSuffixCompletion, SuffixPending, SuffixResult, contract};
+
+    /// Why a port has no evidence for this run.
+    pub(in crate::server) enum PortError {
+        /// Missing, unreadable, invalid or changed evidence, or a bound: E1's six categories, never S6's `Unknown`.
+        Pending(contract::PendingReason),
+        /// An effect's outcome is unknown: the run stops; the action stays unresolved and is never repeated blindly.
+        Unresolved(contract::ReceiptRef),
+        /// Ownership, a resource fence or a cancellation refused: the run stops with this error.
+        Refused(ApiError),
+    }
+    /// The identity fields the grant cannot derive. S5's caller (E6) supplies them.
+    pub(in crate::server) struct IdentityContext {
+        pub reservation_id: String,        // the phase-two reservation T was issued under
+        pub reservation_generation: u64,
+        pub context_digest: String,        // S6's `Context` digest
+        pub measurement_profile: String,   // the measured-capacity profile (S6 C1)
+    }
+    pub(in crate::server) trait HandoffPort {          // S5 (decision 23 slice 3): the guard handoff, forward-only and idempotent
+        fn hand_over(&self, landed: &TransferLanded) -> Result<contract::ReceiptRef, PortError>;   // the guard WriteEnabled for this operation
+    }
+    pub(in crate::server) trait StartupPort {          // S2 slice C: the one claim at E+1; the platform starts the writer (D2)
+        fn claim(&self, landed: &TransferLanded) -> Result<contract::StartupBinding, PortError>;
+    }
+    pub(in crate::server) trait AdmissionPort {        // S3 B2, with K1's verify
+        fn first_head(&self, landed: &TransferLanded, startup: &contract::StartupBinding)
+            -> Result<contract::StartupBinding, PortError>;
+        fn admitted(&self, startup: &contract::StartupBinding) -> Result<contract::ReceiptRef, PortError>;
+    }
+    pub(in crate::server) struct RoutePlan {
+        pub tenant: String,
+        pub operation_id: String,
+        pub lifecycle_generation: u64,       // L
+        pub expected_route: Option<String>,  // E4's anchor: the reserved route (None: the bootstrap), or this transfer's own receipt route
+        pub route: control_state::Route,     // the successor route at E+1
+        pub route_generation: u64,           // A: the Prepared K3 plan's `route.generation`
+        pub proof_digest: String,            // over the startup binding, the admission receipt and the K3 Prepared checkpoint; never S6 (D4)
+    }
+    pub(in crate::server) trait RoutePort {            // E4: `Snapshot::transfer_route` through `Objects::update`
+        fn publish(&self, plan: &RoutePlan) -> Result<contract::RouteBinding, PortError>;
+        fn read(&self, plan: &RoutePlan) -> Result<Option<contract::RouteBinding>, PortError>;
+    }
+    pub(in crate::server) trait ClosureReplayPort {    // K3 over E3's journal; the adapter holds ClosurePort, ClosureIndex, Sets and VerifiedEnrollment
+        fn binding(&self, identity: &contract::SuffixIdentity, startup: &contract::StartupBinding)
+            -> Result<closure::Binding, PortError>;
+        fn resume(&self, binding: &closure::Binding, owner: &closure::Owner) -> Result<closure::Resumed, PortError>;
+        fn begin(&self, binding: &closure::Binding, owner: &closure::Owner) -> Result<closure::ParentHeld, PortError>;
+        fn supersede(&self, held: closure::ParentHeld) -> Result<closure::ParentHeld, PortError>;   // CR-E3-1 below
+        fn finish(&self, held: closure::ParentHeld) -> Result<closure::ResolvedClosure, PortError>;
+        fn reresolve(&self, binding: &closure::Binding, owner: &closure::Owner, digest: &str)
+            -> Result<closure::ResolvedClosure, PortError>;
+    }
+    pub(in crate::server) enum VolumeOutcome {
+        Committed(contract::ReceiptRef),        // the committed S6 record, read back exactly (native revision string, D7)
+        Pending(Vec<contract::PendingReason>),  // S6's `Unknown`, mapped to E1's categories
+    }
+    pub(in crate::server) trait ClassificationPort {   // S6: `image_quarantine::assess`, with fresh ports per call
+        fn rounds(&self, identity: &contract::SuffixIdentity) -> Result<Vec<contract::VolumeRoundRef>, PortError>;
+        fn assess(&self, identity: &contract::SuffixIdentity, round: &contract::VolumeRoundRef,
+            readers: &closure::ResolvedClosure) -> Result<VolumeOutcome, PortError>;
+    }
+    pub(in crate::server) trait SuffixPorts {
+        type Handoff: HandoffPort;
+        type Startup: StartupPort;
+        type Admission: AdmissionPort;
+        type Route: RoutePort;
+        type Closure: ClosureReplayPort;
+        type Classification: ClassificationPort;
+        fn handoff(&self) -> &Self::Handoff;
+        fn startup(&self) -> &Self::Startup;
+        fn admission(&self) -> &Self::Admission;
+        fn route(&self) -> &Self::Route;
+        fn closure(&self) -> &Self::Closure;
+        fn classification(&self) -> &Self::Classification;
+    }
+    pub(in crate::server) fn run_suffix(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded,
+        context: &IdentityContext, ports: &impl SuffixPorts) -> Result<SuffixResult, ApiError>;
+    pub(in crate::server) fn resolve_completion(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded,
+        context: &IdentityContext, ports: &impl SuffixPorts) -> Result<SuffixResult, ApiError>;   // the only maker of ResolvedSuffixCompletion
+    ```
+
+    - **Owner amendments to the draft.**
+      - `landed` and `context` are new driver parameters. `SuffixOwned` keeps only T's receipt, but the startup check needs T's record, and the identity needs the four fields the grant cannot derive.
+      - The ports take E1's `contract` types. `HandoffPort` is new: the handoff is an effect, so it is faked like the others.
+      - `ClosureReplayPort` mirrors K3's own functions one to one (`resume`, `begin`, `ParentHeld::finish`, `reresolve`), with `binding` and `supersede` added.
+    - **Additive edits, which E5 makes:**
+      - in `tenant_provisioning.rs`, one line beside `TransferLanded`'s re-export: `pub(in crate::server) use suffix_journal::SuffixOwned;`. `suffix_journal` is private and the driver is the first user outside it; S5, the file's owner, authorizes this line only. Added now, it would be an unused import.
+      - in `journal.rs`, `SuffixOwned::identity(&self, landed: &TransferLanded, context: &IdentityContext) -> Result<contract::SuffixIdentity, ApiError>`. It builds the identity from the grant's private intent and state exactly as `identity_matches` checks it, with the grant's attempt and fence. It refuses `landed` unless its operation, L and receipt are the grant's.
+      - in `closure.rs`, the read-only `ParentHeld::{route, checkpoint, plan_digest}`: the Prepared plan's `closure::Route`, its checkpoint digest, and the SHA-256 of the plan's canonical bytes.
+    - **The K3 owner.** `closure::Owner { owner_digest: SHA-256 of the identity's (operation_id, attempt), fence: owned.fence_generation() }`. The adapter installs it in the `ClosureIndex` by a fenced takeover before `resume` or `begin`. A later suffix owner (a higher fence) takes over K3 replay the same way and never takes fresh holds.
+    - **The order and the events** (D3). A run reads the committed log (`read_suffix_events`) and walks these steps in order. A committed event under the current identity (attempt and fence) is re-verified, not appended again. One under an earlier owner is history: its step re-resolves the evidence and appends the event under the current identity. An effect is never repeated: its step first reads its resource (the guard, K3's journal, the slot's receipt, S6's ledger) and adopts an applied outcome.
+
+      | Step | Evidence (port) | Event appended | Kind of append (E1) |
+      |---|---|---|---|
+      | 1 | `TransferLanded`: T's sealed record | `LandedBound { receipt }` | settling |
+      | 2 | `HandoffPort::hand_over` (an effect, refused under cancellation) | `HandoffConfirmed { receipt }` | settling |
+      | 3 | `StartupPort::claim`: `claim.json`'s exact bytes and ETag; E+1, W, the nonce and the base checked against `landed.record()`, never T's ETag; `first_head` None | `ClaimObserved { startup }` | settling |
+      | 4 | `AdmissionPort::first_head`: K1 `verify` with `Expect { lifecycle: Some(T's record), route_binding_generation }`, authenticated with the claim digest | `FirstHeadObserved { startup }` | settling |
+      | 5 | `AdmissionPort::admitted`: positive admission for this claim, not an unauthenticated 200 or authority `Serving` | `AdmissionConfirmed { receipt }` | settling |
+      | 6 | K3 `begin`, or `resume` to `Prepared`: holds placed and the plan checkpointed, before any reader-affecting route | `ReaderPlanPrepared { receipt }` (the Prepared checkpoint) | acting |
+      | 7 | `RoutePort::publish` (or `read`, adopting an applied one) at the plan's A, through E4 | `RouteObserved { route }` (A, the route digest, the plan digest) | settling |
+      | 8 | K3 `finish`, or `resume` to `Drained` or `Closed`: serving readback, drain, `Closed` | `ReaderClosed { receipt }` | settling |
+      | 9, per round | `ClassificationPort::rounds`, then per closed volume round in roster order: `assess` with `Lifecycle.reader` from K3's kind (`Handoff(digest)` or `NoReadersRequired(digest)`) | `RoundClosed { round }`, then `QuarantineCommitted { receipt }`, or `PendingClassification { pending }` and the run returns `Pending` | settling, then acting or settling |
+      | 10 | `resolve_completion`: fresh reads of the claim, the first head, admission, the route receipt at its historical A (with its digest still the published one), K3 `reresolve` and every committed S6 record, each compared with its event | `CompletionResolved { completion }` (schema `vlite.transfer-suffix.completion.v1`, one round and one quarantine per volume) | acting |
+      | 11 (E6) | the frozen terminal metadata | `SealPrepared { receipt }`, then `close_transfer_suffix` | acting |
+
+      - `ResolvedSuffixCompletion`'s digest is the SHA-256 of `serde_json::to_vec(&completion)` for the completion step 10 appended. E5 makes it; E6 reads it back from the closed suffix (`completion_digest`) before sealing.
+      - Every acting step calls `suffix_holds` and its adapter re-reads its resource's version just before its final owner check (D2). A failed compare-and-swap repeats both checks.
+      - A port's `Pending` before step 9 returns `SuffixResult::Pending` with nothing appended: the log's last event is the checkpoint, and custody stays held. `Unresolved` and `Refused` stop the run.
+    - **The route** (E4).
+      - The driver builds the `RoutePlan` from the Prepared plan: `route_generation` is its `route.generation`, `route_digest(route)` is its `route.sha256`, and `route.binding_generation` is its `route.binding_generation`. `expected_route` is E4's anchor, read with the plan.
+      - The `RouteBinding` that `RoutePort` returns names the slot's route receipt (`control_state::Receipt`) exactly, and E6's seal checks every field against the slot it seals: `receipt.locator` is `control-state/lifecycle/{tenant}`, `receipt.digest` is the SHA-256 of `serde_json::to_vec(&receipt)`, `receipt.revision` is A in decimal, `generation` is A, and `route_digest` is the receipt's `route_digest`. `plan_digest` is `ParentHeld::plan_digest`.
+      - `publish` that refuses `control_state_generation_mismatch` means A moved after K3 planned. The plan is superseded: never retried at another A. The driver calls `ClosureReplayPort::supersede`, which makes a fresh plan at the current A chained after the superseded checkpoint, with every hold kept; then it publishes again.
+      - Until CR-E3-1 lands, `supersede` answers `PortError::Pending` with category `Changed` and subject `route plan superseded`, and the run stays Pending with every hold kept.
+    - **No readers (decision 32).** With no successor readers (desired 0), K3's plan has no readers and the route has no reader endpoint. K3 still places and proves its holds over the empty old-reader, in-flight, restore and raw-pin inventories (`ClosureKind::NoReadersRequired`). Steps 6 to 8 still run in the same order, `ReaderClosed` carries that `Closed` receipt, and S6 gets `ReaderRequirement::NoReadersRequired(digest)`. `desired == 0` alone is never closure evidence. E5's tests cover both kinds end to end, and so do E6's.
+    - **Under a cancellation** (`owned.cancellation_requested()`, D5), only settling runs: steps 1, 3, 4, 5, 7 and 8 when their evidence already exists, step 2's event when the guard is already write-enabled, and `RoundClosed` and `PendingClassification`. No handoff, K3 `begin` or `supersede`, route publication, S6 commit or completion. The result is `Pending`, with the slot held.
+    - **Change requests** from this freeze, for K3's owner:
+      - **CR-E3-1:** a supersede of a `Prepared` plan whose route generation can no longer publish. It is a new checkpoint for the same binding and owner, chained after the old one, with every hold kept and never an in-place edit.
+      - **CR-E3-2:** the read-only `ParentHeld` accessors listed under the additive edits.
+    - S6's binding revisions carry S2's native revision string (D7, done by S2 in C2), compared for equality only.
+  - **E4 (S5)**, in `control_state.rs` (implemented in `5c2e2672`, with the owner's amendment adding `route_generation`):
+    `Snapshot::transfer_route(&self, tenant: &str, operation_id: &str, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, route_generation: u64, proof_digest: &str) -> Result<Self, ApiError>`. It requires the exact `Transfer` slot at L, and either the expected predecessor route digest or the explicit unrouted bootstrap. It publishes the route and the slot receipt atomically, at exactly `route_generation` (A, the K3 plan's; a retried compare-and-swap refuses `control_state_generation_mismatch`). The receipt's proof binds only the pre-publication startup, admission and plan evidence (D4: no digest cycle with S6).
+  - **E6 (S5)**, in `tenant_provisioning.rs`: `Operations::seal_transfer_suffix(&self, intent: &Intent, owned: &SuffixOwned, completion: &ResolvedSuffixCompletion, snapshot: &Snapshot, now: u64) -> Result<Sealed, ApiError>`.
+    - It seals `Succeeded { receipt }` with the final E+1 route receipt.
+    - It reads the completion back from the log, so E5 must leave the log in this shape: the last `CompletionResolved` carries exactly this completion (its digest), under the grant's attempt and fence, and only `SealPrepared` events follow it. The completion's `route` must name the slot's receipt (above), and its `startup.epoch` must be the receipt's epoch.
+    - A transfer-only completion manifest goes into immutable terminal history (D4). It binds the route receipt, then K3 Closed and the S6 receipts, with no new rendered phase.
+    - Then the release, in D8's order (terminal, guard, slot), against exact historical evidence. The generic seal keeps refusing a suffix-owned operation.
+- **Tests.**
+  - `tenant_provisioning::tests::dd009_e0_a_suffix_owned_journal_refuses_every_generic_path` (red first; see Red). An activated operation's journal is given a suffix state raw, the way E1's claim will write it. All ten generic paths then refuse `operation_suffix_only`: the claim three ways, `holds`, `record_fenced`, `record`, `observe_fenced`, `settle_fenced`, `settle` and the seal through `release`. The journal and the control state are byte-identical afterwards, no terminal exists, and the slot stays reserved.
+  - `tenant_provisioning::tests::dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` (a regression pin, green before the change): a journal without a suffix has exactly its seven keys, and a suffix state with an unknown field is refused `operation_state_invalid`.
+  - The four T8 tests in `failover_lifecycle_tests.rs` now return `SuffixResult::Pending` from their suffixes.
+- **Red.** At `61dfa9b2` plus E0, with only `tenant_provisioning.rs` reverted to `61dfa9b2` (no field, no refusals, no `suffix_journal`; `e0-red.txt`), `dd009_e0_a_suffix_owned_journal_refuses_every_generic_path` failed: the journal with a suffix state was refused `operation_state_invalid` (an unknown field), not `operation_suffix_only`. `dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` and the retyped `dd009_a_transfer_receipt_is_not_lifecycle_success` passed. Green (`e0-green.txt`): `server::tenant_provisioning` and `server::failover`, 931 passed. The first green build warned that `SuffixState` was more private than `Journal::suffix`; it is now `pub(in crate::server)`, with its fields still `pub(super)`.
+- **Mutants** (`mutations-e0-1.ps1` at `80565cb5`, selector `-- server::tenant_provisioning::tests server::failover`; base 403 passed):
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | E0-M1 | the generic `claim` admits a suffix-owned operation (its refusal arm removed) | killed: `dd009_e0_a_suffix_owned_journal_refuses_every_generic_path` |
+  | E0-M2 | the refusal arm moves after the same-owner arm, so the suffix's own attempt re-enters with a general fence | killed: the same test (the owner's claim must refuse) |
+  | E0-M3 | `owned()` admits a suffix-owned operation (`holds`, `record`, `record_fenced`, `observe_fenced`, `settle` and `settle_fenced` stop refusing) | killed: the same test |
+  | E0-M4 | the generic seal closes a suffix-owned journal | killed: the same test (`release` must refuse, with no terminal) |
+  | E0-M5 | every journal is written with the field (`"suffix":null`, which a binary that predates it refuses) | killed: `dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` |
+  | E0-M6 | `SuffixState` accepts unknown fields | killed: `dd009_e0_a_journal_without_a_suffix_keeps_its_bytes` |
+
+### Validation of the push of `4716f71c`
+
+- Seed-publish integration, full lib at `a813042f` (`cargo test --locked --features server --lib`; `seed-a813-fulllib.txt`): 3323 passed, 0 failed, 10 ignored.
+- The scan fix: its section above (CI's suite at `5ceaf8a4`, 5980 of 5980).
+- Slice E0, at `80565cb5`:
+  - CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e0-nextest.txt`): 6009 tests run, 6009 passed (6 slow), 29 skipped.
+  - Full lib (`cargo test --locked --features server --lib`; `e0-fulllib.txt`): 3324 passed, 1 failed, 10 ignored. The failure is `server::gateway_trust_tests::a_projection_backend_serves_only_the_pending_validator_read_only` ("a proven projection backend starts", line 715). That test starts a backend whose clock proof leaves about 0.5 s, and this run shared the CPU with CI's suite. It passed in CI's suite at the same commit (0.65 s), and this branch edits no gateway file.
+  - Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e0-clippy.txt`). `cargo fmt --check`: clean.
+  - `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e0-checks.txt`).
+  - `guard.rs` is unchanged since `3850c547`, so `server_guard_differential` was not re-run.
+
+### Slice E2: the exact landed gate (`4c19b287`)
+
+- **Basis.** Ruling D1 C on slice E's design report: post-T resume uses an opaque `TransferLanded`, made only from a sealed, read-back `TransferPrepared`, and `Reconciling` settles only to an exact G4 `Landed`. E2's signatures are E0's published ones, unchanged: `TransferLanded::{record, phase_two_id, epoch, headless}` and `transfer::settle_landed(ops, objects, authority, intent)`. The residual it addresses is decision 28's "T landed but unrecorded" and verbs evidence F6: when the attempt that dispatched T ends before sealing it, only that attempt holds the operation's fence (OD-002), so no later work can settle the T.
+- **What changes.**
+  - Phase two (`failover_phase_two.rs`):
+    - G4's judgement of one authority read is factored out of `history` into `verdict`, unchanged. The execution-less case is factored into `unreserved`. `history` now calls both.
+    - `reconcile`'s seal is factored into `seal_landed`, unchanged: the step-4 safety re-checked (settling), then the `TransferPrepared` terminal with the observation it read, its terminal digest, and the journal compare-and-swap.
+    - New `Driver::settle(id, owner) -> TransferHistory`: the resumer's settlement (described below).
+  - `failover_lifecycle_resume.rs`, new (`lifecycle::resume`, declared with `#[path]` in `failover_lifecycle.rs`):
+    - the `Settler` adapter;
+    - `Settle`, which carries the production slot port, the phase-two journal and the target's store and identity;
+    - `settle(Settle) -> Stage`.
+  - `failover_lifecycle.rs`:
+    - `Stage::Landed` gains `record: Box<Record>`, T's candidate.
+    - `sealed()` returns the `Stage` it read back.
+    - `check_slot` is split so `check_holder` checks the slot for an operation, whichever attempt asks.
+    - The module docs name the third production phase-two driver.
+  - `guard.rs`: the holder check of `check_owner` is factored into `held_by`, unchanged. New `check_custody(tenant, operation_id)` reads the guard `Held` by that operation, with no fence.
+  - `transfer.rs`:
+    - `TransferLanded` gains `record` (T's candidate: E+1, base frozen, no writer), and its accessors are widened to `pub(in crate::server)`.
+    - `minted` is its one constructor, and it takes only a `Stage::Landed`.
+    - `landed` mints through it.
+    - New `settle_landed`.
+- **Behaviour.**
+  - **What it settles.** `settle_landed` refuses another kind (`operation_state_invalid`) and an authority that is not the target's (`lifecycle_target_mismatch`) before any read. It then runs `resume::settle`:
+    - `Absent` (no phase two) and `NotDispatched` answer `None`.
+    - A sealed `TransferPrepared` answers once its reservation claim reads back as current.
+    - A dispatched (`Reconciling`) T is judged by G4 from one authority read. Only an exact `Landed` (this operation's candidate under a version its CAS was not conditioned on) is sealed, through `seal_landed`. An unretired version, or an authority that cannot be read, refuses `transfer_indeterminate`. `Lost` and `Overtaken` refuse `transfer_refused` and stay unsealed.
+    - A reservation claim superseded by a newer reservation refuses `transfer_refused`: only `history` reads such an operation (F2). A missing or invalid claim refuses `transfer_refused` too.
+    - The sealed record is then read back (`sealed()`), and `minted` makes the `TransferLanded` from it: its receipt is the SHA-256 of those bytes.
+    - `Stage::Dispatched` is never returned.
+  - **The seal's conditions.** They are `reconcile`'s, except the fence:
+    - the reservation claim;
+    - the managed step-4 evidence (`ManagedEvidence`, minted from the record's own observation and report);
+    - custody, through `Settler::check_guard` and only while settling: the tenant's slot held by exactly this operation on exactly this target (`check_holder`), then the guard `Held` by it (`check_custody`).
+  - **Why no fence.** A resumer is a different attempt by definition, so it cannot hold the fence. The seal only records an exact outcome, and it is a compare-and-swap on the phase-two record: if the attempt that sent T is still alive, one of the two seals wins, the other reads a conflict, and a rerun reads the seal.
+  - **What custody admits.** A requested cancellation does not stop the seal (D5, FR-006: exact outcomes are settled). A write-enabled guard is refused, because the handoff only follows a seal.
+  - **What `Settler` refuses.** Everything but the authority read and custody: reserve, the legacy step-4 proofs (`MissingProof`, so a legacy T is never sealed here), owner checks, custody for new work, the barrier and the CAS. So no settlement can issue T or any step before it.
+  - **Nothing else changes.** It claims nothing: the operation journal and its fence are unchanged, so a fresh attempt's work is still refused `actuator_fence_unproven`. It writes no authority, hands nothing over and releases nothing. It grants nothing either: E1's `claim_suffix` takes the `TransferLanded`, and E6 wires the settlement into `work`. Until then, decision 28's residual is unchanged for the operator.
+  - **The sealed record outlives the authority.** After the handoff, the successor's claim at E+1 and its first head, a settlement still mints the same `TransferLanded` from the sealed record, and reads no authority.
+- **Tests.**
+  - `failover_phase_two_tests.rs`, over the recording fixture:
+    - `dd009_e2_settle_seals_only_an_exact_g4_landed`: the unretired version (`Indeterminate`), `Lost`, `Overtaken` and each of `history`'s nine refusals write nothing and issue no CAS. A lost exclusion proof stops the seal. The candidate delivered late is sealed with the observation read (record and version), `reconcile` then reads that seal, and a second settlement writes nothing.
+    - `dd009_e2_settle_answers_only_the_current_reservation`: a foreign owner is refused before any read. A superseded claim is `Stale` for an unlanded T, a landed one and a sealed one. Every undispatched phase, and the accepted and the cancelled records, are `NotDispatched`, read-only.
+  - `failover_lifecycle_tests.rs`, over the production adapter:
+    - `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`: eight custody rows each refuse with nothing written (the slot unreadable, not held, held by another operation, or bound to another generation; the guard absent, released, held by another operation, or write-enabled). Under a requested cancellation, a settlement by an attempt that never owned the operation seals the T. It leaves the operation journal, the guard and the authority untouched, and the owner then reads the same receipt.
+    - `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t`: every acting adapter method refuses with the authority unchanged, another target is refused before any read, and a legacy T is refused `MissingProof`.
+  - `transfer_verbs.rs`, end to end through the CLI's stores:
+    - `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes`: the seal write is refused after T landed, so the work fails `transfer_indeterminate`. The settlement then mints every field from the sealed bytes, with no claim, authority write, handoff or release. A fresh attempt is still refused, and a second settlement writes nothing. The attempt that sent T finishes with the same receipt. After the successor claims and publishes a head, a settlement mints the same `TransferLanded`.
+    - `dd009_e2_only_an_exact_landed_t_settles`: absent and not dispatched answer `None`; a CAS outcome unknown and unapplied is `transfer_indeterminate`; the old writer's head at E (`Lost`) and another operation's T at E+1 (`Overtaken`) are `transfer_refused`, each with its reason. None of them writes.
+    - `dd009_e2_a_settlement_refuses_what_it_cannot_prove`: the guard released, the guard held by another operation, the slot held by another operation, the claim removed, the claim superseded, and another prefix each refuse with nothing written. A requested cancellation settles, and a sealed record changed afterwards no longer mints.
+  - `dd009_a_work_reports_blocked_only_when_no_t_can_follow` builds a `Stage::Landed`, which now carries a record.
+- **Red** (`red-e2.ps1`; `e2-red.txt`). The scaffold keeps every E2 signature and none of its behaviour: phase two's `settle` answers `history` (no owner, claim, custody or seal), and `settle_landed` mints only a T already sealed (`landed`). It compiles, and all seven tests fail on assertions:
+  - The two phase-two tests: a lost proof was settled `Ok(Landed)` instead of `MissingProof`, and a foreign owner got `Err(Indeterminate)` instead of `Ownership`.
+  - The two lifecycle tests: an unreadable slot, and a legacy T, were settled `Ok(Landed)`.
+  - The three end-to-end tests: `settle_landed` answered `Ok(None)` for a landed T ("T landed"), for an unretired version (expected `transfer_indeterminate`) and for a guard released raw (expected `operation_terminal`).
+- **Mutants** (`mutations-e2-a.ps1` on the branch, `mutations-e2-b.ps1` on a side worktree, both at `4c19b287`; selector `-- server::failover server::tenant_provisioning::admin::tests::transfer_verbs server::tenant_provisioning::guard`; each base 232 passed; `mutations-e2-a.txt`, `mutations-e2-b.txt`). Nineteen killed, one equivalent; no E2-M20 was defined.
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | E2-M1 | R-M4: phase two's `settle` seals a dispatched T whatever G4 says | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed`, `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M2 | R-M5: `verdict` ignores the candidate's content (the epoch alone) | killed: the same two, and six G4 tests (`phase_two_history_never_guesses_an_old_transfer`, `phase_two_history_rejects_matching_revision_with_foreign_base`, `phase_two_landed_needs_this_expected_etag`, `…_operation_id`, `…_report_id`, `…_reservation`) |
+  | E2-M3 | R-M5: `verdict` ignores whether the expected version is retired | killed: the same two, `phase_two_history_never_guesses_an_old_transfer`, `phase_two_history_refuses_what_it_cannot_attribute` |
+  | E2-M4 | R-M6: `settle` sends T again on an unchanged expected version | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed` (no CAS may be issued) |
+  | E2-M5 | `settle` reads a dispatched record's authority without its claim | killed: `dd009_e2_settle_answers_only_the_current_reservation` |
+  | E2-M6 | `settle` answers a sealed record without its claim | killed: the same test |
+  | E2-M7 | `settle` answers any owner | killed: the same test |
+  | E2-M8 | the shared seal (`seal_landed`) skips the step-4 safety | killed: `dd009_e2_settle_seals_only_an_exact_g4_landed`, `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, and four existing tests (`dd009_a_transfer_receipt_is_not_lifecycle_success`, `phase_two_barrier_orders_both_sides_without_erasing_the_old_transfer`, `phase_two_history_never_guesses_an_old_transfer`, `phase_two_matching_authority_does_not_replace_missing_exclusion_on_recovery`) |
+  | E2-M9 | the settlement's custody skips the slot | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove` |
+  | E2-M10 | the settlement's custody skips the guard | killed: the same two |
+  | E2-M11 | the guard's custody read admits a write-enabled guard | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody` |
+  | E2-M12 | `Settler` grants custody to new work (not only while settling) | killed: `dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t` |
+  | E2-M13 | `Settler`'s compare-and-swap delegates (it transfers) | killed: the same test |
+  | E2-M14 | `Settler`'s barrier delegates (it retires a version) | killed: the same test |
+  | E2-M15 | `Settler::safety` delegates to the production adapter | survived, equivalent: `AuthorityAdapter::safety` refuses `MissingProof` unconditionally (`failover_lifecycle.rs`, line 448), as `Settler` does. `Settler`'s own refusal keeps a legacy T unsealable if that adapter ever gains a proof. |
+  | E2-M16 | R-M1: `settle_landed` mints from the stage it reads (`landed`), without settling | killed: `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M17 | `settle_landed` skips `authority.names`, so it settles over an authority it never checked is the target's | killed: `dd009_e2_a_settlement_refuses_what_it_cannot_prove` (another prefix) |
+  | E2-M18 | a `Lost` T is answered `NotDispatched` | killed: `dd009_e2_only_an_exact_landed_t_settles` |
+  | E2-M19 | an `Overtaken` T is read as sealed | killed: the same test |
+  | E2-M21 | the guard's `held_by` ignores the holder's identity | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, and three existing guard tests (`dd009_the_holder_transfers_while_every_other_path_is_refused`, `dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer`, `only_the_holder_at_its_current_fence_may_transfer_while_it_holds`) |
+
+### Validation of the push of `9b075959`
+
+At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktree (`validate-push.ps1`):
+
+- CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e2-nextest.txt`): 6044 tests run, 6044 passed (14 slow), 29 skipped.
+- Full lib (`cargo test --locked --features server --lib`; `e2-fulllib.txt`): 3355 passed, 0 failed, 10 ignored.
+- `guard.rs` changed, so `cargo test --locked --features server --test server_guard_differential` ran: 23 passed (`e2-guard.txt`).
+- Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e2-clippy.txt`). `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py` (6 tests), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e2-checks.txt`).
+
+### Slice E4: the transfer route (`5c2e2672`)
+
+- **Basis.** Ruling D10 gives S5 slice E's E4: a transfer-specific route transition, in `control_state.rs` and its inline tests only (report table, "E4: Transfer route transition"). It implements E0's published signature with one parameter its owner adds (below). Rulings D3 (admission, then K3 `Prepared`, then any reader-affecting route), D4 (the receipt's proof binds pre-publication evidence only, and `Succeeded { receipt }` carries the final E+1 route receipt) and D5 (after T, a cancellation allows only exact settling and Pending) apply.
+- **The signature, amended.** `Snapshot::transfer_route(&self, tenant, operation_id, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, route_generation: u64, proof_digest: &str) -> Result<Self, ApiError>`.
+  - `route_generation` is new. It is A, the control-state generation the route is planned to publish at. K3's plan fixes it in advance (`reader_apply::closure::Plan.route.generation`), and `finish` compares it exactly (`check_route`).
+  - Without it, `Objects::update`'s retry after a lost race would re-apply the change to the winner and publish at a generation K3 never planned. The report (3.4) says instead: "if unrelated policy CASes advance A before route commit, retain protections, abandon that plan as superseded and start a fresh coherent plan".
+  - The E0 section's published signature is amended to match.
+- **What it does.** One pure transition, applied through the control-state compare-and-swap, which still runs G9's `keep_route_epochs` and the writer-profile keep after it.
+  - **The slot.** `operation_id` holds the tenant's slot (else `lifecycle_not_reserved`), for kind `transfer`, at lifecycle generation L exactly, and the tenant's writer profile is marked (a DD-009 managed tenant). A requested cancellation refuses `operation_cancelled` (D5). Every other mismatch refuses `lifecycle_transition_unavailable`.
+  - **The plan's generation.** `route_generation` must be this snapshot's next generation, else `control_state_generation_mismatch`, an existing code that `Objects::apply` raises for the same condition. So a retried compare-and-swap publishes nothing.
+  - **The route it replaces.** `expected_route` must equal the slot's anchor, and the published route must digest to it. On the first publication the anchor is the route the reservation found (None for the bootstrap of a tenant never activated). On a later one it is the route of the transfer's own receipt.
+  - **The route.** It is dedicated, authoritative (no `authority_mode`), writer-only and the same tenant's, with a positive epoch and a 64-hex proof.
+    - A first publication over a predecessor needs an authoritative dedicated predecessor, and keeps its lineage and audience.
+    - A first publication's epoch (on either path) is above every epoch the lineage ever published, in the directory and the retained G9 floors. So a transfer route never reuses or rolls back an epoch; G9 alone allows an equal one.
+    - A later publication changes only the reader endpoint. D3 lets a writer-only change come first only if it does not affect reader selection, and a reader-affecting one comes after K3 `Prepared`. The control state cannot see K3; the driver (E5) orders the calls, and the barrier pins each call to its plan.
+  - **The receipt.** In the same generation: the operation and request digest, A, the route's digest, lineage and epoch, and `proof_digest`. A later publication replaces it, so the slot's receipt always describes the published route (`valid_slot`).
+  - **After it.** A cancel refuses `retirement_required`, and decision 28's `Transferred` release refuses a slot with a receipt or a routed tenant; both are existing behaviour.
+- **Not in E4.**
+  - No caller: production stays refusing (D9), and `#[cfg_attr(not(test), allow(dead_code))]` keeps clippy clean.
+  - The status view renders a transfer slot holding a receipt as the existing `activated` phase, with `activated`'s generic next step ("retire the tenant to undo"). E6's pending status view gives transfers their own next step, with no new phase (D4). Nothing reaches that state before E6 wires the suffix.
+  - No new error code, so no runbook or `NOT_FROM_PANEL_ROUTES` change.
+- **Tests** (`control_state.rs`, inline):
+  - `dd009_e4_a_transfer_publishes_its_route_with_its_receipt`, through the compare-and-swap:
+    - Over the activated predecessor, E=4 to 5 with a new writer and binding: the route and its exact receipt in one generation, read back. The lineage's G9 floor rises to 5.
+    - A later publication that changes only the reader, against the first receipt, replaces that receipt with one at its own generation and proof. A cancel then refuses `retirement_required`.
+    - The bootstrap: a seeded tenant marked by its transfer's reservation is routed with its first receipt.
+  - `dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold`, on the pure transition. Each row edits one argument or one field of the state, and the transition refuses with its code:
+    - the slot: another operation, each other kind, L - 1 and L + 1, a requested cancellation, an unmarked tenant;
+    - the anchor: no expected route, another digest, the new route's digest, a route moved since the reservation (whether the old or the moved digest is named);
+    - the plan: A and A + 2;
+    - the route: another tenant, shared, authority off, reader routing, another lineage, another audience, E again, below E, and three malformed proofs;
+    - a later publication: the reserved route named instead of the receipt's, another epoch, writer or binding;
+    - a shared and an authority-off predecessor (lineage and audience equal, so only the predecessor's shape refuses);
+    - the bootstrap with a retained G9 floor of 5: epochs 5 and 4, and a bootstrap that names a route. Another lineage has no floor and takes epoch 1, but not 0 or none.
+  - `dd009_e4_a_retried_route_cas_never_publishes_at_an_unplanned_generation`: an unrelated revocation wins the race, and the retry refuses `control_state_generation_mismatch` on the winner. Only the winner is published, with the route and the slot unchanged. A fresh plan at the winner's next generation publishes.
+- **Red** (`e4-red.txt`). The scaffold keeps the signature and documentation but always refuses `lifecycle_transition_unavailable` (no transfer can publish a route, as before E4). It compiles, and all three tests fail on assertions:
+  - the publication over the activated predecessor is refused;
+  - the valid call the refusal table starts from is refused;
+  - the retried compare-and-swap refuses `lifecycle_transition_unavailable` instead of `control_state_generation_mismatch`.
+
+  Green (`e4-green.txt`): `server::control_state`, 50 passed.
+- **Mutants** (`mutations-e4-a.ps1` on the branch and `mutations-e4-b.ps1` on a side worktree, each with the E4 source of `5c2e2672` over `185c102f`; selector `-- server::control_state`; each base 50 passed; `mutations-e4-a.txt`, `mutations-e4-b.txt`). All 29 killed. "Refuses" is `dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold`, "publishes" is `dd009_e4_a_transfer_publishes_its_route_with_its_receipt`, and "retried" is `dd009_e4_a_retried_route_cas_never_publishes_at_an_unplanned_generation`.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | E4-M1 | another kind's slot publishes (the kind check removed) | refuses |
+  | E4-M2 | any lifecycle generation | refuses |
+  | E4-M3 | a requested cancellation publishes | refuses |
+  | E4-M4 | an unmarked tenant publishes | refuses |
+  | E4-M5 | the expected route is not compared with the anchor | refuses |
+  | E4-M6 | the published route is not compared with the anchor | refuses |
+  | E4-M7 | K3's plan barrier removed | retried, refuses |
+  | E4-M8a | the barrier admits a later planned generation | refuses (A + 2) |
+  | E4-M8b | the barrier admits an earlier planned generation | retried, refuses (A) |
+  | E4-M9a | another tenant's route | refuses |
+  | E4-M9b | a shared-pool route | refuses |
+  | E4-M9c | an authority-off route | refuses |
+  | E4-M9d | reader routing | refuses |
+  | E4-M9e | epoch 0 (only `Some`) | refuses (the bootstrap on a lineage without floors) |
+  | E4-M9f | a malformed proof | refuses |
+  | E4-M10a | a shared-pool predecessor | refuses |
+  | E4-M10b | an authority-off predecessor | refuses |
+  | E4-M11a | another lineage over the predecessor | refuses |
+  | E4-M11b | another audience over the predecessor | refuses |
+  | E4-M12 | an epoch equal to a floor is fresh | refuses |
+  | E4-M13 | freshness removed | refuses |
+  | E4-M13b | freshness from the directory only, not the retained G9 floors | refuses (the bootstrap rows) |
+  | E4-M14 | a later publication may change anything | refuses |
+  | E4-M15 | a later publication anchored on the reserved route, not its receipt | publishes, refuses |
+  | E4-M16 | the receipt records the snapshot's generation, not the planned one | publishes |
+  | E4-M17 | the route published without its receipt | publishes, refuses |
+  | E4-M18 | the route added beside its predecessor instead of replacing it | all three |
+
+### Validation of this push (`8c6f9b9e`)
+
+- The head is E4 (`5c2e2672`), with the pool's E1 (`e881bc10`, merged as `a74c85da`) and HA `ab294867` (batch 26b, merged as `8c6f9b9e`).
+- CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e4-nextest.txt`): 6083 tests run, 6083 passed (3 slow), 29 skipped.
+- Full lib (`cargo test --locked --features server --lib`; `e4-fulllib.txt`): 3394 passed, 0 failed, 10 ignored.
+- `server_guard_differential`: 23 passed (`e4-guard.txt`). `guard.rs` is unchanged; it ran because E1 and batch 26b are new on this branch.
+- Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean, on the branch and on the side tree (`e4-clippy-main.txt`, `e4-clippy.txt`). `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`: passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e4-checks.txt`).

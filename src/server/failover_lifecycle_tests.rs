@@ -6,6 +6,8 @@ use std::{sync::Mutex, time::Duration};
 use super::super::lifecycle::{
     AuthorityAdapter, LifecycleSlots, Managed, Owned, Owner, Slot, SlotUnavailable, Suffix,
     TransferReceipt, own,
+    resume::Settler,
+    suffix::{SuffixPending, SuffixResult},
 };
 use super::*;
 use crate::server::{
@@ -697,6 +699,14 @@ fn dd009_a_retained_fence_is_refused_after_a_takeover_and_back() {
     assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
 }
 
+/// What a test suffix reports when it does not fail: pending, never a unit
+/// success (slice E0).
+fn suffix_pending() -> SuffixResult {
+    SuffixResult::Pending(SuffixPending {
+        reason: "test_suffix_pending",
+    })
+}
+
 /// DD-009 S5 G6/T8: step 6's receipt is a T receipt only. After it, and
 /// after the suffix (steps 7-10) fails and later succeeds, the slot, the
 /// guard and the lifecycle operation journal are as they were: nothing
@@ -710,10 +720,10 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
         receipts: Vec<TransferReceipt>,
     }
     impl Suffix for Flaky {
-        fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.receipts.push(receipt.clone());
             if self.failures == 0 {
-                return Ok(());
+                return Ok(suffix_pending());
             }
             self.failures -= 1;
             Err(Error::Indeterminate)
@@ -743,7 +753,11 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
             failures: 2,
             receipts: Vec::new(),
         };
-        for want in [Err(Error::Indeterminate), Err(Error::Indeterminate), Ok(())] {
+        for want in [
+            Err(Error::Indeterminate),
+            Err(Error::Indeterminate),
+            Ok(suffix_pending()),
+        ] {
             assert_eq!(
                 lab.driver(&owned).after_transfer(lab.id(), &mut suffix),
                 want,
@@ -779,9 +793,9 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
 fn dd009_a_requested_cancellation_still_settles_a_landed_transfer() {
     struct Counted(usize);
     impl Suffix for Counted {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.0 += 1;
-            Ok(())
+            Ok(suffix_pending())
         }
     }
     let lab = Lab::new();
@@ -1264,7 +1278,7 @@ fn dd009_control_slots_refuse_every_doubt_as_unavailable() {
 fn dd009_a_holder_owns_and_transfers_only_the_target_it_bound() {
     struct Never;
     impl Suffix for Never {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             panic!("the suffix ran under a cancellation request");
         }
     }
@@ -2029,9 +2043,9 @@ fn transferred_lab() -> (Lab, Owned, Status) {
 fn dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody() {
     struct Counted(usize);
     impl Suffix for Counted {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.0 += 1;
-            Ok(())
+            Ok(suffix_pending())
         }
     }
     let (lab, owned, done) = transferred_lab();
@@ -2198,4 +2212,237 @@ fn dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are() {
     );
     assert_eq!(authority(&lab), unchanged, "T landed");
     assert_eq!(lab.world.status(), pending, "the dispatch was journaled");
+}
+
+impl Lab {
+    /// A resumer's settlement adapter over the production adapter, the
+    /// slot port and the target's guard, for `LIFECYCLE` on the fixture
+    /// target.
+    fn settler(&self) -> Settler<Slots> {
+        Settler::new(
+            self.authority_adapter(),
+            self.slots.clone(),
+            self.guards(),
+            TENANT,
+            LIFECYCLE,
+            self.target(),
+        )
+    }
+
+    /// A resumer's settlement of the operation's dispatched T.
+    fn settle(&self) -> Result<TransferHistory, Error> {
+        Driver::recording(&self.world.journal, self.settler()).settle(self.id(), LIFECYCLE)
+    }
+}
+
+/// A managed target's T landed but the write sealing it was refused, so its
+/// phase two stays `Reconciling` and only `OWNER`, the attempt that sent T,
+/// holds the operation's fence. Returns the lab, that attempt's ownership
+/// and the authority as T left it (E+1).
+fn landed_unsealed() -> (Lab, Owned, Observed) {
+    let lab = Lab::new();
+    lab.mark();
+    let owned = lab.own(OWNER, None).unwrap();
+    let pending = drive(&lab, &mut lab.production(&owned), Step::Dispatch);
+    lab.world
+        .memory
+        .fault(Op::Put, "failover-operations/", Fault::Refuse, 1, 1);
+    assert_eq!(
+        lab.production(&owned)
+            .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+            .map(drop),
+        Err(Error::Journal(OperationError::Unavailable))
+    );
+    let landed = authority(&lab);
+    assert_eq!(landed.record.epoch, lab.world.initial.epoch + 1, "T landed");
+    assert_eq!(lab.world.status().phase, OperationPhase::Reconciling);
+    (lab, owned, landed)
+}
+
+/// DD-009 decision 23(e), slice E (E2): a resumer, an attempt that never
+/// owned the operation, seals a T that landed (`settle` over the
+/// settlement adapter) only with custody: the tenant's slot held by
+/// exactly this operation on exactly this target, and the guard `Held` by
+/// it. Each row breaks one of them, and the settlement refuses with
+/// nothing written: the phase two stays `Reconciling`. A requested
+/// cancellation does not stop it (FR-006). The settlement claims nothing
+/// (the operation journal is unchanged), writes no authority and hands
+/// nothing over; the owner then reads the receipt it sealed, and a second
+/// settlement writes nothing.
+#[test]
+fn dd009_e2_a_resumer_seals_a_landed_t_only_with_custody() {
+    type Edit = fn(&Lab);
+    let guard = format!("{PREFIX}lifecycle-guard.json");
+    let rows: [(&str, Edit, &str); 8] = [
+        (
+            "slot unreadable",
+            |lab| lab.slots.set(Err(SlotUnavailable)),
+            "lifecycle_slot_unavailable",
+        ),
+        (
+            "slot not held",
+            |lab| lab.slots.set(Ok(None)),
+            "lifecycle_slot_not_held",
+        ),
+        (
+            "slot held by another operation",
+            |lab| lab.slots.edit(|slot| slot.operation_id = OTHER.into()),
+            "lifecycle_slot_foreign",
+        ),
+        (
+            "slot bound to another generation",
+            |lab| {
+                lab.slots
+                    .edit_target(|target| target.lifecycle_generation = 8u64.into())
+            },
+            "lifecycle_target_mismatch",
+        ),
+        (
+            "guard absent",
+            |lab| {
+                lab.world
+                    .memory
+                    .remove(&format!("{PREFIX}lifecycle-guard.json"))
+            },
+            "lifecycle_guard_not_held",
+        ),
+        (
+            "guard released",
+            |lab| {
+                lab.guards().release(TENANT, LIFECYCLE).unwrap();
+            },
+            "operation_terminal",
+        ),
+        (
+            "guard held by another operation",
+            |lab| {
+                edit_json(
+                    &lab.world.memory,
+                    &format!("{PREFIX}lifecycle-guard.json"),
+                    |guard| guard["operation_id"] = OTHER.into(),
+                )
+            },
+            "lifecycle_guard_held",
+        ),
+        (
+            "guard write-enabled",
+            |lab| {
+                lab.guards().enable_writes(TENANT, LIFECYCLE).unwrap();
+            },
+            "lifecycle_transfer_write_enabled",
+        ),
+    ];
+    for (name, edit, code) in rows {
+        let (lab, _, landed) = landed_unsealed();
+        edit(&lab);
+        let before = objects(&lab.world);
+        assert_eq!(lab.settle(), Err(Error::Lifecycle(code)), "{name}");
+        assert_eq!(
+            objects(&lab.world),
+            before,
+            "{name}: a refused settlement wrote"
+        );
+        assert_eq!(
+            lab.world.status().phase,
+            OperationPhase::Reconciling,
+            "{name}"
+        );
+        assert_eq!(authority(&lab), landed, "{name}");
+    }
+
+    let (lab, owned, landed) = landed_unsealed();
+    lab.slots.edit(|slot| slot.cancellation_requested = true);
+    let journal = lab.operations().journal(LIFECYCLE).unwrap();
+    let held = lab.world.memory.raw(&guard);
+    assert_eq!(lab.settle(), Ok(TransferHistory::Landed));
+    let status = lab.world.status();
+    assert_eq!(status.phase, OperationPhase::TransferPrepared);
+    assert_eq!(
+        status.terminal,
+        Some(TerminalOutcome::TransferPrepared {
+            record: Box::new((&landed.record).into()),
+            etag: landed.etag.clone(),
+        })
+    );
+    assert_eq!(
+        authority(&lab),
+        landed,
+        "the settlement wrote the authority"
+    );
+    assert_eq!(
+        lab.operations().journal(LIFECYCLE).unwrap(),
+        journal,
+        "the settlement claimed the operation"
+    );
+    assert_eq!(lab.world.memory.raw(&guard), held, "the guard moved");
+    let receipt = lab.production(&owned).transferred(lab.id()).unwrap();
+    assert_eq!(receipt.record(), &landed.record);
+    assert_eq!(receipt.etag(), landed.etag);
+    let before = objects(&lab.world);
+    assert_eq!(lab.settle(), Ok(TransferHistory::Landed));
+    assert_eq!(objects(&lab.world), before, "a second settlement wrote");
+}
+
+/// DD-009 decision 23(e), slice E (E2): the settlement adapter reads the
+/// target's authority and checks custody for a seal, and nothing else. It
+/// reserves nothing, has no legacy step-4 proof, refuses custody for new
+/// work (`settling` false), checks no owner, and never retires a version
+/// or transfers: none of these calls writes the authority. A target other
+/// than its own is refused before any read. A legacy T (here reached over
+/// the recording fixture's legacy proofs) is therefore never sealed: the
+/// settlement refuses `MissingProof` and writes nothing.
+#[test]
+fn dd009_e2_the_settlement_adapter_never_acts_and_never_seals_a_legacy_t() {
+    let (lab, _, landed) = landed_unsealed();
+    let target = lab.target();
+    let execution = retained_execution(&lab.world);
+    let reservation = execution.reservation.clone();
+    let expected = execution.expected.clone().unwrap();
+    let candidate = execution.candidate.clone().unwrap();
+    let mut settler = lab.settler();
+    assert_eq!(
+        settler.reservation(&lab.world.accepted.intent, LIFECYCLE),
+        Err(Error::Ownership)
+    );
+    assert!(matches!(
+        settler.safety(&reservation),
+        Err(Error::MissingProof)
+    ));
+    assert_eq!(settler.check_guard(&target, false), Err(Error::Ownership));
+    assert_eq!(
+        settler.check_owner(&reservation, true),
+        Err(Error::Ownership)
+    );
+    assert_eq!(settler.retire_authority(&target), Err(Error::Ownership));
+    assert_eq!(
+        settler.compare_exchange(&target, &expected, &candidate),
+        Err(Error::Ownership)
+    );
+    let mut other = target.clone();
+    other.authority_prefix = "other/".into();
+    assert_eq!(settler.check_guard(&other, true), Err(Error::Binding));
+    assert_eq!(settler.authority(&other), Err(Error::Binding));
+    assert_eq!(settler.check_guard(&target, true), Ok(()));
+    assert_eq!(settler.authority(&target), Ok(landed.clone().into()));
+    assert_eq!(authority(&lab), landed, "the adapter wrote the authority");
+
+    let lab = Lab::new();
+    let owned = lab.own(OWNER, None).unwrap();
+    let pending = lab.before(&owned, Step::Dispatch);
+    lab.world
+        .memory
+        .fault(Op::Put, "failover-operations/", Fault::Refuse, 1, 1);
+    lab.driver(&owned)
+        .dispatch(lab.id(), LIFECYCLE, pending.operation_generation.0)
+        .unwrap_err();
+    assert_eq!(lab.world.status().phase, OperationPhase::Reconciling);
+    assert_eq!(authority(&lab).record, candidate_of(&lab), "T landed");
+    let before = objects(&lab.world);
+    assert_eq!(lab.settle(), Err(Error::MissingProof));
+    assert_eq!(objects(&lab.world), before, "a legacy T was sealed");
+}
+
+/// The lab operation's T candidate, as its phase two retains it.
+fn candidate_of(lab: &Lab) -> Record {
+    retained_execution(&lab.world).candidate.unwrap()
 }
