@@ -33,6 +33,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 /// Where failed cases copy their evidence for the CI artifact.
@@ -562,6 +563,31 @@ fn private_dir(path: &Path) -> HarnessResult<()> {
     })
 }
 
+/// A failed operator command as `Kind::Refused`, with the code its error
+/// line names, if any.
+fn operator_failure(label: &str, tool: &WriterProcess, status: &ExitStatus) -> HarnessError {
+    let error = tool
+        .refusal()
+        .map(|refusal| refusal.error)
+        .unwrap_or_else(|| "it printed no error line".into());
+    let mut failure = HarnessError::new(
+        Kind::Refused,
+        format!(
+            "operator {label} failed ({}): {}",
+            exit_text(status),
+            frames::clip(&error)
+        ),
+    )
+    .with_pid(tool.pid());
+    if let Some((code, _)) = error
+        .split_once(": ")
+        .filter(|(code, _)| frames::valid_code(code))
+    {
+        failure = failure.with_code(code);
+    }
+    failure
+}
+
 /// The root's private subdirectories and the emulator key file.
 fn prepare(root: &Path, emulator: &Emulator) -> HarnessResult<PathBuf> {
     for dir in ["logs", "control", "secrets"] {
@@ -833,26 +859,7 @@ impl Fixture {
         let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
         let (status, stdout) = tool.wait_tool(self.deadline)?;
         if !status.success() {
-            let error = tool
-                .refusal()
-                .map(|refusal| refusal.error)
-                .unwrap_or_else(|| "it printed no error line".into());
-            let mut failure = HarnessError::new(
-                Kind::Refused,
-                format!(
-                    "operator {label} failed ({}): {}",
-                    exit_text(&status),
-                    frames::clip(&error)
-                ),
-            )
-            .with_pid(tool.pid());
-            if let Some((code, _)) = error
-                .split_once(": ")
-                .filter(|(code, _)| frames::valid_code(code))
-            {
-                failure = failure.with_code(code);
-            }
-            return Err(failure);
+            return Err(operator_failure(label, &tool, &status));
         }
         serde_json::from_str(&stdout).map_err(|error| {
             HarnessError::new(
@@ -861,6 +868,17 @@ impl Fixture {
             )
             .with_pid(tool.pid())
         })
+    }
+
+    /// [`Self::operator`], returning the exact bytes the command printed on
+    /// stdout, for a caller that hashes them.
+    pub fn operator_bytes(&mut self, label: &str, args: &[OsString]) -> HarnessResult<Vec<u8>> {
+        let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
+        let (status, stdout) = tool.wait_tool_bytes(self.deadline)?;
+        if !status.success() {
+            return Err(operator_failure(label, &tool, &status));
+        }
+        Ok(stdout)
     }
 
     /// Success: stops every child, removes secret files and the owned

@@ -31,6 +31,7 @@ use ha_disposable_writer::blob::{
 };
 use ha_disposable_writer::bootstrap::{self, AuthorityView, Phase, SeedReceipt, Transfer};
 use ha_disposable_writer::capability::{Capability, RunId};
+use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{self, BarrierPoint, BarrierScope, Control};
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
@@ -54,6 +55,7 @@ use ha_disposable_writer::refusals::{
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
@@ -69,13 +71,16 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 57] = [
+const EXPECTED_TESTS: [&str; 61] = [
     "announced_attempt_parses_into_an_exact_site",
     "barrier_arming_checks_scope_and_order_before_sending",
     "bootstrap_checks_refuse_any_single_field_mismatch",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
+    "capacity_documents_hold_the_servers_rules_and_the_31b_bounds",
+    "capacity_probe_measurements_parse_strictly",
+    "capacity_probe_must_agree_with_the_harness_own_observations",
     "cleanup_never_lists_or_deletes_unrelated_containers",
     "container_create_expects_201_and_cleanup_expects_202_or_404",
     "container_roster_is_persisted_before_the_second_create",
@@ -104,6 +109,7 @@ const EXPECTED_TESTS: [&str; 57] = [
     "image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links",
     "listening_frames_parse_and_validate_a_loopback_port",
     "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
+    "operator_stdout_bytes_are_kept_exactly_as_printed",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
@@ -2656,6 +2662,246 @@ s7_test! {
     }
 }
 
+// The writer-image capacity file (decision 24(d)): generated from the
+// binary's own probe, and checked before it is written.
+
+/// A line of `writer-image-probe`'s output, as a value.
+fn probe_value(measured: &str, available_bytes: u64) -> Value {
+    json!({
+        "schema": capacity::MEASUREMENT_SCHEMA,
+        "platform": {"os": "testos", "architecture": "testarch", "filesystem": "0xabc", "binary_sha256": "b".repeat(64)},
+        "volume": {"measured": measured, "total_bytes": 1u64 << 42, "available_bytes": available_bytes, "total_inodes": 1_000_000, "available_inodes": 999_000},
+    })
+}
+
+/// The exact bytes the probe prints for `value`: compact JSON and a newline.
+fn probe_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// The test's own SHA-256, independent of the support layer's.
+fn sha256_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+s7_test! {
+    fn capacity_probe_measurements_parse_strictly() {
+        let good = probe_bytes(&probe_value("root", 1 << 40));
+        let parsed = capacity::Measurement::parse(&good).unwrap();
+        let platform = capacity::Platform { os: "testos".into(), architecture: "testarch".into(), filesystem: "0xabc".into(), binary_sha256: "b".repeat(64) };
+        let volume = capacity::VolumeMeasurement { measured: capacity::Measured::Root, total_bytes: 1 << 42, available_bytes: 1 << 40, total_inodes: 1_000_000, available_inodes: 999_000 };
+        assert_eq!(parsed, capacity::Measurement { platform, volume, sha256: sha256_of(&good) });
+        assert_ne!(parsed.sha256, sha256_of(&good[..good.len() - 1]), "the digest covers the newline");
+        let parent = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 0))).unwrap();
+        assert_eq!((parent.volume.measured, parent.volume.available_bytes), (capacity::Measured::Parent, 0));
+
+        let text = String::from_utf8(good.clone()).unwrap();
+        let mut refused: Vec<(&str, Vec<u8>)> = vec![
+            ("no newline", good[..good.len() - 1].to_vec()),
+            ("CRLF", text.replace('\n', "\r\n").into_bytes()),
+            ("two lines", good.repeat(2)),
+            ("a blank line first", format!("\n{text}").into_bytes()),
+            ("only a newline", b"\n".to_vec()),
+            ("non-ASCII", text.replace("testos", "t\u{e9}stos").into_bytes()),
+            ("a tab between tokens", text.replacen(',', ",\t", 1).into_bytes()),
+            ("not JSON", b"{\"schema\": \n".to_vec()),
+            ("an array", b"[]\n".to_vec()),
+        ];
+        let edits: Vec<(&str, fn(&mut Value))> = vec![
+            ("an unknown top-level field", |v| v["extra"] = json!(1)),
+            ("no volume", |v| { v.as_object_mut().unwrap().remove("volume"); }),
+            ("another schema", |v| v["schema"] = json!("vlite.writer-image-measurement/2")),
+            ("a platform that is not an object", |v| v["platform"] = json!("linux")),
+            ("an unknown platform field", |v| v["platform"]["kernel"] = json!("6.6")),
+            ("no filesystem", |v| { v["platform"].as_object_mut().unwrap().remove("filesystem"); }),
+            ("an empty OS", |v| v["platform"]["os"] = json!("")),
+            ("an OS with a space", |v| v["platform"]["os"] = json!("test os")),
+            ("a numeric architecture", |v| v["platform"]["architecture"] = json!(64)),
+            ("an uppercase digest", |v| v["platform"]["binary_sha256"] = json!("B".repeat(64))),
+            ("a short digest", |v| v["platform"]["binary_sha256"] = json!("b".repeat(63))),
+            ("an unknown volume field", |v| v["volume"]["free"] = json!(1)),
+            ("no available inodes", |v| { v["volume"].as_object_mut().unwrap().remove("available_inodes"); }),
+            ("measured both", |v| v["volume"]["measured"] = json!("both")),
+            ("a negative count", |v| v["volume"]["total_bytes"] = json!(-1)),
+            ("a fractional count", |v| v["volume"]["available_bytes"] = json!(1.5)),
+            ("a string count", |v| v["volume"]["total_inodes"] = json!("1000000")),
+            ("more bytes available than total", |v| v["volume"]["available_bytes"] = json!((1u64 << 42) + 1)),
+            ("more inodes available than total", |v| v["volume"]["available_inodes"] = json!(1_000_001)),
+            ("no bytes", |v| { v["volume"]["total_bytes"] = json!(0); v["volume"]["available_bytes"] = json!(0); }),
+            ("no inodes", |v| { v["volume"]["total_inodes"] = json!(0); v["volume"]["available_inodes"] = json!(0); }),
+        ];
+        for (case, edit) in edits {
+            let mut value = probe_value("root", 1 << 40);
+            edit(&mut value);
+            refused.push((case, probe_bytes(&value)));
+        }
+        for (case, bytes) in refused {
+            let error = capacity::Measurement::parse(&bytes).expect_err(case);
+            assert_eq!(error.kind(), Kind::Protocol, "{case}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    fn capacity_documents_hold_the_servers_rules_and_the_31b_bounds() {
+        use capacity::{CapacityOptions, Envelope, KIB, MIB, Scenario};
+        for (records, bound) in [(0, 0), (1, 64 * KIB + 16 * MIB), (16, MIB + 16 * MIB), (17, 17 * 64 * KIB + 2 * 16 * MIB), (4096, 256 * MIB + 256 * 16 * MIB)] {
+            assert_eq!(capacity::journal_bound(records), Some(bound), "J for n={records}");
+        }
+        assert_eq!(capacity::journal_bound(u64::MAX), None);
+
+        let measurement = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 1 << 40))).unwrap();
+        let options = CapacityOptions::default();
+        let envelope = options.envelope;
+        let document = capacity::document(&measurement, &options).unwrap();
+        let keys = |value: &Value| {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&document), ["budget_bytes", "free_reserve_bytes", "measurement_profile_id", "measurement_sha256", "overhead_bytes", "platform", "restore_envelope", "schema", "writer_profile"]);
+        assert_eq!(document["schema"], "vlite.writer-image-capacity/1");
+        assert_eq!(document["writer_profile"], "disposable-v1");
+        assert_eq!(document["measurement_profile_id"], "s7-harness-fixture-v1");
+        assert_eq!(document["measurement_sha256"], json!(measurement.sha256));
+        assert_eq!(document["platform"], json!({"os": "testos", "architecture": "testarch", "filesystem": "0xabc", "binary_sha256": "b".repeat(64)}), "the probe's platform, value for value");
+        let numbers = [&document["budget_bytes"], &document["overhead_bytes"], &document["free_reserve_bytes"]].map(Value::as_u64);
+        assert_eq!(numbers, [Some(options.budget_bytes), Some(options.overhead_bytes), Some(options.free_reserve_bytes)]);
+        assert_eq!(document["restore_envelope"], json!({
+            "max_database_bytes": envelope.max_database_bytes,
+            "max_bundle_bytes": envelope.max_bundle_bytes,
+            "max_replay_segment_bytes": envelope.max_replay_segment_bytes,
+            "max_restored_bytes": envelope.max_restored_bytes,
+            "additional_peak_bytes": envelope.additional_peak_bytes,
+            "additional_peak_inodes": envelope.additional_peak_inodes,
+        }));
+        let bytes = capacity::encode(&document).unwrap();
+        assert!(bytes.len() <= 16 * 1024 && bytes.ends_with(b"}\n"), "{}", bytes.len());
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), document);
+        let oversized = capacity::encode(&json!({"padding": "x".repeat(16 * 1024)})).unwrap_err();
+        assert!(oversized.message().contains("above the server's 16384"), "{oversized}");
+
+        let refuse = |options: &CapacityOptions, measurement: &capacity::Measurement, why: &str| {
+            let error = capacity::document(measurement, options).expect_err(why);
+            assert_eq!(error.kind(), Kind::Fixture, "{why}: {error}");
+            assert!(error.message().contains(why), "{why}: {error}");
+        };
+        // Decision 31(b): C >= U0 + E + (S+1)L + H + J, with equality admitted,
+        // and every term counted.
+        let scenario = options.scenario;
+        let least = capacity::least_budget(&options).unwrap();
+        let sum = envelope.max_restored_bytes + envelope.additional_peak_bytes + (scenario.snapshots + 1) * scenario.largest_spool_bytes + options.overhead_bytes + capacity::journal_bound(scenario.journal_records).unwrap();
+        assert_eq!(least, sum);
+        assert!(least <= options.budget_bytes, "the defaults hold their own bound: {least}");
+        let exact = CapacityOptions { budget_bytes: least, ..options };
+        capacity::document(&measurement, &exact).unwrap();
+        let bound = "decision 31(b)'s bound";
+        refuse(&CapacityOptions { budget_bytes: least - 1, ..options }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { snapshots: scenario.snapshots + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { largest_spool_bytes: scenario.largest_spool_bytes + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { journal_records: scenario.journal_records + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { overhead_bytes: options.overhead_bytes + 1, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { envelope: Envelope { max_restored_bytes: envelope.max_restored_bytes + 1, ..envelope }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { envelope: Envelope { additional_peak_bytes: envelope.additional_peak_bytes + 1, ..envelope }, ..exact }, &measurement, bound);
+        // The measured volume holds C and the free reserve, with equality admitted.
+        let mut tight = measurement.clone();
+        tight.volume.available_bytes = options.budget_bytes + options.free_reserve_bytes;
+        capacity::document(&tight, &options).unwrap();
+        tight.volume.available_bytes -= 1;
+        refuse(&options, &tight, "below the budget and free reserve");
+        // The permit's peak covers a restore at the envelope's three maxima
+        // (`RestorePlan::needed`), with equality admitted: the defaults sit on it.
+        let need = 2 * (envelope.max_database_bytes + envelope.max_replay_segment_bytes) + envelope.max_bundle_bytes + 64 * MIB;
+        assert_eq!(capacity::envelope_need(&envelope), Some(need));
+        assert_eq!(envelope.additional_peak_bytes, need);
+        let peak = "a restore at the envelope's maxima needs";
+        refuse(&CapacityOptions { envelope: Envelope { max_database_bytes: envelope.max_database_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        refuse(&CapacityOptions { envelope: Envelope { max_bundle_bytes: envelope.max_bundle_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        refuse(&CapacityOptions { envelope: Envelope { max_replay_segment_bytes: envelope.max_replay_segment_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        // The server's own rules, and the least overhead.
+        refuse(&CapacityOptions { budget_bytes: 0, ..options }, &measurement, "the budget is zero");
+        refuse(&CapacityOptions { envelope: Envelope { additional_peak_inodes: 0, ..envelope }, ..options }, &measurement, "reserves no inode");
+        refuse(&CapacityOptions { envelope: Envelope { max_restored_bytes: envelope.max_database_bytes - 1, ..envelope }, ..options }, &measurement, "smaller than the largest database");
+        capacity::document(&measurement, &CapacityOptions { overhead_bytes: 2 * MIB, ..options }).unwrap();
+        refuse(&CapacityOptions { overhead_bytes: 2 * MIB - 1, ..options }, &measurement, "below 2097152");
+        let mut upper = measurement.clone();
+        upper.platform.binary_sha256 = "B".repeat(64);
+        refuse(&options, &upper, "64 lowercase hex");
+        let mut short = measurement.clone();
+        short.sha256.pop();
+        refuse(&options, &short, "64 lowercase hex");
+        // Overflow is refused, never wrapped.
+        refuse(&CapacityOptions { scenario: Scenario { snapshots: u64::MAX, ..scenario }, ..options }, &measurement, "bound overflows");
+        refuse(&CapacityOptions { scenario: Scenario { journal_records: u64::MAX / 2, ..scenario }, ..options }, &measurement, "bound overflows");
+        refuse(&CapacityOptions { free_reserve_bytes: u64::MAX, ..options }, &measurement, "the budget and free reserve overflow");
+        refuse(&CapacityOptions { envelope: Envelope { max_database_bytes: u64::MAX, max_restored_bytes: u64::MAX, ..envelope }, ..options }, &measurement, "need overflows");
+    }
+}
+
+s7_test! {
+    fn capacity_probe_must_agree_with_the_harness_own_observations() {
+        let program = WriterSpec::program();
+        let bytes = std::fs::read(program).unwrap();
+        assert!(bytes.len() > 64 * 1024, "the server binary spans many read chunks");
+        assert_eq!(capacity::binary_sha256(program).unwrap(), sha256_of(&bytes));
+        assert_eq!(capacity::filesystem_name(Path::new("/proc")).unwrap(), "0x9fa0", "procfs has no name of its own");
+        assert_eq!(capacity::filesystem_name(Path::new("/dev/shm")).unwrap(), "tmpfs");
+        let absent = std::env::temp_dir().join(format!("dd009-s7-absent-{}", ContainerPair::fresh().unwrap().id()));
+        assert!(!absent.exists());
+        assert_eq!(capacity::filesystem_name(&absent).unwrap_err().kind(), Kind::Fixture);
+        let nul = Path::new(OsStr::from_bytes(b"/tmp/a\0b"));
+        assert!(capacity::filesystem_name(nul).unwrap_err().message().contains("NUL"));
+        assert_eq!(capacity::binary_sha256(&absent).unwrap_err().kind(), Kind::Fixture);
+        // The probe must agree with them, value for value, and have measured
+        // the directory it should have.
+        let measurement = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 1))).unwrap();
+        let platform = measurement.platform.clone();
+        capacity::check_probe(&measurement, capacity::Measured::Parent, &platform).unwrap();
+        let wrong = capacity::check_probe(&measurement, capacity::Measured::Root, &platform).unwrap_err();
+        assert!(wrong.message().contains("measured the Parent, not the Root"), "{wrong}");
+        let drifts: [(&str, fn(&mut capacity::Platform)); 4] = [
+            ("os", |p| p.os = "linux".into()),
+            ("architecture", |p| p.architecture = "x86_64".into()),
+            ("filesystem", |p| p.filesystem = "ext4".into()),
+            ("binary_sha256", |p| p.binary_sha256 = "c".repeat(64)),
+        ];
+        for (field, drift) in drifts {
+            let mut observed = platform.clone();
+            drift(&mut observed);
+            let error = capacity::check_probe(&measurement, capacity::Measured::Parent, &observed).unwrap_err();
+            assert_eq!(error.kind(), Kind::Fixture, "{field}: {error}");
+            assert!(error.message().contains("is not the harness's own observation"), "{field}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    fn operator_stdout_bytes_are_kept_exactly_as_printed() {
+        run_case("tool-bytes", |fixture| {
+            // A CR before the newline, a byte that is not UTF-8, a tab, and no
+            // final newline: printf's escapes, so the argument itself is ASCII.
+            let spec = WriterSpec::self_test_tool("/usr/bin/printf", [r#"{"a":1}\r\n\377\tz"#]);
+            let tool = fixture.spawn_writer("bytes", spec)?;
+            let (status, bytes) = tool.wait_tool_bytes(soon(30))?;
+            assert!(status.success(), "{status:?}");
+            assert_eq!(bytes, b"{\"a\":1}\r\n\xff\tz");
+            // The frames' text is sanitized: the CR dropped, the byte replaced,
+            // and a newline added after the unterminated line.
+            let (_, text) = tool.wait_tool(soon(30))?;
+            assert_eq!(text, "{\"a\":1}\n\u{fffd}\tz\n");
+            let plain = fixture.spawn_writer("plain", WriterSpec::self_test_program("/usr/bin/printf", ["x"]))?;
+            let error = plain.wait_tool_bytes(soon(30)).unwrap_err();
+            assert!(error.message().contains("was not spawned as an operator command"), "{error}");
+            Ok(())
+        });
+    }
+}
+
 // The rows' bootstrap and observations: a seed publication taken to R(E)
 // through the binary's own verbs, and the server's structured log events.
 
@@ -3263,6 +3509,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 57);
+        assert_eq!(EXPECTED_TESTS.len(), 61);
     }
 }
