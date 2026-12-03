@@ -26,12 +26,31 @@
 //!   trusted CR-S4-1 producer, measured capacity and S7 process evidence
 //!   exist, so a transfer with a head keeps its slot held.
 
+/// E7 packet A: S3's admission adapter is E5's admission port.
+#[cfg(test)]
+#[path = "failover_suffix/admission_adapter_tests.rs"]
+mod admission_adapter_tests;
+/// E7 packet K: the closure replay port.
+#[path = "failover_suffix/closure_adapter.rs"]
+mod closure_adapter;
 /// E1: the suffix's strict, versioned contract.
 #[path = "failover_suffix/contract.rs"]
 pub(in crate::server) mod contract;
 /// E5: the ordered driver over the suffix's ports.
 #[path = "failover_suffix/driver.rs"]
 pub(in crate::server) mod driver;
+/// E7 lane I: the production composition of the suffix's ports and run.
+#[path = "failover_suffix/production.rs"]
+pub(in crate::server) mod production;
+/// E7 packet G: D9's typed qualification.
+#[path = "failover_suffix/qualification.rs"]
+pub(in crate::server) mod qualification;
+/// E7 packet R: the route and handoff ports.
+#[path = "failover_suffix/route_adapter.rs"]
+mod route_adapter;
+/// E7 packet S: the startup port.
+#[path = "failover_suffix/startup_adapter.rs"]
+mod startup_adapter;
 
 /// Where a transfer's suffix stands after a run.
 #[derive(Debug, PartialEq, Eq)]

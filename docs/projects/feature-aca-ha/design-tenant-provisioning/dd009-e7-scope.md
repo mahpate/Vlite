@@ -1,0 +1,311 @@
+# DD-009 E7: lane scope and frozen interfaces (item 0)
+
+Decision 34 adopts the E7 design (pool `d63743b7`, report `81399d40:reports/d63743b70af54e6fb28b90532fc22137/ed5b4164893249a5ac585eac5cddc88c.md`, "the design" below):
+- packets R, S, A, B, K, V, G and I;
+- the exclusive ownership of its section 4.1;
+- the sequence of its section 7;
+- the ACA-first minimum (6.1) and its non-results (6.2);
+- D9 as a typed qualification (section 5), with the coordinator's rulings 5 and 6 below.
+
+Decision 35 (the C4 predicate and evidence contract) amends 34(d) and finalizes the D9 wire. Its source is pool `879c99a7`'s merged report, `0194c335:reports/879c99a72a8344ca92d0c1997174c889/915b18e2a2624108a82b6514ef7fabf2.md` ("report 879c99a7" below). Section 4 gives what it changes here.
+
+Item 0 is lane I's preceding registration patch: the commit that adds this file on `mahpate-ha-s5-prefix`. Every lane starts from it.
+
+**What item 0 changes.** It declares every new module of section 4.1 with narrow visibility. Each declared module is a compiling scaffold:
+- every port method returns `Refused`, `Pending`, `Unavailable`, `Unknown` or `Unsupported`, never success;
+- every frozen cross-lane signature exists as a refusing stub in its owner's file.
+
+**What item 0 does not change.** There is no behavior change.
+- Production still injects `transfer::Unqualified`: `transfer.rs`, `admin.rs`, `worker.rs` and `suffix_seal.rs` are untouched.
+- Nothing outside tests constructs an adapter.
+- No S2, S3 or WP-B1 file is edited.
+
+**Base.** The S5 prefix at `07a6e04e` (E5 F1, the composition test and the epoch check), merged with landed HA `58f63004` (batch 34). Batch 34 carries:
+- batch 33;
+- S3's `6c8d898b`, whose `writer_fence::admission_record::Adapter` is packet A's port;
+- the S8 guard's re-derivation for `work`'s suffix-runner argument.
+
+## 1. Rules for every lane
+
+1. **Exclusive scope.** A lane edits only its files and hunks in section 2.
+   - Any other change is a change request to the file's owner. For the facade, provisioning, transfer, admin and seal files, that owner is I.
+   - A lane's test children are declared from its own file; item 0 already declares each one.
+2. **Frozen signatures** (section 3) are the cross-lane contract.
+   - The owning lane implements the body.
+   - Changing a signature needs a change request to I. I updates the call sites and this file; no lane changes one unilaterally.
+   - A scaffold's `unwired()` constructor is the owning lane's to replace with the constructor its tests need.
+3. **No production construction before G qualifies (D9).**
+   - Only lane I's `production.rs` and `suffix_context.rs` build production adapters, and only from a `VerifiedSuffixQualification`.
+   - No flag, environment variable, configuration, default or fixture constructor creates or waives qualification.
+4. **Red-first.**
+   - Write a compiling test of the unsafe behavior, and record its behavioral red. A compile error is not red.
+   - Implement, then run the targeted green.
+   - Run each mutant the design names for the packet, each killed by a behavioral assertion: R1-R8, S1-S5, A1-A4, B1-B10, K1-K10, V1-V12, G1-G4, I1-I7.
+   - Record the exact patch text, the failing-test lists and the selectors.
+5. **Resource fencing (D2).** Each acting effect is fenced at its own resource's compare-and-swap. A journal ownership read alone fences nothing.
+   - The interleaving tests hook a real backend after the final owner check and before the store commit (design section 7, step 2).
+   - A fake that reruns a memory owner check is not D2 evidence.
+6. **The E7 entry requirements bind every adapter** (`dd009-s5-prefix.md`, "Slice E0"):
+   - per-grant single-flight, enforced;
+   - the E5 driver review's obligations 1-5;
+   - a resumer journals T read-first.
+7. **Gates before a lane's result is reviewed:**
+   - `cargo fmt --check`;
+   - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`;
+   - `cargo test --locked --features server --lib --no-fail-fast`;
+   - `--test server_guard_differential`, if guard behavior changes;
+   - before any change to `tenant_provisioning/{admin,worker,archive_target,transfer}.rs` or `worker/readers.rs`, `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`. If it fails, tell the CI child (the S8 owner) which premise moved; never edit the guard.
+8. **Selectors.** The facade's children run under `server::failover::operations::phase_two::lifecycle::suffix`, not `server::failover_suffix` (which matches nothing). The other roots are:
+   - `server::control_state::suffix`;
+   - `server::reader_apply::closure::production`;
+   - `server::image_quarantine::production`;
+   - `server::tenant_provisioning::no_reader_sources`.
+9. **Never:** a new dependency, an Azure call, a release, tag or production action, a positive old-volume closure, or a fabricated acceptance to finish a test.
+
+## 2. Lanes: exclusive files and hunks
+
+The pool implements R, S, K, B, V and G on item 0. I reviews each lane as owner before it lands. S2 also reviews S and V. S3 does A after its mandatory-port flip.
+
+| Lane (accountable) | Exclusive new files | Exclusive hunks in existing files |
+|---|---|---|
+| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs` | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
+| **R** (S5) | `control_state_suffix.rs`, `tenant_provisioning/guard_suffix.rs`, `failover_suffix/route_adapter.rs`, `failover_suffix/route_adapter_tests.rs` | In `control_state.rs`, beyond item 0's declaration: the optional transfer provenance and resource-fence state, the E4 and reservation atomic linkage, the takeover and history accessor, the conditional-write integration, and focused inline tests. In `tenant_provisioning/guard.rs`, beyond the declaration: the fence-aware handoff helper and version envelope, with no change to the generic guard's semantics. |
+| **S** (S2 C) | `failover_suffix/startup_adapter.rs`, `failover_suffix/startup_adapter_tests.rs` | None. No edit to S2's in-flight C2c, C2d or startup files; a missing producer accessor is S2's serialized follow-up. |
+| **A** (S3 B2) | `failover_suffix/admission_adapter_tests.rs` | None. S3's `Adapter` is the port, with no duplicate and no `writer_admission.rs` change. Its route binding generation comes from the trusted plan and profile, never L or A. |
+| **K** (CR-S4-1) | `reader_apply/closure/production.rs`, `reader_apply/closure/production_tests.rs`, `failover_suffix/closure_adapter.rs` | In `reader_apply/closure.rs`, beyond item 0's declaration: only narrow exports for verified construction and takeover. The K3 algorithms and the v1 and v2 encodings stay intact. |
+| **B** (S5, WP-B4) | `tenant_provisioning/no_reader_sources.rs`, `tenant_provisioning/no_reader_sources_tests.rs` | None: its child `impl Operations` reaches provisioning's private helpers. It verifies decision 35's C4 packets on every producer call. It consumes WP-B1 and never edits `seed/bootstrap.rs`, `seed/bootstrap_tests.rs`, `seed.rs` or `SeedPublication`, which are WP-B1's until it lands. R owns the route provenance. |
+| **V** (S2/S6) | `image_quarantine/production.rs`, `image_quarantine/production_tests.rs` | In `image_quarantine/records.rs`: resource-head owner and fence retirement, and the exact readback API. No inventory schema change concurrent with S2's D7. |
+| **G** (S5) | `failover_suffix/qualification.rs`, `failover_suffix/qualification_tests.rs` | None. G's record API (the key, the create-only publication and the exact read-back) lives in its own file; I's CLI verb calls it. |
+
+Outside the Rust lanes:
+- The CI child (S8) owns the plan change (decision 35(h)): it drops w1, adds the evidence container and the drv-step job set, sets the storage-account properties, and threads `-AttestExclusiveResourceGroup` through.
+- The CI child also produces the C4 foundation and live packets (GET-only ARM collection) and the D9 candidate, and runs I's CLI verb in the D9-produce drv step.
+- E8/S7 own the evidence inventories after the adapter contracts.
+
+## 3. Frozen signatures
+
+All items are `pub(in crate::server)` unless noted. Every stub below refuses until its lane implements it.
+
+**R** (`control_state_suffix.rs`; `route_adapter.rs`):
+
+```rust
+impl Objects {
+    fn no_reader_route_history(&self, tenant: &str, operation_id: &str, lifecycle_generation: u64)
+        -> no_readers::Result<no_readers::RouteHistory>;          // Unsupported
+}
+pub(super) struct RouteAdapter;   impl RoutePort for RouteAdapter     // Refused(qualification_missing)
+pub(super) struct HandoffAdapter; impl HandoffPort for HandoffAdapter // Refused(qualification_missing)
+```
+
+**S** (`startup_adapter.rs`): `pub(super) struct StartupAdapter; impl StartupPort for StartupAdapter`, which returns `Refused(qualification_missing)`.
+
+**A** (S3's, unchanged): `writer_fence::admission_record::Adapter: AdmissionPort`, built by `Adapter::new(sets: cloud::Sets, archive_target_bytes: Vec<u8>, lifecycle: authority::Record, route_binding_generation: u64)`.
+
+**K** (`reader_apply/closure/production.rs`; `closure_adapter.rs`):
+
+```rust
+struct Backend;                                   // impl ClosurePort, ClosureIndex: Unavailable
+impl Backend {
+    fn verified(sets: &cloud::Sets, verified: &VerifiedEnrollment, binding: &Binding) -> Result<Backend>;
+    fn take_over(&self, owner: &Owner) -> Result<()>;
+}
+pub(super) struct ClosureAdapter; impl ClosureReplayPort for ClosureAdapter // Refused
+```
+
+**B** (`no_reader_sources.rs`):
+
+```rust
+struct NoReaderSources<'a>;                       // impl no_readers::Sources: the trait's refusals
+const C4_FOUNDATION_SCHEMA: &str = "vlite.s8-c4-foundation/1";
+const C4_LIVE_SCHEMA: &str = "vlite.s8-c4-live/1";
+const C4_PREDICATE: &str = "no-legitimate-unretained-reader/1";
+enum C4Stage { SeedPreflight { seed_intent, seed_receipt }, SuffixLive(Box<SuffixLiveStage>) } // report §4.2 LiveStage
+struct SuffixLiveStage { operation_id, attempt_id, fence, reservation, custody_before, custody_after, route_history }
+enum C4Expected<'a> { SeedPreflight { coordination: &'a dyn ObjectStore }, SuffixLive { sources: &'a NoReaderSources<'a> } }
+struct VerifiedCampaignC4;                        // opaque, per call: foundation_digest(), binding_digest(),
+                                                  // live_digest(), seed_authorization(), stage()
+impl Operations {
+    fn no_reader_sources<'a>(&'a self, objects: &'a Objects, intent: &'a Intent, owned: &'a SuffixOwned)
+        -> no_readers::Result<NoReaderSources<'a>>;                // Unsupported
+    fn no_reader_domain<'a>(&'a self, coordination: &'a dyn ObjectStore, intent: &Intent)
+        -> no_readers::Result<no_readers::Domain<'a>>;             // Unsupported
+    fn verify_campaign_c4(&self, evidence: &dyn ObjectStore, binding: &CampaignBinding,
+        foundation: &ArtifactRef, live: &ArtifactRef, expected: C4Expected<'_>)
+        -> no_readers::Result<VerifiedCampaignC4>;                 // Unsupported
+}
+```
+
+- B derives the expected stage itself, never from a packet:
+  - from WP-B1's seed-origin chain in the coordination store, for the seed preflight;
+  - from its own live sources for the suffix-owned transfer, for a suffix call.
+- `VerifiedCampaignC4::for_test` exists only under `cfg(test)`.
+- **Open seam B→K.** K's ABSENT branch reaches B through `ClosurePort::verify_no_readers_authorization`, which K's backend implements. The type B hands K is WP-B1's verified seed ABSENT together with this call's `VerifiedCampaignC4`. It is frozen once WP-B1 lands, by change request to I; until then, K's ABSENT verification stays `Unavailable`.
+
+**V** (`image_quarantine/production.rs`):
+- `ClassificationAdapter: ClassificationPort` (`Refused`);
+- `pub(super) RoundSources: AttemptInventory + AuthorityView + ProtectionView + ProcessWitness` (`Unknown::Missing`).
+
+**G** (`qualification.rs`): the D9 wire is frozen (decision 35(f)); section 4 lists its types.
+
+```rust
+struct D9Candidate { schema, binding, writer_profile, authority_branch, archive_target, archive_target_digest,
+    capacity, s7, prerequisites: [Prerequisite; 3], wp_b1, c4, acceptor_policy, valid_from_unix_ms, expires_unix_ms }
+struct D9Acceptance { schema, candidate, candidate_digest, acceptor, accepted_at_unix_ms, verifier_protocol,
+    publication_verification }
+struct AuthenticatedAcceptor { principal: Principal, authentication_kind: String } // not deserializable
+struct Invocation<'a> { binding: &'a CampaignBinding }  // from trusted context, never the request or record
+trait LiveBindings {                                     // provisional
+    fn runtime(&self) -> Result<Runtime, ApiError>;
+    fn capacity_file(&self) -> Result<Vec<u8>, ApiError>;
+    fn artifact(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, ApiError>;
+    fn now_unix_ms(&self) -> Result<u64, ApiError>;
+}
+struct VerifiedSuffixQualification;               // opaque: no serde, Clone or Default
+impl VerifiedSuffixQualification { fn measurement_profile(&self) -> &str; }
+fn acceptance_key(binding: &CampaignBinding) -> Result<String, ApiError>;
+fn publish_acceptance(store: &dyn ObjectStore, operation_root: &str, candidate: &D9Candidate,
+    acceptor: &AuthenticatedAcceptor, c4: &VerifiedCampaignC4, live: &dyn LiveBindings)
+    -> Result<D9Acceptance, ApiError>;
+fn read_acceptance(store: &dyn ObjectStore, operation_root: &str, binding: &CampaignBinding)
+    -> Result<D9Acceptance, ApiError>;
+fn verify(acceptance: &D9Acceptance, invocation: &Invocation<'_>, c4: &VerifiedCampaignC4,
+    live: &dyn LiveBindings) -> Result<VerifiedSuffixQualification, ApiError>;
+```
+
+- Every function refuses `qualification_missing`.
+- Frozen: the wire, the opaque `VerifiedSuffixQualification` and its `measurement_profile()` (the verified capacity file's `measurement_profile_id`, which lane I binds into E5's `IdentityContext`), and the four functions' names, inputs and results.
+- Provisional: `LiveBindings`, which G finalizes and lane I implements.
+
+**I** (`reservation_context.rs`, a phase-two child; `suffix_context.rs`; `production.rs`):
+
+```rust
+struct SuffixReservation;                         // reservation_id(), generation(): history, never a grant
+fn resolve_suffix_reservation(journal: (Arc<dyn ObjectStore>, String), phase_two_id: &str,
+    expected_target: &TargetBinding, exact_landed_digest: &str) -> Result<SuffixReservation, ApiError>;
+impl Operations {
+    fn suffix_context(&self, intent: &Intent, landed: &TransferLanded, reservation: &SuffixReservation,
+        qualification: &VerifiedSuffixQualification) -> Result<IdentityContext, ApiError>;
+}
+pub(super) struct QualifiedSuffixRunner;          // new(VerifiedSuffixQualification); impl transfer::SuffixRunner
+pub(super) struct ProductionPorts;                // impl SuffixPorts, one adapter per port above
+fn run(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded, context: &IdentityContext,
+    qualification: &VerifiedSuffixQualification) -> Result<SuffixResult, ApiError>;
+```
+
+Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)` and `transfer.rs` is untouched.
+
+## 4. D9 and C4 (rulings 5 and 6, as decision 35 amends them)
+
+**Ruling 5:**
+- (a) The acceptance is a typed, versioned, create-only record in the operations store.
+  - It is written only through an authenticated admin verb and read back.
+  - No flag, environment variable, configuration, default or fixture constructor creates or waives it.
+- (b) It binds one coherent scope:
+  - the installation, scope, lineage and tenant;
+  - the authority store and prefix, and the archive target's digest;
+  - the domain: only `s8-campaign` with the exact resource group ID;
+  - the binary's SHA-256 and platform;
+  - the capacity file's SHA-256, `measurement_sha256` and the approved capacity record's digest;
+  - the S7 evidence: commit, CI run and job IDs, counts, and the digest of a retained immutable object holding its bytes;
+  - the ABSENT K3 branch: WP-B1's approval digest and the C4 evidence digest;
+  - the acceptor principal.
+- (c) G re-verifies every live-checkable binding on each invocation, before the claim: the running binary, the scope and target, the successor's capacity profile through S2's evidence, and the C4 evidence. A mismatch, or anything unreadable, refuses before any claim or effect.
+- (d) Any other domain refuses, so general production stays `qualification_missing` and its gates stay NOT PASSED.
+
+**Ruling 6:** C4 for S8 only.
+- It is evidence the S8 harness produces from the run's exact grant ledger and a principal-scoped inventory, including inherited subscription and management-group assignments.
+- B refuses any other resource group, tenant or identity (B8), and never treats WP-B3's inventory as C4 (B7).
+
+**Decision 35, as it bears on the lanes:**
+- **Predicate** (35(a), (c) and (d); this amends 34(d)). `no-legitimate-unretained-reader/1`: no product-issued or deployment-configured reader-capable credential or configuration without retained materialization, from inception.
+  - The trust boundary (35(b)):
+    - The protocol participants are w0, drv, gw and the authenticated run actor.
+    - Every inherited bypass principal is enumerated in the protected evidence store and is outside the boundary.
+    - Any archive-applicable assignment at RG scope or below that is not in the ledger refuses.
+  - Unknown or incomplete evidence stays Pending. A product-path witness refuses `c4_reader_capable_credential`.
+  - A pass is bounded to the exact S8 RG at the observed times. Production C4 stays NOT PASSED.
+- **B's input** (35(e)): two harness packets per report 879c99a7 section 4.2.
+  - `vlite.s8-c4-foundation/1` is produced at the checkpoint.
+  - `vlite.s8-c4-live/1` is produced before each drv-step producer call. It is bound to that call's stage: the seed intent and receipt, or the operation, attempt, fence and reservation.
+  - There is no `SignedC4` envelope: authenticity in v1 is protected create-only retention, written only by the run actor.
+  - Canonical form is the report's restricted RFC 8785/JCS profile. Raw SHA-256 artifact names and labelled domain-separated semantic digests are never substituted for each other.
+  - The product makes no ARM call. On every producer call, B:
+    - verifies canonical bytes and digests, the binding against the foundation's, the stage, freshness, and single use (journaled);
+    - re-checks itself the custody, the route history, WP-B1 and the B3 reload.
+- **The D9 wire is frozen** (35(f)) as report 879c99a7 section 6.1: `vlite.dd009-d9-candidate/1` and `vlite.dd009-d9-acceptance/1`, over its section 4.1 common types. 5(b) is the floor. Also adopted:
+  - section 6.2's order and create-only semantics;
+  - the acceptance key, which excludes the candidate, evidence and build hashes so that contradictory candidates collide;
+  - section 6.3's every-invocation rules.
+- **The verb** (35(f)) is a product admin CLI verb (I's `admin.rs` hunk, whose body is G's `publish_acceptance`).
+  - It runs in an admitted drv-step job, authenticated by drv's Entra identity and authorized by the committed policy. The recorded acceptor is the principal that actually authenticated.
+  - It works before any writer claim, because D9 precedes the bootstrap reservation.
+  - A REST endpoint is not required; one added later needs its `site/api.html` row.
+- **The producer and policy approval** (35(g)) are a canonical policy document committed at a landed HA SHA. D9 never approves its own producer.
+
+**What item 0 declares.**
+- The section 6.1 wire in `qualification.rs`:
+  - Every object denies unknown and duplicate keys, and nothing has a `Default`.
+  - Every literal is a one-value type: the schemas, `s8-campaign`, `disposable-v1`, `seeded-absent`, `mahpate/Vlite`, `success` and `vlite.dd009-d9-verifier/1`.
+  - The prerequisites are exactly three, of kinds `s2-c`, `s3-b2` and `cr-s4-1`.
+- B's C4 seam in `no_reader_sources.rs`.
+- **Concretized prose types.** Report section 4.1 gives five types in prose only, and item 0 names their fields. G (for the wire) and B (for the packets) may correct these names with the CI child's producer, by change request to I, but only before any record or packet exists:
+  - `TrustedStoreScope { resolver_id, endpoint, account_resource_id, container, prefix }`;
+  - `SemanticDigest { protocol, value }`;
+  - `TaggedDigest { algorithm, domain, value }`;
+  - `Platform { os, architecture, filesystem }`;
+  - `EvidenceRef { artifact, semantic_digest? }`, where the semantic digest is omitted, never null.
+- **Packet B declares the full section 4.2 packet types itself**, in its own files: `C4Foundation`, `C4Live`, `LedgerEvidence`, `Grant`, `Scan`, `Page` and the findings, as amended by decision 35.
+  - The foundation's predicate is `no-legitimate-unretained-reader/1`, not the report's `strict-no-archive-reader-capability/1`.
+  - There is no `SignedC4`.
+
+## 5. Sequence
+
+From the design's section 7. Its hour ranges are inferred effort, not dates.
+
+| Item | Lane | Starts after |
+|---|---|---|
+| 0 | I: this registration | the F1 push (`07a6e04e`) |
+| 1 | R: resource retirement first, then the route adapter, then the reservation and E4 provenance | item 0 |
+| 2 | S: startup observation | item 0 and S2's evidence interface |
+| 3 | A: admission composition with S | item 0, S3's flip, and S |
+| 4 | B: WP-B4 | item 0; its positive branch waits on R's history, WP-B1 and C4 |
+| 5 | K: the trusted K3 backend and wrapper | item 0, in parallel with 1-4; its positive ABSENT integration waits on S, A, B and R |
+| 6 | V: S6 sources and the classification fence; honest known-member Pending first | S2's D7, C2c and C2d |
+| 7 | G: the refusal matrix and typed bindings; the positive constructor waits on accepted inputs | item 0 |
+| 8 | I: the final runner, context and seal wiring, and the two-resumer, cancel and unknown interleavings | 1-7 green |
+| 9 | S7/E8 with I: integrated interleavings and the evidence handoff | 8 |
+
+**ACA first transfer** (decision 33(b), the design's 6.1): T lands and is recorded, the successor serves, the route is published, the suffix is Pending, and custody is held.
+- That needs G and I, R, S, the existing A, K's Prepared and replay, B with C1-C6, and V's complete known membership with an honest Pending.
+- The second-transfer rows S8-05, S8-06A, S8-08, S8-11 and S8-12 stay BLOCKED / NOT EXECUTED, and `aca-old-volume-closure` stays NOT PASSED (6.2).
+
+## 6. Item 0's evidence
+
+**Tests.** Each pins only that its scaffold refuses, or that a frozen wire type is closed, under `--features server --lib -- item0`: 14 passed.
+
+| Test | Pins |
+|---|---|
+| `control_state::suffix::tests::item0_the_route_history_scaffold_is_unsupported` | R's route history is `Unsupported` |
+| `...::suffix::route_adapter::tests::item0_the_route_and_handoff_scaffolds_refuse_every_method` | R's route `target`, `publish` and `read`, and the handoff, refuse |
+| `...::suffix::startup_adapter::tests::item0_the_startup_scaffold_refuses` | S's claim refuses |
+| `...::suffix::admission_adapter_tests::item0_the_admission_port_is_s3s_adapter` | S3's `Adapter` is E5's `AdmissionPort` (type-level) |
+| `reader_apply::closure::production::tests::item0_the_backend_has_no_verified_construction_yet` | K's `Backend::verified` is `Unavailable` |
+| `...::suffix::closure_adapter::tests::item0_the_closure_scaffold_refuses_every_verb_it_can_be_given` | K's replay port refuses every verb |
+| `tenant_provisioning::no_reader_sources::tests::item0_the_no_reader_sources_scaffold_is_unsupported` | B's constructors are `Unsupported` |
+| `tenant_provisioning::no_reader_sources::tests::item0_the_c4_stage_is_closed_and_the_c4_verifier_is_unsupported` | both C4 stages round-trip; another kind or an extra field is refused; `verify_campaign_c4` is `Unsupported` |
+| `image_quarantine::production::tests::item0_the_classification_and_round_scaffolds_refuse` | V's classification refuses; its round sources are `Unknown` |
+| `...::suffix::qualification::tests::item0_the_d9_wire_parses_and_re_encodes` | a complete candidate and acceptance re-encode to the same JSON value |
+| `...::suffix::qualification::tests::item0_every_d9_literal_is_closed` | each literal, changed, is refused |
+| `...::suffix::qualification::tests::item0_the_d9_wire_denies_unknown_fields_and_other_prerequisite_counts` | an extra field at ten levels, and two or four prerequisites, are refused |
+| `...::suffix::qualification::tests::item0_the_record_api_and_the_verifier_refuse` | `acceptance_key`, `publish_acceptance`, `read_acceptance` and `verify` refuse `qualification_missing` |
+| `...::suffix::production::tests::item0_the_reservation_resolver_refuses` | I's reservation resolver refuses |
+
+`...` is `failover::operations::phase_two::lifecycle`.
+
+**Validation** of this commit's sources, run as `a039d28f`; the amend that recorded it changed only this paragraph:
+- `cargo nextest run --locked --workspace --all-targets --all-features`: 6360 passed, 31 skipped.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3662 passed, 0 failed, 10 ignored.
+- `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`, `python tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass.
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 568 passed.

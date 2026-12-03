@@ -1196,6 +1196,11 @@ fn verdict(
 #[path = "failover_lifecycle.rs"]
 pub(in crate::server) mod lifecycle;
 
+/// DD-009 E7 lane I: the read-only reservation context of a landed T's
+/// suffix. A child of this module, so it reuses the reservation types.
+#[path = "failover_suffix/reservation_context.rs"]
+pub(in crate::server) mod reservation_context;
+
 #[cfg(test)]
 #[path = "failover_phase_two_tests.rs"]
 mod tests;
