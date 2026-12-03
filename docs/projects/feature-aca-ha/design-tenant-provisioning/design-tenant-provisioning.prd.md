@@ -2686,18 +2686,79 @@ count clears a hard blocker.
 #### K1-K3 result pointers
 
 These are pointers to the owners' records, not a new replay or an aggregation
-of results from different trees. Each implementation SHA below was checked
-to be an ancestor of `d38a57d3`; the historical test/mutation assertions remain
-at their recorded SHAs.
+of results from different trees. Each implementation SHA in the table was
+checked to be an ancestor of `d38a57d3`; the historical test/mutation
+assertions remain at their recorded SHAs. The separate replay records below
+preserve their own execution bases and provenance.
 
 | Result | Integrated SHA(s) | Owner evidence / current pointer |
 |---|---|---|
 | K1b authentic enrollment; K1c strict memory refusal | `c303e66d`, `dd6fb81d` | [S4 record](dd009-s4-strict-reader.md), lines 452-607. Current CLI evidence is CLI above; no claim that its historical library counts describe batch 32. |
-| K2b verified dispatch and enrollment materialization | `9641b24b` | [S4 K2b record](dd009-s4-strict-reader.md), lines 609-695. K2-M9 is explicitly outside that worker's execution; this PRD records a coordinator replay, but checking its separate raw replay artifact is pending: coordinator / S4 final evidence pass. |
+| K2b verified dispatch and enrollment materialization | `9641b24b` | [S4 K2b record](dd009-s4-strict-reader.md), lines 609-695. K2b-M9 was outside that worker's execution; the coordinator's exact-baseline replay is preserved inline below, not attributed to the worker or CI. |
 | K3 original closure | `9e7d56e2` | [Slice D record](dd009-s6-slice-d-closure.md), lines 110-170: original red/green/mutation ledger and its production boundary. |
 | K3 E3 durable journal/replay and survivor repairs | `dd615cf5`, `e3c8be56` | [E3 record](dd009-s6-slice-e3-closure-replay.md), lines 64-118; K3-CI above is the integrated regression pointer, not a fresh mutation campaign. |
-| K3 v2 authority union (WP-B2) and Prepared supersede | `8e088582`, `3c21b01c` | [Authority-union record](dd009-k3-v2-authority.md) and [supersede record](dd009-k3-supersede.md). Their mutation scopes differ; the union document's unrun campaign is not silently replaced by the supersede results. Later independent union replay artifact check is pending: coordinator / pool replay owner. |
+| K3 v2 authority union (WP-B2) and Prepared supersede | `8e088582`, `3c21b01c` | [Authority-union record](dd009-k3-v2-authority.md) and [supersede record](dd009-k3-supersede.md). Their mutation scopes differ; the union document's historical unrun campaign is not replaced by supersede results. The separate checked union replay report and its integration identity are preserved inline below. |
 | Seeded-ABSENT evidence (WP-B3), not its production producer | `1ea5d332` | [WP-B3 record](dd009-no-readers-evidence.md), lines 3-15; K3-CI above. pending: S5 E7 / WP-B4 and S5/S2 WP-B1; all six C1-C6 conditions of decision 32(b) remain mandatory. |
+
+##### Preserved replay evidence (not CI)
+
+These records replace the draft's two pending-evidence entries. K2b-M9 is
+coordinator-reported; the WP-B2 result comes from the checked pinned pool
+report. Neither replay is part of CI `47169122010`, a fresh replay by this
+documentation pass, a production-adapter qualification or a gate acceptance.
+
+**K2b-M9: coordinator replay, 2026-12-03 11:45 PST.** Execution base:
+`d38a57d3a5d01fbbb59ee4ae409aad5a5625cc10`. The coordinator reports a clean
+detached worktree, restored clean afterward. Its logs are machine-local;
+the supplied execution record is preserved here rather than relying on
+their continued availability.
+
+Mutation at `src/server/reader_apply/enrollment.rs:101`:
+`if record.writer_profile != Some(authority::WriterProfile::DisposableV1) {`
+became `if false {`. The coordinator reported exactly one pattern match;
+this documentation pass independently checked that location and unique
+match at the execution base. The command was identical for baseline and
+mutant:
+
+```text
+cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning server::reader_apply
+```
+
+Coordinator-reported baseline: **979 passed, 0 failed**. Mutant:
+**KILLED; 978 passed, 1 failed**, with the failing test
+`server::tenant_provisioning::worker::readers::tests::dd009_profile_disagreement_or_bad_authority_refuses_without_fallback`.
+The coordinator also reports that the same mutant was killed by the same
+test in its batch-18 run at `10257aab` on 2026-12-02; that historical replay
+is separate from the exact-baseline run above.
+
+**WP-B2 authority union: pool plan `32f809c0`.** Checked report commit:
+`3d8a3995dadeef2fc4ad4326dd25816c094a119d`, path
+`reports/32f809c0956d4465be169633f16a720f/7d68dfde7abb483eb6f4f25185a9c5bb.md`.
+Its result line is preserved verbatim so this record does not depend on
+retention of the pool branch:
+
+> **COMPLETE: 14/14 mutants KILLED; 0 survivors; 0 compilation failures.**
+
+The report's execution base is
+`53ee2f9f90cc1e1290f66b3f7f4c4c592daba187`, with final verification on
+2026-12-03 at approximately 08:10 PST. Both the initial pristine baseline
+and final byte-restored baseline passed, **58 passed, 0 failed** each.
+Every mutant compiled and exited 101 with its intended killing test failing.
+The same command was used for both baselines and every mutant:
+
+```text
+cargo test --locked --features server --lib -- server::reader_apply::closure
+```
+
+The pool execution base is **not** an ancestor of HA. The integrated
+authority-union implementation is `8e088582bace0774c507d18ccedd01a5b38efc0e`.
+This documentation pass independently checked that
+`git diff --exit-code 53ee2f9f 8e088582 -- src\server\reader_apply`
+is empty and that `8e088582` is an ancestor of the frozen HA baseline.
+The replay therefore covers byte-identical reader-apply code at that
+integration commit; it is not a replay of every later HA change. The
+closure-filtered tests use fake ports and fixtures, and production WP-B4
+qualification remains separate.
 
 #### CR-S4-3 / CR-S4-4 proposed final-pass text
 
