@@ -3344,7 +3344,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - This byte form supersedes the batch-27 statement in terms of B_e and B_s, which reused C2's count names for byte terms.
     - The CI child and S3 add J to the S8 readiness plan, the generator, `docs/HA-ACA.md` and the S3 plan.
   - (c) Before delivery: the live attempt reclaims its own superseded spools. This is a narrow exception to 24(j):
-    - Only the live attempt, with its fence re-checked immediately before the unlink.
+    - Only the live attempt, with its fence re-checked after the journal entry, and the file checked immediately before the unlink, with no remote I/O between that check and the unlink. The attempt's directories are private to its single writer process (0700, its uid); the local check-to-unlink window is a documented residual.
     - Only its own `Materialized` spool files under its own `backup-state/staging`.
     - Only a spool whose set is `Published` with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also `Published` and confirmed. The latest confirmed spool is always kept.
     - Never an `Unsettled`, failed, unknown or unwound spool. Never an image root, archive object, ledger or journal entry, or another attempt's root; dead attempts stay whole for S6.
