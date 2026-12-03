@@ -1000,3 +1000,149 @@ C2 is split so the pool builds two pieces in parallel with S2's core. [dd009-s2-
 - C2b: the segmented work journal.
 
 S2 keeps C2c (the register-before-work history) and C2d (the capacity and work wiring, and the integration).
+
+## C2d, part 1: the capacity file, reserve before allocate, and the restore permit
+
+The binary's mandatory `--writer-image-capacity-file` lands with S7a's harness change, in the same batch (coordinator sequencing). This part does not yet install C's `AttemptWork` on the runtime; part 2 does, with the mandatory-port flip.
+
+**The flag.** `--writer-image-capacity-file <json>` is flag only, with no environment variable.
+- `disposable-v1` requires it, after its root, policy and `VLITE_ADMIN_DIR` checks: `invalid_arguments: --writer-profile disposable-v1 requires --writer-image-capacity-file (its measured capacity profile)`.
+- A legacy writer refuses it: `invalid_arguments: --writer-image-capacity-file needs --writer-profile disposable-v1`.
+- It is in `SERVER_FLAGS` after `--writer-image-root`, and the frozen writer-authority help line now ends:
+
+```text
+[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)
+```
+
+**The startup order**, slice C's approved 15 steps (`prepare_image`):
+1. The precheck: one shot, the policy and its budget, no memory bindings, then `CapacityFile::load`. A missing or invalid file refuses 409 `writer_image_capacity_invalid` before anything is created.
+2. `validate_root`.
+3. `check_platform`: a file that is not this binary's measured profile on this root's filesystem refuses 409 `writer_image_capacity_invalid`, before the ledger exists.
+4. `Volume::open` (C1).
+5. The one authority read and its checks.
+6. The exact base's restore plan, from metadata.
+7. `restore_peak`: a plan outside the measured restore envelope refuses 507 `writer_image_space_insufficient`, before any nonce, reservation or payload read.
+8. The nonce and the attempt's paths.
+9. The injection registration (test and fault-barrier builds).
+10. The announcement and its continue gate (S7).
+11. The restore's measured peak is reserved on the ledger by S6's sample CAS: owner = the nonce, work = `restore`. Equality is admitted. No room, or a volume that cannot be measured, refuses 507 before any intent.
+12. `Attempt::allocate`: the intent, then the directory.
+13. `download/`, and S2's own free-space check there (section 8, fail closed), before any pin or payload.
+14. `RestorePermit::new` (B2).
+15. `Sets::restore_permitted`, under the replay barrier's site and the F5 watch, then S2's checks of the fetched base.
+
+Then a restored attempt releases its whole reservation once, before it serves: the restored bytes are in U (S3's review of C1″, items 3 and 4). A failed release is never retried; it quarantines the attempt. A failed restore keeps its charge.
+
+**C1's refusals at startup** (`image::capacity_refusal`):
+
+| C1 answer | Startup refusal |
+|---|---|
+| `Capacity` | 507 `writer_image_space_insufficient` |
+| `Unreadable` while measuring (the reservation) | 507 `writer_image_space_insufficient`: fails closed |
+| `Invalid("capacity file mismatch")` | 409 `writer_image_capacity_invalid`: live charges admitted under another capacity file |
+| `Missing`, `Invalid` or `Unreadable` otherwise | 409 `writer_image_root_unverified`: the volume's lifetime or ledger is unproven |
+| `Changed` (after 4 samples) or `Persistence` | 503 `writer_attempt_work_unavailable` |
+
+`refusal_status` maps `writer_image_capacity_invalid` to 409 and `writer_attempt_work_unavailable` to 503.
+
+**Slice E ruling D7.** S6's `PreparedBinding` and `RestoreBinding` carry the exact native revision, 32 lowercase hex, compared by equality only. A malformed one refuses where the numeric field refused 0. The item evidence digests hash the attempts' Debug text, so their encodings move to `attempt-v3` and `attempt-v4`, and the S6 goldens are re-pinned ([dd009-s6-quarantine.md](dd009-s6-quarantine.md)).
+
+**The F5 watch (S2d decision 4's condition).** Both halves are pinned:
+- the restore's download and replay writes run on the watch's thread: a typed `StorageFull` on either is 507 (`storage_full_on_a_download_or_replay_write_quarantines_at_intent`);
+- a full write on another thread is missed, and the restore's error stays the refusal it was, never 507 and never a success (`a_full_write_on_another_thread_is_missed_and_stays_the_refusal`, new).
+
+**The Azurite bootstrap** (`tests/authority_bootstrap_azurite.rs`) builds its capacity file as the S8 driver does: from the real binary's `writer-image-probe` manifest (C2a).
+
+**LR6b** (`two_starts_at_the_capacity_boundary_reserve_the_restore_once`, same file, Azurite on Linux). Two real `vlite-server` disposable starts share one image root and one capacity file. Its budget holds the overhead and one restore peak (256 MiB), but not two.
+- A test-local TCP proxy in front of Azurite forwards every request at once and holds the first payload response (`GET …/objects/…`). The start requests that payload only after its reservation and its allocation. While the response is held, the test checks the state: one attempt, one intent, and one ledger charge (`restore`, owner = the attempt's nonce, peak 256 MiB).
+- The second start then refuses 507 `writer_image_space_insufficient`. It leaves no intent, attempt directory, download or ledger charge.
+- Released, the first start restores, releases its whole reservation (the ledger is empty again), claims E=2 and listens.
+- The proxy makes the overlap deterministic without a new barrier: only `during-restore-replay` lies between a reservation and its release, and a seed has no checkpoint to replay (coordinator: accepted).
+
+**Runbook** ([HA-ACA.md](../../../HA-ACA.md), writer refusal codes):
+- a new `writer_image_capacity_invalid` row;
+- a new `writer_image_root_unverified` row, with the operator path for `volume identity` and an unprovable volume lifetime;
+- startup meanings added to S3's `writer_attempt_work_unavailable` and `writer_image_space_insufficient` rows. S3's never-clears causes and its decision 31(b) sizing are kept, and its "S2's capacity runbook" now names the two new rows.
+- The probe section names the flag.
+
+**Agent decisions, for confirmation:**
+- 6 (sent earlier). S6's item evidence digests hash the attempt's Debug text, which carries `observed_revision`, so D7 changes a persisted projection: the encodings are versioned (`attempt-v3`, `attempt-v4`) and the goldens re-pinned, per 24(a). Records already persisted still verify: a record's digest covers its items' evidence digests as bytes.
+- 7. The running binary's SHA-256 (`check_platform`, the probe) is computed once per process and kept only on success. A process starts once; a debug test binary is about 730 MB, and hashing it at every start made the disposable flow suite time out.
+- 8. The restore's reservation re-samples up to 4 times, on `Changed` only: another start moved the ledger between the sample and its CAS, or the lock wait ran out. Nothing is charged before the CAS succeeds.
+- 9. The refusal table above.
+- 10. S2's own free-space check at `download/` stays beside B2's strict checks inside `restore_permitted`. They measure through different seams: S2's at the image root, B2's through `cloud_backup::free_bytes`.
+- 11. `restore_permitted` replays the archived checkpoints before S2 checks the fetched base's scope, lineage and epoch; the legacy path checks first. Both fail closed before the claim, and nothing serves or publishes from an unchecked base. B2's permit binds the record's set and manifest to the base before the download.
+
+### C2d part 1: follow-ups before the push
+
+**The one release, pinned** (S3's review of C1″, item 4). A tampered ledger makes a retry fail exactly like the first release, so no test told one release from two. `release_restore` releases once, and under `cfg(test)` its answer can be reported lost (`Persistence`) after the durable write. `a_release_whose_answer_is_lost_is_never_retried`: the attempt is quarantined at `restored` with 503 `writer_attempt_work_unavailable`, and the ledger holds no charge after exactly one more revision. A retry would find the record gone and answer otherwise.
+
+**The re-sampling, pinned** (agent decision 8). `resample` takes the reservation's sample again only on `Changed`, at most 4 samples in all; every other answer, `Capacity` included, is final at once (`a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times`).
+
+**Windows fixtures.** B2's strict space checks measure a permitted restore's `download/` natively, and `compaction::free_bytes` is `None` off Unix. So on Windows, every successful disposable start in a barrier build failed closed (16 flow tests). The test helper `measurable_restores()` sets B2's per-thread `FREE_BYTES` test override on non-Unix threads. `capacity_ready` calls it, and so does every spawned thread that starts a disposable writer. Production is unchanged: an unmeasurable volume fails closed.
+
+**LR6b's proxy holds the response, not the request.** The first Linux run counted two held requests. While the proxy held the GET, Azurite closed the idle keep-alive upstream, the proxy closed the client side, and the client's transport retry sent the GET again. The proxy now forwards each request at once and holds the first payload response. Three runs pass (validation below).
+
+**The mutant gaps, closed** (`4d329b4a`; the mutants are listed below):
+- DM3 survived: no golden pinned the item evidence of a measured legacy attempt (`attempt-v3`) or a registered one (`attempt-v4`). `golden_v3_and_v4_item_evidence` pins both digests, captured from the correct code.
+- CF1 survived: no disposable test restored a base whose HA scope is not the authority's.
+  - `a_restored_base_of_another_scope_is_refused_and_quarantined` changes the record's installation or scope ID.
+  - The start is refused as `writer_authority_base_mismatch` after the download. The attempt is quarantined at `intent` and keeps its charge, and nothing is installed, pinned or claimed.
+  - B2's `restore_ha_head_in` already re-checks the set, manifest, HA identity and epoch against the head, so `check_fetched`'s scope check is the only one that sees the installation and the scope.
+
+**`a_snapshot_base_reaches_no_replay_barrier`, hardened** (coordinator request; `314fa94e`).
+- The cause: the test read the attempt's stage after the startup thread sent its result. That thread then dropped the writer, and an unclaimed prepared image is quarantined when it drops (`PreparedImage::drop`). A main thread descheduled between the receive and the read saw `quarantined`.
+- The fix: `prepare_on_thread` hands the writer back with the outcome, and the test holds it until the stage is read. `done_unpaused` loses its unused `Debug` bound.
+- Red: probe RACE, a 500 ms sleep before the read, fails on `76efb8ae` (`left: String("quarantined")`, `right: "restored"`).
+- Green: the same probe on `314fa94e` passes.
+
+**C2b's journal: reclamation per registration** (pool review `9e5b16c8` F2, coordinator ruling; `1e117903`). `a_reclaimed_name_reclaims_again_only_after_its_re_registration` runs the reviewer's sequence. A reclaimed name reclaims again only once it is reserved and settled as materialized again. Without that re-registration, a reclaim of it refuses as a call (writing nothing) and as a raw duplicate line at read.
+
+### Mutants (C2d part 1, Linux)
+
+Single-edit mutants on `9d566f0b` (WSL Ubuntu 24.04, stable 1.99.1), each in a fresh copy outside the checkout. DM3, CF1 and the RACE probe also ran on `314fa94e`.
+
+| ID | Mutation | Verdict | Killed by |
+|---|---|---|---|
+| CM1 | the capacity file is loaded only after the root is created | killed | `the_capacity_file_is_required_and_loaded_at_the_precheck` |
+| CM2 | `check_platform` ignored | killed | `flow::capacity_platform_drift_refuses_before_the_ledger_and_the_authority_read` |
+| CM3 | the attempt is allocated before the reservation | killed | `flow::the_restore_reservation_precedes_the_attempt_and_admits_equality`, `flow::gate::a_volume_filled_at_the_continue_gate_refuses_the_reservation`, `flow::a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it` |
+| CM4 | a restored attempt never releases its reservation | killed | `flow::a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it`, `flow::a_release_whose_answer_is_lost_is_never_retried`, `flow::a_failed_release_quarantines_the_restored_attempt`, `flow::a_disposable_writer_restores_into_a_fresh_attempt_and_claims_it_once` |
+| CM5 | a failed release is retried once | killed | `flow::a_release_whose_answer_is_lost_is_never_retried` |
+| CM6 | no space check at `download/` | killed | `flow::a_short_volume_at_the_download_quarantines_the_attempt_before_any_payload` |
+| CM7 | `RESERVE_SAMPLES = 1` | killed | `a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times` |
+| CM8 | any error is re-sampled, not only `Changed` | killed | the same |
+| CM9 | the reservation is not a measuring step (unmeasurable gives 409) | killed | `flow::the_restore_reservation_precedes_the_attempt_and_admits_equality` |
+| CM10 | the ledger is opened after the authority read | killed | `flow::a_root_with_entries_but_no_ledger_is_refused_before_the_authority_read`, `flow::refusals_of_the_observation_register_nothing_and_write_nothing` |
+| CI1 | an unmeasurable volume is never 507 | killed | `flow::the_restore_reservation_precedes_the_attempt_and_admits_equality` |
+| CI2 | a capacity-file mismatch is `writer_image_root_unverified` | killed | `flow::a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it` |
+| DM1 | a native revision of any non-empty length | killed | `contract_tests::a_registered_restore_binding_carries_the_exact_native_revision`, `tests::dd009_s6_prepared_binding_carries_the_exact_native_revision` |
+| DM2 | uppercase hex admitted | killed | the same two |
+| DM3 | the measured encoding label reverted to v2 | survived on `9d566f0b`; killed on `314fa94e` | `contract_tests::golden_v3_and_v4_item_evidence` (new) |
+| DM4 | the unmeasured encoding label reverted to v1 | killed | `contract_tests::golden_v1` |
+| BH1 | only the binary's first 64 KiB are hashed | killed | `capacity::tests::platform_checks_binary_filesystem_os_and_architecture`, `capacity::tests::injected_filesystem_matches_platform_and_latest_value_wins_per_root`, `probe::tests::the_platform_is_the_running_binary_os_architecture_and_filesystem` |
+| CF1 | the permitted restore skips `check_fetched` | survived on `9d566f0b`; killed on `314fa94e` | `flow::a_restored_base_of_another_scope_is_refused_and_quarantined` (new) |
+| CL1 | `disposable-v1` without `--writer-image-capacity-file` | killed | `server_writer_authority_cli::writer_profile_is_validated_before_any_side_effect` |
+| CL2 | a legacy writer accepts `--writer-image-capacity-file` | killed | the same |
+| CL3 | a repeated `--writer-image-capacity-file` is accepted | killed | the same |
+
+The F2 journal test pins the ruling rather than a single-edit mutant. A journal that keeps its materialized record after a reclaim admits the raw duplicate, and both this test and `reclaim_cross_checks_name_path_materialized_state_and_bytes` kill that.
+
+## Validation (C2d part 1, merged head `b6afbd85` with HA `ee1d9ac7`)
+
+WSL Ubuntu 24.04, stable 1.99.1, as root (euid 0, umask 0022), on the committed tree extracted and touched:
+- `cargo fmt --all -- --check`: 0.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3694 passed, 0 failed, 10 ignored.
+- `--features "server ha-fault-barriers" --lib -- server::writer_authority server::image_quarantine server::cloud_backup server::backup_policy`: 444 passed, 0 failed, 2 ignored.
+- `--test server_writer_authority_cli`: 7 passed. `--test server_cli`: 36 passed, and 38 with barriers.
+- `authority_bootstrap_azurite` (barriers, a private Azurite 3.38.0, `--ignored --test-threads=1`), three runs: 2 passed each (the bootstrap and LR6b).
+- `ha_disposable_writer_azurite` (S7a's harness at HA `ee1d9ac7`): 63 passed, 4 failed. All 4 are the expected coupling. Their writers start without `--writer-image-capacity-file` and refuse with `invalid_arguments: --writer-profile disposable-v1 requires --writer-image-capacity-file`, because S7a's generator (tranche 2a) stays opt-in until this part lands. The four tests:
+  - `control_transfer_is_conditioned_one_shot_and_read_back`;
+  - `finish_kills_a_child_parked_at_an_outstanding_barrier`;
+  - `r02_an_already_claimed_start_is_refused_before_it_allocates`;
+  - `refusal_before_announce_surfaces_through_the_client`.
+- `python tests/api_reference.py`: OK, 952 items.
+- `python tests/graph_build_boundary.py`, in a clean detached worktree of `b6afbd85`: 10 tests OK.
+
+Windows, in the same detached worktree, with `--features "server ha-fault-barriers" --lib` and the same four selectors: 430 passed, 0 failed, 2 ignored.

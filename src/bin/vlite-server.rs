@@ -24,7 +24,7 @@ vlite-server failover report|execute --target-file <json> [options] (run without
 vlite-server authority init|show|seed-publish --target-file <json> [options] (run without a verb for usage)\n\
 vlite-server writer-image-probe --writer-image-root <dir> (read-only; a database named writer-image-probe needs a ./ prefix)\n\
 vlite-server gateway-measure bootstrap --config <json> | mint --gateway-config <json> --token-file <path> --output <new-private-file> (disposable proposal evidence only; a database named gateway-measure needs a ./ prefix)\n\
-Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)";
+Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] [--authority-recheck-ms <500..60000>] (default 5000; explicit files only; requires --serve-mode writer, persistent durability and REST without --grpc-bind); [--archive-policy-file <json>] (enabled backup and archive policy; writer authority only, without VLITE_ADMIN_DIR; private state beside the database); [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)";
 
 /// Every option the server launch parser `config()` accepts, in parser order.
 /// `vlite-server --help` lists exactly these; `tests/server_cli.rs` checks
@@ -37,6 +37,7 @@ const SERVER_FLAGS: &[&str] = &[
     "--archive-policy-file",
     "--writer-profile",
     "--writer-image-root",
+    "--writer-image-capacity-file",
     "--reader-apply-file",
     "--tenant-deployments-file",
     "--gateway-trust-file",
@@ -114,6 +115,9 @@ struct Config {
     /// DD-009 S2 `--writer-image-root`: set exactly when the writer profile
     /// is `disposable-v1`, which has no positional database path.
     writer_image_root: Option<PathBuf>,
+    /// DD-009 slice C `--writer-image-capacity-file`: the measured capacity
+    /// profile a `disposable-v1` start requires (flag only).
+    writer_image_capacity_file: Option<PathBuf>,
     /// The archive runtime's private directory when it is not derived from
     /// the database path: a disposable-v1 attempt's `backup-state`.
     archive_runtime_directory: Option<PathBuf>,
@@ -334,6 +338,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
     let mut archive_policy_file: Option<PathBuf> = None;
     let mut writer_profile: Option<WriterProfile> = None;
     let mut writer_image_root: Option<PathBuf> = None;
+    let mut writer_image_capacity_file: Option<PathBuf> = None;
     let mut tenant_deployments_file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -343,7 +348,8 @@ fn config() -> Result<Config, Box<dyn Error>> {
                 | "--authority-recheck-ms"
                 | "--archive-policy-file"
                 | "--writer-profile"
-                | "--writer-image-root"),
+                | "--writer-image-root"
+                | "--writer-image-capacity-file"),
             ) => {
                 let value = args
                     .next()
@@ -357,6 +363,9 @@ fn config() -> Result<Config, Box<dyn Error>> {
                     }
                     "--writer-image-root" if writer_image_root.is_none() => {
                         writer_image_root = Some(value.into());
+                    }
+                    "--writer-image-capacity-file" if writer_image_capacity_file.is_none() => {
+                        writer_image_capacity_file = Some(value.into());
                     }
                     "--authority-target-file" if authority_target_file.is_none() => {
                         authority_target_file = Some(value.into());
@@ -563,6 +572,12 @@ fn config() -> Result<Config, Box<dyn Error>> {
                     .into(),
             );
         }
+        (WriterProfile::Legacy, _) if writer_image_capacity_file.is_some() => {
+            return Err(
+                "invalid_arguments: --writer-image-capacity-file needs --writer-profile disposable-v1"
+                    .into(),
+            );
+        }
         (WriterProfile::Legacy, Some(path)) => path,
         (WriterProfile::Legacy, None) => {
             return Err(
@@ -589,6 +604,10 @@ fn config() -> Result<Config, Box<dyn Error>> {
             // backups, admin restores, tenant deployments) on an image.
             if std::env::var_os("VLITE_ADMIN_DIR").is_some() {
                 return Err("invalid_arguments: --writer-profile disposable-v1 cannot be used with VLITE_ADMIN_DIR: a disposable writer keeps no local admin state".into());
+            }
+            // Decision 24(d), slice C: the measured capacity profile.
+            if writer_image_capacity_file.is_none() {
+                return Err("invalid_arguments: --writer-profile disposable-v1 requires --writer-image-capacity-file (its measured capacity profile)".into());
             }
             // Replaced by the attempt's database once its base is restored.
             PathBuf::new()
@@ -892,6 +911,7 @@ fn config() -> Result<Config, Box<dyn Error>> {
         authority_recheck: Duration::from_millis(authority_recheck_ms.unwrap_or(5000)),
         archive_policy_file,
         writer_image_root,
+        writer_image_capacity_file,
         archive_runtime_directory: None,
         tenant_deployments,
         secret_projection,
@@ -1091,6 +1111,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             let key = config.authority_shared_key_file.take();
             let policy = config.archive_policy_file.clone();
             let memory_bindings = config.memory_bindings_file.is_some();
+            let capacity_file = config.writer_image_capacity_file.clone();
             Some(
                 tokio::task::spawn_blocking(move || {
                     let mut authority = WriterAuthority::connect(&target, key.as_deref())?;
@@ -1098,6 +1119,7 @@ async fn run() -> Result<i32, Box<dyn Error>> {
                         authority.validate_archive_policy(&policy)?;
                     }
                     authority.set_memory_bindings(memory_bindings);
+                    authority.set_capacity_file(capacity_file);
                     Ok::<_, String>(authority)
                 })
                 .await
@@ -1770,6 +1792,7 @@ async fn main() -> std::process::ExitCode {
                     | "--archive-policy-file"
                     | "--writer-profile"
                     | "--writer-image-root"
+                    | "--writer-image-capacity-file"
             )
         )
     }) || std::env::var_os("VLITE_WRITER_PROFILE")

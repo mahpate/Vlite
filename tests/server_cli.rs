@@ -2421,16 +2421,18 @@ fn help_alone_prints_usage_and_server_flags_without_opening_or_creating_anything
         "--reader-apply-file",
         "--writer-profile",
         "--writer-image-root",
+        "--writer-image-capacity-file",
     ] {
         assert!(flags.iter().any(|flag| flag == required), "{required}");
     }
-    // DD-009 S2 section 1: the frozen help text ends the writer authority line.
+    // DD-009 S2 section 1, with slice C's capacity file (decision 24(d)): the
+    // frozen help text ends the writer authority line.
     let writer_authority = stdout
         .lines()
         .find(|line| line.starts_with("Writer authority: "))
         .unwrap();
     assert!(
-        writer_authority.ends_with("; [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)"),
+        writer_authority.ends_with("; [--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)"),
         "{writer_authority}"
     );
     assert_eq!(

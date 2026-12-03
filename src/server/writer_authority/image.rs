@@ -35,6 +35,7 @@ use super::super::{
     authority::Claim,
     cloud_backup::{create_private_file, create_private_subdir, sha_hex},
     cloud_recovery::sync_directory,
+    image_quarantine::Unknown,
     writer_fence::attempt::AttemptNonce,
 };
 
@@ -122,6 +123,53 @@ pub(in crate::server) fn space_error(message: impl Into<String>) -> ApiError {
 fn space_insufficient(message: impl Into<String>) -> String {
     let error = space_error(message);
     format!("{}: {}", error.code, error.message)
+}
+
+/// Slice C (C1's approved decision 4): 409 `writer_image_capacity_invalid`,
+/// a capacity file that is not this start's measured profile.
+pub(in crate::server) fn capacity_invalid(message: impl Into<String>) -> String {
+    refusal(
+        StatusCode::CONFLICT,
+        "writer_image_capacity_invalid",
+        message,
+    )
+}
+
+/// Slice C: a startup's answer when the image volume's capacity ledger (C1)
+/// refuses `what` or cannot answer for it.
+/// - No room is 507 `writer_image_space_insufficient`. So is a volume that
+///   cannot be measured while `measuring`, which fails closed.
+/// - Live charges admitted under another capacity file are 409
+///   `writer_image_capacity_invalid`.
+/// - Ledger metadata or a volume identity that is missing, invalid, replaced
+///   or unreadable is 409 `writer_image_root_unverified`: the volume's
+///   lifetime cannot be proved.
+/// - A ledger that kept changing, or a write whose durability is unproven,
+///   is 503 `writer_attempt_work_unavailable`.
+pub(in crate::server) fn capacity_refusal(what: &str, error: &Unknown, measuring: bool) -> String {
+    match error {
+        Unknown::Capacity => space_insufficient(format!(
+            "the image volume has no reservable space to {what}"
+        )),
+        Unknown::Unreadable(reason) if measuring => space_insufficient(format!(
+            "the image volume cannot be measured to {what}: {reason}"
+        )),
+        Unknown::Invalid("capacity file mismatch") => capacity_invalid(format!(
+            "cannot {what}: the volume's live charges were admitted under another capacity file"
+        )),
+        Unknown::Missing(reason) | Unknown::Invalid(reason) | Unknown::Unreadable(reason) => {
+            root_unverified(format!(
+                "cannot {what}: the image volume's capacity ledger is unproven ({reason})"
+            ))
+        }
+        Unknown::Changed | Unknown::Persistence => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_attempt_work_unavailable",
+            format!(
+                "cannot {what}: the image volume's capacity ledger changed or its write is unproven ({error:?})"
+            ),
+        ),
+    }
 }
 
 /// The platform's own full-volume and quota error codes: `ENOSPC` and
