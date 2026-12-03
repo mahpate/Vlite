@@ -14,12 +14,16 @@
 //! seam is private. Its implementations are the test fixture, the DD-009 S5
 //! lifecycle wrapper (`failover_lifecycle.rs`) and the decision-23 production
 //! adapter over the authority store (`lifecycle::AuthorityAdapter`, which
-//! alone reserves, owns and guards nothing). The driver and the lifecycle
-//! wrapper still have test-only constructors, so production runs no phase
-//! two yet. The production lifecycle slot source is `ControlSlots`
-//! (CR-S5-L1). There is no production actuator, host or ARM permission
-//! source.
-//! Production guards, CLI, routes and qualification gates are unchanged.
+//! alone reserves, owns and guards nothing). The driver is built in
+//! production only by the lifecycle module: by the decision-23 entry point
+//! (`lifecycle::transfer`), which `tenant-deployment work` runs for a
+//! lifecycle transfer (the lifecycle wrapper over the production adapter,
+//! on the production slot port `ControlSlots`, CR-S5-L1), and by
+//! `lifecycle::stage`, which only reads a transfer's journal. A legacy
+//! target still refuses at step 4 there.
+//! There is no production actuator, host or ARM permission source, and the
+//! manual and automatic failover shortcuts are unchanged.
+//! Production guards, routes and qualification gates are unchanged.
 //!
 //! DD-009 decision 23(b): a managed target's step 4 (its observation carries
 //! the `disposable-v1` marker) needs none of the stop, exclusion and
@@ -443,7 +447,12 @@ fn validate_execution(
             if status.phase != Reserved
                 && report_matches(report, expected, &operation.intent.target)
                 && *dto == report.into()
-                && status.text.as_deref() == Some(report.render().as_str())
+                && status.text.as_deref()
+                    == Some(
+                        report
+                            .render_for(failover::Profile::of(&expected.record))
+                            .as_str(),
+                    )
                 && status.report_generation.0 > 0
                 && status.report_generation.0 <= status.operation_generation.0 - 2 => {}
         _ => return Err(Error::Invalid),
@@ -862,7 +871,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
             .ok_or(Error::Invalid)?
             .into();
         next.status.report = Some((&report).into());
-        next.status.text = Some(report.render());
+        next.status.text = Some(report.render_for(failover::Profile::of(&observed.record)));
         next.status.acknowledgement = None;
         let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
         execution.expected = Some(observed);

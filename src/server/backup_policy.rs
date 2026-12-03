@@ -2870,6 +2870,10 @@ async fn unpin(
 mod s3_tests;
 
 #[cfg(test)]
+#[path = "backup_policy_legacy_tests.rs"]
+mod legacy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::cloud_backup::fake::{Fault, Memory, Op};
     use super::*;

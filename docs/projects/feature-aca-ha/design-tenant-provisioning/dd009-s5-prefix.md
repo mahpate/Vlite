@@ -32,9 +32,17 @@
   | `34e18101` | Decision 23 slice 2 (23(b)): the production phase-two adapter and the managed step 4 |
   | `35c7c523` | REG-008: the served phase enum names `retired` |
   | `69f31080` | Decision 23 slice 3 (23(a)): the guard handoff and the custody grant |
-  | (this commit) | Decision 23 slice 3: its mutant results |
+  | `f3a1b2f1` | Decision 23 slice 3: its mutant results |
+  | `3850c547` | Decision 23 verbs slice (23(a)): `transfer-report`, `transfer`, and the work and cancel of a transfer |
+  | `11e07e4a` | Decision 28: a headless transfer ends at T (review 69104bc4 F1) |
+  | `473c97ff` | Review 69104bc4 F2 (the work's outcome) and F3 (one-path store IDs), with the runbook |
+  | `f1ded332` | Review 69104bc4 F4 (ac151bd1 F2): an unknown T read back unchanged is unresolved |
+  | `908e7f3f` | Review ac151bd1 tests 1, 2, 4, 5 and 6 |
+  | `f4ac40fb` | Slice E ruling D5 on the headless path |
+  | `82cf6ccb` | Decision 28: the node parity test lists `transferred` as an outcome |
+  | (this commit) | The verbs slice, decision 28 and the review fixes: their evidence (red, mutants, validation) |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`) and `a9bb9456` (`2fe62062`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`) and `11f15d17` (`d386fc1b`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -1960,3 +1968,248 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   - Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean (`handoff-clippy.txt`). `cargo fmt --check`: clean.
 - **What this does not do.** Nothing in production calls `hand_over` yet: the verbs slice adds the entry point that runs steps 1-6, then the handoff. Slice E's suffix (steps 7-10) and the seal-then-release are unchanged.
 - **Open question for the verbs slice.** A cancellation requested after T refuses the handoff and the suffix, because both are new work, and decision 13 bars sealing `Cancelled` past T, so such a tenant would keep its slot held. The verbs slice's transfer cancel addresses it: it refuses before it requests anything once the operation's phase-two journal shows a dispatch, and only then sets the flag and reads that journal again (the linearizable check).
+
+### Verbs slice (23(a)): `transfer-report`, `transfer`, and the work and cancel of a transfer (`3850c547`)
+
+- **Basis.** Decision 23(a) and (f), the verbs-slice choices 1-5 with conditions 1-4, condition 2 as amended by the twin addendum, and the 23(a) addendum (A) (all HA-COORD 2026-12-02, under the user's delegation). Landing condition (b) holds: CR-S5-S2a is on HA, in both directions (above). The commit sits on `a7829c53`, the merge of HA `f99c4ad3`.
+- **Change.**
+  - `tenant_provisioning/transfer.rs` (new), the lifecycle side of the verbs:
+    - `Authority`, the target's coordination store as a verb connects it. `connect` reads `--authority-target-file`, connects through `cloud_recovery::connect_explicit` with `--authority-shared-key-file` or the file's own `auth` (never the ambient `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE`, which `cloud_recovery::connect` would use), reads the file again and requires the same bytes, then derives the store ID from those bytes. `names(target)` admits exactly the target's `(authority_store_id, authority_prefix)`.
+    - `report`: one authority read. It prints the loss report phase two publishes from such a read (`report_from`, no diagnostics) and its text; the observation's writer profile, outside the report and its digest; and the target fields this read and the published control state fix: installation, scope, lineage, store ID, prefix and the lifecycle generation the reservation will reach. It writes nothing.
+    - `check`: `names`, then one read, which must show the marker (else `transfer_target_not_managed`) and the request's installation, scope and lineage (else `lifecycle_target_mismatch`). It returns a `MarkedTarget`, which nothing else makes.
+    - `reserve`: one control-state CAS that takes the slot (`Snapshot::reserve`), requires it at the target's lifecycle generation (else `lifecycle_target_mismatch`) and adds the twin (`mark_writer_profile`). It does nothing once the operation holds the slot or has ended.
+    - `bind`: CR-S5-L1's `bind_target` over the authority's guard; this is its production caller.
+    - `work`: `names`, then `failover_lifecycle::transfer` over `Deployments::slots()`. `record` journals T in the operation journal, fenced and settled with its receipt; a retry finds it settled.
+    - `stage` and `view` read the transfer's phase-two journal only.
+    - `check_cancellable`: a transfer whose phase two shows a dispatch refuses `transfer_dispatched`. Every other kind passes.
+    - `cancel`: `names`; for an unsealed operation, `check_cancellable`, `request_cancel`, `check_cancellable` again; then the guard is fenced at the binding's guard version; then `release`, whose seal reads the phase two once more. A transfer already sealed `Cancelled` completes its fence and release.
+  - `failover_lifecycle.rs`, the entry point:
+    - `store_id(&Target)`: condition 1, below.
+    - `phase_two_id(principal, operation, target)`: the ID of the transfer's one phase-two operation, the phase-two journal's own ID for the lifecycle operation's principal, keyed by the lifecycle operation. Its intent names no diagnostics, and its mode is a record only: the old writer is fenced by E+1, never asked to stop.
+    - `transfer(TransferRun)`: step 1 (`own`: the slot, this attempt's claim, the guard hold), steps 2-6 over `Managed` wrapping `AuthorityAdapter`, then `hand_over`. It is the only production constructor of `Managed`.
+    - `Stage { Absent, NotDispatched, Dispatched, Landed { epoch, receipt } }`, from `stage` and `view`. They are drivers over an adapter that reads and writes nothing, so a dispatched T stays unsettled instead of being guessed from an authority they never read.
+    - The operator codes: `transfer_acknowledgement_mismatch` (409), `transfer_indeterminate` (503) and `transfer_refused` (409, with the reason). The lifecycle owner's codes pass through with operator messages; a code ending `_unavailable` or `_indeterminate` is 503, the rest 409.
+  - `tenant_provisioning/admin.rs`:
+    - The parser: `transfer-report --tenant`, `transfer --tenant --request-file`, and `--authority-target-file [--authority-shared-key-file]` on those two and on `work` and `cancel` only. A key file without a target file, or a target file on `work` without `--operation`, is `invalid_arguments`.
+    - `Command`: `Act` and `Work` are unchanged. New: `TransferReport`, `Transfer`, `TransferWork { operation, attempt, authority }` and `TransferCancel { operation, request, authority }`. `work` keeps its signature and delegates to `work_with(.., authority, ..)`.
+    - `run`'s `Transfer`: the kind and tenant must match, `validate`, then `check`, all before anything is persisted; then `accept`, `reserve` and `bind`. An error after acceptance names the accepted operation.
+    - `work_with`: a transfer works only over its store (else `transfer_cli_only`), and the store serves only a transfer (else `operation_request_invalid`). `work_transfer` audits each attempt; its outcome is read from the phase-two journal: `Ok` is `transferred`; an error with the stage `absent` or `not_dispatched` is `blocked`, `landed` is `transferred`, and `dispatched` or an unreadable stage is `unknown`.
+    - `act`: the cancel of a transfer needs the store (else `transfer_cli_only`, so the HTTPS route always refuses it) and `names`, and runs `check_cancellable` before its action record is persisted. A replay of an unfinished action skips that check; the cancel's own first read covers it.
+    - Status: `TransferStanding` (`Unbound`, `Ready`, `Claimed`, `Dispatched`, `Landed`, `Unknown`) picks the `next_step` of `reserved`, `cancelling` and `accepted`; there is no new phase. The command-line status adds `transfer`, the phase-two view or the error reading it.
+  - `tenant_provisioning.rs`: `seal` runs `transfer::check_cancellable` for a `Cancelled` outcome (decision 13: nothing goes back past T); `request_cancel` withdraws an unreserved transfer, like a reader change or a retirement; `Operations` is `Clone`.
+  - `control_state.rs`: `mark_writer_profile` also admits an uncancelled `Transfer` slot, routed or not.
+  - `failover.rs`: `LossReport::render_for(profile)`. A legacy target gets `render()`, byte-identical. A managed one ends: "The transfer moves the authority to epoch {E+1}, which fences the old writer whether or not it is still running. Acknowledge this report only if losing the commits above is acceptable." `failover_phase_two.rs` publishes and validates `render_for(Profile::of(record))`.
+  - Surfaces: below (condition 3).
+- **Condition 1: one canonical store ID.** `store_id` parses the endpoint (or `https://{account}.blob.core.windows.net` when the target names none) with `Url`, which lower-cases the scheme and host and drops a default port, trims the trailing slash, and appends `/` and the coordination container, else the container. The binding producer (`check`, before `bind`) and the `work` and `cancel` of a transfer all call `names`, and `TargetBinding` keeps `authority_prefix` separately, so `(store_id, prefix)` names one authority. Pinned by `dd009_a_transfer_names_exactly_the_authority_it_read` (two managed authorities under two prefixes of one container never match each other's binding) and `dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names`.
+- **Condition 2, amended: the twin.**
+  - Only `reserve` adds the twin, in the same CAS as the transfer's slot, and only from a `MarkedTarget`: `check` mints one only after this invocation's single authority read showed the marker (`Profile::of == Managed`) and the request's installation, scope and lineage, and the flags named exactly the request's store ID and prefix.
+  - `work`, `cancel`, the seal and every other path never write it (`dd009_work_and_cancel_never_write_the_twin`: the twin is removed raw after the reservation, and neither verb writes it back).
+  - It only goes from absent to `DisposableV1`: `mark_writer_profile` writes nothing when the tenant is already marked `DisposableV1` (the bytes are pinned unchanged across a second transfer), and refuses another profile (`lifecycle_managed_tenant`, unreachable while `WriterProfile` has one value). `keep_writer_profiles` puts every published mark back into every control-state CAS, so no transition can remove one. A cancelled or withdrawn transfer keeps it.
+  - An unmarked authority refuses `transfer_target_not_managed` and a mismatch `lifecycle_target_mismatch`, both before anything is persisted.
+  - **Race-free.** A tenant has one lifecycle slot. The CAS that adds the twin is the one that takes the tenant's slot for the transfer, conditioned on the control state's version. A reader change needs the same slot, so it cannot hold the tenant while that CAS flips the twin: reader dispatch reading the twin from the same snapshot as the slot sees either no twin and no transfer in flight, or the twin. A reader already configured legacy against the target is still refused by the reader backstop, `reader_enrollment_required` (`reader_apply/follower.rs:317-328`: no strict enrollment target on a `disposable-v1` authority).
+- **Condition 3: surfaces.**
+  - `src/openapi.json`: the action route's 409 names `transfer_cli_only`, a reviewed edit of an approved addition (`APPROVED_OPENAPI_ADDITION_EDITS`), asserted by `tests/openapi_contract.py`. `docs/API.md` and `site/api.html` name it for the same route, and `docs/API.md` says list and status can return transfers that only the command line submits, works and cancels.
+  - `docs/HA-ACA.md`: a new subsection, "Transfer a managed target's writer (DD-009, command line only)": the commands, the store flags without an environment fallback, the report, the request (the four fields the report does not print are the operator's), the work outcomes, the status and the cancel before T, and a code table for every code the verbs raise: `transfer_target_not_managed`, `transfer_cli_only`, `transfer_dispatched`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate`, `transfer_refused`, `lifecycle_target_mismatch`, the four other step-1 codes (`lifecycle_slot_unavailable`, `lifecycle_slot_not_held`, `lifecycle_slot_foreign`, `lifecycle_cancellation_requested`), `lifecycle_guard_held` and `lifecycle_transfer_write_enabled`. The failover section's `failover_managed_target` text no longer says the code is not expected (`authority init --writer-profile disposable-v1` creates marked records) and points to the transfer verbs. The local-evidence table lists the new suites.
+  - `tests/admin_tools.test.cjs`: the code scan also reads `transfer.rs`, `binding.rs` and `failover_lifecycle.rs`. Their command-line codes join `NOT_FROM_PANEL_ROUTES`: `lifecycle_cancellation_requested`, `lifecycle_guard_held`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_dispatched`, `transfer_indeterminate`, `transfer_refused` and `transfer_target_not_managed`. `transfer_cli_only` does reach the panel (its cancel of a listed transfer), so it gets a named exemption, `CLI_ONLY_KIND_CODES`, which mirrors `CLI_ONLY_KINDS` and fails if the code is also explained in `DEPLOY_HINTS`. UI task (B) gives it a hint and removes the exemption. There is no `src/dashboard` edit.
+- **Condition 4 and the other residuals.** A cancel reads the dispatch before it requests cancellation and again after; a dispatch persists `Reconciling` before its last owner check, which refuses once cancellation is requested.
+  - R2 (condition 4): a dispatch that passed its pre-dispatch checks before the request and persisted `Reconciling` after the cancel's second read. The seal reads the phase two again and refuses (`transfer_dispatched`), so the slot stays held with the cancellation requested and the operation unsealed. T cannot land: the dispatch's owner check after `Reconciling` refuses on the request (`lifecycle_cancellation_requested`), and so does every later work, whichever attempt. Decision 23(e) settles it. A new cancel refuses with nothing written. Test: `dd009_a_dispatch_persisted_after_the_cancels_reads_keeps_the_slot_and_t_cannot_land`.
+  - R3: `Reconciling` persisted while the cancellation was being requested. The second read refuses before the guard is fenced, so the operation keeps custody, and the dispatch's owner check refuses on the request. Test: `dd009_a_dispatch_persisted_during_the_cancellation_request_keeps_custody`.
+  - R1: the cancel ran to its seal before the dispatch persisted `Reconciling`. The operation is sealed `Cancelled` and its slot released; the dispatch's owner check refuses (`lifecycle_slot_not_held`), so the orphaned phase two stays `Reconciling`, T never lands from it, and the tenant's next transfer lands. Test: `dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable`.
+- **Tests.** In `tenant_provisioning::admin::tests::transfer_verbs` (new), through the command-line core (`run`) over two in-memory stores, the control store and the target's:
+  1. `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch`: the report writes nothing and prints the managed text (no zero-replica assertion), the profile and the target fields; the transfer reserves and binds, writing nothing to the target's store, and a replay is the same operation; the work lands E=2 with the head as the base, no writer and the marker kept, the guard write-enabled and the slot held; T is journaled once and audited, and the status reads it back with the acknowledged text; a same-attempt retry returns the receipt and writes nothing, and a fresh attempt is refused `actuator_fence_unproven` (outcome `transferred`).
+  2. `dd009_a_legacy_target_is_refused_before_anything_is_written`: the report shows `legacy`, the legacy text unchanged and the legacy verbs; the transfer refuses `transfer_target_not_managed` with no operation, slot or twin.
+  3. `dd009_a_transfer_names_exactly_the_authority_it_read`: another store, another prefix (both sides) and another installation, scope or lineage refuse `lifecycle_target_mismatch` with nothing written; each authority's own request is accepted.
+  4. `dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names`: work and cancel over another prefix or store refuse `lifecycle_target_mismatch` with nothing written (no claim, no action record); over the right store the cancel goes through.
+  5. `dd009_a_transfer_from_a_stale_report_reserves_nothing_and_withdraws`: a stale generation is accepted, reserves nothing (`lifecycle_target_mismatch`, the control state and twin unwritten), refuses the same way on replay, and its cancel withdraws it with no guard touched.
+  6. `dd009_only_the_transfer_reserve_sets_the_twin_and_nothing_unsets_it`: the reservation sets the twin; reader dispatch then classifies the tenant managed and a legacy deletion refuses; the cancel keeps the twin, so a legacy directory replacement refuses with nothing written; the next transfer reserves generation 2 with the twin's bytes unchanged.
+  7. `dd009_work_and_cancel_never_write_the_twin`, a pin (above).
+  8. `dd009_a_report_the_authority_outran_is_never_acknowledged`: the old writer published after the report; the work claims and holds the guard, but the acknowledgement refuses (`transfer_acknowledgement_mismatch`, outcome `blocked`); the status says only that attempt may continue; the cancel fences the guard, seals and releases.
+  9. `dd009_a_dispatched_transfer_is_never_cancelled`: a dispatch persisted `Reconciling`, then failed a read (outcome `unknown`); the cancel refuses `transfer_dispatched` with nothing persisted and the guard still held.
+  10. `dd009_a_replayed_cancel_reads_the_dispatch_before_requesting_cancellation`: a cancel whose first read failed is replayed after the dispatch persisted; the replay skips the act-level check (its action record exists), so its own first read refuses before cancellation is requested.
+  11-13. R2, R3 and R1 (above). R2 and R3 race a work thread against the cancel at an exact store operation; each wait is bounded (60 s), and a failed side drops its hooks, so a regression fails instead of hanging.
+  14. `dd009_a_transfer_acts_only_from_the_command_line_over_its_store` (tokio, the REST fixture): `work --operation` and `cancel` without the store, and the REST cancel route, refuse `transfer_cli_only` before anything is persisted; the work of a non-transfer over the store refuses `operation_request_invalid`.
+  15. `cli_transfer_verbs_take_the_targets_store_only_where_they_act_on_it`: the parser rows (the flags only on the four verbs, a missing or partial pair, an unreadable target file), all before the admin directory or a store is touched.
+  - In `tenant_provisioning::transfer::tests`: `dd009_a_coordination_store_has_one_canonical_id` (case, default port, trailing slash, the public endpoint, the container fallback) and `dd009_a_transfer_verb_connects_only_the_target_file_it_is_given` (the connected store ID and prefix).
+  - In `tests/server_cli.rs`: `tenant_deployment_transfer_verbs_take_no_ambient_shared_key`, a subprocess with `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` set: without `--authority-shared-key-file` an emulator target is refused (`emulator_shared_key needs a shared key file`); with it, the command reaches the admin-directory check.
+  - The phase test `the_served_operation_phases_are_exactly_those_rendered` now iterates every transfer standing.
+- **Red.** A compiling scaffold (`scaffold-d23-verbs.ps1`, edits SC1-SC10) wired the verbs but neutralized each check and effect of this slice: SC1 `check` reads nothing; SC2 `reserve` neither checks the generation nor sets the twin; SC3 no dispatch check (act, cancel, seal); SC4 the cancel never fences the guard; SC5 every target gets the legacy text; SC6 a transfer cancels like any operation; SC7 the work of a transfer goes to the worker; SC8 no verb takes the store flags; SC9 the store ID as the file spells its endpoint; SC10 the control store's connector, with its ambient key. Every file was restored and SHA-256 checked.
+  - Lib (`d23-verbs-red.txt`): 1 passed (the pin, test 7), 15 failed:
+    - test 1: the text lacks "whether or not it is still running" (SC5);
+    - tests 2, 3: `unwrap_err()` on `Ok` (SC1: accepted);
+    - test 5: "no slot and no twin", the control state at generation 2 (SC2 reserved);
+    - test 6: `left: None`, `right: Some(DisposableV1)` (SC2);
+    - tests 8 and 13 (R1): the guard `Held`, not `Released` (SC4);
+    - tests 9, 10 and 12 (R3): `unwrap_err()` on `Ok` (SC3: the cancel went through);
+    - test 11 (R2): a racing thread panicked (SC3: the seal went through);
+    - test 14: `left: (200, None)`, `right: (409, Some("transfer_cli_only"))` (SC6);
+    - test 15: `--authority-shared-key-file` "is not an option of this command" (SC8);
+    - the two `transfer::tests`: `HTTP://LocalHost:10000/...` against `http://localhost:10000/...` (SC9).
+  - Test 4, written after the first red with the same scaffold (`d23-verbs-red-names.txt`): "another prefix: nothing was written" (SC6: the cancel persisted its action record before `transfer::cancel` refused).
+  - `server_cli`, SC10 alone (`d23-verbs-red-cli.txt`): the command connected with the ambient key and reached `--admin-dir must be an existing admin directory`.
+- **Green.** `-- transfer_verbs:: tenant_provisioning::transfer::tests::`: 17 passed, 0 failed; `server_cli` `tenant_deployment_transfer_verbs_take_no_ambient_shared_key`: passed.
+- **Mutants** (`mutations-d23-verbs-1.ps1` and `-2.ps1` with `mutate2.ps1`, in the side worktree detached at `3850c547`, `-j 4`; selector `-- server::tenant_provisioning server::control_state server::failover`, base 933 passed). 30 mutants; 27 killed. V8 and V32 survived, and their strengthened forms (V8b, V32b) are killed; V17 is equivalent.
+
+  | ID | Mutation | Killed by (`transfer_verbs::` unless named) |
+  |---|---|---|
+  | V1 | `check` admits an unmarked authority | `dd009_a_legacy_target_is_refused_before_anything_is_written` |
+  | V2 | `check` skips `names` | `dd009_a_transfer_names_exactly_the_authority_it_read` |
+  | V3 | `check` skips the installation, scope and lineage comparison | the same |
+  | V4 | `reserve` skips the lifecycle generation check | `dd009_a_transfer_from_a_stale_report_reserves_nothing_and_withdraws` |
+  | V5 | `reserve` never sets the twin | `dd009_only_the_transfer_reserve_sets_the_twin_and_nothing_unsets_it`, `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` |
+  | V6 | the transfer's `work` command writes the twin first | `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch`, `dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names`, `dd009_work_and_cancel_never_write_the_twin` |
+  | V7 | the cancel writes the twin first | `dd009_a_dispatch_persisted_during_the_cancellation_request_keeps_custody`, `dd009_work_and_cancel_never_write_the_twin` |
+  | V8 | the withdrawing CAS drops the tenant's mark | survived: `keep_writer_profiles` puts every published mark back into every control-state CAS. V8b, the same with that restore disabled, is killed by `control_state::tests::dd009_a_writer_profile_mark_is_permanent` and `dd009_only_the_transfer_reserve_sets_the_twin_and_nothing_unsets_it` |
+  | V30 | `mark_writer_profile` refuses an uncancelled transfer slot | 12 tests: every one that reserves a managed transfer |
+  | V15 | `act` skips `names` for a transfer cancel | `dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names` |
+  | V16 | `transfer::work` skips `names` | the same |
+  | V17 | `transfer::cancel` skips `names` | equivalent: its only caller, `act`, runs `names` first (V15) |
+  | V23 | the store ID is the endpoint as written | `transfer::tests::dd009_a_coordination_store_has_one_canonical_id`, `transfer::tests::dd009_a_transfer_verb_connects_only_the_target_file_it_is_given` |
+  | V28 | `request_cancel` no longer withdraws an unreserved transfer | `dd009_a_transfer_from_a_stale_report_reserves_nothing_and_withdraws` |
+  | V29 | the action's withdrawal path omits a transfer | the same |
+  | V9 | the seal's `check_cancellable` removed | R2 (`dd009_a_dispatch_persisted_after_the_cancels_reads_keeps_the_slot_and_t_cannot_land`) |
+  | V10 | the cancel's first read removed | `dd009_a_replayed_cancel_reads_the_dispatch_before_requesting_cancellation` |
+  | V11 | the cancel's second read removed | R3 (`dd009_a_dispatch_persisted_during_the_cancellation_request_keeps_custody`) |
+  | V12 | `act`'s read removed | R2, `dd009_a_dispatched_transfer_is_never_cancelled`, the replayed cancel |
+  | V13 | the cancel never fences the guard | R1, R2, `dd009_a_report_the_authority_outran_is_never_acknowledged` |
+  | V14 | `act` admits a transfer cancel without the store | `dd009_a_transfer_acts_only_from_the_command_line_over_its_store` |
+  | V18 | the `work` of a transfer goes ahead without its store | the same |
+  | V19 | the store goes ahead on the `work` of another kind | the same |
+  | V20, V21 | phase two publishes, or validates, the legacy text | 17 each, 9 of them in `failover::operations::phase_two` |
+  | V22 | `render_for` always renders the legacy text | `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` |
+  | V25 | no dispatch is `unknown` | `dd009_a_report_the_authority_outran_is_never_acknowledged` |
+  | V26 | `Landed` is `unknown` | `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` |
+  | V27 | `Dispatched` or an unreadable stage is `blocked` | R1, `dd009_a_dispatched_transfer_is_never_cancelled` |
+  | V31 | the status's `Claimed` standing removed | `dd009_a_report_the_authority_outran_is_never_acknowledged` |
+  | V32 | the status's after-dispatch `cancelling` arm removed | survived at `3850c547`; V32b, the same arm over decision 28's standings, is killed at `473c97ff` (below) |
+
+  V25 and V27 pin the classification as it stood at `3850c547`; review 69104bc4 F2 replaced it (`473c97ff`, mutants F2-M1 to F2-M4 below).
+- **Validation at `3850c547`.** Full lib: 3253 passed, 0 failed, 10 ignored (`d23-verbs-fulllib-3850.txt`). An earlier full run while two other sessions were building failed `server::gateway_mode::tests::gateway_shared_pool_ignores_epoch_header` with a 504 (`d23-verbs-fulllib.txt`, 3251 passed); it passes in the clean run at the same commit, and this branch does not edit `gateway_mode.rs`, so no action (HA-COORD). Clippy 1.100: clean (`d23-verbs-clippy.txt`).
+
+### Decision 28: a headless transfer ends at T (`11e07e4a`)
+
+- **Basis.** Decision 28 and its conditions (a)-(e); the approved `aca.rs` arms and their conditions; the approved order of the end (seal, then guard, then slot) with its mutants and the tenant-and-operation scope; and review 69104bc4 F1's cases (all HA-COORD 2026-12-02, under the user's delegation; recorded in docs `02d7f14f`).
+- **Change.**
+  - `tenant_provisioning.rs`: `TerminalOutcome::Transferred { transfer_receipt }`. The seal's transfer arm covers only a reserved, uncancelled `Transfer` slot with no receipt, of an unrouted tenant. It reads the phase two again (`transfer::landed`) and seals `Transferred` only when T settled `Landed` in a sealed `TransferPrepared` record whose expected record had no head; the receipt is the SHA-256 of those exact bytes. Anything else refuses `operation_not_terminal`, so a head-bearing or routed transfer keeps its slot for the suffix (decision 23(f)). An `Uncertain` step in the operation journal still refuses every seal (`cleanup_pending`). `release` reads T again inside its CAS closure, on every attempt.
+  - `control_state.rs`: `release_lifecycle` admits `Transferred` only for this operation's uncancelled `Transfer` reservation with no control-state receipt, for an unrouted tenant, when the T read in that CAS attempt names this operation and this slot's lifecycle generation and its receipt equals the terminal's `transfer_receipt` (decision 28(a)).
+  - `failover_lifecycle.rs`: `sealed` also says whether T was headless, and `Stage::Landed` carries it.
+  - `transfer.rs`:
+    - `landed`: the phase two read now. Only this read mints a `TransferLanded` (operation, the target's lifecycle generation, phase-two ID, epoch, receipt, headless); it is never stored or deserialized, so the seal and the release each act on a read of their own.
+    - `finishable`: an uncancelled transfer slot without a receipt, of an unrouted tenant, whose T landed headless and is journaled in the operation journal with that receipt.
+    - `end`: `names`, the seal (which must be `Transferred`, else `operation_terminal_conflict`), then this operation's guard released on the target, by tenant and operation (`WriteEnabled` to `Released`; a guard another operation holds refuses `lifecycle_guard_held`), then the slot. Each step is idempotent.
+  - `admin.rs`: `work_transfer` records T, then ends a finishable transfer in the same invocation, and reports `journal_recorded` and `ended`. A work that finds T already landed and journaled only ends it: no claim and no T. The status has two more standings, `LandedHeadless` and `Unrecorded`; `Transferred` renders the existing phase `succeeded` (decision 28(b)).
+  - `tests/admin_tools.test.cjs` (`82cf6ccb`): the parity test lists `transferred` among the `TerminalOutcome` variants and keeps the terminal phases `cancelled`, `retired` and `succeeded` (decision 28(b)). At `11e07e4a` to `f4ac40fb` it failed (the actual outcomes ended with `transferred`); there is no `src/dashboard` edit, and `git merge-tree` of `82cf6ccb` with the UI task's `d7b37d6a` is clean.
+  - `aca.rs`, the two approved compile-forced arms and nothing else: the activation-anchor lookup refuses `Transferred` (`mismatch`, like `Retired`), and `terminal_ready` admits it (`Ok(())`: its evidence is the sealed phase two that the seal and the release read again; there is no cloud step).
+- **The order of the end (slice E ruling D8: terminal, then guard, then slot).** `bind_target` admits only an absent or `Released` guard, and `check_write_enable` refuses only `Held`. So releasing the guard after the seal never blocks the successor, which keeps writing across `WriteEnabled` to `Released`. Releasing the slot last means the tenant's next transfer can reserve only once the guard is released, so its `bind_target` succeeds. Releasing the slot first would let the next transfer reserve and then fail `bind_target` on a guard still `WriteEnabled` (mutant D28-G2). A guard released before the seal would end custody of an operation that may never seal (D28-G3).
+- **Compatibility (decision 28(c)).** A reader older than this commit refuses a terminal or control-state record holding `Transferred` (the tagged enums deny unknown variants), which fails closed. As for `writer_profiles`, every control-state reader must be upgraded before any managed lifecycle record exists.
+- **Residuals.**
+  - A refused journal entry after T: the work exits 1 saying T landed unrecorded; T stays landed, the slot stays held, nothing is sealed and the guard stays write-enabled for the successor. Only the attempt that sent T can record it, so a fresh attempt is refused (`actuator_fence_unproven`) with nothing written; decision 23(e)'s resume settles it (`dd009_t_landed_but_unrecorded_keeps_the_slot_held`).
+  - An interrupted end (the seal, the guard release or the slot release refused once): exit 1 with T landed and journaled and every earlier step done; any later work, by any attempt, finishes the end with no claim and no T (`dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t`).
+  - A cancellation requested after T (slice E ruling D5): `dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held` (`f4ac40fb`). The work hands over and journals T and does not end; later works refuse `lifecycle_cancellation_requested` and the cancel `transfer_dispatched`; nothing is sealed or released.
+  - A head-bearing or routed transfer stays held after T until slice E's suffix.
+- **Tests** (`transfer_verbs::` unless named):
+  1. `dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant`: one work lands T at E=2 with neither head nor base, journals it, seals `Transferred` with the digest of the sealed phase-two bytes, releases the guard and then the slot; the status is `succeeded` with its `next_step`; retries by the same or a fresh attempt refuse `operation_terminal` with nothing written; the tenant's next transfer reserves generation 2 and ends the same way at E=3.
+  2. `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` (`Lab::managed()`, head-bearing): the slot stays held, the guard `WriteEnabled`, `ended: false`, and the seal refuses `operation_not_terminal`.
+  3. `dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix`: headless but routed, so held.
+  4. `dd009_t_landed_but_unrecorded_keeps_the_slot_held` and 5. `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t` (the residuals).
+  6. `dd009_the_end_never_releases_a_guard_another_operation_holds`: the guard is rebound to another operation after T; the end refuses `lifecycle_guard_held` with that guard untouched and the slot held.
+  7. `dd009_headless_transfer_releases_only_exact_transferprepared_bytes`: after the seal, ten rows each edit the control state, the sealed terminal or the sealed phase two raw, and the release refuses with nothing written and the slot held: a routed tenant, a route receipt on the slot, a cancellation requested, another kind, a successor lifecycle generation, a foreign `transfer_receipt` in the terminal, other phase-two bytes (the same record re-serialized), the phase two restored to its `Reconciling` bytes or deleted (each `operation_terminal_conflict`), or malformed (`transfer_refused`). The unedited release goes through.
+  8. `dd009_a_transferred_release_reads_t_again_on_every_attempt`: a release CAS that loses once reads T again on its retry (a cached read is the decision-28(d) mutant).
+  9. `dd009_only_a_settled_landed_headless_t_seals_transferred`: before T and while T is dispatched but unsettled, the seal refuses `operation_not_terminal` with nothing written; a T step the operation journal holds `Uncertain` (its settle refused after T landed) holds the seal (`cleanup_pending`), with T landed and the slot held.
+  10. `tenant_provisioning::tests::...::dd009_a_slot_a_transfer_released_anchors_nothing`: after a released transfer, a reader change refuses `readers_unanchored` before any cloud call (`aca.rs` arm 1).
+- **Red** (`scaffold-d28.ps1`): SC1 the seal never decides `Transferred`; SC2 nothing is finishable; SC3 the work never ends a transfer, and a refused journal entry is reported only in `journal_recorded`. With it (`d28-red.txt`): 18 passed, 7 failed, all behavioural: tests 1, 4, 5, 6, 7, 8 and 9 (for example `ended`: `left: false`, `right: true`; the release refused `operation_not_terminal`). Tests 2, 3 and 10 pin behaviour that already held.
+- **Mutants** (`mutations-d28-1.ps1` to `-4.ps1`, two side worktrees on `Q:` targets, `-j 4`; selector as above; base 947 passed at `11f15d17` and 951 at `473c97ff`).
+
+  | ID | Mutation | Result (`transfer_verbs::` unless named) |
+  |---|---|---|
+  | M1 | `release_lifecycle` skips the routed check | killed: `dd009_headless_transfer_releases_only_exact_transferprepared_bytes` |
+  | M2 | skips the slot-receipt check | equivalent: a published slot receipt needs the tenant's route, so the routed check (M1) refuses first. M1M2, both removed, is killed by the same test's slot-receipt row |
+  | M3 | admits a cancelled slot | killed: the same |
+  | M4 | admits any kind of slot | killed: the same |
+  | M5 | skips the digest equality | killed: the same, `dd009_a_transferred_release_reads_t_again_on_every_attempt` |
+  | M6 | reads T once, outside the CAS closure (the cached digest) | killed: `dd009_a_transferred_release_reads_t_again_on_every_attempt` |
+  | M7 | skips the lifecycle generation | killed: `dd009_headless_transfer_releases_only_exact_transferprepared_bytes` |
+  | M8 | skips the operation match | equivalent: `landed` is read for the sealed operation's own intent, so it always names it |
+  | M9 | admits a missing T (`is_none_or`) | killed: `dd009_headless_transfer_releases_only_exact_transferprepared_bytes` |
+  | S1 | the seal admits a head-bearing T | killed: `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` |
+  | S2 | the seal admits a routed tenant | killed: `dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix` |
+  | S3 | an `Uncertain` step no longer refuses a `Transferred` seal | killed: `dd009_only_a_settled_landed_headless_t_seals_transferred` |
+  | A1 | `aca.rs` arm 1 falls through like `Succeeded` | equivalent: the `Succeeded`-only let-else after it refuses every other outcome |
+  | A1b | arm 1 yields an anchor (a receipt made from the current route) | killed: `tenant_provisioning::tests::...::dd009_a_slot_a_transfer_released_anchors_nothing` |
+  | A2 | `aca.rs` arm 2 refuses (`cleanup_pending`) | killed: 5, including `dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant` |
+  | G1 | the end never releases the guard | killed: 3, including test 1 |
+  | G2 | the slot is released before the guard | killed: `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t`, `dd009_the_end_never_releases_a_guard_another_operation_holds` |
+  | G3 | the guard is released before the seal | killed: `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t` |
+  | G4 | the guard is released by tenant only (whoever holds it) | killed: `dd009_the_end_never_releases_a_guard_another_operation_holds` |
+  | F1 | `finishable` skips the journal | killed: `dd009_t_landed_but_unrecorded_keeps_the_slot_held` |
+  | F2 | `finishable` admits a head-bearing T | killed: 4, including test 2 and a seed publication test |
+  | F3 | `finishable` admits a routed tenant | killed: `dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix` |
+  | F4 | `finishable` admits a cancelled slot | survived at `11f15d17`; replayed as F4r against `f4ac40fb` (below) |
+  | W1 | a refused journal entry is reported, not refused | killed: `dd009_only_a_settled_landed_headless_t_seals_transferred`, `dd009_t_landed_but_unrecorded_keeps_the_slot_held` |
+  | W2 | a refused end is reported, not refused | killed: 4 |
+  | W3 | the work never finishes an interrupted end | killed: 2 |
+  | R1 | the status arm of a sealed `Transferred` whose slot is still held removed | killed: `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t` |
+  | R2 | the `LandedHeadless` `next_step` removed | killed: the same |
+  | R3 | the `Unrecorded` `next_step` removed | killed: `dd009_t_landed_but_unrecorded_keeps_the_slot_held` |
+  | R4 | an unrecorded T shows as recorded | killed: the same |
+  | R5 | a headless T shows as head-bearing | killed: `dd009_an_interrupted_end_is_finished_by_any_later_work_with_no_claim_and_no_t` |
+  | V32b | the after-dispatch `cancelling` arm removed | killed: R2 |
+  | F5a | the seal's `check_cancellable` for `Cancelled` removed | killed: R2 (`dd009_a_dispatch_persisted_after_the_cancels_reads_keeps_the_slot_and_t_cannot_land`) |
+  | F5b | the dispatch's owner check after persisting `Reconciling` removed | killed: 12, among them `phase_two_rechecks_proofs_after_uncertainty_is_journaled` and R1 to R3 |
+
+  Decision 28(d)'s six mutants are M1 (a routed tenant), M1M2 (a control-state receipt), M3 (a cancelled slot), M4 (a non-`Transfer` slot), M5 (no digest equality) and M6 (a cached `TransferPrepared` digest); all six are killed. Review 69104bc4 F1's mutants are M5 (any receipt), M6 (no reread), M7 (no generation match), M3 and M1. F5a and F5b are the review's F5 mutants on the domain guard (the seal hook and the owner check after `Reconciling` persisted), so no proof type was added, as ruled.
+
+### Review 69104bc4 F2: a work reports `blocked` only when no T can follow (`473c97ff`)
+
+- **Finding.** A work that does not hold the operation's claim sampled the phase two before the claimant dispatched T and reported `blocked`, while the claimant could still land T (reproduced by the reviewer with two CLI processes).
+- **Change.** `admin::outcome_of(stage, no_t_follows)`: `Landed` is `transferred`; `Absent` or `NotDispatched` is `blocked` only when `transfer::no_t_follows` holds, else `unknown`; `Dispatched` or an unreadable stage is `unknown`. `no_t_follows(ops, intent, attempt)` holds when the operation is sealed `Cancelled` (a released slot implies a sealed terminal) or this attempt is the operation's claimant: only the claimant dispatches T (OD-002), and it stopped. `docs/HA-ACA.md`'s outcome table says the same.
+- **Tests:** `dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_t` (two workers: the claimant pauses just before persisting `Reconciling`, the loser's last read sees `not_dispatched`, then the claimant lands T); `dd009_a_work_that_lost_the_claim_before_its_phase_two_existed_reports_unknown` (the same before the phase two exists: `absent`); `dd009_a_work_reports_blocked_only_when_no_t_can_follow` (eight rows of stage and proof); and the sealed-`Cancelled` refusal in `dd009_a_report_the_authority_outran_is_never_acknowledged` stays `blocked`.
+- **Red** (`scaffold-f2.ps1`, the classification as at `3850c547`): the three new tests fail with `left: "blocked"`, `right: "unknown"` (`f2-red.txt`).
+- **Mutants:** F2-M1 (any claimant counts as this one) killed by the two race tests; F2-M2 (a sealed `Cancelled` does not count) killed by `dd009_a_report_the_authority_outran_is_never_acknowledged`; F2-M3 (`Dispatched` or unreadable is `blocked`) killed by 3; F2-M4 (no dispatch is always `blocked`) killed by 3.
+
+### Review 69104bc4 F3: the store ID names the path the connection reads (`473c97ff`)
+
+- **Finding.** The connector sends every request under the endpoint as written (`{endpoint}/{container}/{blob}`), while the store ID was derived from the parsed endpoint. `http://127.0.0.1:P/devstoreaccount1` and the same with a final backslash got the same ID, but the second sent requests to `/devstoreaccount1//coord/...`.
+- **Change.** `failover_lifecycle::store_id` refuses an endpoint whose joined path differs from the canonical one (`Url::parse` of `{endpoint}/{container}/` against `{id}/`): "the authority endpoint does not name one path: write it as {canonical}" (`invalid_target`). Accepted spellings keep their ID: case, a default port, a trailing slash and dot segments reach the same path. `Authority::connect` derives the store ID from the captured target-file bytes before connecting; the re-read check after connecting stays. Residual: `connect_explicit` still re-reads the file path (an A-B-A window between two reads with the same bytes); the optional single-buffer connect was not taken, since the bytes are compared after the connection.
+- **Tests:** rows for a final backslash, a final `/\` and a final space in `transfer::tests::dd009_a_coordination_store_has_one_canonical_id`; and `transfer::tests::dd009_the_store_id_names_the_path_the_connection_reads`, a loopback HTTP fixture that answers 404 and records every request path: each accepted spelling sends `GET /devstoreaccount1/coord/p/authority.json` under the ID it names, and each refused spelling sends nothing.
+- **Red** (`scaffold-f3.ps1`, the ID from the parsed endpoint alone): both fail (`f3-red.txt`). **Mutant** F3-M1 (the joined-path check disabled): killed by both.
+
+### Review 69104bc4 F4 (ac151bd1 F2): an unknown T read back unchanged is unresolved (`f1ded332`)
+
+- **Change.** After a transfer PUT with an unknown outcome, `AuthorityStore::transfer_exact` answers `Unresolved` while the read-back version is still the one T is conditioned on (the pending request may yet land), and `Lost` only once another version replaced it; a refused precondition stays `Lost`. The production adapter maps `Unresolved` to `Indeterminate`, which dispatch settles through reconcile as before.
+- **Tests:** `authority::tests::transfer_exact_writes_only_the_exact_successor` (delayed completion: `Unresolved`, then the pending conditional PUT lands; replaced version: `Lost`, and the pending PUT conflicts) and `dd009_the_production_adapter_maps_each_store_outcome` (now `Indeterminate`).
+- **Red** (`scaffold-f4.ps1`, as at `3850c547`): both fail (`f4-red.txt`: `left: Err(Conflict)`, `right: Err(Indeterminate)`). **Mutant** F4-M1 (the unchanged-version arm removed): below.
+
+### Review ac151bd1: the domain guard and tests 1, 2, 4, 5 and 6 (`908e7f3f`, `f4ac40fb`)
+
+- **Item 1 (F1, the domain guard).** As ruled after review 69104bc4 (F5), the seal hook stays unconditional for a transfer and no proof type is added; F5a and F5b above kill its removal and the removal of the owner check after `Reconciling` persisted. Test 2 pins the action layer.
+- **Item 4 (F5, the guarantee).** `docs/HA-ACA.md` (`473c97ff`) states the guarantee as fencing on ownership checks, no authority CAS by the old epoch after T, and no new grant after an observed cancellation; it says the old process may still run.
+- **Tests** (`transfer_verbs::`):
+  - 1. `dd009_work_acknowledges_with_the_requests_acknowledgement_only`: a request whose acknowledgement names another report ID, epoch or revision, while the authority stays as reported, is reserved, but its work refuses `transfer_acknowledgement_mismatch` (`blocked`) with no T, twice; a fresh report still describes the authority as reported, so nothing re-acknowledges.
+  - 2. `dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage` (tokio, the REST fixture): at `not_dispatched`, `dispatched` and `landed`, the HTTPS cancel returns 409 `transfer_cli_only` and leaves every object of both stores unchanged.
+  - 4. `dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer`: `ControlSlots`, the persisted payload and binding, the adapter and the handoff together. Unedited, the work lands T and hands over. A successor generation or another request digest on the slot refuses `lifecycle_slot_unavailable`, another prefix in the binding `lifecycle_target_mismatch`, and another operation on the slot `lifecycle_slot_foreign`, each before anything is written.
+  - 5. `dd009_after_the_handoff_one_successor_claims_and_the_old_writer_is_fenced` (in process): after the handoff, the real `AuthorityStore::claim` at E=2 succeeds once; a competing claim of the same version, the old claim's `verify_writer` (`Fenced`) and the old writer's head CAS on the version it last read are refused, with nothing written.
+  - 6. `dd009_a_transfer_competes_for_the_slot_with_a_reader_change_and_a_retirement`: transfer against set-readers and against retire, each in both orders; the second reservation refuses `lifecycle_reserved` and the slot stays the first operation's.
+  - Test 7 is decision 28's (above); test 8 (legacy byte goldens) moved to the docs owner; test 9 is covered by R1 to R3.
+  - D5. `dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held` (`f4ac40fb`), above.
+- **Mutants** (`mutations-d28-5.ps1` at `908e7f3f` and `-6.ps1` at `f4ac40fb`; selector also `server::authority`; base 978 passed at `908e7f3f`).
+
+  | ID | Mutation | Result |
+  |---|---|---|
+  | RV1 | `acknowledged` takes the report ID, epoch and revision from the report read again | killed: test 1, test 2, `dd009_a_report_the_authority_outran_is_never_acknowledged` |
+  | RV2 | `act` admits a transfer cancel without the store | killed: test 2, `dd009_a_transfer_acts_only_from_the_command_line_over_its_store` |
+  | RV4a | `ControlSlots` accepts a binding by tenant only | killed: test 4, `failover::operations::phase_two::tests::lifecycle_tests::dd009_control_slots_refuse_every_doubt_as_unavailable` |
+  | RV4b | `check_slot` skips the target comparison | killed: test 4, `lifecycle_tests::dd009_a_holder_owns_and_transfers_only_the_target_it_bound`, `lifecycle_tests::dd009_lifecycle_owner_must_be_exact_before_any_effect` |
+  | RV5a | `hand_over` skips the write enable | killed: 9, among them test 5, `lifecycle_tests::dd009_a_failed_handoff_leaves_the_guard_held_and_no_writer_claims` and `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` |
+  | RV5b | `check_writer` admits any claim | killed: test 5 and six `authority::tests` (among them `verify_writer_fences_on_new_epoch`) |
+  | RV6a | a held slot admits a transfer | killed: test 6, `control_state::tests::dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` |
+  | RV6b | a held slot admits every kind but a transfer | killed: test 6, `tenant_provisioning::tests::reservation_serializes_operations_per_tenant` |
+  | F4-M1 | `transfer_exact` answers `Lost` for an unchanged version | killed: `authority::tests::transfer_exact_writes_only_the_exact_successor`, `lifecycle_tests::dd009_the_production_adapter_maps_each_store_outcome` |
+  | F4r | `finishable` admits a cancelled slot (D28-F4 replayed) | killed: `dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held` (the later work seals into `operation_not_terminal` instead of refusing `lifecycle_cancellation_requested`) |
+
+### Validation of this push (`82cf6ccb`, code as at `f4ac40fb` plus the node test)
+
+- Full lib at `f4ac40fb` (`push-f4ac-fulllib.txt`): 3296 passed, 0 failed, 10 ignored (`push-f4ac-fulllib-2.txt`). A first run while the mutant batches were building failed three `server::gateway_mode` tests on timeouts (504 or 503 for 503 or 202; `push-f4ac-fulllib.txt`, 3293 passed); `server::gateway_mode` alone then passed 55 of 55 at the same commit, and this branch does not edit `gateway_mode.rs`.
+- Clippy 1.100 (`--workspace --all-targets --all-features -- -D warnings`): clean at `82cf6ccb` (`push-82cf-clippy.txt`). `cargo fmt --check`: clean.
+- `tests/server_cli.rs` `tenant_deployment_transfer_verbs_take_no_ambient_shared_key` (F3 changed `Authority::connect`): passed (`push-82cf-server-cli.txt`). `graph_surface_parity`: 7 passed (`push-82cf-parity.txt`).
+- `node --test tests/admin_tools.test.cjs`: 1 passed (after `82cf6ccb`). `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass. Since `3850c547` this branch changed no surface file: `src/openapi.json` and `tests/graph_surface_parity.rs` differ only by HA's merged S3 and S4 lines, and `site/`, `src/dashboard/` and `docs/API.md` are unchanged.
+- `guard.rs` is unchanged since `3850c547`, so `server_guard_differential` was not re-run.
