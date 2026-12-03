@@ -1742,7 +1742,7 @@ impl Runtime {
 
 ## Decision 31(c): the live attempt reclaims its own superseded spools (design for review)
 
-**Status (2026-12-02): proposed; no code.** Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it, and it lands after C2 and B2's production wiring. This section proposes how, so that S2 can accept or amend the one port method it needs (item 2) before C2 is final. Until 31(c) lands, zero deletes hold.
+**Status (2026-12-02): proposed; no code.** S2 accepted the port method for C2, with three amendments (item 2). The coordinator's review is pending. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it, and it lands after C2 and B2's production wiring. Until 31(c) lands, zero deletes hold.
 
 1. **What may be reclaimed.** Each condition is the coordinator's; the mutant that removes it is in item 7.
    - Only by the live attempt's own runtime, and only from its in-memory spool record (item 3). Nothing scans a directory. A new attempt starts with an empty record and a fresh `backup-state` (`Runtime::open_attempt` refuses retained state), so it never reaches a dead attempt's spools. Dead attempts stay whole for S6.
@@ -1752,7 +1752,7 @@ impl Runtime {
    - Never an `Unsettled` spool, a failed or unknown publication's spool (`Pending`, an unresolved CAS, a receipt that was not applied), an unwound cycle's spool, or a spool whose reclamation was ever refused. Never an image root, an archive object, a ledger or journal entry, or anything outside the record.
    - Checkpoints spool nothing and supersede nothing: a confirmed checkpoint reclaims no spool.
    - A runtime without a port (the interim, legacy, readers, tests) reclaims nothing: it has no journal to write first.
-2. **The port method (C2 implements; S2 to accept or amend).**
+2. **The port method. S2 accepted it for C2 on 2026-12-02 with three amendments, below. The fallback of a separate `reclaimed/` file is dropped.**
 
    ```rust
    pub(in crate::server) struct Reclamation {
@@ -1778,8 +1778,15 @@ impl Runtime {
    }
    ```
 
-   - The entry belongs in C2's work journal, beside the spool's registration from `reserve_spool`, so the journal explains every registered spool that is missing. If S2 prefers no new method, S3 can write the entry itself instead: a create-new, synced `{backup-state}/reclaimed/{spool}.json`, with its directory synced, before the unlink. C2's journal would then hold a registered spool whose absence only S3's file explains, which is why the method is proposed.
-   - Proposed retention: a reclamation entry stays for the attempt's life, like an unconfirmed object. Compaction may fold it into its spool's registration as one "reclaimed" entry, never drop it.
+   - The entry is in C2's work journal, beside the spool's registration from `reserve_spool`, so one journal explains every registered spool.
+   - **Cross-check (S2's amendment 1).** Before journaling, `reclaim_spool` refuses with `Unknown::Invalid` (503) unless the journal holds, for this attempt:
+     - the spool's `reserve_spool` registration;
+     - a `Materialized` settle of exactly `bytes`;
+     - no earlier reclaim entry.
+
+     It also recomputes `path` from the spool ID under this attempt's `backup-state/staging`, and refuses a mismatch. S3's own checks stay. An error still means the spool is retained, never retried.
+   - **No compaction (amendment 2).** Each journal entry is its own create-new file: the file is synced, then its directory. No entry is ever replaced or deleted, and readers join registration, settle and reclaim. The only files ever replaced stay `state.json`, `image.json` and `capacity-v1/ledger.json`.
+   - **Watermark (amendment 3).** Reclamation is optional, because retaining is always safe. So `reclaim_spool` refuses (503) once the journal reaches half its entry bound; reclamation can never use up the headroom that spool and upload registrations need. At the full bound, every journal write refuses (503, ruling 2).
    - No refund and no ledger change. The spool's reservation was released in full at `Materialized` (ruling 1), and U, measured by walking the volume, falls when the file goes.
 3. **The record.** The runtime keeps, in memory, one entry per spool it created: its `Spool`, its settle outcome, its set, that set's confirmed head and receipt, and the file's identity and length.
    - The identity is read from the open handle in `ops::copy_retained`, after its sync: device and inode on Unix; volume serial and file index on Windows, through `GetFileInformationByHandle`. That is how `tenant_provisioning/seed.rs`'s `facts` reads them. S3 keeps its own copy in a new file, because `seed.rs` is the integrator's. Where no identity can be read, the spool is kept.
@@ -1795,16 +1802,27 @@ impl Runtime {
    Any refusal logs `writer_spool_retained` with its reason (`journal`, `identity`, `fence` or `unlink`). A reclamation never changes the cycle's outcome or its HTTP answer, as a failed settle never does (port item 4).
 5. **Residuals.**
    - The fence check and the unlink are not atomic. A transfer between them lets a just-fenced attempt unlink one spool that a later confirmed set of its own had already superseded. It is the same class as the final-check residual (B02), and the journal entry precedes the unlink.
-   - A crash after the journal entry leaves the file present or absent. The entry explains either, and the next attempt never touches it.
+   - A crash after the journal entry leaves the file present or absent. S6's inventory reads it as S2 states:
+     - an intent with the file present is retained, and the walk still counts it in U;
+     - an intent with the file absent is reclaimed;
+     - a missing file with no intent is an anomaly, and refused.
+
+     The next attempt never touches any of them.
 6. **Steady state.**
    - After any run of confirmed snapshots, the attempt's spools in `staging` are exactly the latest confirmed one, plus every failed, unknown, unsettled or kept spool. So U ≤ U₀ + L + those spools, as decision 31 states.
    - During a cycle, before its confirmation, the new spool and the latest confirmed one coexist. That is 2L, which 31(b)'s (S+1)·L covers for S ≥ 1. Decision 31(b)'s sizing still budgets the worst case.
+   - **The journal bounds this (open point, raised with the coordinator and S2).** The steady-state bound holds only while C2's journal is below half its entry bound N (amendment 3). With no compaction, and one entry per journaling call, each snapshot adds five entries: the spool's registration and settle, its uploads' registration and settle, and one reclaim. Each checkpoint adds two.
+     - From N/2, reclamation refuses, so each later snapshot keeps its spool: U grows by L per snapshot.
+     - At N, every journal write refuses, so archiving stops, and data writes stop once the unarchived budget fills.
+
+     An attempt's archive life is therefore bounded by N. N is not yet published.
 7. **Tests, failing first, and one mutant per condition.**
    - Tests:
      - three confirmed snapshots: after the second, the first spool is gone; after the third, the second is gone; the third stays. The fake port journals exactly the first two, each before its unlink;
      - a failed publication, an unknown outcome, an unsettled copy, a `Materialized` settle that the port refused, and an unwound cycle each keep their spool through later confirmed sets;
      - a later publication whose confirmation fails supersedes nothing;
      - a journal refusal, an identity mismatch, a fence refusal and an unlink error each keep the spool, are never retried, and leave the cycle's outcome unchanged;
+     - the fake port mirrors C2's cross-check (the registration, the exact `Materialized` bytes, no earlier entry, the recomputed path) and its half-bound watermark, and each of its refusals keeps the spool;
      - a planted file in `staging` that the runtime did not create, and a checkpoint, reclaim nothing;
      - a port-less runtime, and (f)'s legacy golden, are unchanged;
      - the steady-state bound.
