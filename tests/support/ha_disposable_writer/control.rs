@@ -1112,7 +1112,10 @@ impl Control {
     /// index of its `command_completed`. S2d journals that completion before
     /// it replies, so a reply lost on the transport is settled by the
     /// journal: the command applied exactly when its successful completion
-    /// is there. A refusal changes nothing.
+    /// is there. A refusal changes nothing. Every sent command returns only
+    /// once its completion is captured, so the next command's cursor is past
+    /// it: a refusal's completion can never settle a later command's lost
+    /// reply, however far the stderr drain lags the reply.
     fn task_command(&mut self, op: &'static str, task: ParkTask) -> HarnessResult<usize> {
         let from = self.journal_cursor();
         let previous = self.ledger.lock().parks[task.index()];
@@ -1121,6 +1124,7 @@ impl Control {
         } else {
             TaskState::Unparked
         };
+        let command = json!({ "op": op, "task": task.name() });
         self.ledger.lock().parks[task.index()] = Some(TaskState::Unresolved);
         let sent = if op == "park" {
             self.client.park(task.name())
@@ -1134,11 +1138,17 @@ impl Control {
             }
             Err(error) if definite(&error) => {
                 self.ledger.lock().parks[task.index()] = previous;
+                if matches!(error, ha_control::Error::Remote { .. }) {
+                    self.decide(
+                        Instant::now() + JOURNAL_LAG,
+                        &format!("command_completed for the refused {op} {}", task.name()),
+                        |events| command_completed(events, from, &command).map(Ok),
+                    )?;
+                }
                 return Err(self.failed(op, error));
             }
             Err(error) => Some(error),
         };
-        let command = json!({ "op": op, "task": task.name() });
         let completed = self.decide(
             Instant::now() + JOURNAL_LAG,
             &format!("command_completed for {op} {}", task.name()),

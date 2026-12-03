@@ -83,6 +83,9 @@ pub struct WriterSpec {
     /// Set after the inherited environment is scrubbed.
     env: Vec<(OsString, OsString)>,
     control: Option<Capability>,
+    /// A disposable-v1 start's image root, while the start has no capacity
+    /// file of its own.
+    capacity_root: Option<PathBuf>,
     /// Self-test only: a program other than the server binary.
     program: Option<PathBuf>,
     /// An operator command: its whole stdout is kept for `wait_tool`.
@@ -99,6 +102,7 @@ impl WriterSpec {
             args,
             env: Vec::new(),
             control: None,
+            capacity_root: None,
             program: None,
             collect_stdout: false,
             inject_post_spawn_failure: false,
@@ -135,7 +139,10 @@ impl WriterSpec {
     /// A DD-009 disposable-v1 writer on a loopback ephemeral port: no
     /// database path (each attempt restores its own), its image root, the
     /// authority target, the emulator key file and the archive policy. The
-    /// archive runtime gets the same key file by path, never the key.
+    /// archive runtime gets the same key file by path, never the key. Its
+    /// mandatory capacity file (C2d) is the image root's generated one,
+    /// which `Fixture::spawn_writer` supplies, unless the row gives its own
+    /// ([`Self::capacity_file`]).
     pub fn disposable(image_root: &Path, target: &Path, key: &Path, policy: &Path) -> Self {
         let mut args: Vec<OsString> = ["--writer-profile", "disposable-v1", "--writer-image-root"]
             .map(OsString::from)
@@ -161,7 +168,9 @@ impl WriterSpec {
         args.push(key.into());
         args.push("--archive-policy-file".into());
         args.push(policy.into());
-        Self::with_args(args).with_env(SHARED_KEY_VAR, key)
+        let mut spec = Self::with_args(args).with_env(SHARED_KEY_VAR, key);
+        spec.capacity_root = Some(image_root.to_path_buf());
+        spec
     }
 
     /// An operator command of the same binary, such as `authority init`. It
@@ -210,12 +219,21 @@ impl WriterSpec {
     }
 
     /// `--writer-image-capacity-file <path>`: the writer-image capacity file
-    /// (`capacity::CapacityFile`) of a disposable-v1 start.
+    /// (`capacity::CapacityFile`) of a disposable-v1 start. A start given its
+    /// own file no longer needs its root's generated one.
     #[must_use]
     pub fn capacity_file(mut self, path: &Path) -> Self {
         self.args.push("--writer-image-capacity-file".into());
         self.args.push(path.into());
+        self.capacity_root = None;
         self
+    }
+
+    /// The image root of a disposable-v1 start that has no capacity file of
+    /// its own yet: `Fixture::spawn_writer` gives it the root's generated
+    /// file. `None` for every other spec.
+    pub fn needs_capacity(&self) -> Option<&Path> {
+        self.capacity_root.as_deref()
     }
 
     /// Hands the child a control capability by path, and only by path.

@@ -422,6 +422,53 @@ fn reclaim_cross_checks_name_path_materialized_state_and_bytes() {
     }
 }
 
+/// Pool review 9e5b16c8 F2, coordinator ruling: reclamation is per
+/// registration (the open state). A reclaimed name reclaims again only once
+/// it is reserved and settled as materialized again. Without that
+/// re-registration, a reclaim of it refuses as a call, writing nothing, and
+/// as a raw duplicate line.
+#[test]
+fn a_reclaimed_name_reclaims_again_only_after_its_re_registration() {
+    let (_temp, dir, j) = fixture();
+    let staging = dir.join("staging");
+    let record = reclaim_record(1);
+    let path = staging.join(&record.spool);
+    let refused = |j: &WorkJournal| {
+        let before = files(&dir);
+        assert_eq!(
+            j.reclaim(&staging, &path, &record),
+            Err(Unknown::Invalid("reclaim: not an open materialized spool"))
+        );
+        assert_eq!(files(&dir), before);
+    };
+    j.append(&reserved(1)).unwrap();
+    j.append(&settled(1, true)).unwrap();
+    j.reclaim(&staging, &path, &record).unwrap();
+    refused(&j);
+    j.append(&reserved(1)).unwrap();
+    refused(&j);
+    j.append(&settled(1, true)).unwrap();
+    let seq = j.state().last_seq;
+    j.reclaim(&staging, &path, &record).unwrap();
+    let state = j.state();
+    assert_eq!(state.last_seq, seq + 1);
+    assert!(state.materialized.is_empty(), "{state:?}");
+    assert_eq!(read(&dir).unwrap(), state);
+    refused(&j);
+    OpenOptions::new()
+        .append(true)
+        .open(segment(&dir, 1))
+        .unwrap()
+        .write_all(&encode(&Line {
+            seq: seq + 2,
+            entry: Entry::SpoolReclaimed {
+                record: record.clone(),
+            },
+        }))
+        .unwrap();
+    assert_eq!(read(&dir), Err(Unknown::Invalid("work journal corrupt")));
+}
+
 #[test]
 fn nothing_is_replaced_renamed_or_deleted() {
     let (_temp, dir, j) = fixture();

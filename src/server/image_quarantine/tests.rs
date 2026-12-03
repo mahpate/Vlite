@@ -32,6 +32,20 @@ fn context() -> Context {
     }
 }
 
+/// An exact native authority revision: 32 lowercase hex.
+pub(super) const REVISION: &str = "0123456789abcdef0123456789abcdef";
+
+/// Revisions that are not an exact native authority revision: empty, short,
+/// long, uppercase or not hex.
+pub(super) const MALFORMED_REVISIONS: [&str; 6] = [
+    "",
+    "1",
+    "0123456789abcdef0123456789abcde",
+    "0123456789abcdef0123456789abcdef0",
+    "0123456789ABCDEF0123456789ABCDEF",
+    "0123456789abcdef0123456789abcdeg",
+];
+
 fn key(epoch: u64, nonce: u8) -> AttemptKey {
     AttemptKey {
         context: context(),
@@ -58,7 +72,7 @@ pub(super) fn fixture() -> (Lifecycle, Fake) {
         prepared: Ok(PreparedBinding {
             key: key(4, 1),
             root: root.clone(),
-            observed_revision: 1,
+            observed_revision: REVISION.into(),
             observed_etag: "prepared-etag".into(),
             base_set: "prepared-base".into(),
             base_digest: "exact-base".into(),
@@ -314,6 +328,24 @@ fn dd009_s6_prepared_base_accepts_same_epoch_but_not_future_epoch() {
         validate(r, &context(), "operation"),
         Err(Unknown::Invalid("prepared identity or base binding"))
     );
+}
+
+/// Slice E ruling D7: a prepared binding carries the authority's exact
+/// native revision, compared by equality only. One that is not 32
+/// lowercase hex is refused like an unset one.
+#[test]
+fn dd009_s6_prepared_binding_carries_the_exact_native_revision() {
+    let (_, mut fake) = fixture();
+    let r = roster(&mut fake);
+    assert_eq!(validate(r, &context(), "operation"), Ok(()));
+    for malformed in MALFORMED_REVISIONS {
+        r.attempts[0].prepared.as_mut().unwrap().observed_revision = malformed.into();
+        assert_eq!(
+            validate(r, &context(), "operation"),
+            Err(Unknown::Invalid("prepared identity or base binding")),
+            "{malformed:?}"
+        );
+    }
 }
 
 #[test]

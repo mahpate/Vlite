@@ -40,7 +40,7 @@ use ha_disposable_writer::control::{
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
 use ha_disposable_writer::fixture::{
-    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case, run_case_with,
+    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case,
 };
 use ha_disposable_writer::frames::{
     self, Announcements, AttemptExpectation, Frame, FrameReader, JournalEvent, Ring, StdoutEvent,
@@ -74,7 +74,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 73] = [
+const EXPECTED_TESTS: [&str; 74] = [
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -102,6 +102,7 @@ const EXPECTED_TESTS: [&str; 73] = [
     "data_port_calls_are_serialized_and_request_ids_tracked",
     "data_port_requests_encode_each_method_with_and_without_a_json_body",
     "data_port_sends_every_method_with_a_json_body_or_none",
+    "disposable_starts_take_their_roots_generated_capacity_file",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
     "endpoint_gate_reads_no_cloud_credentials",
@@ -240,6 +241,25 @@ fn files(root: &Path) -> Vec<PathBuf> {
 
 fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The names in `dir`, sorted.
+fn entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The argv of the live child `pid`, as the kernel holds it.
+fn argv_of(pid: u32) -> Vec<OsString> {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let args = cmdline.strip_suffix(&[0]).expect("a NUL-terminated argv");
+    args.split(|byte| *byte == 0)
+        .map(|arg| OsStr::from_bytes(arg).to_owned())
+        .collect()
 }
 
 fn stdout(text: &str) -> Frame {
@@ -2351,6 +2371,8 @@ s7_test! {
             }
             assert!(!args.iter().any(|arg| arg == "--create-if-missing"), "no database is created: {args:?}");
             assert_eq!(spec.env(), [(OsString::from("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE"), files.key.clone().into_os_string())]);
+            // C2d: the start takes its root's generated capacity file, which the fixture adds at spawn.
+            assert_eq!(spec.needs_capacity(), Some(files.image_root.as_path()));
             let mut writer = fixture.spawn_writer("refusal", spec)?;
             let mut control = writer.wait_control(soon(30))?;
             let expected = AttemptExpectation {
@@ -2373,7 +2395,9 @@ s7_test! {
             assert!(events.iter().any(|event| event.event == "go_gate" && event.detail == json!({"ok": true})));
             assert!(!events.iter().any(|event| matches!(event.event.as_str(), "attempt_announced" | "continue_gate" | "authority_attached")));
             assert!(!writer.ring().frames.iter().any(|frame| frame.stream == Stream::Stdout && frame.text.starts_with("LISTENING")));
-            assert_eq!(std::fs::read_dir(&files.image_root).unwrap().count(), 0, "no attempt directory");
+            // It passed C2d's capacity checks, which open the volume's capacity ledger (C1), and
+            // allocated no attempt directory.
+            assert_eq!(entry_names(&files.image_root), ["capacity-v1"], "only the capacity ledger");
             assert!(writer.journal_violations().is_empty(), "{:?}", writer.journal_violations());
             // The authority is exactly as created.
             assert_eq!(fixture.show_authority("authority-show", &files)?, created);
@@ -2927,10 +2951,7 @@ s7_test! {
     /// decision 31(b)'s bound, and a file inside the image root, are refused and write nothing.
     /// Once the root exists, the probe measures the root itself.
     fn capacity_file_is_generated_from_the_probe_of_the_exact_binary() {
-        // Every probe hashes the whole debug binary, which an unoptimized SHA-256 takes seconds
-        // to do, so this case gets four times the default budget.
-        let budget = FixtureOptions { budget: Duration::from_secs(240), ..FixtureOptions::default() };
-        run_case_with("capacity-file", budget, |fixture| {
+        run_case("capacity-file", |fixture| {
             let files = fixture.authority_files("cap")?;
             let parent = files.image_root.parent().unwrap().to_path_buf();
             assert!(!files.image_root.exists(), "the writer creates its image root itself");
@@ -2985,6 +3006,106 @@ s7_test! {
             let rooted = fixture.capacity_file("root", &files, &options)?;
             assert_eq!(rooted.measurement.volume.measured, capacity::Measured::Root);
             assert_eq!(rooted.measurement.platform, file.measurement.platform);
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// C2d makes `--writer-image-capacity-file` mandatory for every disposable-v1 start, so the
+    /// fixture supplies it. A start with no file of its own gets its image root's generated
+    /// file, `authority-<label>/capacity-<name>.json`, from one probe of that root
+    /// (`probe-<label>-<name>`) at the root's first start. A later start on the same root reuses
+    /// it, another root gets its own, and a start given its own file keeps exactly that one. The
+    /// child's argv carries the file once, after its other arguments. The server accepts it: each
+    /// start passes the capacity checks and opens the volume's ledger, then refuses
+    /// `writer_image_base_missing` at an authority with no base. A root outside the fixture's
+    /// authority layout is refused before anything is probed, written or spawned.
+    fn disposable_starts_take_their_roots_generated_capacity_file() {
+        run_case("capacity-flip", |fixture| {
+            let files = fixture.authority_files("flip")?;
+            fixture.init_authority("authority-init", &files, WriterProfile::DisposableV1)?;
+            let spec = files.disposable();
+            assert_eq!(spec.needs_capacity(), Some(files.image_root.as_path()));
+            assert!(!spec.args().iter().any(|arg| arg == "--writer-image-capacity-file"), "{:?}", spec.args());
+            assert_eq!(spec.capacity_file(&files.dir.join("capacity-own.json")).needs_capacity(), None, "its own file");
+            assert_eq!(WriterSpec::legacy_local(&files.dir.join("legacy.vlite")).needs_capacity(), None);
+            assert_eq!(WriterSpec::tool(["authority"]).needs_capacity(), None);
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: 2 };
+            // Each start waits at its go gate, so its argv can be read; once released, it refuses
+            // at the missing base, which the server reads only after the capacity checks.
+            let start = |fixture: &mut Fixture, label: &str, spec: WriterSpec| -> HarnessResult<Vec<OsString>> {
+                let capability = fixture.capability(label)?;
+                let mut writer = fixture.spawn_writer(label, spec.control(&capability))?;
+                let mut control = writer.wait_control(soon(30))?;
+                let argv = argv_of(writer.pid());
+                let refused = match control.go() {
+                    Ok(()) => control.wait_attempt(&expected, soon(30)).expect_err("no attempt without a base"),
+                    Err(error) => error,
+                };
+                assert_eq!(refusals::reported(&refused), WRITER_IMAGE_BASE_MISSING.expected(), "{label}: {refused}");
+                let status = writer.exit_status()?.expect("the refusing start was reaped");
+                assert_eq!(status.code(), Some(1), "{label}: {status:?}");
+                assert_eq!(argv[0], WriterSpec::program().as_os_str(), "{label}");
+                Ok(argv[1..].to_vec())
+            };
+            let probes = |fixture: &Fixture| -> Vec<String> {
+                entry_names(&fixture.root().join("logs"))
+                    .iter()
+                    .filter_map(|name| name.strip_prefix("probe-")?.strip_suffix(".stdout.log").map(str::to_owned))
+                    .collect()
+            };
+            let with_file = |files: &fixture::AuthorityFiles, path: &Path| files.disposable().capacity_file(path).args().to_vec();
+            // The root's first start: one probe of the absent root, then the file, once, last.
+            let generated = files.dir.join("capacity-a.json");
+            assert_eq!(start(fixture, "first", files.disposable())?, with_file(&files, &generated));
+            assert_eq!(probes(fixture), ["flip-a"]);
+            let file = fixture.generated_capacity(&files.image_root)?;
+            assert_eq!(file.path, generated);
+            assert_eq!(file.measurement.volume.measured, capacity::Measured::Parent);
+            assert_eq!(std::fs::symlink_metadata(&generated).unwrap().permissions().mode() & 0o777, 0o600);
+            let bytes = std::fs::read(&generated).unwrap();
+            assert_eq!(sha256_of(&bytes), file.sha256);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), file.document);
+            assert_eq!(file.document, capacity::document(&file.measurement, &capacity::CapacityOptions::default())?);
+            assert_eq!(entry_names(&files.image_root), ["capacity-v1"], "the capacity ledger (C1) and no attempt");
+            // A later start on the same root reuses the file: no second probe, the same bytes.
+            assert_eq!(start(fixture, "second", files.disposable())?, with_file(&files, &generated));
+            assert_eq!(probes(fixture), ["flip-a"], "one probe per root");
+            assert_eq!(std::fs::read(&generated).unwrap(), bytes);
+            // Another root of the same authority gets its own file from its own probe.
+            std::fs::create_dir(files.dir.join("b")).unwrap();
+            std::fs::set_permissions(files.dir.join("b"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let other = fixture::AuthorityFiles { image_root: files.dir.join("b").join("writer-images"), ..files.clone() };
+            let generated_b = files.dir.join("capacity-b.json");
+            assert_eq!(start(fixture, "other-root", other.disposable())?, with_file(&other, &generated_b));
+            assert_eq!(probes(fixture), ["flip-a", "flip-b"]);
+            assert_eq!(fixture.generated_capacity(&other.image_root)?.path, generated_b);
+            // A start given its own file keeps exactly that one, and nothing is generated for it.
+            let own = fixture.capacity_file("own", &files, &capacity::CapacityOptions::default())?;
+            assert_eq!(start(fixture, "own-file", own.apply(files.disposable()))?, with_file(&files, &own.path));
+            assert_eq!(probes(fixture), ["flip-a", "flip-b", "own"]);
+            assert_eq!(std::fs::read(&generated).unwrap(), bytes);
+            // A root outside the layout is refused before anything is probed, written or spawned.
+            let foreign = fixture::AuthorityFiles { image_root: files.dir.join("writer-images"), ..files.clone() };
+            let refused = fixture.spawn_writer("foreign", foreign.disposable()).unwrap_err();
+            assert_eq!(refused.kind(), Kind::Fixture, "{refused}");
+            assert!(refused.message().contains("is not authority-<label>/<name>/writer-images"), "{refused}");
+            assert!(!fixture.root().join("logs/foreign.stdout.log").exists(), "nothing spawned");
+            let outside = std::env::temp_dir().join(format!("authority-flip-{}", fixture.containers().id()));
+            for root in [
+                outside.join("a").join("writer-images"),
+                files.dir.join("c").join("images"),
+                files.dir.join("abcdefghi").join("writer-images"),
+                fixture.root().join("flip").join("a").join("writer-images"),
+                fixture.root().join("authority-FLIP").join("a").join("writer-images"),
+            ] {
+                let refused = fixture.generated_capacity(&root).unwrap_err();
+                assert_eq!(refused.kind(), Kind::Fixture, "{}: {refused}", root.display());
+                assert!(refused.message().contains("in this fixture's root, so it has no generated capacity file"), "{}: {refused}", root.display());
+            }
+            assert_eq!(probes(fixture), ["flip-a", "flip-b", "own"], "nothing probed");
+            assert_eq!(entry_names(&files.dir), ["a", "b", "capacity-a.json", "capacity-b.json", "capacity-own.json", "policy.json", "target.json"]);
             Ok(())
         });
     }
@@ -4216,14 +4337,16 @@ const SCRIPTED_CONTROL_TEST: &str =
 type ScriptLine = (&'static str, Value, Value);
 
 /// One command the scripted control expects: its op and task, the journal lines it writes
-/// before and after the command's completion, the code it refuses with, if any, and whether it
-/// replies at all.
+/// before and after the command's completion, the code it refuses with, if any, whether it
+/// journals a refusal's completion (S2d always does; `false` scripts that contract broken), and
+/// whether it replies at all.
 struct ScriptStep {
     op: &'static str,
     task: Option<&'static str>,
     before: Vec<ScriptLine>,
     after: Vec<ScriptLine>,
     refusal: Option<&'static str>,
+    completion: bool,
     reply: bool,
 }
 
@@ -4254,6 +4377,7 @@ fn scripted_control() -> ! {
         before,
         after,
         refusal,
+        completion: true,
         reply,
     };
     let script = vec![
@@ -4326,6 +4450,16 @@ fn scripted_control() -> ! {
             None,
             true,
         ),
+        // A refused unpark whose completion is never journaled.
+        ScriptStep {
+            op: "unpark",
+            task: Some("monitor"),
+            before: vec![],
+            after: vec![],
+            refusal: Some("conflict"),
+            completion: false,
+            reply: true,
+        },
     ];
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback control port");
     let port = listener.local_addr().expect("its address").port();
@@ -4374,12 +4508,14 @@ fn scripted_control() -> ! {
                 "OK null\n".to_owned()
             }
             Some(code) => {
-                journal(
-                    "command_completed",
-                    id,
-                    &command,
-                    &json!({"ok": false, "code": code, "error": "refused"}),
-                );
+                if step.completion {
+                    journal(
+                        "command_completed",
+                        id,
+                        &command,
+                        &json!({"ok": false, "code": code, "error": "refused"}),
+                    );
+                }
                 format!("ERR {code} \"refused\"\n")
             }
         };
@@ -4398,8 +4534,10 @@ s7_test! {
     /// S2d does, so every case is exact. A refused park changes nothing, even when its reply is
     /// lost. A park that raced the monitor's entry is settled by an unpark, then sent again, and
     /// returns the entry after it. An unpark whose reply is lost is settled by its journaled
-    /// completion. A shutdown that entered its park point before its park is not parked. Parks
-    /// still outstanding at finish kill the child. Local refusals send nothing.
+    /// completion. A shutdown that entered its park point before its park is not parked. A
+    /// refusal returns only once its journaled completion is captured, and one whose completion
+    /// never comes is a protocol failure. Parks still outstanding at finish kill the child. Local
+    /// refusals send nothing.
     fn parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal() {
         if std::env::var_os(SCRIPTED_CONTROL_VAR).is_some() {
             scripted_control();
@@ -4456,6 +4594,12 @@ s7_test! {
         assert_eq!(late.kind(), Kind::Protocol, "{late}");
         assert!(late.message().contains("entered its park point at journal event 22, before the park at 23: it is not parked"), "{late}");
         assert_eq!(ledger.outstanding(), ["monitor parked", "shutdown parked"]);
+        // A refusal returns only once its completion is captured, so it can never settle a later
+        // command's lost reply. A refusal whose completion never comes is a protocol failure.
+        let silent = control.unpark(ParkTask::Monitor).unwrap_err();
+        assert_eq!(silent.kind(), Kind::Protocol, "{silent}");
+        assert!(silent.message().contains("showed no command_completed for the refused unpark monitor: the deadline passed"), "{silent}");
+        assert_eq!(ledger.outstanding(), ["monitor parked", "shutdown parked"], "a refusal changes nothing");
         assert!(child.journal_violations().is_empty(), "{:?}", child.journal_violations());
         let root = fixture.root().to_path_buf();
         let failed = fixture.finish().expect_err("outstanding parks fail finish");
@@ -4698,6 +4842,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 73);
+        assert_eq!(EXPECTED_TESTS.len(), 74);
     }
 }

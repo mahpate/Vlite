@@ -15,7 +15,36 @@ fn golden_v1() {
     let record = classification();
     assert_eq!(
         records::hex(&digest(&record)),
-        "a7e5041dccad3d36daf25a20d603340b58cb8f31c8e92ad189f7118a49d9758b"
+        "dece3a950ac16aba93b1e6d01731ba3d7a8c69dd804f67b788e5fa16fe0135fa"
+    );
+}
+
+/// Slice E ruling D7: an attempt's item evidence encoding is versioned by
+/// its context's measurement, `attempt-v3` unmeasured and `attempt-v4`
+/// measured (as a registered attempt's, `golden_v2_all_attempt_shapes_replay`).
+/// Both carry the exact native observed revision.
+#[test]
+fn golden_v3_and_v4_item_evidence() {
+    let (_, mut fake) = fixture();
+    let mut attempt = roster(&mut fake).attempts[0].clone();
+    let mut digests = Vec::new();
+    for measurement in [
+        None,
+        Some(MeasurementProfile {
+            measurement_profile_id: "test-only-measurement".into(),
+            capacity_profile_digest: "test-only-capacity-digest".into(),
+        }),
+    ] {
+        attempt.key.context.measurement = measurement;
+        let item = classify(&attempt, None, None, None, Ok(OwnerWitness::Closed));
+        digests.push(records::hex(&item.evidence_digest));
+    }
+    assert_eq!(
+        digests,
+        [
+            "90a7758e51bb8d9ba6901d9867d98ccbc828300593f0db54fd8f5df57c3597a7",
+            "19f891e3fce48db8fd3cf43a25a51c8b8b23016f3f6783c0266768d165f5ec21"
+        ]
     );
 }
 
@@ -277,7 +306,7 @@ fn amended() -> (Lifecycle, super::tests::Fake) {
 
 fn restore() -> RestoreBinding {
     RestoreBinding {
-        observed_revision: 1,
+        observed_revision: super::tests::REVISION.into(),
         observed_etag: "base-etag".into(),
         base_set: "base".into(),
         base_digest: "base-digest".into(),
@@ -409,6 +438,36 @@ fn zero_revision_is_not_a_receipt() {
     ));
 }
 
+/// Slice E ruling D7: a registered restore binding, prepared or claimed,
+/// carries the authority's exact native revision; one that is not 32
+/// lowercase hex is refused like an unset one.
+#[test]
+fn a_registered_restore_binding_carries_the_exact_native_revision() {
+    let claimed = |restore| AttemptEvidence::Claimed {
+        restore,
+        writer: "writer-2".into(),
+    };
+    let shapes: [fn(RestoreBinding) -> AttemptEvidence; 2] = [AttemptEvidence::Prepared, claimed];
+    for shape in shapes {
+        let (lifecycle, mut fake) = amended();
+        roster(&mut fake).registered[0].evidence = shape(restore());
+        assert_eq!(
+            validate(roster(&mut fake), &lifecycle.context, "operation"),
+            Ok(())
+        );
+        for malformed in super::tests::MALFORMED_REVISIONS {
+            let mut binding = restore();
+            binding.observed_revision = malformed.into();
+            roster(&mut fake).registered[0].evidence = shape(binding);
+            assert_eq!(
+                validate(roster(&mut fake), &lifecycle.context, "operation"),
+                Err(Unknown::Invalid("registered restore binding")),
+                "{malformed:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn golden_v2_all_attempt_shapes_replay() {
     let mut goldens = Vec::new();
@@ -455,24 +514,24 @@ fn golden_v2_all_attempt_shapes_replay() {
     }
     let expected = [
         (
-            "17c3dba3459185e2ed67e4a3f83d26868dd1fddf2cc4bae231c8cb7cc9cc7607",
-            Some("894dc4a6d6b471b3fb6ca0a3be209f8edd44357be08555fa2262e9f5ea4a61c2"),
+            "a55c40666d2c31b44117f5de37e6239c3fe43631a52a99abecb317e723e3c681",
+            Some("d9d72ed0500a4eb58caeaca2c52c0b1db1ec79930e48cb81d313be2f900ad776"),
         ),
         (
-            "d1f95dffe22ebdeae9b6528fffa9a0cec1dce424118a3b9746de6a558a00bd5b",
-            Some("8da3cd0cfe1d5a9ea09e554e27262fee63ddcbd113fded80943e01eb48d6f5f5"),
+            "00d8982ce37aa16f55d946dd8dfb9e075a64ca4536aa0c30ef3b670d7b7bd7cf",
+            Some("f6b67d2f9be7c641dac5842a7bc1936b58c157a57c4724218327fd2fc2b769f6"),
         ),
         (
-            "06576392f81b9014f4c6eab18700df23de85fd29d45ff0ffe9b3789e7f224fb1",
+            "e70045409b4737acfdb6b5bd8caa9c58245048ad68fc92620fa1e736d892235f",
             None,
         ),
         (
-            "0bf5bc10f46df5de005fdf44d41f4d4c533966b9b4307cbd8ffdd90bed3780b1",
-            Some("08fb5438a92890cb76c71b1e81949fe9e985b29db18cad3170b17801b0881b37"),
+            "26b9f13164238cf50cfb11a0123dac2721eecacfcbfc8a1ff24fa4e31f6ec624",
+            Some("550d58598ebdb17d2bac08adc05fa24beccadc306a9ad5077013c84c8316b064"),
         ),
         (
-            "034592df22cc1396de914620e2e1fefcadc7571512fc7eabb4a0f8eb57ef5cee",
-            Some("1c1199c8f54d6fbbe53f96384b874636c0ec2f54d91114b08030fb3a1dab7fa0"),
+            "7d3af2da3ba2d9560342c4d1ac9071f30265891f5d8fd8795c1f8bfe4609d2c1",
+            Some("fdc47b6536e2e3d75662f448fcdfd5944864bfd5ce999cab0610112d5da7e1cf"),
         ),
     ]
     .into_iter()
@@ -494,7 +553,7 @@ fn golden_v2_and_json_restart_replay() {
     assert_eq!(record, replay);
     assert_eq!(
         records::hex(&digest(&record)),
-        "bce44374f0f135e5d77b44da6ce5e0aaa1bd27a27061323bddb78431c308b9f9"
+        "17fa8116f6b9314489eb901961149b3694c00bf47a949fae2d71c07391ca4afd"
     );
     let memory = Memory::default();
     let owner = Owner(Cell::new(true));
