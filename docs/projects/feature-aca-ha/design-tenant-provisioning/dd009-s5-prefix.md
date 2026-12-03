@@ -46,9 +46,11 @@
   | `80565cb5` | Slice E0: the suffix facade and suffix-only ownership |
   | `4716f71c` | Seed-publish integration, the scan fix and slice E0: their evidence (red, mutants, validation) and E0's published signatures |
   | `4c19b287` | Slice E2: the exact landed gate |
-  | (this commit) | Slice E2: its evidence (red, mutants, validation) |
+  | `9b075959` | Slice E2: its evidence (red, mutants, validation) |
+  | `5c2e2672` | Slice E4: the transfer route |
+  | (this commit) | Slice E4: its evidence (red, mutants, validation), and the freeze of E5's signatures |
 
-  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`), `11f15d17` (`d386fc1b`) and `185c102f` (`700a5a96`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly. `185c102f` brought one row of `docs/HA-ACA.md` (S2's `writer_image_attempt_exists`) and the UI's `tests/admin_tools.test.cjs` change (`d7b37d6a`), beside which E0's `operation_suffix_only` lines merged unchanged, as checked at E0; it touched no code file these slices edit. Other merges: `481948b2` merges the pool's seed-publish facade `9d105054`, which is built on HA `b417e420` (batch 21) and so brings it too; `61dfa9b2` merges `5ceaf8a4`, pushed alone on `324fb40c` for batch 24. Both merged cleanly.
+  Merges of `mahpate-vlite-ha-continue`: `d4efbe87` (`68a4d5fc`), `4551afc2` (`23ff83a8`), `f15523ea` (`24200a3b`), `2332dd3e` (`6005c9df`), `6808e377` (`a26961bd`), `7d6fe2eb` (`354a7bb4`), `f0145500` (`83e06f1b`), `eb159738` (`63197e0f`), `a9bb9456` (`2fe62062`), `a7829c53` (`f99c4ad3`), `e5119a01` (`617be8f1`), `11f15d17` (`d386fc1b`), `185c102f` (`700a5a96`) and `8c6f9b9e` (`ab294867`). Merges of `mahpate-ha-docs`: `a76efb14` (`a20c0b0b`), `70042e58` (`eaebb98e`), `827d4d13` (`d9632aa0`) and `f8e56920` (`c59b627c`). Only `7d6fe2eb` changed a file in this write scope: it brought the pool's four G4 survivor tests (`dd733003`, peer task `0f651f0c`) into `failover_phase_two_tests.rs`, unedited here, and they pass in the merged head's full lib. `a7829c53` changed only two shared files this file's later slices also edit: `docs/HA-ACA.md`, and `tests/graph_surface_parity.rs`, where S6 slice B's two `APPROVED_OPENAPI_ADDITION_EDITS` entries were merged beside the `retired` entry. `e5119a01` brought one line of `docs/HA-ACA.md`, eleven of `tests/graph_surface_parity.rs` and four of `src/openapi.json` (S3 and S4 work), and `11f15d17` four lines of `docs/HA-ACA.md`; none touched a code file the slices below edit, and each merged cleanly. `185c102f` brought one row of `docs/HA-ACA.md` (S2's `writer_image_attempt_exists`) and the UI's `tests/admin_tools.test.cjs` change (`d7b37d6a`), beside which E0's `operation_suffix_only` lines merged unchanged, as checked at E0; it touched no code file these slices edit. `8c6f9b9e` (batch 26b: S6 C1's capacity module, E3′'s K3 replay tests, S8 harness inputs and a D7 deflake) touched no file in this scope. Other merges: `481948b2` merges the pool's seed-publish facade `9d105054`, which is built on HA `b417e420` (batch 21) and so brings it too; `61dfa9b2` merges `5ceaf8a4`, pushed alone on `324fb40c` for batch 24; and `a74c85da` merges the pool's E1 `e881bc10` (built on `4716f71c`; it adds only `failover_suffix*` files and its own `dd009-e1-suffix-journal.md`). All three merged cleanly.
 
 ## G3/T4: every acting phase-two transition re-reads the reservation claim
 
@@ -2368,41 +2370,136 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
     ```
 
     `Reconciling` settles only to an exact G4 `Landed`. An unchanged expected ETag stays indeterminate. The same E with other bytes is `Lost`, and a later non-candidate record is `Overtaken`; both remain Pending, never minted.
-  - **E5 (pool)**, in `failover_suffix/driver.rs`. This is a draft, to be frozen at E5's kickoff once E1-E3 land. Each port returns typed evidence built from the existing verifiers, never caller strings:
+  - **E5 (pool)**, in `failover_suffix/driver.rs`. **Frozen** against E1 `e881bc10`, K3 with E3 and E3′ (HA `ab294867`) and E4 `5c2e2672`. The identifiers and parameter lists below are binding. E5 may add private helpers, test fakes and the additive accessors listed after the code. Each port returns typed evidence built from the existing verifiers, never a caller string. No port gets a production constructor before D9's prerequisites, so E5's tests fake every port.
 
     ```rust
-    pub(in crate::server) trait StartupPort {      // S2: observe the one claim at E+1; the platform starts the writer
-        fn claim(&self, landed: &TransferLanded) -> Result<ClaimObserved, PortError>;          // claim.json bytes, ETag, S2 Receipt
+    use crate::server::{control_state, reader_apply::closure};
+    use crate::server::tenant_provisioning::{Operations, SuffixOwned, TransferLanded};
+    use super::{ResolvedSuffixCompletion, SuffixPending, SuffixResult, contract};
+
+    /// Why a port has no evidence for this run.
+    pub(in crate::server) enum PortError {
+        /// Missing, unreadable, invalid or changed evidence, or a bound: E1's six categories, never S6's `Unknown`.
+        Pending(contract::PendingReason),
+        /// An effect's outcome is unknown: the run stops; the action stays unresolved and is never repeated blindly.
+        Unresolved(contract::ReceiptRef),
+        /// Ownership, a resource fence or a cancellation refused: the run stops with this error.
+        Refused(ApiError),
     }
-    pub(in crate::server) trait AdmissionPort {    // S3: first head and the latch
-        fn first_head(&self, claim: &ClaimObserved) -> Result<FirstHeadObserved, PortError>;   // FirstHead, bound to the claim digest
-        fn admitted(&self, head: &FirstHeadObserved) -> Result<AdmissionObserved, PortError>;
+    /// The identity fields the grant cannot derive. S5's caller (E6) supplies them.
+    pub(in crate::server) struct IdentityContext {
+        pub reservation_id: String,        // the phase-two reservation T was issued under
+        pub reservation_generation: u64,
+        pub context_digest: String,        // S6's `Context` digest
+        pub measurement_profile: String,   // the measured-capacity profile (S6 C1)
     }
-    pub(in crate::server) trait RoutePort {        // E4's transfer_route, through the control-state CAS
-        fn publish(&self, plan: &RoutePlan) -> Result<RoutePublished, PortError>;
-        fn read(&self, plan: &RoutePlan) -> Result<Option<RoutePublished>, PortError>;
+    pub(in crate::server) trait HandoffPort {          // S5 (decision 23 slice 3): the guard handoff, forward-only and idempotent
+        fn hand_over(&self, landed: &TransferLanded) -> Result<contract::ReceiptRef, PortError>;   // the guard WriteEnabled for this operation
     }
-    pub(in crate::server) trait ClosureReplayPort { // K3: E3's closure_journal and closure_replay over ClosurePort
-        fn prepare(&self, plan: &ReaderPlan) -> Result<ParentHeldRef, PortError>;              // Prepared, before any reader-affecting route (D3)
-        fn close(&self, held: &ParentHeldRef) -> Result<ResolvedClosure, PortError>;            // Drained, then Closed (replayable)
+    pub(in crate::server) trait StartupPort {          // S2 slice C: the one claim at E+1; the platform starts the writer (D2)
+        fn claim(&self, landed: &TransferLanded) -> Result<contract::StartupBinding, PortError>;
     }
-    pub(in crate::server) trait ClassificationPort { // S6: assess per closed volume round, fresh ports each time
-        fn assess(&self, round: &contract::VolumeRoundRef) -> Result<VolumeOutcome, PortError>; // committed record, or Pending reasons
+    pub(in crate::server) trait AdmissionPort {        // S3 B2, with K1's verify
+        fn first_head(&self, landed: &TransferLanded, startup: &contract::StartupBinding)
+            -> Result<contract::StartupBinding, PortError>;
+        fn admitted(&self, startup: &contract::StartupBinding) -> Result<contract::ReceiptRef, PortError>;
     }
-    pub(in crate::server) fn run_suffix(ops: &Operations, owned: &SuffixOwned, ports: &impl SuffixPorts)
-        -> Result<SuffixResult, ApiError>;
-    pub(in crate::server) fn resolve_completion(ops: &Operations, owned: &SuffixOwned, ports: &impl SuffixPorts)
-        -> Result<SuffixResult, ApiError>;   // the only maker of ResolvedSuffixCompletion
+    pub(in crate::server) struct RoutePlan {
+        pub tenant: String,
+        pub operation_id: String,
+        pub lifecycle_generation: u64,       // L
+        pub expected_route: Option<String>,  // E4's anchor: the reserved route (None: the bootstrap), or this transfer's own receipt route
+        pub route: control_state::Route,     // the successor route at E+1
+        pub route_generation: u64,           // A: the Prepared K3 plan's `route.generation`
+        pub proof_digest: String,            // over the startup binding, the admission receipt and the K3 Prepared checkpoint; never S6 (D4)
+    }
+    pub(in crate::server) trait RoutePort {            // E4: `Snapshot::transfer_route` through `Objects::update`
+        fn publish(&self, plan: &RoutePlan) -> Result<contract::RouteBinding, PortError>;
+        fn read(&self, plan: &RoutePlan) -> Result<Option<contract::RouteBinding>, PortError>;
+    }
+    pub(in crate::server) trait ClosureReplayPort {    // K3 over E3's journal; the adapter holds ClosurePort, ClosureIndex, Sets and VerifiedEnrollment
+        fn binding(&self, identity: &contract::SuffixIdentity, startup: &contract::StartupBinding)
+            -> Result<closure::Binding, PortError>;
+        fn resume(&self, binding: &closure::Binding, owner: &closure::Owner) -> Result<closure::Resumed, PortError>;
+        fn begin(&self, binding: &closure::Binding, owner: &closure::Owner) -> Result<closure::ParentHeld, PortError>;
+        fn supersede(&self, held: closure::ParentHeld) -> Result<closure::ParentHeld, PortError>;   // CR-E3-1 below
+        fn finish(&self, held: closure::ParentHeld) -> Result<closure::ResolvedClosure, PortError>;
+        fn reresolve(&self, binding: &closure::Binding, owner: &closure::Owner, digest: &str)
+            -> Result<closure::ResolvedClosure, PortError>;
+    }
+    pub(in crate::server) enum VolumeOutcome {
+        Committed(contract::ReceiptRef),        // the committed S6 record, read back exactly (native revision string, D7)
+        Pending(Vec<contract::PendingReason>),  // S6's `Unknown`, mapped to E1's categories
+    }
+    pub(in crate::server) trait ClassificationPort {   // S6: `image_quarantine::assess`, with fresh ports per call
+        fn rounds(&self, identity: &contract::SuffixIdentity) -> Result<Vec<contract::VolumeRoundRef>, PortError>;
+        fn assess(&self, identity: &contract::SuffixIdentity, round: &contract::VolumeRoundRef,
+            readers: &closure::ResolvedClosure) -> Result<VolumeOutcome, PortError>;
+    }
+    pub(in crate::server) trait SuffixPorts {
+        type Handoff: HandoffPort;
+        type Startup: StartupPort;
+        type Admission: AdmissionPort;
+        type Route: RoutePort;
+        type Closure: ClosureReplayPort;
+        type Classification: ClassificationPort;
+        fn handoff(&self) -> &Self::Handoff;
+        fn startup(&self) -> &Self::Startup;
+        fn admission(&self) -> &Self::Admission;
+        fn route(&self) -> &Self::Route;
+        fn closure(&self) -> &Self::Closure;
+        fn classification(&self) -> &Self::Classification;
+    }
+    pub(in crate::server) fn run_suffix(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded,
+        context: &IdentityContext, ports: &impl SuffixPorts) -> Result<SuffixResult, ApiError>;
+    pub(in crate::server) fn resolve_completion(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded,
+        context: &IdentityContext, ports: &impl SuffixPorts) -> Result<SuffixResult, ApiError>;   // the only maker of ResolvedSuffixCompletion
     ```
 
-    The order is D3's: admission, K3 Prepared, any reader-affecting route, serving and drain, then K3 Closed.
-    - Every effect re-reads ownership and its resource's version before its final owner check (D2). A failed compare-and-swap repeats both checks.
-    - No production constructor of any port before D9's prerequisites.
+    - **Owner amendments to the draft.**
+      - `landed` and `context` are new driver parameters. `SuffixOwned` keeps only T's receipt, but the startup check needs T's record, and the identity needs the four fields the grant cannot derive.
+      - The ports take E1's `contract` types. `HandoffPort` is new: the handoff is an effect, so it is faked like the others.
+      - `ClosureReplayPort` mirrors K3's own functions one to one (`resume`, `begin`, `ParentHeld::finish`, `reresolve`), with `binding` and `supersede` added.
+    - **Additive edits, which E5 makes:**
+      - in `tenant_provisioning.rs`, one line beside `TransferLanded`'s re-export: `pub(in crate::server) use suffix_journal::SuffixOwned;`. `suffix_journal` is private and the driver is the first user outside it; S5, the file's owner, authorizes this line only. Added now, it would be an unused import.
+      - in `journal.rs`, `SuffixOwned::identity(&self, landed: &TransferLanded, context: &IdentityContext) -> Result<contract::SuffixIdentity, ApiError>`. It builds the identity from the grant's private intent and state exactly as `identity_matches` checks it, with the grant's attempt and fence. It refuses `landed` unless its operation, L and receipt are the grant's.
+      - in `closure.rs`, the read-only `ParentHeld::{route, checkpoint, plan_digest}`: the Prepared plan's `closure::Route`, its checkpoint digest, and the SHA-256 of the plan's canonical bytes.
+    - **The K3 owner.** `closure::Owner { owner_digest: SHA-256 of the identity's (operation_id, attempt), fence: owned.fence_generation() }`. The adapter installs it in the `ClosureIndex` by a fenced takeover before `resume` or `begin`. A later suffix owner (a higher fence) takes over K3 replay the same way and never takes fresh holds.
+    - **The order and the events** (D3). A run reads the committed log (`read_suffix_events`) and walks these steps in order. A committed event under the current identity (attempt and fence) is re-verified, not appended again. One under an earlier owner is history: its step re-resolves the evidence and appends the event under the current identity. An effect is never repeated: its step first reads its resource (the guard, K3's journal, the slot's receipt, S6's ledger) and adopts an applied outcome.
+
+      | Step | Evidence (port) | Event appended | Kind of append (E1) |
+      |---|---|---|---|
+      | 1 | `TransferLanded`: T's sealed record | `LandedBound { receipt }` | settling |
+      | 2 | `HandoffPort::hand_over` (an effect, refused under cancellation) | `HandoffConfirmed { receipt }` | settling |
+      | 3 | `StartupPort::claim`: `claim.json`'s exact bytes and ETag; E+1, W, the nonce and the base checked against `landed.record()`, never T's ETag; `first_head` None | `ClaimObserved { startup }` | settling |
+      | 4 | `AdmissionPort::first_head`: K1 `verify` with `Expect { lifecycle: Some(T's record), route_binding_generation }`, authenticated with the claim digest | `FirstHeadObserved { startup }` | settling |
+      | 5 | `AdmissionPort::admitted`: positive admission for this claim, not an unauthenticated 200 or authority `Serving` | `AdmissionConfirmed { receipt }` | settling |
+      | 6 | K3 `begin`, or `resume` to `Prepared`: holds placed and the plan checkpointed, before any reader-affecting route | `ReaderPlanPrepared { receipt }` (the Prepared checkpoint) | acting |
+      | 7 | `RoutePort::publish` (or `read`, adopting an applied one) at the plan's A, through E4 | `RouteObserved { route }` (A, the route digest, the plan digest) | settling |
+      | 8 | K3 `finish`, or `resume` to `Drained` or `Closed`: serving readback, drain, `Closed` | `ReaderClosed { receipt }` | settling |
+      | 9, per round | `ClassificationPort::rounds`, then per closed volume round in roster order: `assess` with `Lifecycle.reader` from K3's kind (`Handoff(digest)` or `NoReadersRequired(digest)`) | `RoundClosed { round }`, then `QuarantineCommitted { receipt }`, or `PendingClassification { pending }` and the run returns `Pending` | settling, then acting or settling |
+      | 10 | `resolve_completion`: fresh reads of the claim, the first head, admission, the route receipt at its historical A (with its digest still the published one), K3 `reresolve` and every committed S6 record, each compared with its event | `CompletionResolved { completion }` (schema `vlite.transfer-suffix.completion.v1`, one round and one quarantine per volume) | acting |
+      | 11 (E6) | the frozen terminal metadata | `SealPrepared { receipt }`, then `close_transfer_suffix` | acting |
+
+      - `ResolvedSuffixCompletion`'s digest is the SHA-256 of `serde_json::to_vec(&completion)` for the completion step 10 appended. E5 makes it; E6 reads it back from the closed suffix (`completion_digest`) before sealing.
+      - Every acting step calls `suffix_holds` and its adapter re-reads its resource's version just before its final owner check (D2). A failed compare-and-swap repeats both checks.
+      - A port's `Pending` before step 9 returns `SuffixResult::Pending` with nothing appended: the log's last event is the checkpoint, and custody stays held. `Unresolved` and `Refused` stop the run.
+    - **The route** (E4).
+      - The driver builds the `RoutePlan` from the Prepared plan: `route_generation` is its `route.generation`, `route_digest(route)` is its `route.sha256`, and `route.binding_generation` is its `route.binding_generation`. `expected_route` is E4's anchor, read with the plan.
+      - The `RouteBinding` that `RoutePort` returns names the slot's route receipt (`control_state::Receipt`) exactly, and E6's seal checks every field against the slot it seals: `receipt.locator` is `control-state/lifecycle/{tenant}`, `receipt.digest` is the SHA-256 of `serde_json::to_vec(&receipt)`, `receipt.revision` is A in decimal, `generation` is A, and `route_digest` is the receipt's `route_digest`. `plan_digest` is `ParentHeld::plan_digest`.
+      - `publish` that refuses `control_state_generation_mismatch` means A moved after K3 planned. The plan is superseded: never retried at another A. The driver calls `ClosureReplayPort::supersede`, which makes a fresh plan at the current A chained after the superseded checkpoint, with every hold kept; then it publishes again.
+      - Until CR-E3-1 lands, `supersede` answers `PortError::Pending` with category `Changed` and subject `route plan superseded`, and the run stays Pending with every hold kept.
+    - **No readers (decision 32).** With no successor readers (desired 0), K3's plan has no readers and the route has no reader endpoint. K3 still places and proves its holds over the empty old-reader, in-flight, restore and raw-pin inventories (`ClosureKind::NoReadersRequired`). Steps 6 to 8 still run in the same order, `ReaderClosed` carries that `Closed` receipt, and S6 gets `ReaderRequirement::NoReadersRequired(digest)`. `desired == 0` alone is never closure evidence. E5's tests cover both kinds end to end, and so do E6's.
+    - **Under a cancellation** (`owned.cancellation_requested()`, D5), only settling runs: steps 1, 3, 4, 5, 7 and 8 when their evidence already exists, step 2's event when the guard is already write-enabled, and `RoundClosed` and `PendingClassification`. No handoff, K3 `begin` or `supersede`, route publication, S6 commit or completion. The result is `Pending`, with the slot held.
+    - **Change requests** from this freeze, for K3's owner:
+      - **CR-E3-1:** a supersede of a `Prepared` plan whose route generation can no longer publish. It is a new checkpoint for the same binding and owner, chained after the old one, with every hold kept and never an in-place edit.
+      - **CR-E3-2:** the read-only `ParentHeld` accessors listed under the additive edits.
     - S6's binding revisions carry S2's native revision string (D7, done by S2 in C2), compared for equality only.
-  - **E4 (S5)**, in `control_state.rs`:
-    `Snapshot::transfer_route(&self, tenant: &str, operation_id: &str, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, proof_digest: &str) -> Result<Self, ApiError>`. It requires the exact `Transfer` slot at L, and either the expected predecessor route digest or the explicit unrouted bootstrap. It publishes the route and the slot receipt atomically, and the receipt's proof binds the pre-publication startup, admission and plan evidence only (D4: no digest cycle with S6).
+  - **E4 (S5)**, in `control_state.rs` (implemented in `5c2e2672`, with the owner's amendment adding `route_generation`):
+    `Snapshot::transfer_route(&self, tenant: &str, operation_id: &str, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, route_generation: u64, proof_digest: &str) -> Result<Self, ApiError>`. It requires the exact `Transfer` slot at L, and either the expected predecessor route digest or the explicit unrouted bootstrap. It publishes the route and the slot receipt atomically, at exactly `route_generation` (A, the K3 plan's; a retried compare-and-swap refuses `control_state_generation_mismatch`). The receipt's proof binds only the pre-publication startup, admission and plan evidence (D4: no digest cycle with S6).
   - **E6 (S5)**, in `tenant_provisioning.rs`: `Operations::seal_transfer_suffix(&self, intent: &Intent, owned: &SuffixOwned, completion: &ResolvedSuffixCompletion, snapshot: &Snapshot, now: u64) -> Result<Sealed, ApiError>`.
     - It seals `Succeeded { receipt }` with the final E+1 route receipt.
+    - It reads the completion back from the log, so E5 must leave the log in this shape: the last `CompletionResolved` carries exactly this completion (its digest), under the grant's attempt and fence, and only `SealPrepared` events follow it. The completion's `route` must name the slot's receipt (above), and its `startup.epoch` must be the receipt's epoch.
     - A transfer-only completion manifest goes into immutable terminal history (D4). It binds the route receipt, then K3 Closed and the S6 receipts, with no new rendered phase.
     - Then the release, in D8's order (terminal, guard, slot), against exact historical evidence. The generic seal keeps refusing a suffix-owned operation.
 - **Tests.**
@@ -2513,7 +2610,7 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
   | E2-M19 | an `Overtaken` T is read as sealed | killed: the same test |
   | E2-M21 | the guard's `held_by` ignores the holder's identity | killed: `dd009_e2_a_resumer_seals_a_landed_t_only_with_custody`, `dd009_e2_a_settlement_refuses_what_it_cannot_prove`, and three existing guard tests (`dd009_the_holder_transfers_while_every_other_path_is_refused`, `dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer`, `only_the_holder_at_its_current_fence_may_transfer_while_it_holds`) |
 
-### Validation of this push
+### Validation of the push of `9b075959`
 
 At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktree (`validate-push.ps1`):
 
@@ -2522,3 +2619,85 @@ At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktre
 - `guard.rs` changed, so `cargo test --locked --features server --test server_guard_differential` ran: 23 passed (`e2-guard.txt`).
 - Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e2-clippy.txt`). `cargo fmt --check`: clean.
 - `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py` (6 tests), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e2-checks.txt`).
+
+### Slice E4: the transfer route (`5c2e2672`)
+
+- **Basis.** Ruling D10 gives S5 slice E's E4: a transfer-specific route transition, in `control_state.rs` and its inline tests only (report table, "E4: Transfer route transition"). It implements E0's published signature with one parameter its owner adds (below). Rulings D3 (admission, then K3 `Prepared`, then any reader-affecting route), D4 (the receipt's proof binds pre-publication evidence only, and `Succeeded { receipt }` carries the final E+1 route receipt) and D5 (after T, a cancellation allows only exact settling and Pending) apply.
+- **The signature, amended.** `Snapshot::transfer_route(&self, tenant, operation_id, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, route_generation: u64, proof_digest: &str) -> Result<Self, ApiError>`.
+  - `route_generation` is new. It is A, the control-state generation the route is planned to publish at. K3's plan fixes it in advance (`reader_apply::closure::Plan.route.generation`), and `finish` compares it exactly (`check_route`).
+  - Without it, `Objects::update`'s retry after a lost race would re-apply the change to the winner and publish at a generation K3 never planned. The report (3.4) says instead: "if unrelated policy CASes advance A before route commit, retain protections, abandon that plan as superseded and start a fresh coherent plan".
+  - The E0 section's published signature is amended to match.
+- **What it does.** One pure transition, applied through the control-state compare-and-swap, which still runs G9's `keep_route_epochs` and the writer-profile keep after it.
+  - **The slot.** `operation_id` holds the tenant's slot (else `lifecycle_not_reserved`), for kind `transfer`, at lifecycle generation L exactly, and the tenant's writer profile is marked (a DD-009 managed tenant). A requested cancellation refuses `operation_cancelled` (D5). Every other mismatch refuses `lifecycle_transition_unavailable`.
+  - **The plan's generation.** `route_generation` must be this snapshot's next generation, else `control_state_generation_mismatch`, an existing code that `Objects::apply` raises for the same condition. So a retried compare-and-swap publishes nothing.
+  - **The route it replaces.** `expected_route` must equal the slot's anchor, and the published route must digest to it. On the first publication the anchor is the route the reservation found (None for the bootstrap of a tenant never activated). On a later one it is the route of the transfer's own receipt.
+  - **The route.** It is dedicated, authoritative (no `authority_mode`), writer-only and the same tenant's, with a positive epoch and a 64-hex proof.
+    - A first publication over a predecessor needs an authoritative dedicated predecessor, and keeps its lineage and audience.
+    - A first publication's epoch (on either path) is above every epoch the lineage ever published, in the directory and the retained G9 floors. So a transfer route never reuses or rolls back an epoch; G9 alone allows an equal one.
+    - A later publication changes only the reader endpoint. D3 lets a writer-only change come first only if it does not affect reader selection, and a reader-affecting one comes after K3 `Prepared`. The control state cannot see K3; the driver (E5) orders the calls, and the barrier pins each call to its plan.
+  - **The receipt.** In the same generation: the operation and request digest, A, the route's digest, lineage and epoch, and `proof_digest`. A later publication replaces it, so the slot's receipt always describes the published route (`valid_slot`).
+  - **After it.** A cancel refuses `retirement_required`, and decision 28's `Transferred` release refuses a slot with a receipt or a routed tenant; both are existing behaviour.
+- **Not in E4.**
+  - No caller: production stays refusing (D9), and `#[cfg_attr(not(test), allow(dead_code))]` keeps clippy clean.
+  - The status view renders a transfer slot holding a receipt as the existing `activated` phase, with `activated`'s generic next step ("retire the tenant to undo"). E6's pending status view gives transfers their own next step, with no new phase (D4). Nothing reaches that state before E6 wires the suffix.
+  - No new error code, so no runbook or `NOT_FROM_PANEL_ROUTES` change.
+- **Tests** (`control_state.rs`, inline):
+  - `dd009_e4_a_transfer_publishes_its_route_with_its_receipt`, through the compare-and-swap:
+    - Over the activated predecessor, E=4 to 5 with a new writer and binding: the route and its exact receipt in one generation, read back. The lineage's G9 floor rises to 5.
+    - A later publication that changes only the reader, against the first receipt, replaces that receipt with one at its own generation and proof. A cancel then refuses `retirement_required`.
+    - The bootstrap: a seeded tenant marked by its transfer's reservation is routed with its first receipt.
+  - `dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold`, on the pure transition. Each row edits one argument or one field of the state, and the transition refuses with its code:
+    - the slot: another operation, each other kind, L - 1 and L + 1, a requested cancellation, an unmarked tenant;
+    - the anchor: no expected route, another digest, the new route's digest, a route moved since the reservation (whether the old or the moved digest is named);
+    - the plan: A and A + 2;
+    - the route: another tenant, shared, authority off, reader routing, another lineage, another audience, E again, below E, and three malformed proofs;
+    - a later publication: the reserved route named instead of the receipt's, another epoch, writer or binding;
+    - a shared and an authority-off predecessor (lineage and audience equal, so only the predecessor's shape refuses);
+    - the bootstrap with a retained G9 floor of 5: epochs 5 and 4, and a bootstrap that names a route. Another lineage has no floor and takes epoch 1, but not 0 or none.
+  - `dd009_e4_a_retried_route_cas_never_publishes_at_an_unplanned_generation`: an unrelated revocation wins the race, and the retry refuses `control_state_generation_mismatch` on the winner. Only the winner is published, with the route and the slot unchanged. A fresh plan at the winner's next generation publishes.
+- **Red** (`e4-red.txt`). The scaffold keeps the signature and documentation but always refuses `lifecycle_transition_unavailable` (no transfer can publish a route, as before E4). It compiles, and all three tests fail on assertions:
+  - the publication over the activated predecessor is refused;
+  - the valid call the refusal table starts from is refused;
+  - the retried compare-and-swap refuses `lifecycle_transition_unavailable` instead of `control_state_generation_mismatch`.
+
+  Green (`e4-green.txt`): `server::control_state`, 50 passed.
+- **Mutants** (`mutations-e4-a.ps1` on the branch and `mutations-e4-b.ps1` on a side worktree, each with the E4 source of `5c2e2672` over `185c102f`; selector `-- server::control_state`; each base 50 passed; `mutations-e4-a.txt`, `mutations-e4-b.txt`). All 29 killed. "Refuses" is `dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold`, "publishes" is `dd009_e4_a_transfer_publishes_its_route_with_its_receipt`, and "retried" is `dd009_e4_a_retried_route_cas_never_publishes_at_an_unplanned_generation`.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | E4-M1 | another kind's slot publishes (the kind check removed) | refuses |
+  | E4-M2 | any lifecycle generation | refuses |
+  | E4-M3 | a requested cancellation publishes | refuses |
+  | E4-M4 | an unmarked tenant publishes | refuses |
+  | E4-M5 | the expected route is not compared with the anchor | refuses |
+  | E4-M6 | the published route is not compared with the anchor | refuses |
+  | E4-M7 | K3's plan barrier removed | retried, refuses |
+  | E4-M8a | the barrier admits a later planned generation | refuses (A + 2) |
+  | E4-M8b | the barrier admits an earlier planned generation | retried, refuses (A) |
+  | E4-M9a | another tenant's route | refuses |
+  | E4-M9b | a shared-pool route | refuses |
+  | E4-M9c | an authority-off route | refuses |
+  | E4-M9d | reader routing | refuses |
+  | E4-M9e | epoch 0 (only `Some`) | refuses (the bootstrap on a lineage without floors) |
+  | E4-M9f | a malformed proof | refuses |
+  | E4-M10a | a shared-pool predecessor | refuses |
+  | E4-M10b | an authority-off predecessor | refuses |
+  | E4-M11a | another lineage over the predecessor | refuses |
+  | E4-M11b | another audience over the predecessor | refuses |
+  | E4-M12 | an epoch equal to a floor is fresh | refuses |
+  | E4-M13 | freshness removed | refuses |
+  | E4-M13b | freshness from the directory only, not the retained G9 floors | refuses (the bootstrap rows) |
+  | E4-M14 | a later publication may change anything | refuses |
+  | E4-M15 | a later publication anchored on the reserved route, not its receipt | publishes, refuses |
+  | E4-M16 | the receipt records the snapshot's generation, not the planned one | publishes |
+  | E4-M17 | the route published without its receipt | publishes, refuses |
+  | E4-M18 | the route added beside its predecessor instead of replacing it | all three |
+
+### Validation of this push (`8c6f9b9e`)
+
+- The head is E4 (`5c2e2672`), with the pool's E1 (`e881bc10`, merged as `a74c85da`) and HA `ab294867` (batch 26b, merged as `8c6f9b9e`).
+- CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e4-nextest.txt`): 6083 tests run, 6083 passed (3 slow), 29 skipped.
+- Full lib (`cargo test --locked --features server --lib`; `e4-fulllib.txt`): 3394 passed, 0 failed, 10 ignored.
+- `server_guard_differential`: 23 passed (`e4-guard.txt`). `guard.rs` is unchanged; it ran because E1 and batch 26b are new on this branch.
+- Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean, on the branch and on the side tree (`e4-clippy-main.txt`, `e4-clippy.txt`). `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`: passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e4-checks.txt`).
