@@ -44,8 +44,8 @@ mod root;
 mod tests;
 mod witness;
 
-pub(in crate::server) mod reader;
 pub(in crate::server) mod probe;
+pub(in crate::server) mod reader;
 
 pub(in crate::server) use root::{Root, validate_root};
 pub(in crate::server) use witness::{AttemptRecord, BaseRef, Receipt, Restored};
