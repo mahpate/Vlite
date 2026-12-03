@@ -717,9 +717,11 @@ fn a_rotation_cut_after_its_summary_reads_as_that_summary() {
 /// `"` and `\`.
 #[test]
 fn persisted_strings_are_json_inert_printable_ascii() {
+    type EntryWith = fn(&str) -> Entry;
+    type ReclaimWith = fn(&mut ReclaimRecord, &str);
     const BAD: [&str; 6] = ["\"", "\\", "\u{1}", "\n", "\u{7f}", "\u{e9}"];
     let invalid = Unknown::Invalid("work entry invalid");
-    let fields: [(&str, fn(&str) -> Entry); 8] = [
+    let fields: [(&str, EntryWith); 8] = [
         ("reservation id", |c: &str| {
             let mut entry = reserved(1);
             if let Entry::SpoolReserved { reservation, .. } = &mut entry {
@@ -789,7 +791,7 @@ fn persisted_strings_are_json_inert_printable_ascii() {
             );
         }
     }
-    let reclaims: [(&str, fn(&mut ReclaimRecord, &str)); 6] = [
+    let reclaims: [(&str, ReclaimWith); 6] = [
         ("set id", |r: &mut ReclaimRecord, c: &str| {
             r.set_id = format!("s{c}")
         }),
