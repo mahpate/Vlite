@@ -18,12 +18,10 @@ harness's own tool build (D3 ruling 1) and slice F's retired configuration recor
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId; a manifest cannot list or widen them.
-- (f, decision 26) Grants use built-in roles only, with no conditions. The reader's one write
-  grant is Storage Blob Data Contributor on the coordination container s8-authority, where
-  the product keeps {prefix}reader-pins/; decision 26 Q9 records that it could also write
-  other coordination objects, which fails closed. There is no pins container and no reader
-  input: a disposable-v1 reader is strict enrollment v2, generated in-run from a
-  VerifiedEnrollment (K1/K2), so reader steps stay refused until K1/K2 land.
+- (f, decisions 26 and 32) Grants use built-in roles only, with no conditions. Readers on
+  seeded tenants are absent (decision 32), so the plan has no reader identity, app, grant, body
+  or secret set, and no reader control container (F2e ruling 1); CR-HA-R1 adds back what it
+  needs. There is no pins container and no reader input (decision 26).
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
   (vlite.s8-image-receipt/2, s8-image.ps1) of the production Dockerfile target, built without
   build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
@@ -79,7 +77,7 @@ Apps and the driver job (slice D3, Invoke-VLiteS8ProvisionApps) follow once ever
 is Confirmed. Each body is the admitted redacted body plus the run tags and the run ACR pulled
 with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
 (s8-secrets.ps1) from this process's keygen material, so app creation never resumes in another
-process. The reader app is refused: readers on seeded tenants are absent in this delivery (decision 32).
+process. The plan has no reader app, and provisioning refuses rd: readers on seeded tenants are absent in this delivery (decision 32).
 Cleanup preconditions are trusted controller observations bound to planSha256
 and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
@@ -138,30 +136,28 @@ $script:VLiteS8RequiredArtifacts = @{
     S6 = @('quarantine')
     S7 = @('twoProcess', 'template', 'integration', 'barrierMatrix')
 }
-$script:VLiteS8AppRoles = @('w0', 'w1', 'rd', 'gw')
-$script:VLiteS8IdentityRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
-$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control', 's8-reader-control')
+$script:VLiteS8AppRoles = @('w0', 'w1', 'gw')
+$script:VLiteS8IdentityRoles = @('w0', 'w1', 'gw', 'drv')
+$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control')
 $script:VLiteS8BuiltInRoles = @{
     'AcrPull' = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
     'Storage Blob Data Contributor' = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
     'Storage Blob Data Reader' = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 }
 # Decision 20(f) least privilege: built-in role, scope ('registry' or a run container), assignee.
-# s8-authority is the coordination container. Decision 26 Q9: the reader writes it because the
-# product keeps reader pins there (cloud_backup.rs reader-pins/); the target has no pins container.
-# Decisions 23 and 25(b): the driver writes the control state and operations (s8-control), the
-# authority (s8-authority) and, for seed-publish, the archive data (s8-data). It has no ARM right.
+# s8-authority is the coordination container. Decisions 23 and 25(b): the driver writes the
+# control state and operations (s8-control), the authority (s8-authority) and, for seed-publish,
+# the archive data (s8-data). It has no ARM right. F2e ruling 1 (decision 32): the absent
+# reader's four grants, its control container and the driver's grant on that are dropped.
 $script:VLiteS8GrantMatrix = @(
-    @('AcrPull', 'registry', 'w0'), @('AcrPull', 'registry', 'w1'), @('AcrPull', 'registry', 'rd'),
+    @('AcrPull', 'registry', 'w0'), @('AcrPull', 'registry', 'w1'),
     @('AcrPull', 'registry', 'gw'), @('AcrPull', 'registry', 'drv'),
     @('Storage Blob Data Contributor', 's8-data', 'w0'), @('Storage Blob Data Contributor', 's8-data', 'w1'),
     @('Storage Blob Data Contributor', 's8-authority', 'w0'), @('Storage Blob Data Contributor', 's8-authority', 'w1'),
     @('Storage Blob Data Contributor', 's8-authority', 'drv'),
     @('Storage Blob Data Reader', 's8-control', 'w0'), @('Storage Blob Data Reader', 's8-control', 'w1'),
     @('Storage Blob Data Reader', 's8-control', 'gw'), @('Storage Blob Data Contributor', 's8-control', 'drv'),
-    @('Storage Blob Data Reader', 's8-data', 'rd'), @('Storage Blob Data Contributor', 's8-data', 'drv'),
-    @('Storage Blob Data Contributor', 's8-authority', 'rd'),
-    @('Storage Blob Data Reader', 's8-reader-control', 'rd'), @('Storage Blob Data Contributor', 's8-reader-control', 'drv')
+    @('Storage Blob Data Contributor', 's8-data', 'drv')
 )
 
 function Invoke-VLiteS8Git([string[]]$Arguments, [switch]$Bytes) {
@@ -499,11 +495,6 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
                 throw "$label must not configure memory bindings (--memory-bindings-file or VLITE_MEMORY_BINDINGS_FILE): a disposable-v1 writer serves none (decision 27(a))"
             }
         }
-        'rd' {
-            if (-not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'reader') -or $arguments -cnotcontains '--reader-apply-file') {
-                throw "$label must run --serve-mode reader with --reader-apply-file"
-            }
-        }
         'gw' { if ($arguments.Count -eq 0 -or $arguments[0] -cne 'gateway') { throw "$label must run the gateway subcommand" } }
     }
 }
@@ -700,11 +691,15 @@ function Test-VLiteS8Inputs {
         if (-not (Test-VLiteS8Int $policy.drill_every 0 0) -or $policy.retention_enabled -isnot [bool] -or $policy.retention_enabled) {
             throw 'archive policy needs drill_every 0 and retention_enabled false for disposable-v1 (decision 12b)'
         }
-        Check-Exact $Inputs.bodies @('w0', 'w1', 'rd', 'gw', 'drv') 'bodies'
+        # Decision 32 and F2e ruling 1: the reader is absent, so its body is a retired input.
+        if ($Inputs.bodies -is [Collections.IDictionary] -and @($Inputs.bodies.Keys) -ccontains 'rd') {
+            throw 'bodies.rd is retired (decision 32, F2f): readers on seeded tenants are absent, so the plan has no reader app'
+        }
+        Check-Exact $Inputs.bodies @('w0', 'w1', 'gw', 'drv') 'bodies'
         $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
             maxReplicas = $Inputs.limits.maxReplicas }
         $admitted = @{}
-        foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        foreach ($role in 'w0', 'w1', 'gw', 'drv') {
             $admitted[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
             Assert-VLiteS8Body $role $admitted[$role] $context
         }

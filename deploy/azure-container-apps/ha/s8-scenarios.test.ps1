@@ -94,7 +94,8 @@ try {
     Assert (($mirror -join "`n") -ceq ($expected -join "`n")) "dd009-s8-readiness.md section 6 no longer mirrors the table:`n$($mirror -join "`n")"
     # Slice F2: section 1 mirrors the plan. Each planned resource's exact ID under ROOT/providers/
     # (R for the run ID), whether it is tagged and its cleanup rank, in creation order; and each
-    # identity's grants: AcrPull on the registry, then the containers per Blob role.
+    # identity's grants: AcrPull on the registry, then the containers per Blob role. Every row of
+    # the grants table is read, so a row for an identity the plan no longer has fails too (F2f).
     $subsection = ''
     $resourceRows = [Collections.Generic.List[string]]::new()
     $grantRows = [Collections.Generic.List[string]]::new()
@@ -105,7 +106,7 @@ try {
         $cells = @($line.Split('|') | ForEach-Object { $_.Trim() })
         if ($subsection -ceq '### The planned temporaries' -and $cells[2] -cmatch '\A`([^`]+)`\z') {
             $resourceRows.Add("$($Matches[1]) tagged=$($cells[3]) rank=$($cells[4])")
-        } elseif ($subsection -ceq '### Grants' -and $cells[1] -cin $script:VLiteS8IdentityRoles) {
+        } elseif ($subsection -ceq '### Grants' -and $cells[1] -cne 'Identity') {
             $grantRows.Add("$($cells[1]) acr=$($cells[2]) contributor=$(& $containerNames $cells[3]) reader=$(& $containerNames $cells[4])")
         }
     }
