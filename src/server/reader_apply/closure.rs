@@ -15,6 +15,7 @@ pub(in crate::server) use replay::{Resumed, resume};
 type Result<T> = std::result::Result<T, ClosureError>;
 const MAX_BYTES: usize = 1_048_576;
 const SCHEMA: &str = "vlite.reader-reference-closure/1";
+const ABSENT_SCHEMA: &str = "vlite.reader-reference-closure/2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) enum ClosureError {
@@ -32,7 +33,7 @@ pub(in crate::server) struct ObjectRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "BindingWire", into = "BindingWire")]
 pub(in crate::server) struct Binding {
     pub operation: String,
     pub lifecycle_generation: u64,
@@ -40,7 +41,118 @@ pub(in crate::server) struct Binding {
     pub writer: String,
     pub nonce: String,
     pub binding_generation: u64,
-    pub enrollment: ObjectRef,
+    pub authority: Authority,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) enum Authority {
+    ReaderEnrollment(ObjectRef),
+    NoReadersAuthorization(ObjectRef),
+}
+
+impl Authority {
+    fn schema(&self) -> &'static str {
+        match self {
+            Self::ReaderEnrollment(_) => SCHEMA,
+            Self::NoReadersAuthorization(_) => ABSENT_SCHEMA,
+        }
+    }
+}
+
+// Separate strict structs preserve v1 field order without flatten or an optional authority.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum BindingWire {
+    Reader(ReaderBindingWire),
+    Absent(AbsentBindingWire),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderBindingWire {
+    operation: String,
+    lifecycle_generation: u64,
+    epoch: u64,
+    writer: String,
+    nonce: String,
+    binding_generation: u64,
+    enrollment: ObjectRef,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsentBindingWire {
+    operation: String,
+    lifecycle_generation: u64,
+    epoch: u64,
+    writer: String,
+    nonce: String,
+    binding_generation: u64,
+    authority: AbsentAuthorityWire,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum AbsentAuthorityWire {
+    NoReadersAuthorization(ObjectRef),
+}
+
+impl From<BindingWire> for Binding {
+    fn from(wire: BindingWire) -> Self {
+        match wire {
+            BindingWire::Reader(w) => Self {
+                operation: w.operation,
+                lifecycle_generation: w.lifecycle_generation,
+                epoch: w.epoch,
+                writer: w.writer,
+                nonce: w.nonce,
+                binding_generation: w.binding_generation,
+                authority: Authority::ReaderEnrollment(w.enrollment),
+            },
+            BindingWire::Absent(w) => {
+                let AbsentAuthorityWire::NoReadersAuthorization(object) = w.authority;
+                Self {
+                    operation: w.operation,
+                    lifecycle_generation: w.lifecycle_generation,
+                    epoch: w.epoch,
+                    writer: w.writer,
+                    nonce: w.nonce,
+                    binding_generation: w.binding_generation,
+                    authority: Authority::NoReadersAuthorization(object),
+                }
+            }
+        }
+    }
+}
+
+impl From<Binding> for BindingWire {
+    fn from(b: Binding) -> Self {
+        match b.authority {
+            Authority::ReaderEnrollment(enrollment) => Self::Reader(ReaderBindingWire {
+                operation: b.operation,
+                lifecycle_generation: b.lifecycle_generation,
+                epoch: b.epoch,
+                writer: b.writer,
+                nonce: b.nonce,
+                binding_generation: b.binding_generation,
+                enrollment,
+            }),
+            Authority::NoReadersAuthorization(object) => Self::Absent(AbsentBindingWire {
+                operation: b.operation,
+                lifecycle_generation: b.lifecycle_generation,
+                epoch: b.epoch,
+                writer: b.writer,
+                nonce: b.nonce,
+                binding_generation: b.binding_generation,
+                authority: AbsentAuthorityWire::NoReadersAuthorization(object),
+            }),
+        }
+    }
+}
+
+pub(in crate::server) struct AuthorizedAbsent {
+    pub target_sha256: String,
+    pub configuration_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +327,21 @@ impl ResolvedClosure {
 pub(in crate::server) trait ClosurePort {
     fn plan(&self) -> Result<Plan>;
     fn enrollment(&self, name: &str) -> Result<(Vec<u8>, String)>;
+    /// DD-009 32(b) C1: the exact retained seed ABSENT authorization object (bytes, ETag).
+    fn no_readers_authorization(&self, _name: &str) -> Result<(Vec<u8>, String)> {
+        Err(ClosureError::Unavailable("no-readers authorization"))
+    }
+    /// DD-009 32(b) C1/C6: decode WP-B1's retained record from exactly these bytes and verify
+    /// tenant, lineage, seed, archive target and administrator acceptance against the live
+    /// envelope. Production adapters (WP-B4) must never satisfy this from desired == 0 alone.
+    fn verify_no_readers_authorization(
+        &self,
+        _bytes: &[u8],
+        _verified: &VerifiedEnrollment,
+        _plan: &Plan,
+    ) -> Result<AuthorizedAbsent> {
+        Err(ClosureError::Unavailable("no-readers authorization"))
+    }
     /// Enumerate *all* raw pin names, including undecodable/unreadable objects.
     fn pin_names(&self) -> Result<Vec<String>>;
     fn pin_object(&self, name: &str) -> Result<(Vec<u8>, String)>;
@@ -261,7 +388,7 @@ pub(in crate::server) fn begin(
     validate_plan(&plan)?;
     authenticate(port, sets, verified, &plan)?;
     let pins = raw_pins(port, sets)?;
-    let kind = kind(&plan.inventory, &pins)?;
+    let kind = kind(&plan.binding, &plan.inventory, &pins)?;
     check_closures(port, &plan.inventory)?;
     let reason = format!("lifecycle:{}", plan.binding.operation);
     // No Drop releases references: errors/unknown outcomes retain all protection.
@@ -287,7 +414,7 @@ pub(in crate::server) fn begin(
         }
     }
     let receipt = ReaderReferenceClosureReceipt {
-        schema: SCHEMA.into(),
+        schema: plan.binding.authority.schema().into(),
         phase: Phase::Prepared,
         drain: DrainProof {
             inventory_revision: plan.inventory.revision.clone(),
@@ -394,12 +521,12 @@ impl ReaderReferenceClosureReceipt {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.schema != SCHEMA {
+        if self.schema != self.plan.binding.authority.schema() {
             return Err(ClosureError::Invalid("closure schema"));
         }
         validate_plan(&self.plan)?;
         validate_holds(self)?;
-        if self.kind != kind(&self.plan.inventory, &self.pins)? {
+        if self.kind != kind(&self.plan.binding, &self.plan.inventory, &self.pins)? {
             return Err(ClosureError::Invalid("closure kind"));
         }
         if self.phase == Phase::Prepared {
@@ -579,8 +706,16 @@ fn validate_plan(plan: &Plan) -> Result<()> {
             .nonce
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        || !valid_object(&b.enrollment)
-        || !b.enrollment.name.ends_with("/enrollment.json")
+        || !match &b.authority {
+            Authority::ReaderEnrollment(object) => {
+                valid_object(object) && object.name.ends_with("/enrollment.json")
+            }
+            Authority::NoReadersAuthorization(object) => {
+                valid_object(object)
+                    && object.name.ends_with("/no-readers-authorization.json")
+                    && sha(&i.revision)
+            }
+        }
         || i.revision.is_empty()
         || !sha(&i.configuration_sha256)
         || i.successors.len() != i.desired
@@ -623,8 +758,13 @@ fn validate_plan(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn kind(i: &Inventory, pins: &[RawPin]) -> Result<ClosureKind> {
+fn kind(binding: &Binding, i: &Inventory, pins: &[RawPin]) -> Result<ClosureKind> {
     if i.desired != 0 {
+        if matches!(binding.authority, Authority::NoReadersAuthorization(_)) {
+            return Err(ClosureError::Invalid(
+                "no-readers authorization with a reader fleet",
+            ));
+        }
         return Ok(ClosureKind::Handoff);
     }
     if !i.old.is_empty()
@@ -701,40 +841,61 @@ fn authenticate(
     {
         return Err(ClosureError::Changed("enrollment claim"));
     }
-    let (bytes, etag) = port.enrollment(&b.enrollment.name)?;
-    if cloud::sha_hex(&bytes) != b.enrollment.sha256 || etag != b.enrollment.etag {
-        return Err(ClosureError::Changed("enrollment.json digest or ETag"));
-    }
-    // K2b flattens EnrollmentBinding, which deliberately has no Deserialize implementation.
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct EnrollmentRecord {
-        schema: String,
-        operation_id: String,
-        epoch: u64,
-        writer_id: String,
-        claim: ObjectRef,
-        first_head: ObjectRef,
-        authority_revision: String,
-        authority_etag: String,
-        target_sha256: String,
-    }
-    let record: EnrollmentRecord = decode(&bytes)?;
-    let authentic = verified.binding();
-    let matches_object = |a: &ObjectRef, b: &super::enrollment::ObjectBinding| {
-        a.name == b.name && a.sha256 == b.sha256 && a.etag == b.etag
-    };
-    if record.schema != "vlite.reader-enrollment-binding/1"
-        || record.operation_id.is_empty()
-        || record.epoch != authentic.epoch
-        || record.writer_id != authentic.writer_id
-        || !matches_object(&record.claim, &authentic.claim)
-        || !matches_object(&record.first_head, &authentic.first_head)
-        || record.authority_revision != authentic.authority_revision
-        || record.authority_etag != authentic.authority_etag
-        || record.target_sha256 != authentic.target_sha256
-    {
-        return Err(ClosureError::Changed("K2b enrollment record"));
+    match &b.authority {
+        Authority::ReaderEnrollment(object) => {
+            let (bytes, etag) = port.enrollment(&object.name)?;
+            if cloud::sha_hex(&bytes) != object.sha256 || etag != object.etag {
+                return Err(ClosureError::Changed("enrollment.json digest or ETag"));
+            }
+            // K2b flattens EnrollmentBinding, which deliberately has no Deserialize implementation.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct EnrollmentRecord {
+                schema: String,
+                operation_id: String,
+                epoch: u64,
+                writer_id: String,
+                claim: ObjectRef,
+                first_head: ObjectRef,
+                authority_revision: String,
+                authority_etag: String,
+                target_sha256: String,
+            }
+            let record: EnrollmentRecord = decode(&bytes)?;
+            let authentic = verified.binding();
+            let matches_object = |a: &ObjectRef, b: &super::enrollment::ObjectBinding| {
+                a.name == b.name && a.sha256 == b.sha256 && a.etag == b.etag
+            };
+            if record.schema != "vlite.reader-enrollment-binding/1"
+                || record.operation_id.is_empty()
+                || record.epoch != authentic.epoch
+                || record.writer_id != authentic.writer_id
+                || !matches_object(&record.claim, &authentic.claim)
+                || !matches_object(&record.first_head, &authentic.first_head)
+                || record.authority_revision != authentic.authority_revision
+                || record.authority_etag != authentic.authority_etag
+                || record.target_sha256 != authentic.target_sha256
+            {
+                return Err(ClosureError::Changed("K2b enrollment record"));
+            }
+        }
+        Authority::NoReadersAuthorization(object) => {
+            let (bytes, etag) = port.no_readers_authorization(&object.name)?;
+            if cloud::sha_hex(&bytes) != object.sha256 || etag != object.etag {
+                return Err(ClosureError::Changed(
+                    "no-readers authorization digest or ETag",
+                ));
+            }
+            let authorized = port.verify_no_readers_authorization(&bytes, verified, plan)?;
+            if authorized.target_sha256 != verified.binding().target_sha256 {
+                return Err(ClosureError::Changed("no-readers authorization target"));
+            }
+            if authorized.configuration_sha256 != plan.inventory.configuration_sha256 {
+                return Err(ClosureError::Changed(
+                    "no-readers authorization configuration",
+                ));
+            }
+        }
     }
     let anchor = &t.selected_head;
     let replacement = &plan.inventory.replacement;
@@ -933,3 +1094,7 @@ fn check_readback(port: &impl ClosurePort, receipt: &ReaderReferenceClosureRecei
 #[cfg(test)]
 #[path = "closure_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "closure/authority_tests.rs"]
+mod authority_tests;
