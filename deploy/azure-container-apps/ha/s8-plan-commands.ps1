@@ -5,9 +5,10 @@ DD-009 S8 exact command lists (coordinator decision 21 slice E3).
 -Mode Plan prints every command a phase runs, in order, before any Azure call:
 - each ARM request the transport sends (s8-arm-transport.ps1). An Inventory reads six lists, each
   through its nextLink pages, then seven original projections. GetExact is one GET. CreateExact
-  is one PUT, then GETs until the resource is present and settled. DeleteExact is one DELETE, then
-  validated operation-status GETs when a 201/202 has an operation header, then GETs until it is
-  absent. Postflight also lists all scopes for each principal retained in ledger history;
+  is one PUT, then validated operation-status GETs when a 201/202 has an operation header (an
+  Azure-AsyncOperation status, or a Location's 202 until 200/204), then GETs until the resource is
+  present and settled. DeleteExact is one DELETE, then the same operation-status GETs, then GETs
+  until it is absent. Postflight also lists all scopes for each principal retained in ledger history;
 - each local command with its exact arguments: the ARM token request, the image build's git and
   az acr commands, and gateway-keygen.
 Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, a
@@ -59,7 +60,7 @@ function Get-VLiteS8GetCommand([string]$Phase, [string]$Step, [string]$Id, [stri
 
 function Get-VLiteS8OperationCommand([string]$Phase, [string]$Step) {
     $command = New-VLiteS8ArmCommand $Phase $Step 'GET' "/subscriptions/$script:VLiteS8Subscription/<validated-operation-path-and-query>" 'until-operation-terminal'
-    $command.when = '201/202 operation header; validate ARM HTTPS URL, journal before bounded polls; fail on Failed/Canceled'
+    $command.when = '201/202 operation header: Azure-AsyncOperation by status until Succeeded, Failed or Canceled, else Location by 202 until 200/204; validate the ARM HTTPS URL and journal it with its kind before bounded polls; refuse a failure'
     return $command
 }
 

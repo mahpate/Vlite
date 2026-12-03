@@ -1,10 +1,11 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2 and its follow-ups F2b to F2e. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below). F2g, the per-command driver jobs, follows. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
   - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-scenarios.ps1` (the scenario table) and `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks).
+- **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run principal's grants anywhere in the subscription. Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. Section 1 summarizes these steps; that document has the exact rules.
 - **History.** Decision 19 asked for this report at HA `6aabf3fa` (commit `69ad042a`), and decision 20 ruled on its gaps G1-G13. Sections 1-4 held that snapshot until slice F2 rewrote them against the implemented harness; the snapshot stays in Git history at `69ad042a`. Section 3 records how each gap was resolved.
 - **Protocol.** `dd009-s8-protocol.md` is the imported pool report, amended by decision 20 and then by decisions 21-27 with rulings A and B. Where they conflict, the later amendment governs.
 
@@ -25,6 +26,7 @@
 | `Postflight` | `s8-inputs` version 5 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
 
 - Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to the scenario steps (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM and fake runners.
+- `Image` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). With or without it, both refuse until the go.
 - Postflight runs after the input window, so it re-derives the plan without the freshness and checkout checks. Its transport admits only Inventory and GetExact (`New-VLiteS8ReadOnlyTransport`).
 - The printed command lists are exact: each ARM request the transport sends and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, a grant's principal and the secret values. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group and the run.
 
@@ -147,7 +149,7 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
    - The plan has no reader app, and provisioning refuses rd (decision 32, section 2).
 
-A complete phase 2 ledgers 27 operations: the import and 26 creates. For each create, `-Mode Plan` prints the absence GET, the PUT (named by its operation and body hash, with the injected secret names), the GETs until it settles and the readback.
+A complete phase 2 ledgers 27 operations: the import and 26 creates. For each create, `-Mode Plan` prints the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
 
 ### Inventory (decision 20(e))
 
@@ -157,7 +159,7 @@ A complete phase 2 ledgers 27 operations: the import and 26 creates. For each cr
 - the role assignments at or under the group. Inherited management-group and subscription grants are dropped as out of scope;
 - the reused environment's HTTP route configs, storages and Dapr components. A storage or component that names a run resource is a shared reference.
 
-Then it reads both original environments and the original app. With the reused environment's storages and Dapr components, they form the safety projection that cleanup and postflight compare.
+Then it reads both original environments, the original app, both NSGs, the VNET and the workspace (F5; the VNET's subnets by the fields S4 lists). With the reused environment's storages and Dapr components, they form the safety projection that phase two's start, cleanup and postflight compare, along with every original's and group's tags.
 
 `Assert-VLiteS8Inventory` requires:
 - exactly the seven originals;
@@ -170,14 +172,14 @@ Then it reads both original environments and the original app. With the reused e
 
 Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-VLiteS8LedgerWriter`). Each transition is one canonical JSON record, appended and flushed to disk before the harness acts on it. The latest record of each operation is its state (`Read-VLiteS8Ledger`).
 
-- **Fields.** The report's ledger fields (its section 4). `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
+- **Fields.** The report's ledger fields (its section 4), plus the safety fields `createdAt`, `ownershipProof`, `operationUrl` and `operationKind`, `deleteOperationUrl` and `deleteOperationKind`, `deleteAccepted` and `exclusiveResourceGroup` (`dd009-s8-safety.md`); `etag` now holds the last ownership readback's ETag. `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
 - **A create** (`Add-VLiteS8LedgerIntent`, `Invoke-VLiteS8Create`):
   1. The ID must be plan-owned. A container's account and a grant's scope must already be `Confirmed`, and so must a grant's identity, with its principal.
   2. An exact GET must report it absent and settled. The hash of that observation is recorded.
   3. `Planned` is flushed, with the expected tags and the desired body's SHA-256, and then `Dispatched`, with the API version.
-  4. One PUT, then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
-  5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once.
-  - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`.
+  4. One PUT with `If-None-Match: *`. If ARM accepts it with an operation header, the URL and its kind are journaled before they are polled to a terminal state; a 202 without one refuses. Then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
+  5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once. On that first confirmation `systemData` must show a genuine create (`createdAt` equal to `lastModifiedAt`, by the same creator), and its `createdAt` and the ETag are recorded (`ownershipProof=systemData`, or `markers-only` when the provider returns no `systemData`).
+  - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`. A 409 or 412, or `systemData` that shows an update, also marks the record foreign, and a foreign record is never adopted or deleted.
 - **Fixed fields.** An operation's sequence, resource, body hash and absence hash never change after its first record. Its principal, client and API version are set once.
 - **Torn records.** A crash can tear only the last append, whose action never ran. The reader refuses a torn ledger, and a person reconciles it.
 
@@ -192,25 +194,26 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 
 `Remove-VLiteS8Run` deletes only what the ledger owns, by exact ID.
 
-- **Preconditions.** Trusted controller observations bound to `planSha256`: the evidence exported (with its manifest's SHA-256), the processes stopped, handles closed, pins settled and operations settled. They are never a `WriterFenceProof` or `ActuatorStopped`. Every ledger record must be `Confirmed` or `Absent`, with no cleanup `Dispatched` or `Unknown`.
+- **Preconditions.** Trusted controller observations bound to `planSha256`: the evidence exported (with its manifest's SHA-256), the processes stopped, handles closed, pins settled and operations settled. They are never a `WriterFenceProof` or `ActuatorStopped`. Every ledger record must be `Confirmed` or `Absent`, and none may be foreign. A delete that an earlier run left `Dispatched` or `Unknown` is reconciled when its turn comes: its saved operation settles first, and the exact GET decides (F4 and S3 in `dd009-s8-safety.md`).
 - **Inventory check.** A fresh Inventory must still show:
-  - the originals, unchanged and untagged;
+  - the originals and both groups, unchanged in every projected field, ordinary tags included, and with no run tag;
   - the same safety projection and the one `ME_` group;
   - no routes or shared references, and nothing foreign.
   - A foreign resource or grant stops cleanup and is left untouched.
 - **Order.** By rank, then ledger sequence: grants, the job, apps, identities, containers, the registry, and the account last. Before each delete, every dependent must read absent: its children and grants, every grant, and, for an identity, the registry or the account, the apps and the job.
 - **Each delete.**
-  1. The readback must resolve to `Confirmed`.
+  1. The readback must resolve to `Confirmed`, with the `systemData.createdAt` its ledger recorded.
   2. Persist `cleanupState=Dispatched`.
-  3. One DELETE, then GETs until it is absent, then an absence check.
+  3. One DELETE, with `If-Match` set to the readback's ETag when it has one. Its acceptance is journaled as the accepted-delete receipt, with the operation URL and kind when ARM returns one, and that operation is polled; a 201 or 202 without one refuses. Then GETs until it is absent, then an absence check.
   4. Persist `Absent`, with the hash of the absence receipt.
-  - Any failure persists `Unknown` and stops.
+  - Any failure persists `Unknown` and stops; a 409 or 412 also marks the record foreign.
 - **Never:** delete by tag or query, delete the group, or touch an original, the reused environment or the `ME_` group.
 
 `-Mode Postflight` (`Test-VLiteS8Postflight`) only reads:
 - every ledgered resource is `Absent` with cleanup `Confirmed`, and an exact GET confirms it;
 - every planned resource and grant reads absent, ledgered or not;
 - a fresh Inventory passes the baseline rules, and its safety projection equals the baseline's byte for byte;
+- no principal in the ledger's history holds a role assignment that the subscription's principal-scoped list returns (F3). A survivor fails postflight by its ID and is never deleted automatically;
 - it prints the four counts. The expected end state is `7 resources / 0 tagged / 1 ME_ group / 0 role assignments` (20(e)).
 
 ## 2. What the live run still waits for
@@ -238,6 +241,7 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
   - **Its footprint is dropped** (F2e ruling 1, coordinator, 2026-12-03): the rd identity, its four grants (including the Contributor on `s8-authority` that no process used), the `bodies.rd` input and its body rule, and rd's secret set with its `reader.json` projection. The reader control container `s8-reader-control` and the driver's Contributor on it went too, because nothing in S8 reaches them (section 6, finding 11). That takes the plan from 5 identities, 4 containers and 19 grants to 4, 3 and 14. The phase-1 baseline and postflight's end state stay 7/0/1/0. CR-HA-R1 adds back what it needs.
   - **An entry requirement for CR-HA-R1** (F2e ruling 2, coordinator, 2026-12-03). Any CR-HA-R1 binder must either go through `bind()` or extend the bind drift guard (section 6, ruling B) to cover itself, with a test. Otherwise a binder outside `bind()` could bind a seeded tenant's archive target without tripping the guard, and S8-09-set-readers' premise would go stale silently. The premise itself is unchanged, and the live row still fails closed on its exact code.
 - **Second transfers: blocked by decision 33(d)** (amending 23(f), 2026-12-03). On Container Apps the seeded bootstrap lands and serves, but its suffix stays `Pending` with custody held (33(b)), and the held slot refuses the tenant's next transfer. So the bootstrap is the only transfer S8 runs. S8-05, S8-06A, S8-08, S8-11 and S8-12 are BLOCKED / NOT EXECUTED, and slice E alone doesn't unblock them (section 6, finding 12).
+- **The safety rules' live behaviour.** `dd009-s8-safety.md` lists, for each ARM type the harness creates, what only a live call can show: whether the provider accepts and honours the conditional headers, whether it returns `systemData` with `createdAt` equal to `lastModifiedAt` on a genuine create, and which operation header each create and DELETE returns. All of it is unverified offline. The coordinator's planned rehearsal of phase 1 and phase 2's creates fills that table on run-owned resources only; a rehearsal is never S8 evidence.
 - **The capacity flag.** S6 slice C1's parser has been on HA since batch 26 (C1′ `bd1b126f`, in HA `ab294867`), and section 8 follows it. No writer start reads a capacity file yet: `--writer-image-capacity-file` is not in `src`, because S2's slice C2 wires it.
 - **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
 
@@ -267,9 +271,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2030 checks | 2030 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2053 checks | 2053 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 583 checks | 583 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 255 checks | 255 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 385 checks | 385 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -313,6 +317,10 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 12 edits to the harness, run against `qualify-disposable-writer.test.ps1` in four scratch worktrees in parallel, one at a time in each, with each file restored byte for byte and re-hashed after its run: rd's identity, app or AcrPull grant back in the plan, the reader control container back with and without the driver's grant, `bodies.rd` required again, the retired check dropped, rd's secret set or its `reader.json` projection back, and each explicit rd refusal dropped (the app body, the secret values and the provisioning). Without its explicit refusal, each of those three still refuses rd, but with another message, so the pinned decision-32 message kills it;
     - 4 edits to section 1's tables, which the mirror catches: rd's identity row, the reader control container's row, rd's grants row and the driver's Contributor on the container, each kept;
     - the tightening's red: D03, rd's grants row kept, survives F2e's mirror, which read only the rows for the plan's identities;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for the safety hardening and its owner review** (S1-S5, coordinator rulings of 2026-12-03), under the same conditions:
+  - `dd009-s8-safety.md` has the record: the pool's red, green and mutants (M1-M15), the owner's review of them, and the owner commit's red (11 checks failing on both shells), green and 34 mutants (all killed but the control);
+  - this branch merges the safety commits with F2h, which touch different files: `qualify-disposable-writer.test.ps1` passes 2053 checks and `s8-arm-transport.test.ps1` 385 on both shells, and `s8-scenarios.test.ps1` still passes 583;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
