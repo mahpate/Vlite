@@ -1444,7 +1444,7 @@ impl Runtime {
    - **Its disk exposure:** one retained spool, as large as the database, for every disposable snapshot (each scheduled or manual run, including the first baseline). Only two things bound it:
      - S2a's startup free-space check;
      - the fail-closed storage-full refusal. A copy that fills the volume fails the snapshot, and the partial spool stays.
-   - **The port-mandatory flip** lands in the same batch as C's CR-S3-7 wiring, with a test that pins it. A port-less disposable snapshot then refuses 503 `writer_attempt_work_unavailable` before any effect: no spool file, no reservation and no Put.
+   - **The port-mandatory flip** lands in the same batch as C's CR-S3-7 wiring, with a test that pins it. A port-less disposable snapshot then refuses 503 `writer_attempt_work_unavailable` before any effect: no spool file, no reservation and no Put. Implemented: see "The port-mandatory flip" at the end of the 31(c) sections.
    - The interim never reaches a release: the coordinator holds any HA fast-forward that would separate the flip from C.
 7. **B2's tests and mutants** (planned; implemented in the next section, which covers every item below except the port-mandatory flip, which lands with C. Permit consumption is enforced by the type rather than by a test: `restore_permitted` takes the permit by value).
    - Tests:
@@ -2150,6 +2150,44 @@ Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400e
   - `python tests/api_reference.py`: OK, 952 items, unchanged; nothing public changed.
   - On Linux (WSL, stable 1.99.1), the green selector passes: 32 passed, 0 failed, with the inotify spy and the link case.
 
+### The port-mandatory flip (port section, item 6; CR-S3-7 item 4), 2026-12-03
+
+**Status: implemented on `mahpate-ha-s3-flip`, built on `e2ccfce8`.** It lands only in the same batch as S2's C2d part 2, which installs the port (CR-S3-7 items 1 and 2); the coordinator holds any HA fast-forward that would separate them (item 6). S2 took installer option B, so no signature here changes: `admin.rs` opens the runtime with `Runtime::open_attempt(dir, work.attempt())`, then installs the port with `with_attempt_work(work)`, before the runtime is shared.
+
+- **The change** is in `backup_policy.rs` only.
+  - `Runtime::attempt_work`: a runtime on a disposable writer's fence (one with an attempt) that has no port now refuses 503 `writer_attempt_work_unavailable`, as one whose port accounts for another attempt already did. A legacy runtime (no attempt) still answers `None`, and the attempt is checked before the port, so it never refuses.
+  - `Runtime::spool` always reserves through the port; without one it refuses with the same code. `attach` refuses first, so this second refusal is defence in depth (MF4).
+  - `Spooling.charge` is no longer an `Option`: every spool has its reservation, and `Spooling::settle` always settles it.
+- **Effect.** Every archive step of a port-less disposable runtime refuses before any effect: the manual run, the scheduled cycle, the archive trigger and the worker's first baseline. There is no spool, no reservation, no store write and no head; only the runtime's own `state.json` status records the failure. The data latch stays closed. A legacy runtime is unchanged.
+- **Tests.**
+  - `b2_a_port_less_disposable_runtime_retains_its_spools_uncharged` (ruling (a)'s interim) is replaced by `b2_a_port_less_disposable_runtime_refuses_before_any_effect`. The run and the worker's `initial_base` both refuse 503 `writer_attempt_work_unavailable`. The tree spy sees no new file and only `state.json` replaced. Both stores' listings and the authority record are unchanged, and there is no event (no port call, no store write). A write afterwards is refused `ArchiveNotReady`: the latch stays closed.
+  - Fixtures that publish now get their own attempt's fake port: `b2_tests::restorable` (`Port::None` to `Port::Own`) and the disposable runtimes of `s3_tests` (`fake_port`, built from the fence's attempt). No assertion changed.
+  - 31(c)'s pin "a port-less runtime that reclaims" moves to the new test: a port-less runtime now takes no spool at all.
+- **Red** on `e2ccfce8`, with the test changes but without the `backup_policy.rs` change: `b2_a_port_less_disposable_runtime_refuses_before_any_effect` fails at `backup_policy_b2_tests.rs:961`, ``called `Result::unwrap_err()` on an `Ok` value``: the port-less run published a set. `0 passed; 1 failed`. The first red, on `2da2c120`, failed the same way.
+- **Green.** `server::backup_policy`: 119 passed, 0 failed, 1 ignored.
+- **Mutations (MF).** One exact, unique text replacement each, run on `e2ccfce8` plus the flip by `mutate-multi.ps1` (Windows lane), which restores the file and re-checks its SHA-256. Selector `server::backup_policy` (119 tests, 1 ignored). The same four ran with the same outcomes on the first base, `2da2c120`.
+
+  | ID | Mutation | Result | Failing tests and message |
+  |---|---|---|---|
+  | MF1 | The interim: a port-less disposable runtime answers `None` and goes on, as before the flip | 118 passed, 1 failed | `b2_a_port_less_disposable_runtime_refuses_before_any_effect` |
+  | MF2 | `attach` swallows the port refusal (`.ok().flatten()`), so it surfaces only at the spool, after the owner's Put | 117 passed, 2 failed | `b2_a_port_of_another_attempt_refuses_before_any_effect` and the flip test |
+  | MF3 | The port checked before the attempt, so a legacy runtime (no attempt, no port) refuses | 78 passed, 41 failed | Every legacy and plain-writer archive test, among them (f)'s golden `legacy_archive_and_admission_are_byte_compatible` (`transcript line 12`, `left: "initial_base again"`) |
+  | MF4 | The spool's own refusal made `unreachable!` | 119 passed: survives | Equivalent: `attach` refuses a port-less runtime first, so the spool's refusal is defence in depth that no caller reaches |
+- **Validation**, on `e2ccfce8` plus the flip:
+  - `cargo fmt --check` passes, and so does `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`.
+  - Full lib with `--features server`: 3607 passed, 0 failed, 10 ignored, the same count as `e2ccfce8` (one test replaced by another). It includes (f)'s legacy golden and the legacy selectors of design section 5.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged.
+- **Not green alone, by design: it lands with S2's part 2.**
+  - Full lib with `--features "server ha-fault-barriers"`: 3640 passed, 7 failed, 10 ignored. The seven are S2's, in `server::writer_authority::disposable::tests::flow`, and each fails on 503 `writer_attempt_work_unavailable`: they open a disposable runtime without a port (the flow fixture, `writer_authority/disposable/tests.rs`). S2's part 2 installs a port there.
+    - `a_group_committed_transfer_after_the_commit_check_leaves_the_outcome_unknown`
+    - `a_group_committed_write_reaches_its_request_barriers_in_order`
+    - `a_selected_write_reaches_its_request_barriers_in_order`
+    - `a_transfer_after_the_commit_check_leaves_the_outcome_unknown`
+    - `a_transfer_after_the_final_check_is_the_permitted_residual`
+    - `the_first_head_worker_runs_beside_the_served_router`
+    - `the_pre_bind_claim_barrier_parks_before_any_service_and_the_worker_passes_unarmed`
+  - Not run here: the real binary's disposable writer has no port until S2's part 2 installs one in `admin.rs`. On this branch alone, it therefore refuses every archive step, its latch never opens, and the S7 Azurite targets fail (`ha_disposable_writer_azurite` and `ha_disposable_writer_admission`). They run in the ha-azurite job of the batch that carries both.
+
 ## Change requests
 
 Raised by this slice series for files outside its write scope. Each names its owner, the exact change, and the S3 test that proves the S3 side.
@@ -2186,7 +2224,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Implement `cloud_backup::work::AttemptWork` for one attempt on the private-volume ledger and the work journal: process-safe serialization, sample CAS, durable before returning. An ambiguous outcome stays charged or open, and unproven exclusivity is an error (24(e)).
   2. Install it on every disposable writer's runtime with `Runtime::with_attempt_work`, right after `Runtime::open_attempt` (`admin.rs:444`), before the runtime is shared.
   3. In `restore_base`'s disposable path, follow the order in the port section, item 3: reserve the plan's peak before `Attempt::allocate`, then mint `RestorePermit::new(nonce, E, base, plan, reservation, download/)` for the empty `download/`, and call `Sets::restore_permitted` instead of `fetch_with` and `restore_ha_head`. Keep the operation pin and its release around it, and map its 507 as today's startup refusal.
-  4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that.
+  4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that. Done: see "The port-mandatory flip".
   - S3 side: B2's tests, listed in the port section, item 7.
 - **CR-S3-8 (owner: E5 or E7, the production `SuffixPorts`). Construct S3's `AdmissionPort` adapter** (see "Admission evidence" above, items 7 and 9).
   1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route-binding generation of E5's step 4.
