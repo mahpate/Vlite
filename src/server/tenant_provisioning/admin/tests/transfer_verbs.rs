@@ -4149,3 +4149,8 @@ fn dd009_e5w_the_driver_keeps_a_pending_suffix_durable() {
     assert_eq!(lab.record(), record, "no T");
     custody(&lab, &id);
 }
+
+/// The E6 review's ruling 1: E5's driver composed with K3, E4 and E6
+/// through `work`.
+#[path = "transfer_composition.rs"]
+mod composition;
