@@ -2824,6 +2824,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - The seed comes first. `authority seed-publish` (one-shot, non-serving, bound to the seed receipt) creates the marked record from the seed's lineage, passes `check_write_enable`, makes one claim, publishes the E=1 head and writes a receipt.
     - A bootstrap transfer then moves it to E=2, and a disposable-v1 writer restores and claims.
     - A headless transfer, after a claim with no head, seals and releases at T. Decision 28 below records how it completes (`TerminalOutcome::Transferred`).
+    - *Seed-publish amended by the seed-publish rulings R1 and R2 (2026-12-02).*
     - B2 (init with a base), B0 and B3 are rejected.
     - The amendments to 20(a) and 20(h) are recorded in those clauses above.
   - (d) Approved: never-activated targets use `route_receipt_digest = SHA-256("vlite.not-activated/1\n" || seed receipt digest)`.
@@ -2868,6 +2869,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - S6 emits evidence only. Disposable work spools are retained and charged.
     - Only S2-owned replacement of the current attempt's metadata is allowed.
     - Verified with IO spies at the real entrypoints.
+    - *Clarified by the slice C split (2026-12-02) and amended by decision 31.*
   - (k) Reader closure needs a parent-held, typed closure receipt (H-S4). The production suffix stays blocked until a trusted producer exists (CR-S4-1).
   - (l) Safety over availability: Pending persists with the slot held, and success is never sealed on an unknown read.
   - (m) Slices:
@@ -3015,6 +3017,208 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (iii) A control failure (a park timeout) disarms the run's owned barriers, as `Drop` does. Barriers only delay and never grant, so every released effect still passes its own authority checks. The run stays failed. Reason (F3): a park timeout left the barriers armed.
   - (iv) `during-restore-replay` is reached once per verified archived checkpoint, before its batch applies (G9). Injection occurrences (22(b)) count writes within their phase.
   - Status: (ii) and (iii) are being implemented (S2 and the pool). The S7 harness design's site placement contract and the B11 row follow (iv). Gates remain NOT PASSED.
+- **Decision 30 (2026-12-02, the slice E production suffix design; source: pool plan `6e3fe312`, report commit `8e76c355`, `reports/6e3fe312cf804b7bba1b2bddea83e23a/ad2a4a36766543c3aaabb4982c6e4bb4.md`, section 7):**
+  - D1 (C): post-T resume uses an opaque `TransferLanded`, minted only from a sealed, read-back `TransferPrepared`. `Reconciling` settles only to an exact G4 `Landed`. Suffix-only mode is persistent, with an owner CAS on the expected predecessor fence. The grant never reaches steps 1-6, ARM or T.
+  - D2 (B where provable, otherwise `ActuatorStopped`; ARM always): in v1 the controller never starts a writer. The platform restarts it, so there is no controller start-intent effect. Before any acting resume, each acting effect needs a killed paused-after-final-owner-check mutant: the guard handoff, the route CAS, K3 holds and releases, S6 ledger appends, the terminal and the release.
+  - D3 (B): admission, then K3 `Prepared`, then any reader-affecting route, then serve and drain, then K3 `Closed`. A writer-only route change may come earlier only if it is proven not to affect reader selection.
+  - D4 (B): `Succeeded{final E+1 route receipt}`, plus a separate transfer-only completion manifest in immutable terminal history (the route receipt, then K3 `Closed`, then the S6 receipts; no digest cycle). If A moves before publishing, the plan is retried. No new rendered phase.
+  - D5 (B): a cancel after T allows only exact settling and `Pending`. The slot stays held, an accepted residual until a separate forward-recovery decision.
+  - D6 (B): a durable phase index with replay on fixed hold IDs and exact release history. The pool builds it as E3 (plan `5de1e8c3`). The production `ClosurePort` adapter comes later, under CR-S4-1.
+  - D7 (C; S2 does it in C2): S6 `PreparedBinding` and `RestoreBinding` carry the native authority revision string instead of the u64 `observed_revision`. It is compared for equality only, never parsed or hashed.
+  - D8 (A): terminal, then guard, then slot, with exact historical release evidence.
+  - D9 (B): production keeps refusing until S2 C, S3 B2, a trusted CR-S4-1 producer, measured capacity and S7-positive process evidence all exist. A durable `Pending` with custody held is an honest interim result.
+  - D10 (B): S5 owns E0: it reconciles its decision-28 and verbs APIs, declares the facade and publishes the port signatures. The pool then takes E1 and E5; S5 keeps E2, E4 and E6.
+  - Gates stay NOT PASSED.
+- **Slice C split (2026-12-02, decision 24):**
+  - C1 goes to the pool (plan `a91693f1`) as module `writer_authority::image::capacity`: the capacity file (`vlite.writer-image-capacity/1`, strict, at most 16 KiB), `check_platform`, `restore_peak` (a constant envelope P), `Volume` and `Work` implementing `CapacityReservation`, and a ledger under `{root}/capacity-v1/`.
+  - C2 goes to S2: the flag, the precheck, reserve-before-allocate, `AttemptWork`, permits, the mandatory-port flip, codes, runbook, inventory and the process bridge, plus decision 30 D7.
+  - S2's five decisions are approved:
+    1. 24(j) clarification: the atomic `ledger.json` replacement is S2-owned volume capacity metadata, and it is the only replacement under `capacity-v1`. `volume.json` and `ledger.lock` are never replaced or removed. A leftover tmp is never deleted and counts in U. Nothing under `capacity-v1` is ever deleted.
+    2. `check_platform` enforces the binary SHA-256 and the filesystem name. Capacity-file generators must write the exact spawned binary's SHA-256.
+    3. Only a fresh root initializes.
+    4. New code `writer_image_capacity_invalid` (409).
+    5. The C2 startup order: precheck, `validate_root`, `check_platform`, `Volume::open`, the authority read, the plan, `restore_peak`, the nonce and paths, the injection registration, announce and `continue`, reserve "restore", allocate, `download/`, `RestorePermit`, `restore_permitted`.
+  - Gates stay NOT PASSED.
+- **C1″ rulings R1-R8 (2026-12-03; pool plan `833d8c07`, brief `pool-briefs/dd009-c1-fix2.md`, result `faa2ce1c`; on HA as `1cd33b88` over C1′ `bd1b126f`; amends the C1 boundary; evidence and finding table in the [C1 evidence doc](dd009-s6-slice-c1-capacity.md)):** review fixes to the C1 capacity module. Findings F1-F15 are the C1 review's.
+  - R1 (F1), capacity-file binding: `ledger.json` gains `file_sha256`, the lowercase-hex SHA-256 of the capacity file that admitted the outstanding charges. Initialization writes the opener's digest, and every ledger read requires 64 lowercase hex.
+    - While any reservation still holds bytes or inodes, `sample` and `reserve_atomic` under a different digest refuse `Invalid("capacity file mismatch")` and write nothing.
+    - With nothing outstanding, `sample` proceeds and `reserve_atomic` rebinds in the same durable, revision-incrementing write. The stale-revision check comes first, so a sample taken before the rebind refuses `Changed`.
+    - `release` and `outstanding` don't check the binding.
+  - R2 (F2), cross-process admission evidence: after `Changed`, each child resamples and retries once. At a budget that fits one peak, the outcomes are exactly {Ok, Capacity}; a control run with room for both gives two Oks, and `assert!(!bypassed)` stays. A child's exit leaves its charge held (`two_real_processes_cannot_oversubscribe_and_exit_stays_charged`).
+  - R3 (F4), ledger bound and compaction:
+    - Metadata reads are bounded (`take(limit + 1)`, then parse): `MAX_LEDGER_BYTES` is 1 MiB and `MAX_VOLUME_BYTES` 4 KiB. Exactly the limit is accepted; over it refuses `Invalid`.
+    - A ledger write that would exceed `MAX_LEDGER_BYTES` refuses `Capacity` before any file, even a temp, is written.
+    - Compaction: a release that brings a reservation to 0 bytes and 0 inodes removes its record in the same durable write. A fully released reservation then reads `Missing` in `outstanding` and in a nonempty `release`. A bytes-only or inodes-only remainder stays charged, so the ledger holds only outstanding charges. The record is removed inside the atomic `ledger.json` replacement; no file is deleted, so 24(j) holds.
+  - R4 (F5): the volume ID stays random and never derives from the path. A new volume at the same path gets a new ID; on Linux the old handle refuses.
+  - R5 (F6, F7), real tests: the size bound is exact at `MAX_CAPACITY_FILE_BYTES` (16 KiB accepted, one byte more refused); a u64 overflow in `budget_bytes` refuses; the walk cap is a parameter, pinned at 100,000 in production. A test- and barrier-only `inject_walk_cap` lets a Linux test kill LM6 (a native walk error counted as zero usage).
+  - R6 (F8, F9): `Volume::locked` rechecks the root identity after taking the lock. On Linux it compares the locked file's fstat (dev, ino) with the path's `symlink_metadata` and refuses `Invalid("capacity lock replaced")`.
+  - R7 (F12-F15): `load` opens the capacity file with `O_NOFOLLOW | O_NONBLOCK` and keeps the fstat regular-file check; pure metadata reads open read-only; a ledger sum overflow refuses `Invalid("capacity ledger")`; `release(id, 0, 0)` refuses `Invalid("empty release")` without a revision change; the statfs magic is widened `as u32 as u64`; injection tables are keyed by the canonical root path.
+  - R8 (docs only):
+    - F3, for C2's runbook: the volume identity (`st_dev`, `st_ino`, `f_fsid`) is strict across remounts and reboots. If it changes, every volume operation refuses `Invalid("volume identity")` (fail closed). Recovery is an operator action: replace the volume, never edit identity metadata or reset the ledger. On ACA the root is the replica's EmptyDir, so a new replica replaces it. C2's runbook (S2) records this operator path.
+    - F10, a generator requirement under 24(d): overhead H covers the ledger plus one temp copy, at most 2 × `MAX_LEDGER_BYTES` = 2 MiB, on top of its other allowances. The supplied budget isn't adjusted automatically.
+    - F11, for C2's runbook (open S2 item): a crashed attempt's outstanding remainder and leftover `ledger.json.*.tmp` files stay charged by design; temps count in U and are never deleted here. Reclaiming orphaned charges is C2's call. Neither process exit nor record compaction authorizes reclaiming a file.
+  - Evidence: the Windows checks pass, and mutants M1-M4 and M7-M9 were killed on Windows. The Linux-only code (LM6, the post-lock identity recheck, the replaced-lock test, reincarnation and the native platform checks) wasn't compiled on the pool; the coordinator replays it on Linux.
+  - Gates stay NOT PASSED.
+- **B2 ↔ C port (2026-12-02):** S3 `4aa22cb7` is accepted with S2's amendments. CR-S3-7 (C2 wires the port) goes to S2.
+  - Interim until C2: a disposable runtime without the port keeps its spools uncharged and registers no uploads. That disk exposure must be documented. The flip to a 503 `writer_attempt_work_unavailable` lands in the same batch as CR-S3-7.
+  - The zero-delete spies allow only the atomic `state.json` replacement: a create-new temp in the same directory, then a rename.
+  - A1: the restore permit binds the pre-claim attempt (nonce, E), not `AttemptIdentity`.
+  - A2: the pre-replay check tests the plan's remaining peak, not the legacy formula.
+  - Both disposable space checks refuse unmeasurable free space; the legacy `check_restore_space` admits `None`. Equality tests and mutants are required.
+  - Gates stay NOT PASSED.
+- **Seed-publish (2026-12-02; pool `1efae4ba`, result `9d105054`; amends the seed-publish step of 23(c)):**
+  - R1: there is no writer-ID input. `AuthorityStore::claim` is unchanged, and the receipt records the `writer_id` it generates.
+  - R2: the baseline is built exactly as `backup_policy.rs:2189-2243` builds it. An encrypted seed refuses. A rerun after success makes no claim.
+  - Codes: `seed_publish_claimed`, `seed_publish_base_present` and `seed_publish_receipt_mismatch` (in `docs/HA-ACA.md`).
+  - The CLI goes to S2, before C2. Gates stay NOT PASSED.
+- **S7a (2026-12-02, `a8b14447`):** harness-side control wiring is its own S7 infrastructure step, before R02. The section 3 API deviations are accepted, provided terminate and kill reap the child and record its exit status. Gates stay NOT PASSED.
+- **S8 tool build, follow-ups to ruling (b) (2026-12-02; the CI child):**
+  - Also clear `RUSTC`, `RUSTC_BOOTSTRAP`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC`, `RUSTFLAGS` and `RUSTDOCFLAGS`.
+  - Clear the cc-rs families: `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `ASMFLAGS` and `ARFLAGS`, with their `HOST_`, `TARGET_` and per-target forms, and `CRATE_CC_NO_DEFAULTS`. Record them by name, never by value.
+  - Compiler and linker discovery is in the same trust class as rustc from PATH. The remainder is a residual in section 5 of the [S8 readiness plan](dd009-s8-readiness.md).
+  - Gates stay NOT PASSED.
+- **Coordinator rulings (2026-12-02, 16:00-17:20 PST):**
+  - Name scan: `tests/server_name_lookup_scan.rs` must treat an out-of-line module declared inside an inline `cfg(test)` module as test-only. This implements the scan's documented contract; it is not an `ALLOWED` entry. S5 is fixing it.
+  - S2d review decisions, confirmed:
+    - G6 does no existence check before the intent. On a collision the intent stays inert.
+    - Its code is `writer_image_attempt_exists` (409; its row is in `docs/HA-ACA.md`).
+    - F4 records phases at arm time.
+    - The F5 `LocalFull` watch is per thread. Every attempt write must run on the watch thread; otherwise a missed classification falls back to a refusal.
+  - Seed-publish (extends the seed-publish ruling above):
+    - A visibility-only exception in S3's `backup_policy.rs`: `Admitted`, its fields `policy` and `revision`, and `capture` become `pub(super)`.
+    - Admission order: `--archive-policy-file` (required), then `read_writer_policy`, then `check_writer_target`, then a `disposable_writer` budget, which DisposableV1 requires (otherwise `invalid_arguments: archive_policy_invalid`). All of it runs before any effect.
+  - Landing protocol: HA fast-forwards on CI green on the exact SHA plus local functional verification. Spot-mutant replays run afterwards on the final tree, and survivors become follow-up tests.
+  - S8 tool build, more follow-ups to ruling (b) (extends the follow-ups above):
+    - The build also deletes `RANLIBFLAGS`, `CXXSTDLIB`, `NVCC`, `CROSS_COMPILE` (a cc-rs tool-discovery prefix), `CL`, `_CL_`, `LINK`, `_LINK_` and `CCC_OVERRIDE_OPTIONS`.
+    - Receipt `vlite.s8-tool-build/3` records `binaryToolchain`, read from the binary itself.
+  - S8 scenario table (E4):
+    - Fresh install is offline only and not live-qualified.
+    - The live seeded order is `writer_authority_missing`, then `writer_authority_claimed` (`prepare_image`: read, profile, claimed, base). `writer_image_base_missing` is offline only.
+    - S8-10 (Applied/Unresolved) and the S8-04 faults have no S7 scenario. These are recorded gaps, routed to the S7 rows.
+    - The live first gate of `set_readers` is `archive_target_unbound`, because a seeded tenant has no create-time archive binding (23(c)). Preflight is unreachable live, and OD-006 stays NOT PASSED.
+    - No exec into containers is approved, so the in-container part of S8-02 is INCOMPLETE.
+    - S6 has no live classification path (a recorded gap).
+    - Unruled rows follow 20(b).
+  - S8 `w0` becomes a disposable-v1 writer: `w1`'s body rule, the same secret set, and no new resources or grants. This applies decision 23's amendment of 20(a), so the legacy seed role is retired from S8. The driver keeps the writer that is not in use at 0 replicas, and admission refuses a legacy `w0` body.
+  - Gates stay NOT PASSED.
+- **Decision 31 (2026-12-02, retained snapshot spools; amends 24(j); source: S3's C1″↔B2 port review, finding 3):** S3's text is in the [S3 admission plan](dd009-s3-admission.md), "Decision 31 amends 24(j)".
+  - Problem: under 24(j), every disposable snapshot spool stays in U for the volume's life. Scheduled snapshots continue every `interval_secs` (`next_run` and `claim_due_at` exempt no profile). So a writer volume refuses every snapshot with 507 after about (C−H−U₀)/L snapshots. An unknown position then can't be recovered without a snapshot, so writes stay refused until the replica is replaced.
+  - (a) Rejected: suppressing scheduled snapshots for disposable-v1. A longer replay chain needs a new baseline anyway, and it would change S3's schedule.
+  - (b) Now: the S8 capacity-file generator budgets the retained spools: C ≥ U₀ + E + (S+1)·L + H + J. E is the restore envelope (not the epoch), and H ≥ 2 MiB (2 × `MAX_LEDGER_BYTES`). Each scenario declares S; a scenario without it is refused. Owner: the CI child.
+    - Terms (coordinator, batch-27 message):
+      - U₀ = `max_restored_bytes`.
+      - E = `additional_peak_bytes`. `restore_peak` refuses it below 2(D+S_seg)+B+M, where D, S_seg and B are the plan's database, replay-segment and bundle bytes, and M = `RESTORE_SPACE_MARGIN` (64 MiB).
+      - L is a declared per-row bound.
+    - Exhausting the budget fails closed with 507. The operator's remedy is a planned transfer to a fresh volume.
+    - J covers the append-only C2 journal, in bytes. Its bytes count in U, and nothing in it is reclaimed or deleted (24(j) unchanged). J = n·ℓ + r·σ, where
+      - n = ⌈T/snap⌉·5 + ⌈T/ckpt⌉·2 + (manual runs + retries)·5 journal entries. T is the row's declared maximum attempt life, and snap and ckpt are the policy's minimum snapshot and checkpoint intervals (5 entries per snapshot and 2 per checkpoint, per S3's 31(c) sizing);
+      - ℓ is the declared maximum encoded journal line in bytes (≤ `MAX_LINE_BYTES` = 64 KiB);
+      - r = max(⌈n/4096⌉, ⌈n·ℓ / 1 MiB⌉) rotations;
+      - σ is the declared maximum summary size in bytes (≤ `SUMMARY_MAX_BYTES` = 16 MiB).
+    - 4096 entries or 1 MiB per segment, and 4096 open items (otherwise a 503), remain C2 constants (S2 `bc1d1a8d`; implemented in pool C2b `b8fdcbfa`).
+    - C2b ruling (coordinator, 2026-12-03): every string field the work journal persists is JSON-inert printable ASCII (0x20-0x7E except `"` and `\`), validated on entry and on decode. Reason: with escaping, a valid state at 4096 items produced a 41.8 MB summary, over 16 MiB. The rule makes the summary bound hold by construction.
+    - The S8 generator declares ℓ and σ from C2's codec bounds.
+    - This byte form supersedes the batch-27 statement in terms of B_e and B_s, which reused C2's count names for byte terms.
+    - The CI child and S3 add J to the S8 readiness plan, the generator, `docs/HA-ACA.md` and the S3 plan.
+  - (c) Before delivery: the live attempt reclaims its own superseded spools. This is a narrow exception to 24(j):
+    - Only the live attempt, with its fence re-checked immediately before the unlink.
+    - Only its own `Materialized` spool files under its own `backup-state/staging`.
+    - Only a spool whose set is `Published` with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also `Published` and confirmed. The latest confirmed spool is always kept.
+    - Never an `Unsettled`, failed, unknown or unwound spool. Never an image root, archive object, ledger or journal entry, or another attempt's root; dead attempts stay whole for S6.
+    - Journal before delete: a durable reclamation entry (set, spool, bytes, superseding set and its receipt) is written before the unlink. Any doubt means the spool is retained.
+    - The IO spies change from "zero deletes" to "exactly the journaled reclamations, nothing else", with one mutant per condition.
+    - In steady state, U ≤ U₀ + L + the failed or unknown spools.
+    - Until 31(c) lands, zero deletes hold.
+    - Owner: S3, after C2 and the B2 production wiring.
+  - Port clarifications from the same review:
+    - A `Materialized` settle is a full release; `Unsettled` and unwind release nothing.
+    - C2's work journal (S2's segmented design) never deletes or rewrites. Rotation writes a create-only summary that carries only the open state (unconfirmed objects, unsettled tickets, upload debt).
+    - The restore reservation is fully released before serving and stays charged on failure.
+    - A release is never retried in-process; Persistence stays charged.
+    - A full ledger refuses `Invalid("capacity ledger full")` → 503.
+  - Gates stay NOT PASSED.
+- **Decision 31(c) design accepted (2026-12-02; S3 design at `497de678` and `3d5adb79`):**
+  - Approved: S3's (a), 31(c) against the fake port, and (b), the flip on `mahpate-ha-s3-flip`, which stays out of batches until C2. S3's rows come first once S7a's bootstrap lands.
+  - `AttemptWork::reclaim_spool` is a required trait method, with no refusing default. C2 must implement it.
+  - The live attempt journals each reclamation through `reclaim_spool` before the unlink. Its cross-check refuses with `Unknown::Invalid` (503) unless this attempt's journal holds:
+    - the spool's `reserve_spool` registration;
+    - a `Materialized` settle of exactly these bytes;
+    - no earlier reclaim entry;
+    - and the path, recomputed from the spool ID under this attempt's `backup-state/staging`, matches.
+  - Any refusal keeps the spool and is never retried. The latest confirmed spool is always kept, and dead attempts' spools are never reclaimed.
+  - B04 is re-frozen to two oracles:
+    - `b04_claim_is_not_readiness`: a transfer during the pre-bind park refuses A's start with 503 `writer_authority_unavailable`, no listener and exit 1;
+    - `b04_post_bind_claim_is_not_readiness` at `@2`: A binds, then its first archive refuses with 503.
+    - Both: no HTTP, no head, and R_A retained.
+  - CR-S3-8, the S3 admission-evidence producer (design `302a6ef0`), goes to the pool.
+  - Gates stay NOT PASSED.
+- **Decision 32 (2026-12-02, readers on seeded disposable-v1 tenants; source: pool design report b641e9d6, result `6ad17c23`, `reports/b641e9d6dbc04a0f8cbbc73591d934b7/fb0a8f1859234ae0a94b59d7e9776358.md`; raised by the CI child):**
+  - Finding: a 23(c) seeded install never runs a create, so no archive-target binding, deployment link, writer inventory or reader approval provenance exists. `worker/readers.rs:281` → `archive_target::for_reader` refuses `archive_target_unbound`, and `generate_dd009` has no production caller. Even with a binding, production readers stop at:
+    - `reader_enrollment_unproven` (`Evidence::none`);
+    - `pin_scope_unproven` and `fleet_observation_unavailable`;
+    - `reader_secret_source_unproven`;
+    - `create_primitive_unproven` and `update_fence_unproven` (OD-002);
+    - `qualification_missing`, `quota_unproven` and `budget_unapproved` (OD-006);
+    - and the real binary's `projection_freshness_unproven`, since GatewayTrust has no clock proof (OD-005).
+    - All of these are NOT PASSED gates.
+  - (a) Delivery scope: readers on seeded disposable-v1 tenants are **absent** in this delivery, per 26 Q7 ("strict or absent").
+    - S8 keeps rd refused; S8-09-set-readers stays the `archive_target_unbound` refusal row (ruling B).
+    - S8's live transfers run the no-reader path. Slice E must complete the no-reader K3 closure with authentic empty inventories: never desired==0, never a fictional SetReaders child, and Pending when the inventories can't be produced.
+    - `rd` also stays uncreated, and there is no reader-bytes CLI or driver step.
+    - S8 readiness section 2 says "absent by decision 32; boundary CR-HA-R1" (owned by the CI child).
+    - Slice E's no-reader closure:
+      - K3 `NoReadersRequired` over the empty inventories;
+      - steps 6-8 run in order;
+      - S6 gets `ReaderRequirement::NoReadersRequired(digest)`.
+      - A desired count of 0 is never evidence ([S5 prefix plan](dd009-s5-prefix.md), line 2492).
+    - K1b no longer blocks any row. K2b stays with S8-09-set-readers.
+  - (b) Adopted design for the binding repair, recorded as boundary item CR-HA-R1 and not implemented in this delivery: **Option B**, a CLI-only seeded-origin producer.
+    - A versioned seed binding origin, plus create-only archive-target and deployment-link records under a seed schema.
+    - A dual-origin verifier that covers reader resolution and approval, with an origin-bound approval.
+    - No fake Create, no control-state, authority or ARM writes, and the proposed code `archive_target_origin_unproven`.
+    - Option A (a new reserve-CAS commitment) is not chosen: it widens write authority.
+  - (c) Rejected: Option C, a read-only generation CLI with operator-managed readers. Slice E can't close such readers safely after T, and a manually launched reader fails its clock gate today.
+  - (d) Stale PRD text, corrected in the final docs pass:
+    - the "Still blocked" list: `approve-readers` exists, `readers::refuse` no longer exists, and Create-backed writer apps are resolved;
+    - the binding section's consumer list: the reader consumer is `for_reader`.
+  - F2e is on ci-green `94899a1b`, merged with HA as `070f35c8`. It is not yet on HA `8d2c7cd5`.
+  - Ruled 2026-12-03 (previously open):
+    - F2f drops `rd`'s footprint: the identity, its 4 grants, `bodies.rd` and its rule, and `rd`'s secrets. Identities go 5→4 and grants 19→14. `rd`'s 4 grants take the count to 15; the fifth removed grant is `drv`'s Contributor on `s8-reader-control`, which the next item makes conditional.
+    - `s8-reader-control` and `drv`'s Contributor on it are dropped only after file:line evidence that live `set_readers` refuses at `for_reader`, before `reader_inputs::dispatch`, and that no S8 row touches them. Otherwise those two stay, and containers stay at 4.
+    - S8-09-set-readers keeps its premise unchanged. CR-HA-R1 entry requirement: any binder goes through `bind()` or extends the bind drift guard to cover itself, with a test.
+  - S5 keeps the no-reader path complete in E5's ports and E6's tests.
+  - Gates stay NOT PASSED.
+- **Decision 32(b) (2026-12-02, the no-readers authority):**
+  - WP-B2, the K3 v2 authority union (`dd009-k3-v2-authority.md`; pool `7c1b50aa`, `8e088582` on `mahpate-ha-wpb2-k3v2`):
+    - `Authority::ReaderEnrollment(ObjectRef)` or `NoReadersAuthorization(ObjectRef)`, with no default and no fallback;
+    - receipt schema `vlite.reader-reference-closure/1` for enrollment and `/2` for ABSENT;
+    - the ABSENT branch never reads K2b;
+    - the new port methods refuse `Unavailable("no-readers authorization")` by default.
+    - First pass: 14 of 14 mutants killed. The replay `32f809c0` is pending.
+  - WP-B3, the seeded-ABSENT evidence (`dd009-no-readers-evidence.md`; pool `3787873b`, `1ea5d332`, in batch 30 `f530e149`):
+    - a standalone module with no production source, constructor or caller;
+    - 27 fixtures; lib 3452/0/10; 10 of 10 mutants killed.
+  - Neither is on HA `8d2c7cd5` yet.
+  - The production ABSENT producer is unassigned. The candidate is the S4 child `bb285b84`, design first.
+  - Gates stay NOT PASSED.
+- **Decision 33 (2026-12-02, at most one failover per tenant; option A):**
+  - Finding: this delivery's HA completes at most one failover per tenant. On Container Apps the old writer's EmptyDir dies with its replica, and without exec nothing can prove it closed. Under the no-relaxation rules that transfer stays unfinished and blocks every later failover. Seeded tenants are blocked from their first activation.
+  - Ruling: option A, safe, with the limitation documented. When a transfer loses the old replica's volume:
+    - T lands, the route is published and the successor serves;
+    - the suffix stays `Pending` with custody held;
+    - a second transfer is blocked.
+    - This is recorded as a NOT PASSED gate. Build only a sound option.
+  - Not taken:
+    - B, graceful self-closure, where a live old writer certifies its own shutdown: 100-160 hours, and crash failovers stay blocked.
+    - C, an operator-attested release after a crash: about 15-25 hours, but it relaxes a safety gate, so only the user can approve it.
+  - Pool `d298026c` (report `c539e5c4:reports/d298026c55cc4268a7c4fbc929b96512/eeaf9a135d634527bc5309c09171532e.md`) checked three ways to prove the old volume gone:
+    - (i) cooperative self-closure by a live, fenced old writer: sound with conditions, but unavailable today, and it can't close a producer lost before its final evidence. It is recorded only as a possible conditional follow-up.
+    - (ii) ARM GET/LIST, logs and the Activity Log: unsound as destruction proof.
+    - (iii) the fence plus a self-termination bound and clock skew: unsound, because the authority is an epoch/writer/ETag CAS, not a lease.
+    - Its section 10 `SelfClosedRetained/v1` is a proposal only.
+  - Follow-ups: the ABSENT producer, CR-S3-8, and the CI child's capacity measurement campaign with S2's probe `vlite-server writer-image-probe --writer-image-root <dir>` (C2a).
+  - Wall-clock estimate to HA delivery: 50-75 hours, plus 15-25 hours if decision 33's disposal evidence is built.
+  - Gates stay NOT PASSED.
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
@@ -3036,7 +3240,8 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **Exclusive scopes** (pool plan `b20f44b5`, base `68a4d5fc`): S4 strict local enrollment (`reader_apply.rs`, `reader_apply/follower.rs`, `reader_apply/strict.rs`, `tenant_provisioning/reader_inputs.rs`, `tests/server_reader_apply_cli.rs`); the S6 core (`image_quarantine*` plus one module line in `server.rs`); G9/T12 (`control_state.rs`). The S7 hook core later takes `barrier.rs`, a new control module and a test support client. Landed on HA: the S4 strict reader (`3e077b0c`, `6b9ab77f`, `1179d6a6`, `96c9950e`), the S6 core (`510bc1b5`) and G9 (`079833ad`).
 - **Change requests.**
   - Done: CR-S5-2 (this record).
-  - With the S2 session: CR-S3-1, disposable startup wiring (build the fence with the disposable profile; open the latch only after this attempt's confirmed first new-E baseline; install the admin budget; map the server errors).
+  - With the S2 session: CR-S3-1, disposable startup wiring (build the fence with the disposable profile; open the latch only after this attempt's confirmed first new-E baseline; install the admin budget; map the server errors). CR-S3-7: C2 wires the B2 ↔ C attempt work port, and the 503 `writer_attempt_work_unavailable` flip lands in the same batch (see "B2 ↔ C port").
+  - With the pool: CR-S3-8, the S3 admission-evidence producer (design `302a6ef0`; see decision 31(c) accepted).
   - Reassigned by decision 17: CR-S5-1 (landed; production-creation acceptance item 2 above remains open), CR-S5-L1, CR-S5-L3 (the `Journal.fence` wording at `tenant_provisioning.rs:333`) and CR-S5-L5 (landed) belong to the S5 child; CR-S4-2 and CR-S4-5 go to the pool. CR-S4-1 (trusted opt-in dispatch) depends on the now-landed CR-S5-1 classifier; CR-S5-L4 (suffix releases only from step 7-10 receipts) waits for S2c. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
 - **Runbook codes.**
   - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
@@ -3044,6 +3249,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - `cloud_backup_collection_disabled` (409; lands with S6 slice B1, the S3 child; not yet in code or `docs/HA-ACA.md`): collection on a missing or unmarked authority refuses when `{prefix}writer-attempts/` holds any object (managed history), and a List error there also refuses. Legacy-visible change with B1: an unreadable or invalid authority refuses `Sets::collect` before `catalog()`, so the old partial janitor pass no longer runs. See the decision 24 addendum.
   - `reader_memory_bindings_unsupported` (409; implemented by K1c `dd6fb81d`, which adds the `docs/HA-ACA.md` row; merged locally into batch 17, and on HA once batch 17 lands): a reader with a strict enrollment target refuses a configured memory-bindings file during configuration validation. See decision 27 addendum 1.
   - `transfer_cli_only`, `transfer_dispatched`, `transfer_target_not_managed`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate` and `transfer_refused` (land with S5's verbs slice; not yet in `docs/HA-ACA.md`): the `transfer` verb refusals and outcomes. `lifecycle_target_mismatch` already exists in the slot primitive (`failover_lifecycle.rs:120`) but has no production caller; the others are not yet in code. `transfer_cli_only` also gets REG-008 docs on the REST cancel route. See the decision 23 addendum.
+  - `writer_image_capacity_invalid` (409; lands with C2; not yet in `docs/HA-ACA.md`): the capacity file is invalid for this volume or binary. See the slice C split. C2's runbook (S2) also records C1″ F3 (strict volume identity; the operator replaces the volume) and F11 (orphaned charges stay charged; reclaiming them is C2's call). See the C1″ rulings.
+  - `writer_image_space_insufficient` (507; B2 and C2): its `docs/HA-ACA.md` row cites the decision 31(b) budget. The J term is not yet in that row; the CI child and S3 add it. See decision 31.
+  - `writer_attempt_work_unavailable` (503): its `docs/HA-ACA.md` row exists. A port-less disposable runtime starts answering it only with CR-S3-7. See "B2 ↔ C port".
+  - `writer_image_attempt_exists` (409; S2d G6): its `docs/HA-ACA.md` row exists. See the coordinator rulings of 2026-12-02, 16:00-17:20 PST.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 
