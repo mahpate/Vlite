@@ -9,37 +9,51 @@ The harness proves where its vlite-server comes from itself, with no product cha
 - it copies exactly that binary into the external manifest directory, where tools.vliteServer
   pins its SHA-256, and writes the build receipt beside it (tools.vliteServerBuild);
 - the receipt records the command, the toolchain (rustc -V and cargo -V) and the hash.
-Nothing outside the command may change the build through cargo or rustc (decision 21 ruling (b),
-2026-12-02):
+Nothing outside the command may change the build through cargo, rustc or the C toolchain (decision
+21 ruling (b), 2026-12-02):
 - every CARGO_* variable except CARGO_HOME and the network, HTTP, registry and terminal ones is
   deleted (never just emptied) for the build and the toolchain queries, and so are the RUST*
   variables that change what cargo runs or rustc accepts; the receipt names them, never their
   values;
+- so are the cc crate's variables (ring's build script compiles C through it) in every form cc
+  reads, and the variables that inject options into cl.exe, link.exe and clang. Compiler and
+  linker discovery (PATH, the Visual Studio variables, INCLUDE, LIB, LIBPATH) stays: the same trust
+  class as rustc from PATH. The receipt records the compiler and linker builds the binary itself
+  carries (binaryToolchain), and admission reads them again from the pinned binary;
 - cargo's own config files (.cargo\config and .cargo\config.toml in the build's working directory
   and every ancestor, then config and config.toml in the effective CARGO_HOME) may set only the
   source, registry, network and other non-build root tables. Any other root, or anything the
   line scanner cannot classify, refuses. Files inside the candidate worktree are candidateSha:
   recorded, never refused. The receipt records each file's path, size, SHA-256 and root names.
-The C toolchain is outside the ruling: ring's build script compiles C through the cc crate, which
-reads CC, CFLAGS, AR and their target forms, and PATH picks the compiler and linker. None of these
-is cleared or recorded (dd009-s8-readiness.md section 5).
+The rest of the C toolchain is a recorded residual (dd009-s8-readiness.md section 5).
 Any failure refuses and nothing is retried: the worktree and target directory are removed, and so
 is a refused build's output (a removal failure also refuses).
 #>
 
-$script:VLiteS8ToolBuildSchema = 'vlite.s8-tool-build/2'
+$script:VLiteS8ToolBuildSchema = 'vlite.s8-tool-build/3'
 # [[bin]] vlite-server requires the server feature (Cargo.toml); the Dockerfile's gateway-measure
 # stage builds it the same way.
 $script:VLiteS8ToolBuildArguments = @('build', '--locked', '--release', '--features', 'server', '--bin', 'vlite-server')
 # Ruling (b): CARGO_* is cleared except these. RUSTC (cargo would run it instead of the rustc that
-# `rustc -V` reports) and RUSTC_BOOTSTRAP (it unlocks unstable features) join the flags and wrappers.
+# `rustc -V` reports), RUSTC_BOOTSTRAP (it unlocks unstable features) and RUSTDOC join the flags and
+# wrappers.
 $script:VLiteS8BuildKeptCargoNames = @('CARGO_HOME')
 $script:VLiteS8BuildKeptCargoPrefixes = @('CARGO_NET_', 'CARGO_HTTP_', 'CARGO_REGISTRIES_', 'CARGO_REGISTRY_', 'CARGO_TERM_')
-$script:VLiteS8BuildClearedNames = @('RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP')
+$script:VLiteS8BuildClearedNames = @('RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP', 'RUSTDOC')
+# Ruling (b), C toolchain: cc 1.9.0 reads each base plain, as HOST_<base> or TARGET_<base>, and as
+# <base>_<target> with the target as written or with its - and . as _ (its target_envs); the
+# <base>_ form also covers cc's own CC_* switches. The ruling's bases, plus RANLIBFLAGS, CXXSTDLIB
+# and NVCC, which cc 1.9.0 reads the same way.
+$script:VLiteS8BuildCcBases = @('CC', 'CXX', 'AR', 'RANLIB', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'ASMFLAGS', 'ARFLAGS',
+    'RANLIBFLAGS', 'CXXSTDLIB', 'NVCC')
+# Single names: cc's CRATE_CC_NO_DEFAULTS and CROSS_COMPILE (a tool-name prefix), and the variables
+# that add options to every cl.exe (CL, _CL_), link.exe (LINK, _LINK_; rustc links through it too)
+# and clang (CCC_OVERRIDE_OPTIONS) run.
+$script:VLiteS8BuildCcNames = @('CRATE_CC_NO_DEFAULTS', 'CROSS_COMPILE', 'CL', '_CL_', 'LINK', '_LINK_', 'CCC_OVERRIDE_OPTIONS')
 
 function Get-VLiteS8BuildClearedEnvironment {
     # Names only; values are never read into evidence. Windows names are case-insensitive;
-    # elsewhere cargo and rustc read only the exact names. The set is exactly what admission accepts.
+    # elsewhere cargo, rustc and cc read only the exact names. The set is exactly what admission accepts.
     $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
     $names = @(foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) {
         $text = [string]$name
@@ -51,7 +65,19 @@ function Get-VLiteS8BuildClearedEnvironment {
     return ,$sorted
 }
 
+function Test-VLiteS8BuildCcName([string]$Name) {
+    if ($script:VLiteS8BuildCcNames -ccontains $Name) { return $true }
+    foreach ($base in $script:VLiteS8BuildCcBases) {
+        if ($Name -ceq $base -or $Name -ceq "HOST_$base" -or $Name -ceq "TARGET_$base") { return $true }
+        if ($Name.Length -gt $base.Length + 1 -and $Name.StartsWith("${base}_", [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
 function Test-VLiteS8BuildClearedName([string]$Name) {
+    # A target in a cc name may hold lower case, - and . (cc reads CC_x86_64-pc-windows-msvc).
+    if ($Name -cnotmatch '\A[A-Za-z0-9_.-]+\z') { return $false }
+    if (Test-VLiteS8BuildCcName $Name) { return $true }
     if ($Name -cnotmatch '\A[A-Z0-9_]+\z') { return $false }
     if ($script:VLiteS8BuildClearedNames -ccontains $Name) { return $true }
     if (-not $Name.StartsWith('CARGO_', [StringComparison]::Ordinal) -or $script:VLiteS8BuildKeptCargoNames -ccontains $Name) { return $false }
@@ -328,6 +354,101 @@ function Write-VLiteS8NewFile([string]$Path, [byte[]]$Bytes) {
     try { $stream.Write($Bytes, 0, $Bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
 }
 
+# Ruling (b), C toolchain: the compilers and linker that built the binary, as the binary records
+# them; nothing runs and nothing is built again. MSVC's link.exe writes a Rich header into a PE: for
+# each tool build that produced linked objects, a product, its build number and a count. Product
+# 260 is cl.exe's C compiler, which compiles ring's C; the C runtime's own objects appear too. The
+# PE's optional header holds the linker version. An ELF holds the compilers' identification strings
+# in .comment. Anything else (a Mach-O, a test fixture) records none. Only the 64-bit forms the
+# drivers build are read; a malformed header refuses.
+function Get-VLiteS8BinaryToolchain([byte[]]$Bytes) {
+    if ($Bytes.Length -ge 0x40 -and $Bytes[0] -eq 0x4D -and $Bytes[1] -eq 0x5A) { return (Get-VLiteS8PeToolchain $Bytes) }
+    if ($Bytes.Length -ge 0x40 -and $Bytes[0] -eq 0x7F -and $Bytes[1] -eq 0x45 -and $Bytes[2] -eq 0x4C -and $Bytes[3] -eq 0x46) {
+        return (Get-VLiteS8ElfToolchain $Bytes)
+    }
+    return [ordered]@{ format = 'none' }
+}
+
+function Get-VLiteS8PeToolchain([byte[]]$Bytes) {
+    $pe = [BitConverter]::ToInt32($Bytes, 0x3C)
+    if ($pe -lt 0x40 -or $pe % 4 -ne 0 -or $pe + 28 -gt $Bytes.Length -or [BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550 -or
+        [BitConverter]::ToUInt16($Bytes, $pe + 24) -ne 0x20B) {
+        throw 'the built binary is not a well-formed PE32+ file'
+    }
+    $tools = [Collections.Generic.List[object]]::new()
+    $rich = -1
+    for ($at = $pe - 8; $at -ge 0x40; $at -= 4) {
+        if ([BitConverter]::ToUInt32($Bytes, $at) -eq 0x68636952) { $rich = $at; break }
+    }
+    if ($rich -ge 0) {
+        # Every word between "DanS" and "Rich" is XORed with the key after "Rich"; three zero words
+        # follow "DanS", then (product << 16 | build, count) pairs.
+        $key = [BitConverter]::ToUInt32($Bytes, $rich + 4)
+        $start = -1
+        for ($at = $rich - 16; $at -ge 0x40; $at -= 4) {
+            if (([BitConverter]::ToUInt32($Bytes, $at) -bxor $key) -eq 0x536E6144) { $start = $at; break }
+        }
+        if ($start -lt 0 -or ($rich - $start - 16) % 8 -ne 0 -or
+            @(4, 8, 12 | Where-Object { ([BitConverter]::ToUInt32($Bytes, $start + $_) -bxor $key) -ne 0 }).Count) {
+            throw 'the built binary''s Rich header is malformed'
+        }
+        for ($at = $start + 16; $at -lt $rich; $at += 8) {
+            $id = [long]([BitConverter]::ToUInt32($Bytes, $at) -bxor $key)
+            $tools.Add([ordered]@{ product = [int]($id -shr 16); build = [int]($id -band 0xFFFF)
+                count = [long]([BitConverter]::ToUInt32($Bytes, $at + 4) -bxor $key) })
+        }
+    }
+    return [ordered]@{ format = 'pe'; linker = "$($Bytes[$pe + 26]).$($Bytes[$pe + 27])"; tools = $tools.ToArray() }
+}
+
+function Read-VLiteS8ElfNumber([byte[]]$Bytes, [long]$At, [int]$Size) {
+    if ($At -lt 0 -or $At + $Size -gt $Bytes.Length) { throw 'the built binary''s ELF headers are malformed' }
+    if ($Size -eq 8) {
+        $value = [BitConverter]::ToInt64($Bytes, [int]$At)
+        if ($value -lt 0) { throw 'the built binary''s ELF headers are malformed' }
+        return $value
+    }
+    if ($Size -eq 4) { return [long][BitConverter]::ToUInt32($Bytes, [int]$At) }
+    return [long][BitConverter]::ToUInt16($Bytes, [int]$At)
+}
+
+function Get-VLiteS8ElfToolchain([byte[]]$Bytes) {
+    # ELF64, little-endian: the section table, the section names, then .comment's strings in
+    # order, each once.
+    if ($Bytes[4] -ne 2 -or $Bytes[5] -ne 1) { throw 'the built binary is not a 64-bit little-endian ELF file' }
+    $table = Read-VLiteS8ElfNumber $Bytes 0x28 8
+    $entry = Read-VLiteS8ElfNumber $Bytes 0x3A 2
+    $count = Read-VLiteS8ElfNumber $Bytes 0x3C 2
+    $namesIndex = Read-VLiteS8ElfNumber $Bytes 0x3E 2
+    $comments = [Collections.Generic.List[string]]::new()
+    if ($count -eq 0) { return [ordered]@{ format = 'elf'; comments = $comments.ToArray() } }
+    if ($entry -lt 0x40 -or $namesIndex -ge $count) { throw 'the built binary''s ELF headers are malformed' }
+    $sections = @(for ($index = 0; $index -lt $count; $index++) {
+        $at = $table + $index * $entry
+        [pscustomobject]@{ name = (Read-VLiteS8ElfNumber $Bytes $at 4); offset = (Read-VLiteS8ElfNumber $Bytes ($at + 0x18) 8)
+            size = (Read-VLiteS8ElfNumber $Bytes ($at + 0x20) 8) }
+    })
+    $names = $sections[$namesIndex]
+    if ($names.offset + $names.size -gt $Bytes.Length) { throw 'the built binary''s ELF headers are malformed' }
+    foreach ($section in $sections) {
+        if ($section.name -ge $names.size) { throw 'the built binary''s ELF headers are malformed' }
+        $nameAt = $names.offset + $section.name
+        $nameEnd = [Array]::IndexOf($Bytes, [byte]0, [int]$nameAt, [int]($names.offset + $names.size - $nameAt))
+        if ($nameEnd -lt 0) { throw 'the built binary''s ELF headers are malformed' }
+        if ([Text.Encoding]::ASCII.GetString($Bytes, [int]$nameAt, [int]($nameEnd - $nameAt)) -cne '.comment') { continue }
+        if ($section.offset + $section.size -gt $Bytes.Length) { throw 'the built binary''s ELF headers are malformed' }
+        for ($at = $section.offset; $at -lt $section.offset + $section.size; $at++) {
+            if ($Bytes[$at] -ne 0 -and ($Bytes[$at] -lt 0x20 -or $Bytes[$at] -gt 0x7E)) { throw 'the built binary''s .comment holds an unexpected string' }
+        }
+        foreach ($text in ([Text.Encoding]::ASCII.GetString($Bytes, [int]$section.offset, [int]$section.size) -split "`0")) {
+            if (-not $text) { continue }
+            if ($text.Length -gt 256) { throw 'the built binary''s .comment holds an unexpected string' }
+            if (-not $comments.Contains($text)) { $comments.Add($text) }
+        }
+    }
+    return [ordered]@{ format = 'elf'; comments = $comments.ToArray() }
+}
+
 function Invoke-VLiteS8ToolBuild {
     param(
         [Parameter(Mandatory)][AllowEmptyString()][string]$RunId,
@@ -377,10 +498,11 @@ function Invoke-VLiteS8ToolBuild {
         if (-not [IO.File]::Exists($built)) { throw 'the vlite-server build produced no binary' }
         $bytes = [IO.File]::ReadAllBytes($built)
         $sha256 = Get-VLiteS8Sha256 $bytes
+        $toolchain = Get-VLiteS8BinaryToolchain $bytes
         $receipt = [ordered]@{ schema = $script:VLiteS8ToolBuildSchema; runId = $RunId; candidateSha = $CandidateSha
             worktreeHead = $CandidateSha; command = $command; targetDir = $targetDir; rustc = $rustc; cargo = $cargo
             environmentCleared = $unset; cargoHome = $cargoHome; cargoConfig = $cargoConfig; binary = $binary
-            binarySha256 = $sha256; binaryBytes = $bytes.Length
+            binarySha256 = $sha256; binaryBytes = $bytes.Length; binaryToolchain = $toolchain
             startedAtUtc = $started; endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o') }
         $receiptBytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $receipt) + "`n")
         if ([IO.Directory]::Exists($outputDir) -or [IO.File]::Exists($outputDir)) {
@@ -417,11 +539,12 @@ function Invoke-VLiteS8ToolBuild {
         vliteServerCandidateSha = $CandidateSha }
 }
 
-function Assert-VLiteS8ToolBuild($Build, $Inputs) {
+function Assert-VLiteS8ToolBuild($Build, $Inputs, [byte[]]$Binary) {
     # Admission of the harness's own build receipt: this run's build of candidateSha, with the
-    # pinned command and a recorded toolchain, of exactly the pinned tools.vliteServer.
-    $fields = 'binary,binaryBytes,binarySha256,candidateSha,cargo,cargoConfig,cargoHome,command,endedAtUtc,environmentCleared,runId,' +
-        'rustc,schema,startedAtUtc,targetDir,worktreeHead'
+    # pinned command and a recorded toolchain, of exactly the pinned tools.vliteServer, whose bytes
+    # ($Binary) show the C toolchain the receipt records.
+    $fields = 'binary,binaryBytes,binarySha256,binaryToolchain,candidateSha,cargo,cargoConfig,cargoHome,command,endedAtUtc,' +
+        'environmentCleared,runId,rustc,schema,startedAtUtc,targetDir,worktreeHead'
     if ($Build -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Build) -cne $fields) {
         throw "tools.vliteServerBuild must hold exactly $fields"
     }
@@ -454,6 +577,12 @@ function Assert-VLiteS8ToolBuild($Build, $Inputs) {
     if ($Build.binary -cnotin @('vlite-server', 'vlite-server.exe') -or -not (Test-VLiteS8Int $Build.binaryBytes 1 ([long]::MaxValue)) -or
         $Build.binarySha256 -cne $Inputs.tools.vliteServer.sha256) {
         throw 'tools.vliteServerBuild did not produce exactly the pinned tools.vliteServer'
+    }
+    if ($null -eq $Binary -or (Get-VLiteS8Sha256 $Binary) -cne $Build.binarySha256) {
+        throw 'tools.vliteServerBuild admission needs the pinned tools.vliteServer bytes'
+    }
+    if ((ConvertTo-VLiteS8Canonical $Build.binaryToolchain) -cne (ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $Binary))) {
+        throw 'tools.vliteServerBuild binaryToolchain is not the toolchain the pinned binary carries'
     }
     $relative = "vlite-server-build-$($Inputs.candidateSha)"
     if ($Inputs.tools.vliteServer.path -cne "$relative/$($Build.binary)" -or $Inputs.tools.vliteServerBuild.path -cne "$relative/build.json") {

@@ -60,6 +60,35 @@ function Get-VLiteS8ArmType([string]$Id) {
     throw 'not an exact S8 resource ID'
 }
 
+function Get-VLiteS8ArmExactPath([string]$Id) {
+    # The one request path for an exact ID, shared by the transport and the planned command list.
+    return "$($Id)?api-version=$($script:VLiteS8ArmApi[(Get-VLiteS8ArmType $Id)])"
+}
+
+function Get-VLiteS8ArmListPaths {
+    # The six lists an Inventory reads, in its order; each is read through its nextLink pages.
+    $environment = $script:VLiteS8EnvironmentId
+    $appApi = $script:VLiteS8ArmApi['Microsoft.App/managedEnvironments']
+    return @("$script:VLiteS8Root/resources?api-version=$script:VLiteS8ArmListApi",
+        "/subscriptions/$script:VLiteS8Subscription/resourcegroups?api-version=$script:VLiteS8ArmListApi",
+        "$script:VLiteS8Root/providers/Microsoft.Authorization/roleAssignments?api-version=$($script:VLiteS8ArmApi['Microsoft.Authorization/roleAssignments'])",
+        "$environment/httpRouteConfigs?api-version=$script:VLiteS8ArmRouteApi",
+        "$environment/storages?api-version=$appApi",
+        "$environment/daprComponents?api-version=$appApi")
+}
+
+function Get-VLiteS8ArmProjectionIds {
+    # The originals an Inventory reads one by one after its lists: both environments, then the app.
+    return @(@($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/managedEnvironments' }) +
+        @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' }) | ForEach-Object { $_.id })
+}
+
+function Get-VLiteS8ArmTokenArguments {
+    # The live sender's token request: the S8 subscription, never the CLI default.
+    return @('account', 'get-access-token', '--subscription', $script:VLiteS8Subscription, '--resource',
+        'https://management.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors')
+}
+
 function Get-VLiteS8ArmErrorCode([string]$Body) {
     try { $document = @(ConvertFrom-VLiteS8Json $Body) } catch { return '' }
     if ($document.Count -eq 1 -and $document[0] -is [Collections.IDictionary] -and
@@ -137,7 +166,8 @@ function Get-VLiteS8ArmProjection($Value) {
 
 function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
     if ($EnvironmentId -cne $script:VLiteS8EnvironmentId) { throw 'inventory must name the reused qual environment' }
-    $resources = @(foreach ($item in (Get-VLiteS8ArmList $State "$script:VLiteS8Root/resources?api-version=$script:VLiteS8ArmListApi")) {
+    $lists = Get-VLiteS8ArmListPaths
+    $resources = @(foreach ($item in (Get-VLiteS8ArmList $State $lists[0])) {
         $id = Resolve-VLiteS8ArmId $State $item.id
         if (-not $id.StartsWith("$script:VLiteS8Root/providers/", [StringComparison]::OrdinalIgnoreCase)) {
             throw 'resource list returned an ID outside the group'
@@ -146,13 +176,12 @@ function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
         if ($State.KnownTypes.ContainsKey($type)) { $type = $State.KnownTypes[$type] }
         @{ id = $id; type = $type; name = [string]$item.name; tags = (ConvertTo-VLiteS8ArmTags $item.tags) }
     })
-    $groups = @(foreach ($item in (Get-VLiteS8ArmList $State "/subscriptions/$script:VLiteS8Subscription/resourcegroups?api-version=$script:VLiteS8ArmListApi")) {
+    $groups = @(foreach ($item in (Get-VLiteS8ArmList $State $lists[1])) {
         if ([string]$item.name -ieq $script:VLiteS8Group -or [string]$item.name -clike 'ME_*') {
             @{ id = (Resolve-VLiteS8ArmId $State $item.id); name = [string]$item.name; tags = (ConvertTo-VLiteS8ArmTags $item.tags) }
         }
     })
-    $assignmentsPath = "$script:VLiteS8Root/providers/Microsoft.Authorization/roleAssignments?api-version=$($script:VLiteS8ArmApi['Microsoft.Authorization/roleAssignments'])"
-    $assignments = @(foreach ($item in (Get-VLiteS8ArmList $State $assignmentsPath)) {
+    $assignments = @(foreach ($item in (Get-VLiteS8ArmList $State $lists[2])) {
         if ($item.properties -isnot [Collections.IDictionary] -or $item.properties.scope -isnot [string]) {
             throw 'malformed role assignment in inventory'
         }
@@ -162,15 +191,14 @@ function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
                 roleDefinitionId = [string]$item.properties.roleDefinitionId; principalId = [string]$item.properties.principalId }
         }
     })
-    $environment = $script:VLiteS8EnvironmentId
-    $appApi = $script:VLiteS8ArmApi['Microsoft.App/managedEnvironments']
-    $routes = @(foreach ($item in (Get-VLiteS8ArmList $State "$environment/httpRouteConfigs?api-version=$script:VLiteS8ArmRouteApi")) {
+    $routes = @(foreach ($item in (Get-VLiteS8ArmList $State $lists[3])) {
         @{ id = [string]$item.id; name = [string]$item.name }
     })
     $shared = [Collections.Generic.List[object]]::new()
     $attached = [Collections.Generic.List[object]]::new()
-    foreach ($kind in 'storages', 'daprComponents') {
-        foreach ($item in (Get-VLiteS8ArmList $State "$environment/$($kind)?api-version=$appApi")) {
+    foreach ($pair in @(@('storages', $lists[4]), @('daprComponents', $lists[5]))) {
+        $kind = $pair[0]
+        foreach ($item in (Get-VLiteS8ArmList $State $pair[1])) {
             $text = ConvertTo-VLiteS8Canonical $item.properties
             $attached.Add([ordered]@{ kind = $kind; name = [string]$item.name; sha256 = (Get-VLiteS8ArmProjection $item.properties) })
             foreach ($token in $State.RunTokens) {
@@ -181,7 +209,7 @@ function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
         }
     }
     $environments = @(foreach ($original in $script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/managedEnvironments' }) {
-        $response = Invoke-VLiteS8Arm $State 'GET' "$($original.id)?api-version=$appApi" $null
+        $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $original.id) $null
         if ($response.StatusCode -ne 200) { throw "environment projection failed: HTTP $($response.StatusCode)" }
         $document = Read-VLiteS8ArmDocument $response 'environment'
         $properties = $document.properties
@@ -198,7 +226,7 @@ function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
             peerAuthentication = (Get-VLiteS8ArmProjection $properties.peerAuthentication) }
     })
     $app = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' })[0]
-    $response = Invoke-VLiteS8Arm $State 'GET' "$($app.id)?api-version=$($script:VLiteS8ArmApi['Microsoft.App/containerApps'])" $null
+    $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $app.id) $null
     if ($response.StatusCode -ne 200) { throw "original app projection failed: HTTP $($response.StatusCode)" }
     $document = Read-VLiteS8ArmDocument $response 'app'
     if ($document.properties -isnot [Collections.IDictionary]) { throw 'malformed original app projection' }
@@ -237,7 +265,7 @@ function Get-VLiteS8ArmMarkers([string]$Type, $Document, $Tags) {
 
 function Get-VLiteS8ArmExact($State, [string]$Id) {
     $type = Get-VLiteS8ArmType $Id
-    $response = Invoke-VLiteS8Arm $State 'GET' "$($Id)?api-version=$($script:VLiteS8ArmApi[$type])" $null
+    $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $Id) $null
     if ($response.StatusCode -eq 404) {
         $code = Get-VLiteS8ArmErrorCode $response.Body
         if ($code -cin $script:VLiteS8ArmAbsentCodes) { return [ordered]@{ id = $Id; status = 'Absent'; settled = $true } }
@@ -283,7 +311,7 @@ function Assert-VLiteS8ArmOwned($State, [string]$Id) {
 function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body) {
     $type = Assert-VLiteS8ArmOwned $State $Id
     if ([string]::IsNullOrEmpty($Body)) { throw 'CreateExact needs a body' }
-    $response = Invoke-VLiteS8Arm $State 'PUT' "$($Id)?api-version=$($script:VLiteS8ArmApi[$type])" $Body
+    $response = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Id) $Body
     if ($response.StatusCode -notin @(200, 201, 202)) {
         throw "CreateExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
     }
@@ -292,7 +320,7 @@ function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body) {
 
 function Invoke-VLiteS8ArmDelete($State, [string]$Id) {
     $type = Assert-VLiteS8ArmOwned $State $Id
-    $response = Invoke-VLiteS8Arm $State 'DELETE' "$($Id)?api-version=$($script:VLiteS8ArmApi[$type])" $null
+    $response = Invoke-VLiteS8Arm $State 'DELETE' (Get-VLiteS8ArmExactPath $Id) $null
     $absent = $response.StatusCode -eq 404 -and (Get-VLiteS8ArmErrorCode $response.Body) -cin $script:VLiteS8ArmAbsentCodes
     if ($response.StatusCode -notin @(200, 202, 204) -and -not $absent) {
         throw "DeleteExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
@@ -343,14 +371,13 @@ function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60)
-    $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost
+    $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue }
     return {
         param([string]$Method, [string]$Path, [string]$Body)
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
         if ($null -eq $limits.Token -or ([DateTime]::UtcNow - $limits.TokenAt).TotalMinutes -gt 4) {
-            $output = & az account get-access-token --subscription $limits.Subscription `
-                --resource 'https://management.azure.com/' --query accessToken --output tsv --only-show-errors 2>$null
+            $output = & az @($limits.TokenArguments) 2>$null
             if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
             $limits.Token = ($output -join '').Trim()
             $limits.TokenAt = [DateTime]::UtcNow
