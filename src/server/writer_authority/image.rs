@@ -62,6 +62,8 @@ pub(in crate::server) const DATABASE_FILE: &str = "database.vlite";
 pub(in crate::server) const CLAIM_FILE: &str = "claim.json";
 const DOWNLOAD: &str = "download";
 const BACKUP_STATE: &str = "backup-state";
+/// Slice C2d: the attempt's own work journal (C2b), beside its backup-state.
+const WORK: &str = "work";
 
 /// Decision 26 I-2: the name of `leaf` among epoch `epoch`'s attempt objects
 /// in the authority store under `prefix`, outside `sets/` and `reader-pins/`
@@ -578,6 +580,11 @@ impl Attempt {
     /// This attempt's private backup and archive state.
     pub(in crate::server) fn backup_state(&self) -> PathBuf {
         self.dir.join(BACKUP_STATE)
+    }
+
+    /// This attempt's work journal (C2b), which its work port writes.
+    pub(in crate::server) fn work(&self) -> PathBuf {
+        self.dir.join(WORK)
     }
 
     pub(in crate::server) fn record(&self) -> &AttemptRecord {

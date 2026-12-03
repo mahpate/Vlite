@@ -372,6 +372,28 @@ fn refused(error: &str, code: &str) {
     assert!(error.starts_with(&format!("{code}: ")), "{error}");
 }
 
+/// Slice C2d: the entries of the attempt work journal at `dir`, in order, by
+/// kind, with a settled spool's outcome and an upload settlement's head
+/// (`spool_settled:materialized`, `uploads_settled:advanced`). Read from its
+/// first segment's lines, `<json>\t<sha256>`.
+fn journal_kinds(dir: &Path) -> Vec<String> {
+    let segment = std::fs::read_to_string(dir.join("journal-00000000000000000001.log")).unwrap();
+    segment
+        .lines()
+        .map(|line| {
+            let (json, _) = line.rsplit_once('\t').expect("a checksummed line");
+            let line: Value = serde_json::from_str(json).unwrap();
+            let entry = &line["entry"];
+            let kind = entry["kind"].as_str().unwrap();
+            match (&entry["outcome"]["kind"], &entry["head"]["kind"]) {
+                (Value::String(outcome), _) => format!("{kind}:{outcome}"),
+                (_, Value::String(head)) => format!("{kind}:{head}"),
+                _ => kind.to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// Slice C (C1): what a fresh root holds once its volume's capacity ledger
 /// opened, before any attempt: the ledger's directory, its ledger, its lock
 /// and the volume's lifetime record.
@@ -865,7 +887,7 @@ fn a_full_write_on_another_thread_is_missed_and_stays_the_refusal() {
 fn a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times() {
     fn run(answers: &[Evidence<u8>]) -> (Evidence<u8>, usize) {
         let mut calls = 0;
-        let result = resample(|| {
+        let result = work::resample(|| {
             calls += 1;
             answers.get(calls - 1).cloned().unwrap_or(Ok(9))
         });
@@ -998,6 +1020,10 @@ mod flow {
             format!("{epoch}/a-{nonce}/database.vlite"),
             format!("{epoch}/a-{nonce}/download"),
             format!("{epoch}/a-{nonce}/image.json"),
+            // Slice C2d: the attempt's work journal, created after the
+            // restore's release with its first, empty segment.
+            format!("{epoch}/a-{nonce}/work"),
+            format!("{epoch}/a-{nonce}/work/journal-00000000000000000001.log"),
             format!("{epoch}/intents"),
             format!("{epoch}/intents/a-{nonce}.json"),
         ]
@@ -1593,6 +1619,243 @@ mod flow {
             ledger["revision"], 3,
             "initialized, reserved, released once"
         );
+        assert!(authority.image_paths().is_none());
+        assert_eq!(fixture.puts(), 0);
+    }
+
+    /// Slice C2d: a claimed disposable writer's work port is its attempt's,
+    /// with the fence's identity, over the volume's ledger and the attempt's
+    /// own journal at `<attempt>/work/`, which each call writes before it
+    /// answers.
+    /// - A spool's peak is reserved under the attempt's nonce, and only for
+    ///   a spool in the attempt's own staging.
+    /// - A materialized spool releases its whole reservation, once, and an
+    ///   unsettled one keeps its charge (ruling 1 on the C1'' review).
+    /// - An upload step is journaled before its dispatch, and its settlement
+    ///   keeps every object without an advanced head as debt (ruling 2).
+    /// - A superseded spool's reclamation (decision 31(c)) is journaled once,
+    ///   only for a materialized spool of exactly its bytes at its own path,
+    ///   and changes no charge.
+    #[test]
+    fn a_claimed_attempt_accounts_its_work_on_its_volume_and_journal() {
+        use crate::server::cloud_backup::work::{
+            HeadOutcome, Reclamation, Settlement, Spool, SpoolOutcome, Superseding, UploadBatch,
+            UploadEntry, UploadKind,
+        };
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let nonce = hex(0x3a);
+        image::queue_nonce([0x3a; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let (_, backup_state) = authority.image_paths().unwrap();
+        let service = enroll(authority).unwrap();
+        let work = service.writer_attempt.clone().expect("the attempt's port");
+        assert_eq!(Some(work.attempt().clone()), service.writer_fence.attempt());
+        let journal = || image::journal::read(&fixture.attempt(&nonce).join("work")).unwrap();
+        assert_eq!(journal(), image::journal::OpenState::default());
+        let charges = || {
+            let mut charges: Vec<(String, String, u64)> = fixture.ledger()["reservations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|charge| {
+                    let text = |key: &str| charge[key].as_str().unwrap().to_owned();
+                    (
+                        text("owner"),
+                        text("work"),
+                        charge["bytes"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            charges.sort();
+            charges
+        };
+
+        let staging = backup_state.join("staging");
+        let (kept, settled) = (
+            Spool::new(&staging, 4096).unwrap(),
+            Spool::new(&staging, 8192).unwrap(),
+        );
+        let kept_charge = work.reserve_spool(&kept).unwrap();
+        let settled_charge = work.reserve_spool(&settled).unwrap();
+        let mut both = vec![
+            (nonce.clone(), kept.name.clone(), 4096),
+            (nonce.clone(), settled.name.clone(), 8192),
+        ];
+        both.sort();
+        assert_eq!(charges(), both);
+        let reserved = journal().reserved;
+        assert_eq!(reserved.len(), 2, "{reserved:?}");
+        assert_eq!(reserved[&settled.name].reservation.id, settled_charge.id);
+        work.settle_spool(
+            &settled,
+            &settled_charge,
+            SpoolOutcome::Materialized { bytes: 8192 },
+        )
+        .unwrap();
+        work.settle_spool(
+            &kept,
+            &kept_charge,
+            SpoolOutcome::Unsettled {
+                reason: "copy failed",
+            },
+        )
+        .unwrap();
+        assert_eq!(charges(), [(nonce.clone(), kept.name.clone(), 4096)]);
+        let state = journal();
+        assert!(state.reserved.is_empty(), "{state:?}");
+        assert_eq!(
+            state.materialized,
+            std::collections::BTreeMap::from([(settled.name.clone(), 8192)])
+        );
+
+        let set_id = "20231114T221320Z-00000000000000aa";
+        let object = |digit: char, role| UploadEntry {
+            name: format!(
+                "vlite/prod/sets/{set_id}/objects/{}",
+                digit.to_string().repeat(64)
+            ),
+            role,
+            sha256: digit.to_string().repeat(64),
+            bytes: 10,
+        };
+        let batch = UploadBatch {
+            set_id: set_id.into(),
+            kind: UploadKind::Baseline,
+            objects: vec![object('a', "database"), object('b', "bundle")],
+        };
+        let ticket = work.register_uploads(&batch).unwrap();
+        assert!(journal().tickets.contains_key(&ticket.0));
+        let confirmed = batch.objects[0].name.clone();
+        work.settle_uploads(
+            &ticket,
+            &Settlement {
+                confirmed: vec![confirmed.clone()],
+                head: HeadOutcome::NotAdvanced,
+            },
+        )
+        .unwrap();
+        let state = journal();
+        assert!(state.tickets.is_empty(), "{state:?}");
+        let owed: Vec<_> = state.debt[&ticket.0]
+            .objects
+            .iter()
+            .map(|debt| (debt.object.name.as_str(), debt.confirmed))
+            .collect();
+        assert_eq!(
+            owed,
+            [
+                (confirmed.as_str(), true),
+                (batch.objects[1].name.as_str(), false)
+            ]
+        );
+        assert_eq!(
+            state.debt[&ticket.0].head,
+            image::journal::HeadRecord::NotAdvanced
+        );
+        // A step whose head outcome is unknown keeps it so.
+        let unknown = UploadBatch {
+            set_id: "20231114T221320Z-00000000000000ab".into(),
+            kind: UploadKind::Checkpoint,
+            objects: vec![object('c', "segment")],
+        };
+        let unknown = work.register_uploads(&unknown).unwrap();
+        work.settle_uploads(
+            &unknown,
+            &Settlement {
+                confirmed: vec![],
+                head: HeadOutcome::Unknown,
+            },
+        )
+        .unwrap();
+        let state = journal();
+        assert_eq!(
+            state.debt[&unknown.0].head,
+            image::journal::HeadRecord::Unknown
+        );
+        assert_eq!(state.last_seq, 8, "{state:?}");
+
+        // A spool outside the attempt's staging is refused before any charge
+        // or record.
+        let fresh = Spool::new(&staging, 1024).unwrap();
+        let stray = Spool {
+            path: backup_state.join(&fresh.name),
+            ..fresh
+        };
+        assert_eq!(
+            work.reserve_spool(&stray),
+            Err(Unknown::Invalid("spool path"))
+        );
+        assert_eq!(charges(), [(nonce.clone(), kept.name.clone(), 4096)]);
+        assert_eq!(journal().last_seq, 8);
+
+        let base = fixture.record().base.unwrap();
+        let reclamation = |spool: &Spool, bytes: u64| Reclamation {
+            spool: spool.name.clone(),
+            path: spool.path.clone(),
+            bytes,
+            set_id: base.set_id.clone(),
+            head: base.clone(),
+            superseded_by: Superseding {
+                set_id: base.set_id.clone(),
+                head: base.clone(),
+                revision: "e".repeat(32),
+                etag: "\"0x8DC0000000000001\"".into(),
+            },
+        };
+        let moved = Reclamation {
+            path: backup_state.join(&settled.name),
+            ..reclamation(&settled, 8192)
+        };
+        for (refused, error) in [
+            (reclamation(&settled, 8191), "reclaim: bytes differ"),
+            (moved, "reclaim: path differs"),
+            (
+                reclamation(&kept, 4096),
+                "reclaim: not an open materialized spool",
+            ),
+        ] {
+            assert_eq!(work.reclaim_spool(&refused), Err(Unknown::Invalid(error)));
+        }
+        assert_eq!(journal().last_seq, 8);
+        work.reclaim_spool(&reclamation(&settled, 8192)).unwrap();
+        assert_eq!(
+            work.reclaim_spool(&reclamation(&settled, 8192)),
+            Err(Unknown::Invalid("reclaim: not an open materialized spool")),
+            "once"
+        );
+        let state = journal();
+        assert!(state.materialized.is_empty(), "{state:?}");
+        assert_eq!(state.last_seq, 9, "{state:?}");
+        assert_eq!(charges(), [(nonce.clone(), kept.name.clone(), 4096)]);
+        assert_eq!(
+            journal_kinds(&fixture.attempt(&nonce).join("work")).last(),
+            Some(&"spool_reclaimed".to_owned())
+        );
+    }
+
+    /// Slice C2d: a restored attempt whose `work/` already exists, planted
+    /// during its restore, refuses its journal with
+    /// `writer_image_attempt_exists` and is quarantined at `restored`. The
+    /// planted directory is kept and never opened or used, and the restore's
+    /// reservation was already released.
+    #[test]
+    fn a_planted_work_directory_quarantines_the_restored_attempt() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let attempt = fixture.attempt(&hex(0x3b));
+        let planted = attempt.join("work");
+        let plant = planted.clone();
+        fixture.env.data.hook(Op::Get, "/objects/", move || {
+            let _ = std::fs::create_dir(&plant);
+        });
+        image::queue_nonce([0x3b; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_attempt_exists");
+        assert!(error.contains("work journal"), "{error}");
+        quarantined(&attempt, "writer_image_attempt_exists", "restored");
+        assert!(tree(&planted).is_empty(), "{:?}", tree(&planted));
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
         assert!(authority.image_paths().is_none());
         assert_eq!(fixture.puts(), 0);
     }
@@ -2330,10 +2593,10 @@ mod flow {
             )
             .unwrap();
         let (meta, data) = (fixture.env.meta.clone(), fixture.env.data.clone());
-        let attempt = service.writer_attempt.clone().expect("a claimed attempt");
+        let work = service.writer_attempt.clone().expect("a claimed attempt");
         let runtime = Runtime::open_attempt_with(
             backup_state.to_path_buf(),
-            &attempt,
+            work.attempt(),
             Box::new(move |target: &Target| {
                 Ok(Sets::new(
                     meta.clone(),
@@ -2343,7 +2606,8 @@ mod flow {
                 ))
             }),
         )
-        .unwrap();
+        .unwrap()
+        .with_attempt_work(work);
         let handle = Handle::new(service);
         let installation = fixture.record().installation_id;
         runtime.seed_installation(&installation).unwrap();
@@ -2487,6 +2751,29 @@ mod flow {
         );
         assert!(service.writer_fence.ready());
         assert_eq!(call("GET", "/ready", "").await, (StatusCode::OK, None));
+        // Slice C2d: the run's work went through the attempt's port. Its
+        // spool was reserved on the volume's ledger and journaled, then
+        // materialized and released; its upload step was journaled before
+        // its dispatch and settled with its head advanced, owing nothing.
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        let journal = fixture.attempt(&hex(0xf6)).join("work");
+        assert_eq!(
+            journal_kinds(&journal),
+            [
+                "spool_reserved",
+                "spool_settled:materialized",
+                "uploads_registered",
+                "uploads_settled:advanced"
+            ]
+        );
+        let state = image::journal::read(&journal).unwrap();
+        assert!(state.reserved.is_empty(), "{state:?}");
+        assert_eq!(state.materialized.len(), 1, "{state:?}");
+        assert!(
+            state.tickets.is_empty() && state.debt.is_empty(),
+            "{state:?}"
+        );
         tokio::task::spawn_blocking(move || {
             barrier::release(RUN, Barrier::AfterClaimBeforeFirstHead, &site, S2D_WAIT)
         })
@@ -2565,6 +2852,56 @@ mod flow {
         assert!(service.writer_fence.ready());
         let router = crate::server::configured_routes(service.clone());
         (fixture, service, router)
+    }
+
+    /// Decision 31(c) through the claimed attempt's own port: a later
+    /// confirmed snapshot supersedes the first baseline's spool, and the
+    /// runtime reclaims it. The attempt's journal records the reclamation
+    /// after the later set's uploads settle, the file is gone, the latest
+    /// spool stays, and the ledger holds no charge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_confirmed_snapshot_reclaims_the_superseded_spool() {
+        let (fixture, _service, router) = serving(0xeb).await;
+        let attempt = fixture.attempt(&hex(0xeb));
+        let staging = attempt.join("backup-state").join("staging");
+        let spools = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&staging)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("snapshot-"))
+                .collect();
+            names.sort();
+            names
+        };
+        let first = spools();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let (status, _, body) = call(&router, "PUT", "/v1/vectors/10", VECTOR).await;
+        assert!(status.is_success(), "{status} {body}");
+        let (status, _, body) = call(&router, "POST", "/v1/admin/cloud-backup/run", "").await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let latest = spools();
+        assert_eq!(latest.len(), 1, "{latest:?}");
+        assert_ne!(latest, first, "the superseded spool is gone");
+        let journal = attempt.join("work");
+        let snapshot = [
+            "spool_reserved",
+            "spool_settled:materialized",
+            "uploads_registered",
+            "uploads_settled:advanced",
+        ];
+        let expected: Vec<&str> = snapshot
+            .iter()
+            .chain(snapshot.iter())
+            .copied()
+            .chain(["spool_reclaimed"])
+            .collect();
+        assert_eq!(journal_kinds(&journal), expected);
+        let state = image::journal::read(&journal).unwrap();
+        assert_eq!(
+            state.materialized.keys().cloned().collect::<Vec<_>>(),
+            latest
+        );
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
     }
 
     fn sequence(service: &Service) -> u64 {
@@ -2899,9 +3236,9 @@ mod flow {
         })
         .await
         .unwrap();
-        let attempt = service.writer_attempt.clone().expect("the claimed attempt");
+        let work = service.writer_attempt.clone().expect("the claimed attempt");
         assert_eq!(
-            Some(attempt.barrier_site(None)),
+            Some(work.attempt().barrier_site(None)),
             service.writer_fence.barrier_site()
         );
         assert!(!backup_state.exists());

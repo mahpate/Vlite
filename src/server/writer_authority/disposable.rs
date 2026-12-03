@@ -11,7 +11,10 @@
 //! once the attempt exists quarantines it in place, and nothing is retried:
 //! a new process start is a new attempt.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde_json::{Value, json};
 
@@ -20,11 +23,13 @@ use super::super::{
     authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, WriterProfile},
     backup_policy::Policy,
     cloud_backup::{
-        Cond, ObjectStore, StoreError, Target, archive::RestorePlan, create_private_subdir,
-        hash_file, sha_hex, work::RestorePermit,
+        Cond, ObjectStore, StoreError, Target,
+        archive::RestorePlan,
+        create_private_subdir, hash_file, sha_hex,
+        work::{AttemptWork, RestorePermit},
     },
     cloud_recovery::{rename_no_replace, sync_directory},
-    image_quarantine::{self, Context, Evidence, Peak, Reservation, Unknown},
+    image_quarantine::{Context, Evidence, Peak, Reservation, Unknown},
     tenant_provisioning::guard::Guards,
     writer_fence::{
         State, WriterFence, admission,
@@ -38,12 +43,16 @@ use super::{
     image::{
         self, Attempt, AttemptRecord, BaseRef, Restored,
         capacity::{CapacityFile, Volume},
+        journal::WorkJournal,
     },
     mismatch, restore_error, restore_permitted,
 };
 
 #[cfg(test)]
 pub(super) mod tests;
+mod work;
+
+use work::DisposableWork;
 
 /// CR-S3-1: [`admission::bind`]'s refusals of an enrolled attempt without an
 /// archive policy, or without its budget, made before anything is created so
@@ -69,23 +78,17 @@ fn now() -> u64 {
     super::super::admin::now_ms() as u64
 }
 
-/// Samples of the volume's ledger a restore reservation takes when a
-/// concurrent start moves it between its sample and its CAS. Only the sample
-/// is retaken; nothing exists yet that a retry could repeat.
-const RESERVE_SAMPLES: usize = 4;
-
 /// Decision 24(e), slice C: reserves the restore's measured `peak` for the
 /// attempt `owner` (work `restore`) on the volume's ledger, by S6's sample
-/// CAS. Each admission holds at equality; no room, or a volume that cannot
-/// be measured, is 507 before anything is registered.
+/// CAS ([`work::reserve`]). Each admission holds at equality; no room, or a
+/// volume that cannot be measured, is 507 before anything is registered.
 fn reserve_restore(
     volume: &Volume,
     context: &Context,
     owner: &AttemptNonce,
     peak: Peak,
 ) -> Result<Reservation, String> {
-    let work = volume.work(&owner.hex(), "restore");
-    resample(|| image_quarantine::reserve(&work, context, volume.id(), peak.clone()))
+    work::reserve(volume, context, &owner.hex(), "restore", peak)
         .map_err(|error| image::capacity_refusal("reserve the restore's peak", &error, true))
 }
 
@@ -106,17 +109,34 @@ fn release_restore(volume: &Volume, reservation: &Reservation) -> Evidence<()> {
     released
 }
 
-/// Agent decision 8: takes a reservation's sample again while the ledger
-/// moved between a sample and its CAS (`Changed`), up to
-/// [`RESERVE_SAMPLES`] samples in all. Any other answer is final at once.
-fn resample<T>(mut reserve: impl FnMut() -> Evidence<T>) -> Evidence<T> {
-    let mut samples = 1;
-    loop {
-        match reserve() {
-            Err(Unknown::Changed) if samples < RESERVE_SAMPLES => samples += 1,
-            result => return result,
+/// Slice C2d: a restored attempt whose work journal (C2b) cannot be created
+/// at `<attempt>/work/`. A full volume is 507; a `work/` the fresh attempt
+/// already holds is `writer_image_attempt_exists`, never opened or used; a
+/// write whose durability is unproven is 503.
+fn journal_refusal(error: &Unknown) -> String {
+    match error {
+        Unknown::Capacity => {
+            let error =
+                image::space_error("the volume has no space for the attempt's work journal");
+            format!("{}: {}", error.code, error.message)
+        }
+        Unknown::Changed => image::attempt_exists("work journal"),
+        error => {
+            let error = super::super::cloud_backup::work::unavailable(format!(
+                "the attempt's work journal could not be created durably ({error:?})"
+            ));
+            format!("{}: {}", error.code, error.message)
         }
     }
+}
+
+/// Slice C2d: what a restored attempt's claim builds its work port from: the
+/// capacity context it reserved under, its image volume, and its own work
+/// journal, created after the restore's release and never reopened.
+struct WorkParts {
+    context: Context,
+    volume: Volume,
+    journal: WorkJournal,
 }
 
 /// A disposable writer's restored attempt, between its restore and its one
@@ -129,6 +149,8 @@ pub(super) struct PreparedImage {
     site: Site,
     lineage: u64,
     sequence: u64,
+    /// Taken once, by the claim.
+    work: Option<WorkParts>,
     claimed: bool,
 }
 
@@ -297,6 +319,13 @@ impl WriterAuthority {
                         now(),
                     ));
                 }
+                // Slice C2d: the attempt's own work journal (C2b), created
+                // once at `<attempt>/work/`, after the release and before the
+                // claim, which builds the attempt's work port on it.
+                let journal = match WorkJournal::create(&attempt.work()) {
+                    Ok(journal) => journal,
+                    Err(error) => return Err(attempt.quarantine(journal_refusal(&error), now())),
+                };
                 self.image = Some(PreparedImage {
                     attempt,
                     observed,
@@ -304,6 +333,11 @@ impl WriterAuthority {
                     site,
                     lineage,
                     sequence: base.sequence,
+                    work: Some(WorkParts {
+                        context,
+                        volume,
+                        journal,
+                    }),
                     claimed: false,
                 });
                 Ok(report)
@@ -489,7 +523,7 @@ fn claim_steps(
     policy: Option<&Policy>,
     image: &mut PreparedImage,
     sequence: Option<u64>,
-) -> Result<(WriterFence, AttemptIdentity), String> {
+) -> Result<(WriterFence, Arc<dyn AttemptWork>), String> {
     if service.lineage != Some(image.lineage) || sequence != Some(image.sequence) {
         return Err(mismatch(
             "the opened database differs from the restored image",
@@ -531,9 +565,20 @@ fn claim_steps(
         claim_receipt_sha256: sha_hex(receipt.bytes()),
         memory_binding_generation: service.memory_bindings.current().binding_generation(),
     };
-    // S3's `open_attempt` CR: the archive runtime opens with this same
-    // identity (`Service::with_writer_attempt`).
-    let attempt = identity.clone();
+    // S3's `open_attempt` CR and slice C2d: the archive runtime opens with
+    // this same identity, through the attempt's work port over its volume's
+    // ledger and its own work journal (`Service::with_writer_attempt`).
+    let parts = image
+        .work
+        .take()
+        .ok_or_else(|| "internal_error: the attempt's work port was already built".to_owned())?;
+    let work: Arc<dyn AttemptWork> = Arc::new(DisposableWork::new(
+        identity.clone(),
+        parts.context,
+        parts.volume,
+        parts.journal,
+        image.attempt.backup_state().join(work::STAGING),
+    ));
     let fence = WriterFence::disposable(store, claim.clone(), identity, linkage, budget)?;
     // Decision 9: ownership serves at the claim, as for a legacy writer;
     // the S3 latch keeps data, reads and readiness closed until this
@@ -563,7 +608,7 @@ fn claim_steps(
         fence.install_meter(database)?;
     }
     barrier::reach(Barrier::AfterClaimBeforeFirstHead, &image.site);
-    Ok((fence, attempt))
+    Ok((fence, work))
 }
 
 /// Decision 26 I-1: publishes this attempt's claim receipt as `name` in the

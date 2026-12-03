@@ -1,10 +1,11 @@
 //! DD-009 S7 bootstrap on Azurite (fault-barrier builds only): `authority
 //! prepare-transfer` from one `authority show` moves a published seed's E=1
 //! authority to E=2, and a disposable-v1 writer then restores that seed and
-//! claims E=2 (S7 R02's bootstrap, proved once here). Slice C2d's LR6b runs
-//! on the same bootstrap: two real disposable starts at one image volume's
-//! capacity boundary reserve its restore space exactly once. Local emulator
-//! evidence, not ACA or production qualification.
+//! claims E=2 (S7 R02's bootstrap, proved once here). Its first head at E=2
+//! is accounted for through its attempt's work port (slice C2d). Slice C2d's
+//! LR6b runs on the same bootstrap: two real disposable starts at one image
+//! volume's capacity boundary reserve its restore space exactly once. Local
+//! emulator evidence, not ACA or production qualification.
 #![cfg(all(feature = "server", feature = "ha-fault-barriers"))]
 
 use base64::Engine as _;
@@ -291,9 +292,12 @@ impl Fixture {
     }
 
     /// A disposable-v1 writer start on this fixture's root with `capacity`.
+    /// Its archive runtime reads the emulator key from the same explicit
+    /// file, so its first baseline reaches Azurite.
     fn writer(&self, capacity: &Path) -> Command {
         let mut command = command();
         command
+            .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &self.key)
             .args(["--writer-profile", "disposable-v1", "--writer-image-root"])
             .arg(&self.root)
             .arg("--writer-image-capacity-file")
@@ -313,6 +317,43 @@ impl Fixture {
             .arg(&self.policy);
         command
     }
+
+    /// Waits up to 60 s for the claimed writer's first head at E=2 (its
+    /// first baseline, published by its post-bind worker); the record as
+    /// `show` prints it.
+    fn first_head(&self) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let shown = operator("show", &self.target, &self.key, &[]);
+            if shown["phase"] == "serving" && shown["head"]["epoch"] == 2 {
+                return shown;
+            }
+            assert!(Instant::now() < deadline, "no first head at E=2: {shown}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Slice C2d: the entries of the attempt work journal at `dir`, in order, by
+/// kind, with a settled spool's outcome and an upload settlement's head
+/// (`spool_settled:materialized`, `uploads_settled:advanced`). Read from its
+/// first segment's lines, `<json>\t<sha256>`.
+fn journal_kinds(dir: &Path) -> Vec<String> {
+    let segment = std::fs::read_to_string(dir.join("journal-00000000000000000001.log")).unwrap();
+    segment
+        .lines()
+        .map(|line| {
+            let (json, _) = line.rsplit_once('\t').expect("a checksummed line");
+            let line: Value = serde_json::from_str(json).unwrap();
+            let entry = &line["entry"];
+            let kind = entry["kind"].as_str().unwrap();
+            match (&entry["outcome"]["kind"], &entry["head"]["kind"]) {
+                (Value::String(outcome), _) => format!("{kind}:{outcome}"),
+                (_, Value::String(head)) => format!("{kind}:{head}"),
+                _ => kind.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// A TCP proxy in front of Azurite. Once armed, it holds the response to
@@ -647,6 +688,25 @@ fn prepare_transfer_from_one_show_bootstraps_a_disposable_writer_at_e2() {
         assert_eq!(attempt["base"][field], seed[field], "{field}");
     }
     assert!(!found[0].join("quarantine.json").exists());
+
+    // Slice C2d: the binary installed the attempt's work port on its archive
+    // runtime, so the first baseline's work is the attempt's. Its spool was
+    // charged on the image volume's ledger and released, and the attempt's
+    // journal holds the spool and the upload step, settled with the head
+    // advanced.
+    let served = fixture.first_head();
+    assert_eq!(served["base"], seed);
+    let ledger = read_json(&root.join("capacity-v1").join("ledger.json"));
+    assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+    assert_eq!(
+        journal_kinds(&found[0].join("work")),
+        [
+            "spool_reserved",
+            "spool_settled:materialized",
+            "uploads_registered",
+            "uploads_settled:advanced"
+        ]
+    );
     drop(writer);
 }
 
@@ -712,7 +772,8 @@ fn two_starts_at_the_capacity_boundary_reserve_the_restore_once() {
     assert_eq!(read_json(&ledger), charged);
     assert_eq!(proxy.held_count(), 1, "the second start downloaded nothing");
 
-    // Released, the first restores, releases its reservation and claims.
+    // Released, the first restores, releases its reservation and claims;
+    // its first baseline's spool is charged and released in turn.
     proxy.release();
     wait_listening(&listening);
     let claimed = operator("show", &fixture.target, &fixture.key, &[]);
@@ -721,6 +782,7 @@ fn two_starts_at_the_capacity_boundary_reserve_the_restore_once() {
     let receipt = read_json(&found[0].join("receipt.json"));
     assert_eq!(receipt["claim_epoch"], 2);
     assert_eq!(receipt["attempt"]["etag"], transfer["readback"]["etag"]);
+    fixture.first_head();
     let released = read_json(&ledger);
     assert_eq!(released["reservations"], json!([]), "{released}");
     assert!(!found[0].join("quarantine.json").exists());
