@@ -1,0 +1,454 @@
+#Requires -Version 5.1
+
+function Get-VLiteS8CapacityConstants {
+    [pscustomobject]@{
+        CAPACITY_SCHEMA = 'vlite.writer-image-capacity/1'
+        MEASUREMENT_SCHEMA = 'vlite.writer-image-measurement/1'
+        RECORD_SCHEMA = 'vlite.s8-capacity-record/1'
+        MAX_CAPACITY_FILE_BYTES = [uint64]16384
+        MAX_LEDGER_BYTES = [uint64]1048576
+        RESTORE_SPACE_MARGIN = [uint64]67108864
+        ENTRIES_PER_SEGMENT = [uint64]4096
+        SEGMENT_MAX_BYTES = [uint64]1048576
+        MAX_LINE_BYTES = [uint64]65536
+        SUMMARY_MAX_BYTES = [uint64]16777216
+        S7_FIXTURE_PROFILE_ID = 's7-harness-fixture-v1'
+        InputFields = @('schema', 'writer_profile', 'measurement_profile_id', 'measurement_sha256',
+            'platform', 'budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'restore_envelope')
+        PlatformFields = @('os', 'architecture', 'filesystem', 'binary_sha256')
+        RestoreEnvelopeFields = @('max_database_bytes', 'max_bundle_bytes', 'max_replay_segment_bytes',
+            'max_restored_bytes', 'additional_peak_bytes', 'additional_peak_inodes')
+        ManifestFields = @('schema', 'platform', 'volume')
+        ManifestVolumeFields = @('measured', 'total_bytes', 'available_bytes', 'total_inodes', 'available_inodes')
+    }
+}
+
+function Get-VLiteS8CapacitySha256([byte[]]$Bytes) {
+    if ($null -eq $Bytes) { throw 's8_capacity_refused: hash bytes' }
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($algorithm.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $algorithm.Dispose() }
+}
+
+function ConvertTo-VLiteS8CapacityU64($Value) {
+    if ($Value -is [string]) {
+        if ($Value -cnotmatch '\A(?:0|[1-9][0-9]*)\z') { throw 's8_capacity_refused: u64 token' }
+        $text = $Value
+    } elseif ($Value -is [byte] -or $Value -is [uint16] -or $Value -is [uint32] -or
+        $Value -is [uint64] -or $Value -is [sbyte] -or $Value -is [int16] -or
+        $Value -is [int32] -or $Value -is [int64] -or $Value -is [decimal]) {
+        $text = $Value.ToString([Globalization.CultureInfo]::InvariantCulture)
+        if ($text -cnotmatch '\A(?:0|[1-9][0-9]*)\z') { throw 's8_capacity_refused: u64 token' }
+    } else { throw 's8_capacity_refused: u64 token' }
+    $number = [uint64]0
+    if (-not [uint64]::TryParse($text, [Globalization.NumberStyles]::None,
+        [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+        throw 's8_capacity_refused: u64 range'
+    }
+    return $number
+}
+
+function Add-VLiteS8CapacityU64($Left, $Right) {
+    $a = [decimal](ConvertTo-VLiteS8CapacityU64 $Left)
+    $b = [decimal](ConvertTo-VLiteS8CapacityU64 $Right)
+    $sum = $a + $b
+    if ($sum -gt [decimal][uint64]::MaxValue) { throw 's8_capacity_refused: u64 addition overflow' }
+    return [uint64]$sum
+}
+
+function Multiply-VLiteS8CapacityU64($Left, $Right) {
+    $a = ConvertTo-VLiteS8CapacityU64 $Left
+    $b = ConvertTo-VLiteS8CapacityU64 $Right
+    # Decimal multiplication itself can overflow before the u64 range check.
+    try { $product = [decimal]$a * [decimal]$b }
+    catch { throw 's8_capacity_refused: u64 multiplication overflow' }
+    if ($product -gt [decimal][uint64]::MaxValue) { throw 's8_capacity_refused: u64 multiplication overflow' }
+    return [uint64]$product
+}
+
+function Skip-VLiteS8CapacityJsonSpace($State) {
+    while ($State.Position -lt $State.Text.Length -and
+        " `t`r`n".IndexOf($State.Text[$State.Position]) -ge 0) { $State.Position++ }
+}
+
+function Read-VLiteS8CapacityJsonString($State) {
+    if ($State.Position -ge $State.Text.Length -or $State.Text[$State.Position] -cne '"') {
+        throw 's8_capacity_refused: JSON string'
+    }
+    $State.Position++
+    $builder = [Text.StringBuilder]::new()
+    while ($State.Position -lt $State.Text.Length) {
+        $character = $State.Text[$State.Position++]
+        if ($character -ceq '"') {
+            $value = $builder.ToString()
+            try { $null = [Text.UTF8Encoding]::new($false, $true).GetBytes($value) }
+            catch { throw 's8_capacity_refused: JSON Unicode' }
+            return $value
+        }
+        if ([int]$character -lt 32) { throw 's8_capacity_refused: JSON string control' }
+        if ($character -ceq '\') {
+            if ($State.Position -ge $State.Text.Length) { throw 's8_capacity_refused: JSON escape' }
+            $escape = $State.Text[$State.Position++]
+            switch -CaseSensitive ($escape) {
+                '"' { $character = '"' }
+                '\' { $character = '\' }
+                '/' { $character = '/' }
+                'b' { $character = [char]8 }
+                'f' { $character = [char]12 }
+                'n' { $character = [char]10 }
+                'r' { $character = [char]13 }
+                't' { $character = [char]9 }
+                'u' {
+                    if ($State.Position + 4 -gt $State.Text.Length) { throw 's8_capacity_refused: JSON escape' }
+                    $hex = $State.Text.Substring($State.Position, 4)
+                    if ($hex -cnotmatch '\A[0-9a-fA-F]{4}\z') { throw 's8_capacity_refused: JSON escape' }
+                    $character = [char][Convert]::ToInt32($hex, 16)
+                    $State.Position += 4
+                }
+                default { throw 's8_capacity_refused: JSON escape' }
+            }
+        }
+        $null = $builder.Append($character)
+    }
+    throw 's8_capacity_refused: JSON unterminated string'
+}
+
+function Read-VLiteS8CapacityJsonValue($State, [int]$Depth) {
+    Skip-VLiteS8CapacityJsonSpace $State
+    if ($Depth -gt 8 -or $State.Position -ge $State.Text.Length) { throw 's8_capacity_refused: JSON value' }
+    $character = $State.Text[$State.Position]
+    if ($character -ceq '"') { return (Read-VLiteS8CapacityJsonString $State) }
+    if ($character -ceq '{') {
+        $State.Position++
+        $map = [ordered]@{}
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Skip-VLiteS8CapacityJsonSpace $State
+        if ($State.Position -lt $State.Text.Length -and $State.Text[$State.Position] -ceq '}') {
+            $State.Position++
+            return [pscustomobject]$map
+        }
+        while ($true) {
+            Skip-VLiteS8CapacityJsonSpace $State
+            $key = Read-VLiteS8CapacityJsonString $State
+            if (-not $seen.Add($key)) { throw 's8_capacity_refused: duplicate JSON key' }
+            Skip-VLiteS8CapacityJsonSpace $State
+            if ($State.Position -ge $State.Text.Length -or $State.Text[$State.Position++] -cne ':') {
+                throw 's8_capacity_refused: JSON colon'
+            }
+            $map[$key] = Read-VLiteS8CapacityJsonValue $State ($Depth + 1)
+            Skip-VLiteS8CapacityJsonSpace $State
+            if ($State.Position -ge $State.Text.Length) { throw 's8_capacity_refused: JSON object' }
+            $separator = $State.Text[$State.Position++]
+            if ($separator -ceq '}') { return [pscustomobject]$map }
+            if ($separator -cne ',') { throw 's8_capacity_refused: JSON separator' }
+        }
+    }
+    $start = $State.Position
+    while ($State.Position -lt $State.Text.Length -and
+        " `t`r`n,}".IndexOf($State.Text[$State.Position]) -lt 0) { $State.Position++ }
+    if ($State.Position -eq $start) { throw 's8_capacity_refused: JSON value' }
+    return (ConvertTo-VLiteS8CapacityU64 $State.Text.Substring($start, $State.Position - $start))
+}
+
+function ConvertFrom-VLiteS8CapacityJson([string]$Text) {
+    $state = @{ Text = $Text; Position = 0 }
+    $value = Read-VLiteS8CapacityJsonValue $state 0
+    Skip-VLiteS8CapacityJsonSpace $state
+    if ($state.Position -ne $Text.Length) { throw 's8_capacity_refused: JSON trailing content' }
+    return $value
+}
+
+function Get-VLiteS8CapacityField($Value, [string]$Name) {
+    if ($Value -is [Collections.IDictionary]) { return $Value[$Name] }
+    if ($null -eq $Value) { return $null }
+    $property = $Value.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Assert-VLiteS8CapacityFields($Value, [string[]]$Fields) {
+    if ($Value -is [Collections.IDictionary]) { $names = @($Value.Keys) }
+    elseif ($Value -is [Management.Automation.PSCustomObject]) {
+        $names = @(foreach ($property in $Value.PSObject.Properties) { $property.Name })
+    }
+    else { throw 's8_capacity_refused: object fields' }
+    if ($names.Count -ne $Fields.Count) { throw 's8_capacity_refused: object fields' }
+    foreach ($name in $names) {
+        if ($name -cnotin $Fields) { throw 's8_capacity_refused: unknown field' }
+    }
+}
+
+function Assert-VLiteS8CapacityHash($Hash) {
+    if ($Hash -isnot [string] -or $Hash -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 's8_capacity_refused: SHA256 syntax'
+    }
+}
+
+function Get-VLiteS8BinaryHashTask([string]$Registry, [string]$Repository, [string]$Digest) {
+    if ($Registry -cnotmatch '\A[a-zA-Z0-9]{5,50}\z') { throw 's8_capacity_refused: registry grammar' }
+    $component = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*'
+    if ($Repository.Length -gt 255 -or $Repository -cnotmatch "\A$component(?:/$component)*\z") {
+        throw 's8_capacity_refused: repository grammar'
+    }
+    if ($Digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') { throw 's8_capacity_refused: digest grammar' }
+    $image = "$Registry.azurecr.io/$Repository@$Digest"
+    # Split the marker so an echoed task cannot be mistaken for its output.
+    $script = 'set -eu; h=$(sha256sum /usr/local/bin/vlite-server); h=${h%% *}; printf "%s%s=%s\n" VLITE_S8_ BINARY_SHA256 "$h"'
+    $command = "$image -c '$script'"
+    return ("version: v1.1.0`nsteps:`n  - cmd: >-`n      " + $command + "`n    entryPoint: sh`n")
+}
+
+function Read-VLiteS8BinaryHash([string]$Status, [string]$Log) {
+    if ($Status -cne 'Succeeded') { throw 's8_capacity_refused: binary hash run status' }
+    $markers = @($Log -split '\r\n|\n|\r' | Where-Object { $_.Contains('VLITE_S8_BINARY_SHA256=') })
+    if ($markers.Count -ne 1 -or $markers[0] -cnotmatch '\AVLITE_S8_BINARY_SHA256=([0-9a-f]{64})\z') {
+        throw 's8_capacity_refused: binary hash marker'
+    }
+    return $Matches[1]
+}
+
+function Get-VLiteS8CapacityPlatform([string]$Platform) {
+    if ($Platform -cne 'linux/amd64') { throw 's8_capacity_refused: platform table' }
+    return [pscustomobject][ordered]@{ os = 'linux'; architecture = 'x86_64' }
+}
+
+function Assert-VLiteS8CapacityPlatformTable($Platform) {
+    if ((Get-VLiteS8CapacityField $Platform 'os') -cne 'linux' -or
+        (Get-VLiteS8CapacityField $Platform 'architecture') -cne 'x86_64') {
+        throw 's8_capacity_refused: platform table'
+    }
+}
+
+function Assert-VLiteS8CapacityMeasurement($Measurement, $Platform, [switch]$WithHash) {
+    $constants = Get-VLiteS8CapacityConstants
+    $fields = @($constants.ManifestFields)
+    if ($WithHash) { $fields += 'measurement_sha256' }
+    Assert-VLiteS8CapacityFields $Measurement $fields
+    if ($Measurement.schema -cne $constants.MEASUREMENT_SCHEMA) { throw 's8_capacity_refused: measurement schema' }
+    Assert-VLiteS8CapacityPlatformTable $Platform
+    Assert-VLiteS8CapacityFields $Measurement.platform $constants.PlatformFields
+    if ($Measurement.platform.os -cne $Platform.os -or
+        $Measurement.platform.architecture -cne $Platform.architecture) {
+        throw 's8_capacity_refused: measurement platform binding'
+    }
+    Assert-VLiteS8CapacityHash $Measurement.platform.binary_sha256
+    if ($Measurement.platform.filesystem -isnot [string] -or
+        $Measurement.platform.filesystem -cnotmatch '\A(?:ext4|xfs|tmpfs|overlay|btrfs|0x[0-9a-f]+)\z') {
+        throw 's8_capacity_refused: filesystem spelling'
+    }
+    Assert-VLiteS8CapacityFields $Measurement.volume $constants.ManifestVolumeFields
+    if ($Measurement.volume.measured -cnotin @('root', 'parent')) { throw 's8_capacity_refused: measured directory' }
+    foreach ($field in @('total_bytes', 'available_bytes', 'total_inodes', 'available_inodes')) {
+        $number = Get-VLiteS8CapacityField $Measurement.volume $field
+        if ($number -is [string]) { throw 's8_capacity_refused: volume numeric token' }
+        $null = ConvertTo-VLiteS8CapacityU64 $number
+    }
+    if ($Measurement.volume.total_bytes -eq 0 -or $Measurement.volume.total_inodes -eq 0 -or
+        $Measurement.volume.available_bytes -gt $Measurement.volume.total_bytes -or
+        $Measurement.volume.available_inodes -gt $Measurement.volume.total_inodes) {
+        throw 's8_capacity_refused: volume counts'
+    }
+    if ($WithHash) { Assert-VLiteS8CapacityHash $Measurement.measurement_sha256 }
+}
+
+function Read-VLiteS8Measurement([string]$Log, [string]$BinarySha256, $Platform) {
+    Assert-VLiteS8CapacityHash $BinarySha256
+    $lines = @($Log -split '\r\n|\n|\r' | Where-Object { $_.Length -gt 0 })
+    if ($lines.Count -ne 1) { throw 's8_capacity_refused: measurement line count' }
+    $measurement = ConvertFrom-VLiteS8CapacityJson $lines[0]
+    Assert-VLiteS8CapacityMeasurement $measurement $Platform
+    if ($measurement.platform.binary_sha256 -cne $BinarySha256) {
+        throw 's8_capacity_refused: measurement binary binding'
+    }
+    try { $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($lines[0]) }
+    catch { throw 's8_capacity_refused: measurement UTF8' }
+    $measurement | Add-Member -NotePropertyName measurement_sha256 -NotePropertyValue (Get-VLiteS8CapacitySha256 $bytes)
+    if (-not (Get-Variable -Name VLiteS8MeasurementProvenance -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:VLiteS8MeasurementProvenance = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+    }
+    $script:VLiteS8MeasurementProvenance.Add($measurement, (ConvertTo-Json -InputObject $measurement -Depth 8 -Compress))
+    return $measurement
+}
+
+function Assert-VLiteS8CapacityRecordFields($Record, [switch]$AllowFixture) {
+    $constants = Get-VLiteS8CapacityConstants
+    Assert-VLiteS8CapacityFields $Record @('schema', 'measurement_profile_id', 'budget_bytes',
+        'overhead_bytes', 'free_reserve_bytes', 'largest_spool_bytes', 'restore_envelope')
+    if ($Record.schema -cne $constants.RECORD_SCHEMA) { throw 's8_capacity_refused: record schema' }
+    if ($Record.measurement_profile_id -isnot [string] -or
+        $Record.measurement_profile_id -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
+        throw 's8_capacity_refused: measurement_profile_id syntax'
+    }
+    if (-not $AllowFixture -and $Record.measurement_profile_id -match '\A(?:s7-harness-fixture|s8-fixture)') {
+        throw 's8_capacity_refused: measurement_profile_id fixture'
+    }
+    foreach ($field in @('budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'largest_spool_bytes')) {
+        $number = Get-VLiteS8CapacityField $Record $field
+        if ($number -is [string]) { throw 's8_capacity_refused: record numeric token' }
+        $null = ConvertTo-VLiteS8CapacityU64 $number
+    }
+    Assert-VLiteS8CapacityFields $Record.restore_envelope $constants.RestoreEnvelopeFields
+    foreach ($field in $constants.RestoreEnvelopeFields) {
+        $number = Get-VLiteS8CapacityField $Record.restore_envelope $field
+        if ($number -is [string]) { throw 's8_capacity_refused: restore_envelope numeric token' }
+        $null = ConvertTo-VLiteS8CapacityU64 $number
+    }
+    $envelope = $Record.restore_envelope
+    if ($Record.budget_bytes -eq 0) { throw 's8_capacity_refused: budget_bytes zero' }
+    if ($envelope.additional_peak_inodes -eq 0) { throw 's8_capacity_refused: additional_peak_inodes zero' }
+    if ($envelope.max_restored_bytes -lt $envelope.max_database_bytes) {
+        throw 's8_capacity_refused: max_restored_bytes floor'
+    }
+    if ($Record.overhead_bytes -lt (Multiply-VLiteS8CapacityU64 2 $constants.MAX_LEDGER_BYTES)) {
+        throw 's8_capacity_refused: overhead_bytes floor'
+    }
+    $need = Add-VLiteS8CapacityU64 $envelope.max_database_bytes $envelope.max_replay_segment_bytes
+    $need = Multiply-VLiteS8CapacityU64 2 $need
+    $need = Add-VLiteS8CapacityU64 $need $envelope.max_bundle_bytes
+    $need = Add-VLiteS8CapacityU64 $need $constants.RESTORE_SPACE_MARGIN
+    if ($envelope.additional_peak_bytes -lt $need) { throw 's8_capacity_refused: additional_peak_bytes floor' }
+}
+
+function Get-VLiteS8CapacityRecordJson($Record) {
+    $envelope = [ordered]@{}
+    foreach ($field in (Get-VLiteS8CapacityConstants).RestoreEnvelopeFields) {
+        $envelope[$field] = ConvertTo-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $Record.restore_envelope $field)
+    }
+    $document = [ordered]@{
+        schema = $Record.schema
+        measurement_profile_id = $Record.measurement_profile_id
+        budget_bytes = ConvertTo-VLiteS8CapacityU64 $Record.budget_bytes
+        overhead_bytes = ConvertTo-VLiteS8CapacityU64 $Record.overhead_bytes
+        free_reserve_bytes = ConvertTo-VLiteS8CapacityU64 $Record.free_reserve_bytes
+        largest_spool_bytes = ConvertTo-VLiteS8CapacityU64 $Record.largest_spool_bytes
+        restore_envelope = $envelope
+    }
+    return (ConvertTo-Json -InputObject $document -Depth 8 -Compress)
+}
+
+function Read-VLiteS8CapacityRecord([byte[]]$Bytes, [string]$ApprovedSha256) {
+    Assert-VLiteS8CapacityHash $ApprovedSha256
+    if ((Get-VLiteS8CapacitySha256 $Bytes) -cne $ApprovedSha256) { throw 's8_capacity_refused: record approved hash' }
+    try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) }
+    catch { throw 's8_capacity_refused: record UTF8' }
+    $record = ConvertFrom-VLiteS8CapacityJson $text
+    Assert-VLiteS8CapacityRecordFields $record
+    if (-not (Get-Variable -Name VLiteS8CapacityProvenance -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:VLiteS8CapacityProvenance = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+    }
+    $script:VLiteS8CapacityProvenance.Add($record, (Get-VLiteS8CapacityRecordJson $record))
+    return $record
+}
+
+function Get-VLiteS8JournalBytes([string]$Snapshots, [string]$Checkpoints, [string]$FailedAppends) {
+    $constants = Get-VLiteS8CapacityConstants
+    $n = Add-VLiteS8CapacityU64 (Multiply-VLiteS8CapacityU64 5 $Snapshots) (Multiply-VLiteS8CapacityU64 2 $Checkpoints)
+    # ceil(N/16)-1 = floor((N-1)/16), without an overflowing N+15.
+    $rotations = [uint64]0
+    if ($n -gt 0) { $rotations = [uint64][decimal]::Floor(([decimal]$n - 1) / 16) }
+    $rotations = Add-VLiteS8CapacityU64 $rotations $FailedAppends
+    $lines = Add-VLiteS8CapacityU64 $n $FailedAppends
+    return (Add-VLiteS8CapacityU64 (Multiply-VLiteS8CapacityU64 $lines $constants.MAX_LINE_BYTES) `
+        (Multiply-VLiteS8CapacityU64 $rotations $constants.SUMMARY_MAX_BYTES))
+}
+
+function Measure-VLiteS8CapacityBudget($Record, [object[]]$Rows) {
+    Assert-VLiteS8CapacityRecordFields $Record -AllowFixture
+    $requirements = @()
+    $binding = $null
+    foreach ($row in $Rows) {
+        $apps = Get-VLiteS8CapacityField $row 'apps'
+        if ('w0' -cnotin $apps -and 'w1' -cnotin $apps) { continue }
+        $spools = Add-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $row 'retainedSpools') 1
+        $spools = Multiply-VLiteS8CapacityU64 $spools $Record.largest_spool_bytes
+        $counts = @{}
+        foreach ($field in @('snapshots', 'checkpoints', 'failedAppends')) {
+            $counts[$field] = ConvertTo-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $row $field)
+        }
+        $journal = Get-VLiteS8JournalBytes $counts.snapshots $counts.checkpoints $counts.failedAppends
+        $required = Add-VLiteS8CapacityU64 $Record.restore_envelope.max_restored_bytes $Record.restore_envelope.additional_peak_bytes
+        $required = Add-VLiteS8CapacityU64 $required $spools
+        $required = Add-VLiteS8CapacityU64 $required $Record.overhead_bytes
+        $required = Add-VLiteS8CapacityU64 $required $journal
+        if ($Record.budget_bytes -lt $required) { throw 's8_capacity_refused: writer row budget' }
+        $result = [pscustomobject][ordered]@{ id = (Get-VLiteS8CapacityField $row 'id'); required_bytes = $required }
+        $requirements += $result
+        if ($null -eq $binding -or $required -gt $binding.required_bytes) { $binding = $result }
+    }
+    return [pscustomobject]@{ Rows = $requirements; BindingRow = $binding }
+}
+
+function Assert-VLiteS8CapacityVolume($Record, $Measurement, [string]$Cpu) {
+    Assert-VLiteS8CapacityRecordFields $Record -AllowFixture
+    Assert-VLiteS8CapacityMeasurement $Measurement (Get-VLiteS8CapacityPlatform 'linux/amd64') -WithHash
+    if ($Cpu -cnotmatch '\A(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?\z') { throw 's8_capacity_refused: CPU syntax' }
+    $value = [decimal]0
+    if (-not [decimal]::TryParse($Cpu, [Globalization.NumberStyles]::AllowDecimalPoint,
+        [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -or $value -le 0 -or $value -gt 4) {
+        throw 's8_capacity_refused: CPU range'
+    }
+    if ($value -le 0.25d) { $allotment = [uint64]1073741824 }
+    elseif ($value -le 0.5d) { $allotment = [uint64]2147483648 }
+    elseif ($value -le 1) { $allotment = [uint64]4294967296 }
+    else { $allotment = [uint64]8589934592 }
+    $wanted = Add-VLiteS8CapacityU64 $Record.budget_bytes $Record.free_reserve_bytes
+    if ($wanted -gt $allotment -or $wanted -gt $Measurement.volume.available_bytes) {
+        throw 's8_capacity_refused: budget volume fit'
+    }
+    $peak = Add-VLiteS8CapacityU64 $Record.restore_envelope.additional_peak_bytes $Record.free_reserve_bytes
+    if ($peak -gt $Measurement.volume.available_bytes) { throw 's8_capacity_refused: restore volume fit' }
+    if ($Record.restore_envelope.additional_peak_inodes -gt $Measurement.volume.available_inodes) {
+        throw 's8_capacity_refused: restore inode fit'
+    }
+}
+
+function ConvertTo-VLiteS8CapacityFile($Record, $Measurement, $Platform, [switch]$AllowFixture) {
+    Assert-VLiteS8CapacityRecordFields $Record -AllowFixture:$AllowFixture
+    if (-not $AllowFixture) {
+        $original = $null
+        $provenance = Get-Variable -Name VLiteS8CapacityProvenance -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $provenance -or -not $provenance.Value.TryGetValue($Record, [ref]$original) -or
+            $original -cne (Get-VLiteS8CapacityRecordJson $Record)) {
+            throw 's8_capacity_refused: record validation provenance'
+        }
+    }
+    Assert-VLiteS8CapacityMeasurement $Measurement $Platform -WithHash
+    if (-not $AllowFixture) {
+        $original = $null
+        $provenance = Get-Variable -Name VLiteS8MeasurementProvenance -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $provenance -or -not $provenance.Value.TryGetValue($Measurement, [ref]$original) -or
+            $original -cne (ConvertTo-Json -InputObject $Measurement -Depth 8 -Compress)) {
+            throw 's8_capacity_refused: measurement validation provenance'
+        }
+    }
+    $constants = Get-VLiteS8CapacityConstants
+    $platformFields = [ordered]@{}
+    foreach ($field in $constants.PlatformFields) {
+        $platformFields[$field] = Get-VLiteS8CapacityField $Measurement.platform $field
+    }
+    $envelope = [ordered]@{}
+    foreach ($field in $constants.RestoreEnvelopeFields) {
+        $envelope[$field] = ConvertTo-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $Record.restore_envelope $field)
+    }
+    $document = [ordered]@{
+        schema = $constants.CAPACITY_SCHEMA
+        writer_profile = 'disposable-v1'
+        measurement_profile_id = $Record.measurement_profile_id
+        measurement_sha256 = $Measurement.measurement_sha256
+        platform = $platformFields
+        budget_bytes = ConvertTo-VLiteS8CapacityU64 $Record.budget_bytes
+        overhead_bytes = ConvertTo-VLiteS8CapacityU64 $Record.overhead_bytes
+        free_reserve_bytes = ConvertTo-VLiteS8CapacityU64 $Record.free_reserve_bytes
+        restore_envelope = $envelope
+    }
+    $json = (ConvertTo-Json -InputObject $document -Depth 8 -Compress) + "`n"
+    $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($json)
+    if ($bytes.Length -gt $constants.MAX_CAPACITY_FILE_BYTES) { throw 's8_capacity_refused: capacity file size' }
+    return [pscustomobject]@{ Bytes = [byte[]]$bytes; Sha256 = (Get-VLiteS8CapacitySha256 $bytes) }
+}
+
+function Assert-VLiteS8ImageRoot([string]$Root) {
+    if ($Root -cnotmatch '\A/data/[A-Za-z0-9._-]+\z' -or $Root -ceq '/data/.' -or $Root -ceq '/data/..') {
+        throw 's8_capacity_refused: image root direct child'
+    }
+}
