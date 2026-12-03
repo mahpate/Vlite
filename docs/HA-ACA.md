@@ -1329,6 +1329,7 @@ Together with `authority_prefix` it names exactly one authority.
 | `lifecycle_cancellation_requested` | 409 | Cancellation was requested, so the transfer takes no new step and binds no target. | Finish the cancel. |
 | `lifecycle_guard_held` | 409 | Another operation holds the target's lifecycle guard, so the transfer cannot bind it. | Wait for that operation to end. |
 | `lifecycle_transfer_write_enabled` | 409 | Writes are already enabled on the target, so no transfer is admitted: T never runs twice. | Read `status`. |
+| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change or seal applies, and no step up to T runs again. The suffix is not available yet (DD-009 slice E), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
 
 Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
 `src/server/failover_lifecycle.rs` and

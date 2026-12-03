@@ -6,6 +6,7 @@ use std::{sync::Mutex, time::Duration};
 use super::super::lifecycle::{
     AuthorityAdapter, LifecycleSlots, Managed, Owned, Owner, Slot, SlotUnavailable, Suffix,
     TransferReceipt, own,
+    suffix::{SuffixPending, SuffixResult},
 };
 use super::*;
 use crate::server::{
@@ -697,6 +698,14 @@ fn dd009_a_retained_fence_is_refused_after_a_takeover_and_back() {
     assert_eq!(lab.guard(), Some((State::Held, LIFECYCLE.into())));
 }
 
+/// What a test suffix reports when it does not fail: pending, never a unit
+/// success (slice E0).
+fn suffix_pending() -> SuffixResult {
+    SuffixResult::Pending(SuffixPending {
+        reason: "test_suffix_pending",
+    })
+}
+
 /// DD-009 S5 G6/T8: step 6's receipt is a T receipt only. After it, and
 /// after the suffix (steps 7-10) fails and later succeeds, the slot, the
 /// guard and the lifecycle operation journal are as they were: nothing
@@ -710,10 +719,10 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
         receipts: Vec<TransferReceipt>,
     }
     impl Suffix for Flaky {
-        fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, receipt: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.receipts.push(receipt.clone());
             if self.failures == 0 {
-                return Ok(());
+                return Ok(suffix_pending());
             }
             self.failures -= 1;
             Err(Error::Indeterminate)
@@ -743,7 +752,11 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
             failures: 2,
             receipts: Vec::new(),
         };
-        for want in [Err(Error::Indeterminate), Err(Error::Indeterminate), Ok(())] {
+        for want in [
+            Err(Error::Indeterminate),
+            Err(Error::Indeterminate),
+            Ok(suffix_pending()),
+        ] {
             assert_eq!(
                 lab.driver(&owned).after_transfer(lab.id(), &mut suffix),
                 want,
@@ -779,9 +792,9 @@ fn dd009_a_transfer_receipt_is_not_lifecycle_success() {
 fn dd009_a_requested_cancellation_still_settles_a_landed_transfer() {
     struct Counted(usize);
     impl Suffix for Counted {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.0 += 1;
-            Ok(())
+            Ok(suffix_pending())
         }
     }
     let lab = Lab::new();
@@ -1264,7 +1277,7 @@ fn dd009_control_slots_refuse_every_doubt_as_unavailable() {
 fn dd009_a_holder_owns_and_transfers_only_the_target_it_bound() {
     struct Never;
     impl Suffix for Never {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             panic!("the suffix ran under a cancellation request");
         }
     }
@@ -2029,9 +2042,9 @@ fn transferred_lab() -> (Lab, Owned, Status) {
 fn dd009_the_handoff_admits_only_the_successors_claim_and_keeps_custody() {
     struct Counted(usize);
     impl Suffix for Counted {
-        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<(), Error> {
+        fn after_transfer(&mut self, _: &TransferReceipt) -> Result<SuffixResult, Error> {
             self.0 += 1;
-            Ok(())
+            Ok(suffix_pending())
         }
     }
     let (lab, owned, done) = transferred_lab();
