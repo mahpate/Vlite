@@ -1740,6 +1740,156 @@ impl Runtime {
   - The section added to `dd009-s7-harness.md` keeps its row IDs: `s8-scenarios.test.ps1` passes its 565 checks on pwsh and on Windows PowerShell 5.1.
   - Not run here: S7a's target, which is Unix-only. The merged `tests/` tree is exactly S7a's: S3 has changed no file under `tests/` since HA `700a5a96`, the merge base.
 
+## Admission evidence: the producer behind E5's `AdmissionPort` (design for review)
+
+**Status (2026-12-02): proposed; no code.** Coordinator ruling: this comes before 31(c), because E7 needs it. The implementation follows C2.
+
+E5 froze `AdmissionPort::admitted(&self, startup: &contract::StartupBinding) -> Result<contract::ReceiptRef, PortError>` as the suffix's step 5: "positive admission for this claim, not an unauthenticated 200 or authority `Serving`" (`dd009-s5-prefix.md`, slice E0, E5). The D9 planning report (`17569a8b`, the AdmissionPort row) found no producer:
+- a first-head object proves only a past publication;
+- HTTP 200 and authority `Serving` are not enough;
+- structured events count only under an approved contract.
+
+This section is that contract.
+
+1. **Why the existing objects are not enough.** `WriterFence::confirm_snapshot` publishes `first-head.json` (its step 2) before the ownership revalidation that opens the latch (its step 3, `verify_then`).
+   - A fence between the two leaves a first head whose latch never opened; S7 row B05 pins this.
+   - S2's `claim.json` comes before both.
+   - Only the critical section that opens the latch knows that it opened.
+2. **The record.**
+   - **Name:** `{prefix}writer-attempts/v1/e-{E:020}/admission.json`, beside `claim.json` and `first-head.json`, in the authority's coordination store (`AuthorityStore::objects()`, where the first head goes).
+     - Collection already refuses any target holding objects under `writer-attempts/` (`cloud_backup.rs`, `Sets::janitor`, which `Sets::collect` runs first).
+     - Every name in that namespace is fixed per leaf (`image::coordination_name`), and nothing lists it strictly. So the new leaf needs no other change.
+   - **Encoding:** schema `vlite.writer-admission/1`, as `FirstHead` does it: compact JSON in field order, one canonical encoding, at most 64 KiB, no timestamp. The decoder is strict: unknown fields, invalid values and non-canonical bytes refuse.
+
+     | Field | Value | What it binds |
+     |---|---|---|
+     | `schema` | `vlite.writer-admission/1` | |
+     | `epoch` | E, the claim's epoch: the transfer's E+1 | the epoch |
+     | `installation_id`, `scope_id`, `lineage` | the attempt identity's (`AttemptIdentity`) | the tenant: `scope_id` is the barrier site's `tenant`. The writer never learns the control plane's tenant name, so the adapter checks these against the authority. |
+     | `writer_id` | 32 lowercase hex | the claim's writer |
+     | `attempt_nonce` | 32 lowercase hex, not all zero | S2's startup nonce |
+     | `claim_receipt_sha256` | SHA-256 of `claim.json`'s exact bytes (`ClaimLinkage`, CR-S4-1a I-4) | the claim receipt's bytes. Its ETag is bound by the verifier's re-read (item 5), because S2 hands the writer the digest, not the ETag. |
+     | `first_head_sha256` | SHA-256 of `first-head.json`'s exact bytes, kept when the first head is confirmed | the first-head receipt |
+     | `opened_head` | the `HeadRef` of the baseline whose confirmation opened the latch | the latch-open order |
+     | `opened_revision`, `opened_etag` | the authority revision and ETag that the opening revalidation read | the latch-open order |
+   - **The order the record states.** The claim, then the first head, then the opening baseline, then the revalidation read that opened the latch, then the record.
+     - The opening baseline can be later than the first head: the first accepted receipt fixes the first-head bytes, and a later baseline opens the latch if the first confirmation failed (`check_snapshot`).
+     - So `opened_head` is of epoch E, with no index, and its sequence is at or after the first head's.
+3. **The producer: `confirm_snapshot`, open then record.**
+   1. Unchanged: check the receipt, publish the first head, revalidate ownership.
+   2. In the critical section that opens the latch (`verify_then`'s closure, when `Admission::confirm_snapshot` returns `Ok(true)`), build the record from:
+      - the attempt identity and `ClaimLinkage`;
+      - the confirmed first head's digest;
+      - the receipt's head;
+      - the revalidation's `Observed`.
+
+      The record is built only if that revalidation read the head the receipt names. Otherwise the writer logs `writer_admission_unrecordable` with `head_moved` and builds nothing. The latch opens as it does today, and the suffix stays Pending. One writer moves its own head and holds the run slot, so this is defensive. Once built, the bytes are fixed for the attempt.
+   3. With the gate released, publish create-only, confirmed by an exact-bytes readback, as `first_head::publish` does. The same bytes already at the name confirm it; other bytes are a conflict. The writer logs `writer_admission_published`, `writer_admission_unpublished` (reason `failed` or `unresolved`) or `writer_admission_conflict`.
+   4. `confirm_snapshot` returns, and the run answers, exactly as today, whatever the record's outcome.
+   - So the record exists only after this attempt's latch opened. The latch never waits for the record.
+   - A legacy writer, or a disposable one whose latch never opens, writes nothing; (f)'s golden pins the legacy bytes.
+4. **When the record write fails or is lost, the latch stays open and the suffix stays Pending.**
+   - **Failed or unresolved.** The bytes stay pending, and every retry writes exactly them; the readback settles an unknown outcome. Retries happen:
+     - at every later snapshot or checkpoint confirmation;
+     - from the archive runtime's loop, at most every 30 s (`RETRY_MS`), outside the ops, database and gate locks.
+
+     They happen only while the gate serves: a fenced, draining or stopped writer stops retrying. Concurrent publishes write the same bytes, and the state leaves pending only once, so a late failure never undoes a confirmation.
+   - **Conflict.** Final and never retried. The writer keeps serving, because its data path is fenced by the authority, not by this record. `admitted` then answers `Pending(Invalid)` for this attempt for good, and an operator decides.
+   - **Lost after confirmation.** The writer never republishes a confirmed record. `admitted` answers `Pending(Missing)`. If an operator re-creates the object, it has another revision, which step 10's re-resolution compares, so the result is Changed.
+   - **Why not record, then open** (the latch closed until the record is confirmed):
+     - A record written before the opening cannot prove the opening: a fence, a drain or an uncertain commit between the two leaves a record of an opening that never happened.
+     - Open-then-record makes the record's existence imply the opening, and its absence imply nothing.
+     - The cost is a window in which the latch is open and the record is not yet readable. The suffix waits (`Pending`), and nothing routes to the successor before step 7.
+5. **What `admitted` verifies.** It is read-only and fresh on every call. Unchanged state returns the identical `ReceiptRef`, as step 10's re-resolution requires. The checks run in this order, and the first failure answers:
+
+   | # | Check | Failure | `PortError` |
+   |---|---|---|---|
+   | 1 | `startup.first_head` is present. Both locators are this prefix's names for `startup.epoch` (`claim.json`, `first-head.json`). | step 5 ran before step 4, or a foreign locator | `Pending(Invalid)` |
+   | 2 | A fresh authority read (`Sets::read_authority`) | a store error; no record | `Pending(Unreadable)`; `Pending(Missing)` |
+   | 3 | Its epoch against `startup.epoch` | greater: the successor was superseded; smaller: a rollback | `Refused`, 409 `writer_fenced`; `Pending(Invalid)` |
+   | 4 | Same epoch: profile `disposable-v1`, and its writer is `startup.writer` | either differs | `Pending(Invalid)` |
+   | 5 | Same epoch: phase `Serving`, with a head of epoch E | not yet, or moved | `Pending(Changed)` |
+   | 6 | Re-read `claim.json` and `first-head.json`: SHA-256 and ETag equal to `startup.claim` and `startup.first_head` | a store error; absent; other bytes or ETag | `Pending(Unreadable)`; `Pending(Missing)`; `Pending(Changed)` |
+   | 7 | Read `admission.json`, at most 64 KiB | absent; a store error; too large, undecodable or not canonical | `Pending(Missing)`; `Pending(Unreadable)`; `Pending(Invalid)` |
+   | 8 | The record binds this startup. The epoch, writer and nonce are `startup`'s. `claim_receipt_sha256` is `startup.claim.digest`, and `first_head_sha256` is `startup.first_head.digest`. The installation, scope and lineage are the authority's. `opened_head` is of epoch E, with no index, at or after the first head's sequence. | any differs | `Pending(Invalid)` |
+   | ok | | | `ReceiptRef { locator: the record's name, digest: SHA-256 of its exact bytes, revision: its ETag }` |
+
+   - **Freshness.** A current authority read at the same claim is required on every call (rows 2 to 5): a record alone proves only that the latch once opened. So `AdmissionConfirmed` means that this claim's latch opened, and that this claim still held the authority, Serving, when it was checked. Step 10 re-runs the same checks, so a successor superseded after step 5 never completes.
+   - **Not checked:** whether the writer admits writes right now. A full budget, an unknown archive position, a drain or a crash refuse writes while the claim still holds. Those are not lifecycle facts. K3's serving readback (step 8) observes the writer itself.
+   - **Trust,** as for K1: the record, the claim and the first head are in the authority's coordination store, written create-only by the claim holder, and linked by exact SHA-256s to a fresh authority read. There is no new key, store, dependency or error code.
+   - Admission has no effect, so nothing is `Unresolved`.
+6. **Races.**
+   - **A fence between the opening and the record write.** Either the write goes ahead (the record is true: the latch did open under the claim), or a retry finds the gate fenced and stops. Either way `admitted` reads the moved authority first (row 3) and refuses. A fence after `admitted` succeeds is caught at step 10.
+   - **A duplicate or late record.** The name is per epoch and create-only, and S2's claim compare-and-swap allows one claim per epoch.
+     - A record from another attempt or epoch fails row 8.
+     - The same attempt's retry writes the same bytes, which its readback confirms.
+     - A stale attempt at an older epoch writes under its own epoch's name, which this startup never reads.
+   - **Identity reuse.**
+     - A writer ID or nonce reused at another epoch is under another name and binds another claim digest.
+     - An authority re-created under the same prefix leaves an old record that binds an old claim digest (row 8).
+     - A re-created `claim.json` changes the re-read (row 6).
+   - **A crash between the opening and the record** leaves no record. This attempt's suffix stays `Pending(Missing)`, and S6 classifies the dead attempt.
+7. **The adapter.** E5's trait comment names S3 for `AdmissionPort`. S3's new file implements it, constructed with the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route-binding generation.
+   - `first_head`, per E5's step 4, runs K1's `enrollment::verify` with `Expect { lifecycle: Some(T's record), route_binding_generation }`.
+     - It compares K1's binding with `startup.claim` (name, SHA-256 and ETag), the epoch, the writer and the nonce, and returns the startup with `first_head` set to `first-head.json`'s name, SHA-256 and ETag.
+     - The authority is classified first, as in rows 2 and 3. Then K1's `reader_enrollment_stale` maps to `Pending(Changed)`, and its other refusals to `Pending(Invalid)`.
+   - `admitted` follows item 5.
+   - Until E5's `driver.rs` exists, the two functions stand alone: they return E1's `contract` types, with an error type that maps one to one onto `PortError::{Pending, Refused}`.
+8. **Tests, failing first.** The producer's tests run in-process on the fake store, and the verifier's on a fake `Sets`.
+   - **Producer:**
+     - `the_admission_record_follows_the_latch_opening`: red at HEAD, where there is no record. After the opening, `admission.json` holds exactly the record's bytes and fields. `writer_first_head_published`, then `writer_archive_baseline_confirmed`, then `writer_admission_published`.
+     - `no_admission_record_while_the_latch_is_closed`: the revalidation fails after the first head, or the receipt is refused. `first-head.json` exists and `admission.json` does not. This one passes at HEAD, so it is a pin, not failing first.
+     - `a_failed_admission_record_keeps_the_latch_open_and_retries_its_bytes`: the write is refused once, then unresolved once. Writes are admitted, and the next confirmation publishes identical bytes.
+     - `a_conflicting_admission_record_is_final`: no later write to the name.
+     - `a_later_baseline_opening_records_its_own_head`.
+     - `the_admission_record_names_the_opening_revalidation`: a benign authority rewrite between the head compare-and-swap and the revalidation. The record carries the revalidation's revision and ETag, not the compare-and-swap's.
+     - `a_moved_head_at_the_opening_builds_no_record`.
+     - `the_admission_record_is_written_with_the_gate_released`: a store hook admits a read from another thread during the write.
+     - `a_fenced_writer_stops_retrying_its_admission_record`.
+     - `the_runtime_loop_retries_a_pending_admission_record`: at most once per `RETRY_MS`, on an injected clock.
+     - A legacy fence never writes the name, and (f)'s golden is unchanged.
+   - **Verifier:**
+     - `admitted_returns_the_records_exact_receipt`: called twice, the same `ReceiptRef`.
+     - `admitted_refuses_a_record_that_binds_another_startup`: one case per row-8 field.
+     - `admitted_reads_a_missing_unreadable_or_malformed_record_as_pending`.
+     - `admitted_rereads_the_claim_and_first_head`: other bytes, or the same bytes under another ETag.
+     - `admitted_requires_the_claim_to_hold_the_authority_now`: one case per row 2 to 5.
+     - `admitted_needs_the_first_head_observed`.
+     - `a_published_admission_record_verifies_against_its_startup`, end to end. A real disposable fence opens its latch on the fake store, and the startup is built as E5's steps 3 and 4 do. `admitted` returns the record's receipt. After a `prepare_transfer` it answers `Refused`.
+     - The adapter's `first_head`: matching, a changed claim, and a superseded authority.
+   - **Rows:** once this is implemented, A01 step 5 also asserts that E=2's `admission.json` exists, and B05 asserts that it does not.
+   - **Mutants, each killed by the test named:**
+
+     | Mutant | Killed by |
+     |---|---|
+     | built at the first-head publication, before the revalidation | `no_admission_record_while_the_latch_is_closed` |
+     | published while holding the gate | `the_admission_record_is_written_with_the_gate_released` |
+     | a failed record closes the latch | `a_failed_admission_record_keeps_the_latch_open_and_retries_its_bytes` |
+     | a retry rebuilds the bytes | the same test, and `a_later_baseline_opening_records_its_own_head` |
+     | a conflict retried | `a_conflicting_admission_record_is_final` |
+     | the compare-and-swap's observation recorded instead of the revalidation's | `the_admission_record_names_the_opening_revalidation` |
+     | no head-equality check | `a_moved_head_at_the_opening_builds_no_record` |
+     | a fenced writer retries | `a_fenced_writer_stops_retrying_its_admission_record` |
+     | the runtime retry removed | `the_runtime_loop_retries_a_pending_admission_record` |
+     | `admitted` skips the authority read | `admitted_requires_the_claim_to_hold_the_authority_now` |
+     | a superseded epoch answers Pending | the same test |
+     | the claim and first-head re-read skipped | `admitted_rereads_the_claim_and_first_head` |
+     | each row-8 comparison removed, one mutant per field | `admitted_refuses_a_record_that_binds_another_startup` |
+     | a non-canonical record accepted | `admitted_reads_a_missing_unreadable_or_malformed_record_as_pending` |
+     | the claim's ETag returned as the revision | `admitted_returns_the_records_exact_receipt` |
+     | a missing `first_head` accepted | `admitted_needs_the_first_head_observed` |
+9. **Write scopes, all S3's.**
+   - New: `src/server/writer_admission.rs` (the record, its name, codec and publication, the verifier and the adapter) and `src/server/writer_admission_tests.rs`. They are declared in `writer_fence.rs` with `#[path]`, as `first_head` is.
+   - `archive_admission.rs`: the record's state (built at the opening, then pending, published, conflict or unrecordable), the first head's kept digest, and a log field.
+   - `writer_fence.rs`: `confirm_snapshot`, a retry in `confirm_checkpoint`, and `retry_admission_record`.
+   - `backup_policy.rs` and `ops.rs`: the runtime loop's retry.
+   - No `Cargo.toml` change, no dependency, no error code and no API change.
+   - **CR-S3-8** (owner: E5 or E7): the production `SuffixPorts` constructs S3's adapter as its `Admission`, with the four inputs in item 7.
+10. **Points for a ruling.**
+    - A superseded successor (row 3) answers `Refused` with 409 `writer_fenced`. E5 says ownership and resource fences refuse. E2 instead keeps an overtaken T Pending. `Pending(Changed)` is the alternative.
+    - Retries every 30 s, with the outcome only in logs. Reporting it in `GET /v1/admin/cloud-backup`'s status would be an API change.
+    - There is no process barrier between the opening and the record. The in-process tests cover that window. An S7 row for it would need a new decision-22 site, `after-latch-open-before-admission-record`.
+
 ## Decision 31(c): the live attempt reclaims its own superseded spools (design for review)
 
 **Status (2026-12-02): proposed; no code.** S2 accepted the port method for C2, with amendments that S2 revised the same day (item 2): the journal rotates by segment, so its bound never limits an attempt's life, and the half-bound watermark is withdrawn. The coordinator's review is pending. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it, and it lands after C2 and B2's production wiring. Until 31(c) lands, zero deletes hold.
@@ -1891,3 +2041,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   3. In `restore_base`'s disposable path, follow the order in the port section, item 3: reserve the plan's peak before `Attempt::allocate`, then mint `RestorePermit::new(nonce, E, base, plan, reservation, download/)` for the empty `download/`, and call `Sets::restore_permitted` instead of `fetch_with` and `restore_ha_head`. Keep the operation pin and its release around it, and map its 507 as today's startup refusal.
   4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that.
   - S3 side: B2's tests, listed in the port section, item 7.
+- **CR-S3-8 (owner: E5 or E7, the production `SuffixPorts`). Construct S3's `AdmissionPort` adapter** (see "Admission evidence" above, items 7 and 9).
+  1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route-binding generation of E5's step 4.
+  2. Map its error type one to one onto `PortError::{Pending, Refused}`, unless E5's `driver.rs` exists when S3 implements it, in which case the adapter returns `PortError` itself.
+  - S3 side: the producer and verifier tests in that section's item 8, including the end-to-end `a_published_admission_record_verifies_against_its_startup`.
