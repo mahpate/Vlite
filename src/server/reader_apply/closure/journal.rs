@@ -39,6 +39,7 @@ pub(super) struct History {
     pub entries: Vec<Entry>,
     pub receipt: Option<ReaderReferenceClosureReceipt>,
     pub digest: Option<String>,
+    pub prepared: Option<String>,
     pub intents: std::collections::BTreeSet<String>,
     pub settled: std::collections::BTreeSet<String>,
 }
@@ -126,6 +127,7 @@ pub(super) fn load(
         entries: vec![],
         receipt: None,
         digest: None,
+        prepared: None,
         intents: Default::default(),
         settled: Default::default(),
     };
@@ -163,7 +165,9 @@ pub(super) fn load(
                     return Err(ClosureError::Changed("checkpoint binding"));
                 }
                 match &history.receipt {
-                    None if receipt.phase == Phase::Prepared => {}
+                    None if receipt.phase == Phase::Prepared => {
+                        history.prepared = Some(digest.clone());
+                    }
                     Some(prior)
                         if prior.phase == Phase::Prepared && receipt.phase == Phase::Drained =>
                     {

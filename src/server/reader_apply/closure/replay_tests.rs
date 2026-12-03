@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn resolved_plan_preserves_the_prepared_checkpoint_across_restart() {
+    let (env, verified, fake) = fixture();
+    let binding = fake.plan.borrow().binding.clone();
+    let owner = fake.owner.borrow().clone();
+    let held = begin(&fake, &env.sets, &verified, &binding).unwrap();
+    let route = held.route().clone();
+    let digest = held.plan_digest().unwrap();
+    let checkpoint = held.checkpoint().to_owned();
+    let resolved = held.finish(&fake, &fake, &env.sets, &verified).unwrap();
+    assert_eq!(resolved.route(), &route);
+    assert_eq!(resolved.plan_digest(), digest);
+    assert_eq!(resolved.prepared_checkpoint(), checkpoint);
+    assert_ne!(resolved.digest(), checkpoint);
+    let Resumed::Closed(restarted) =
+        resume(&fake, &fake, &env.sets, &verified, &binding, &owner).unwrap()
+    else {
+        panic!("not Closed")
+    };
+    assert_eq!(restarted.route(), &route);
+    assert_eq!(restarted.plan_digest(), digest);
+    assert_eq!(restarted.prepared_checkpoint(), checkpoint);
+}
+
+#[test]
 fn unindexed_closed_payload_is_not_a_resolution_capability() {
     let (env, verified, fake) = fixture();
     let binding = fake.plan.borrow().binding.clone();
