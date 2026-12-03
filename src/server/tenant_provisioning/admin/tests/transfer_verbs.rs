@@ -3904,9 +3904,10 @@ fn dd009_e5w_a_pending_suffix_keeps_custody_and_any_attempt_resumes_it() {
 /// that the attempt that sent it stopped. After the command line's work
 /// refused the suffix (ruling D9) and a fresh attempt was refused
 /// (`actuator_fence_unproven`: steps 1-6 need that proof), a fresh attempt
-/// where the suffix may run resumes it from T's sealed record, with no
-/// step 1-6 and no T, and ends the transfer. T's journal step, recorded by
-/// the attempt that sent it, stays.
+/// where the suffix may run resumes it from T's sealed record alone, with
+/// no step 1-6 and no T, and ends the transfer. The failover reservation's
+/// claim, a record from before T, is not read: it is unreadable here. T's
+/// journal step, recorded by the attempt that sent it, stays.
 #[test]
 fn dd009_e5w_a_fresh_attempt_resumes_a_landed_t_without_proof() {
     let lab = Lab::listed();
@@ -3916,6 +3917,10 @@ fn dd009_e5w_a_fresh_attempt_resumes_a_landed_t_without_proof() {
     let error = lab.work(&id, "worker-2").unwrap_err();
     assert_eq!(error.code, "actuator_fence_unproven", "{}", error.message);
     let record = lab.record();
+    for op in [Op::List, Op::Get] {
+        lab.control
+            .fault(op, "failover-reservations/", Fault::Refuse, 0, usize::MAX);
+    }
     let runner = Runner::new(&lab, Suffix::Completes);
     let worked = lab.work_by(&id, "worker-2", &runner).unwrap();
     assert_eq!(
