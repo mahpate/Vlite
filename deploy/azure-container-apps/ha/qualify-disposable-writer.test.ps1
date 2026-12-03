@@ -1404,7 +1404,7 @@ try {
     foreach ($key in @($material.Keys)) { $otherMaterial[$key] = $material[$key] }
     $otherMaterial.runId = 'aaaaaaaaaaaa'
     foreach ($case in @(
-        @('rd', $material, $clientW0, 'waits for K1b and K2b'),
+        @('rd', $material, $clientW0, 'reader app is absent by decision 32'),
         @('w2', $material, $clientW0, 'no secret set for w2'),
         @('w0', $otherMaterial, $clientW0, "this run's in-memory keygen material"),
         @('w0', $null, $clientW0, "this run's in-memory keygen material"),
@@ -1455,7 +1455,7 @@ try {
         Refuses { Get-VLiteS8AppBodies $d2Plan $appEntry $identityLedger $material } 'w0 identity not ledger-confirmed with its client ID'
         Refuses { Invoke-VLiteS8Create $d2Plan $identityLedger $appEntry $gateRecord $recordPersist -Injection @{ material = $material; ledger = $identityLedger } } 'w0 identity not ledger-confirmed'
     }
-    Refuses { Get-VLiteS8AppBodies $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $appId.rd) $gateLedger $material } 'reader app waits for K1b and K2b'
+    Refuses { Get-VLiteS8AppBodies $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $appId.rd) $gateLedger $material } 'reader app is absent by decision 32'
     Refuses { Get-VLiteS8AppBodies $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $identityId.w0) $gateLedger $material } 'not an app or the driver job'
     Refuses { Invoke-VLiteS8Create $d2Plan $gateLedger $appEntry $gateRecord $recordPersist } 'needs the per-run secret injection'
     Assert ($gateCalls.Count -eq 0 -and $d2Persisted.Count -eq 0) 'A refused app create reached the transport or the ledger'
@@ -1469,8 +1469,8 @@ try {
     $d3Seed = $script:D3Seed
     $d3Writes = @($d3.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count
     foreach ($case in @(
-        @(@('rd'), $d3Material, 'reader app waits for K1b and K2b'),
-        @(@('w0', 'rd'), $d3Material, 'reader app waits for K1b and K2b'),
+        @(@('rd'), $d3Material, 'reader app is absent by decision 32'),
+        @(@('w0', 'rd'), $d3Material, 'reader app is absent by decision 32'),
         @(@('w2'), $d3Material, 'app roles are w0, w1, gw and drv'),
         @(@('w0', 'w0'), $d3Material, 'each at most once'),
         @(@('w0'), $otherMaterial, "this run's in-memory keygen material"),

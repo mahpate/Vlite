@@ -1,6 +1,6 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2 and its follow-ups F2b, F2c and F2d. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2 and its follow-ups F2b to F2e. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
@@ -55,13 +55,13 @@
 | Reader control container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-reader-control` | no | 4 |
 | Writer app w0 | `Microsoft.App/containerApps/vha-s8-R-w0` | yes | 2 |
 | Writer app w1 | `Microsoft.App/containerApps/vha-s8-R-w1` | yes | 2 |
-| Reader app rd (refused, section 2) | `Microsoft.App/containerApps/vha-s8-R-rd` | yes | 2 |
+| Reader app rd (absent by decision 32, section 2) | `Microsoft.App/containerApps/vha-s8-R-rd` | yes | 2 |
 | Gateway app gw | `Microsoft.App/containerApps/vha-s8-R-gw` | yes | 2 |
 | Driver job drv | `Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
 
 - **Counts.** 16 resources, plus 19 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee, so a retried run derives the same exact IDs.
 - **Nothing else.** No environment, workspace, network, file share or environment storage binding is created, and the reused environment is never written.
-- **Phases.** Phase 1's plan owns only the registry. Phase 2 imports it by its receipt and creates the rest, except the reader app.
+- **Phases.** Phase 1's plan owns only the registry. Phase 2 imports it by its receipt and creates the rest, except the reader app, which is absent by decision 32.
 - **Bodies.** The registry is Basic with no admin user. The account is StorageV2 `Standard_ZRS`, HTTPS only, TLS 1.2, with shared-key and public blob access disabled. The containers have no public access. The apps and the job are the admitted bodies described under Inputs.
 - The suite `s8-scenarios.test.ps1` checks that this table and the next equal the plan.
 
@@ -148,7 +148,7 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
 7. **Apps and the job** (`Invoke-VLiteS8ProvisionApps`), in the order w0, w1, gw, drv, once every create above is `Confirmed`.
    - Each body is the admitted body plus the run tags and the run ACR, pulled with the role's own identity. The ledger hashes that body, and only the PUT adds the secret values.
    - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
-   - The reader app refuses (section 2).
+   - The reader app refuses: it is absent by decision 32 (section 2).
 
 A complete phase 2 ledgers 34 operations: the import and 33 creates. For each create, `-Mode Plan` prints the absence GET, the PUT (named by its operation and body hash, with the injected secret names), the GETs until it settles and the readback.
 
@@ -223,8 +223,8 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | Prerequisite | What waits for it | How the harness holds it |
 |---|---|---|
 | S5 slice E (23(e)) | Every driver execution, so every transfer and every row that uses the driver | Those rows require it, and `Assert-VLiteS8Scenarios` refuses a driver row that doesn't |
-| K1b and K2b (decision 26 addendum 2) | The reader app and S8-09; K2b also S8-09-set-readers | Those rows require them, and `Invoke-VLiteS8ProvisionApps` and `Get-VLiteS8AppHashedBody` refuse rd |
-| A producer of the reader's `generate_dd009` document (open, below) | The reader app | The rd refusal |
+| K2b (decision 26 addendum 2) | S8-09-set-readers | That row requires it |
+| A producer of the reader's `generate_dd009` document (absent by decision 32; boundary CR-HA-R1) | The reader app and S8-09, absent in this delivery | No row uses rd (`Assert-VLiteS8Scenarios`), S8-09 is NOT PASSED, and `Get-VLiteS8AppHashedBody`, `Invoke-VLiteS8ProvisionApps` and `Get-VLiteS8SecretValues` refuse rd |
 | S6 slice C, wired by S2's slice C2 (24(d)) | Every disposable writer start, so w0 and w1 | Not yet encoded: `configurations.capacity` stays hash-only. Section 8 designs the generator |
 | The capacity secret in `templates.ps1` | The writers' secret sets, which are exactly `templates.ps1`'s generation-1 sets (D3 ruling 1) | Section 8 |
 | S2's capacity probe (slice C2, F2 ruling Q2) and an approved capacity record | The capacity file: the probe gives the platform and the volume, the record the budget and envelope (24(d)) | Section 8 |
@@ -233,10 +233,11 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | The S8 driver steps (23(f): the CI child), after S5 slice E | Every live and refusal row | Run refuses before any scenario step |
 | S7's scenario rows (decision 29) | The offline rows that cite them | Section 6 names each row's S7 cases |
 
-- **The reader app.** K1b and K2b are on HA (batches 16 and 18b), but lifting rd's refusal is more than a flag.
-  - Its `reader.json` is the exact `generate_dd009` output for a `VerifiedEnrollment`, derived from the run's own authenticated `claim.json` and `first-head.json`. So rd can only be created after a writer's claim, which makes it a driver step.
-  - No product entry point produces that output. `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and on HA `ab294867` nothing outside their tests calls them. `set_readers` takes a submitted reader profile and, for a managed tenant, checks it against the authenticated derivation, but for the seeded tenant it refuses first, at `archive_target_unbound` (ruling B).
-  - S8-09 therefore needs a product CR (for example a read-only CLI that runs `enrollment::verify` and prints `generate_dd009`'s bytes), or a coordinator ruling. This is open.
+- **The reader app: absent by decision 32** (coordinator, 2026-12-02). Readers on seeded tenants are absent in this delivery. rd stays refused and uncreated, S8-09 is NOT PASSED, S8-09-set-readers stays the `archive_target_unbound` refusal row, and there is no reader-bytes CLI or driver step. The boundary is CR-HA-R1.
+  - What F2 found still holds. rd's `reader.json` would be the exact `generate_dd009` output for a `VerifiedEnrollment`, derived from the run's own authenticated `claim.json` and `first-head.json`, and no product entry point produces it: `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and nothing outside their tests calls them. `set_readers` refuses the seeded tenant first, at `archive_target_unbound` (ruling B).
+  - A binding alone wouldn't help. The pool design report b641e9d6 (`6ad17c23`, `reports/b641e9d6dbc04a0f8cbbc73591d934b7/`) shows that a production reader also stops at `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven` and `create_primitive_unproven`, and that the binary itself stops at `projection_freshness_unproven`. All five are NOT PASSED gates, and S8-09 records them.
+  - So every live transfer row runs the no-reader path, and slice E supplies its closure: an authenticated no-reader closure (K3's `NoReadersRequired`, from desired zero and empty reader inventories), never success by omission.
+  - K1b was a prerequisite of the reader alone, so no row waits for it now. K2b stays S8-09-set-readers'.
 - **The capacity flag.** S6 slice C1's parser has been on HA since batch 26 (C1′ `bd1b126f`, in HA `ab294867`), and section 8 follows it. No writer start reads a capacity file yet: `--writer-image-capacity-file` is not in `src`, because S2's slice C2 wires it.
 - **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
 
@@ -267,7 +268,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2171 checks | 2171 checks |
-| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 559 checks | 559 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 568 checks | 568 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 263 checks | 263 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 168 checks | 168 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
@@ -377,7 +378,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - **Rulings, checked from each row's fields** (`Assert-VLiteS8Scenarios`), not row by row:
   - a second transfer of the tenant waits for S5 slice E (`dd009-s5-prefix.md` 23.5(d));
   - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer runs on the driver;
-  - the reader app waits for K1b and K2b (decision 26 addendum 2);
+  - no row uses the reader app: readers on seeded tenants are absent in this delivery (decision 32; boundary CR-HA-R1). Every live transfer runs the no-reader path, whose closure slice E supplies;
   - a platform fault targets w0, w1 or gw, never the driver job (F6), and only an app its row uses.
 - **Platform faults** (decision 20(b)).
   - ARM's replica operations are get and list only; there is no replica delete. The EmptyDir volume lives with its replica.
@@ -409,7 +410,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | S8-07 | offline | | | S7 B06, B08, B09, B10 |
 | S8-08 | live, second transfer | w0, w1, gw, drv | S5 slice E | |
 | S8-08-residual | offline | | | S7 B02, B07 |
-| S8-09 | live, second transfer | rd, w0, w1, drv | S5 slice E, K1b, K2b | |
+| S8-09 | not-passed | | | `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven`, `create_primitive_unproven`, `projection_freshness_unproven`: readers on seeded tenants are absent (decision 32; boundary CR-HA-R1) |
 | S8-09-set-readers | refusal, bootstrap transfer | drv | S5 slice E, K2b | `archive_target_unbound`, after S8-03's bootstrap transfer |
 | S8-10 | offline | | | S7; gap on S7's backlog: no response-suppression scenario |
 | S8-11 | live, second transfer | w0, w1, drv | S5 slice E | |
@@ -463,6 +464,17 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - green: `s8-scenarios.test.ps1` passes 557 checks on both shells. The `work` guard became five (the verb's arm, the wrapper's delegation, `work_with`'s order, its exits and its malformed-ID refusal), plus `prepare_image`'s and `worker::work`'s exit pins;
   - mutants: 11 repository mutants, run one at a time in a scratch worktree, each file restored byte for byte and re-hashed after its run. All are killed except the comment-only control G00: the wrapper bypassing `work_with` or handing it an authority, the verb calling `work_with`, a new gate before the sweep or after the load, the routing taking every kind but a create, the sweep renamed, the malformed-ID check widened, and a new gate in `prepare_image` before the read and in `worker::work` before `readers::run`;
   - a fresh worktree of the E4c commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for F2e** (decision 32, finding 10), under the same conditions:
+  - green: `s8-scenarios.test.ps1` passes 568 checks and `qualify-disposable-writer.test.ps1` 2171, on both shells. The table suite has 9 checks more than F2d's: two more decision-32 assertions (S8-09's gates and note, and the prerequisites), three more mutation cases, and the four new codes' whole-word checks in `src`;
+  - red first: the final suites, with their assertions made non-fatal, run against F2d `c2070da3`, the same on both shells:
+    - `s8-scenarios.test.ps1` evaluated 564 checks and 10 failed: the pinned table, the NOT PASSED records, the three decision-32 assertions, three mutation cases that F2d refuses with decision 26's message, and two that it admits (the reseed with its old prerequisites, and a row waiting for K1b). The four code checks aren't generated there, because F2d's table doesn't name the new codes;
+    - `qualify-disposable-writer.test.ps1` evaluated 2171 checks and 4 failed: the rd refusals' messages;
+  - mutants: 15, each run on pwsh. All are killed except the comment-only control N00:
+    - 9 edits to `s8-scenarios.ps1`, run one at a time in a scratch worktree, each file restored byte for byte and re-hashed after its run: the rule dropped, the rule for live rows only, decision 26's K1b/K2b condition back, K1b a prerequisite again, S8-09 live again, a gate dropped, two gates swapped, and the note without the boundary or without the no-reader path;
+    - 2 edits to the table above, which the mirror catches: S8-09 live again and a gate dropped;
+    - 3 edits that restore F2d's rd refusal messages, each run in its own scratch worktree against `qualify-disposable-writer.test.ps1`: the app body and the provisioning in `qualify-disposable-writer.ps1`, and the secret values in `s8-secrets.ps1`;
+    - a first run, on a draft that checked rd after the prerequisites, left decision 26's condition alive as an equivalent mutant: with K1b gone from the prerequisites, their check refused first. The rule now runs before the prerequisites, and the case with the old prerequisites kills it;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 - **Findings and rulings.** The coordinator ruled on each E4 finding (2026-12-02), and E4b implements the rulings.
   1. **A true fresh install isn't live-qualified** (E4 ruling 1).
      - w0 and w1 share one authority target, so the run has one tenant, and that tenant is the seeded one.
@@ -489,7 +501,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
      - the reader rows, set_readers and the driver;
      - the NOT PASSED gates.
 
-     The other rows are mine, and the coordinator accepted them as following decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer.
+     The other rows are mine, and the coordinator accepted them as following decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer (since superseded by decision 32, item 10).
+  10. **Readers on seeded tenants are absent in this delivery** (decision 32, coordinator, 2026-12-02, after the pool design report b641e9d6; section 2).
+      - S8-09 is NOT PASSED, with the five gates in the order the decision lists them: `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven`, `create_primitive_unproven` and the binary's `projection_freshness_unproven`. The boundary is CR-HA-R1.
+      - No row uses rd, and `Assert-VLiteS8Scenarios` refuses one that does. K1b was the reader's prerequisite alone, so it is no longer one of the table's prerequisites, and a row that waits for it refuses as unknown.
+      - S8-09-set-readers is unchanged: the `archive_target_unbound` refusal row, after the bootstrap transfer.
+      - Every live transfer row runs the no-reader path. Slice E supplies its closure, an authenticated no-reader closure, not success by omission.
 
 ## 7. Retired configuration records (slice F, D3 ruling 4)
 
@@ -603,4 +620,4 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 - No slice made an Azure call (not even a read), dispatched CI or changed a PRD.
 - No live inventory was taken. The originals and the `ME_` group are decision 20(e)'s, from the coordinator's read-only baseline at 2026-12-02T09:14:46Z, and phase 1 reads them again before its first create. Current quota, permissions and prices are unverified.
-- The scenario driver, the reader app, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8).
+- The scenario driver, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8). The reader app is absent by decision 32.

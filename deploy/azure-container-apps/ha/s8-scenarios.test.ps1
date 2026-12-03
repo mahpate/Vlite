@@ -56,7 +56,7 @@ try {
         "S8-07 offline $offline covered=S7:B06+B08+B09+B10",
         'S8-08 live uses=w0+w1+gw+drv requires=S5 slice E transfer=second faults= codes= covered=',
         "S8-08-residual offline $offline covered=S7:B02+B07",
-        'S8-09 live uses=rd+w0+w1+drv requires=S5 slice E+K1b+K2b transfer=second faults= codes= covered=',
+        'S8-09 not-passed uses= requires= transfer=none faults= codes=reader_enrollment_unproven+pin_scope_unproven+reader_secret_source_unproven+create_primitive_unproven+projection_freshness_unproven covered=',
         'S8-09-set-readers refusal uses=drv requires=S5 slice E+K2b transfer=bootstrap faults= codes=archive_target_unbound covered=',
         "S8-10 offline $offline covered=S7:",
         'S8-11 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
@@ -269,10 +269,16 @@ try {
         Assert ($row[$id].disposition -ceq 'offline' -and $row[$id].coveredBy.suite -ceq 'S7') "$id is not covered by S7"
     }
     Assert (@($row['S8-10'].coveredBy.scenarios).Count -eq 0 -and $row['S8-10'].coveredBy.gap -cmatch 'no response-suppression scenario') 'S8-10 does not record that S7 names no case for it'
-    # Decision 26, the D3 rulings and ruling B: the reader waits for K1b and K2b; set_readers is
-    # driven to its first gate, archive_target_unbound, after the bootstrap transfer; the driver job
-    # is created only; the NOT PASSED gates.
-    Assert ((@($rows | Where-Object { @($_.uses) -ccontains 'rd' } | ForEach-Object { $_.id }) -join ',') -ceq 'S8-09') 'Another row uses the reader app'
+    # Decision 32, the D3 rulings and ruling B: readers on seeded tenants are absent in this delivery,
+    # so no row uses the reader app and S8-09 is NOT PASSED at the gates a production reader stops
+    # at; set_readers is driven to its first gate, archive_target_unbound, after the bootstrap
+    # transfer; the driver job is created only; the NOT PASSED gates.
+    Assert ((@($rows | Where-Object { @($_.uses) -ccontains 'rd' } | ForEach-Object { $_.id }) -join ',') -ceq '') 'A row uses the reader app, which decision 32 makes absent'
+    $reseed = $row['S8-09']
+    Assert ($reseed.disposition -ceq 'not-passed' -and (@($reseed.codes) -join ',') -ceq
+        'reader_enrollment_unproven,pin_scope_unproven,reader_secret_source_unproven,create_primitive_unproven,projection_freshness_unproven' -and
+        $reseed.note -cmatch 'Decision 32' -and $reseed.note -cmatch 'CR-HA-R1' -and $reseed.note -cmatch 'no-reader path') 'S8-09 is not NOT PASSED at decision 32''s reader gates'
+    Assert ((@($script:VLiteS8ScenarioPrerequisites) -join ',') -ceq 'S5 slice E,K2b') 'A row can still wait for K1b, which only the absent reader needed'
     $readers = $row['S8-09-set-readers']
     Assert ($readers.disposition -ceq 'refusal' -and (@($readers.codes) -join ',') -ceq 'archive_target_unbound' -and (@($readers.uses) -join ',') -ceq 'drv' -and
         $readers.transfer -ceq 'bootstrap' -and $readers.note -cmatch 'work --operation' -and
@@ -282,7 +288,8 @@ try {
         (@($row['campaign-driver'].requires) -join ',') -ceq 'S5 slice E' -and @($row['campaign-driver'].faults).Count -eq 0) 'The driver job''s executions do not wait for S5 slice E'
     Assert (@($rows | Where-Object { @($_.uses) -ccontains 'drv' -and @($_.requires) -cnotcontains 'S5 slice E' }).Count -eq 0) 'A row runs the driver before S5 slice E'
     Assert ((@($rows | Where-Object { $_.disposition -ceq 'not-passed' } | ForEach-Object { "$($_.id)=$(@($_.codes) -join '+')" }) -join ',') -ceq
-        'campaign-create-primitive=create_primitive_unproven,campaign-od-006=qualification_missing+quota_unproven+budget_unapproved') 'The NOT PASSED records changed'
+        ('campaign-create-primitive=create_primitive_unproven,campaign-od-006=qualification_missing+quota_unproven+budget_unapproved,' +
+        'S8-09=reader_enrollment_unproven+pin_scope_unproven+reader_secret_source_unproven+create_primitive_unproven+projection_freshness_unproven')) 'The NOT PASSED records changed'
     # Every code the table names is a whole word in the product's source.
     foreach ($code in @($rows | ForEach-Object { @($_.codes) } | Sort-Object -Unique)) {
         $null = & git -C $repoRoot grep --quiet --word-regexp --fixed-strings -e $code -- src
@@ -382,8 +389,13 @@ try {
         @('a second transfer before slice E', { param($r, $b) $b['S8-05'].requires = @() }, 'second time before S5 slice E'),
         @('the driver before slice E', { param($r, $b) $b['S8-03'].requires = @() }, 'driver before S5 slice E'),
         @('a transfer without the driver', { param($r, $b) $b['S8-02'].transfer = 'bootstrap' }, 'transfers without the driver'),
-        @('the reader before K1b', { param($r, $b) $b['S8-09'].requires = @('S5 slice E', 'K2b') }, 'reader app before K1b and K2b'),
-        @('the reader before K2b', { param($r, $b) $b['S8-09'].requires = @('S5 slice E', 'K1b') }, 'reader app before K1b and K2b'),
+        @('a live row on the reader app', { param($r, $b) $b['S8-08'].uses = @('rd', 'w0', 'w1', 'gw', 'drv') }, 'reader app, which is absent by decision 32'),
+        @('a refusal on the reader app', { param($r, $b) $b['S8-09-set-readers'].uses = @('rd', 'drv') }, 'reader app, which is absent by decision 32'),
+        @('the reseed live again', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
+            $s.requires = @('S5 slice E', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
+        @('the reseed with its old prerequisites', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
+            $s.requires = @('S5 slice E', 'K1b', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
+        @('a row waiting for K1b', { param($r, $b) $b['S8-08'].requires = @('S5 slice E', 'K1b') }, 'unknown or repeated prerequisite'),
         @('faults that are not a list', { param($r, $b) $b['S8-05'].faults = $b['S8-05'].faults[0] }, 'faults must be a list'),
         @('an unknown fault', { param($r, $b) $b['S8-05'].faults[0].fault = 'replica-kill' }, 'unknown platform fault'),
         @('a fault in another case', { param($r, $b) $b['S8-05'].faults[0].fault = 'Revision-Restart' }, 'unknown platform fault'),
@@ -402,7 +414,7 @@ try {
         @('a refusal with two codes', { param($r, $b) $b['S8-09-set-readers'].codes = @('archive_target_unbound', 'quota_unproven') }, 'passes only on its exact code'),
         @('a refusal with a fault', { param($r, $b) $b['S8-03-authority-missing'].faults = @((New-VLiteS8Fault 'revision-restart' 'w0')) }, 'passes only on its exact code'),
         @('an offline row with an app', { param($r, $b) $b['S8-06B'].uses = @('w0') }, 'has no live step'),
-        @('an offline row with a prerequisite', { param($r, $b) $b['S8-06B'].requires = @('K1b') }, 'has no live step'),
+        @('an offline row with a prerequisite', { param($r, $b) $b['S8-06B'].requires = @('K2b') }, 'has no live step'),
         @('an offline row with a transfer', { param($r, $b) $b['S8-06B'].transfer = 'bootstrap' }, 'transfers without the driver'),
         @('an offline row with a fault', { param($r, $b) $b['S8-06B'].faults = @((New-VLiteS8Fault 'revision-restart' 'w0')) }, 'faults an app it does not use'),
         @('an offline row with no suite', { param($r, $b) $b['S8-07'].coveredBy = $null }, 'needs the suite'),

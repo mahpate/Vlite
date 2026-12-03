@@ -20,7 +20,9 @@ The rulings are checked from each row's fields, not row by row:
 - every driver (drv) execution waits for S5 slice E (D3 rulings 3 and 4), so a row that uses drv
   requires it; so does a second transfer of the tenant (dd009-s5-prefix.md 23.5(d)), and every
   transfer runs on the driver;
-- the reader app (rd) waits for K1b and K2b (decision 26 addendum 2);
+- no row uses the reader app (rd): readers on seeded tenants are absent in this delivery (decision
+  32; boundary CR-HA-R1), so rd stays refused and uncreated, and S8-09 is NOT PASSED. Every
+  transfer runs the no-reader path, whose closure slice E supplies;
 - a platform fault (decision 20(b)) targets w0, w1 or gw, never the driver job (F6). ARM has no
   replica delete (replicas are get and list only), and the EmptyDir volume lives with its replica,
   so replica deletion and EmptyDir loss are revision restarts; scale 0<->1 is deactivate, then
@@ -37,8 +39,8 @@ $script:VLiteS8ScenarioCases = @('S8-01', 'S8-02', 'S8-03', 'S8-04', 'S8-05', 'S
     'S8-11', 'S8-12', 'S8-13', 'S8-14', 'campaign')
 $script:VLiteS8ScenarioDispositions = @('live', 'refusal', 'offline', 'incomplete', 'not-passed')
 $script:VLiteS8ScenarioRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
-# Prerequisites beyond the go itself.
-$script:VLiteS8ScenarioPrerequisites = @('S5 slice E', 'K1b', 'K2b')
+# Prerequisites beyond the go itself. K1b was the reader's alone (decision 32).
+$script:VLiteS8ScenarioPrerequisites = @('S5 slice E', 'K2b')
 $script:VLiteS8ScenarioTransfers = @('none', 'bootstrap', 'second')
 $script:VLiteS8ScenarioFields = @('id', 'case', 'title', 'disposition', 'uses', 'requires', 'transfer', 'faults', 'codes', 'coveredBy',
     'note')
@@ -83,7 +85,7 @@ function Get-VLiteS8Scenarios {
             'D3 creates the job and cleanup deletes it by exact ID. Every execution (seed-publish, the transfer verbs, authority ' +
             'show, set_readers) waits for S5 slice E (D3 rulings 3 and 4), and the job is never faulted (F6).')),
         (New-VLiteS8Scenario 'campaign-create-primitive' 'campaign' 'The product''s create-only ARM primitive' 'not-passed' -Codes 'create_primitive_unproven' -Note (
-            'The harness creates every app with its own exact-ID PUT (D3; the reader app under option (a)), so no S8 result ' +
+            'The harness creates every app with its own exact-ID PUT (D3), and never the reader app (decision 32), so no S8 result ' +
             'proves the product''s create-only primitive (tenant_provisioning/arm.rs, aca.rs, worker/readers.rs).')),
         (New-VLiteS8Scenario 'campaign-od-006' 'campaign' 'Profile, quota and budget sources (OD-006)' 'not-passed' -Codes @(
             'qualification_missing', 'quota_unproven', 'budget_unapproved') -Note (
@@ -154,17 +156,18 @@ function Get-VLiteS8Scenarios {
         (New-VLiteS8Scenario 'S8-07' 'S8-07' 'Paused writer, open handles and the orphan' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('B06', 'B08', 'B09', 'B10')) -Note (
             'A paused old writer needs barriers (decision 20(b)). Reader enrollment beside a newer Published orphan belongs ' +
-            'to the reader rows (S8-09).')),
+            'to the reader rows (S8-09, NOT PASSED by decision 32).')),
         (New-VLiteS8Scenario 'S8-08' 'S8-08' 'Acknowledgement after the transfer, live part' 'live' -Uses @('w0', 'w1', 'gw', 'drv') `
             -Requires $slice -Transfer 'second' -Note (
             'The production verb: the recheck observes E+1, and new checks refuse acknowledgement (23.5(d)).')),
         (New-VLiteS8Scenario 'S8-08-residual' 'S8-08' 'Acknowledgement residual' 'offline' -CoveredBy (New-VLiteS8Coverage 'S7' @('B02', 'B07')) `
             -Note 'The paused acknowledgement needs barriers, so it runs in S7 (23.5(d)).'),
-        (New-VLiteS8Scenario 'S8-09' 'S8-09' 'Reader new-epoch reseed' 'live' -Uses @('rd', 'w0', 'w1', 'drv') -Requires @($slice, 'K1b', 'K2b') `
-            -Transfer 'second' -Note (
-            'The harness creates rd from the exact generate_dd009 output, hashed in the ledger; an approval outside the ' +
-            'product''s path is recorded as harness-side. Strict enrollment v2 authenticates claim.json and first-head.json ' +
-            'from real Blob (K1). The new-E baseline needs the second transfer.')),
+        (New-VLiteS8Scenario 'S8-09' 'S8-09' 'Reader new-epoch reseed' 'not-passed' -Codes @('reader_enrollment_unproven',
+            'pin_scope_unproven', 'reader_secret_source_unproven', 'create_primitive_unproven', 'projection_freshness_unproven') -Note (
+            'Decision 32: readers on seeded tenants are absent in this delivery, so rd stays refused and uncreated, and there is ' +
+            'no reader-bytes CLI or driver step; the boundary is CR-HA-R1. A binding alone would not help (pool report ' +
+            'b641e9d6): a production reader also stops at these gates, the last the binary''s own. Every live transfer runs ' +
+            'the no-reader path, whose closure slice E supplies: an authenticated no-reader closure, never success by omission.')),
         (New-VLiteS8Scenario 'S8-09-set-readers' 'S8-09' 'The product''s set_readers path, to its first gate' 'refusal' -Uses 'drv' `
             -Requires @($slice, 'K2b') -Transfer 'bootstrap' -Codes 'archive_target_unbound' -Note (
             'Driven only to its first gate (ruling B), after S8-03''s bootstrap transfer, which needs a published control ' +
@@ -234,6 +237,10 @@ function Assert-VLiteS8Scenarios($Rows) {
         }
         if ($row.disposition -isnot [string] -or $row.disposition -cnotin $script:VLiteS8ScenarioDispositions) { throw "$label has an unknown disposition" }
         if (-not (Test-VLiteS8ScenarioNames $row.uses $script:VLiteS8ScenarioRoles)) { throw "$label uses an unknown or repeated app" }
+        # Decision 32, before any prerequisite, so no requirement can admit the absent reader.
+        if ($row.uses -ccontains 'rd') {
+            throw "$label uses the reader app, which is absent by decision 32: readers on seeded tenants (boundary CR-HA-R1)"
+        }
         if (-not (Test-VLiteS8ScenarioNames $row.requires $script:VLiteS8ScenarioPrerequisites)) { throw "$label requires an unknown or repeated prerequisite" }
         if ($row.transfer -isnot [string] -or $row.transfer -cnotin $script:VLiteS8ScenarioTransfers) { throw "$label has an unknown transfer" }
         if ($row.faults -isnot [array]) { throw "$label faults must be a list" }
@@ -255,9 +262,6 @@ function Assert-VLiteS8Scenarios($Rows) {
         if ($row.transfer -ceq 'second' -and $row.requires -cnotcontains 'S5 slice E') { throw "$label transfers the tenant a second time before S5 slice E (23.5(d))" }
         if ($row.uses -ccontains 'drv' -and $row.requires -cnotcontains 'S5 slice E') { throw "$label uses the driver before S5 slice E (D3 rulings 3 and 4)" }
         if ($row.transfer -cne 'none' -and $row.uses -cnotcontains 'drv') { throw "$label transfers without the driver" }
-        if ($row.uses -ccontains 'rd' -and ($row.requires -cnotcontains 'K1b' -or $row.requires -cnotcontains 'K2b')) {
-            throw "$label uses the reader app before K1b and K2b (decision 26)"
-        }
         $live = $row.disposition -cin @('live', 'refusal')
         if ($live) {
             if ($row.uses.Count -eq 0 -or $null -ne $row.coveredBy) { throw "$label runs live on its apps and names no covering suite" }
