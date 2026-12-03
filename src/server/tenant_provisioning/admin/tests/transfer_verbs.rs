@@ -4,6 +4,7 @@
 //! target's coordination store ([`transfer::Authority`]), which is kept
 //! apart from the control store here as in production.
 
+use std::cell::Cell;
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -13,13 +14,17 @@ use crate::server::authority::{
 };
 use crate::server::cloud_backup::{self, Sets};
 use crate::server::control_state::Edit;
+use crate::server::failover::operations::phase_two::lifecycle::suffix::{
+    SuffixPending, SuffixResult, contract, driver,
+};
 use crate::server::failover::{self, Profile};
+use crate::server::reader_apply::closure;
 use crate::server::tenant_provisioning::seed::{
     Encryption, SeedConfig,
     bootstrap::{self, Publish, PublishReceipt},
 };
 use crate::server::tenant_provisioning::{
-    TransferLanded,
+    SuffixOwned, TransferLanded,
     guard::{self, Guards, Refusal, State},
     reader_inputs::{self, ReaderClass},
     suffix_seal::tests as suffix_seal_tests,
@@ -137,6 +142,12 @@ impl Lab {
         Self::new(Some(WriterProfile::DisposableV1))
     }
 
+    /// [`Lab::managed`] whose control state lists the seeded tenant, never
+    /// routed, so its transfer's suffix may publish a route for it (E4).
+    fn listed() -> Self {
+        Self::build(Some(WriterProfile::DisposableV1), true, None, false)
+    }
+
     /// A managed target whose old writer claimed E=1 but never published a
     /// head, for a never-routed tenant: its transfer is headless.
     fn headless() -> Self {
@@ -252,6 +263,28 @@ impl Lab {
             Some(&self.log()),
             operation,
             attempt,
+        )
+    }
+
+    /// [`Self::work`] with the transfer's suffix run by `runner` (slice E),
+    /// where the command line's runs none ([`transfer::Unqualified`], ruling
+    /// D9).
+    fn work_by(
+        &self,
+        operation: &str,
+        attempt: &str,
+        runner: &dyn transfer::SuffixRunner,
+    ) -> Result<Value, ApiError> {
+        work_with(
+            &self.deployments(),
+            Some(&self.log()),
+            &super::super::super::worker::Proofs::default(),
+            &super::super::super::worker::production_arm(None),
+            Some(operation),
+            Some(&authority(&self.target, AUTHORITY)),
+            attempt,
+            runner,
+            NOW,
         )
     }
 
@@ -628,12 +661,14 @@ fn race<T>(
 /// `work` runs steps 1-6 to T and the handoff: E=2 with the head as its
 /// base, no writer and the marker kept; the guard write-enabled for the
 /// successor, while no transfer is admitted. T moved a record with a head,
-/// so the slot stays held for the suffix (decision 23(f)): nothing ends,
-/// and the seal refuses (`operation_not_terminal`). T is journaled once
-/// with its receipt and audited, and the status reads it back with the
-/// text the operator acknowledged. A retry by the same attempt returns the
-/// same receipt, a fresh attempt is refused (`actuator_fence_unproven`),
-/// and T never runs again.
+/// so the slot stays held for the suffix (decision 23(f)), which production
+/// does not run yet (ruling D9): the work refuses (`qualification_missing`)
+/// with nothing claimed, nothing ends, and the seal refuses
+/// (`operation_not_terminal`). T is journaled once with its receipt and
+/// audited with the refusal, and the status reads it back with the text
+/// the operator acknowledged. A retry by the same attempt refuses the same
+/// way and writes nothing, a fresh attempt is refused
+/// (`actuator_fence_unproven`), and T never runs again.
 #[test]
 fn dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch() {
     let lab = Lab::managed();
@@ -718,28 +753,26 @@ fn dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch() {
     assert_eq!(again["operation"]["operation_id"], id.as_str());
     assert_eq!(lab.objects(), objects, "a replay writes nothing");
 
-    let worked = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(worked["outcome"], "transferred", "{worked}");
-    assert_eq!(worked["audit_recorded"], true);
-    let transfer = &worked["transfer"];
+    unqualified(&lab, &id, "worker-1");
+    let status = lab.status(&id);
+    let transfer = &status["transfer"];
+    assert_eq!(transfer["stage"], "landed");
     assert_eq!(transfer["epoch"], 2);
-    assert_eq!(transfer["journal_recorded"], true);
-    assert_eq!(transfer["ended"], false, "a transfer with a head");
     let receipt = transfer["receipt_digest"].as_str().unwrap().to_owned();
     assert!(
         receipt.len() == 64 && receipt.bytes().all(|b| b.is_ascii_hexdigit()),
         "{receipt}"
     );
     assert_eq!(
-        worked["operation"]["phase"], "reserved",
+        status["operation"]["phase"], "reserved",
         "the slot stays held"
     );
     assert!(
-        worked["operation"]["next_step"]
+        status["operation"]["next_step"]
             .as_str()
             .unwrap()
             .ends_with("the transfer stays reserved until its remaining steps complete"),
-        "{worked}"
+        "{status}"
     );
     let landed = lab.record();
     assert_eq!(landed.epoch, 2);
@@ -764,14 +797,7 @@ fn dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch() {
         "{:?}",
         journal.steps
     );
-    let status = lab.status(&id);
-    assert_eq!(status["transfer"]["stage"], "landed");
-    assert_eq!(status["transfer"]["epoch"], 2);
-    assert_eq!(status["transfer"]["receipt_digest"], receipt.as_str());
-    assert_eq!(
-        status["transfer"]["phase_two_operation_id"],
-        transfer["phase_two_operation_id"]
-    );
+    assert!(journal.suffix.is_none(), "no suffix is claimed (ruling D9)");
     assert_eq!(
         status["transfer"]["status"]["text"], report["text"],
         "phase two published the text the operator acknowledged"
@@ -787,14 +813,14 @@ fn dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch() {
         .find(|e| e["event"] == "tenant_deployment_attempt")
         .unwrap();
     assert_eq!(attempt["outcome"], "transferred");
+    assert_eq!(attempt["code"], "qualification_missing");
     assert_eq!(attempt["epoch"], 2);
     assert_eq!(attempt["receipt_digest"], receipt.as_str());
     assert_eq!(attempt["journal_recorded"], true);
     assert_eq!(attempt["ended"], false);
 
     let objects = lab.objects();
-    let retried = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(retried["transfer"]["receipt_digest"], receipt.as_str());
+    unqualified(&lab, &id, "worker-1");
     assert_eq!(lab.objects(), objects, "a retry writes nothing");
     let error = lab.work(&id, "worker-2").unwrap_err();
     assert_eq!(error.code, "actuator_fence_unproven");
@@ -1017,7 +1043,7 @@ fn dd009_after_the_handoff_one_successor_claims_and_the_old_writer_is_fenced() {
     let id = lab.reserved(&request("transfer-1", SEEDED, &report));
     let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
     let old = store.read().unwrap();
-    lab.work(&id, "worker-1").unwrap();
+    unqualified(&lab, &id, "worker-1");
     assert_eq!(lab.guards().check_write_enable(), Ok(()));
     let landed = store.read().unwrap();
     assert_eq!((landed.record.epoch, &landed.record.writer_id), (2, &None));
@@ -1102,8 +1128,13 @@ fn dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer() {
         edit(&lab, &id);
         let before = lab.record();
         match (lab.work(&id, "worker-1"), refused) {
-            (Ok(worked), None) => {
-                assert_eq!(worked["transfer"]["epoch"], 2, "{name}");
+            (Err(error), None) => {
+                assert_eq!(
+                    error.code, "qualification_missing",
+                    "{name}: {}",
+                    error.message
+                );
+                assert_eq!(lab.record().epoch, 2, "{name}: T landed");
                 assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
             }
             (Err(error), Some(code)) => {
@@ -1182,10 +1213,8 @@ fn dd009_a_transfer_competes_for_the_slot_with_a_reader_change_and_a_retirement(
         let before = lab.objects();
         assert_eq!(lab.reserve(&other).unwrap_err().code, "lifecycle_reserved");
         assert_eq!(lab.objects(), before, "{kind:?}: nothing written");
-        assert_eq!(
-            lab.work(&transfer, "worker-1").unwrap()["transfer"]["epoch"],
-            2
-        );
+        unqualified(&lab, &transfer, "worker-1");
+        assert_eq!(lab.status(&transfer)["transfer"]["epoch"], 2);
         assert_eq!(holder(&lab), transfer);
         assert_eq!(lab.snapshot().record_for(SEEDED), Some(&route));
 
@@ -1491,10 +1520,9 @@ fn dd009_work_and_cancel_never_write_the_twin() {
             state.as_object_mut().unwrap().remove("writer_profiles");
         });
         match verb {
-            "work" => lab.work(&id, "worker-1").map(drop),
-            _ => lab.cancel(&id, "cancel-1").map(drop),
+            "work" => unqualified(&lab, &id, "worker-1"),
+            _ => drop(lab.cancel(&id, "cancel-1").unwrap()),
         }
-        .unwrap();
         assert_eq!(lab.snapshot().writer_profile(SEEDED), None, "{verb}");
     }
 }
@@ -1586,7 +1614,15 @@ fn dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_
         .find(|e| e["event"] == "tenant_deployment_attempt" && e["attempt"] == "worker-2")
         .unwrap();
     assert_eq!(attempt["outcome"], "unknown");
-    assert_eq!(owner.unwrap()["outcome"], "transferred");
+    let owner = owner.unwrap_err();
+    assert_eq!(owner.code, "qualification_missing", "{}", owner.message);
+    assert!(
+        owner
+            .message
+            .ends_with("attempt worker-1, outcome transferred"),
+        "{}",
+        owner.message
+    );
     assert_eq!(
         lab.record().epoch,
         2,
@@ -1628,7 +1664,15 @@ fn dd009_a_work_that_lost_the_claim_before_its_phase_two_existed_reports_unknown
             error.message
         );
         go.send(()).unwrap();
-        assert_eq!(owner.join().unwrap().unwrap()["outcome"], "transferred");
+        let owner = owner.join().unwrap().unwrap_err();
+        assert_eq!(owner.code, "qualification_missing", "{}", owner.message);
+        assert!(
+            owner
+                .message
+                .ends_with("attempt worker-1, outcome transferred"),
+            "{}",
+            owner.message
+        );
     });
     assert_eq!(lab.record().epoch, 2);
 }
@@ -1919,7 +1963,7 @@ fn dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable() {
     assert_eq!(lab.guard(), Some((State::Released, id.clone())));
     let report = lab.report(SEEDED).unwrap();
     let next = lab.reserved(&request("transfer-2", SEEDED, &report));
-    lab.work(&next, "worker-2").unwrap();
+    unqualified(&lab, &next, "worker-2");
     assert_eq!(lab.record().epoch, 2);
     assert_eq!(
         lab.work(&id, "worker-1").unwrap_err().code,
@@ -1931,10 +1975,11 @@ fn dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable() {
 /// DD-009 decision 28(e): a routed tenant's transfer keeps its slot even
 /// when headless (its old writer never published a head). Its work runs to
 /// T and the handoff and journals T, but ends nothing: the slot stays held
-/// for the suffix (slice E), nothing is sealed, and the guard stays
+/// for the suffix (slice E), which production does not run yet (ruling D9:
+/// `qualification_missing`), nothing is sealed, and the guard stays
 /// write-enabled for the successor while no transfer is admitted. The
 /// status says the transfer stays reserved. A retry by the same attempt
-/// returns the same receipt and writes nothing, a fresh attempt is refused
+/// refuses the same way and writes nothing, a fresh attempt is refused
 /// (`actuator_fence_unproven`), and the seal refuses
 /// (`operation_not_terminal`) with nothing written.
 #[test]
@@ -1943,23 +1988,19 @@ fn dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix() {
     let report = lab.report(SEEDED).unwrap();
     assert_eq!(report["tenant"], json!({"routed": true, "reserved": false}));
     let id = lab.reserved(&request("transfer-1", SEEDED, &report));
-    let worked = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(worked["outcome"], "transferred", "{worked}");
-    let transfer = &worked["transfer"];
-    assert_eq!(transfer["epoch"], 2);
-    assert_eq!(transfer["journal_recorded"], true);
-    assert_eq!(transfer["ended"], false);
-    let receipt = transfer["receipt_digest"].as_str().unwrap().to_owned();
+    unqualified(&lab, &id, "worker-1");
+    let status = lab.status(&id);
+    assert_eq!(status["transfer"]["epoch"], 2);
     assert_eq!(
-        worked["operation"]["phase"], "reserved",
+        status["operation"]["phase"], "reserved",
         "the slot stays held"
     );
     assert!(
-        worked["operation"]["next_step"]
+        status["operation"]["next_step"]
             .as_str()
             .unwrap()
             .ends_with("the transfer stays reserved until its remaining steps complete"),
-        "{worked}"
+        "{status}"
     );
     assert_eq!(lab.record().epoch, 2);
     assert_eq!(lab.terminal(&id), None);
@@ -1971,9 +2012,7 @@ fn dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix() {
         Some(Slot::Reserved { operation_id, .. }) if operation_id == id
     ));
     let objects = lab.objects();
-    let retried = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(retried["transfer"]["receipt_digest"], receipt.as_str());
-    assert_eq!(retried["transfer"]["ended"], false);
+    unqualified(&lab, &id, "worker-1");
     assert_eq!(lab.objects(), objects, "a retry writes nothing");
     let error = lab.work(&id, "worker-2").unwrap_err();
     assert_eq!(error.code, "actuator_fence_unproven");
@@ -2606,7 +2645,7 @@ async fn dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage() {
                 assert_eq!(work().unwrap_err().code, "lifecycle_guard_unavailable");
             }
             _ => {
-                assert_eq!(work().unwrap()["transfer"]["ended"], false);
+                assert_eq!(work().unwrap_err().code, "qualification_missing");
             }
         }
         let status = run_on(
@@ -2771,10 +2810,8 @@ fn dd009_a_published_seed_is_the_base_of_its_first_transfer() {
     let report = lab.report(SEEDED).unwrap();
     assert_eq!(report["target"]["lineage"], seeded.lineage.as_str());
     let id = lab.reserved(&request("transfer-1", SEEDED, &report));
-    let worked = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(worked["outcome"], "transferred", "{worked}");
-    assert_eq!(worked["transfer"]["epoch"], 2);
-    assert_eq!(worked["transfer"]["ended"], false);
+    unqualified(&lab, &id, "worker-1");
+    assert_eq!(lab.status(&id)["transfer"]["epoch"], 2);
     let landed = lab.record();
     assert_eq!(landed.epoch, 2);
     assert_eq!(
@@ -2864,9 +2901,8 @@ fn dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_
     let report = lab.report(SEEDED).unwrap();
     assert_eq!(report["target"]["lifecycle_generation"], "2");
     let second = lab.reserved(&request("transfer-2", SEEDED, &report));
-    let worked = lab.work(&second, "worker-2").unwrap();
-    assert_eq!(worked["transfer"]["epoch"], 3, "{worked}");
-    assert_eq!(worked["transfer"]["ended"], false);
+    unqualified(&lab, &second, "worker-2");
+    assert_eq!(lab.status(&second)["transfer"]["epoch"], 3);
     let landed = lab.record();
     assert_eq!(landed.epoch, 3);
     assert_eq!(
@@ -2889,7 +2925,11 @@ fn dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_
 /// (no handoff) and the slot stays held. Returns the lab, the operation ID
 /// and its phase-two operation ID.
 fn landed_unsealed() -> (Lab, String, String) {
-    let lab = Lab::managed();
+    landed_unsealed_in(Lab::managed())
+}
+
+/// [`landed_unsealed`] in `lab`.
+fn landed_unsealed_in(lab: Lab) -> (Lab, String, String) {
     let report = lab.report(SEEDED).unwrap();
     let id = lab.reserved(&request("transfer-1", SEEDED, &report));
     let control = lab.control.clone();
@@ -2963,7 +3003,8 @@ fn observed(lab: &Lab) -> crate::server::authority::Observed {
 /// grants nothing: a fresh attempt's work is still refused, with nothing
 /// written. A second settlement writes nothing. The attempt that sent T
 /// then finishes its work (the handoff and T's journal step) with the same
-/// receipt. The sealed record outlives the authority: once the successor
+/// receipt, up to the suffix, which production does not run (ruling D9:
+/// `qualification_missing`). The sealed record outlives the authority: once the successor
 /// has claimed E=2 and published a head, a settlement still mints the same
 /// `TransferLanded`, writing nothing.
 #[test]
@@ -3017,11 +3058,13 @@ fn dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes() {
     assert_eq!(error.code, "actuator_fence_unproven");
     assert_eq!(lab.objects(), objects, "a fresh attempt wrote");
 
-    let worked = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(worked["outcome"], "transferred", "{worked}");
-    assert_eq!(worked["transfer"]["receipt_digest"], minted.receipt());
-    assert_eq!(worked["transfer"]["journal_recorded"], true);
-    assert_eq!(worked["transfer"]["ended"], false);
+    let worked = lab.work(&id, "worker-1").unwrap_err();
+    assert_eq!(worked.code, "qualification_missing", "{}", worked.message);
+    let journal = lab.deployments().ops.journal(&id).unwrap();
+    assert!(
+        transfer::journaled(&lab.intent(&id), &journal, minted.receipt()).unwrap(),
+        "T is recorded with the minted receipt"
+    );
     assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
     let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
     let (successor, claimed) = store.claim(&store.read().unwrap(), 43).unwrap();
@@ -3243,8 +3286,7 @@ fn dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t() {
     let lab = Lab::build(Some(WriterProfile::DisposableV1), true, None, false);
     let report = lab.report(SEEDED).unwrap();
     let id = lab.reserved(&request("e6", SEEDED, &report));
-    let worked = lab.work(&id, "worker-1").unwrap();
-    assert_eq!(worked["transfer"]["ended"], false, "{worked}");
+    unqualified(&lab, &id, "worker-1");
     assert_eq!(lab.status(&id)["operation"]["phase"], "reserved");
     let deployments = lab.deployments();
     let (ops, objects) = (&deployments.ops, &deployments.objects);
@@ -3343,3 +3385,772 @@ fn dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t() {
         "{status}"
     );
 }
+
+/// `work` of the transfer `id` by `attempt` from the command line once T
+/// landed in a transfer with steps after T (it moved a head, or its tenant
+/// is routed): production runs no suffix (ruling D9), so the work refuses
+/// (`qualification_missing`, exit 1) after T, saying T landed and is
+/// recorded, with the outcome `transferred`.
+fn unqualified(lab: &Lab, id: &str, attempt: &str) {
+    let error = lab.work(id, attempt).unwrap_err();
+    assert_eq!(error.code, "qualification_missing", "{}", error.message);
+    assert!(
+        error.message.ends_with(&format!(
+            "; T landed and is recorded, but the transfer did not end; operation {id}, attempt {attempt}, outcome transferred"
+        )),
+        "{}",
+        error.message
+    );
+}
+
+/// The transfer `id` keeps custody after T: the guard write-enabled by it
+/// (the successor may claim), its slot held with no route receipt, and
+/// nothing sealed.
+fn custody(lab: &Lab, id: &str) {
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, id.to_owned())));
+    assert!(
+        matches!(
+            lab.slot(SEEDED),
+            Some(Slot::Reserved { operation_id, receipt: None, .. }) if operation_id == id
+        ),
+        "{:?}",
+        lab.slot(SEEDED)
+    );
+    assert_eq!(lab.terminal(id), None);
+}
+
+/// The transfer `id` ended through its suffix (slice E6): sealed
+/// `Succeeded`, then its guard released and then its slot, and the status
+/// says so.
+fn ended_by_suffix(lab: &Lab, id: &str) {
+    assert!(
+        matches!(lab.terminal(id), Some(TerminalOutcome::Succeeded { .. })),
+        "{:?}",
+        lab.terminal(id)
+    );
+    assert_eq!(lab.guard(), Some((State::Released, id.to_owned())));
+    assert!(
+        matches!(lab.slot(SEEDED), Some(Slot::Released { operation_id, .. }) if operation_id == id),
+        "{:?}",
+        lab.slot(SEEDED)
+    );
+    let status = lab.status(id);
+    assert_eq!(status["operation"]["phase"], "succeeded", "{status}");
+    assert!(
+        status["operation"]["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("none: the transfer ended"),
+        "{status}"
+    );
+}
+
+/// The newest `tenant_deployment_attempt` in the audit log.
+fn last_attempt(lab: &Lab) -> Value {
+    lab.log()
+        .tail(50)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e["event"] == "tenant_deployment_attempt")
+        .unwrap()
+}
+
+/// The transfer `id`'s operation journal.
+fn journal_of(lab: &Lab, id: &str) -> Journal {
+    lab.deployments().ops.journal(id).unwrap()
+}
+
+/// A suffix runner for `work` in place of E5's driver over its ports (the
+/// command line's runs none, ruling D9). It counts its runs.
+struct Runner<'a> {
+    lab: &'a Lab,
+    suffix: Suffix,
+    runs: Cell<usize>,
+}
+
+/// What a [`Runner`]'s suffix does.
+#[derive(Clone, Copy)]
+enum Suffix {
+    /// What E5's driver does with every port's evidence at hand: hands over
+    /// the guard (idempotent), publishes the successor's route at T's epoch
+    /// (E4) and resolves the completion over the route's receipt.
+    Completes,
+    /// Pending for this reason, having done nothing.
+    Pending(&'static str),
+    /// Refuses with this code, having done nothing.
+    Refuses(&'static str),
+}
+
+impl<'a> Runner<'a> {
+    fn new(lab: &'a Lab, suffix: Suffix) -> Self {
+        Self {
+            lab,
+            suffix,
+            runs: Cell::new(0),
+        }
+    }
+}
+
+impl transfer::SuffixRunner for Runner<'_> {
+    fn ready(&self) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        ops: &Operations,
+        owned: &SuffixOwned,
+        landed: &TransferLanded,
+    ) -> Result<SuffixResult, ApiError> {
+        self.runs.set(self.runs.get() + 1);
+        match self.suffix {
+            Suffix::Pending(reason) => return Ok(SuffixResult::Pending(SuffixPending { reason })),
+            Suffix::Refuses(code) => return Err(conflict(code, "the suffix refused")),
+            Suffix::Completes => {}
+        }
+        let id = owned.operation_id();
+        self.lab.guards().enable_writes(SEEDED, id)?;
+        let mut route = Route::dedicated_for_test(SEEDED, landed.epoch());
+        route.reader = None;
+        let published = self.lab.deployments().objects.update(NOW, |s| {
+            let expected = match s.lifecycle(SEEDED).map(|entry| &entry.slot) {
+                Some(Slot::Reserved { expected_route, .. }) => expected_route.clone(),
+                _ => None,
+            };
+            s.transfer_route(
+                SEEDED,
+                id,
+                owned.lifecycle_generation(),
+                expected.as_deref(),
+                &route,
+                s.generation() + 1,
+                &"7".repeat(64),
+            )
+        })?;
+        let receipt = match published.lifecycle(SEEDED).map(|entry| &entry.slot) {
+            Some(Slot::Reserved {
+                receipt: Some(receipt),
+                ..
+            }) => receipt.clone(),
+            other => panic!("the route's receipt: {other:?}"),
+        };
+        let intent = self.lab.intent(id);
+        Ok(SuffixResult::Complete(
+            suffix_seal_tests::commit_completion(
+                ops,
+                owned,
+                &suffix_seal_tests::completion(&intent, owned, landed, &receipt),
+            ),
+        ))
+    }
+}
+
+/// E5's driver (`driver::run_suffix`) as `work`'s suffix runner, over ports
+/// whose evidence is all pending.
+struct Driven;
+
+fn waiting<T>() -> Result<T, driver::PortError> {
+    Err(driver::PortError::Pending(contract::PendingReason {
+        category: "Missing".into(),
+        subject: "evidence".into(),
+    }))
+}
+
+impl driver::HandoffPort for Driven {
+    fn hand_over(&self, _: &TransferLanded) -> Result<contract::ReceiptRef, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::StartupPort for Driven {
+    fn claim(&self, _: &TransferLanded) -> Result<contract::StartupBinding, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::AdmissionPort for Driven {
+    fn first_head(
+        &self,
+        _: &TransferLanded,
+        _: &contract::StartupBinding,
+    ) -> Result<contract::StartupBinding, driver::PortError> {
+        waiting()
+    }
+
+    fn admitted(
+        &self,
+        _: &contract::StartupBinding,
+    ) -> Result<contract::ReceiptRef, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::RoutePort for Driven {
+    fn target(
+        &self,
+        _: &TransferLanded,
+        _: &contract::StartupBinding,
+        _: &closure::Route,
+    ) -> Result<driver::RouteTarget, driver::PortError> {
+        waiting()
+    }
+
+    fn publish(&self, _: &driver::RoutePlan) -> Result<contract::RouteBinding, driver::PortError> {
+        waiting()
+    }
+
+    fn read(
+        &self,
+        _: &driver::RoutePlan,
+    ) -> Result<Option<contract::RouteBinding>, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::ClosureReplayPort for Driven {
+    fn binding(
+        &self,
+        _: &contract::SuffixIdentity,
+        _: &contract::StartupBinding,
+    ) -> Result<closure::Binding, driver::PortError> {
+        waiting()
+    }
+
+    fn resume(
+        &self,
+        _: &closure::Binding,
+        _: &closure::Owner,
+    ) -> Result<closure::Resumed, driver::PortError> {
+        waiting()
+    }
+
+    fn begin(
+        &self,
+        _: &closure::Binding,
+        _: &closure::Owner,
+    ) -> Result<closure::ParentHeld, driver::PortError> {
+        waiting()
+    }
+
+    fn supersede(&self, _: closure::ParentHeld) -> Result<closure::ParentHeld, driver::PortError> {
+        waiting()
+    }
+
+    fn finish(
+        &self,
+        _: closure::ParentHeld,
+    ) -> Result<closure::ResolvedClosure, driver::PortError> {
+        waiting()
+    }
+
+    fn reresolve(
+        &self,
+        _: &closure::Binding,
+        _: &closure::Owner,
+        _: &str,
+    ) -> Result<closure::ResolvedClosure, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::ClassificationPort for Driven {
+    fn rounds(
+        &self,
+        _: &contract::SuffixIdentity,
+    ) -> Result<Vec<contract::VolumeRoundRef>, driver::PortError> {
+        waiting()
+    }
+
+    fn assess(
+        &self,
+        _: &contract::SuffixIdentity,
+        _: &contract::VolumeRoundRef,
+        _: &closure::ResolvedClosure,
+    ) -> Result<driver::VolumeOutcome, driver::PortError> {
+        waiting()
+    }
+}
+
+impl driver::SuffixPorts for Driven {
+    type Handoff = Self;
+    type Startup = Self;
+    type Admission = Self;
+    type Route = Self;
+    type Closure = Self;
+    type Classification = Self;
+
+    fn handoff(&self) -> &Self {
+        self
+    }
+
+    fn startup(&self) -> &Self {
+        self
+    }
+
+    fn admission(&self) -> &Self {
+        self
+    }
+
+    fn route(&self) -> &Self {
+        self
+    }
+
+    fn closure(&self) -> &Self {
+        self
+    }
+
+    fn classification(&self) -> &Self {
+        self
+    }
+}
+
+impl transfer::SuffixRunner for Driven {
+    fn ready(&self) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        ops: &Operations,
+        owned: &SuffixOwned,
+        landed: &TransferLanded,
+    ) -> Result<SuffixResult, ApiError> {
+        let context = driver::IdentityContext {
+            reservation_id: landed.phase_two_id().into(),
+            reservation_generation: 1,
+            context_digest: "d".repeat(64),
+            measurement_profile: "measurement-v1".into(),
+        };
+        driver::run_suffix(ops, owned, landed, &context, self)
+    }
+}
+
+/// DD-009 slice E, `work` wired to the suffix (ruling D9): production runs
+/// no suffix yet. The work of a transfer whose T moved a head runs to T,
+/// the handoff and T's journal step as before, then refuses
+/// (`qualification_missing`, exit 1) before the suffix claims anything: T
+/// stays landed and recorded, the guard write-enabled for the successor,
+/// the slot held and nothing sealed, and the operation journal holds no
+/// suffix. The audit event records the refusal with T. A retry by the same
+/// attempt refuses the same way and writes nothing. Production never
+/// resumes: a fresh attempt is refused (`actuator_fence_unproven`) with
+/// nothing written, and so is one over a T whose attempt never sealed it
+/// (nothing is settled).
+#[test]
+fn dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing() {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    unqualified(&lab, &id, "worker-1");
+    assert_eq!(lab.record().epoch, 2, "T landed");
+    let journal = journal_of(&lab, &id);
+    assert!(journal.suffix.is_none(), "the suffix claimed nothing");
+    assert_eq!(journal.attempt.as_deref(), Some("worker-1"));
+    let receipt = lab.status(&id)["transfer"]["receipt_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(transfer::journaled(&lab.intent(&id), &journal, &receipt).unwrap());
+    custody(&lab, &id);
+    let attempt = last_attempt(&lab);
+    assert_eq!(
+        (
+            &attempt["outcome"],
+            &attempt["code"],
+            &attempt["journal_recorded"],
+            &attempt["ended"]
+        ),
+        (
+            &json!("transferred"),
+            &json!("qualification_missing"),
+            &json!(true),
+            &json!(false)
+        ),
+        "{attempt}"
+    );
+    let objects = lab.objects();
+    unqualified(&lab, &id, "worker-1");
+    assert_eq!(lab.objects(), objects, "a retry writes nothing");
+    let error = lab.work(&id, "worker-2").unwrap_err();
+    assert_eq!(error.code, "actuator_fence_unproven", "{}", error.message);
+    assert_eq!(lab.objects(), objects, "production never resumes");
+
+    let (lab, id, _) = landed_unsealed();
+    let objects = lab.objects();
+    let error = lab.work(&id, "worker-2").unwrap_err();
+    assert_eq!(error.code, "actuator_fence_unproven", "{}", error.message);
+    assert_eq!(lab.objects(), objects, "production settles nothing");
+}
+
+/// DD-009 slice E, `work` wired to the suffix: where a suffix may run, the
+/// work of a transfer whose T moved a head runs to T, the handoff and T's
+/// journal step, then claims the suffix from the fence it read
+/// (`claim_suffix`), runs it and, once it completes, ends the transfer in
+/// the same invocation (`end_suffix`): sealed `Succeeded` with the slot's
+/// final route receipt, then the guard released and then the slot. The
+/// output and the audit event say T landed, was recorded and the transfer
+/// ended. Later work by any attempt, from the command line too, finds it
+/// ended: it writes nothing and runs no suffix.
+#[test]
+fn dd009_e5w_a_completed_suffix_ends_the_transfer_in_the_same_work() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-1", &runner).unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    let transfer = &worked["transfer"];
+    assert_eq!(
+        (
+            &transfer["epoch"],
+            &transfer["journal_recorded"],
+            &transfer["ended"],
+            &transfer["suffix_pending"]
+        ),
+        (&json!(2), &json!(true), &json!(true), &Value::Null),
+        "{worked}"
+    );
+    assert_eq!(runner.runs.get(), 1);
+    assert_eq!(lab.record().epoch, 2);
+    ended_by_suffix(&lab, &id);
+    let journal = journal_of(&lab, &id);
+    assert_eq!(journal.attempt.as_deref(), Some("worker-1"));
+    assert!(journal.suffix.is_some(), "the suffix claimed the operation");
+    let attempt = last_attempt(&lab);
+    assert_eq!(
+        (&attempt["outcome"], &attempt["ended"], attempt.get("code")),
+        (&json!("transferred"), &json!(true), None),
+        "{attempt}"
+    );
+    let objects = lab.objects();
+    let again = lab.work_by(&id, "worker-2", &runner).unwrap();
+    assert_eq!(again["transfer"]["ended"], true, "{again}");
+    let again = lab.work(&id, "worker-3").unwrap();
+    assert_eq!(again["transfer"]["ended"], true, "{again}");
+    assert_eq!(lab.objects(), objects, "an ended transfer: nothing written");
+    assert_eq!(runner.runs.get(), 1, "the suffix never runs again");
+}
+
+/// DD-009 slice E, `work` wired to the suffix (ruling D1 C): a suffix that
+/// stays pending keeps custody. The work exits 0 with T landed and
+/// recorded and the transfer not ended, naming why the suffix is pending,
+/// and audits that; the suffix holds the operation, and the guard, the slot
+/// and the reservation stay held with nothing sealed. Any attempt then
+/// resumes it with no proof, no step 1-6 and no T: each run claims the
+/// suffix again (the operation journal moves to it) and the authority and
+/// the phase two stay unchanged. Once the suffix completes, the transfer
+/// ends.
+#[test]
+fn dd009_e5w_a_pending_suffix_keeps_custody_and_any_attempt_resumes_it() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let pending = Runner::new(&lab, Suffix::Pending("evidence-1"));
+    let worked = lab.work_by(&id, "worker-1", &pending).unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    assert_eq!(
+        (
+            &worked["transfer"]["journal_recorded"],
+            &worked["transfer"]["ended"],
+            &worked["transfer"]["suffix_pending"]
+        ),
+        (&json!(true), &json!(false), &json!("evidence-1")),
+        "{worked}"
+    );
+    let attempt = last_attempt(&lab);
+    assert_eq!(
+        (&attempt["ended"], &attempt["suffix_pending"]),
+        (&json!(false), &json!("evidence-1")),
+        "{attempt}"
+    );
+    custody(&lab, &id);
+    assert!(journal_of(&lab, &id).suffix.is_some());
+    let record = lab.record();
+    let phase_two = phase_two_object(
+        lab.status(&id)["transfer"]["phase_two_operation_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let sealed = lab.control.raw(&phase_two).unwrap();
+    for attempt in ["worker-2", "worker-2", "worker-3"] {
+        let worked = lab.work_by(&id, attempt, &pending).unwrap();
+        assert_eq!(
+            (
+                &worked["transfer"]["ended"],
+                &worked["transfer"]["suffix_pending"]
+            ),
+            (&json!(false), &json!("evidence-1")),
+            "{attempt}: {worked}"
+        );
+        assert_eq!(journal_of(&lab, &id).attempt.as_deref(), Some(attempt));
+        custody(&lab, &id);
+        assert_eq!(lab.record(), record, "{attempt}: no T");
+        assert_eq!(
+            lab.control.raw(&phase_two).unwrap(),
+            sealed,
+            "{attempt}: the phase two is unchanged"
+        );
+    }
+    assert_eq!(pending.runs.get(), 4);
+    let completes = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-4", &completes).unwrap();
+    assert_eq!(worked["transfer"]["ended"], true, "{worked}");
+    assert_eq!(lab.record(), record, "no T");
+    ended_by_suffix(&lab, &id);
+}
+
+/// DD-009 slice E, ruling D1 C: once T landed, the suffix needs no proof
+/// that the attempt that sent it stopped. After the command line's work
+/// refused the suffix (ruling D9) and a fresh attempt was refused
+/// (`actuator_fence_unproven`: steps 1-6 need that proof), a fresh attempt
+/// where the suffix may run resumes it from T's sealed record alone, with
+/// no step 1-6 and no T, and ends the transfer. The failover reservation's
+/// claim, a record from before T, is not read: it is unreadable here. T's
+/// journal step, recorded by the attempt that sent it, stays.
+#[test]
+fn dd009_e5w_a_fresh_attempt_resumes_a_landed_t_without_proof() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    unqualified(&lab, &id, "worker-1");
+    let error = lab.work(&id, "worker-2").unwrap_err();
+    assert_eq!(error.code, "actuator_fence_unproven", "{}", error.message);
+    let record = lab.record();
+    for op in [Op::List, Op::Get] {
+        lab.control
+            .fault(op, "failover-reservations/", Fault::Refuse, 0, usize::MAX);
+    }
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-2", &runner).unwrap();
+    assert_eq!(
+        (
+            &worked["transfer"]["epoch"],
+            &worked["transfer"]["journal_recorded"],
+            &worked["transfer"]["ended"]
+        ),
+        (&json!(2), &json!(true), &json!(true)),
+        "{worked}"
+    );
+    assert_eq!(runner.runs.get(), 1);
+    assert_eq!(lab.record(), record, "no T");
+    let journal = journal_of(&lab, &id);
+    assert_eq!(journal.attempt.as_deref(), Some("worker-2"));
+    let receipt = lab.status(&id)["transfer"]["receipt_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(transfer::journaled(&lab.intent(&id), &journal, &receipt).unwrap());
+    ended_by_suffix(&lab, &id);
+}
+
+/// DD-009 slice E, ruling D1 C with E2: T landed, but the attempt that sent
+/// it ended before sealing it (its phase two `Reconciling`, the guard still
+/// held). A fresh attempt where the suffix may run settles it read-only to
+/// G4's exact `Landed` (`settle_landed`: sealed `TransferPrepared`), claims
+/// and runs the suffix, which hands over the guard, and ends the transfer
+/// with no T. Only the attempt that sent T could record it in the operation
+/// journal, so the output says it is not recorded. A dispatched T that did
+/// not land is not settled: the work refuses (`transfer_indeterminate`,
+/// outcome `unknown`) before any suffix runs, with nothing written.
+#[test]
+fn dd009_e5w_a_resumer_settles_a_dispatched_t_and_runs_the_suffix() {
+    let (lab, id, phase_two) = landed_unsealed_in(Lab::listed());
+    let record = lab.record();
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-2", &runner).unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    assert_eq!(
+        (
+            &worked["transfer"]["epoch"],
+            &worked["transfer"]["journal_recorded"],
+            &worked["transfer"]["ended"]
+        ),
+        (&json!(2), &json!(false), &json!(true)),
+        "{worked}"
+    );
+    assert_eq!(runner.runs.get(), 1);
+    assert_eq!(lab.record(), record, "no T");
+    let sealed: Value =
+        serde_json::from_slice(&lab.control.raw(&phase_two_object(&phase_two)).unwrap()).unwrap();
+    assert_eq!(sealed["status"]["phase"], "transfer_prepared");
+    ended_by_suffix(&lab, &id);
+
+    let (lab, id) = dispatched_unlanded();
+    let objects = lab.objects();
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let error = lab.work_by(&id, "worker-2", &runner).unwrap_err();
+    assert_eq!(error.code, "transfer_indeterminate", "{}", error.message);
+    assert!(
+        error.message.ends_with(&format!(
+            "; operation {id}, attempt worker-2, outcome unknown"
+        )),
+        "{}",
+        error.message
+    );
+    assert_eq!(runner.runs.get(), 0);
+    assert_eq!(lab.objects(), objects, "nothing written");
+}
+
+/// DD-009 slice E, `work` wired to the suffix: a suffix that refuses ends
+/// the work (exit 1) with its code, saying T landed and is recorded but the
+/// transfer did not end, and audits it. Custody stays: the guard, the slot
+/// and the reservation, with nothing sealed. The suffix keeps the
+/// operation, so a later work resumes it and can end the transfer.
+#[test]
+fn dd009_e5w_a_refused_suffix_keeps_custody() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let refuses = Runner::new(&lab, Suffix::Refuses("suffix_refused_for_test"));
+    let error = lab.work_by(&id, "worker-1", &refuses).unwrap_err();
+    assert_eq!(error.code, "suffix_refused_for_test", "{}", error.message);
+    assert!(
+        error.message.ends_with(&format!(
+            "; T landed and is recorded, but the transfer did not end; operation {id}, attempt worker-1, outcome transferred"
+        )),
+        "{}",
+        error.message
+    );
+    assert_eq!(refuses.runs.get(), 1);
+    custody(&lab, &id);
+    assert!(journal_of(&lab, &id).suffix.is_some());
+    let attempt = last_attempt(&lab);
+    assert_eq!(
+        (&attempt["code"], &attempt["ended"]),
+        (&json!("suffix_refused_for_test"), &json!(false)),
+        "{attempt}"
+    );
+    let completes = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-1", &completes).unwrap();
+    assert_eq!(worked["transfer"]["ended"], true, "{worked}");
+    ended_by_suffix(&lab, &id);
+}
+
+/// DD-009 decision 28 with the suffix wired: a headless transfer of a
+/// never-routed tenant ends at T and never runs a suffix, even where one
+/// may run. Its work ends it (`Transferred`). A headless T that landed but
+/// was not recorded is not resumed: a fresh attempt is refused
+/// (`actuator_fence_unproven`) with nothing written, and the attempt that
+/// sent T records it and ends the transfer.
+#[test]
+fn dd009_e5w_a_headless_transfer_of_an_unrouted_tenant_never_runs_a_suffix() {
+    let lab = Lab::headless();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let worked = lab.work_by(&id, "worker-1", &runner).unwrap();
+    assert_eq!(worked["transfer"]["ended"], true, "{worked}");
+    assert!(matches!(
+        lab.terminal(&id),
+        Some(TerminalOutcome::Transferred { .. })
+    ));
+    assert!(journal_of(&lab, &id).suffix.is_none());
+    assert_eq!(runner.runs.get(), 0);
+
+    let lab = Lab::headless();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    on_guard_write(
+        &lab.target,
+        "held",
+        refuse_next_put(&lab.control, journal_object(&id)),
+    );
+    let runner = Runner::new(&lab, Suffix::Completes);
+    let error = lab.work_by(&id, "worker-1", &runner).unwrap_err();
+    assert_eq!(
+        error.code, "operation_store_unavailable",
+        "{}",
+        error.message
+    );
+    let objects = lab.objects();
+    let error = lab.work_by(&id, "worker-2", &runner).unwrap_err();
+    assert_eq!(error.code, "actuator_fence_unproven", "{}", error.message);
+    assert_eq!(lab.objects(), objects, "nothing written");
+    let worked = lab.work_by(&id, "worker-1", &runner).unwrap();
+    assert_eq!(
+        (
+            &worked["transfer"]["journal_recorded"],
+            &worked["transfer"]["ended"]
+        ),
+        (&json!(true), &json!(true)),
+        "{worked}"
+    );
+    assert!(matches!(
+        lab.terminal(&id),
+        Some(TerminalOutcome::Transferred { .. })
+    ));
+    assert!(journal_of(&lab, &id).suffix.is_none());
+    assert_eq!(runner.runs.get(), 0);
+}
+
+/// DD-009 slice E, E5's driver wired to `work`: over ports whose evidence
+/// is pending, the run binds T in the suffix's durable log (`LandedBound`)
+/// and stops at the handoff, pending, and the work says so; custody stays.
+/// Each resume by another attempt claims the suffix again and binds T under
+/// its own fence, so the log grows by one event per claim (bounded:
+/// `suffix_capacity`). No T runs and nothing is sealed.
+#[test]
+fn dd009_e5w_the_driver_keeps_a_pending_suffix_durable() {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let worked = lab.work_by(&id, "worker-1", &Driven).unwrap();
+    assert_eq!(
+        (
+            &worked["transfer"]["ended"],
+            &worked["transfer"]["suffix_pending"]
+        ),
+        (&json!(false), &json!("suffix evidence pending")),
+        "{worked}"
+    );
+    custody(&lab, &id);
+    let events = |lab: &Lab| {
+        lab.deployments()
+            .ops
+            .read_suffix_events(&id)
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|payload| payload.event)
+            .collect::<Vec<_>>()
+    };
+    let logged = events(&lab);
+    let [
+        contract::SuffixEvent::LandedBound {
+            identity: first, ..
+        },
+    ] = logged.as_slice()
+    else {
+        panic!("{logged:?}")
+    };
+    assert_eq!(first.attempt, "worker-1");
+    let record = lab.record();
+    let worked = lab.work_by(&id, "worker-2", &Driven).unwrap();
+    assert_eq!(
+        worked["transfer"]["suffix_pending"], "suffix evidence pending",
+        "{worked}"
+    );
+    let logged = events(&lab);
+    let [
+        contract::SuffixEvent::LandedBound { identity: kept, .. },
+        contract::SuffixEvent::LandedBound {
+            identity: second, ..
+        },
+    ] = logged.as_slice()
+    else {
+        panic!("{logged:?}")
+    };
+    assert_eq!(kept, first);
+    assert_eq!(
+        (second.attempt.as_str(), second.fence),
+        ("worker-2", first.fence + 1)
+    );
+    assert_eq!(lab.record(), record, "no T");
+    custody(&lab, &id);
+}
+
+/// The E6 review's ruling 1: E5's driver composed with K3, E4 and E6
+/// through `work`.
+#[path = "transfer_composition.rs"]
+mod composition;

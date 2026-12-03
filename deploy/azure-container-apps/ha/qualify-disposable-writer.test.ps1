@@ -743,9 +743,8 @@ try {
     $script:DeleteFails = $true
     Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'delete failed'
     Assert ($intent.cleanupState -ceq 'Unknown') 'Failed delete was not retained pending'
-    Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'pending|Unknown|unresolved'
-    # A separate, known-settled fixture operation is used for successful teardown.
-    # No retry of the ambiguous delete above is authorized by a GET alone.
+    Refuses { Remove-VLiteS8Run $plan $ledger $baseline $transport $cleanup $persist } 'delete failed'
+    # A present, still-owned incarnation can be retried; the injected failure still refuses.
     $intent.cleanupState = 'NotStarted'
     $script:DeleteFails = $false
     $script:Remote[$intent.resourceId].id = $originals[0].id
@@ -1311,10 +1310,36 @@ try {
         $material.generation -eq 1 -and $material.runId -ceq $runId -and $material.toolSha256 -ceq $manifest.tools.vliteServer.sha256 -and
         $material.bundleSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle)) -and
         $material.used -is [Collections.Generic.List[string]] -and $material.used.Count -eq 0) 'Keygen material differs from the keygen outputs'
+    # Keygen stderr is secret-bearing and must never cross the error/output boundary.
+    $safetyRed = [Collections.Generic.List[string]]::new()
+    foreach ($liveMode in @('Image', 'Run')) {
+        $refusal = Invoke-VLiteS8Qualification $liveMode $manifest $scratch $local
+        $script:Checks++
+        if (($refusal.reasons -join ';') -notmatch 'exclusive resource group' -or
+            $refusal.status -cne 'S8_REFUSED' -or $refusal.azureCalls -ne 0) {
+            $safetyRed.Add("Exclusive RG attestation $liveMode"); Write-Output "FAIL Exclusive RG attestation $liveMode"
+        }
+    }
+    $secretError = ''; $secretOutput = @()
+    try {
+        $secretOutput = @(Invoke-VLiteS8GatewayKeygen -Plan $d2Plan -ForbiddenRoots @($script:VLiteS8Repo) -PrivateRoot $d3Private -Runner {
+            param($Tool, $Arguments)
+            @{ ExitCode = 37; Stdout = ''; Stderr = 'synthetic-keygen-secret-37' }
+        } *>&1)
+    } catch {
+        $secretError = ($_ | Out-String)
+        Assert ($_.FullyQualifiedErrorId -match '^VLiteS8.GatewayKeygenFailed' -and $_.Exception.Data['ExitCode'] -eq 37) 'Keygen failure lacks bounded structured exit code'
+    }
+    $script:Checks++
+    if ($secretError -notmatch 'exit 37' -or $secretError -match 'synthetic-keygen-secret-37' -or
+        ($secretOutput | Out-String) -match 'synthetic-keygen-secret-37') {
+        $safetyRed.Add('Secret-error qualification'); Write-Output 'FAIL Secret-error qualification'
+    }
+    if ($safetyRed.Count) { throw "S8 safety: $($safetyRed.Count) failing checks: $($safetyRed -join '; ')" }
     # Every keygen failure refuses, removes the directory and retries nothing.
     $pretty = { param($Value) ConvertTo-Json -InputObject $Value }
     foreach ($case in @(
-        @('keygen exit 1', @{ exit = 1 }, 'gateway-keygen failed \(exit 1\): \{"error":"output_exists'),
+        @('keygen exit 1', @{ exit = 1 }, 'gateway-keygen failed \(exit 1\): key generation refused'),
         @('no JSON report', @{ stdout = 'wrote the key' }, 'printed no JSON report'),
         @('report for another kid', @{ report = @{ kid = 'other' } }, 'report does not match its request'),
         @('report for another generation', @{ report = @{ generation = 2 } }, 'report does not match its request'),
@@ -2410,7 +2435,7 @@ try {
         @('an untagged ACR', { param($a) $a.Items[$registryId].doc.tags = @{} }, 'phase 2 needs the run ACR from phase 1'),
         @('another run''s ACR', { param($a) $a.Items[$registryId].doc.tags.vliteMeasurement = 'aaaaaaaaaaaa' }, 'phase 2 needs the run ACR from phase 1'),
         @('an extra resource', { param($a) Add-VLiteS8FakeArmItem $a "$rg/providers/Microsoft.Storage/storageAccounts/stray" 'Microsoft.Storage/storageAccounts' @{ name = 'stray'; location = 'westus2'; tags = @{}; properties = @{} } }, 'differs from the phase-1 baseline'),
-        @('a missing original', { param($a) $null = $a.Items.Remove($e2Original) }, 'differs from the phase-1 baseline'),
+        @('a missing original', { param($a) $null = $a.Items.Remove($e2Original) }, 'differs from the phase-1 baseline|original security configuration projection failed'),
         @('a retagged original', { param($a) $a.Items[$e2Original].doc.tags.owner = 'someone' }, 'differs from the phase-1 baseline'),
         @('a new ME_ group', { param($a) $a.Groups.Add(@{ id = "/subscriptions/$subscription/resourceGroups/ME_extra"; name = 'ME_extra'; location = 'westus2'; tags = @{} }) }, 'differs from the phase-1 baseline'),
         @('a group grant', { param($a) Add-VLiteS8FakeArmItem $a "$rg/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555" 'Microsoft.Authorization/roleAssignments' @{ name = '55555555-5555-4555-8555-555555555555'; tags = @{}; properties = @{ scope = $rg; principalId = '66666666-6666-4666-8666-666666666666'; roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7" } } }, 'differs from the phase-1 baseline'),
@@ -2476,7 +2501,11 @@ try {
         $lines = [Collections.Generic.List[string]]::new()
         foreach ($request in @($Requests)) {
             if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
+            if ($request.purpose -ceq 'until-operation-terminal' -or $request.path -clike '*/providers/Microsoft.Test/operations/*') { continue }
             $line = "$($request.method) $($request.path)"
+            if ($request.path -clike "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?*") {
+                $line = 'GET ' + (Get-VLiteS8PrincipalCommandPath)
+            }
             if ($request.method -ceq 'GET' -and $lines.Count -and $lines[$lines.Count - 1] -ceq $line) { continue }
             $lines.Add($line)
         }
@@ -2515,7 +2544,8 @@ try {
     $e3IdPath = "$($identityId.w0)?api-version=2023-01-31"
     $e3Create = Get-VLiteS8CreateCommands 'run' $e2Plan (Get-VLiteS8OwnedEntry $e2Plan $identityId.w0)
     Assert ((@($e3Create | ForEach-Object { "$($_.step) $($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
-        (@("create-id-w0 GET $e3IdPath absence", "create-id-w0 PUT $e3IdPath create", "create-id-w0 GET $e3IdPath until-present",
+        (@("create-id-w0 GET $e3IdPath absence", "create-id-w0 PUT $e3IdPath create",
+            "create-id-w0 GET /subscriptions/$subscription/<validated-operation-path-and-query> until-operation-terminal", "create-id-w0 GET $e3IdPath until-present",
             "create-id-w0 GET $e3IdPath readback") -join "`n")) 'A planned create is not absence, PUT, reads until settled, readback'
     $e3Inventory = Get-VLiteS8InventoryCommands 'run' 'start'
     $e3Inventory = @($e3Inventory | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" })
@@ -2523,7 +2553,9 @@ try {
         "GET $rg/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01 list", "GET $environmentId/httpRouteConfigs?api-version=2026-07-01 list",
         "GET $environmentId/storages?api-version=2024-03-01 list", "GET $environmentId/daprComponents?api-version=2024-03-01 list",
         "GET $($originals[1].id)?api-version=2024-03-01 projection", "GET $($originals[2].id)?api-version=2024-03-01 projection",
-        "GET $($originals[0].id)?api-version=2024-03-01 projection") -join "`n")) "The planned inventory differs:`n$($e3Inventory -join "`n")"
+        "GET $($originals[0].id)?api-version=2024-03-01 projection",
+        "GET $($originals[3].id)?api-version=2024-05-01 projection", "GET $($originals[4].id)?api-version=2024-05-01 projection",
+        "GET $($originals[5].id)?api-version=2024-05-01 projection", "GET $($originals[6].id)?api-version=2023-09-01 projection") -join "`n")) "The planned inventory differs:`n$($e3Inventory -join "`n")"
     # Phase 2 from the receipt: Plan lists it before anything runs, then it runs and is cleaned up.
     $e3Manifest = Copy-Doc $manifest
     $e3Manifest.image.receipt = @{ path = 'e3-receipt.json'; sha256 = $e3One.receiptSha256 }
@@ -2568,7 +2600,9 @@ try {
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
     $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
     Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
-        (@("GET $e3GrantPath readback", "DELETE $e3GrantPath delete", "GET $e3GrantPath until-absent", "GET $e3GrantPath absence") -join "`n")) 'A planned delete is not readback, DELETE, reads until gone, absence'
+        (@("GET $e3GrantPath readback", "DELETE $e3GrantPath delete",
+            "GET /subscriptions/$subscription/<validated-operation-path-and-query> until-operation-terminal",
+            "GET $e3GrantPath until-absent", "GET $e3GrantPath absence") -join "`n")) 'A planned delete is not readback, DELETE, operation polls, reads until gone, absence'
     # Each planned body is the ledger's: hash and operation, a grant's principal from its identity's
     # readback, an app's secret names (the values exist only in its PUT).
     foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {

@@ -44,7 +44,7 @@ use crate::server::{
         operations::phase_two::lifecycle::{
             self, ControlSlots, Stage, TransferRun, Transferred,
             resume::{self, Settle},
-            suffix::ResolvedSuffixCompletion,
+            suffix::{ResolvedSuffixCompletion, SuffixResult},
         },
     },
 };
@@ -700,6 +700,146 @@ pub(super) fn finish_suffix(
         .guards()
         .release(&intent.tenant_id, &intent.operation_id)?;
     ops.release_suffix(objects, intent, now)
+}
+
+/// DD-009 slice E: what runs a transfer's suffix (steps 7-10) for `work`
+/// once T landed: E5's driver over its ports. Production has none yet
+/// ([`Unqualified`], ruling D9).
+pub(super) trait SuffixRunner {
+    /// Refuses when no suffix may run here, before anything is claimed.
+    fn ready(&self) -> Result<(), ApiError>;
+    /// Runs the suffix `owned`, claimed over `landed`, to where it stands:
+    /// `Pending` keeps custody, and only `Complete` ends the transfer.
+    fn run(
+        &self,
+        ops: &Operations,
+        owned: &suffix_journal::SuffixOwned,
+        landed: &TransferLanded,
+    ) -> Result<SuffixResult, ApiError>;
+}
+
+/// Production (ruling D9): no suffix runs until S2 slice C, S3 B2, the
+/// trusted CR-S4-1 producer, measured capacity and S7 process evidence
+/// exist. It refuses (`qualification_missing`) before anything is claimed,
+/// so a transfer with steps after T keeps its slot, its reservation and the
+/// guard (custody).
+pub(super) struct Unqualified;
+
+impl SuffixRunner for Unqualified {
+    fn ready(&self) -> Result<(), ApiError> {
+        Err(unqualified())
+    }
+
+    fn run(
+        &self,
+        _: &Operations,
+        _: &suffix_journal::SuffixOwned,
+        _: &TransferLanded,
+    ) -> Result<SuffixResult, ApiError> {
+        Err(unqualified())
+    }
+}
+
+fn unqualified() -> ApiError {
+    conflict(
+        "qualification_missing",
+        "the steps after T have no accepted qualification evidence yet (DD-009 ruling D9), so they do not run: the slot, the reservation and the guard stay held",
+    )
+}
+
+/// Where the suffix of a transfer stands after one `work` ran it
+/// ([`suffix`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SuffixRun {
+    /// It completed and the transfer ended ([`end_suffix`]).
+    Ended,
+    /// It is pending for this reason, and custody stays.
+    Pending(&'static str),
+}
+
+/// DD-009 decision 28: whether the transfer `intent`, whose T `landed`,
+/// ends at T with no suffix: T moved a record with no head and the tenant
+/// was never routed. `claim_suffix` refuses such a transfer
+/// (`suffix_headless`).
+fn ends_at_t(
+    objects: &Objects,
+    intent: &Intent,
+    landed: &TransferLanded,
+) -> Result<bool, ApiError> {
+    if !landed.headless() {
+        return Ok(false);
+    }
+    let (snapshot, _) = objects.read()?;
+    Ok(snapshot.record_for(&intent.tenant_id).is_none())
+}
+
+/// DD-009 slice E (ruling D1 C): T of the transfer `intent` when `work`
+/// resumes its suffix with no step 1-6 and no T, by any attempt and with no
+/// proof that the attempt that sent T stopped. That needs a `runner` that
+/// may run a suffix, and T landed: sealed and read back (the [`landed`]
+/// read), or dispatched and settled to G4's exact `Landed`
+/// ([`settle_landed`], whose refusals pass through), in a transfer that
+/// does not end at T ([`ends_at_t`]). `None` before T, for a headless
+/// transfer of an unrouted tenant (decision 28 ends it), and always where
+/// no suffix runs (production, ruling D9), so `work` runs the lifecycle
+/// entry point ([`work`]) as before.
+pub(super) fn resumable(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    runner: &dyn SuffixRunner,
+) -> Result<Option<TransferLanded>, ApiError> {
+    if runner.ready().is_err() {
+        return Ok(None);
+    }
+    let found = match stage(ops, intent)? {
+        Stage::Dispatched => settle_landed(ops, objects, authority, intent)?,
+        stage => minted(intent, stage)?,
+    };
+    match found {
+        Some(found) if !ends_at_t(objects, intent, &found)? => Ok(Some(found)),
+        _ => Ok(None),
+    }
+}
+
+/// DD-009 slice E: the suffix (steps 7-10) of the transfer `intent` after
+/// T, which `work` runs as actuator `attempt`, in this order: T read again
+/// (the [`landed`] read: the suffix binds to its sealed bytes); `None`,
+/// with nothing claimed, for a transfer that ends at T ([`ends_at_t`],
+/// decision 28); `runner`'s readiness, which production refuses
+/// (`qualification_missing`, ruling D9) before anything is claimed; the
+/// suffix claim by any attempt from the predecessor fence read now
+/// (`Operations::claim_suffix`, ruling D1 C); the run; then, once it
+/// completes, the end ([`end_suffix`]: sealed `Succeeded`, then the guard
+/// and then the slot released). A pending or refused suffix keeps custody:
+/// the slot, the reservation and the guard. `authority` must be the
+/// target's.
+pub(super) fn suffix(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    attempt: &str,
+    runner: &dyn SuffixRunner,
+    now: u64,
+) -> Result<Option<SuffixRun>, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let landed = landed(ops, intent)?.ok_or_else(state_invalid)?;
+    if ends_at_t(objects, intent, &landed)? {
+        return Ok(None);
+    }
+    runner.ready()?;
+    let predecessor = ops.suffix_predecessor(&intent.operation_id)?;
+    let owned = ops.claim_suffix(objects, intent, attempt, &landed, &predecessor)?;
+    match runner.run(ops, &owned, &landed)? {
+        SuffixResult::Pending(pending) => Ok(Some(SuffixRun::Pending(pending.reason))),
+        SuffixResult::Complete(completion) => {
+            end_suffix(ops, objects, authority, intent, &owned, &completion, now)?;
+            Ok(Some(SuffixRun::Ended))
+        }
+    }
 }
 
 /// DD-009 decision 23(a) (review 69104bc4 F2): whether no T of the

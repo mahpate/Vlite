@@ -500,25 +500,30 @@ class Policy(unittest.TestCase):
         targets = re.search(r"\n      HA_AZURITE_TARGETS: (.+)\n", job).group(1).split()
         self.assertEqual(targets, ["cloud_backup_azurite", "gateway_azurite", "reader_apply_azurite",
                                    "writer_authority_azurite", "ha_chaos_azurite", "ha_disposable_writer_azurite",
-                                   "authority_bootstrap_azurite"])
+                                   "ha_disposable_writer_admission", "authority_bootstrap_azurite"])
         steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
-        # The legacy targets keep their ordinary `server` build; only the S7 target and the S7 bootstrap
-        # target (`authority prepare-transfer`, a barrier-only verb) add the test-only feature.
+        # The legacy targets keep their ordinary `server` build; only the S7 target, S3's S7 rows target (which
+        # loads the S7 harness) and the S7 bootstrap target (`authority prepare-transfer`, a barrier-only verb)
+        # add the test-only feature.
         build = steps["name: Build the Azurite test targets"]
-        self.assertIn("              ha_disposable_writer_azurite | authority_bootstrap_azurite) ;;\n"
+        self.assertIn("              ha_disposable_writer_azurite | ha_disposable_writer_admission"
+                      " | authority_bootstrap_azurite) ;;\n"
                       "              *) legacy+=(\"$target\") ;;\n", build)
         self.assertIn('cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"\n', build)
         self.assertIn("cargo test --locked --features server,ha-fault-barriers --no-run \\\n"
-                      "            --test ha_disposable_writer_azurite --test authority_bootstrap_azurite", build)
+                      "            --test ha_disposable_writer_azurite --test ha_disposable_writer_admission"
+                      " --test authority_bootstrap_azurite", build)
         self.assertEqual(build.count("ha-fault-barriers"), 1)
         run = steps["name: Run every Azurite target against Azurite 3.38.0, then fail if any failed"]
         self.assertTrue(run.startswith("name: Run every Azurite target against Azurite 3.38.0, then fail if any "
                                        "failed\n        timeout-minutes: 45\n"), run[:200])
-        self.assertIn('            if [ "$target" = ha_disposable_writer_azurite ]; then\n'
+        self.assertIn('            if [ "$target" = ha_disposable_writer_azurite ]'
+                      ' || [ "$target" = ha_disposable_writer_admission ]; then\n'
                       "              features=server,ha-fault-barriers\n", run)
         self.assertIn('            elif [ "$target" = authority_bootstrap_azurite ]; then\n', run)
         self.assertEqual(run.count("features=server,ha-fault-barriers\n"), 2)
-        # The evidence directory reaches the S7 cargo process alone; inherited VLITE_* settings stay cleared.
+        # The evidence directory reaches the two S7 cargo processes alone, each its own; inherited VLITE_*
+        # settings stay cleared.
         self.assertEqual(run.count("VLITE_HA_S7_EVIDENCE_DIR"), 1)
         self.assertIn('evidence=("VLITE_HA_S7_EVIDENCE_DIR=$logs/$target")\n', run)
         self.assertIn("for name in $(compgen -e | grep -E '^(VLITE_|AZURITE_)' || true); do unset \"$name\"; done",
