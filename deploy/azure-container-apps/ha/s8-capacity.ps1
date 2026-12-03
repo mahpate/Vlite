@@ -263,6 +263,10 @@ function Read-VLiteS8Measurement([string]$Log, [string]$BinarySha256, $Platform)
     try { $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($lines[0]) }
     catch { throw 's8_capacity_refused: measurement UTF8' }
     $measurement | Add-Member -NotePropertyName measurement_sha256 -NotePropertyValue (Get-VLiteS8CapacitySha256 $bytes)
+    if (-not (Get-Variable -Name VLiteS8MeasurementProvenance -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:VLiteS8MeasurementProvenance = [Runtime.CompilerServices.ConditionalWeakTable[object, object]]::new()
+    }
+    $script:VLiteS8MeasurementProvenance.Add($measurement, (ConvertTo-Json -InputObject $measurement -Depth 8 -Compress))
     return $measurement
 }
 
@@ -409,6 +413,14 @@ function ConvertTo-VLiteS8CapacityFile($Record, $Measurement, $Platform, [switch
         }
     }
     Assert-VLiteS8CapacityMeasurement $Measurement $Platform -WithHash
+    if (-not $AllowFixture) {
+        $original = $null
+        $provenance = Get-Variable -Name VLiteS8MeasurementProvenance -Scope Script -ErrorAction SilentlyContinue
+        if ($null -eq $provenance -or -not $provenance.Value.TryGetValue($Measurement, [ref]$original) -or
+            $original -cne (ConvertTo-Json -InputObject $Measurement -Depth 8 -Compress)) {
+            throw 's8_capacity_refused: measurement validation provenance'
+        }
+    }
     $constants = Get-VLiteS8CapacityConstants
     $platformFields = [ordered]@{}
     foreach ($field in $constants.PlatformFields) {

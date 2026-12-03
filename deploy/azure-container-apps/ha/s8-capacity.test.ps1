@@ -103,8 +103,11 @@ function Binding-Id($Binding) {
 }
 function Set-Field($Document, [string]$Path, $Value) {
     $parts = $Path.Split('.')
-    if ($parts.Length -eq 1) { $Document[$Path] = $Value }
-    else { $Document[$parts[0]][$parts[1]] = $Value }
+    $target = $Document
+    if ($parts.Length -gt 1) { $target = $Document.($parts[0]) }
+    $name = $parts[-1]
+    if ($target -is [Collections.IDictionary]) { $target[$name] = $Value }
+    else { $target.$name = $Value }
 }
 function Remove-Field($Document, [string]$Path) {
     $parts = $Path.Split('.')
@@ -414,7 +417,7 @@ foreach ($kind in @('record', 'measurement')) {
         }
     }
 }
-foreach ($profile in @('', ('a' * 129), 'a/b', 'a b', "a`nb", $script:Sentinel + '/', 's7-harness-fixture',
+foreach ($profile in @('', ('a' * 129), 'a/b', 'a b', "a`nb", ($script:Sentinel + '/'), 's7-harness-fixture',
     'S7-HARNESS-FIXTURE-v1', 's7-harness-fixture-custom', 's8-fixture', 'S8-FiXtUrE-production')) {
     Check "record profile grammar/prefix [$profile] (K25)" {
         $doc = Record-Document; $doc.measurement_profile_id = $profile
@@ -731,6 +734,19 @@ foreach ($field in @('schema', 'platform.os', 'platform.architecture', 'platform
         else { Set-Field $measurement $field $script:Sentinel }
         Refuses { ConvertTo-VLiteS8CapacityFile -Record (Read-Record) -Measurement $measurement -Platform (Get-VLiteS8CapacityPlatform 'linux/amd64') }
     }
+}
+foreach ($pair in @(@('platform.filesystem', 'xfs'), @('platform.binary_sha256', ('b' * 64)),
+    @('volume.measured', 'root'), @('volume.total_bytes', [uint64]17179869185),
+    @('volume.total_inodes', [uint64]10001), @('measurement_sha256', ('b' * 64)))) {
+    Check "live encoder rejects valid-looking measurement change [$($pair[0])]" {
+        $measurement = Read-Measurement
+        Set-Field $measurement $pair[0] $pair[1]
+        Refuses { ConvertTo-VLiteS8CapacityFile -Record (Read-Record) -Measurement $measurement -Platform (Get-VLiteS8CapacityPlatform 'linux/amd64') }
+    }
+}
+Check 'live encoder rejects copied measurement despite identical content' {
+    $measurement = ConvertFrom-Json (Json (Read-Measurement))
+    Refuses { ConvertTo-VLiteS8CapacityFile -Record (Read-Record) -Measurement $measurement -Platform (Get-VLiteS8CapacityPlatform 'linux/amd64') }
 }
 foreach ($field in @('measurement_profile_id', 'budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'largest_spool_bytes',
     'restore_envelope.max_database_bytes', 'restore_envelope.max_bundle_bytes', 'restore_envelope.max_replay_segment_bytes',
