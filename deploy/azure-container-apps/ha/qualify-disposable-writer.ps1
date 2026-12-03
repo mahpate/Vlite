@@ -957,7 +957,7 @@ $script:VLiteS8LedgerFields = @('runId', 'planSha256', 'sequence', 'operationId'
     'conditionSha256', 'requestMethod', 'apiVersion', 'requestId', 'startedAtUtc', 'endedAtUtc',
     'expectedAbsentObservationHash', 'desiredBodySha256', 'result', 'etag', 'responseStatus', 'evidencePaths',
     'cleanupState', 'cleanupReceiptHash', 'createdAt', 'ownershipProof', 'operationUrl', 'deleteOperationUrl',
-    'deleteAccepted', 'exclusiveResourceGroup')
+    'deleteAccepted', 'exclusiveResourceGroup', 'operationKind', 'deleteOperationKind')
 # Fields an operation keeps from its first record to its last.
 $script:VLiteS8LedgerIdentity = @('sequence', 'resourceId', 'resourceType', 'parentId', 'exactName', 'tagsExpected',
     'roleDefinitionId', 'scope', 'conditionSha256', 'requestMethod', 'startedAtUtc', 'expectedAbsentObservationHash',
@@ -995,6 +995,14 @@ function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
     if ($null -ne $Record.createdAt) { $null = ConvertTo-VLiteS8OwnershipTime $Record.createdAt }
     foreach ($field in @('operationUrl', 'deleteOperationUrl')) {
         if ($null -ne $Record[$field]) { $null = Get-VLiteS8ArmOperationPath $Record[$field] }
+    }
+    # Owner review S1: each journaled operation URL carries the header it came from, and only then.
+    foreach ($pair in @(@('operationUrl', 'operationKind'), @('deleteOperationUrl', 'deleteOperationKind'))) {
+        $kind = $Record[$pair[1]]
+        if (($null -eq $Record[$pair[0]]) -ne ($null -eq $kind) -or
+            ($null -ne $kind -and ($kind -isnot [string] -or $kind -cnotin @('AzureAsyncOperation', 'Location')))) {
+            throw "$Label $($pair[1]) malformed"
+        }
     }
 }
 
@@ -1185,7 +1193,8 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
         desiredBodySha256 = $DesiredBodySha256; result = 'Planned'; etag = $null
         responseStatus = $null; evidencePaths = @(); cleanupState = 'NotStarted'; cleanupReceiptHash = $null
         createdAt = $null; ownershipProof = $null; operationUrl = $null; deleteOperationUrl = $null
-        deleteAccepted = $false; exclusiveResourceGroup = ($Plan.exclusiveResourceGroup -eq $true) }
+        deleteAccepted = $false; exclusiveResourceGroup = ($Plan.exclusiveResourceGroup -eq $true)
+        operationKind = $null; deleteOperationKind = $null }
     if (-not $isGrant -and $entry.type -cne 'Microsoft.Storage/storageAccounts/blobServices/containers') {
         $intent.tagsExpected = @{ vliteMeasurement = $Plan.runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Plan.expires }
     }
@@ -1203,7 +1212,8 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
         throw 'foreign ledger identity'
     }
     if ($Intent.ownershipProof -ceq 'foreign') { throw 'foreign/conflicting operation is never adopted or deleted' }
-    $readback = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $Intent.resourceId; operationUrl = $Intent.operationUrl }
+    $readback = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $Intent.resourceId
+        operationUrl = $Intent.operationUrl; operationKind = $Intent.operationKind }
     if ($readback.id -cne $Intent.resourceId) { throw 'foreign readback identity' }
     if ($Intent.cleanupState -cin @('Dispatched', 'Unknown') -and -not $ForDeleteReconciliation) {
         throw 'Unknown/pending delete requires settled operation reconciliation'
@@ -1251,6 +1261,9 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
             throw 'foreign/unprovable incarnation: systemData.createdAt missing'
         } else { $next.ownershipProof = 'markers-only' }
         $next.etag = $readback.etag
+        # Owner review S2: the create's operation settled before this readback, so no later
+        # readback polls it again (an expired operation URL would otherwise block cleanup).
+        $next.operationUrl = $null; $next.operationKind = $null
         $next.result = 'Confirmed'
     } elseif ($readback.status -ceq 'Absent' -and $readback.settled -is [bool] -and $readback.settled -and
         $Intent.result -ceq 'Absent') {
@@ -1275,10 +1288,10 @@ function ConvertTo-VLiteS8OwnershipTime($Value) {
 
 function New-VLiteS8AcceptedCallback($Intent, [scriptblock]$Persist, [switch]$Delete) {
     return {
-        param($Url)
+        param($Url, $Kind)
         $next = ConvertFrom-VLiteS8Json ($Intent | ConvertTo-Json -Depth 50)
-        if ($Delete) { $next.deleteOperationUrl = $Url; $next.deleteAccepted = $true }
-        else { $next.operationUrl = $Url }
+        if ($Delete) { $next.deleteOperationUrl = $Url; $next.deleteOperationKind = $Kind; $next.deleteAccepted = $true }
+        else { $next.operationUrl = $Url; $next.operationKind = $Kind }
         $null = & $Persist $next
         foreach ($key in @($next.Keys)) { $Intent[$key] = $next[$key] }
     }.GetNewClosure()
@@ -1417,7 +1430,8 @@ function Import-VLiteS8Registry($Plan, [Collections.Generic.List[object]]$Ledger
         desiredBodySha256 = $import.bodySha256; result = 'Planned'; etag = $null; responseStatus = $null
         evidencePaths = @(); cleanupState = 'NotStarted'; cleanupReceiptHash = $null
         createdAt = $null; ownershipProof = $null; operationUrl = $null; deleteOperationUrl = $null
-        deleteAccepted = $false; exclusiveResourceGroup = ($Plan.exclusiveResourceGroup -eq $true) }
+        deleteAccepted = $false; exclusiveResourceGroup = ($Plan.exclusiveResourceGroup -eq $true)
+        operationKind = $null; deleteOperationKind = $null }
     $null = & $Persist $record
     $Ledger.Add($record)
     $null = Resolve-VLiteS8Operation $Plan $record $Transport $Persist
@@ -1637,10 +1651,15 @@ function Remove-VLiteS8Run($Plan, [Collections.Generic.List[object]]$Ledger, $Ba
             }
         }
         if ($intent.cleanupState -cin @('Dispatched', 'Unknown')) {
+            # Owner review S3: a saved delete operation that ended in a terminal failure does not
+            # refuse here; the exact GET decides. Present and owned (Resolve below) re-dispatches the
+            # conditional DELETE; absent after a failure is ambiguous and refuses.
             $observed = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $intent.resourceId
-                operationUrl = $intent.deleteOperationUrl }
+                operationUrl = $intent.deleteOperationUrl; operationKind = $intent.deleteOperationKind; reconcile = $true }
             if ($observed.id -cne $intent.resourceId) { throw 'foreign cleanup reconciliation identity' }
+            $failed = $observed.operationOutcome -ceq 'Failed'
             if ($observed.status -ceq 'Absent') {
+                if ($failed) { throw 'ARM delete operation Failed and the resource is absent: ambiguous; refusing' }
                 if ($intent.deleteAccepted -ne $true -or $observed.settled -ne $true) {
                     throw 'delete acceptance not durably recorded; bare 404 cannot settle an unknown operation'
                 }
@@ -1653,7 +1672,7 @@ function Remove-VLiteS8Run($Plan, [Collections.Generic.List[object]]$Ledger, $Ba
         if ($intent.result -cne 'Confirmed') { throw 'unresolved cleanup identity' }
         $next = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
         $next.cleanupState = 'Dispatched'
-        $next.deleteAccepted = $false; $next.deleteOperationUrl = $null
+        $next.deleteAccepted = $false; $next.deleteOperationUrl = $null; $next.deleteOperationKind = $null
         $null = & $Persist $next
         foreach ($key in @($next.Keys)) { $intent[$key] = $next[$key] }
         try {
