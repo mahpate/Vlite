@@ -1402,9 +1402,11 @@ bootstraps a seeded install's managed authority, once:
 It takes no writer ID and no lineage: both are outputs. It never binds a
 listener or serves, and it writes no control state, guard, route or
 operation journal. A rerun after the head was published rebuilds a missing
-receipt without claiming. The seed then reaches its first writer through an
-ordinary transfer (above), which moves the authority to the next epoch with
-the seed as its base.
+receipt without claiming, only for the seed's own unextended head. A receipt
+records that publication; it is not permission to publish or serve, and a
+later transfer makes it historical. The seed then reaches its first writer
+through an ordinary transfer (above), which moves the authority to the next
+epoch with the seed as its base.
 
 | Code | HTTP | Meaning | What to do |
 |------|------|---------|------------|
