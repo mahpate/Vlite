@@ -306,18 +306,18 @@ Code: `src/server.rs`, `server/admin.rs`, `writer_authority.rs`, `writer_authori
 
   Reads, refused reservations, background work and legacy writers reach none of them. The async reaches wait on the blocking pool. The coordinator confirmed the split: S2d places all four request sites, including both legs of `after-commit-check-before-local-mutation` and `before-new-write-admission`, and S3 places none of them.
 - **Decisions 22(e) and 22(h).** A disposable writer's first baseline publication runs on a detached post-bind worker, `Service::spawn_initial_archive_base`, spawned once the data listener is bound; a legacy writer still awaits it before serving. S2c2's pre-bind placement of `after-claim-before-first-head` is unchanged. Its new test arms the site before the attempt continues and sees the claim parked, `claim.json` published and no service returned. After the release, the worker's own occurrence passes unarmed.
-- **Decision 3's conditions.** `image::is_full` recognizes a full volume from the io error while it exists: kind `StorageFull`, or a raw code in `FULL_CODES` (`ENOSPC` and `EDQUOT` on Unix, 112 and 39 on Windows). `io_refusal` uses it. `full_volume` matches text, with the same codes, only for the download and replay errors, which cross a string boundary. The test pins each code (`EDQUOT` is 122 on Linux and 69 on macOS), and an unrecognized error still refuses, as `writer_authority_unavailable`.
-- **The `inject-storage-full` seam** (decision 22(b)). The disposable restore registers its attempt nonce and staging directory before its announcement, and closes the registration when the restore ends, which removes an unspent injection. `inject::arm_attempt` arms by nonce. It refuses an unregistered attempt (`storage_full_mismatch`), an ended restore (`storage_full_late`), a phase already armed (`storage_full_conflict`) and occurrence 0 (`storage_full_invalid`). A fired injection is spent and reports its consumption through a callback, outside the seam's locks. The authenticated, one-shot, journaled control command that calls it belongs to the pool-owned `barrier/control*.rs`; its snippet went to the coordinator.
-- **S7 hook items 1, 2 and 4** (`ha-fault-barriers` builds). The binary starts the control channel (`start_ha_control`) right after reading its configuration, before any authority, listener or file, and holds at `go`. The authority monitor parks at its park point before each recheck; a control failure ends the monitor with `ha_control_failed`, which the binary takes as its stop path. The shutdown parks before the drain; a control failure still stops the listeners, and the process exits with the error.
+- **Decision 3's conditions.** `image::is_full` recognizes a full volume from the io error while it exists: kind `StorageFull`, or a raw code in `FULL_CODES` (`ENOSPC` and `EDQUOT` on Unix, 112 and 39 on Windows). `io_refusal` uses it. `full_volume` matches text, with the same codes, only for the download and replay errors, which cross a string boundary. The test pins each code (`EDQUOT` is 122 on Linux and 69 on macOS), and an unrecognized error still refuses, as `writer_authority_unavailable`. Review F5 (`79c63428`) supersedes the text matching: no error text is matched any more.
+- **The `inject-storage-full` seam** (decision 22(b)). The disposable restore registers its attempt nonce and staging directory before its announcement, and closes the registration when the restore ends, which removes an unspent injection. `inject::arm_attempt` arms by nonce. It refuses an unregistered attempt (`storage_full_mismatch`), an ended restore (`storage_full_late`), a phase already armed (`storage_full_conflict`) and occurrence 0 (`storage_full_invalid`). A fired injection is spent and reports its consumption through a callback, outside the seam's locks. The authenticated, one-shot, journaled control command that calls it belongs to the pool-owned `barrier/control*.rs`; its snippet went to the coordinator. Reviews G6 and F4 amend the seam. G6 moves the registration and the announcement before the attempt is allocated. Under F4, a phase that was armed once cannot be armed again, even after its injection fired.
+- **S7 hook items 1, 2 and 4** (`ha-fault-barriers` builds). The binary starts the control channel (`start_ha_control`) right after reading its configuration, before any authority, listener or file, and holds at `go`. The authority monitor parks at its park point before each recheck; a control failure ends the monitor with `ha_control_failed`, which the binary takes as its stop path. The decision 5 ruling amends this: the failed park fences the writer before the monitor ends. The shutdown parks before the drain; a control failure still stops the listeners, and the process exits with the error.
 - **S3's `open_attempt` CR** (decision 24 addendum). `claim_steps` returns the `AttemptIdentity` its fence was built with, and the claim hands it to the service (`Service::with_writer_attempt`). `admin::configured_service` opens a disposable writer's archive runtime through `Runtime::open_attempt` on the attempt's own `backup-state`; legacy writers keep `Runtime::open`. Retained state refuses the start with `writer_archive_state_not_fresh` and is kept. The code is 409 in `refusal_status` and its cross-check test, and has an HA-ACA runbook row.
 
 Agent decisions (S2d), for confirmation:
 
-1. `writer_archive_state_not_fresh` comes after the claim, because the runtime is configured after `with_writer_authority`. As in S2c decision 1, it does not quarantine: the process exits before any listener binds, and the next start refuses `writer_authority_claimed` until failover.
+1. `writer_archive_state_not_fresh` comes after the claim, because the runtime is configured after `with_writer_authority`. As in S2c decision 1, it does not quarantine: the process exits before any listener binds, and the next start refuses `writer_authority_claimed` until failover. Review F1 found that the binary bound its data listener before this configuration. Since `c2462965` a disposable writer is configured before the bind (see "S2d review follow-ups" below).
 2. An attempt registers with the seam once; a second registration is a conflict, even after its restore ended. A failed registration is `internal_error`, which quarantines the attempt like any restore failure.
 3. Request sites use the server's generated request ID, never a client-supplied one; a harness arms the next counter value.
 4. Only an authorized mutation reaches `before-new-write-admission`, and only a successful mutation response reaches `after-final-authority-check-before-ack`.
-5. A failed shutdown park stops the listeners and exits nonzero with the error. A failed monitor park ends the monitor with `ha_control_failed` and leaves the fence state unchanged.
+5. A failed shutdown park stops the listeners and exits nonzero with the error. A failed monitor park ends the monitor with `ha_control_failed` and leaves the fence state unchanged. The coordinator confirmed the shutdown half. The decision 5 ruling (`7c78666b`) supersedes the monitor half: a failed monitor park fences the writer first.
 
 Findings, for the coordinator:
 
@@ -375,7 +375,7 @@ Mutants (Windows `ha-fault-barriers` with the same filters, or Linux where noted
 | J3 | a fired injection stays armed |
 | J4 | an unspent injection outlives its restore |
 | J5 | the restore's end never closes its registration |
-| J6 | the restore registers only after its announcement: **survived**. In-process tests run with no control, so the announcement does not wait at a continue gate. Activating the process-global control in lib tests would gate every concurrent restore. S7 F01, which arms at the continue gate, covers it |
+| J6 | the restore registers only after its announcement: **survived**. In-process tests run with no control, so the announcement does not wait at a continue gate. Activating the process-global control in lib tests would gate every concurrent restore. S7 F01, which arms at the continue gate, covers it. Since review G6, the Unix `flow::gate` tests run the real control in a child process and kill it on Linux (J6L, below) |
 | O1 | a disposable runtime is opened by the legacy `open` |
 | O2 | the claim does not hand its identity to the runtime |
 | O3 | `writer_archive_state_not_fresh` has no status in `refusal_status` |
@@ -385,7 +385,7 @@ Mutants (Windows `ha-fault-barriers` with the same filters, or Linux where noted
 | S1 (Linux) | the binary never starts the control |
 | S2 (Linux) | the shutdown never parks |
 
-The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The follow-up lanes (G1 to G3, R9, O3 and J6) ran on the merged head `7240cc75`'s tree, with the group tests. Totals: 36 distinct single edits (F1 and F1L are one edit on two platforms), of which 34 are killed and two survive (E2 and J6, left to the S7 harness). Each lane first ran an unmutated baseline that passed, and no mutant hung past the harness's bound. On Linux, F3, S1 and S2 ran on the S2d tree before its last two edits: the test-only `Disarming` guard and the final form of the `Meter::admit` hunk. Their mutated lines and killing tests are unchanged at `a1412b91`. E2 and F1L ran on `01930594`.
+The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The follow-up lanes (G1 to G3, R9, O3 and J6) ran on the merged head `7240cc75`'s tree, with the group tests. Totals: 36 distinct single edits (F1 and F1L are one edit on two platforms), of which 34 are killed and two survive (E2 and J6, left to the S7 harness; J6 is killed in-repo since review G6, as J6L). Each lane first ran an unmutated baseline that passed, and no mutant hung past the harness's bound. On Linux, F3, S1 and S2 ran on the S2d tree before its last two edits: the test-only `Disarming` guard and the final form of the `Meter::admit` hunk. Their mutated lines and killing tests are unchanged at `a1412b91`. E2 and F1L ran on `01930594`.
 
 ## Validation (S2d, merged head `7240cc75` with HA `f99c4ad3`)
 
@@ -397,6 +397,173 @@ The main Windows lanes (26 mutants in two lanes) ran on `a1412b91`'s tree. The f
 - `python tests/api_reference.py`: OK, 952 public API items (unchanged; the binary's control hooks and `spawn_initial_archive_base` are `#[doc(hidden)]`).
 - `python tests/graph_build_boundary.py` (in a detached worktree at `7240cc75`): OK, 10 tests. `ha-fault-barriers` stays test-only (D-S8-1).
 - The same checks passed at `01930594`, with HA `2fe62062`: Windows full lib 3209 and Linux 3265, CLI 30 and 6, `graph_build_boundary` 10 in a detached worktree.
+
+## S2d review follow-ups (independent review `4230861c`, gap audit `c4c34fb9`)
+
+The coordinator ordered the work: decision 5, then F1 (a blocker), G6, F4 and F5, then the merges and one validated push. F3 needed only a confirmation from S2. Base: `795e5558` (pushed). Commits:
+- `7c78666b`: decision 5, a failed monitor park fences the writer.
+- `b0cd9fc5`: merge of docs `33c1633f` (decision 22 addendum). Its interface step 11 conflict takes the docs line.
+- `c2462965`: F1, configure then bind.
+- `e338fa7f`: merge of pool D7 `12e367e5`.
+- `79c63428`: G6, F4 and F5.
+- `ab495f1c`: merge of HA `d386fc1b` (batch 20).
+- `c5240716`: the F3 bound test, the interface amendments and the runbook row.
+- `a586f368`: merge of pool `b353d9d7`, which carries D7 plus F3 `22fdc858` and F3b: every control failure path disarms the run's owned barriers. Only the pool-owned `barrier/control*.rs` change.
+- `a9f6b8aa`: merge of HA `b417e420` (batch 21: S3 (e), CI E2, docs). It changes no S2 file.
+- `d8e185c8`: the gate tests' shared control-client module passes Linux clippy (`clippy::duplicate_mod`; see Validation).
+- The next commit: this record.
+
+Code: `src/server.rs`, `server/admin.rs`, `writer_authority.rs`, `writer_authority/disposable.rs` and `disposable/tests.rs`, `writer_authority/image.rs` and `image/tests.rs`, `cloud_backup.rs`, `cloud_backup/archive.rs`, `cloud_backup/inject.rs`, `src/bin/vlite-server.rs` and `tests/ha_control_startup.rs`.
+
+- **Decision 5 ruling (the monitor park).** When the park point fails, `recheck_parked` calls `fence_on_control_failure`. It fences the writer through the detected-loss path: `State::Fenced`, so writes answer 503 `writer_authority_unavailable` and the exit code is 1. Then it logs `ha_control_failed` (task `monitor`, the writer prefix). Only then does the monitor end with the error. Test: `writer_authority::tests::the_monitor_park_point_precedes_each_recheck_and_its_failure_fences_the_writer`.
+- **F1 (blocker): configured before the bind.** `server::configure_then_bind(service, options, bind)` validates the options and configures the service on the blocking pool. That configuration opens a disposable writer's runtime through `Runtime::open_attempt`, once. Only then does it run the injected bind step. A failed bind drops the router and closes the configured service, which stops its archive runtime, before the error returns.
+  - The binary uses it for a disposable writer (`--writer-image-root`): claim, then configuration, then the bind (`bind_data`).
+  - Every other writer and reader keeps its order.
+  - So `writer_archive_state_not_fresh` now refuses with no listener bound, as S2d agent decision 1 and decision 22(c) require.
+  - Tests in `disposable::tests::flow`: `a_refused_disposable_configuration_never_reaches_its_bind`, `a_disposable_start_binds_only_after_its_runtime_is_open` and `a_failed_bind_after_configuration_closes_the_service` (the service's ops are stopped and its database is closed). S7 B04 covers the real binary.
+- **G6: announced before the allocation.** `prepare_image` now runs in this order:
+  1. the capacity plan and admission;
+  2. the nonce and the attempt's paths, derived with no filesystem effect (`image::layout`, `planned_download`);
+  3. the restore's injection registration (the staging path only);
+  4. the announcement and the continue gate;
+  5. `Attempt::allocate`;
+  6. the restore.
+
+  `restore_image` no longer registers or announces. An intent or attempt directory that already exists at its create-new is `writer_image_attempt_exists` (409; new in `refusal_status`, its cross-check, the interface section 10 and the HA-ACA runbook). The start never opens or writes it and keeps its bytes. The registration closes as the start stops.
+
+  Tests (Unix; each re-runs the test binary as a child holding the real control channel, since that channel is process-global):
+  - `flow::gate::an_attempt_occupied_at_the_continue_gate_is_refused_and_kept`: at the gate the parent creates the attempt's directory. After `continue`, the start refuses with the typed code; the occupant's tree is unchanged, the intent is written, there are no store writes, and a later arm is `storage_full_late`.
+  - With `ha-fault-barriers`, `a_download_write_injection_armed_at_the_continue_gate_is_consumed` (F01) and `a_replay_write_injection_armed_at_the_continue_gate_is_consumed` (F02): `inject-storage-full` is sent through the control client at the gate. The journal then holds exactly `storage_full_armed` followed by `storage_full_consumed` (`{phase, occurrence: 1}`, the attempt's site). The real download or replay write consumes the injection.
+  - The two image tests that occupy an attempt (`attempt_registers_its_intent_before_creating_its_directory`, `every_allocation_is_a_new_attempt_and_never_reuses_one`) now expect the typed code.
+- **F4: one-shot phases.** `inject::Registered` records each phase it armed. `arm_attempt` refuses a phase already armed, even after its injection fired (`storage_full_conflict`), until the restore's registration closes. Test: `cloud_backup::inject::tests::an_attempt_injection_is_armed_only_while_its_restore_is_open`, which now re-arms after consumption.
+- **F5: a typed, local full volume.** Error text is never matched. The disposable restore watches its own thread with `image::LocalFull`; the download and the replay run on that thread. Each local write reports its failure while the io error is still typed (`note_local_write`, `note_engine_write`):
+  - the download's outermost writer (`LocalWrites`, outside the injection seam's `DownloadWriter`), the file's creation, its buffer flush and its sync;
+  - the replay's follower open, apply and close;
+  - `restore_base`'s final sync.
+
+  `image::full_volume(&watch, error)` is `writer_image_space_insufficient` only when a full volume was reported.
+  - `only_a_typed_local_full_write_is_space_insufficient` covers each code and the engine's error variants. Negative cases: contextual, quoted and remote texts, `PermissionDenied`, and a report made with no watch open.
+  - `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient`: a store saying `local write failed: No space left on device` refuses `cloud_store_failed` and quarantines under that reason at stage `intent`.
+- **F3: confirmation only.** The fix is the pool's (`22fdc858`, with F3b in `b353d9d7`). S2's path: a failed shutdown park sends the stop and returns the error, after which the drain, the service close and a nonzero exit follow. The bound is the control's deadline (30 s), then the drain and the close: the cloud runtime's shutdown waits at most 10 s. Test: `tests/ha_control_startup.rs` `a_failed_shutdown_park_still_stops_the_server_in_bounded_time` (Unix). It parks the shutdown, signals the server and never releases the park. The server reports `park_point_completed` with `"ok":false` and exits nonzero within 45 s of the signal.
+
+Agent decisions (review follow-ups), for confirmation:
+
+1. G6: no existence check before the intent. If only the directory existed, this start's own intent stays beside it, recording an attempt that never existed; it never claims. S2a's test pins intent-before-directory by occupying the directory, so a pre-check would hide that ordering.
+2. G6's refusal code for S7a is `writer_image_attempt_exists` (409).
+3. F4 records a phase when it is armed, which covers every spent phase. The path-level `inject::arm` and `disarm` that in-process tests use record nothing.
+4. F5's watch is per thread, because the download and the replay run synchronously on the restore's thread. The flush and sync reports have no deterministic fault seam, so no mutant covers them.
+
+Red:
+- Decision 5 (Windows, the new test alone): `0 passed; 1 failed`. The fence stayed `Serving` after the failed park.
+- F1 (Windows, with the binary's order and no close in the helper): `0 passed; 3 failed`.
+- G6, F4 and F5 have their reds replayed as red-state mutants (ids `R-`) in the table below: each restores the pre-fix code against the new tests.
+
+Green, at `a9f6b8aa`:
+- Windows: the full lib below. The `ha-fault-barriers` filters (`server::writer_authority::`, `server::cloud_backup::inject` and `server::archive_barrier`) pass in the mutant lane's baseline: `105 passed; 0 failed`.
+- Linux: the `ha-fault-barriers` filters `110 passed`, with the gate tests; the default filters `106 passed`; `barrier::control_tests` `21 passed` (three runs at `d8e185c8`; one load failure at `a9f6b8aa`, below); and `tests/ha_control_startup.rs` `4 passed`.
+- Since S2d (`7240cc75`: Windows 95, Linux 97 each), the S2 filters grew by:
+  - the review's own tests: decision 5's monitor test and three F1 tests on both platforms, plus the three Unix gate tests;
+  - the pool's control tests from D7 and F3.
+
+Mutants: Windows `ha-fault-barriers` lib filters, or Linux where noted. Killed unless stated.
+
+| ID | Single edit | Killing tests |
+|---|---|---|
+| D5a | a failed monitor park ends the monitor without fencing or journaling | `the_monitor_park_point_precedes_each_recheck_and_its_failure_fences_the_writer` |
+| D5b | the failed park journals but never fences | the same |
+| D5c | the journal line comes before the fence | the same ("fenced before the journal line") |
+| D5d | the failed park fences but never journals `ha_control_failed` | the same |
+| R-F1 (red) | the listener binds before the router is configured | `a_disposable_start_binds_only_after_its_runtime_is_open`, `a_refused_disposable_configuration_never_reaches_its_bind` |
+| F1b | a failed bind returns without closing the configured service | `a_failed_bind_after_configuration_closes_the_service` ("the scheduler still runs") |
+| R-G6a (red) | an existing attempt directory refuses as `writer_authority_unavailable` | `attempt_registers_its_intent_before_creating_its_directory` |
+| R-G6b (red) | an existing intent refuses as `writer_authority_unavailable` | `every_allocation_is_a_new_attempt_and_never_reuses_one` |
+| R-G6c (red, Linux) | the attempt is allocated before its registration and announcement | all three `flow::gate` tests |
+| J6L (Linux) | S2d's J6 on the G6 order: the restore registers only after its announcement | `flow::gate` F01 and F02, which arm at the continue gate |
+| R-F4 (red) | a spent injection's phase can be armed again | `an_attempt_injection_is_armed_only_while_its_restore_is_open` |
+| F4b | the armed phase is never recorded | the same |
+| R-F5 (red, Linux) | `full_volume` matches full-volume text anywhere (pre-F5) | `only_a_typed_local_full_write_is_space_insufficient`, `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient` |
+| F5b (Linux) | the download's local writes report nothing | `flow::gate` F01, `storage_full_on_a_download_or_replay_write_quarantines_at_intent` |
+| F5c (Linux) | the replay's apply writes report nothing | `flow::gate` F02, `storage_full_on_a_download_or_replay_write_quarantines_at_intent`, `an_attempt_injection_lives_exactly_as_long_as_its_restore` |
+| F5d (Linux) | every failed local write counts as a full volume | `only_a_typed_local_full_write_is_space_insufficient` |
+| F5e (Linux) | an engine error's io error is never reported | `only_a_typed_local_full_write_is_space_insufficient`, `flow::gate` F02, `storage_full_on_a_download_or_replay_write_quarantines_at_intent`, `an_attempt_injection_lives_exactly_as_long_as_its_restore` |
+| F5f | the watch opens only after the restore | `storage_full_on_a_download_or_replay_write_quarantines_at_intent`, `an_attempt_injection_lives_exactly_as_long_as_its_restore` |
+| F5g | the reporting writer sits inside the injection seam, not outside it | `storage_full_on_a_download_or_replay_write_quarantines_at_intent` |
+| M5 (Linux, coordinator) | D7's `read_frame` no longer maps `WouldBlock` to the timeout code | `control_tests::incomplete_frame_read_timeout_has_timeout_error_code` (`ERR io "... (os error 11)"`) |
+| F3m (Linux, binary) | a failed shutdown park returns without stopping the listeners | `ha_control_startup::a_failed_shutdown_park_still_stops_the_server_in_bounded_time` ("the server did not exit") |
+
+Totals: 21 single edits, all killed. Six are red states (`R-`) that restore the pre-fix code against the new tests. J6L re-runs S2d's surviving J6 on the G6 order. M5 is the coordinator's D7 replay, and F3m pins S2's side of F3. Not mutation-checked: F5's flush and sync reports (agent decision 4).
+
+- Trees: the Windows lane ran on `a9f6b8aa`'s tree, after its unmutated baseline passed (105 tests); F5f and F5g ran at `d8e185c8`. The Linux mutants ran on `a9f6b8aa`'s tree. The `flow::gate` lane's baseline passed 24 tests (`flow::gate` and `barrier::control_tests`). The lib lane (R-F5 to F5e) used the validation run's `ha-fault-barriers` filters (110 tests on the same tree), and F3m used its `ha_control_startup` run (4 tests). `d8e185c8` adds only a lint attribute to the gate tests' module declaration.
+- An earlier, concurrent pass of these lanes ran out of memory on Windows ("rustc-LLVM ERROR: out of memory": C: was nearly full, so the page file could not grow). Its compile failures were discarded and the specs re-run one build at a time.
+- Pool-owned flakes seen on the way, for the control's owner:
+  - `parking_timeout_fails_closed_and_drop_disarms_owned_barriers` failed once on Linux under load. Its `Config` timeout of 20 ms also bounds the request-frame read, so `go` itself timed out (`ERR timeout "request frame deadline expired"`, control_tests.rs:715). It passed 21/21 in three reruns at `d8e185c8` and in the gate baseline.
+  - `transfer_timeout_disarms_owned_barriers_without_drop` failed once on Windows, in D5c's run (its journal-order assertion at control_tests.rs:572). D5c only reorders S2's monitor fence, which that test never reaches. The test passed in the other Windows runs.
+
+## Validation (S2d review follow-ups, merged head `a9f6b8aa` and the lint fix `d8e185c8`)
+
+- `cargo fmt --all -- --check`: clean (Linux, `d8e185c8`).
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`:
+  - At `a9f6b8aa`, Linux refused `clippy::duplicate_mod`: the gate tests and `barrier::control_tests` each load `tests/support/ha_control/mod.rs` as a private module.
+  - `d8e185c8` allows the lint on the gate tests' declaration only.
+  - Linux stable 1.99.1 and 1.100.1 are then clean. CI's lint job runs on Ubuntu. Windows never compiles the Unix-only gate module, so its clippy cannot see this lint.
+- `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV, Linux): clean at `a9f6b8aa`.
+- `cargo test --locked --features server --lib --no-fail-fast` at `a9f6b8aa`: Windows 3273 passed, 0 failed, 10 ignored; Linux 3335 passed, 0 failed, 10 ignored.
+- The S2 filters: Windows `ha-fault-barriers` 105; Linux `ha-fault-barriers` 110 and default 106.
+- `barrier::control_tests` on Linux, the coordinator's command (`--features "server ha-fault-barriers" --lib -- writer_authority::barrier::control_tests`): 21 passed three times at `d8e185c8`. The single load failure at `a9f6b8aa` is recorded above. `flow::gate`: 3 passed.
+- `tests/ha_control_startup.rs` (Linux): 4 passed, including the F3 bound test (30.2 s for the file).
+- `tests/server_cli.rs` 30 passed and `tests/server_writer_authority_cli.rs` 6 passed: Windows at `d8e185c8`, Linux at `a9f6b8aa`.
+- `python tests/api_reference.py`: OK, 952 public API items. Unchanged: `configure_then_bind` is a free function under `src/server`, which the inventory excludes.
+- `python tests/graph_build_boundary.py` (in a detached worktree at `d8e185c8`): OK, 10 tests.
+
+## Slice C split (coordinator, 2026-12-02)
+
+Slice C (decision 24(d) and (e): the capacity file and the reservation ledger) is split so that the pool builds C1 while S2 delivers C2. The C1 boundary below is the one S2 proposed; the coordinator approved it and the five agent decisions at the end. C1 is pool plan `a91693f1`, on HA `b417e420`.
+
+- **C1 (pool; new files only).** Module `crate::server::writer_authority::image::capacity`, in `image/capacity.rs` and `image/capacity/tests.rs`. The only edit to an existing file is the `pub(in crate::server) mod capacity;` line in `image.rs`. It adds no dependency, no flag and no startup wiring.
+  - `CapacityFile::{load, parse}` parses the strict, bounded `--writer-image-capacity-file` (`vlite.writer-image-capacity/1`, the wiring plan's section 4.3 shape). Its refusals read `writer_image_capacity_invalid: <reason>`. Three more methods:
+    - `measurement()` returns `MeasurementProfile { measurement_profile_id, capacity_profile_digest: SHA-256 of the file bytes }`.
+    - `check_platform(&Root)` checks the OS, the architecture, the root's filesystem name and the SHA-256 of the running binary.
+    - `restore_peak(&RestorePlan)` checks the plan against the envelope (equality admitted; `Capacity` outside it). It returns the constant measured peak P.
+  - `Volume::open(&Root, &CapacityFile)` opens the ledger in `{root}/capacity-v1/`, which is never removed:
+    - `volume.json` (create-new, never rewritten) holds a random 128-bit volume-lifetime ID with the root's device, inode and filesystem ID, all checked on every open;
+    - `ledger.lock` is the cross-process lock (`std::fs::File::lock`, with a bounded wait);
+    - `ledger.json` holds the revision and the reservations by owner (the attempt nonce) and work (`restore` or a spool name). It is replaced atomically under the lock, then read back.
+    - Only a fresh root initializes. The ID is never derived from the path.
+  - `Volume::work(owner, work)` implements `image_quarantine::CapacityReservation`. Its sample measures U (an lstat walk of the root, counting allocated blocks) and the available bytes and inodes (statvfs). `reserve_atomic` refuses any of these:
+    - a changed revision (sample CAS);
+    - a sample field that has since changed;
+    - a fresh re-measurement that fails decision 24(d)'s arithmetic (equality admitted).
+  - `Volume::release` refuses more than the reservation's outstanding liability, and `Volume::outstanding` reads it.
+  - Every unmeasurable value is `Unknown`. Off Linux, default builds refuse, and `ha-fault-barriers` builds check a degraded identity and measure only by injection (`inject_measurement`, test and fault-barrier builds).
+- **C2 (S2).** The `--writer-image-capacity-file` flag, `SERVER_FLAGS` and help, required for `disposable-v1` and refused for legacy. The approved startup order:
+  1. the precheck: profile, policy budget, no memory bindings, `CapacityFile::load`;
+  2. `validate_root`;
+  3. `check_platform`;
+  4. `Volume::open`;
+  5. the authority read;
+  6. the plan;
+  7. `restore_peak`;
+  8. the nonce and paths;
+  9. the injection registration;
+  10. announce and continue;
+  11. `image_quarantine::reserve(&volume.work(nonce, "restore"), ..)`;
+  12. `Attempt::allocate`;
+  13. `download/`;
+  14. `RestorePermit::new`;
+  15. `Sets::restore_permitted`.
+
+  C2 also covers `AttemptWork` over the ledger, the mandatory-port flip in the same batch as S3's B2, the refusal codes and runbook rows, and the inventory and process bridge. The B2 ↔ C port is S3's (`dd009-s3-admission.md`, "B2 ↔ C port", with S2's amendments A1 to A3 and C1 to C2 taken at `5c8870da`).
+- **Approved agent decisions.**
+  1. `ledger.json`'s atomic replacement is allowed as S2-owned volume capacity metadata (a decision 24(j) clarification), on four conditions:
+     - it is the only replacement under `capacity-v1`;
+     - `volume.json` and `ledger.lock` are never replaced or removed;
+     - a leftover temporary file is never deleted and counts in U;
+     - nothing under `capacity-v1` is ever deleted.
+  2. `check_platform` enforces the binary digest and the filesystem name at startup. S7a's and the CI child's capacity-file generators write the SHA-256 of the exact binary they run.
+  3. Only a fresh root initializes a ledger. A root that holds attempts but no ledger refuses, because its volume lifetime cannot be proven.
+  4. `writer_image_capacity_invalid` (409) is the capacity file's refusal code.
+  5. The C2 startup order above.
+- **Queue.** The coordinator puts `authority seed-publish` (S5's facade, pool `9d105054`) after this push and before C2, as the S7 R02 and S8-03 critical path.
 
 ## D7 control command (owner-applied snippet)
 

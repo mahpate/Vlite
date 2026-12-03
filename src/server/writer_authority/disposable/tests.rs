@@ -26,6 +26,15 @@ use crate::server::{
     logs,
 };
 
+/// The S7 harness's own control client, for the gate tests that drive a
+/// started control channel over the wire. `barrier::control_tests` loads the
+/// same file as its own private module, which is intended: each test module
+/// keeps its copy private.
+#[cfg(all(unix, any(target_os = "linux", feature = "ha-fault-barriers")))]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../tests/support/ha_control/mod.rs"]
+mod client;
+
 const AUTHORITY: &str = "vlite/prod/authority.json";
 const PREFIX: &str = "vlite/prod/";
 /// Decision 26: the claim receipt of the transferred fixtures' epoch 2.
@@ -514,6 +523,7 @@ fn typed_startup_refusals_name_their_code_and_status() {
     let lines = [
         (image::base_missing(), 409),
         (image::root_unverified("unverified"), 409),
+        (image::attempt_exists("directory"), 409),
         (image::check_space(Path::new("."), u64::MAX).unwrap_err(), 507),
         (mismatch("mismatch"), 409),
         (describe(AuthorityError::Lost), 409),
@@ -555,47 +565,69 @@ fn typed_startup_refusals_name_their_code_and_status() {
     }
 }
 
-/// Decision 16a: a full volume reported by the download or the replay is
-/// `writer_image_space_insufficient`; any other error is unchanged.
+/// Decision 16a and review F5: a restore is `writer_image_space_insufficient`
+/// only when one of its own local writes reported a full volume, typed, to
+/// its watch: each platform code and `StorageFull`, also inside an engine
+/// error. Its error text is never read: a store's message that mentions a
+/// full volume, contextual or quoted, is unchanged, and so is a local write
+/// that failed otherwise or a full one reported while nothing watched.
 #[cfg(any(unix, windows))]
 #[test]
-fn a_full_volume_is_space_insufficient() {
+fn only_a_typed_local_full_write_is_space_insufficient() {
     #[cfg(unix)]
     let codes = [libc::ENOSPC, libc::EDQUOT];
     #[cfg(windows)]
     let codes = [112, 39];
+    let full = std::io::Error::from_raw_os_error;
+    let error =
+        "writer_authority_base_mismatch: the archived segments do not extend the baseline: I/O error"
+            .to_owned();
     for code in codes {
-        let error = format!(
-            "cloud_store_failed: the cloud store refused the request (local write failed: {})",
-            std::io::Error::from_raw_os_error(code)
-        );
-        let mapped = image::full_volume(error.clone());
+        let watch = image::LocalFull::watch();
+        image::note_local_write(&full(code));
+        let mapped = image::full_volume(&watch, error.clone());
         refused(&mapped, "writer_image_space_insufficient");
         assert!(mapped.ends_with(&error), "{mapped}");
     }
-    let replay = format!(
-        "writer_authority_base_mismatch: the archived segments do not extend the baseline: {}",
-        crate::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull))
-    );
-    refused(
-        &image::full_volume(replay),
-        "writer_image_space_insufficient",
-    );
-    let denied = format!(
-        "writer_authority_unavailable: cannot install the archived base: {}",
-        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
-    );
-    for other in [
-        "cloud_store_failed: the cloud store refused the request (injected refusal)",
-        denied.as_str(),
+    for engine in [
+        crate::Error::from(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+        crate::Error::CommitIndeterminate(full(codes[0])),
     ] {
-        assert_eq!(image::full_volume(other.to_owned()), other);
+        let watch = image::LocalFull::watch();
+        image::note_engine_write(&engine);
+        refused(
+            &image::full_volume(&watch, error.clone()),
+            "writer_image_space_insufficient",
+        );
     }
-    let full = image::io_refusal(
+    let contextual = format!(
+        "cloud_store_failed: the cloud store refused the request (local write failed: {})",
+        full(codes[0])
+    );
+    let quoted = format!(
+        "writer_authority_base_mismatch: the archived segments do not extend the baseline: \"{}\"",
+        full(codes[1])
+    );
+    let remote = format!(
+        "cloud_store_unavailable: the cloud store did not confirm the request (HTTP 507: {}); retry",
+        std::io::Error::from(std::io::ErrorKind::StorageFull)
+    );
+    let watch = image::LocalFull::watch();
+    for text in [contextual, quoted, remote] {
+        assert_eq!(image::full_volume(&watch, text.clone()), text);
+    }
+    image::note_local_write(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    image::note_engine_write(&crate::Error::Locked);
+    assert_eq!(image::full_volume(&watch, error.clone()), error);
+    drop(watch);
+    image::note_local_write(&full(codes[0]));
+    let watch = image::LocalFull::watch();
+    assert_eq!(image::full_volume(&watch, error.clone()), error);
+    let installed = image::io_refusal(
         "install the restored database",
         std::io::Error::from(std::io::ErrorKind::StorageFull),
     );
-    refused(&full, "writer_image_space_insufficient");
+    refused(&installed, "writer_image_space_insufficient");
 }
 
 /// Decision 3 (S2c ruling): while the io::Error still exists, a full volume
@@ -980,10 +1012,11 @@ mod flow {
         enroll(authority).unwrap();
     }
 
-    /// A data store whose downloads fail as a full local volume does.
-    struct FullVolume(Arc<Memory>);
+    /// A data store whose downloads fail with the text of a full local
+    /// volume, though no local write failed.
+    struct SaysFullVolume(Arc<Memory>);
 
-    impl ObjectStore for FullVolume {
+    impl ObjectStore for SaysFullVolume {
         fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
             self.0.get(name, max)
         }
@@ -1018,31 +1051,26 @@ mod flow {
         }
     }
 
-    /// Decision 16a: a volume that fills during the download is 507 and
-    /// quarantines the attempt; the pin is still released.
+    /// Review F5: a store error that only says a local write failed for a
+    /// full volume, while none of this restore's local writes failed, is no
+    /// full volume. The start refuses with the store's own code and
+    /// quarantines the attempt under it; the pin is still released.
     #[test]
-    fn a_volume_that_fills_during_the_restore_quarantines_the_attempt() {
+    fn a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient() {
         let fixture = Fixture::transferred(DISPOSABLE, false);
         let mut authority = fixture.authority(BUDGET);
         let (meta, _) = fixture.env.sets.coordination();
         authority.sets = Sets::new(
             meta,
-            Arc::new(FullVolume(fixture.env.data.clone())),
+            Arc::new(SaysFullVolume(fixture.env.data.clone())),
             false,
             PREFIX.into(),
         );
         image::queue_nonce([0x81; 16]);
         let error = authority.prepare_image(&fixture.root).unwrap_err();
-        refused(&error, "writer_image_space_insufficient");
-        assert!(
-            error.contains("the volume filled during the restore"),
-            "{error}"
-        );
-        quarantined(
-            &fixture.attempt(&hex(0x81)),
-            "writer_image_space_insufficient",
-            "intent",
-        );
+        refused(&error, "cloud_store_failed");
+        assert!(error.contains("(local write failed: "), "{error}");
+        quarantined(&fixture.attempt(&hex(0x81)), "cloud_store_failed", "intent");
         assert_eq!((fixture.env.pins(), fixture.puts()), (0, 0));
     }
 
@@ -2264,5 +2292,327 @@ mod flow {
             json!(fixture.record().installation_id)
         );
         let _ = service.close().await;
+    }
+
+    /// A claimed disposable writer on `byte`'s attempt, with its database
+    /// and backup-state paths, prepared and enrolled off the runtime.
+    async fn claimed(fixture: &Fixture, byte: u8) -> (Service, PathBuf, PathBuf) {
+        let mut authority = fixture.authority(BUDGET);
+        let root = fixture.root.clone();
+        tokio::task::spawn_blocking(move || {
+            image::queue_nonce([byte; 16]);
+            authority.prepare_image(&root).unwrap();
+            let (database, backup_state) = authority.image_paths().unwrap();
+            (enroll(authority).unwrap(), database, backup_state)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Review F1 (decision 22c): the binary configures a disposable writer's
+    /// router before it binds. A refusal while configuring, here retained
+    /// backup-state, returns without running the bind step, so no listener
+    /// is bound, and the retained bytes are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_disposable_configuration_never_reaches_its_bind() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe8).await;
+        let retained = backup_state.join("staging").join("database.vlite");
+        std::fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        std::fs::write(&retained, b"a retained download").unwrap();
+        let options = archive_options(&fixture, &database, &backup_state);
+        let binds = Arc::new(AtomicUsize::new(0));
+        let counted = binds.clone();
+        let error =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        refused(&error, "writer_archive_state_not_fresh");
+        assert_eq!(
+            binds.load(Ordering::SeqCst),
+            0,
+            "a refused start bound a listener"
+        );
+        assert_eq!(std::fs::read(&retained).unwrap(), b"a retained download");
+        assert_eq!(tree(&backup_state), ["staging", "staging/database.vlite"]);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: on a fresh attempt the bind step runs once, only after the
+    /// configuration opened the attempt's archive runtime (its backup-state
+    /// is then populated), and its value comes back with the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_disposable_start_binds_only_after_its_runtime_is_open() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xe9).await;
+        assert!(!backup_state.exists());
+        let options = archive_options(&fixture, &database, &backup_state);
+        let observed = backup_state.clone();
+        let (router, at_bind) =
+            crate::server::configure_then_bind(service.clone(), options, move || async move {
+                Ok(tree(&observed))
+            })
+            .await
+            .unwrap();
+        for name in ["installation-id", "staging", "state.json"] {
+            assert!(
+                at_bind.iter().any(|path| path == name),
+                "bound before the runtime opened: {at_bind:?}"
+            );
+        }
+        let (status, _, body) = call(&router, "GET", "/v1/admin/cloud-backup", "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["configured"], true, "{body}");
+        drop(router);
+        let _ = service.close().await;
+    }
+
+    /// Review F1: a bind that fails after the router is configured closes
+    /// the configured service before the error returns: its scheduler is
+    /// stopped and its database closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_bind_after_configuration_closes_the_service() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let (service, database, backup_state) = claimed(&fixture, 0xea).await;
+        let options = archive_options(&fixture, &database, &backup_state);
+        let error = crate::server::configure_then_bind(service.clone(), options, || async {
+            Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "the data address is in use",
+            ))
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+        assert!(service.ops.stopped(), "the scheduler still runs");
+        assert!(
+            service.database.read().unwrap().is_none(),
+            "the database is still open"
+        );
+    }
+
+    /// Review G6 and the D7 asks, through the real control channel: a
+    /// startup is announced, with its restore registered for injection,
+    /// before its attempt is allocated. Each test runs again in a child
+    /// process whose control channel starts as the binary starts it (one
+    /// run per process); the parent then checks the child's journal.
+    #[cfg(unix)]
+    mod gate {
+        use std::{os::unix::fs::PermissionsExt, time::Instant};
+
+        use super::super::client::{Client, Site as WireSite};
+        use super::*;
+
+        const TOKEN: &str = "5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0de5ec0";
+        const CHILD: &str = "VLITE_S2D_GATE_CHILD";
+
+        /// In the parent: runs this module's `test` again in a child process
+        /// whose `VLITE_HA_CONTROL` names a 0600 capability file for `run`,
+        /// and returns the child's stderr (its control journal) once that one
+        /// test passed there. `None` in the child.
+        fn in_child(test: &str, run: &str) -> Option<String> {
+            if std::env::var_os(CHILD).is_some() {
+                return None;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("control.json");
+            std::fs::write(&file, format!(r#"{{"run":"{run}","token":"{TOKEN}"}}"#)).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("server::writer_authority::disposable::tests::flow::gate::{test}"),
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("VLITE_HA_CONTROL", &file)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("1 passed"),
+                "the child ran {test}: {stdout}"
+            );
+            Some(stderr)
+        }
+
+        /// In the child: the control channel, started as the binary starts
+        /// it, with its `go` gate opened over the wire.
+        fn started(run: &str) -> Client {
+            let starting = std::thread::spawn(|| {
+                barrier::control::start()
+                    .map(|control| control.is_some())
+                    .map_err(|error| error.to_string())
+            });
+            let deadline = Instant::now() + S2D_WAIT;
+            let control = loop {
+                if let Some(control) = barrier::control::active() {
+                    break control;
+                }
+                assert!(Instant::now() < deadline, "the control did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let client =
+                Client::new(control.address().port(), run.into(), TOKEN.into(), S2D_WAIT).unwrap();
+            client.go().unwrap();
+            assert_eq!(starting.join().unwrap(), Ok(true));
+            client
+        }
+
+        /// `prepare_image` of `fixture` on its own thread, and the site its
+        /// startup announced, as the wire reports it.
+        fn announced(
+            client: &Client,
+            fixture: &Fixture,
+        ) -> (std::thread::JoinHandle<Result<(), String>>, Value, WireSite) {
+            let mut authority = fixture.authority(BUDGET);
+            let root = fixture.root.clone();
+            let startup = std::thread::spawn(move || authority.prepare_image(&root).map(drop));
+            let reply: Value = serde_json::from_str(&client.wait_attempt(10_000).unwrap()).unwrap();
+            let site = WireSite {
+                tenant: reply["tenant"].as_str().unwrap().into(),
+                attempt: reply["attempt"].as_str().unwrap().into(),
+                epoch: reply["epoch"].as_u64().unwrap(),
+                request: None,
+            };
+            (startup, reply, site)
+        }
+
+        /// Review G6 (S7 N01): the startup is announced before its attempt
+        /// is allocated, so a harness at the continue gate can occupy it. An
+        /// occupied attempt refuses with `writer_image_attempt_exists`, keeps
+        /// every byte there, and closes its restore's registration.
+        #[test]
+        fn an_attempt_occupied_at_the_continue_gate_is_refused_and_kept() {
+            const RUN: &str = "s2d-g6-occupied";
+            if let Some(journal) = in_child(
+                "an_attempt_occupied_at_the_continue_gate_is_refused_and_kept",
+                RUN,
+            ) {
+                for event in ["attempt_announced", "continue_gate"] {
+                    assert!(
+                        journal.contains(&format!(r#""event":"{event}""#)),
+                        "{journal}"
+                    );
+                }
+                return;
+            }
+            let client = started(RUN);
+            let fixture = Fixture::transferred(DISPOSABLE, true);
+            let (startup, _, site) = announced(&client, &fixture);
+            let attempt = fixture.attempt(&site.attempt);
+            let intent = fixture
+                .epoch_dir()
+                .join(format!("intents/a-{}.json", site.attempt));
+            assert!(!attempt.exists(), "announced before the allocation");
+            assert!(!intent.exists(), "announced before the intent");
+            std::fs::create_dir_all(&attempt).unwrap();
+            std::fs::write(attempt.join("foreign"), b"occupied").unwrap();
+            client.continue_attempt(&site).unwrap();
+            let error = startup.join().unwrap().unwrap_err();
+            refused(&error, "writer_image_attempt_exists");
+            assert_eq!(tree(&attempt), ["foreign"]);
+            assert_eq!(std::fs::read(attempt.join("foreign")).unwrap(), b"occupied");
+            assert!(intent.is_file(), "the intent still precedes the directory");
+            assert_eq!(fixture.puts(), 0);
+            let late = inject::arm_attempt(&site.attempt, Phase::DownloadWrite, 1, Box::new(|| {}));
+            assert!(
+                late.as_ref()
+                    .is_err_and(|error| error.starts_with("storage_full_late: ")),
+                "the registration closed with the start: {late:?}"
+            );
+        }
+
+        /// In the child: an `inject-storage-full` of `phase`, armed over the
+        /// wire at the continue gate before the attempt exists, is accepted,
+        /// and the restore's real write of that phase consumes it: the
+        /// attempt is quarantined at `intent` with
+        /// `writer_image_space_insufficient`.
+        #[cfg(feature = "ha-fault-barriers")]
+        fn filled_at_the_gate(run: &str, fixture: Fixture, phase: &str) {
+            let client = started(run);
+            let (startup, wire, site) = announced(&client, &fixture);
+            let attempt = fixture.attempt(&site.attempt);
+            assert!(!attempt.exists(), "armed before the attempt is allocated");
+            client
+                .command(&format!(
+                    r#""op":"inject-storage-full","site":{wire},"phase":"{phase}","occurrence":1"#
+                ))
+                .unwrap();
+            client.continue_attempt(&site).unwrap();
+            let error = startup.join().unwrap().unwrap_err();
+            refused(&error, "writer_image_space_insufficient");
+            quarantined(&attempt, "writer_image_space_insufficient", "intent");
+            assert!(!attempt.join("database.vlite").exists());
+        }
+
+        /// In the parent: the child's journal armed the injection, then
+        /// consumed it, once each, at the same announced site.
+        #[cfg(feature = "ha-fault-barriers")]
+        fn armed_then_consumed(journal: &str, phase: &str) {
+            let events: Vec<Value> = journal
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|event| {
+                    matches!(
+                        event["event"].as_str(),
+                        Some("storage_full_armed" | "storage_full_consumed")
+                    )
+                })
+                .collect();
+            assert_eq!(events.len(), 2, "{journal}");
+            for (event, name) in events
+                .iter()
+                .zip(["storage_full_armed", "storage_full_consumed"])
+            {
+                assert_eq!(event["event"], name, "{journal}");
+                assert_eq!(event["detail"], json!({"phase": phase, "occurrence": 1}));
+            }
+            assert!(events[0]["site"]["attempt"].is_string(), "{journal}");
+            assert_eq!(events[0]["site"], events[1]["site"]);
+        }
+
+        /// S7 F01 through the wire: a download write fills the volume.
+        #[cfg(feature = "ha-fault-barriers")]
+        #[test]
+        fn a_download_write_injection_armed_at_the_continue_gate_is_consumed() {
+            const RUN: &str = "s2d-g6-f01";
+            if let Some(journal) = in_child(
+                "a_download_write_injection_armed_at_the_continue_gate_is_consumed",
+                RUN,
+            ) {
+                armed_then_consumed(&journal, "download-write");
+                return;
+            }
+            filled_at_the_gate(
+                RUN,
+                Fixture::transferred(DISPOSABLE, true),
+                "download-write",
+            );
+        }
+
+        /// S7 F02 through the wire: a replay write fills the volume.
+        #[cfg(feature = "ha-fault-barriers")]
+        #[test]
+        fn a_replay_write_injection_armed_at_the_continue_gate_is_consumed() {
+            const RUN: &str = "s2d-g6-f02";
+            if let Some(journal) = in_child(
+                "a_replay_write_injection_armed_at_the_continue_gate_is_consumed",
+                RUN,
+            ) {
+                armed_then_consumed(&journal, "replay-write");
+                return;
+            }
+            filled_at_the_gate(RUN, Fixture::chained(DISPOSABLE, 2), "replay-write");
+        }
     }
 }
