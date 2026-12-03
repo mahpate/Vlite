@@ -127,7 +127,9 @@ vlite-server C:\private\database.vlite --serve-mode writer `
 IDs use 1-128 ASCII letters, digits, `.`, `_` or `-`. Initialization creates
 the authority once (`writer_authority_exists` otherwise); show never mutates
 it. Both print schema, installation/scope IDs, lineage, epoch, revision,
-phase, `writer_present`, base and head as JSON, never the full writer ID.
+phase, `writer_present`, base and head as JSON, never the full writer ID,
+plus `etag`: the authority record's ETag as that read observed it (not part
+of the record).
 `--writer-profile` (default `legacy`) records the writer profile the target
 is created for, permanently. A `disposable-v1` target also prints
 `"writer_profile": "disposable-v1"`, and a legacy writer refuses it with
