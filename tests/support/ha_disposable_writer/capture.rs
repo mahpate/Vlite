@@ -33,7 +33,7 @@ pub struct LogEvent {
     pub fields: Value,
 }
 
-/// Why a wait for a log event ended without it.
+/// Why a wait for a log event or a journal decision ended without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogMiss {
     Deadline,
@@ -205,6 +205,43 @@ impl Capture {
 
     pub fn events(&self) -> Vec<JournalEvent> {
         self.lock().events.clone()
+    }
+
+    /// The journal events kept so far: an absolute journal cursor.
+    pub fn journal_len(&self) -> usize {
+        self.lock().events.len()
+    }
+
+    /// The first `Some` that `decided` returns for the journal, waiting
+    /// until `deadline`. A miss is reported at once when stderr closed
+    /// without it, and once the journal dropped an event at its bound: no
+    /// later journal position is known then.
+    pub fn decide<T>(
+        &self,
+        deadline: Instant,
+        mut decided: impl FnMut(&[JournalEvent]) -> Option<T>,
+    ) -> Result<T, LogMiss> {
+        let mut state = self.lock();
+        loop {
+            if state.dropped > 0 {
+                return Err(LogMiss::Incomplete);
+            }
+            if let Some(value) = decided(&state.events) {
+                return Ok(value);
+            }
+            if state.closed {
+                return Err(LogMiss::Closed);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LogMiss::Deadline);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// Every violation, and how many more were only counted.
