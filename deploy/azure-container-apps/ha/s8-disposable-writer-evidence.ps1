@@ -266,9 +266,9 @@ $script:VLiteS8WitnessEventFields = @{
     writer_image_quarantined = @('reason', 'stage', 'quarantined_unix_ms')
 }
 # Decision 20(h): `vlite-server authority show` output, writer_authority.rs summary plus the
-# CR-S5-S2b writer_profile marker.
+# CR-S5-S2b writer_profile marker and the observed ETag (DD-009 S7 bootstrap).
 $script:VLiteS8AuthorityShowFields = @('schema', 'installation_id', 'scope_id', 'lineage', 'epoch', 'revision',
-    'phase', 'writer_present', 'base', 'head', 'writer_profile')
+    'etag', 'phase', 'writer_present', 'base', 'head', 'writer_profile')
 $script:VLiteS8HeadFields = @('epoch', 'set_id', 'manifest_sha256', 'index_sha256', 'sequence', 'chain_sha256')
 $script:VLiteS8BudgetRefusal = 'writer_unarchived_budget_exceeded'
 
@@ -403,6 +403,9 @@ function Test-VLiteS8AuthorityShow([string]$Text, $Identity) {
     }
     if (-not (Test-VLiteS8Natural $show.epoch 1)) { throw 'authority epoch must be a positive integer' }
     if (-not (Test-VLiteS8Hex $show.revision 32)) { throw 'malformed authority revision' }
+    if ($show.etag -isnot [string] -or $show.etag.Length -lt 1 -or $show.etag.Length -gt 256 -or $show.etag -match '\p{Cc}') {
+        throw 'authority etag must be 1-256 characters without control characters'
+    }
     if ($show.writer_present -isnot [bool]) { throw 'authority writer_present must be a boolean' }
     if ($null -ne $show.base) {
         Test-VLiteS8HeadRef $show.base 'base'
@@ -419,7 +422,7 @@ function Test-VLiteS8AuthorityShow([string]$Text, $Identity) {
         throw "unknown authority phase: $($show.phase)"
     }
     return [ordered]@{ writerProfile = $show.writer_profile; epoch = $show.epoch; revision = $show.revision
-        phase = $show.phase; writerPresent = $show.writer_present; base = $show.base; head = $show.head }
+        etag = $show.etag; phase = $show.phase; writerPresent = $show.writer_present; base = $show.base; head = $show.head }
 }
 
 function ConvertFrom-VLiteS8WitnessEvent([string]$Json, [string]$ReplicaId, [string]$AcaRevision, $Identity) {

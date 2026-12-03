@@ -1810,7 +1810,12 @@ async fn gateway(args: Vec<OsString>) -> std::process::ExitCode {
 /// on stderr. Both do blocking file or store I/O, so they run off the
 /// runtime.
 async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::ExitCode {
-    let compact = command == "gateway-measure";
+    // DD-009 S7 bootstrap (fault-barrier builds only): `authority
+    // prepare-transfer` prints one JSON line.
+    let bootstrap = cfg!(feature = "ha-fault-barriers")
+        && command == "authority"
+        && args.first().is_some_and(|verb| verb == "prepare-transfer");
+    let compact = command == "gateway-measure" || bootstrap;
     let result = tokio::task::spawn_blocking(move || match command.as_str() {
         "gateway-keygen" => vlite::server::gateway_keygen(&args),
         "gateway-measure" => vlite::server::gateway_measure::command(&args),
@@ -1835,10 +1840,20 @@ async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::Exi
         }
         Err(message) => {
             eprintln!("{}", json!({"error":message}));
-            std::process::ExitCode::FAILURE
+            if bootstrap && message.starts_with("transfer_unresolved: ") {
+                // The one CAS's outcome is unknown: distinct from a refusal,
+                // so a driver never takes it for one it may simply rerun.
+                std::process::ExitCode::from(TRANSFER_UNRESOLVED_EXIT)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }
+
+/// `authority prepare-transfer`'s exit status when its one CAS's outcome is
+/// unknown (DD-009 S7 bootstrap, fault-barrier builds only).
+const TRANSFER_UNRESOLVED_EXIT: u8 = 4;
 
 const CLOUD_USAGE: &str = "usage: vlite-server cloud-sets --target-file <json> [--shared-key-file <path>] | vlite-server cloud-restore --target-file <json> [--shared-key-file <path>] --set <set-id> --output <new-dir> --admin-username <name> --admin-password-file <path> [--mode rekey|seed] [--archive-checkpoint latest|<sequence>] (default rekey: new lineage, imported accounts disabled, no credentials or sessions restored; seed is deferred HA scope and refused). --archive-checkpoint replays the set's verified log archive to exactly that checkpoint (latest, or a listed checkpoint sequence; times and other sequences are refused, never rounded). The output directory must not exist; its parent must; it receives database.vlite and admin/ in one step. The target file holds the cloud backup policy's target JSON; the emulator shared key falls back to VLITE_CLOUD_BACKUP_SHARED_KEY_FILE. Prints a JSON report; nothing is selected or started. A database literally named cloud-sets or cloud-restore needs a ./ prefix.";
 
