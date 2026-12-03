@@ -24,7 +24,7 @@ mod ha_disposable_writer;
 use ha_disposable_writer::blob::BlobItem;
 use ha_disposable_writer::bootstrap::{self, AuthorityView, Head, Phase};
 use ha_disposable_writer::capture::LogEvent;
-use ha_disposable_writer::control::{BarrierPoint, BarrierScope, ParkTask};
+use ha_disposable_writer::control::{ArmedBarrier, BarrierPoint, BarrierScope, Control, ParkTask};
 use ha_disposable_writer::fixture::{AuthorityFiles, Fixture, PolicyOptions, run_case};
 use ha_disposable_writer::frames::{self, AttemptExpectation, Stream};
 use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestSpec};
@@ -40,12 +40,16 @@ use vlite::server::{AttemptOutcome, AttemptView};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 6] = [
+const EXPECTED_TESTS: [&str; 10] = [
     "a01_admission_before_baseline",
     "a02_count_cap_is_exact",
     "a02_zero_caps_admit_no_write",
     "b04_claim_is_not_readiness",
     "b04_post_bind_claim_is_not_readiness",
+    "b05_fenced_writer_refuses_its_first_receipt",
+    "b05_late_first_receipt_never_opens_the_latch",
+    "b06_uploaded_checkpoint_is_not_a_head",
+    "b06_uploaded_snapshot_is_not_a_head",
     "registered_tests_match_the_static_expectation",
 ];
 
@@ -285,13 +289,14 @@ fn transferred_to(current: &AuthorityView, x: &Head, after: &AuthorityView) -> A
 /// the transfer froze. It reaches S_B(E+1,H_B;X): `LISTENING`, its confirmed
 /// baseline, `/ready` 200, the absent read 404 and a write read back, each
 /// with the new epoch; then `show` is exactly S_B, and R_B is its one
-/// attempt. B keeps serving until the fixture stops it.
+/// attempt. B keeps serving until the fixture stops it; its data port is
+/// returned with it.
 fn successor(
     fixture: &mut Fixture,
     files: &AuthorityFiles,
     lineage: &str,
     transferred: &AuthorityView,
-) -> HarnessResult<WriterProcess> {
+) -> HarnessResult<(WriterProcess, DataPort)> {
     let epoch = transferred.epoch;
     let x = transferred.base.clone().expect("the transfer froze a base");
     let mut b = fixture.spawn_writer("writer-b", files.disposable())?;
@@ -335,7 +340,168 @@ fn successor(
         (&x.set_id, x.epoch, x.sequence),
         "R_B restored X"
     );
-    Ok(b)
+    Ok((b, port))
+}
+
+/// B05's shared start: A's post-bind worker parked at `after-first-head-before-ready@1`, with
+/// its first head H_A at the authority but its receipt not yet applied to the latch.
+struct FirstHeadParked {
+    files: AuthorityFiles,
+    lineage: String,
+    epoch: u64,
+    nonce: String,
+    a: WriterProcess,
+    control: Control,
+    port: DataPort,
+    parked: ArmedBarrier,
+    s_a: AuthorityView,
+    h_a: Head,
+    r_a: AttemptView,
+    listed: Listing,
+}
+
+/// Arms `after-first-head-before-ready@1` before `continue`, then waits for A's listener and the
+/// arrival. `show` is then exactly S_A(2,H_A), with H_A epoch 2's head at C0, R_A binds A's nonce
+/// and H1 with no Q_A, and data and `/ready` still answer 503 `writer_archive_not_ready`.
+fn first_head_parked(fixture: &mut Fixture, label: &str) -> HarnessResult<FirstHeadParked> {
+    let files = fixture.authority_files(label)?;
+    let boot = fixture.bootstrap("boot", &files)?;
+    let (epoch, h1) = (boot.epoch(), boot.base().clone());
+    let lineage = boot.lineage().to_owned();
+    let expected = AttemptExpectation {
+        tenant: files.scope_id.clone(),
+        epoch,
+    };
+    let capability = fixture.capability(&format!("{label}-a"))?;
+    let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+    let mut control = a.wait_control(soon(30))?;
+    control.go()?;
+    let site = control.wait_attempt(&expected, soon(30))?;
+    let parked = control.arm(
+        BarrierPoint::AfterFirstHeadBeforeReady,
+        BarrierScope::Attempt,
+        NonZeroU32::MIN,
+    )?;
+    control.continue_attempt()?;
+    let port = a.wait_listening(soon(30))?;
+    control.wait_arrival(&parked, soon(45))?;
+    let served = fixture.show("show-first-head", &files)?;
+    let h_a = served.head.clone().expect("H_A");
+    let c_a = AuthorityView {
+        writer_present: true,
+        ..boot.recovering.clone()
+    };
+    let s_a = serving(&c_a, &h_a, &served);
+    assert_eq!(served, s_a, "S_A(2,H_A)");
+    assert_eq!(
+        (h_a.epoch, h_a.sequence),
+        (epoch, h1.sequence),
+        "H_A is epoch 2's head at C0"
+    );
+    let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+    assert_eq!(
+        (&r_a.nonce, &r_a.base_set_id),
+        (&site.attempt, &h1.set_id),
+        "R_A binds A's nonce and H1"
+    );
+    for request in [
+        RequestSpec::get(&vector(ABSENT)),
+        RequestSpec::get("/ready"),
+    ] {
+        probe(&port, request, 503, Some("writer_archive_not_ready"), epoch)?;
+    }
+    let listed = listing(fixture)?;
+    Ok(FirstHeadParked {
+        files,
+        lineage,
+        epoch,
+        nonce: site.attempt.clone(),
+        a,
+        control,
+        port,
+        parked,
+        s_a,
+        h_a,
+        r_a,
+        listed,
+    })
+}
+
+/// The fields that bind a first-head receipt: the claim's epoch, the attempt's nonce, and the
+/// head's set and sequence.
+fn first_head_binding(receipt: &Value) -> (Option<u64>, Option<&str>, Option<&str>, Option<u64>) {
+    (
+        receipt["epoch"].as_u64(),
+        receipt["attempt_nonce"].as_str(),
+        receipt["head"]["set_id"].as_str(),
+        receipt["head"]["sequence"].as_u64(),
+    )
+}
+
+/// B06's shared start: A serving at its worker's baseline H_A (rule 13), with its control.
+struct Baselined {
+    files: AuthorityFiles,
+    lineage: String,
+    epoch: u64,
+    a: WriterProcess,
+    control: Control,
+    port: DataPort,
+    s_a: AuthorityView,
+    h_a: Head,
+    r_a: AttemptView,
+}
+
+/// Starts A with a control and no barrier, and waits for its worker's baseline (rule 13): `show`
+/// is then exactly S_A(2,H_A), with H_A epoch 2's head at C0, and R_A is A's one attempt.
+fn worker_baseline(fixture: &mut Fixture, label: &str) -> HarnessResult<Baselined> {
+    let files = fixture.authority_files(label)?;
+    let boot = fixture.bootstrap("boot", &files)?;
+    let (epoch, c0) = (boot.epoch(), boot.base().sequence);
+    let lineage = boot.lineage().to_owned();
+    let expected = AttemptExpectation {
+        tenant: files.scope_id.clone(),
+        epoch,
+    };
+    let capability = fixture.capability(&format!("{label}-a"))?;
+    let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+    let mut control = a.wait_control(soon(30))?;
+    control.go()?;
+    control.wait_attempt(&expected, soon(30))?;
+    control.continue_attempt()?;
+    let port = a.wait_listening(soon(30))?;
+    a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+    a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+    let served = fixture.show("show-baseline", &files)?;
+    let h_a = served.head.clone().expect("H_A");
+    let claimed = AuthorityView {
+        writer_present: true,
+        ..boot.recovering.clone()
+    };
+    let s_a = serving(&claimed, &h_a, &served);
+    assert_eq!(served, s_a, "S_A(2,H_A)");
+    assert_eq!(
+        (h_a.epoch, h_a.sequence),
+        (epoch, c0),
+        "H_A is epoch 2's head at C0"
+    );
+    let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+    Ok(Baselined {
+        files,
+        lineage,
+        epoch,
+        a,
+        control,
+        port,
+        s_a,
+        h_a,
+        r_a,
+    })
+}
+
+/// A set record in the coordination container, by name.
+fn set_record(fixture: &Fixture, name: &str) -> HarnessResult<Value> {
+    let blob = fixture.get_blob(fixture.containers().coord(), name)?;
+    Ok(serde_json::from_slice(&blob.bytes).expect("a set record is JSON"))
 }
 
 s7_test! {
@@ -717,6 +883,263 @@ s7_test! {
             successor(fixture, &files, &lineage, &t_h1)?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B04 post-bind")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B05, where the confirmation's own check refuses: a late first receipt never opens the
+    /// latch. A's worker is parked with its first head H_A at the authority; its monitor and
+    /// shutdown are parked, and the control transfers the authority to T(H_A). Released, the
+    /// worker writes epoch 2's create-only first-head receipt naming H_A (a head E did publish),
+    /// and only then revalidates ownership: A fences (2, 3) and its baseline fails with 503
+    /// `writer_authority_unavailable`. A never confirms a baseline, refuses every route, and exits
+    /// 1 once unparked. B, from H_A, reaches S_B(3,H_B;H_A).
+    fn b05_late_first_receipt_never_opens_the_latch() {
+        run_case("b05-late", |fixture| {
+            let FirstHeadParked { files, lineage, epoch, nonce, a, mut control, port, parked, s_a, h_a, r_a, listed } = first_head_parked(fixture, "b05l")?;
+            // Step 1: park the monitor and the shutdown, then transfer: T(H_A).
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            let transfer = control.prepare_transfer(&s_a)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&s_a, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&s_a, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            // Step 2: released, the receipt is published before the revalidation fences A.
+            control.release(&parked, soon(30))?;
+            let published = a.wait_event(soon(15), "writer_first_head_published", |_| true)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            let failed = a.wait_event(soon(15), "writer_archive_initial_base_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(published.seq < fenced.seq && fenced.seq < failed.seq, "receipt, then fence, then failure");
+            let receipt = fixture.get_blob(fixture.containers().coord(), &first_head_name(&files, epoch))?;
+            let receipt: Value = serde_json::from_slice(&receipt.bytes).expect("the first-head receipt is JSON");
+            let bound = (Some(epoch), Some(nonce.as_str()), Some(h_a.set_id.as_str()), Some(h_a.sequence));
+            assert_eq!(first_head_binding(&receipt), bound, "the receipt names H_A: {receipt}");
+            // Step 3: the fence stops A; its shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            for request in [RequestSpec::get(&vector(ABSENT)), put(NEW), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_authority_unavailable"), epoch)?;
+            }
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_first_head_published", 1), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            successor(fixture, &files, &lineage, &t_h_a)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B05 late")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B05, where the fence comes first: a fenced writer refuses its first receipt. A's worker is
+    /// parked with its first head H_A at the authority; only its shutdown is parked. The control
+    /// transfers the authority to T(H_A), and A's monitor fences it (2, 3). Released, the
+    /// confirmation's first check finds the fence and refuses before any receipt: the baseline
+    /// fails with 503 `writer_authority_unavailable`, and epoch 2 has no first-head receipt. A
+    /// refuses every route and exits 1 once unparked. B, from H_A, reaches S_B(3,H_B;H_A).
+    fn b05_fenced_writer_refuses_its_first_receipt() {
+        run_case("b05-fenced", |fixture| {
+            let FirstHeadParked { files, lineage, epoch, nonce: _, a, mut control, port, parked, s_a, h_a, r_a, listed } = first_head_parked(fixture, "b05f")?;
+            // Step 1: park the shutdown only; transfer: T(H_A); the monitor fences A.
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            let transfer = control.prepare_transfer(&s_a)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&s_a, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&s_a, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            // Step 2: released, the confirmation refuses before any receipt.
+            control.release(&parked, soon(30))?;
+            let failed = a.wait_event(soon(15), "writer_archive_initial_base_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the baseline's failure");
+            let receipts = fixture.list_blobs(fixture.containers().coord(), &first_head_name(&files, epoch))?;
+            assert!(receipts.is_empty(), "no first-head receipt at E=2: {receipts:?}");
+            // Step 3: the shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            for request in [RequestSpec::get(&vector(ABSENT)), put(NEW), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_authority_unavailable"), epoch)?;
+            }
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_first_head_published", 0), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            assert!(fixture.list_blobs(fixture.containers().coord(), &first_head_name(&files, epoch))?.is_empty(), "still no receipt");
+            // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            successor(fixture, &files, &lineage, &t_h_a)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B05 fenced")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B06, a checkpoint: uploaded bytes are not a head. After the worker's baseline H_A and one
+    /// PUT, A's monitor and shutdown are parked and an archive trigger starts a checkpoint, which
+    /// parks at `after-upload-before-response@1` with its objects uploaded and the head unmoved.
+    /// The control transfers the authority to T(H_A). Released, the checkpoint's authorization
+    /// fences A (2, 3) and the archive fails with 503 `writer_authority_unavailable` before any
+    /// head write: `show` stays T(H_A), every uploaded object stays, and A never reports its
+    /// archived position unknown. A refuses every route and exits 1 once unparked. B, from H_A,
+    /// reaches S_B(3,H_B;H_A) without A's unarchived write: the accepted tail loss.
+    fn b06_uploaded_checkpoint_is_not_a_head() {
+        run_case("b06-checkpoint", |fixture| {
+            let Baselined { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = worker_baseline(fixture, "b06c")?;
+            // Step 1: a frame to archive; arm the upload barrier, park, and trigger a checkpoint.
+            probe(&port, put(NEW), 204, None, epoch)?;
+            let before = listing(fixture)?;
+            let parked = control.arm(BarrierPoint::AfterUploadBeforeResponse, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            control.archive_trigger(soon(15))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 2: the checkpoint's objects are uploaded and no head moved. Transfer: T(H_A).
+            let listed = listing(fixture)?;
+            let data = fixture.containers().data().to_owned();
+            let uploaded: Vec<&String> = listed.keys().filter(|key| key.0 == data && !before.contains_key(*key)).map(|key| &key.1).collect();
+            assert!(!uploaded.is_empty(), "the checkpoint uploaded its objects");
+            let current = fixture.show("show-uploaded", &files)?;
+            assert_eq!(current, s_a, "still S_A(2,H_A): an upload moves no head");
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&current, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            // Step 3: released, the checkpoint's authorization fences A before any head write.
+            control.release(&parked, soon(30))?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            let failed = a.wait_event(soon(15), "cloud_backup_archive_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the archive's failure");
+            // Step 4: no head moved, and every uploaded object stays.
+            assert_eq!(fixture.show("show-released", &files)?, t_h_a, "still T(H_A)");
+            nothing_deleted(fixture, &listed, "B06 checkpoint")?;
+            // Step 5: the shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            for request in [RequestSpec::get(&vector(ABSENT)), put(NEW), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_authority_unavailable"), epoch)?;
+            }
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_fenced", 1), ("cloud_backup_archive_failed", 1), ("writer_archive_position_unknown", 0)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            // After A: T(H_A) until B claims; B, from H_A, lacks A's unarchived write.
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            let (_b, b_port) = successor(fixture, &files, &lineage, &t_h_a)?;
+            probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B06 checkpoint, after B")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B06, a snapshot: uploaded bytes are not a head. After the worker's baseline H_A, A's
+    /// monitor and shutdown are parked, and a manual run parks at `after-upload-before-response@1`
+    /// with its set record staged and its objects uploaded. The control transfers the authority to
+    /// T(H_A). Released, the publication's authorization fences A (2, 3), and the pending run
+    /// answers 503 `writer_authority_unavailable`, never 201: the set stays staged with no
+    /// manifest, `show` stays T(H_A), and nothing is deleted. A refuses every route and exits 1
+    /// once unparked. B, from H_A, reaches S_B(3,H_B;H_A).
+    fn b06_uploaded_snapshot_is_not_a_head() {
+        run_case("b06-snapshot", |fixture| {
+            let Baselined { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = worker_baseline(fixture, "b06s")?;
+            // Step 1: arm the upload barrier, park, and leave a manual run pending at it.
+            let before = listing(fixture)?;
+            let parked = control.arm(BarrierPoint::AfterUploadBeforeResponse, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            let run = port.begin_call(&RequestSpec::post_empty(RUN), soon(60))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 2: exactly one new set record, staged, and no head moved. Transfer: T(H_A).
+            let listed = listing(fixture)?;
+            let coord = fixture.containers().coord().to_owned();
+            let records: Vec<&String> = listed.keys().filter(|key| key.0 == coord && key.1.ends_with("/record.json") && !before.contains_key(*key)).map(|key| &key.1).collect();
+            let [record] = records.as_slice() else { panic!("exactly one new set record: {records:?}") };
+            let record = (*record).clone();
+            let staged = set_record(fixture, &record)?;
+            assert_eq!(staged["state"].as_str(), Some("staging"), "{staged}");
+            let manifest = format!("{}manifest.json", record.trim_end_matches("record.json"));
+            let data = fixture.containers().data().to_owned();
+            assert!(fixture.list_blobs(&data, &manifest)?.is_empty(), "no manifest before the release");
+            let current = fixture.show("show-uploaded", &files)?;
+            assert_eq!(current, s_a, "still S_A(2,H_A): an upload moves no head");
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&current, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            // Step 3: released, the publication's authorization fences A; the run never answers 201.
+            control.release(&parked, soon(30))?;
+            let answered = run.finish(soon(30))?;
+            assert_eq!(answer(&answered), expect(503, Some("writer_authority_unavailable"), epoch), "{answered:?}");
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            let failed = a.wait_event(soon(15), "cloud_backup_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the run's failure");
+            // Step 4: the set stays staged with no manifest; no head moved; nothing is deleted.
+            assert_eq!(set_record(fixture, &record)?, staged, "the staged record is unchanged");
+            assert!(fixture.list_blobs(&data, &manifest)?.is_empty(), "no manifest after the release");
+            assert_eq!(fixture.show("show-released", &files)?, t_h_a, "still T(H_A)");
+            nothing_deleted(fixture, &listed, "B06 snapshot")?;
+            // Step 5: the shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            for request in [RequestSpec::get(&vector(ABSENT)), put(NEW), RequestSpec::get("/ready")] {
+                probe(&port, request, 503, Some("writer_authority_unavailable"), epoch)?;
+            }
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_fenced", 1), ("cloud_backup_failed", 1), ("writer_archive_position_unknown", 0)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            // After A: T(H_A) until B claims, and B from H_A.
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
+            successor(fixture, &files, &lineage, &t_h_a)?;
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
+            nothing_deleted(fixture, &listed, "B06 snapshot, after B")?;
             Ok(())
         });
     }

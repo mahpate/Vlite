@@ -771,9 +771,9 @@ The environment, Azurite and the target command are as in S7a's ledger.
 
 ## S7 rows (S3)
 
-**Status (2026-12-03): five rows implemented and green on Linux; the rest follow.** The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap, S7a's `Fixture::bootstrap`.
-- **Implemented**, on the S3 branch with S7a `b2024845` (requests 3 and 4) merged: `a01_admission_before_baseline` (its fallback, until request 7), `a02_count_cap_is_exact`, `a02_zero_caps_admit_no_write`, `b04_claim_is_not_readiness` (`@1`) and `b04_post_bind_claim_is_not_readiness` (`@2`), with `registered_tests_match_the_static_expectation`. Each successor B runs through a row-local `successor` helper until request 13 lands. All 21 mutants run so far are killed, and Linux fmt and clippy pass. The evidence is in "Evidence ledger (S3 rows)" at the end of this section.
-- **Next:** B05 and B06 (parks, the archive trigger and attempt-scoped barriers), then B07, B08 and B09 (request-scoped barriers on a pending request, and a scratch copy of A's database after A exits). A02's two byte-cap tests wait on request 12: the calibration needs a legacy writer on a copy of H1's file, and the grouped test needs `--group-commit`.
+**Status (2026-12-03): A01, A02 (two of its four tests), B04, B05 and B06 implemented and green on Linux; B07 to B09 and A02's byte caps follow.** The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap, S7a's `Fixture::bootstrap`.
+- **Implemented**, on the S3 branch with S7a `b2024845` (requests 3 and 4) merged: `a01_admission_before_baseline` (its fallback, until request 7), `a02_count_cap_is_exact`, `a02_zero_caps_admit_no_write`, `b04_claim_is_not_readiness` (`@1`), `b04_post_bind_claim_is_not_readiness` (`@2`), `b05_late_first_receipt_never_opens_the_latch`, `b05_fenced_writer_refuses_its_first_receipt`, `b06_uploaded_checkpoint_is_not_a_head` and `b06_uploaded_snapshot_is_not_a_head`, with `registered_tests_match_the_static_expectation`. Each successor B runs through a row-local `successor` helper until request 13 lands. All 28 mutants run so far are killed, Linux fmt and clippy pass, and the rows also pass on S7a's `0475d889` (S2's C2d part 1 and the CI lane) merged in a scratch tree. The evidence is in "Evidence ledger (S3 rows)" at the end of this section.
+- **Next:** B07, B08 and B09 (request-scoped barriers on a pending request, sent with `DataPort::begin_call`, and a scratch copy of A's database after A exits, request 9). A02's two byte-cap tests wait on request 12: the calibration needs a legacy writer on a copy of H1's file, and the grouped test needs `--group-commit`.
 - This section is the design the rows implement: each row's fixture, steps, exact oracles, the effects it watches and the mutants it must kill. The requests to S7a with S7a's answers, and the points that need a ruling, are at the end. The design's code facts are from the S3 branch at `5a4bf2a2`, which merges S7a `0865fd44` into S3 `78046b88`; both are on HA `700a5a96`.
 
 **Failing first.** Everything these rows assert is already in HA, so each row passes against the real server on its first run, and a first green run proves nothing by itself. The red evidence is by mutation, as in S7b's ledger: each mutant listed below is written into a scratch copy of the tree, and its row must fail at the named step, with the real assertion output kept.
@@ -883,7 +883,7 @@ Two tests, each after a baseline H_A from the worker. In both, A's stderr has no
 1. List both containers. Arm `after-upload-before-response@1` and park the monitor and shutdown. Send `POST /v1/admin/cloud-backup/run`, leave it pending, and wait for the arrival.
 2. List again: there is exactly one new set record, in `Staging`. Transfer: `show` is T(H_A).
 3. Release. The run answers 503 `writer_authority_unavailable` with epoch 2, never 201. stderr shows `writer_fenced`, then `cloud_backup_failed` with that code.
-4. The new set's record is still `Staging`, and it has no manifest object. `show` is T(H_A). Zero deletes.
+4. The new set's record is unchanged, still `Staging`, and it has no manifest object. `show` is T(H_A). Zero deletes.
 5. Probes are 503 `writer_authority_unavailable`. Unpark; A exits 1.
 
 ### B07: new request admission
@@ -922,7 +922,7 @@ Each mutant is applied to a scratch copy only, and its row must fail at the name
 | A01-e | The status exemption drops its GET check | A01 step 3: `HEAD /v1/admin/cloud-backup` answers 200 |
 | A01-f | Decision 12a removed | A01 step 4: the run answers 503 `writer_archive_not_ready` |
 | A01-g | Decision 12c removed | A01 step 3: the status view answers 503 |
-| A01-h | `after-first-head-before-ready` reached after `confirm_snapshot` | With request 7, A01 step 4: `GET /ready` answers 200 while parked. Under the fallback, both B05 tests before the transfer, as for B05-c |
+| A01-h | `after-first-head-before-ready` reached after `confirm_snapshot` | With request 7, A01 step 4: `GET /ready` answers 200 while parked. Under the fallback it is B05-c, the same change, which kills both B05 tests |
 | A01-i | `x-vlite-epoch` set on successes only | A01 step 3 |
 | A01-j | The worker's barrier moved after `try_busy` | A01 step 4: 409 `cloud_backup_busy` |
 | A01-k | S2d's E2: the binary awaits the first baseline before it binds | A01 step 2: no `LISTENING` |
@@ -942,13 +942,13 @@ Each mutant is applied to a scratch copy only, and its row must fail at the name
 | A02-k | `bind` reads a zero cap as unlimited | zero caps: the first PUT answers 204 |
 | A02-l | Once the baseline is confirmed, the trigger route takes `admit_mutation` | count cap, step 5: the run answers 503 `writer_unarchived_budget_exceeded` |
 | B04-a | `archive_authorized` returns `Ok` without a check | pre-bind step 2: the refusal line names `writer_fenced` (409); post-bind step 3: `writer_fenced` names no observed epoch (`reason` `authority_lost`). The mutant also disables `ha_error`'s latch, which maps a failed protocol step through `archive_authorized`. So the worker's first archive failed 409 `writer_fenced` (its head CAS lost) without fencing A, and A was fenced only when the parked monitor's control deadline expired (`ha_control_failed`) |
-| B05-a | `confirm_snapshot` opens without revalidating ownership | `b05_late_first_receipt_never_opens_the_latch` step 2 |
-| B05-b | `confirm_snapshot`'s first check accepts a fenced gate | `b05_fenced_writer_refuses_its_first_receipt` step 2: `writer_first_head_published` |
-| B05-c | `after-first-head-before-ready` reached after the confirmation | both B05 tests, before the transfer: `GET /ready` answers 200 |
-| B05-d | The confirmation's ownership failure reported as an unknown position | `b05_late_first_receipt_never_opens_the_latch` step 2: `writer_archive_position_unknown` |
+| B05-a | `confirm_snapshot` opens without revalidating ownership | `b05_late_first_receipt_never_opens_the_latch` step 2: no `writer_fenced` before the deadline, because the receipt opened the latch |
+| B05-b | `confirm_snapshot`'s first check accepts a fenced gate | `b05_fenced_writer_refuses_its_first_receipt` step 2: E=2's first-head receipt exists |
+| B05-c | `after-first-head-before-ready` reached after the confirmation | both B05 tests, at the arrival before the transfer: the absent `GET` answers 404 `not_found` |
+| B05-d | The confirmation's ownership failure reported as an unknown position | `b05_late_first_receipt_never_opens_the_latch` step 2: `writer_archive_initial_base_failed` names `writer_archive_position_unknown` |
 | B06-a | The snapshot's `authorize` after the upload barrier removed | snapshot, step 4: the manifest exists |
-| B06-b | A failed publication deletes its uploads | both B06 tests: zero deletes |
-| B06-c | `run` answers 201 when the cycle fails | snapshot, step 3 |
+| B06-b | A failed publication deletes its uploads (both paths) | both B06 tests, step 4: an uploaded object is deleted |
+| B06-c | `run` answers 201 when the cycle fails | snapshot, step 3: the run answers 502 `write_outcome_unknown`. The response middleware's acknowledgement check (`server.rs`) turns a mutation's 2xx on a writer that is not ready into an unknown outcome, so even this mutant never answers 201 |
 | B07-a | Admission and the commit check both skip the fence | B07 step 4: 204 |
 | B07-b | A fenced admission answers 409 `writer_fenced` | B07 step 4 |
 | B08-a | The direct path skips `verify_before_ack` | B08 step 3: 204 |
@@ -993,7 +993,9 @@ S7a also confirms rule 3: a PUT answers 204, and section 2's "PUT 200" is an err
 The tree is the S3 branch at `bd81ebe5` (S3 `e2ccfce8`, which contains HA `ee1d9ac7`, merged with S7a `b2024845`) plus this target and this section. Everything ran in WSL Ubuntu 24.04 against Azurite 3.38.0 (container `s3-azurite` on 127.0.0.1:10031). The tests ran on WSL's stable rustc 1.99.1 and the lint on 1.100.0, CI's lint toolchain. Times are UTC on 2026-12-03.
 
 - **EXECUTED, green (run 4).** `cargo test --locked --features server,ha-fault-barriers --test ha_disposable_writer_admission -- --ignored --test-threads=1` printed `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.05s`, after a fresh `Compiling vlite v0.7.12`.
-- **EXECUTED, mutants (21:00 to 21:32).** 21 mutants. Each was applied to its own mirror of the tree (`mutree`) with its own target dir, so no mutant's binary is ever left where the rows build. Each log shows `Compiling vlite`, and each mutant's files were restored and their SHA-256 re-checked after its run. All 21 are killed. The table quotes the decisive fields of each failing assertion; the full output is kept in the S3 session's evidence. Every observation carries `x-vlite-epoch: 2` except A01-i's.
+- **EXECUTED, green (run 5, with B05 and B06).** The same command printed `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.08s`, after a fresh `Compiling vlite v0.7.12`.
+- **EXECUTED, green on the batch-35 combination.** In a scratch worktree (never pushed), S7a's `0475d889` (S2's C2d part 1, which makes the capacity file mandatory, the park client's deflake and this target's CI lane) merged with S3 `18ef86c3`, plus B05 and B06: `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 176.51s`, from a fresh build in its own target dir. Run alone there, each test takes 11 to 18 s, against about 3 s on the S3 branch. The difference is the capacity setup that C2d part 1 adds to every writer start (more where B starts too), not a row waiting on a deadline.
+- **EXECUTED, mutants (21:00 to 22:09).** 28 mutants. Each was applied to its own mirror of the tree (`mutree`) with its own target dir, so no mutant's binary is ever left where the rows build. Each log shows `Compiling vlite`, and each mutant's files were restored and their SHA-256 re-checked after its run. All 28 are killed. The table quotes the decisive fields of each failing assertion; the full output is kept in the S3 session's evidence. Every observation carries `x-vlite-epoch: 2` except A01-i's.
 
 | Mutant | Test | Step and request | Observed | Expected |
 |---|---|---|---|---|
@@ -1018,10 +1020,17 @@ The tree is the S3 branch at `bd81ebe5` (S3 `e2ccfce8`, which contains HA `ee1d9
 | A02-k | zero caps | PUT id 1 | 204 | 503 `writer_unarchived_budget_exceeded` |
 | A02-l | count cap | step 5, `POST /v1/admin/cloud-backup/run` | 503 `writer_unarchived_budget_exceeded` | 201 |
 | B04-a | both B04 tests | pre-bind step 2, the refusal line; post-bind step 3, `writer_fenced` | `writer_fenced` (409); no observed epoch, `reason` `authority_lost` | `writer_authority_unavailable` (503); observed epoch 3 |
+| B05-a | B05 late | step 2, waiting for `writer_fenced` | none before the deadline (13 events kept, 0 missed) | `writer_fenced` (2, 3) |
+| B05-b | B05 fenced | step 2, listing E=2's `first-head.json` | the receipt, 617 bytes | no receipt |
+| B05-c | both B05 tests | the shared start, `GET /v1/vectors/{absent}` at the arrival | 404 `not_found` | 503 `writer_archive_not_ready` |
+| B05-d | B05 late | step 2, `writer_archive_initial_base_failed` | `code` `writer_archive_position_unknown` | `code` `writer_authority_unavailable` |
+| B06-a | B06 snapshot | step 4, listing the set's `manifest.json` | the manifest | no manifest |
+| B06-b | both B06 tests | step 4, rule 7 | an uploaded `objects/<sha256>` deleted | every object listed at step 2 |
+| B06-c | B06 snapshot | step 3, the pending run's answer | 502 `write_outcome_unknown` | 503 `writer_authority_unavailable` |
 
-- **EXECUTED, lint.** On Linux, where the target compiles, `cargo +1.100.0 fmt --check` exits 0 and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` exits 0 (229 s). The target's dep-info lists this file and the whole support layer, so its in-file `cfg` was on and clippy linted it. On Windows the target compiles empty.
+- **EXECUTED, lint.** On Linux, where the target compiles, `cargo +1.100.0 fmt --check` exits 0 and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` exits 0 (229 s; again with B05 and B06, 43 s incrementally). The target's dep-info lists this file and the whole support layer, so its in-file `cfg` was on and clippy linted it. On Windows the target compiles empty.
 - **INVALIDATED.** Row and mutant runs from 17:28 to 19:00 are discarded. `rsync -a` kept the Windows files' older mtimes, so cargo reused a binary built from a mutant's bytes. Since then `rows-setup.sh` touches every file it transfers, mutants run in their own mirror and target, and every recorded run shows `Compiling vlite`.
 - **NOT FAILING-FIRST.** Every assertion here already holds on HA, so the first green proves nothing by itself; the red evidence is the mutants above.
 - **Observed, not asserted.** B04-a disables both of the archive's ownership checks, because both call `archive_authorized`: the check before its work, and `ha_error`'s latch after a failed protocol step (`backup_policy.rs`, `ha_error`, called by both `publish_ha` and `append_checkpoint_ha` on failure). So under B04-a the worker's first archive lost its head CAS to the transfer and failed 409 `writer_fenced` while A's fence stayed serving, until the parked monitor's control deadline fenced A (`ha_control_failed`). Unmutated, the check before the work fences A with observed epoch 3 (post-bind step 3), and a head CAS lost after a passing check (S7a's B01) is latched by `ha_error` as 503 `writer_authority_unavailable`.
-- **NOT RUN.** The flip without S2's C2d part 2 (point 3 above). CI: the target is not yet in the `ha-azurite` job; `.github` is not S3's to edit, so it is asked of S7a.
-- **PENDING.** A02's two byte-cap tests (request 12), B05 to B09, and A01's full form (request 7). Their mutants (A01-h, A02-a, A02-c, A02-e to A02-g, and B05-a to B09-a) run with their rows.
+- **NOT RUN.** The flip without S2's C2d part 2 (point 3 above). CI runs the target from S7a's `0475d889` on, which adds it to the `ha-azurite` job (`.github` is not S3's to edit).
+- **PENDING.** A02's two byte-cap tests (request 12), B07 to B09, and A01's full form (request 7). Their mutants (A02-a, A02-c, A02-e to A02-g, and B07-a to B09-a) run with their rows. A01-h ran as B05-c, the same change.
