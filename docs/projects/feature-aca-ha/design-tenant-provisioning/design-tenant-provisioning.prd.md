@@ -3105,14 +3105,20 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Problem: under 24(j), every disposable snapshot spool stays in U for the volume's life. Scheduled snapshots continue every `interval_secs` (`next_run` and `claim_due_at` exempt no profile). So a writer volume refuses every snapshot with 507 after about (C−H−U₀)/L snapshots. An unknown position then can't be recovered without a snapshot, so writes stay refused until the replica is replaced.
   - (a) Rejected: suppressing scheduled snapshots for disposable-v1. A longer replay chain needs a new baseline anyway, and it would change S3's schedule.
   - (b) Now: the S8 capacity-file generator budgets the retained spools: C ≥ U₀ + E + (S+1)·L + H + J. E is the restore envelope (not the epoch), and H ≥ 2 MiB (2 × `MAX_LEDGER_BYTES`). Each scenario declares S; a scenario without it is refused. Owner: the CI child.
-    - J covers the append-only C2 journal, in bytes: J = n·ℓ + r·σ, where
-      - n = ⌈T/snap⌉·5 + ⌈T/ckpt⌉·2 + (manual runs + retries)·5 journal entries over the attempt's planned life T (5 per snapshot and 2 per checkpoint, per S3's 31(c) sizing);
+    - Terms (coordinator, batch-27 message):
+      - U₀ = `max_restored_bytes`.
+      - E = `additional_peak_bytes`. `restore_peak` refuses it below 2(D+S_seg)+B+M, where D, S_seg and B are the plan's database, replay-segment and bundle bytes, and M = `RESTORE_SPACE_MARGIN` (64 MiB).
+      - L is a declared per-row bound.
+    - Exhausting the budget fails closed with 507. The operator's remedy is a planned transfer to a fresh volume.
+    - J covers the append-only C2 journal, in bytes. Its bytes count in U, and nothing in it is reclaimed or deleted (24(j) unchanged). J = n·ℓ + r·σ, where
+      - n = ⌈T/snap⌉·5 + ⌈T/ckpt⌉·2 + (manual runs + retries)·5 journal entries. T is the row's declared maximum attempt life, and snap and ckpt are the policy's minimum snapshot and checkpoint intervals (5 entries per snapshot and 2 per checkpoint, per S3's 31(c) sizing);
       - ℓ is the declared maximum encoded journal line in bytes (≤ `MAX_LINE_BYTES` = 64 KiB);
       - r = max(⌈n/4096⌉, ⌈n·ℓ / 1 MiB⌉) rotations;
       - σ is the declared maximum summary size in bytes (≤ `SUMMARY_MAX_BYTES` = 16 MiB).
     - 4096 entries or 1 MiB per segment, and 4096 open items (otherwise a 503), remain C2 constants (S2 `bc1d1a8d`; implemented in pool C2b `b8fdcbfa`).
     - C2b ruling (coordinator, 2026-12-03): every string field the work journal persists is JSON-inert printable ASCII (0x20-0x7E except `"` and `\`), validated on entry and on decode. Reason: with escaping, a valid state at 4096 items produced a 41.8 MB summary, over 16 MiB. The rule makes the summary bound hold by construction.
     - The S8 generator declares ℓ and σ from C2's codec bounds.
+    - This byte form supersedes the batch-27 statement in terms of B_e and B_s, which reused C2's count names for byte terms.
     - The CI child and S3 add J to the S8 readiness plan, the generator, `docs/HA-ACA.md` and the S3 plan.
   - (c) Before delivery: the live attempt reclaims its own superseded spools. This is a narrow exception to 24(j):
     - Only the live attempt, with its fence re-checked immediately before the unlink.
@@ -3134,6 +3140,12 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 - **Decision 31(c) design accepted (2026-12-02; S3 design at `497de678` and `3d5adb79`):**
   - Approved: S3's (a), 31(c) against the fake port, and (b), the flip on `mahpate-ha-s3-flip`, which stays out of batches until C2. S3's rows come first once S7a's bootstrap lands.
   - `AttemptWork::reclaim_spool` is a required trait method, with no refusing default. C2 must implement it.
+  - The live attempt journals each reclamation through `reclaim_spool` before the unlink. Its cross-check refuses with `Unknown::Invalid` (503) unless this attempt's journal holds:
+    - the spool's `reserve_spool` registration;
+    - a `Materialized` settle of exactly these bytes;
+    - no earlier reclaim entry;
+    - and the path, recomputed from the spool ID under this attempt's `backup-state/staging`, matches.
+  - Any refusal keeps the spool and is never retried. The latest confirmed spool is always kept, and dead attempts' spools are never reclaimed.
   - B04 is re-frozen to two oracles:
     - `b04_claim_is_not_readiness`: a transfer during the pre-bind park refuses A's start with 503 `writer_authority_unavailable`, no listener and exit 1;
     - `b04_post_bind_claim_is_not_readiness` at `@2`: A binds, then its first archive refuses with 503.
