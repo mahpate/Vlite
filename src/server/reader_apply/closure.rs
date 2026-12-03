@@ -457,6 +457,60 @@ impl ParentHeld {
         Ok(cloud::sha_hex(&encode(&self.receipt.plan)?))
     }
 
+    pub(in crate::server) fn supersede(
+        mut self,
+        port: &impl ClosurePort,
+        index: &impl ClosureIndex,
+        sets: &cloud::Sets,
+        verified: &VerifiedEnrollment,
+    ) -> Result<ParentHeld> {
+        let history = journal::load(port, index, &self.receipt.plan.binding, &self.owner)?;
+        if history.digest.as_deref() != Some(&self.checkpoint)
+            || history.receipt.as_ref() != Some(self.receipt.as_ref())
+        {
+            return Err(ClosureError::Changed("prepared checkpoint"));
+        }
+        let plan = port.plan()?;
+        if plan.binding != self.receipt.plan.binding {
+            return Err(ClosureError::Changed("lifecycle binding"));
+        }
+        validate_plan(&plan)?;
+        authenticate(port, sets, verified, &plan)?;
+        let superseding = plan.inventory == self.receipt.plan.inventory
+            && plan.route.generation > self.receipt.plan.route.generation;
+        if !superseding {
+            return Err(ClosureError::Changed("superseding plan"));
+        }
+        let pins = raw_pins(port, sets)?;
+        let kind = kind(&plan.binding, &plan.inventory, &pins)?;
+        if pins != self.receipt.pins || kind != self.receipt.kind {
+            return Err(ClosureError::Changed("superseding plan"));
+        }
+        for held in self
+            .receipt
+            .old_holds
+            .iter()
+            .chain(&self.receipt.replacement_holds)
+        {
+            require_held(port, held)?;
+        }
+        self.receipt.plan = plan;
+        validate_holds(&self.receipt)?;
+        check_sources(port, sets, verified, &self.receipt)?;
+        let checkpoint =
+            journal::checkpoint(port, index, &self.owner, &history.entries, &self.receipt)?;
+        for held in self
+            .receipt
+            .old_holds
+            .iter()
+            .chain(&self.receipt.replacement_holds)
+        {
+            require_held(port, held)?;
+        }
+        self.checkpoint = checkpoint;
+        Ok(self)
+    }
+
     /// Route publication is allowed only after `begin` returns this owned state.
     pub(in crate::server) fn finish(
         mut self,
@@ -1098,3 +1152,7 @@ mod tests;
 #[cfg(test)]
 #[path = "closure/authority_tests.rs"]
 mod authority_tests;
+
+#[cfg(test)]
+#[path = "closure/supersede_tests.rs"]
+mod supersede_tests;

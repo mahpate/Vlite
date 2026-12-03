@@ -169,6 +169,18 @@ pub(super) fn load(
                         history.prepared = Some(digest.clone());
                     }
                     Some(prior)
+                        if prior.phase == Phase::Prepared && receipt.phase == Phase::Prepared =>
+                    {
+                        let mut expected = prior.clone();
+                        expected.plan.route = receipt.plan.route.clone();
+                        let superseding = expected == receipt
+                            && receipt.plan.route.generation > prior.plan.route.generation;
+                        if !superseding {
+                            return Err(ClosureError::Changed("superseding plan"));
+                        }
+                        history.prepared = Some(digest.clone());
+                    }
+                    Some(prior)
                         if prior.phase == Phase::Prepared && receipt.phase == Phase::Drained =>
                     {
                         let mut expected = prior.clone();
