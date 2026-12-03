@@ -19,6 +19,35 @@ fn golden_v1() {
     );
 }
 
+/// Slice E ruling D7: an attempt's item evidence encoding is versioned by
+/// its context's measurement, `attempt-v3` unmeasured and `attempt-v4`
+/// measured (as a registered attempt's, `golden_v2_all_attempt_shapes_replay`).
+/// Both carry the exact native observed revision.
+#[test]
+fn golden_v3_and_v4_item_evidence() {
+    let (_, mut fake) = fixture();
+    let mut attempt = roster(&mut fake).attempts[0].clone();
+    let mut digests = Vec::new();
+    for measurement in [
+        None,
+        Some(MeasurementProfile {
+            measurement_profile_id: "test-only-measurement".into(),
+            capacity_profile_digest: "test-only-capacity-digest".into(),
+        }),
+    ] {
+        attempt.key.context.measurement = measurement;
+        let item = classify(&attempt, None, None, None, Ok(OwnerWitness::Closed));
+        digests.push(records::hex(&item.evidence_digest));
+    }
+    assert_eq!(
+        digests,
+        [
+            "90a7758e51bb8d9ba6901d9867d98ccbc828300593f0db54fd8f5df57c3597a7",
+            "19f891e3fce48db8fd3cf43a25a51c8b8b23016f3f6783c0266768d165f5ec21"
+        ]
+    );
+}
+
 use crate::server::cloud_backup::{Blob, Cond, ObjectStore, StoreError};
 use std::cell::Cell;
 use std::collections::BTreeMap;

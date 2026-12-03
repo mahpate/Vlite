@@ -1726,6 +1726,40 @@ mod flow {
         }
     }
 
+    /// Section 9 step 6 (CR-S3-7): the permitted restore is verified as the
+    /// authority's base. A base whose HA scope is not the record's (its
+    /// installation or its scope ID) is refused as a base mismatch after its
+    /// download, before anything is installed or claimed: the attempt is
+    /// quarantined at its intent and keeps its charge.
+    #[test]
+    fn a_restored_base_of_another_scope_is_refused_and_quarantined() {
+        for (byte, installation) in [(0x93, true), (0x94, false)] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            let mut record = fixture.record();
+            if installation {
+                record.installation_id = "other".into();
+            } else {
+                record.scope_id = "other".into();
+            }
+            fixture
+                .env
+                .meta
+                .set_raw(AUTHORITY, &serde_json::to_vec(&record).unwrap());
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_authority_base_mismatch");
+            let attempt = fixture.attempt(&hex(byte));
+            quarantined(&attempt, "writer_authority_base_mismatch", "intent");
+            assert!(!attempt.join("database.vlite").exists());
+            let charges = fixture.ledger()["reservations"].clone();
+            assert_eq!(charges.as_array().unwrap().len(), 1, "{charges}");
+            assert_eq!(charges[0]["owner"], hex(byte), "{charges}");
+            assert_eq!((fixture.env.pins(), fixture.puts()), (0, 0));
+            assert!(fixture.record().writer_id.is_none());
+        }
+    }
+
     /// A startup that stops between the restore and the claim leaves the
     /// attempt quarantined, never resumable.
     #[test]
