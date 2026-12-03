@@ -143,29 +143,67 @@ try {
         # The body's first statement that can return early with ?, comments aside.
         return @($Body | Select-Object -Skip 1 | Where-Object { -not $_.StartsWith('//') -and $_.Contains('?') })[0]
     }
+    function Get-SourceExits([string[]]$Body, [int]$From, [int]$To) {
+        # E4c: the lines from $From up to, not including, $To that can leave the function early (a
+        # return, or the ? operator), comments aside. A guard that pins them fails on any new gate.
+        return ,@(for ($i = [Math]::Max($From, 0); $i -lt $To; $i++) {
+            if (-not $Body[$i].StartsWith('//') -and ($Body[$i] -cmatch '\breturn\b' -or $Body[$i].Contains('?'))) { $Body[$i] }
+        })
+    }
     # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
     # then checks the profile, the claim and the base. The gates before the read are w0's own
     # configuration, which body admission checks.
     $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
     Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
         'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'return Err(image::base_missing());')) 'prepare_image no longer reads the authority, then checks the profile, the claim and the base: re-derive S8-03''s refusals'
+    # E4c: and it has no other gate up to the base check, so w0's first refusal is the read's.
+    $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
+    Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
+        'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
+        'let root = image::validate_root(root)?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
+        'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/authority.rs' 'impl From<AuthorityError> for ApiError {') @('AuthorityError::Missing => (',
         '"writer_authority_missing",', 'AuthorityError::Exists => (')) 'A missing authority record is no longer writer_authority_missing'
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/writer_authority.rs' 'fn describe(') @('let error = ApiError::from(error);',
         'format!("{}: {}", error.code, error.message)')) 'A refused authority read no longer starts with its code'
     Assert (((Get-SourceCodes (Get-RustFunction 'src/server/writer_authority/image.rs' 'pub(in crate::server) fn base_missing(')) -join ',') -ceq 'writer_image_base_missing') 'A missing base is no longer writer_image_base_missing'
     # Ruling B: set_readers' first gate for the seeded tenant, from the code order.
-    # (1) work sweeps cancelled releases, reading the published control state, before it selects;
-    # it loads a named operation of any kind but selects only creates without one, so the row
-    # names --operation; a selected reader change runs readers::run.
-    Assert (Test-SourceOrder (Get-RustFunction 'src/server/tenant_provisioning/admin.rs' 'pub(super) fn work(') @('super::worker::release_cancelled(',
-        'super::worker::work(')) 'tenant-deployment work no longer sweeps before it selects: re-derive S8-09-set-readers'
+    # (1) The work verb without --authority-target-file is Command::Work, which runs work: a thin
+    # wrapper that hands work_with no transfer authority (S5's transfer verbs, decision 23(a)).
+    # work_with sweeps cancelled releases, reading the published control state, then routes only
+    # a Transfer away (work_transfer, or transfer_cli_only without an authority), then selects. Its
+    # only other exit before worker::work is a malformed ID's refusal, before the sweep (E4c).
+    # worker::work loads a named operation of any kind but selects only creates without one, so
+    # the row names --operation, and it runs a selected reader change through readers::run, with
+    # no exit in between.
+    $admin = 'src/server/tenant_provisioning/admin.rs'
+    $verbs = Get-RustFunction $admin 'pub(super) fn run('
+    $workArm = (Get-SourceLines $verbs @('Command::Work {'))[0]
+    Assert ($workArm -ge 0 -and (@($verbs[$workArm..($workArm + 4)]) -join ' ') -ceq 'Command::Work { operation, attempt, client_id, } => work(') 'The work verb no longer runs work: re-derive S8-09-set-readers'
+    $wrapper = Get-RustFunction $admin 'pub(super) fn work('
+    $delegation = (Get-SourceLines $wrapper @(') -> Result<Value, ApiError> {'))[0]
+    Assert ($delegation -ge 0 -and (@($wrapper | Select-Object -Skip ($delegation + 1)) -join ' ') -ceq
+        'work_with( deployments, log, proofs, adapter, operation, None, attempt, now, ) }') 'work no longer only hands work_with no transfer authority: re-derive S8-09-set-readers'
+    $workWith = Get-RustFunction $admin 'fn work_with('
+    $withAnchors = @('super::worker::release_cancelled(', 'match (intent.kind() == Kind::Transfer, authority) {', '(false, None) => {}', 'let Some(done) = super::worker::work(')
+    Assert (Test-SourceOrder $workWith $withAnchors) 'work_with no longer sweeps, then routes only a Transfer away, then selects: re-derive S8-09-set-readers'
+    $withLines = Get-SourceLines $workWith $withAnchors
+    $withExits = Get-SourceExits $workWith 1 $withLines[3]
+    Assert (($withExits -join "`n") -ceq (@('return Err(ApiError::new(', 'return Err(error);', 'let intent = deployments.ops.load(id).map_err(decorate)?.intent;', 'return work_transfer(',
+        '(true, None) => return Err(decorate(transfer::cli_only())),', '(false, Some(_)) => return Err(decorate(not_a_transfer())),',
+        'return Err(decorate(not_a_transfer()));') -join "`n")) "work_with's exits before worker::work changed: re-derive S8-09-set-readers:`n$($withExits -join "`n")"
+    $malformed = (Get-SourceLines $workWith @('if operation.is_some_and(|id| !is_hex(id, 32)) {'))[0]
+    Assert ($malformed -ge 0 -and $malformed -lt $withLines[0] -and (@($workWith[$malformed..($malformed + 3)]) -join ' ') -ceq
+        'if operation.is_some_and(|id| !is_hex(id, 32)) { return Err(ApiError::new( StatusCode::NOT_FOUND, "operation_not_found",') 'work_with''s first exit is no longer only a malformed ID''s, before the sweep: re-derive S8-09-set-readers'
     Assert ((Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'pub(super) fn release_cancelled(') -ccontains 'let (snapshot, _) = objects.read()?;') 'The release sweep no longer reads the published control state'
     $select = Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'fn select('
     Assert ($select -ccontains 'return ops.load(id).map(Some);' -and
         $select -ccontains 'if loaded.intent.kind() == Kind::Create && provisionable(&snapshot, &loaded.intent) {') 'work no longer loads a named operation of any kind, or selects only creates without one'
-    Assert (Test-SourceOrder (Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'pub(super) fn work(') @('let Some(loaded) = select(objects, ops, operation)? else {',
+    $workerWork = Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'pub(super) fn work('
+    Assert (Test-SourceOrder $workerWork @('let Some(loaded) = select(objects, ops, operation)? else {',
         'Kind::SetReaders => (', 'readers::run(')) 'work no longer runs a selected reader change through readers::run'
+    $workerExits = Get-SourceExits $workerWork 1 (Get-SourceLines $workerWork @('readers::run('))[0]
+    Assert (($workerExits -join "`n") -ceq (@('let Some(loaded) = select(objects, ops, operation)? else {', 'return Ok(None);') -join "`n")) "worker::work's exits before readers::run changed: re-derive S8-09-set-readers:`n$($workerExits -join "`n")"
     # (2) startable reads the published control state and passes a fresh present-fleet change: its
     # own codes need an ended, withdrawn, cancelled or foreign-claimed operation, or a removal.
     $startable = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'fn startable('
