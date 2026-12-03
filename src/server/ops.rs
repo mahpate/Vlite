@@ -403,21 +403,23 @@ impl Ops {
                         Ok((guard, _)) => guard,
                         Err(_) => return,
                     };
-                    // DD-009 S7 hook item 5: the fault harness's archive
-                    // trigger is polled on every wake, nothing due or not,
-                    // once this lock is released.
-                    if let Some(poll) = ha_archive_poll(&inner) {
+                    // Poll admission retries in ordinary builds too, even
+                    // when no scheduled archive or fault trigger is due.
+                    if let Some(poll) = ha_archive_poll(&inner)
+                        .or_else(|| inner.cloud.clone().filter(|_| !inner.stopped))
+                    {
                         break (false, false, None, Some(poll));
                     }
                 }
             };
-            // The cloud cycle runs on its own thread (uploads can be long).
+            // Scheduled uploads retain their own worker thread.
             if let Some((runtime, handle)) = cloud {
                 runtime.start_claimed(handle);
             }
-            // Outside the ops and database locks; a triggered archive cycle
-            // runs on its own thread, as a scheduled one does.
+            // Admission retries do I/O outside the ops and database locks.
+            // Triggered archive cycles still run on their own thread.
             if let Some((runtime, handle)) = poll {
+                runtime.poll_admission_record(&handle);
                 runtime.poll_ha_archive(&handle);
             }
             if auto {
