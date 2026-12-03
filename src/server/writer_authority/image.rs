@@ -39,6 +39,7 @@ use super::super::{
 };
 
 pub(in crate::server) mod capacity;
+pub(in crate::server) mod journal;
 mod root;
 #[cfg(test)]
 mod tests;
