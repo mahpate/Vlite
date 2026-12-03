@@ -12,6 +12,8 @@
 //! writing: the server's offline attempt reader and a witness snapshot.
 //! `capacity` generates a disposable start's writer-image capacity file from
 //! the binary's own read-only probe, and checks it before writing it.
+//! `successor` starts the successor B of a transfer on its own image root,
+//! and checks that it reached S_B.
 //!
 //! Each target that loads this layer (`#[path]`, as
 //! `tests/ha_disposable_writer_azurite.rs` does) declares its tests with
@@ -54,6 +56,7 @@ pub mod http;
 pub mod image_root;
 pub mod process;
 pub mod refusals;
+pub mod successor;
 pub mod watchdog;
 
 mod error;
