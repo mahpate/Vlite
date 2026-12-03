@@ -119,6 +119,7 @@ $script:VLiteS8ManagedGroupId = "/subscriptions/$script:VLiteS8Subscription/reso
 # secret-volume and exec probes; the test environment hosts the original app.
 $script:VLiteS8EnvironmentId = "$script:VLiteS8Root/providers/Microsoft.App/managedEnvironments/vlite-ha-qual-env-20261128"
 $script:VLiteS8WriterProfile = 'disposable-v1'
+$script:VLiteS8ServerCommand = '/usr/local/bin/vlite-server'
 # Frozen help text, dd009-s2-interface.md section 1; any change is an interface change.
 $script:VLiteS8HelpLine = '[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)'
 $script:VLiteS8Flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file',
@@ -452,6 +453,11 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
         $containers[0].name -cne 'vlite') { throw "$label must have a single vlite container" }
     $container = $containers[0]
     if ($container.image -cne $Context.imageReference) { throw "$label image must be the phase-1 digest" }
+    # The role checks below read args, so they see the whole command line only when command is the server alone.
+    $command = $container.command
+    if ($command -isnot [array] -or $command.Count -ne 1 -or $command[0] -cne $script:VLiteS8ServerCommand) {
+        throw "$label command must be exactly [`"$script:VLiteS8ServerCommand`"]: no shell and no flags outside args"
+    }
     $environment = @()
     if ($container.Contains('env')) { $environment = $container.env }
     if ($environment -isnot [array]) { throw "$label env must be an array" }
@@ -486,6 +492,11 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
                 -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $root -lt 0 -or $root + 1 -ge $arguments.Count -or
                 $arguments[$root + 1] -cnotmatch '\A/data/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z') {
                 throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data (ruling A: no legacy writer runs on a marked record)"
+            }
+            # F2 ruling 4: the product refuses these at startup (writer_memory_bindings_unsupported); admission refuses first.
+            if ($arguments -ccontains '--memory-bindings-file' -or
+                @($environment | Where-Object { $_.name -ceq 'VLITE_MEMORY_BINDINGS_FILE' }).Count) {
+                throw "$label must not configure memory bindings (--memory-bindings-file or VLITE_MEMORY_BINDINGS_FILE): a disposable-v1 writer serves none (decision 27(a))"
             }
         }
         'rd' {

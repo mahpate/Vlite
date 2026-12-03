@@ -3,7 +3,10 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::{Barrier, Site, arm, disarm, release, wait_arrival};
-use crate::server::authority::{AuthorityStore, Observed};
+use crate::server::authority::{AuthorityError, AuthorityStore, Observed};
+use crate::server::writer_authority::bootstrap::{
+    Expected, Refused, Step, observation, prepare_transfer_once,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -595,54 +598,37 @@ impl Shared {
             json!(command),
             json!({"prefix":store.prefix()}),
         );
-        let observed = store
-            .read()
-            .map_err(|e| Error::new("authority_read", format!("{e:?}")))?;
-        self.journal(
-            "transfer_observed",
-            Some(id),
-            json!(command),
-            observation(&observed),
-        );
-        if observed.record.epoch != *expected_epoch
-            || *expected_epoch != site.epoch
-            || observed.record.revision != *expected_revision
-            || observed.etag != *expected_etag
-            || observed.record.scope_id != site.tenant
-        {
-            return Err(Error::new(
-                "authority_mismatch",
-                "intent does not match observation",
-            ));
-        }
-        let cas = store.prepare_transfer(&observed, *expected_epoch, expected_revision);
-        self.journal(
-            "transfer_cas",
-            Some(id),
-            json!(command),
-            match &cas {
-                Ok(value) => json!({"ok":true,"observed":observation(value)}),
-                Err(error) => json!({"ok":false,"error":format!("{error:?}")}),
+        let expected = Expected {
+            epoch: *expected_epoch,
+            revision: expected_revision,
+            etag: expected_etag,
+        };
+        let outcome = |result: &Result<Observed, AuthorityError>| match result {
+            Ok(value) => json!({"ok":true,"observed":observation(value)}),
+            Err(error) => json!({"ok":false,"error":format!("{error:?}")}),
+        };
+        let (cas, readback) = prepare_transfer_once(
+            &store,
+            &expected,
+            |observed| *expected_epoch == site.epoch && observed.record.scope_id == site.tenant,
+            |step| {
+                let (event, detail) = match step {
+                    Step::Observed(observed) => ("transfer_observed", observation(observed)),
+                    Step::Cas(cas) => ("transfer_cas", outcome(cas)),
+                    Step::Readback(readback) => ("transfer_readback", outcome(readback)),
+                };
+                self.journal(event, Some(id), json!(command), detail);
             },
-        );
-        let readback = store.read();
-        self.journal(
-            "transfer_readback",
-            Some(id),
-            json!(command),
-            match &readback {
-                Ok(value) => json!({"ok":true,"observed":observation(value)}),
-                Err(error) => json!({"ok":false,"error":format!("{error:?}")}),
-            },
-        );
-        let cas = cas.map_err(|e| Error::new("authority_cas", format!("{e:?}")))?;
-        let readback = readback.map_err(|e| Error::new("authority_readback", format!("{e:?}")))?;
-        if cas != readback {
-            return Err(Error::new(
-                "readback_changed",
-                "authority changed after CAS",
-            ));
-        }
+        )
+        .map_err(|refused| match refused {
+            Refused::Read(e) => Error::new("authority_read", format!("{e:?}")),
+            Refused::Mismatch(_) => {
+                Error::new("authority_mismatch", "intent does not match observation")
+            }
+            Refused::Cas(e, _) => Error::new("authority_cas", format!("{e:?}")),
+            Refused::Readback(_, e) => Error::new("authority_readback", format!("{e:?}")),
+            Refused::Changed(..) => Error::new("readback_changed", "authority changed after CAS"),
+        })?;
         Ok(json!({"cas":observation(&cas),"readback":observation(&readback)}))
     }
 
@@ -722,10 +708,6 @@ impl Shared {
             );
         }
     }
-}
-
-fn observation(value: &Observed) -> Value {
-    json!({"record":value.record,"etag":value.etag})
 }
 
 fn parse_barrier(name: &str) -> Result<Barrier, Error> {
