@@ -187,7 +187,7 @@ try {
     $arm.PutDelay = 2
     $script:Sleeps.Clear()
     $deleted = & $transport @{ action = 'DeleteExact'; id = $ids.apps.w0 }
-    Assert ($deleted.status -ceq 'Absent' -and $deleted.settled -and $script:Sleeps.Count -eq 2) 'Delete did not wait for the absence'
+    Assert ($deleted.status -ceq 'Absent' -and $deleted.settled -and $script:Sleeps.Count -eq 3) 'Delete did not wait for the operation and absence'
     Assert ((& $transport @{ action = 'DeleteExact'; id = $ids.apps.w0 }).status -ceq 'Absent') 'Deleting an absent resource (204) failed'
     Add-Fault $arm DELETE "$($ids.apps.w0)?*" 404 (ConvertTo-ErrorBody 'ResourceNotFound')
     Assert ((& $transport @{ action = 'DeleteExact'; id = $ids.apps.w0 }).status -ceq 'Absent') 'A ResourceNotFound delete was refused'
@@ -196,7 +196,7 @@ try {
         Refuses { & $transport @{ action = 'DeleteExact'; id = $ids.apps.w1 } } 'DeleteExact failed'
     }
     $arm.DeleteDelay = 50
-    Refuses { & $slow @{ action = 'DeleteExact'; id = $ids.apps.w1 } } 'Absent state not settled before the deadline'
+    Refuses { & $slow @{ action = 'DeleteExact'; id = $ids.apps.w1 } } 'operation not settled before the deadline'
     $arm.DeleteDelay = 2
     foreach ($write in Get-Writes $arm) {
         Assert ($write.path.Substring(0, $write.path.IndexOf('?')) -cin $owned) "Write outside the plan-owned IDs: $($write.method) $($write.path)"
@@ -432,6 +432,295 @@ try {
     Refuses { Read-VLiteS8BaselineFile (Join-Path $script:VLiteS8Repo 'baseline.json') $plan } 'outside the checkout'
     Refuses { Save-VLiteS8Baseline (Join-Path $scratch 'other.json') $plan (@{ complete = $false }) } 'incomplete/truncated'
     Assert (-not (Test-Path -LiteralPath (Join-Path $scratch 'other.json'))) 'A refused baseline was written'
+    # Safety regressions run independently so the red run reports every failing check.
+    $safetyFailures = [Collections.Generic.List[string]]::new()
+    function Safety([string]$Name, [scriptblock]$Test) {
+        try { & $Test; Write-Output "PASS $Name" } catch { $safetyFailures.Add($Name); Write-Output "FAIL $Name : $($_.Exception.Message)" }
+    }
+    function New-SafetyFixture {
+        $a = New-VLiteS8FakeArm
+        $t = New-TestTransport $a
+        @{ arm = $a; transport = $t; baseline = (Read-VLiteS8Baseline $plan $t)
+            ledger = [Collections.Generic.List[object]]::new() }
+    }
+    function Add-SafetyIdentity($F, [string]$Role = 'w0', [scriptblock]$Persist = { param($r) }) {
+        Invoke-VLiteS8Create $plan $F.ledger (Get-VLiteS8OwnedEntry $plan $ids.identities[$Role]) $F.transport $Persist
+    }
+    foreach ($enforce in @($true, $false)) {
+        Safety "F1 same-ID create enforce=$enforce" {
+            $f = New-SafetyFixture
+            $type = 'Microsoft.ManagedIdentity/userAssignedIdentities'
+            if ($null -eq $f.arm.EnforceCreate) { $f.arm.EnforceCreate = @{} }
+            $f.arm.EnforceCreate[$type] = $enforce
+            $insert = {
+                param($r)
+                if ($r.result -ceq 'Dispatched') {
+                    Add-VLiteS8FakeArmItem $f.arm $r.resourceId $r.resourceType @{
+                        name = 'foreign'; tags = @{ owner = 'foreign' }; properties = @{} }
+                }
+            }
+            Refuses { Add-SafetyIdentity $f w0 $insert } 'Unknown|foreign'
+            Assert ($f.ledger[0].result -ceq 'Unknown') 'F1 adopted a same-ID resource'
+            $put = @($f.arm.Requests | Where-Object { $_.method -ceq 'PUT' })[0]
+            Assert ($put.headers['If-None-Match'] -ceq '*') 'F1 missing create precondition'
+            if ($enforce) { Assert ($f.arm.Items[$ids.identities.w0].doc.tags.owner -ceq 'foreign') 'F1 overwrote foreign tags' }
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'Unknown|foreign'
+            Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0) 'F1 deleted foreign resource'
+        }
+    }
+    Safety 'F2 conditional DELETE retains replacement' {
+        $f = New-SafetyFixture
+        $null = Add-SafetyIdentity $f
+        Assert ($null -ne $f.ledger[0].etag) 'F2 ETag not journaled'
+        $a = $f.arm
+        $send = {
+            param($m, $p, $b, $h)
+            if ($m -ceq 'DELETE') {
+                Add-VLiteS8FakeArmItem $a $ids.identities.w0 'Microsoft.ManagedIdentity/userAssignedIdentities' @{
+                    name = 'foreign'; tags = @{ owner = 'foreign' }; properties = @{} }
+            }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $f.transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } '412|foreign'
+        Assert ($a.Items.ContainsKey($ids.identities.w0)) 'F2 deleted a foreign replacement'
+        $delete = @($a.Requests | Where-Object { $_.method -ceq 'DELETE' })[0]
+        Assert ($delete.headers['If-Match'] -ceq $f.ledger[0].etag) 'F2 missing delete precondition'
+    }
+    Safety 'F2 incarnation blocks marker-preserving replacement' {
+        $f = New-SafetyFixture
+        $null = Add-SafetyIdentity $f
+        $doc = Copy-VLiteS8FakeArmValue $f.arm.Items[$ids.identities.w0].doc
+        Add-VLiteS8FakeArmItem $f.arm $ids.identities.w0 'Microsoft.ManagedIdentity/userAssignedIdentities' $doc
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'createdAt|foreign'
+        Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0) 'F2 replacement reached DELETE'
+    }
+    Safety 'F3 surviving subscription run grant is reported, not deleted' {
+        $f = New-SafetyFixture
+        $null = Add-SafetyIdentity $f
+        $foreignGrant = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555"
+        $f.arm.Inherited.Add(@{ id = $foreignGrant; properties = @{ scope = "/subscriptions/$subscription"
+            principalId = $f.ledger[0].principalId; roleDefinitionId = 'fixture' } })
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) }
+        Refuses { Test-VLiteS8Postflight $plan $f.baseline $f.ledger $f.transport } ([regex]::Escape($foreignGrant))
+        Assert (@($f.arm.Inherited | Where-Object { $_.id -ceq $foreignGrant }).Count -eq 1) 'F3 automatically deleted foreign-scope grant'
+        Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' -and $_.path -clike "$foreignGrant*" }).Count -eq 0) 'F3 attempted outside-RG delete'
+    }
+    Safety 'F4 durable interrupted delete resumes remaining cleanup' {
+        $f = New-SafetyFixture
+        $null = Add-SafetyIdentity $f
+        $null = Add-SafetyIdentity $f w1
+        $path = Join-Path $scratch 'safety-delete.jsonl'
+        $disk = New-VLiteS8LedgerWriter $path
+        # Replay the initial states to a durable journal, then inject one failed terminal append.
+        foreach ($r in $f.ledger) {
+            $opening = Copy-VLiteS8FakeArmValue $r; $opening.result = 'Planned'; & $disk $opening
+            & $disk $r
+        }
+        $fault = @{ once = $true }
+        $crash = { param($r)
+            if ($r.result -ceq 'Absent' -and $fault.once) { $fault.once = $false; throw 'fixture terminal append failed' }
+            & $disk $r
+        }.GetNewClosure()
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup $crash } 'fixture terminal append'
+        $f.ledger = Read-VLiteS8Ledger $path $plan
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup $disk
+        Assert (@($f.ledger | Where-Object { $_.result -ceq 'Absent' -and $_.cleanupState -ceq 'Confirmed' }).Count -eq 2) 'F4 cleanup did not resume'
+    }
+    Safety 'F4 reconciler refuses foreign object' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $r.cleanupState = 'Unknown'
+        $r.deleteAccepted = $true
+        $f.arm.Items[$r.resourceId].doc.tags.owner = 'foreign'
+        $f.arm.Items[$r.resourceId].doc.tags.vliteMeasurementOwner = 'foreign'
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'foreign'
+        Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0) 'F4 re-deleted foreign object'
+    }
+    Safety 'F5 phase two rejects NSG rule drift' {
+        $f = New-SafetyFixture
+        $nsg = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.Network/networkSecurityGroups' })[0].id
+        $f.arm.Items[$nsg].doc.properties.securityRules = @(@{ name = 'allow-all'; properties = @{ access = 'Allow' } })
+        Add-VLiteS8FakeArmItem $f.arm $ids.registry 'Microsoft.ContainerRegistry/registries' @{
+            name = 'registry'; tags = @{ vliteMeasurement = $runId }; properties = @{} }
+        $phasePlan = Copy-VLiteS8FakeArmValue $plan; $phasePlan.image = @{ registryId = $ids.registry }
+        Refuses { Assert-VLiteS8PhaseTwoStart $phasePlan $f.baseline $f.transport } 'baseline'
+    }
+    foreach ($kind in @('resource', 'group')) {
+        Safety "F5 postflight rejects ordinary $kind tag drift" {
+            $f = New-SafetyFixture
+            if ($kind -ceq 'resource') { $f.arm.Items[$originalApp].doc.tags.owner = 'drift' }
+            else { $f.arm.Groups[0].tags.owner = 'drift' }
+            Refuses { Test-VLiteS8Postflight $plan $f.baseline $f.ledger $f.transport } 'baseline|changed|drift'
+        }
+    }
+    foreach ($reconcile in @($false, $true)) {
+        Safety "F6 running DELETE cannot settle on 404 reconcile=$reconcile" {
+            $f = New-SafetyFixture
+            $r = Add-SafetyIdentity $f
+            $url = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/safety?api-version=2023-01-31"
+            $a = $f.arm; $poll = @{ count = 0 }
+            $send = {
+                param($m, $p, $b, $h)
+                if ($p -ceq $url.Substring('https://management.azure.com'.Length)) {
+                    $poll.count++
+                    return (New-VLiteS8FakeArmResponse 200 @{ status = $(if ($poll.count -eq 1) { 'InProgress' } else { 'Failed' }) })
+                }
+                if ($m -ceq 'DELETE') {
+                    $null = $a.Items.Remove($r.resourceId)
+                    return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = $url; 'Retry-After' = '1' } }
+                }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h
+            }.GetNewClosure()
+            $f.transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+            if ($reconcile) {
+                $r.cleanupState = 'Unknown'; $r.deleteAccepted = $true; $r.deleteOperationUrl = $url
+                $null = $a.Items.Remove($r.resourceId)
+            }
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'operation.*Failed'
+            Assert ($poll.count -eq 2 -and $r.cleanupState -cne 'Confirmed') 'F6 accepted absence before terminal operation'
+        }
+    }
+    Safety 'F6 foreign operation URL refuses before credentialed GET' {
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $send = {
+            param($m, $p, $b, $h)
+            if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "https://foreign.invalid/subscriptions/$subscription/operations/x" } } }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        Refuses { & $t @{ action = 'DeleteExact'; id = $ids.identities.w0 } } 'operation URL'
+    }
+    Safety 'F1 create 412 never confirms' {
+        $f = New-SafetyFixture
+        $other = New-SafetyFixture
+        $null = Add-SafetyIdentity $other
+        $matching = Copy-VLiteS8FakeArmValue $other.arm.Items[$ids.identities.w0].doc
+        $race = { param($r)
+            if ($r.result -ceq 'Dispatched') {
+                Add-VLiteS8FakeArmItem $f.arm $r.resourceId $r.resourceType $matching
+            }
+        }
+        Refuses { Add-SafetyIdentity $f w0 $race } 'Unknown'
+        Assert ($f.ledger[0].result -ceq 'Unknown') 'F1 412 confirmed'
+        Refuses { Resolve-VLiteS8Operation $plan $f.ledger[0] $f.transport { param($r) } } 'foreign'
+    }
+    Safety 'F2 ignoring DELETE precondition retains documented residual' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $f.arm.EnforceDelete[$r.resourceType] = $false
+        $t = New-TestTransport $f.arm
+        $receipt = & $t @{ action = 'DeleteExact'; id = $r.resourceId; etag = '"wrong-etag"' }
+        Assert ($receipt.status -ceq 'Absent') 'Ignoring provider must model the exclusive-use residual, not pretend header support'
+    }
+    Safety 'F1 missing systemData is explicit markers-only evidence' {
+        $f = New-SafetyFixture
+        $f.arm.OmitSystemData['Microsoft.ManagedIdentity/userAssignedIdentities'] = $true
+        $r = Add-SafetyIdentity $f
+        Assert ($r.ownershipProof -ceq 'markers-only' -and $null -eq $r.createdAt) 'Missing systemData proof not disclosed'
+        Assert ($r.exclusiveResourceGroup -eq $false) 'Offline fixture invented an exclusive-use attestation'
+    }
+    Safety 'F2 precondition conflicts never replay or adopt' {
+        foreach ($status in @(409, 412)) {
+            $f = New-SafetyFixture
+            $r = Add-SafetyIdentity $f
+            Add-Fault $f.arm DELETE "$($r.resourceId)?*" $status (ConvertTo-ErrorBody 'Conflict')
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } "HTTP $status"
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'foreign'
+            Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'Conflict retried a DELETE'
+        }
+    }
+    Safety 'F4 no durable receipt cannot settle a bare 404' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $r.cleanupState = 'Dispatched'
+        $null = $f.arm.Items.Remove($r.resourceId)
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'bare 404'
+    }
+    Safety 'F4 owned present reconciliation remains durably pending until deleted' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $r.cleanupState = 'Dispatched'
+        $states = [Collections.Generic.List[string]]::new()
+        $persist = { param($record) $states.Add($record.cleanupState) }.GetNewClosure()
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup $persist
+        Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and
+            -not $states.Contains('NotStarted')) 'F4 reconciler erased a durable pending deletion'
+    }
+    Safety 'F3 principal discovery pages all scopes without unrelated grants' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        foreach ($index in 1..4) {
+            $scope = "/subscriptions/$subscription/resourceGroups/foreign-$index"
+            $f.arm.Inherited.Add(@{ id = "$scope/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid "outside-$index")"
+                properties = @{ scope = $scope; principalId = $r.principalId; roleDefinitionId = 'fixture' } })
+        }
+        $found = & $f.transport @{ action = 'PrincipalAssignments'; principalId = $r.principalId }
+        Assert (@($found).Count -eq 4 -and @($found | Where-Object { $_.properties.principalId -cne $r.principalId }).Count -eq 0) 'F3 incomplete or unfiltered principal discovery'
+    }
+    Safety 'F6 operation URL guards and principal GUID guards do not send' {
+        foreach ($url in @("http://management.azure.com/subscriptions/$subscription/operations/x",
+            "https://management.azure.com@foreign.invalid/subscriptions/$subscription/operations/x",
+            "https://management.azure.com/subscriptions/$subscription/../../other/operations/x",
+            "https://management.azure.com/subscriptions/$subscription/operations/x#fragment",
+            "https://management.azure.com/subscriptions/$subscription/operations/%2foutside",
+            'https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/operations/x')) {
+            Refuses { Get-VLiteS8ArmOperationPath $url } 'operation URL'
+        }
+        foreach ($principal in @('x', "' or true", 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', '../x')) {
+            Refuses { Get-VLiteS8PrincipalAssignmentsPath $principal } 'GUID'
+        }
+        $a = New-VLiteS8FakeArm
+        $state = @{ Send = $a.Send }
+        $list = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments"
+        foreach ($query in @('api-version=2022-04-01', 'api-version=2022-04-01&%24filter=anything',
+            'api-version=2022-04-01&%24filter=principalId%20eq%20%27bad%27',
+            'api-version=2022-04-01&extra=x', 'api-version=2022-04-01&api-version=2022-04-01')) {
+            Refuses { Invoke-VLiteS8Arm $state GET "$($list)?$query" $null } 'principal-scoped assignment list'
+        }
+        Assert ($a.Requests.Count -eq 0) 'Principal query guard reached ARM'
+    }
+    Safety 'F6 successful operation is polled before exact absence and honors Retry-After' {
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $r = Add-SafetyIdentity $f
+        $r.cleanupState = 'Dispatched'
+        $a.DeleteDelay = 1
+        # A storage-type async DELETE is not needed: this injected accepted response is independent of its resource.
+        $url = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.Test/operations/independent?api-version=2024-01-01"
+        $poll = @{ count = 0; absentReads = 0 }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($m -ceq 'DELETE') {
+                $null = $a.Items.Remove($r.resourceId)
+                return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = $url; 'Retry-After' = '2' } }
+            }
+            if ($p -ceq $url.Substring('https://management.azure.com'.Length)) {
+                $poll.count++
+                return @{ StatusCode = 200; Body = '{"status":"Succeeded"}'; Headers = @{} }
+            }
+            if ($p -clike "$($r.resourceId)?*") {
+                Assert ($poll.count -eq 1) 'F6 exact absence queried before operation completed'
+                $poll.absentReads++
+            }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        $deleted = & $t @{ action = 'DeleteExact'; id = $r.resourceId
+            onAccepted = (New-VLiteS8AcceptedCallback $r { param($r) } -Delete) }
+        Assert ($deleted.status -ceq 'Absent' -and $poll.absentReads -eq 1 -and $script:Sleeps[0] -eq 2) 'F6 polling or Retry-After incorrect'
+        Assert ($r.deleteAccepted -eq $true -and $r.deleteOperationUrl -ceq $url) 'F6 accepted operation not journaled'
+    }
+    Safety 'F6 accepted DELETE without operation header cannot settle absence' {
+        foreach ($status in @(201, 202)) {
+            $send = { param($m, $p, $b, $h) @{ StatusCode = $status; Body = ''; Headers = @{} } }.GetNewClosure()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+            Refuses { & $t @{ action = 'DeleteExact'; id = $ids.identities.w0 } } 'no operation URL'
+        }
+    }
+    if ($safetyFailures.Count) { throw "S8 safety: $($safetyFailures.Count) failing checks: $($safetyFailures -join '; ')" }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
