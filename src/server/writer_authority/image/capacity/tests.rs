@@ -104,7 +104,14 @@ fn load_bounds_and_hashes_the_exact_regular_file() {
         CapacityFile::load(&path).unwrap().file_sha256,
         digest(&bytes)
     );
-    fs::write(&path, vec![b' '; MAX_CAPACITY_FILE_BYTES as usize + 1]).unwrap();
+    let mut padded = bytes.clone();
+    padded.resize(MAX_CAPACITY_FILE_BYTES as usize, b' ');
+    assert!(CapacityFile::parse(&padded).is_ok());
+    fs::write(&path, &padded).unwrap();
+    assert!(CapacityFile::load(&path).is_ok());
+    padded.push(b' ');
+    assert!(CapacityFile::parse(&padded).is_err());
+    fs::write(&path, &padded).unwrap();
     assert!(CapacityFile::load(&path).is_err());
     assert!(CapacityFile::load(dir.path()).is_err());
     assert!(CapacityFile::load(&dir.path().join("missing")).is_err());
@@ -311,7 +318,7 @@ fn reservations_cas_and_partial_release_preserve_charge() {
     volume.release(&reservation.id, 60, 1).unwrap();
     assert_eq!(work.sample().unwrap().reserved, 0);
     assert!(matches!(
-        volume.release(&"f".repeat(32), 0, 0),
+        volume.release(&"f".repeat(32), 1, 0),
         Err(Unknown::Missing(_))
     ));
     assert!(matches!(
@@ -533,9 +540,13 @@ fn capacity_process_worker() {
         std::thread::sleep(Duration::from_millis(5));
     }
     // Both contenders reach this boundary before either holds the exclusive lock.
-    let result = match work.reserve_atomic(&sample, &peak()) {
+    let mut result = work.reserve_atomic(&sample, &peak());
+    if result == Err(Unknown::Changed) {
+        result = work.reserve_atomic(&work.sample().unwrap(), &peak());
+    }
+    let result = match result {
         Ok(r) => r.id,
-        Err(Unknown::Changed | Unknown::Capacity) => "refused".into(),
+        Err(Unknown::Capacity) => "capacity".into(),
         Err(e) => panic!("unexpected child refusal: {e:?}"),
     };
     fs::write(
@@ -569,48 +580,53 @@ fn ready(parent: &Path, name: &str) {
 
 #[test]
 fn two_real_processes_cannot_oversubscribe_and_exit_stays_charged() {
-    let parent = tempfile::tempdir().unwrap();
-    let root = parent.path().join("root");
-    fs::create_dir(&root).unwrap();
-    let mut file = profile();
-    let volume = Volume::open_path(&root, &file).unwrap();
-    #[cfg(target_os = "linux")]
-    {
-        let measured = measure(&root).unwrap();
-        // A reservation adds one small ledger record, remaining in the same allocated block.
-        file.budget_bytes = measured.used + file.overhead_bytes + peak().additional_bytes;
+    for fits in [1, 2] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let mut file = profile();
+        let volume = Volume::open_path(&root, &file).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let measured = measure(&root).unwrap();
+            // A reservation adds one small ledger record, remaining in the same allocated block.
+            file.budget_bytes =
+                measured.used + file.overhead_bytes + fits * peak().additional_bytes;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            file.budget_bytes = 100 + file.overhead_bytes + fits * peak().additional_bytes;
+        }
+        let mut a = child(&root, "a", file.budget_bytes);
+        let mut b = child(&root, "b", file.budget_bytes);
+        ready(parent.path(), "a");
+        ready(parent.path(), "b");
+        let guard = volume.locked(true).unwrap();
+        fs::write(parent.path().join("go"), b"go").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let bypassed =
+            parent.path().join("a.result").exists() || parent.path().join("b.result").exists();
+        drop(guard);
+        assert!(a.wait().unwrap().success());
+        assert!(b.wait().unwrap().success());
+        assert!(!bypassed, "child bypassed cross-process lock");
+        let results: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| fs::read_to_string(parent.path().join(format!("{name}.result"))).unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|r| hex(r, 32)).count(), fits as usize);
+        assert_eq!(
+            results.iter().filter(|r| r.as_str() == "capacity").count(),
+            (2 - fits) as usize
+        );
+        let ledger = volume.read_ledger().unwrap();
+        assert_eq!(ledger.reservations.len(), fits as usize);
+        drop(volume);
+        let reopened = Volume::open_path(&root, &file).unwrap();
+        for winner in results.iter().filter(|r| hex(r, 32)) {
+            assert_eq!(reopened.outstanding(winner).unwrap(), peak());
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        file.budget_bytes = 100 + file.overhead_bytes + peak().additional_bytes;
-    }
-    let mut a = child(&root, "a", file.budget_bytes);
-    let mut b = child(&root, "b", file.budget_bytes);
-    ready(parent.path(), "a");
-    ready(parent.path(), "b");
-    let guard = volume.locked(true).unwrap();
-    fs::write(parent.path().join("go"), b"go").unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let bypassed =
-        parent.path().join("a.result").exists() || parent.path().join("b.result").exists();
-    drop(guard);
-    assert!(a.wait().unwrap().success());
-    assert!(b.wait().unwrap().success());
-    assert!(!bypassed, "child bypassed cross-process lock");
-    let results: Vec<_> = ["a", "b"]
-        .into_iter()
-        .map(|name| fs::read_to_string(parent.path().join(format!("{name}.result"))).unwrap())
-        .collect();
-    assert_eq!(
-        results.iter().filter(|r| r.as_str() != "refused").count(),
-        1
-    );
-    let ledger = volume.read_ledger().unwrap();
-    assert_eq!(ledger.reservations.len(), 1);
-    let winner = results.iter().find(|r| r.as_str() != "refused").unwrap();
-    drop(volume);
-    let reopened = Volume::open_path(&root, &file).unwrap();
-    assert_eq!(reopened.outstanding(winner).unwrap(), peak());
 }
 
 #[cfg(target_os = "linux")]
@@ -768,7 +784,12 @@ fn parser_rejects_unknown_duplicate_and_oversized_documents() {
     let text = serde_json::to_string(&input()).unwrap();
     let duplicate = text.replacen('{', "{\"schema\":\"duplicate\",", 1);
     assert!(CapacityFile::parse(duplicate.as_bytes()).is_err());
-    assert!(CapacityFile::parse(b"{\"budget_bytes\":18446744073709551616}").is_err());
+    let overflow = text.replace(
+        "\"budget_bytes\":1000",
+        "\"budget_bytes\":18446744073709551616",
+    );
+    assert_ne!(overflow, text);
+    assert!(CapacityFile::parse(overflow.as_bytes()).is_err());
     assert!(CapacityFile::parse(&vec![b' '; MAX_CAPACITY_FILE_BYTES as usize + 1]).is_err());
 }
 
@@ -802,22 +823,45 @@ fn walk_accounting_is_platform_neutral_and_fail_closed() {
             directory,
         })
     };
-    assert_eq!(walk(dir.path(), 1, inspect), Ok(14 * 512));
+    assert_eq!(walk(dir.path(), 1, MAX_WALK_ENTRIES, inspect), Ok(14 * 512));
     assert!(matches!(
-        walk(dir.path(), 2, inspect),
+        walk(dir.path(), 2, MAX_WALK_ENTRIES, inspect),
         Err(Unknown::Invalid(_))
     ));
     assert!(matches!(
-        walk(dir.path(), 1, |_| Err(Unknown::Unreadable("test"))),
+        walk(dir.path(), 1, MAX_WALK_ENTRIES, |_| Err(
+            Unknown::Unreadable("test")
+        )),
         Err(Unknown::Unreadable(_))
     ));
     assert!(matches!(
-        walk(dir.path(), 1, |_| Ok(Entry {
+        walk(dir.path(), 1, MAX_WALK_ENTRIES, |_| Ok(Entry {
             device: 1,
             inode: 1,
             blocks: u64::MAX,
             directory: false,
         })),
+        Err(Unknown::Unreadable(_))
+    ));
+}
+
+#[test]
+fn walk_cap_accepts_exactly_the_cap_including_root() {
+    assert_eq!(MAX_WALK_ENTRIES, 100_000);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("one"), b"x").unwrap();
+    let inspect = |path: &Path| {
+        Ok(Entry {
+            device: 1,
+            inode: if path == dir.path() { 1 } else { 2 },
+            blocks: 1,
+            directory: path == dir.path(),
+        })
+    };
+    assert_eq!(walk(dir.path(), 1, 2, inspect), Ok(1024));
+    fs::write(dir.path().join("two"), b"x").unwrap();
+    assert!(matches!(
+        walk(dir.path(), 1, 2, inspect),
         Err(Unknown::Unreadable(_))
     ));
 }
@@ -830,6 +874,8 @@ fn corrupted_ledger_and_replaced_volume_identity_fail_closed() {
     for (field, value) in [
         ("revision", json!(0)),
         ("volume", json!("0".repeat(32))),
+        ("file_sha256", json!("A".repeat(64))),
+        ("file_sha256", json!("a".repeat(63))),
         ("extra", json!(1)),
     ] {
         let mut ledger: Value = serde_json::from_slice(&original).unwrap();
@@ -837,6 +883,7 @@ fn corrupted_ledger_and_replaced_volume_identity_fail_closed() {
         fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
         assert!(matches!(work.sample(), Err(Unknown::Invalid(_))));
     }
+
     fs::write(&path, original).unwrap();
     let record_path = volume.directory().join("volume.json");
     let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
@@ -846,4 +893,228 @@ fn corrupted_ledger_and_replaced_volume_identity_fail_closed() {
         Volume::open_path(&volume.0.root, &profile()),
         Err(Unknown::Invalid(_))
     ));
+}
+
+#[test]
+fn capacity_file_binding_refuses_live_charges_and_rebinds_only_when_drained() {
+    let (dir, a, aw) = fixture();
+    let mut document = input();
+    document["budget_bytes"] = json!(1001);
+    let file = CapacityFile::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+    let b = Volume::open_path(dir.path(), &file).unwrap();
+    assert_eq!(a.read_ledger().unwrap().file_sha256, profile().file_sha256);
+    let bw = b.work(&"b".repeat(32), "restore");
+    let mut bs = bw.sample().unwrap();
+    let charge = aw.reserve_atomic(&aw.sample().unwrap(), &peak()).unwrap();
+    bs.revision += 1;
+    bs.reserved = 100;
+    bs.reserved_inodes = 2;
+    let path = a.directory().join("ledger.json");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(bw.sample(), Err(Unknown::Invalid("capacity file mismatch")));
+    assert_eq!(
+        bw.reserve_atomic(&bs, &peak()),
+        Err(Unknown::Invalid("capacity file mismatch"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    a.release(&charge.id, 100, 2).unwrap();
+    let stale = aw.sample().unwrap();
+    let charge = bw.reserve_atomic(&bw.sample().unwrap(), &peak()).unwrap();
+    let ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(ledger["file_sha256"], file.file_sha256);
+    assert_eq!(aw.sample(), Err(Unknown::Invalid("capacity file mismatch")));
+    assert_eq!(a.outstanding(&charge.id).unwrap(), peak());
+    a.release(&charge.id, 100, 2).unwrap();
+    assert_eq!(aw.reserve_atomic(&stale, &peak()), Err(Unknown::Changed));
+}
+
+#[test]
+fn drained_ledger_rebind_invalidates_an_older_sample() {
+    let (dir, a, aw) = fixture();
+    let stale = aw.sample().unwrap();
+    let mut document = input();
+    document["budget_bytes"] = json!(1001);
+    let file = CapacityFile::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+    let b = Volume::open_path(dir.path(), &file).unwrap();
+    let bw = b.work(&"b".repeat(32), "restore");
+    bw.reserve_atomic(&bw.sample().unwrap(), &peak()).unwrap();
+    assert_eq!(aw.reserve_atomic(&stale, &peak()), Err(Unknown::Changed));
+    assert_eq!(a.id(), b.id());
+}
+
+#[test]
+fn full_release_compacts_but_partial_release_keeps_the_charge() {
+    let (_dir, volume, work) = fixture();
+    let charge = work
+        .reserve_atomic(&work.sample().unwrap(), &peak())
+        .unwrap();
+    volume.release(&charge.id, 100, 0).unwrap();
+    assert_eq!(volume.read_ledger().unwrap().reservations.len(), 1);
+    let revision = volume.read_ledger().unwrap().revision;
+    volume.release(&charge.id, 0, 2).unwrap();
+    let ledger = volume.read_ledger().unwrap();
+    assert!(ledger.reservations.is_empty());
+    assert_eq!(ledger.revision, revision + 1);
+    assert!(matches!(
+        volume.outstanding(&charge.id),
+        Err(Unknown::Missing(_))
+    ));
+    assert!(matches!(
+        volume.release(&charge.id, 1, 0),
+        Err(Unknown::Missing(_))
+    ));
+}
+
+#[test]
+fn ledger_and_volume_reads_are_bounded_at_the_exact_limit() {
+    let (_dir, volume, _work) = fixture();
+    for (name, limit) in [
+        ("ledger.json", MAX_LEDGER_BYTES),
+        ("volume.json", MAX_VOLUME_BYTES),
+    ] {
+        let path = volume.directory().join(name);
+        let original = fs::read(&path).unwrap();
+        let mut bytes = original.clone();
+        bytes.resize(limit as usize, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(Volume::open_path(&volume.0.root, &profile()).is_ok());
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            Volume::open_path(&volume.0.root, &profile()),
+            Err(Unknown::Invalid(_))
+        ));
+        fs::write(&path, original).unwrap();
+    }
+}
+
+#[test]
+fn oversized_ledger_write_is_refused_before_any_file_is_written() {
+    let (_dir, volume, work) = fixture();
+    work.reserve_atomic(&work.sample().unwrap(), &peak())
+        .unwrap();
+    let mut ledger = volume.read_ledger().unwrap();
+    let template = ledger.reservations[0].clone();
+    ledger.reservations = (0..6000)
+        .map(|i| Charge {
+            id: format!("{i:032x}"),
+            ..template.clone()
+        })
+        .collect();
+    assert!(serde_json::to_vec(&ledger).unwrap().len() as u64 > MAX_LEDGER_BYTES);
+    let path = volume.directory().join("ledger.json");
+    let before = fs::read(&path).unwrap();
+    let entries = fs::read_dir(volume.directory()).unwrap().count();
+    assert_eq!(volume.write_ledger(&ledger), Err(Unknown::Capacity));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(volume.directory()).unwrap().count(), entries);
+}
+
+#[test]
+fn a_new_volume_at_the_same_path_has_a_new_random_id() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let old = Volume::open_path(&root, &profile()).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    let new = Volume::open_path(&root, &profile()).unwrap();
+    assert_ne!(old.id(), new.id());
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        old.work(&"a".repeat(32), "restore").sample(),
+        Err(Unknown::Invalid(_))
+    ));
+}
+
+#[test]
+fn empty_release_changes_nothing() {
+    let (_dir, volume, work) = fixture();
+    let charge = work
+        .reserve_atomic(&work.sample().unwrap(), &peak())
+        .unwrap();
+    let path = volume.directory().join("ledger.json");
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        volume.release(&charge.id, 0, 0),
+        Err(Unknown::Invalid("empty release"))
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn ledger_sum_overflow_is_invalid_not_capacity() {
+    for inodes in [false, true] {
+        let (_dir, volume, work) = fixture();
+        work.reserve_atomic(&work.sample().unwrap(), &peak())
+            .unwrap();
+        let path = volume.directory().join("ledger.json");
+        let mut ledger: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut second = ledger["reservations"][0].clone();
+        second["id"] = json!("f".repeat(32));
+        ledger["reservations"].as_array_mut().unwrap().push(second);
+        let (amount, peak) = if inodes {
+            ("inodes", "peak_inodes")
+        } else {
+            ("bytes", "peak_bytes")
+        };
+        ledger["reservations"][0][amount] = json!(u64::MAX);
+        ledger["reservations"][0][peak] = json!(u64::MAX);
+        fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(work.sample(), Err(Unknown::Invalid("capacity ledger")));
+    }
+}
+
+#[test]
+fn injections_use_canonical_roots_and_latest_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join(".");
+    let canonical = fs::canonicalize(dir.path()).unwrap();
+    inject_measurement(
+        &alias,
+        Some(Measured {
+            used: 7,
+            available_bytes: 8,
+            available_inodes: 9,
+        }),
+    );
+    assert_eq!(measure(&canonical).unwrap().used, 7);
+    inject_measurement(&canonical, None);
+    assert!(matches!(measure(&alias), Err(Unknown::Unreadable(_))));
+    inject_filesystem(&alias, Some("ext4"));
+    assert_eq!(filesystem(&canonical), Ok("ext4".into()));
+    inject_filesystem(&canonical, Some("xfs"));
+    assert_eq!(filesystem(&alias), Ok("xfs".into()));
+    inject_walk_cap(&alias, Some(2));
+    inject_walk_cap(&canonical, Some(3));
+    assert_eq!(WALK_CAPS.lock().unwrap().get(&canonical), Some(&3));
+    inject_walk_cap(&alias, None);
+    assert!(!WALK_CAPS.lock().unwrap().contains_key(&canonical));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_walk_errors_are_never_counted_as_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("one"), b"x").unwrap();
+    fs::write(dir.path().join("two"), b"x").unwrap();
+    inject_walk_cap(dir.path(), Some(2));
+    assert!(matches!(measure(dir.path()), Err(Unknown::Unreadable(_))));
+    inject_walk_cap(dir.path(), None);
+    assert!(measure(dir.path()).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_lock_file_refuses_after_locking() {
+    let (_dir, volume, _work) = fixture();
+    let path = volume.directory().join("ledger.lock");
+    let file = regular(&path, true).unwrap();
+    lock(&file, true).unwrap();
+    fs::rename(&path, volume.directory().join("old.lock")).unwrap();
+    private_file(&path).unwrap();
+    assert_eq!(
+        check_lock_path(&file, &path),
+        Err(Unknown::Invalid("capacity lock replaced"))
+    );
 }
