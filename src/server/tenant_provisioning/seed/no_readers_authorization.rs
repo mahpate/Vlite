@@ -327,27 +327,103 @@ pub(super) fn legacy_preflight(input: &bootstrap::Publish<'_>) -> Result<()> {
     Ok(())
 }
 
-fn pristine(input: &bootstrap::Publish<'_>) -> Result<()> {
+fn approved_staging(input: &bootstrap::Publish<'_>) -> PathBuf {
+    input
+        .staging
+        .join(format!("{}.seed-absent-v1", input.seed_id))
+}
+
+fn authority_read_error(error: crate::server::authority::AuthorityError) -> AuthorizationError {
+    use crate::server::authority::AuthorityError;
+    match error {
+        AuthorityError::Unavailable | AuthorityError::Unresolved => {
+            AuthorizationError::Pending(Pending::Unreadable)
+        }
+        _ => refused(Code::Store),
+    }
+}
+
+fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
     let (database, receipt) =
         paths(input.staging, input.seed_id).map_err(|_| refused(Code::Identity))?;
-    for path in [database, receipt, local_receipt(input)] {
-        if present(&path).map_err(|_| refused(Code::Store))? {
+    for path in [
+        database,
+        receipt,
+        local_receipt(input),
+        approved_staging(input),
+    ] {
+        if present(&path).map_err(|error| api_error(error, Code::Store))? {
             return Err(refused(Code::LegacyOrigin));
         }
     }
     match input.authority.read() {
-        Err(crate::server::authority::AuthorityError::Missing) => Ok(()),
-        Ok(_) => Err(refused(Code::LegacyOrigin)),
-        Err(_) => Err(refused(Code::Store)),
+        Err(crate::server::authority::AuthorityError::Missing) => {}
+        Ok(_) => return Err(refused(Code::LegacyOrigin)),
+        Err(error) => return Err(authority_read_error(error)),
     }
+    if input
+        .sets
+        .owner()
+        .map_err(|error| api_error(error, Code::LegacyOrigin))?
+        .is_some()
+    {
+        return Err(refused(Code::LegacyOrigin));
+    }
+    let listing = input
+        .sets
+        .list()
+        .map_err(|error| api_error(error, Code::LegacyOrigin))?;
+    if !listing.sets.is_empty() || !listing.tombstoned.is_empty() {
+        return Err(refused(Code::LegacyOrigin));
+    }
+    let (store, prefix) = input.sets.coordination();
+    for root in ["reader-pins/", "writer-attempts/"] {
+        let page = store
+            .list_page(&format!("{prefix}{root}"), None, 1)
+            .map_err(store_error)?;
+        if !page.names.is_empty() || page.next_marker.is_some() {
+            return Err(refused(Code::LegacyOrigin));
+        }
+    }
+    let page = store
+        .list_page(&format!("{prefix}seed-origins/v1/"), None, 2)
+        .map_err(store_error)?;
+    if page.names.iter().any(|name| name != request) || page.next_marker.is_some() {
+        return Err(refused(Code::LegacyOrigin));
+    }
+    Ok(())
+}
+
+fn own_staging(input: &bootstrap::Publish<'_>, request: &str) -> Result<PathBuf> {
+    let path = approved_staging(input);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_dir() => return Ok(path),
+        Ok(_) => return Err(refused(Code::LegacyOrigin)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(AuthorizationError::Pending(Pending::Unreadable)),
+    }
+    pristine(input, request)?;
+    match std::fs::create_dir(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => return Err(refused(Code::LegacyOrigin)),
+                Err(_) => return Err(AuthorizationError::Pending(Pending::Unreadable)),
+            }
+        }
+        Err(_) => return Err(AuthorizationError::Pending(Pending::Unreadable)),
+    }
+    sync_directory(input.staging).map_err(|error| api_error(error, Code::Store))?;
+    Ok(path)
 }
 
 fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
     bounded(bytes)?;
     let path = local_receipt(input);
-    if present(&path).map_err(|_| refused(Code::Store))? {
+    if present(&path).map_err(|error| api_error(error, Code::Store))? {
         let found = read_regular_within(&path, MAX_BYTES)
-            .map_err(|_| refused(Code::ReceiptBinding))?
+            .map_err(|error| api_error(error, Code::ReceiptBinding))?
             .ok_or_else(|| refused(Code::Capacity))?;
         return if found == bytes {
             Ok(())
@@ -362,9 +438,10 @@ fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let found =
-                read_regular_within(&path, MAX_BYTES).map_err(|_| refused(Code::ReceiptBinding))?;
-            return if found.as_deref() == Some(bytes) {
+            let found = read_regular_within(&path, MAX_BYTES)
+                .map_err(|error| api_error(error, Code::ReceiptBinding))?
+                .ok_or_else(|| refused(Code::Capacity))?;
+            return if found == bytes {
                 Ok(())
             } else {
                 Err(refused(Code::Conflict))
@@ -376,9 +453,9 @@ fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
         .and_then(|()| file.sync_all())
         .map_err(|_| refused(Code::Store))?;
     drop(file);
-    sync_directory(input.staging).map_err(|_| refused(Code::Store))?;
+    sync_directory(input.staging).map_err(|error| api_error(error, Code::Store))?;
     if read_regular_within(&path, MAX_BYTES)
-        .map_err(|_| refused(Code::ReceiptBinding))?
+        .map_err(|error| api_error(error, Code::ReceiptBinding))?
         .as_deref()
         != Some(bytes)
     {
@@ -387,12 +464,16 @@ fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn publication_error(error: ApiError) -> AuthorizationError {
-    match error.code {
-        "cloud_store_unavailable" => AuthorizationError::Pending(Pending::Unreadable),
-        "cloud_store_failed" => refused(Code::Store),
-        _ => refused(Code::Publication),
+fn api_error(error: ApiError, code: Code) -> AuthorizationError {
+    match error.status {
+        StatusCode::SERVICE_UNAVAILABLE => AuthorizationError::Pending(Pending::Unreadable),
+        StatusCode::BAD_GATEWAY => refused(Code::Store),
+        _ => refused(code),
     }
+}
+
+fn publication_error(error: ApiError) -> AuthorizationError {
+    api_error(error, Code::Publication)
 }
 
 pub(in crate::server::tenant_provisioning) fn approved_publish(
@@ -400,7 +481,14 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
     approved: &AbsentSeedApproval,
     target_bytes: &[u8],
 ) -> Result<serde_json::Value> {
-    if input.config.encrypted() {
+    bounded(target_bytes)?;
+    let reconstructed = SeedConfig::new(
+        input.config.dimensions,
+        Encryption::None,
+        br#"{"mode":"empty"}"#,
+    )
+    .map_err(|_| refused(Code::Configuration))?;
+    if input.config != &reconstructed {
         return Err(refused(Code::Configuration));
     }
     input
@@ -444,24 +532,26 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
     let request_bytes = canonical(&request)?;
     let fresh = read(store.as_ref(), &paths[0])?.is_none();
     if fresh {
-        pristine(input)?;
-        for path in &paths[1..] {
-            if read(store.as_ref(), path)?.is_some() {
-                return Err(refused(Code::LegacyOrigin));
-            }
-        }
+        pristine(input, &paths[0])?;
     }
     let request_ref = retain(store.as_ref(), &paths[0], &request_bytes)?;
-    if fresh {
-        pristine(input)?;
-    }
-    let seed = seed(input.staging, input.seed_id, input.config, None)
-        .map_err(|_| refused(Code::ReceiptBinding))?;
+    let staging = own_staging(input, &paths[0])?;
+    let input = &bootstrap::Publish {
+        staging: &staging,
+        ..*input
+    };
     let (_, seed_path) =
         super::paths(input.staging, input.seed_id).map_err(|_| refused(Code::Identity))?;
+    if present(&seed_path).map_err(|error| api_error(error, Code::ReceiptBinding))? {
+        read_regular_within(&seed_path, MAX_BYTES)
+            .map_err(|error| api_error(error, Code::ReceiptBinding))?
+            .ok_or_else(|| refused(Code::Capacity))?;
+    }
+    let seed = seed(input.staging, input.seed_id, input.config, None)
+        .map_err(|error| api_error(error, Code::ReceiptBinding))?;
     let seed_bytes = read_regular_within(&seed_path, MAX_BYTES)
-        .map_err(|_| refused(Code::ReceiptBinding))?
-        .ok_or_else(|| refused(Code::MissingReceipt))?;
+        .map_err(|error| api_error(error, Code::ReceiptBinding))?
+        .ok_or_else(|| refused(Code::Capacity))?;
     let retained_seed: SeedReceipt =
         serde_json::from_slice(&seed_bytes).map_err(|_| refused(Code::Schema))?;
     if retained_seed != seed {
@@ -490,7 +580,7 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
         match input.authority.read() {
             Err(crate::server::authority::AuthorityError::Missing) => {}
             Ok(_) => return Err(refused(Code::LegacyOrigin)),
-            Err(_) => return Err(refused(Code::Store)),
+            Err(error) => return Err(authority_read_error(error)),
         }
     }
     let intent_ref = retain(store.as_ref(), &paths[2], &intent_bytes)?;
@@ -503,12 +593,21 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
                 &intent.lineage,
                 Some(crate::server::authority::WriterProfile::DisposableV1),
             )
-            .map_err(|_| refused(Code::LegacyOrigin))?;
+            .map_err(|error| match error {
+                crate::server::authority::AuthorityError::Unavailable
+                | crate::server::authority::AuthorityError::Unresolved => {
+                    AuthorizationError::Pending(Pending::Readback)
+                }
+                _ => refused(Code::LegacyOrigin),
+            })?;
     }
     let published = bootstrap::publish_seed(input, &seed, false).map_err(publication_error)?;
+    if published.seed_receipt_digest != seed_ref.sha256 {
+        return Err(refused(Code::ReceiptBinding));
+    }
     let receipt = ApprovedReceipt {
         schema: "vlite.tenant-seed-publish-receipt/2".into(),
-        seed_receipt_digest: published.seed_receipt_digest,
+        seed_receipt_digest: seed_ref.sha256.clone(),
         writer_id: published.writer_id,
         epoch: published.epoch,
         head: published.head,
@@ -786,13 +885,7 @@ fn verify_chain(origin: &Origin<'_>) -> Result<VerifiedSeedAbsent> {
     let archive = origin
         .sets
         .open_archive_ha_at(&receipt.head)
-        .map_err(|error| {
-            if error.code == "cloud_store_unavailable" {
-                AuthorizationError::Pending(Pending::Unreadable)
-            } else {
-                refused(Code::Publication)
-            }
-        })?;
+        .map_err(publication_error)?;
     let ha = &archive.manifest;
     let manifest = &ha.manifest;
     let databases: Vec<_> = manifest

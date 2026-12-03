@@ -2956,11 +2956,11 @@ pub(in crate::server) use transfer::TransferLanded;
 #[cfg(test)]
 pub(in crate::server) mod landed_fixture;
 
+pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
+
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
 /// over the private seed types (S2 owns its parsing and policy admission).
 /// The seed is always unencrypted and initialized from the empty manifest.
-pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
-
 pub(super) struct SeedPublication {
     installation: String,
     scope: String,

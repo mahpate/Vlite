@@ -15,7 +15,11 @@ fn run(env: &Env) -> Result<serde_json::Value> {
 
 fn load(env: &Env) -> Result<VerifiedSeedAbsent> {
     let input = env.input();
-    let lineage = input.authority.read().unwrap().record.lineage;
+    let lineage = match input.authority.read() {
+        Ok(observed) => observed.record.lineage,
+        Err(crate::server::authority::AuthorityError::Missing) => "0000000000000001".into(),
+        Err(error) => panic!("unexpected authority read: {error:?}"),
+    };
     load_with(env, TENANT, "installation", "scope", &lineage, TARGET)
 }
 
@@ -39,10 +43,353 @@ fn load_with(
 }
 
 fn assert_code<T>(result: Result<T>, code: Code) {
-    assert!(
-        matches!(result, Err(AuthorizationError::Refused(found)) if found == code),
-        "expected {code:?}"
+    assert_eq!(result.err(), Some(refused(code)), "expected {code:?}");
+}
+
+fn private_staging(env: &Env) -> PathBuf {
+    env.dir
+        .path()
+        .join(format!("{}.seed-absent-v1", env.input().seed_id))
+}
+
+fn approved_local_receipt(env: &Env) -> PathBuf {
+    private_staging(env).join(format!("{}.seed-publish-receipt.json", env.input().seed_id))
+}
+
+#[test]
+fn review_racing_legacy_seed_must_not_be_adopted_on_retry() {
+    use cloud::fake::Op;
+    let env = Env::new();
+    let staging = env.dir.path().to_path_buf();
+    let seed_id = env.input().seed_id.to_owned();
+    let config = env.input().config.clone();
+    env.meta.hook(Op::Put, "approval-request.json", move || {
+        seed(&staging, &seed_id, &config, None).unwrap();
+    });
+    let first = run(&env);
+    eprintln!("first invocation = {first:?}");
+    assert_code(first, Code::LegacyOrigin);
+    assert!(env.meta.raw(&names("seed/", TENANT)[0]).is_some());
+    let retry = run(&env);
+    eprintln!("retry succeeded = {}", retry.is_ok());
+    eprintln!("genesis verifier accepted = {}", load(&env).is_ok());
+    assert_code(retry, Code::LegacyOrigin);
+}
+
+#[test]
+fn fix_f1a_refused_race_preserves_legacy_bytes_and_no_authorization() {
+    use cloud::fake::Op;
+    let env = Env::new();
+    let staging = env.dir.path().to_path_buf();
+    let seed_id = env.input().seed_id.to_owned();
+    let config = env.input().config.clone();
+    env.meta.hook(Op::Put, "approval-request.json", move || {
+        seed(&staging, &seed_id, &config, None).unwrap();
+    });
+    assert_code(run(&env), Code::LegacyOrigin);
+    let paths = paths(env.dir.path(), env.input().seed_id).unwrap();
+    let original = [
+        std::fs::read(&paths.0).unwrap(),
+        std::fs::read(&paths.1).unwrap(),
+    ];
+    assert_code(run(&env), Code::LegacyOrigin);
+    assert_eq!(std::fs::read(paths.0).unwrap(), original[0]);
+    assert_eq!(std::fs::read(paths.1).unwrap(), original[1]);
+    assert!(!private_staging(&env).exists());
+    for index in [1, 2, 3, 4] {
+        assert!(env.meta.raw(&names("seed/", TENANT)[index]).is_none());
+    }
+    assert!(matches!(
+        env.input().authority.read(),
+        Err(crate::server::authority::AuthorityError::Missing)
+    ));
+    assert_code(
+        load_with(
+            &env,
+            TENANT,
+            "installation",
+            "scope",
+            "0000000000000001",
+            TARGET,
+        ),
+        Code::MissingAuthorization,
     );
+}
+
+#[test]
+fn fix_f1b_late_legacy_seed_and_authority_are_never_adopted() {
+    use cloud::fake::Op;
+    for authority in [false, true] {
+        let env = Env::new();
+        let memory = env.meta.clone();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let capture = captured.clone();
+        let staging = env.dir.path().to_path_buf();
+        let seed_id = env.input().seed_id.to_owned();
+        let config = env.input().config.clone();
+        // The last post-request pristine listing follows the local/authority checks.
+        env.meta.hook(Op::Put, "approval-request.json", move || {
+            let store = memory.clone();
+            memory.hook(Op::List, "seed-origins/v1/", move || {
+                let legacy = seed(&staging, &seed_id, &config, None).unwrap();
+                let (database, receipt) = paths(&staging, &seed_id).unwrap();
+                *capture.lock().unwrap() = Some([
+                    std::fs::read(database).unwrap(),
+                    std::fs::read(receipt).unwrap(),
+                ]);
+                if authority {
+                    crate::server::authority::AuthorityStore::new(store, "seed/".into())
+                        .create_profiled(
+                            "installation",
+                            "scope",
+                            &cloud::lineage_hex(legacy.lineage),
+                            Some(crate::server::authority::WriterProfile::DisposableV1),
+                        )
+                        .unwrap();
+                }
+            });
+        });
+        let result = run(&env);
+        let legacy_paths = paths(env.dir.path(), env.input().seed_id).unwrap();
+        assert!(legacy_paths.0.exists(), "race hook must execute");
+        let original = captured.lock().unwrap().take();
+        assert!(original.is_some(), "late legacy seed hook must execute");
+        let original = original.unwrap();
+        let legacy: SeedReceipt = serde_json::from_slice(&original[1]).unwrap();
+        if authority {
+            assert_code(result, Code::LegacyOrigin);
+            assert_eq!(
+                env.input().authority.read().unwrap().record.lineage,
+                cloud::lineage_hex(legacy.lineage)
+            );
+            assert!(env.meta.raw(&names("seed/", TENANT)[4]).is_none());
+        } else {
+            result.unwrap();
+            let retained = env.meta.raw(&names("seed/", TENANT)[1]).unwrap();
+            assert!(
+                private_staging(&env).is_dir(),
+                "approved seed must be private"
+            );
+            assert_eq!(
+                retained,
+                std::fs::read(
+                    paths(&private_staging(&env), env.input().seed_id)
+                        .unwrap()
+                        .1
+                )
+                .unwrap()
+            );
+            let approved: SeedReceipt = serde_json::from_slice(&retained).unwrap();
+            assert_ne!(approved.lineage, legacy.lineage);
+        }
+        assert_eq!(std::fs::read(legacy_paths.0).unwrap(), original[0]);
+        assert_eq!(std::fs::read(legacy_paths.1).unwrap(), original[1]);
+    }
+}
+
+#[test]
+fn fix_f1c_private_post_seed_recovery() {
+    use cloud::fake::{Fault, Op};
+    for fault in [Fault::Before, Fault::After] {
+        let env = Env::new();
+        env.meta.fault(Op::Put, "seed-receipt.json", fault, 0, 1);
+        let first = run(&env);
+        assert_eq!(first.is_err(), fault == Fault::Before);
+        run(&env).unwrap();
+        let private = private_staging(&env);
+        let (database, receipt) = paths(&private, env.input().seed_id).unwrap();
+        assert!(database.is_file());
+        assert!(receipt.is_file());
+        assert!(approved_local_receipt(&env).is_file());
+        let legacy = paths(env.dir.path(), env.input().seed_id).unwrap();
+        assert!(!legacy.0.exists());
+        assert!(!legacy.1.exists());
+        assert!(!local_receipt(&env.input()).exists());
+        load(&env).unwrap();
+    }
+}
+
+fn reject_private_obstruction(make: impl Fn(&Path)) {
+    use cloud::fake::{Fault, Op};
+    for request_present in [false, true] {
+        let env = Env::new();
+        if request_present {
+            env.meta
+                .fault(Op::Get, "approval-request.json", Fault::Before, 2, 1);
+            assert!(run(&env).is_err());
+            assert!(env.meta.raw(&names("seed/", TENANT)[0]).is_some());
+        }
+        let path = private_staging(&env);
+        make(&path);
+        let before = std::fs::symlink_metadata(&path).unwrap().file_type();
+        let bytes = before.is_file().then(|| std::fs::read(&path).unwrap());
+        let link = before
+            .is_symlink()
+            .then(|| std::fs::read_link(&path).unwrap());
+        let objects = env.meta.names();
+        assert_code(run(&env), Code::LegacyOrigin);
+        assert_eq!(env.meta.names(), objects);
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap().file_type(),
+            before
+        );
+        if let Some(bytes) = bytes {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        if let Some(link) = link {
+            assert_eq!(std::fs::read_link(&path).unwrap(), link);
+        }
+    }
+}
+
+#[test]
+fn fix_f1d_private_regular_file_is_preserved() {
+    reject_private_obstruction(|path| std::fs::write(path, b"preserve").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn fix_f1d_private_symlink_is_preserved() {
+    let target = tempfile::tempdir().unwrap();
+    reject_private_obstruction(|path| std::os::unix::fs::symlink(target.path(), path).unwrap());
+    assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn fix_r2_prior_archive_history_refuses_before_request() {
+    for history in [
+        "legacy",
+        "owner",
+        "sets",
+        "tombstones",
+        "reader-pins",
+        "writer-attempts",
+        "other-origin",
+    ] {
+        let env = Env::new();
+        match history {
+            "legacy" => {
+                bootstrap::seed_publish(&env.input()).unwrap();
+                env.meta.remove("seed/authority.json");
+                let (database, receipt) = paths(env.dir.path(), env.input().seed_id).unwrap();
+                for path in [database, receipt, local_receipt(&env.input())] {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            "owner" => env.input().sets.ensure_owner("installation", 1).unwrap(),
+            "sets" => env.meta.set_raw(
+                "seed/sets/19700101T000000Z-0123456789abcdef/record.json",
+                b"history",
+            ),
+            "tombstones" => env.meta.set_raw(
+                "seed/sets/19700101T000000Z-0123456789abcdef/tombstone",
+                b"history",
+            ),
+            "reader-pins" => env.meta.set_raw("seed/reader-pins/prior", b"history"),
+            "writer-attempts" => env.meta.set_raw("seed/writer-attempts/prior", b"history"),
+            _ => env.meta.set_raw(
+                "seed/seed-origins/v1/22222222222222222222222222222222/approval-request.json",
+                b"history",
+            ),
+        }
+        let before = env.meta.names();
+        assert_code(run(&env), Code::LegacyOrigin);
+        assert_eq!(env.meta.names(), before, "{history}");
+        assert!(env.meta.raw(&names("seed/", TENANT)[0]).is_none());
+        assert!(!private_staging(&env).exists());
+    }
+}
+
+#[test]
+fn fix_r3_authority_create_unknown_is_pending_and_retryable() {
+    use cloud::fake::{Fault, Op};
+    for fault in [Fault::Before, Fault::Refuse] {
+        let env = Env::new();
+        env.meta.fault(Op::Put, "authority.json", fault, 0, 1);
+        assert_eq!(
+            run(&env),
+            Err(AuthorizationError::Pending(Pending::Readback))
+        );
+        run(&env).unwrap();
+        load(&env).unwrap();
+    }
+}
+
+#[test]
+fn fix_r3_unreadable_authority_and_status_mapping() {
+    use cloud::fake::{Fault, Op};
+    for skip in [0, 1, 2] {
+        let env = Env::new();
+        env.meta
+            .fault(Op::Get, "authority.json", Fault::Before, skip, 1);
+        assert_eq!(
+            run(&env),
+            Err(AuthorizationError::Pending(Pending::Unreadable))
+        );
+    }
+    for (status, expected) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            AuthorizationError::Pending(Pending::Unreadable),
+        ),
+        (StatusCode::BAD_GATEWAY, refused(Code::Store)),
+        (StatusCode::CONFLICT, refused(Code::Publication)),
+    ] {
+        assert_eq!(
+            publication_error(ApiError::new(status, "guard_or_authority", "unavailable")),
+            expected
+        );
+    }
+}
+
+#[test]
+fn fix_r5_changed_engine_receipt_refuses_before_publication_receipts() {
+    use cloud::fake::Op;
+    let env = Env::new();
+    let staging = env.dir.path().to_path_buf();
+    let seed_id = env.input().seed_id.to_owned();
+    env.meta.hook(Op::Put, "seed-intent.json", move || {
+        let private = staging.join(format!("{seed_id}.seed-absent-v1"));
+        let directory = if private.is_dir() { private } else { staging };
+        let path = paths(&directory, &seed_id).unwrap().1;
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b' ');
+        std::fs::write(path, bytes).unwrap();
+    });
+    assert_code(run(&env), Code::ReceiptBinding);
+    assert!(!local_receipt(&env.input()).exists());
+    assert!(!approved_local_receipt(&env).exists());
+    for index in [3, 4] {
+        assert!(env.meta.raw(&names("seed/", TENANT)[index]).is_none());
+    }
+}
+
+#[test]
+fn fix_r5_target_bound_and_reconstructed_config_precede_effects() {
+    for oversized in [false, true] {
+        let env = Env::new();
+        let config = SeedConfig::new(3, Encryption::None, b"{ \"mode\": \"empty\" }").unwrap();
+        let mut input = env.input();
+        let target = [TARGET, &vec![b' '; MAX_BYTES as usize]].concat();
+        if !oversized {
+            input.config = &config;
+        }
+        let result = approved_publish(
+            &input,
+            &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+            if oversized { &target } else { TARGET },
+        );
+        assert_code(
+            result,
+            if oversized {
+                Code::Capacity
+            } else {
+                Code::Configuration
+            },
+        );
+        assert!(env.meta.names().is_empty());
+        assert_eq!(std::fs::read_dir(env.dir.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -73,12 +420,7 @@ fn b1_explicit_absent_genesis_retains_exact_chain() {
     assert_eq!(proof.reference().sha256, sha256_hex(&final_blob.bytes));
     assert_eq!(proof.reference().etag, final_blob.etag);
     assert_eq!(proof.tenant(), TENANT);
-    let local = std::fs::read(
-        env.dir
-            .path()
-            .join(format!("{}.seed-publish-receipt.json", env.input().seed_id)),
-    )
-    .unwrap();
+    let local = std::fs::read(approved_local_receipt(&env)).unwrap();
     let remote = store.get(&names(&prefix, TENANT)[3], MAX_BYTES).unwrap();
     assert_eq!(local, remote.bytes);
     assert_ne!(local.last(), Some(&b'\n'));
@@ -204,22 +546,13 @@ fn b1_request_precedes_seed_and_intent_precedes_authority() {
     use cloud::fake::{Fault, Op};
     for leaf in ["approval-request.json", "seed-intent.json"] {
         let env = Env::new();
-        env.meta.fault(
-            Op::Get,
-            leaf,
-            Fault::Before,
-            if leaf == "approval-request.json" {
-                2
-            } else {
-                3
-            },
-            1,
-        );
+        env.meta.fault(Op::Get, leaf, Fault::Before, 2, 1);
         assert!(run(&env).is_err());
         assert!(matches!(
             env.input().authority.read(),
             Err(crate::server::authority::AuthorityError::Missing)
         ));
+        assert!(!approved_local_receipt(&env).exists());
         if leaf == "approval-request.json" {
             assert!(
                 !paths(env.dir.path(), env.input().seed_id)
@@ -286,7 +619,9 @@ fn b1_crash_matrix_preserves_artifacts_and_one_claim() {
     assert!(run(&env).is_err());
     assert!(env.meta.raw(&request).is_some());
     std::fs::write(
-        paths(env.dir.path(), env.input().seed_id).unwrap().0,
+        paths(&private_staging(&env), env.input().seed_id)
+            .unwrap()
+            .0,
         b"torn",
     )
     .unwrap();
@@ -310,7 +645,7 @@ fn b1_crash_matrix_preserves_artifacts_and_one_claim() {
     let env = Env::new();
     let receipt = run(&env).unwrap();
     let original = env.input().authority.read().unwrap();
-    std::fs::remove_file(local_receipt(&env.input())).unwrap();
+    std::fs::remove_file(approved_local_receipt(&env)).unwrap();
     for index in [3, 4] {
         env.meta.remove(&names("seed/", TENANT)[index]);
     }
@@ -535,7 +870,14 @@ fn b1_historical_publication_is_authenticated_not_just_json() {
             }
             _ => {}
         });
-        assert_code(load(&env), Code::Publication);
+        assert_code(
+            load(&env),
+            if field == "head" {
+                Code::Store
+            } else {
+                Code::Publication
+            },
+        );
     }
     let env = Env::new();
     run(&env).unwrap();
@@ -552,8 +894,54 @@ fn b1_historical_publication_is_authenticated_not_just_json() {
     env.data.set_raw(&manifest, b"forged");
     assert_code(
         load_with(&env, TENANT, "installation", "scope", &lineage, TARGET),
-        Code::Publication,
+        Code::Store,
     );
+}
+
+#[test]
+fn fix_r2_unknown_pristine_sources_are_pending_before_any_write() {
+    use cloud::fake::{Fault, Op};
+    for (op, root) in [
+        (Op::Get, "owner.json"),
+        (Op::List, "sets/"),
+        (Op::List, "reader-pins/"),
+        (Op::List, "writer-attempts/"),
+        (Op::List, "seed-origins/v1/"),
+    ] {
+        let env = Env::new();
+        env.meta.fault(op, root, Fault::Before, 0, 1);
+        assert_eq!(
+            run(&env),
+            Err(AuthorizationError::Pending(Pending::Unreadable)),
+            "{root}"
+        );
+        assert!(env.meta.names().is_empty());
+        assert!(!private_staging(&env).exists());
+    }
+    let env = Env::new();
+    env.data.fault(Op::List, "sets/", Fault::Before, 0, 1);
+    assert_eq!(
+        run(&env),
+        Err(AuthorizationError::Pending(Pending::Unreadable))
+    );
+    assert!(env.meta.names().is_empty());
+}
+
+#[test]
+fn fix_r6_oversize_local_engine_receipt_reports_capacity() {
+    use cloud::fake::{Fault, Op};
+    let env = Env::new();
+    env.meta
+        .fault(Op::Put, "seed-receipt.json", Fault::Before, 0, 1);
+    assert!(run(&env).is_err());
+    let receipt = paths(&private_staging(&env), env.input().seed_id)
+        .unwrap()
+        .1;
+    let bytes = vec![b' '; MAX_BYTES as usize + 1];
+    std::fs::write(&receipt, &bytes).unwrap();
+    assert_code(run(&env), Code::Capacity);
+    assert_eq!(std::fs::read(receipt).unwrap(), bytes);
+    assert!(env.meta.raw(&names("seed/", TENANT)[2]).is_none());
 }
 
 #[test]
@@ -761,6 +1149,157 @@ fn b1_live_k1_target_hash_is_not_seed_archive_hash() {
 }
 
 #[test]
+fn fix_r4_each_per_call_comparison_has_its_exact_refusal() {
+    let env = Env::new();
+    run(&env).unwrap();
+    let verified = successor(&env);
+    let proof = load(&env).unwrap();
+    let retained = read(env.meta.as_ref(), &proof.reference().name)
+        .unwrap()
+        .unwrap();
+    let initial = absent_plan(&verified, &proof);
+    let head = env.input().authority.read().unwrap().record.head.unwrap();
+    for field in [
+        "epoch",
+        "writer",
+        "nonce",
+        "binding_generation",
+        "route_generation",
+        "installation",
+        "scope",
+        "lineage",
+        "archive_digest",
+        "desired",
+        "old",
+        "successors",
+        "current",
+        "replacement",
+        "inflight",
+        "restores",
+        "configuration",
+        "route_readers",
+    ] {
+        let mut plan = initial.clone();
+        let mut origin = Origin {
+            sets: env.input().sets,
+            tenant: TENANT,
+            installation: "installation",
+            scope: "scope",
+            lineage: &verified.target().lineage,
+            target_bytes: TARGET,
+        };
+        let reader = closure::Reader {
+            id: "reader".into(),
+            slot: closure::Root {
+                volume: "volume".into(),
+                ancestors: vec!["root".into()],
+            },
+            head: head.clone(),
+        };
+        let reference = closure::ReferenceClosure {
+            head: head.clone(),
+            manifest: proof.reference().clone(),
+            segments: vec![],
+            index: None,
+        };
+        let other_target = [TARGET, b" "].concat();
+        let code = match field {
+            "epoch" => {
+                plan.binding.epoch += 1;
+                Code::LiveBinding
+            }
+            "writer" => {
+                plan.binding.writer = "f".repeat(32);
+                Code::LiveBinding
+            }
+            "nonce" => {
+                plan.binding.nonce = "f".repeat(32);
+                Code::LiveBinding
+            }
+            "binding_generation" => {
+                plan.binding.binding_generation += 1;
+                Code::LiveBinding
+            }
+            "route_generation" => {
+                plan.route.binding_generation += 1;
+                Code::LiveBinding
+            }
+            "installation" => {
+                origin.installation = "foreign";
+                Code::LiveBinding
+            }
+            "scope" => {
+                origin.scope = "foreign";
+                Code::LiveBinding
+            }
+            "lineage" => {
+                origin.lineage = "fedcba9876543210";
+                Code::LiveBinding
+            }
+            "archive_digest" => {
+                origin.target_bytes = &other_target;
+                Code::LiveBinding
+            }
+            "desired" => {
+                plan.inventory.desired = 1;
+                Code::Configuration
+            }
+            "old" => {
+                plan.inventory.old.push(reader);
+                Code::Configuration
+            }
+            "successors" => {
+                plan.inventory.successors.push(reader);
+                Code::Configuration
+            }
+            "current" => {
+                plan.inventory.current.push(reference);
+                Code::Configuration
+            }
+            "replacement" => {
+                plan.inventory.replacement.push(reference);
+                Code::Configuration
+            }
+            "inflight" => {
+                plan.inventory.inflight.push(closure::Work {
+                    id: "work".into(),
+                    reader: "reader".into(),
+                    head: head.clone(),
+                });
+                Code::Configuration
+            }
+            "restores" => {
+                plan.inventory.restores.push("restore".into());
+                Code::Configuration
+            }
+            "configuration" => {
+                plan.inventory.configuration_sha256 = "f".repeat(64);
+                Code::Configuration
+            }
+            _ => {
+                plan.route.readers.push("reader".into());
+                Code::Configuration
+            }
+        };
+        let result = verify_no_readers_authorization(
+            &ResolvedSeedOrigin::for_test(origin),
+            RetainedAuthorization {
+                name: &retained.reference.name,
+                bytes: &retained.bytes,
+                etag: &retained.reference.etag,
+                expected: proof.reference(),
+            },
+            &verified,
+            &plan,
+        );
+        assert!(
+            matches!(result, Err(AuthorizationError::Refused(found)) if found == code),
+            "{field}: expected {code:?}"
+        );
+    }
+}
+
+#[test]
 fn b1_source_change_on_reentry_is_not_cached_success() {
     for index in 0..5 {
         for change_kind in ["remove", "etag", "bytes"] {
@@ -930,7 +1469,7 @@ fn b1_limits_nonregular_files_and_store_failures_refuse() {
     for kind in ["directory", "torn", "oversize"] {
         let env = Env::new();
         run(&env).unwrap();
-        let path = local_receipt(&env.input());
+        let path = approved_local_receipt(&env);
         std::fs::remove_file(&path).unwrap();
         match kind {
             "directory" => std::fs::create_dir(&path).unwrap(),
@@ -947,7 +1486,7 @@ fn b1_limits_nonregular_files_and_store_failures_refuse() {
 fn b1_local_symlink_receipt_is_preserved_and_refused() {
     let env = Env::new();
     run(&env).unwrap();
-    let path = local_receipt(&env.input());
+    let path = approved_local_receipt(&env);
     let target = env.dir.path().join("original");
     std::fs::rename(&path, &target).unwrap();
     std::os::unix::fs::symlink(&target, &path).unwrap();

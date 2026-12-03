@@ -85,6 +85,21 @@ implies approval. Admission validates the pair before connecting and the
 disposable policy before any write. The ordinary engine configuration and
 engine `/1` receipt are unchanged, as are legacy publication `/1` bytes.
 
+Approved local effects use the private real directory
+`S' = {staging}/{seed_id}.seed-absent-v1/`:
+
+```text
+S'/{seed_id}.vlite
+S'/{seed_id}.seed-receipt.json
+S'/{seed_id}.seed-publish-receipt.json
+```
+
+The unchanged engine receives `S'` as its staging directory, as do
+publication/recovery and the local `/2` writer. Approved publication never
+adopts, reads or writes the legacy top-level artifacts; pristine admission
+checks only their absence. Harnesses must consume the CLI's stdout receipt
+or the receipt inside `S'`, not the top-level local publication receipt.
+
 Approved records are strict, fixed-order compact JSON without a newline,
 bounded to 64 KiB, with duplicate/unknown fields and noncanonical bytes
 refused. The engine receipt is the exception: its exact original bytes,
@@ -115,9 +130,24 @@ acyclic request/receipt -> intent -> publication -> authorization graph.
 The named Rust wire structs and independent byte/hash fixtures pin the
 complete field order.
 
-With no request, every local seed/publication artifact, authority and other
-origin object must be absent. Approval is never retrofitted. Request
-readback precedes seeding; exact engine-receipt retention and intent
+With no request, all three legacy local paths and `S'` must be absent.
+The shared pristine check also requires a missing authority, no archive
+owner, no sets or tombstones, empty `reader-pins/` and `writer-attempts/`
+roots, and no object under `seed-origins/v1/` except this tenant's exact
+request. Lost authority does not make an archive with prior history fresh.
+Unknown/unreadable observations are pending, never absence; any observed
+history refuses `LegacyOrigin` before writing the request.
+
+After exact durable request readback, every invocation checks ownership:
+an existing real `S'` directory permits resume; a regular file, symlink or
+other non-directory is preserved and refused. If `S'` is absent, repeat
+the entire pristine check **after** the request, then `create_dir(S')`
+and sync the parent staging directory before seeding. A racing
+`AlreadyExists` is accepted only after `symlink_metadata` confirms a real
+directory. A request alone never establishes ownership of a seed effect.
+
+Approval is never retrofitted. Request readback and directory ownership
+precede seeding; exact engine-receipt retention and intent
 readback precede authority creation/claim. A new intent requires exclusive
 authority creation; an already-finalized identical intent permits ordinary
 verified recovery. Every evidence write uses Create and exact bounded
@@ -126,11 +156,33 @@ transient readback is pending, unequal existing bytes refuse, and no object
 is replaced or deleted. Existing approved local receipts require exact
 bytes, unlike legacy parsed-equality recovery.
 
+This closes both F1 schedules. A legacy seed created between fresh
+preflight and request retention leaves a request but no `S'`; both the
+first call and every retry fail post-request pristine without changing
+legacy bytes or writing intent/authority/authorization. A legacy seed
+created after that pristine check has a different lineage from the seed
+inside `S'`; a racing legacy authority/publication therefore fails identity
+admission instead of being adopted. No reordering of the old shared-path
+checks alone could prevent the engine's create-or-adopt behavior.
+
+Before any effect, target bytes must fit the bound and the configuration
+must equal the verifier's unencrypted, exact `{"mode":"empty"}`
+reconstruction. Before either `/2` receipt or authorization is written,
+the recovered publication's engine-receipt digest must equal the retained
+engine reference; `/2` is built from that retained reference's SHA-256.
+Semantically equal but byte-different engine receipts cannot leave a
+permanently conflicting approved chain. Oversized local engine receipts
+report `Capacity`. Authority create unavailability/unresolved readback is
+pending readback, authority read unavailability is pending unreadable,
+and API status 503/502 maps to pending/store rather than a permanent
+publication refusal.
+
 | Interruption | Approved rerun |
 |---|---|
 | Before request | No approved origin; fresh preflight is required. |
-| Request, before/during seed | Exact request resumes; torn artifacts remain refused. |
-| Seed, before intent | Verify the existing seed, retain its exact receipt and finalize intent. |
+| Request, before `S'` | Exact request alone cannot resume effects: post-request pristine, create real `S'`, sync parent. Ambiguous legacy/history states remain refused on every retry. |
+| `S'`, before/during seed | Resume only inside the real directory; torn artifacts remain refused. |
+| Seed, before intent | Verify the seed inside `S'`, retain its exact receipt and finalize intent. |
 | Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. |
 | Claimed, no head | Refuse; only managed headless transfer can clear the claim. |
 | Head, before local/remote receipt | Verify the unextended seed baseline, without another claim/publication. |
@@ -179,6 +231,11 @@ None classifies unknown `A/seed-origins/` objects as sets or corrupt state.
 `b1_archive_listing_ignores_seed_origins_subtree` pins set/tombstone and
 reader-pin isolation. The new legacy preflight deliberately checks only
 `A/seed-origins/v1/` to prevent approval downgrade.
+Any object there, including an orphan approval request from a refused
+approved attempt, permanently blocks legacy publication **and recovery**
+on that prefix. This is intentional no-downgrade behavior. The protocol is
+create-only and has no in-product cleanup; do not delete evidence to
+recover legacy admission.
 
 ### Amendment 1 target binding
 
@@ -298,6 +355,114 @@ additional forged-publication/target-byte assertions. No origin verifier
 or evidence-persistence predicate changed afterwards; the final full,
 targeted, barrier, formatting and clippy checks above cover the resulting
 source. No mutation instrumentation remains in production.
+
+## WP-B1 owner-review fix evidence (F1, R2-R6)
+
+This follow-up changes only the seed facade/verifier, its tests, the R6
+re-export placement, and these two seed-publication documents. The verifier
+API, wire/hash domains, unchanged engine and legacy `/1` bytes are frozen.
+F2 is owned by S2 and is not changed here. Gates remain **NOT PASSED**.
+
+### Red before implementation
+
+Before production changes, added T-F1a-d, T-R2, T-R3 and T-R5 to the
+existing authorization tests. T-F1a contains the review's
+`review_racing_legacy_seed_must_not_be_adopted_on_retry` verbatim; its
+companion checks preservation, absent intent/authority/authorization, and
+loader `MissingAuthorization`. The test-only loader handles missing
+authority so the verbatim reproduction can inspect that refusal.
+
+With `CARGO_TARGET_DIR=Q:\copilot-peer\targets\dd009-wpb1-fix`,
+`CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_NET_OFFLINE=true`, ran:
+
+```text
+cargo test --locked --features server --lib -- server::tenant_provisioning::seed::no_readers_authorization::tests::fix_ server::tenant_provisioning::seed::no_readers_authorization::tests::review_racing_legacy_seed_must_not_be_adopted_on_retry --nocapture
+```
+
+Result: **1 passed, 10 assertion failures, 3687 filtered out**, exit 101.
+The one pass is R4's parameterized exact-code test, which deliberately
+already passes on the base. Failing test suffixes in that same module:
+
+```text
+review_racing_legacy_seed_must_not_be_adopted_on_retry
+fix_f1a_refused_race_preserves_legacy_bytes_and_no_authorization
+fix_f1b_late_legacy_seed_and_authority_are_never_adopted
+fix_f1c_private_post_seed_recovery
+fix_f1d_private_regular_file_is_preserved
+fix_r2_prior_archive_history_refuses_before_request
+fix_r3_authority_create_unknown_is_pending_and_retryable
+fix_r3_unreadable_authority_and_status_mapping
+fix_r5_changed_engine_receipt_refuses_before_publication_receipts
+fix_r5_target_bound_and_reconstructed_config_precede_effects
+```
+
+Observed F1 output: `first invocation = Err(Refused(LegacyOrigin))`,
+`retry succeeded = true`, `genesis verifier accepted = true`, followed by
+the expected-`LegacyOrigin` assertion failure. R3 create returned
+`Refused(LegacyOrigin)` instead of `Pending(Readback)`; its read returned
+`Refused(Store)` instead of `Pending(Unreadable)`. R5 observed the local
+publication receipt and/or remote effects when none was allowed.
+An earlier broad `fix_` selector incidentally included unrelated suffix/
+prefix tests (**66 passed, 10 failed**); its F1b failure was an unwrap on
+the missing private receipt. An explicit private-directory assertion was
+added and the focused run above confirmed assertion-only red before the
+production fix. Red records the first failing case of each parameterized
+test, not independent red execution of every parameter.
+
+### Green checks
+
+All Cargo commands below used the external target and offline/debug
+environment above. No dependency manifest changed or dependency was
+installed. Commands include the quiet test-harness switch actually used.
+
+| Command | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test --locked --features server --lib -- server::tenant_provisioning::seed --quiet` | 164 passed, 0 failed, 3536 filtered out |
+| `cargo test --locked --features server --lib --no-fail-fast -- --quiet` | 3690 passed, 0 failed, 10 ignored |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | Passed |
+| `python tests\api_reference.py` | Passed: 952 public API items |
+| `python tests\release_docs.py` | Passed: 15 pages/READMEs, release 0.7.12 |
+| `python tests\agent_docs.py` | Passed |
+| `python tests\content_budget.py` | Passed: all 10 budgets |
+| `git diff --check` | Passed |
+
+The final tests cover late legacy seeding with/without an authority,
+private receipt retention/recovery for Before/After faults, regular-file
+ownership refusal before/after request, owner/set/tombstone/pin/attempt/
+foreign-origin history, unknown pristine sources in metadata and data
+stores, exact per-call comparison codes, pre-effect config/target checks,
+changed receipt bytes and oversized local engine receipts. Historical
+archive API errors with status 502 now assert `Store`, as required by R3;
+explicit historical identity/content predicates still refuse `Publication`.
+T-F1b injects at the last post-request pristine listing, after all local
+and authority observations and immediately before namespace creation/
+seeding; it captures the legacy bytes in the hook and checks them after
+the invocation. No production test hook is added. An initial Clippy run
+caught an identical-branch test fault selector after the pristine read
+order changed; it was simplified, then all-feature Clippy and the final
+164-test seed suite passed. The full-library run preceded these test-only
+strengthenings; no production code changed after that full pass.
+
+### Deviations and remaining qualification
+
+No commits were made: the peer's explicit no-commit instruction overrides
+the brief's tests-only and fix commit steps. Red and green were run in that
+order in this checkout.
+
+The peer is restricted to this checkout and the seven allowed repository
+paths. Consequently no isolated mutation copies were created outside the
+checkout, and no MF1, R2, R3, R4 or R5 mutants were executed. R4 is covered
+by the exact-code parameterized test but is **not yet mutant-qualified**.
+No new mutation kills or equivalence claims are asserted. The coordinator
+must execute MF1-1..4; deletion of each of R4's 15 comparisons, each R2
+pristine check, each R3 mapping and each R5 pre-write check in isolated
+copies. M01-M23 were deliberately not rerun (assigned to the follow-up).
+The older mutation table above is historical, not evidence on this fix.
+
+This Windows worker compiles out `#[cfg(unix)]` cases, including the new
+T-F1d private-directory symlink case; the coordinator must run them on
+Linux. No live Azure/network qualification or WP-B4 integration was run.
 
 ## Original S5 facade: test-first evidence
 
