@@ -1820,6 +1820,99 @@ fn dd009_e0_a_journal_without_a_suffix_keeps_its_bytes() {
     );
 }
 
+mod dd009_e0_goldens {
+    use super::*;
+
+    // Frozen pre-E0 journal wire shape, independent of Journal's field order.
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyJournal {
+        schema: String,
+        operation_id: String,
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        fence: u64,
+        steps: Vec<Step>,
+        closed: bool,
+    }
+
+    fn assert_golden(w: &World, id: &str, golden: &str) {
+        let journal = w.ops.journal(id).unwrap();
+        let journal_name = format!("{PREFIX}/operations/{id}/journal.json");
+        let stored = w.memory.raw(&journal_name).unwrap();
+        assert_eq!(serde_json::to_vec(&journal).unwrap(), golden.as_bytes());
+        assert_eq!(stored, golden.as_bytes());
+        let legacy: LegacyJournal = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(serde_json::to_vec(&legacy).unwrap(), stored);
+    }
+
+    #[test]
+    fn accepted_unclaimed_journal_has_exact_legacy_bytes() {
+        let w = world();
+        let id = accepted_id(&w);
+        // Acceptance leaves the journal lazy; persist it through the real CAS
+        // without acquiring an attempt or changing its unclaimed state.
+        w.ops
+            .update_journal(&id, |journal| Ok((Some(journal.clone()), ())))
+            .unwrap();
+        let golden = format!(
+            r#"{{"schema":"vlite.tenant-operation/1","operation_id":"{id}","generation":1,"steps":[],"closed":false}}"#
+        );
+        assert_golden(&w, &id, &golden);
+    }
+
+    #[test]
+    fn claimed_journal_with_fenced_step_has_exact_legacy_bytes() {
+        let w = world();
+        let id = accepted_id(&w);
+        let owner = w.ops.claim(&id, "worker-a", None).unwrap();
+        assert_eq!(
+            w.ops
+                .record_fenced(&id, &owner, &action("create_app", false))
+                .unwrap(),
+            Decision::Dispatch(1)
+        );
+        let golden = format!(
+            r#"{{"schema":"vlite.tenant-operation/1","operation_id":"{id}","generation":2,"attempt":"worker-a","fence":1,"steps":[{{"sequence":1,"attempt":"worker-a","action":{{"resource":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/writer","operation":"create_app","request_digest":"89e835f3c782a2946a703107aa890a9b89650eb891fe8ce29da46094b71e6ed7","destructive":false}},"outcome":{{"state":"uncertain"}}}}],"closed":false}}"#
+        );
+        assert_golden(&w, &id, &golden);
+    }
+
+    #[test]
+    fn sealed_journal_has_exact_legacy_bytes() {
+        let w = world();
+        let intent = w.intent_for_t(KEY);
+        reserve(&w.ops, &w.objects, &intent, NOW).unwrap();
+        request_cancel(&w.ops, &w.objects, &intent, NOW).unwrap();
+        w.ops.release(&w.objects, &intent, NOW).unwrap();
+        let id = &intent.operation_id;
+        let golden = format!(
+            r#"{{"schema":"vlite.tenant-operation/1","operation_id":"{id}","generation":1,"steps":[],"closed":true}}"#
+        );
+        assert_golden(&w, id, &golden);
+    }
+
+    #[test]
+    fn legacy_journal_refuses_suffix_as_an_unknown_field() {
+        let w = world();
+        let id = accepted_id(&w);
+        let bytes = format!(
+            r#"{{"schema":"vlite.tenant-operation/1","operation_id":"{id}","generation":1,"steps":[],"closed":false,"suffix":{{"schema":"vlite.tenant-deployment.transfer-suffix.v1","phase_two_id":"{}","lifecycle_generation":1,"transfer_receipt":"{}"}}}}"#,
+            "a".repeat(32),
+            "b".repeat(64),
+        );
+        let journal: Journal = serde_json::from_slice(bytes.as_bytes()).unwrap();
+        assert!(journal.suffix.is_some());
+        let error = serde_json::from_slice::<LegacyJournal>(bytes.as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `suffix`"),
+            "{error}"
+        );
+    }
+}
+
 /// ITEM-008 assessment fixture on the real set protocol: a reader's
 /// operation pin rewrites the whole set record, in the same coordination
 /// store and prefix as the writer authority and the lifecycle guard. No
