@@ -14,6 +14,9 @@ makes that assertion obsolete. It is outside this brief's permitted
 "Needed from S3" below. All 22 new tests pass; all 26 semantic mutants compiled
 and were killed with exit 101 and a failing test result, not compilation errors.
 
+**Resolved by S3 (2026-12-03):** that test now expects both attempt objects, and
+the full lib is green with both feature sets. See "Needed from S3", Resolution.
+
 The adapter implements the actual E5 trait at
 `server::failover::operations::phase_two::lifecycle::suffix::driver::AdmissionPort`.
 There is no `server::failover_suffix` module in this checkout. Its constructor
@@ -189,3 +192,31 @@ directories. No commit, push or branch switch was performed.
   This is the only remaining full-lib failure. It is not a request for
   `pub(super)` visibility; no additional fixture visibility was needed.
 - The A01/B05 row assertions remain explicitly outside this task, as agreed.
+
+### Resolution (S3, 2026-12-03)
+
+- **The change.** Test-only, in `src/server/writer_fence.rs`:
+  `disposable_first_head_is_published_before_the_latch_opens` now expects the
+  attempt's objects to be exactly `[admission.json, first-head.json]` (the
+  fake's names are sorted). A later baseline rewrites neither object, so both
+  keep their exact bytes. Its doc comment names the admission record. No
+  production code changed.
+- **Red** (d3706456, selector the test's full name):
+  `panicked at src\server\writer_fence.rs:2214:9` with
+  `left: ["test/writer-attempts/v1/e-00000000000000000001/admission.json", "test/writer-attempts/v1/e-00000000000000000001/first-head.json"]`
+  and `right: ["test/writer-attempts/v1/e-00000000000000000001/first-head.json"]`;
+  `0 passed; 1 failed`.
+- **Green.**
+  - `server::writer_fence::`: 63 passed, 0 failed.
+  - `cargo fmt --check`: passes.
+  - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: exit 0.
+  - Full lib with `--features server`: 3500 passed, 0 failed, 10 ignored.
+  - Full lib with `--features "server ha-fault-barriers"`: 3539 passed, 0 failed, 10 ignored.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged.
+- **Mutants.** None new: the change is test-only. The 26 producer mutants above
+  stand, and this test is now one of their observers.
+- **Review of the producer diff** (S3, the design's author): no findings. The
+  `ops.rs` poll runs after `wait_timeout` (at most 500 ms), so it cannot spin.
+  A legacy runtime returns early from both polls, with no I/O. The record is
+  fixed under the ownership-verified opening read and published outside the
+  gate.

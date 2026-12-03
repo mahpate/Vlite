@@ -2169,8 +2169,9 @@ mod tests {
     /// DD-009 CR-S4-1b (I-5, I-6): the first baseline writes this attempt's
     /// first-head receipt, create-only and read back exactly, while the
     /// latch is still closed, and only then opens it. The receipt is exactly
-    /// the claim's facts and the head CAS's observation. A later baseline
-    /// writes nothing more.
+    /// the claim's facts and the head CAS's observation. The opening then
+    /// writes this attempt's admission record beside it
+    /// (`writer_admission.rs`). A later baseline writes neither again.
     #[test]
     fn disposable_first_head_is_published_before_the_latch_opens() {
         let d = disposable();
@@ -2201,17 +2202,23 @@ mod tests {
         let expected = first_head_of(&d, 9, &first);
         assert_eq!(first_head::decode_first_head(&bytes), Ok(expected.clone()));
         assert_eq!(bytes, expected.encode().unwrap());
+        let admission = admission_record::admission_name("test/", d.claim.epoch);
+        let opened = d
+            .memory
+            .raw(&admission)
+            .expect("the opening wrote its admission record");
         let later = d.fence.cut_snapshot(4).unwrap();
         d.fence
             .confirm_snapshot(&later, &baseline(&d, &later, 2))
             .unwrap();
         assert_eq!(d.memory.raw(&name), Some(bytes));
+        assert_eq!(d.memory.raw(&admission), Some(opened));
         let attempts = d.memory.names();
         let attempts: Vec<_> = attempts
             .iter()
             .filter(|name| name.contains("writer-attempts/"))
             .collect();
-        assert_eq!(attempts, [&name]);
+        assert_eq!(attempts, [&admission, &name]);
     }
 
     /// DD-009 CR-S4-1b (I-6): a refused or unresolved receipt write keeps the
