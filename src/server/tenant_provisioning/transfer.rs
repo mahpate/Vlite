@@ -21,7 +21,11 @@
 //!   seals `Transferred`, releases the guard and then the slot. A later
 //!   `work` by any attempt finishes an end that a failure interrupted
 //!   ([`finishable`]), with no claim and no T. Any other transfer keeps its
-//!   slot for its suffix (slice E, decision 23(f)).
+//!   slot for its suffix (slice E, decision 23(f)). Slice E6: once its
+//!   suffix completes, [`end_suffix`] seals it `Succeeded` with its final
+//!   route receipt, then releases the guard and then the slot; a later
+//!   `work` by any attempt finishes a release that a failure interrupted
+//!   ([`finish_suffix`]), with no claim and no T.
 //! - [`cancel`]: a transfer is cancelled only while its phase two never
 //!   dispatched T ([`check_cancellable`], which the seal runs too), and its
 //!   target's guard is fenced before the seal, so the old writer may claim
@@ -40,6 +44,7 @@ use crate::server::{
         operations::phase_two::lifecycle::{
             self, ControlSlots, Stage, TransferRun, Transferred,
             resume::{self, Settle},
+            suffix::ResolvedSuffixCompletion,
         },
     },
 };
@@ -647,6 +652,54 @@ pub(super) fn end(
         .guards()
         .release(&intent.tenant_id, &intent.operation_id)?;
     ops.release(objects, intent, now)
+}
+
+/// DD-009 slice E, E6 (decision 23(f); rulings D4 and D8): ends the
+/// transfer `intent` whose suffix `owned` resolved `completion`, in this
+/// order, each step idempotent: seals it `Succeeded` with its slot's final
+/// route receipt ([`Operations::seal_transfer_suffix`]: the completion
+/// manifest, `SealPrepared`, the suffix's close, then the terminal record),
+/// then releases this operation's guard and then the slot
+/// ([`finish_suffix`]). `authority` must be the target's.
+pub(super) fn end_suffix(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    owned: &suffix_journal::SuffixOwned,
+    completion: &ResolvedSuffixCompletion,
+    now: u64,
+) -> Result<Sealed, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let (snapshot, _) = objects.read()?;
+    ops.seal_transfer_suffix(intent, owned, completion, &snapshot, now)?;
+    finish_suffix(ops, objects, authority, intent, now)
+}
+
+/// DD-009 slice E, E6 (ruling D8): finishes the transfer `intent` once its
+/// suffix closed, by any attempt and with no claim and no T: the terminal
+/// record (recreated from the manifest its seal froze if the attempt that
+/// closed the suffix stopped before writing it; [`Operations::sealed_suffix`]),
+/// then this operation's guard (`WriteEnabled` to `Released`, by tenant and
+/// operation: a guard another operation holds is never touched, and its
+/// release refuses `lifecycle_guard_held`), then the slot, only from that
+/// exact terminal ([`Operations::release_suffix`]). The slot stays held
+/// until the guard is released. `authority` must be the target's.
+pub(super) fn finish_suffix(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+    now: u64,
+) -> Result<Sealed, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    ops.sealed_suffix(intent)?;
+    authority
+        .guards()
+        .release(&intent.tenant_id, &intent.operation_id)?;
+    ops.release_suffix(objects, intent, now)
 }
 
 /// DD-009 decision 23(a) (review 69104bc4 F2): whether no T of the

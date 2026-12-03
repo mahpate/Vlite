@@ -583,6 +583,16 @@ impl TransferStanding {
 fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str, &'static str) {
     let s = standing;
     match outcome {
+        // DD-009 slice E6: a transfer its suffix sealed releases its guard,
+        // then its slot; `work` finishes either step if it stopped.
+        Some(TerminalOutcome::Succeeded { .. }) if s.transfer.is_some() && s.reserved => (
+            "succeeded",
+            "the transfer completed and is sealed, but its reservation is not released yet: run tenant-deployment work --operation <operation_id> --authority-target-file <file> again to release it (T is not sent again)",
+        ),
+        Some(TerminalOutcome::Succeeded { .. }) if s.transfer.is_some() => (
+            "succeeded",
+            "none: the transfer ended; the successor writer serves the tenant's route at the next epoch",
+        ),
         Some(TerminalOutcome::Succeeded { .. }) => ("succeeded", "none: the operation ended"),
         Some(TerminalOutcome::Cancelled) if s.release_pending => {
             ("cancelled", "cancel again to release the reservation")
@@ -600,6 +610,12 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
         Some(TerminalOutcome::Transferred { .. }) => (
             "succeeded",
             "none: the operation ended; the writer authority moved to its next epoch and the successor writer may claim it",
+        ),
+        // DD-009 slice E4/E6: a transfer's suffix published its successor
+        // route; it stays reserved until its suffix seals it.
+        None if s.activated && s.transfer.is_some() => (
+            "activated",
+            "the successor writer's route is published at the next epoch; the transfer stays reserved until its remaining steps (reader closure, image classification and the seal) complete, and it cannot be cancelled; T is not sent again",
         ),
         None if s.activated => (
             "activated",
@@ -1842,8 +1858,10 @@ fn outcome_of(stage: Result<Stage, ApiError>, no_t_follows: impl FnOnce() -> boo
 /// slot); any other transfer keeps its slot for the suffix (slice E). A
 /// headless transfer whose T landed and is journaled but whose end was
 /// interrupted is ended first, by any attempt, with no claim and no T
-/// ([`transfer::finishable`]). T stands whatever fails after it; anything
-/// left undone keeps the slot held and refuses. The outcome names where T
+/// ([`transfer::finishable`]); so is a transfer whose suffix sealed it
+/// (slice E6, [`transfer::finish_suffix`]: the guard, then the slot). T
+/// stands whatever fails after it; anything left undone keeps the slot
+/// held and refuses. The outcome names where T
 /// stands after the attempt, read from the transfer's phase two, and is
 /// audited ([`outcome_of`]): `transferred` (T landed and is sealed),
 /// `blocked` (T was not dispatched and none can follow) or `unknown`
@@ -1863,6 +1881,22 @@ fn work_transfer(
     let (ops, objects) = (&deployments.ops, &deployments.objects);
     let mut landed: Option<LandedT> = None;
     let mut steps = || -> Result<(), ApiError> {
+        // DD-009 slice E, E6: a transfer whose suffix sealed it is finished
+        // by any attempt, with no claim and no T (`transfer::finish_suffix`:
+        // the terminal, the guard, then the slot).
+        if ops.suffix_closed(id)? {
+            let found = transfer::landed(ops, intent)?.ok_or_else(state_invalid)?;
+            let t = landed.insert(LandedT {
+                phase_two_id: found.phase_two_id().to_owned(),
+                epoch: found.epoch(),
+                receipt: found.receipt().to_owned(),
+                journaled: transfer::journaled(intent, &ops.journal(id)?, found.receipt())?,
+                ended: false,
+            });
+            transfer::finish_suffix(ops, objects, authority, intent, now)?;
+            t.ended = true;
+            return Ok(());
+        }
         match transfer::finishable(ops, objects, intent)? {
             Some(found) => {
                 landed = Some(LandedT {

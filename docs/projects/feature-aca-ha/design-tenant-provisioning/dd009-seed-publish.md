@@ -37,8 +37,11 @@ writer-ID, control-state or server-listener responsibility.
    and `DisposableV1`. A concurrent creation is read and validated too.
    Existing installation, scope, lineage and marker must all match.
    `Serving` with a head and no base takes receipt recovery. Otherwise refuse
-   a writer as `seed_publish_claimed`, or a base/head as
-   `seed_publish_base_present`; only empty `Recovering`, at any epoch, proceeds.
+   a base as `seed_publish_base_present` first (seed review B1: a writer
+   claimed over a base is a transfer's successor, not a stopped seed
+   publication), then a writer as `seed_publish_claimed`, then a head as
+   `seed_publish_base_present`; only empty `Recovering`, at any epoch,
+   proceeds.
 3. Check `Guards::check_write_enable`, then make one claim.
 4. Build the baseline, confirm the archive owner, and use `Sets::publish_ha`.
    Read the exact head back through `resolve_ha_baseline`.
@@ -55,9 +58,19 @@ non-regular or differently bound receipts are preserved and refused.
 
 Receipt recovery validates the Published set, manifest hash chain, writer,
 epoch, seed scope and lineage, format 5, seed dimensions and zero live
-records. A changed authority during head readback is refused too. Invalid
-head/manifest metadata becomes `seed_publish_receipt_mismatch`; unavailable
-stores retain their existing errors. Recovery never claims or republishes.
+records. Seed review B2 adds the seed itself: the manifest's one database
+object is the verified seed's digest, and the head is that object's
+unextended baseline. The facade requires no index; for an unindexed head the
+archive already requires its chain digest to be that object's and its
+sequence the database's commits. A changed authority during head readback is
+refused too. Invalid head/manifest metadata becomes
+`seed_publish_receipt_mismatch`, and so does a Published record beyond its
+metadata bound (seed review B3: `resolve_ha_baseline`'s first read of the
+record reports it only as 502 `cloud_store_failed`, "the cloud object is
+larger than expected", which the facade maps; CR-S5-8 asks
+`resolve_ha_baseline` for `cloud_set_corrupt` instead, as the archive's own
+reads already report an oversized record or manifest). Unavailable stores
+retain their existing errors. Recovery never claims or republishes.
 
 The only remote writes are the authority, archive owner and the ordinary HA
 set protocol. No guard is changed, no control-state object is written, no
@@ -194,8 +207,8 @@ add control-state writes, enable a guard here, or clear a claim on failure.
 
 | Code | Explanation and recovery |
 |---|---|
-| `seed_publish_claimed` | A writer holds the seed authority with no committed seed head. Preserve artifacts; use the managed headless transfer to clear the claim at T, then rerun seed-publish at E+1. Never clear or replace the writer directly. |
-| `seed_publish_base_present` | The authority has a recovery base or is not an empty bootstrap target. Preserve it; use the ordinary restore/transfer path, not seed-publish. |
+| `seed_publish_claimed` | A writer holds the seed authority with no recovery base and no committed seed head. Preserve artifacts; use the managed headless transfer to clear the claim at T, then rerun seed-publish at E+1. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | The authority has a recovery base (whether or not a successor writer claimed it) or is not an empty bootstrap target. Preserve it; use the ordinary restore/transfer path, not seed-publish. |
 | `seed_publish_receipt_mismatch` | The head, manifest or receipt does not bind this seed. Preserve all artifacts, investigate the identity/receipt mismatch, and do not claim, replace the receipt or choose a newer listed set. |
 | `authority_identity_mismatch` | Installation, scope, seed lineage or disposable marker differs. Verify the target and staging inputs; never reset the authority to make them match. |
 | `transfer_target_not_managed` | The transfer target lacks the managed disposable profile. Use the existing legacy path or correct the target; never relabel an existing authority. This code belongs to S5's transfer integration. |

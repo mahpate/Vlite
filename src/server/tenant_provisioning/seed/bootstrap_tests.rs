@@ -358,6 +358,14 @@ fn rewrite_manifest(env: &Env, field: &str) {
         "format" => ha.manifest.database.format_version = 4,
         "dimensions" => ha.manifest.database.dimensions += 1,
         "records" => ha.manifest.database.live_records = 1,
+        "database" => {
+            ha.manifest
+                .objects
+                .iter_mut()
+                .find(|object| object.role == cloud::ROLE_DATABASE)
+                .unwrap()
+                .sha256 = "0".repeat(64)
+        }
         _ => panic!("unknown test field"),
     }
     let bytes = serde_json::to_vec_pretty(&ha).unwrap();
@@ -403,6 +411,281 @@ fn recovery_refuses_foreign_scope_or_non_seed_database_summary() {
     for field in ["scope", "format", "dimensions", "records"] {
         refuses_recovery(field);
     }
+}
+
+/// Seed review B2: recovery binds the head to the seed's exact database. A
+/// manifest whose database object is not the verified seed's is refused.
+#[test]
+fn review_b2_recovery_refuses_a_manifest_naming_another_database() {
+    refuses_recovery("database");
+}
+
+/// Seed review B2: a different, fully valid empty HA baseline published
+/// under the same claim after a crash lost the publication receipt keeps the
+/// lineage, the format, the dimensions and zero live records, but it is not
+/// the seed. Recovery refuses it: no receipt binds the seed to its head.
+#[test]
+fn review_b2_recovery_refuses_a_different_valid_empty_baseline() {
+    let env = Env::new();
+    let original = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let path = env.dir.path().join("another-baseline.vlite");
+    std::fs::copy(env.dir.path().join(format!("{ID}.vlite")), &path).unwrap();
+    {
+        let mut db = Database::open(&path).unwrap();
+        db.put(1, &[1.0, 0.0, 0.0], b"another baseline").unwrap();
+        db.delete(1).unwrap();
+    }
+    let replaced = publish_baseline(
+        &env.meta,
+        &env.data,
+        &path,
+        &original.writer_id,
+        original.epoch,
+    );
+    let head = replaced.record.head.as_ref().unwrap();
+    assert_ne!(head, &original.head);
+    assert_ne!(head.chain_sha256, env.seed().database_digest);
+    env.refuse("seed_publish_receipt_mismatch");
+    assert_eq!(env.authority.read().unwrap(), replaced);
+    assert!(!env.receipt_path().exists());
+}
+
+/// Publishes the database at `path` as another HA baseline under the seed's
+/// claim, through the ordinary protocol, as a second publisher holding that
+/// claim would. Returns the authority it leaves.
+fn publish_baseline(
+    meta: &Arc<Memory>,
+    data: &Arc<Memory>,
+    path: &std::path::Path,
+    writer_id: &str,
+    epoch: u64,
+) -> crate::server::authority::Observed {
+    use crate::server::{admin, authority::Claim, recovery_bundle, webhooks};
+    use cloud::{HaManifest, Manifest, Upload};
+    let authority = AuthorityStore::new(meta.clone(), PREFIX.into());
+    let sets = Sets::new(meta.clone(), data.clone(), false, PREFIX.into());
+    let policy = cloud::fake::policy_capture();
+    let database = Upload::file(cloud::ROLE_DATABASE, path.to_path_buf()).unwrap();
+    let now = admin::now_ms() as u64;
+    let detail = crate::maintenance::inspect_detail(path).unwrap();
+    let bundle = recovery_bundle::bundle(
+        recovery_bundle::capture(
+            &admin::AdminState::default(),
+            &webhooks::Dispatcher::default(),
+            now,
+        )
+        .unwrap(),
+        "installation",
+        detail.lineage,
+        &database.sha256,
+        policy.clone(),
+        None,
+        now,
+    );
+    let uploads = vec![
+        database,
+        Upload::bytes(
+            cloud::ROLE_BUNDLE,
+            serde_json::to_vec_pretty(&bundle).unwrap(),
+        ),
+    ];
+    let observed = authority.read().unwrap();
+    let (_, _, previous) = sets.resolve_ha_baseline(&authority).unwrap().unwrap();
+    let manifest = HaManifest {
+        schema: previous.schema,
+        authority: previous.authority,
+        manifest: Manifest::new(
+            &cloud::new_set_id(now).unwrap(),
+            "installation",
+            now,
+            &crate::maintenance::verify(path).unwrap(),
+            &detail,
+            &uploads,
+            policy,
+        ),
+    };
+    let claim = Claim {
+        writer_id: writer_id.into(),
+        epoch,
+        revision: observed.record.revision,
+    };
+    sets.publish_ha(&authority, &claim, &manifest, &uploads, now, &|| Ok(()))
+        .unwrap();
+    authority.read().unwrap()
+}
+
+/// Seed review, test gap 1: recovery's two authority reads must agree. After
+/// a crash lost the publication receipt, another baseline of the same seed is
+/// published under the claim between the facade's read and the resolver's.
+/// Its identity and its database both match, and it is unextended, but the
+/// head moved during the readback: recovery refuses and writes no receipt.
+#[test]
+fn review_gap_recovery_refuses_a_head_that_moved_between_its_reads() {
+    let env = Env::new();
+    let original = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let (meta, data) = (env.meta.clone(), env.data.clone());
+    let seed = env.dir.path().join(format!("{ID}.vlite"));
+    let (writer_id, epoch) = (original.writer_id.clone(), original.epoch);
+    let first = env.meta.clone();
+    env.meta.hook(Op::Get, KEY, move || {
+        first.hook(Op::Get, KEY, move || {
+            publish_baseline(&meta, &data, &seed, &writer_id, epoch);
+        });
+    });
+    env.refuse("seed_publish_receipt_mismatch");
+    let moved = env.authority.read().unwrap();
+    let head = moved.record.head.as_ref().unwrap();
+    assert_ne!(head.set_id, original.head.set_id);
+    assert_eq!(head.chain_sha256, original.head.chain_sha256);
+    assert_eq!(head.sequence, original.head.sequence);
+    assert!(head.index_sha256.is_none());
+    assert!(!env.receipt_path().exists());
+}
+
+/// Seed review, test gap 2: a concurrent create of the authority record is a
+/// race, not a refusal. Another operator creates it just before the facade's
+/// create-only write, and the facade reads the winner back. A matching record
+/// is claimed and published at E=1; another scope's refuses
+/// `authority_identity_mismatch` and is never claimed.
+#[test]
+fn review_gap_a_concurrent_create_reads_the_winner_back() {
+    for scope in ["scope", "another-scope"] {
+        let env = Env::new();
+        let lineage = cloud::lineage_hex(env.seed().lineage);
+        let meta = env.meta.clone();
+        env.meta.hook(Op::Put, KEY, move || {
+            AuthorityStore::new(meta, PREFIX.into())
+                .create_profiled(
+                    "installation",
+                    scope,
+                    &lineage,
+                    Some(WriterProfile::DisposableV1),
+                )
+                .unwrap();
+        });
+        if scope == "scope" {
+            let receipt = env.run().unwrap();
+            assert_eq!(receipt.epoch, 1);
+            let observed = env.authority.read().unwrap();
+            assert_eq!(observed.record.writer_id, Some(receipt.writer_id));
+            assert_eq!(observed.record.head, Some(receipt.head));
+        } else {
+            env.refuse("authority_identity_mismatch");
+            let observed = env.authority.read().unwrap();
+            assert_eq!(observed.record.scope_id, "another-scope");
+            assert_eq!(observed.record.writer_id, None);
+            assert_eq!(observed.record.head, None);
+            assert!(!env.receipt_path().exists());
+        }
+    }
+}
+
+/// Seed review B2: recovery binds only the seed's own, unextended baseline.
+/// After a crash lost the publication receipt, the claimed writer appends a
+/// genuine checkpoint: the head still names the seed's manifest and database,
+/// but it is no longer the head seed publication created. Recovery refuses it.
+#[test]
+fn review_b2_recovery_refuses_a_head_the_writer_extended() {
+    use crate::server::{admin, authority::Claim, recovery_bundle, webhooks};
+    let env = Env::new();
+    let original = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let claim = Claim {
+        writer_id: original.writer_id,
+        epoch: original.epoch,
+        revision: env.authority.read().unwrap().record.revision,
+    };
+    let archive = env.sets.open_archive_ha(&env.authority, &claim).unwrap();
+    let path = env.dir.path().join("extended.vlite");
+    std::fs::copy(env.dir.path().join(format!("{ID}.vlite")), &path).unwrap();
+    let segment = {
+        let mut db = Database::open(&path).unwrap();
+        db.put(1, &[1.0, 0.0, 0.0], b"after the seed").unwrap();
+        db.export_log(archive.next_base(), 64 << 20).unwrap()
+    };
+    let now = admin::now_ms() as u64;
+    let lineage = Some(env.seed().lineage);
+    let bundle = |chain: &str| -> Result<Vec<u8>, ApiError> {
+        let config = recovery_bundle::capture(
+            &admin::AdminState::default(),
+            &webhooks::Dispatcher::default(),
+            now,
+        )?;
+        let bundle = recovery_bundle::bundle(
+            config,
+            "installation",
+            lineage,
+            chain,
+            env.policy.clone(),
+            None,
+            now,
+        );
+        Ok(serde_json::to_vec_pretty(&bundle).unwrap())
+    };
+    env.sets
+        .append_checkpoint_ha(
+            &archive,
+            &segment,
+            &bundle,
+            now,
+            &|| Ok(()),
+            &env.authority,
+            &claim,
+        )
+        .unwrap();
+    let extended = env.authority.read().unwrap();
+    let head = extended.record.head.as_ref().unwrap();
+    assert!(head.index_sha256.is_some());
+    assert_eq!(head.manifest_sha256, original.head.manifest_sha256);
+    env.refuse("seed_publish_receipt_mismatch");
+    assert_eq!(env.authority.read().unwrap(), extended);
+    assert!(!env.receipt_path().exists());
+}
+
+/// Seed review B3: a Published record beyond its 1 MiB metadata bound, after
+/// a crash lost the publication receipt, is corrupt persisted metadata, not
+/// a transient store failure: `seed_publish_receipt_mismatch`, as a
+/// malformed record within the bound is. Nothing is written.
+#[test]
+fn review_b3_an_oversized_published_record_is_a_receipt_mismatch() {
+    let env = Env::new();
+    let published = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let record = format!("{PREFIX}sets/{}/record.json", published.head.set_id);
+    env.meta.set_raw(&record, &vec![b'x'; 1024 * 1024 + 1]);
+    let before = env.authority.read().unwrap();
+    env.refuse("seed_publish_receipt_mismatch");
+    assert_eq!(env.authority.read().unwrap(), before);
+    assert!(!env.receipt_path().exists());
+}
+
+/// Seed review B1: a successor writer that a transfer left with a recovery
+/// base is a base, not an abandoned seed claim. The base takes precedence
+/// over the claimed writer, before and after the successor publishes its
+/// own head; `seed_publish_claimed` stays for the headless, base-free
+/// interrupted publication. Nothing is written.
+#[test]
+fn review_b1_a_successor_with_a_recovery_base_refuses_base_present() {
+    let env = Env::new();
+    env.run().unwrap();
+    let seeded = env.authority.read().unwrap();
+    let transferred = env
+        .authority
+        .prepare_transfer(&seeded, 1, &seeded.record.revision)
+        .unwrap();
+    let (claim, claimed) = env.authority.claim(&transferred, 2).unwrap();
+    assert!(claimed.record.base.is_some());
+    let before = env.meta.raw(KEY).unwrap();
+    env.refuse("seed_publish_base_present");
+    assert_eq!(env.meta.raw(KEY).unwrap(), before);
+    env.authority
+        .advance_head(&claim, &claimed, head(2))
+        .unwrap();
+    let before = env.meta.raw(KEY).unwrap();
+    env.refuse("seed_publish_base_present");
+    assert_eq!(env.meta.raw(KEY).unwrap(), before);
 }
 
 #[test]

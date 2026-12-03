@@ -2781,3 +2781,292 @@ At `185c102f` (slice E2 `4c19b287` merged with HA `700a5a96`), in a side worktre
 - `server_guard_differential`: 23 passed (`e4-guard.txt`). `guard.rs` is unchanged; it ran because E1 and batch 26b are new on this branch.
 - Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean, on the branch and on the side tree (`e4-clippy-main.txt`, `e4-clippy.txt`). `cargo fmt --check`: clean.
 - `node --test tests/admin_tools.test.cjs`: passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e4-checks.txt`).
+
+### Slice E6: the seal and the release (`599c5495`)
+
+- **Basis.**
+  - Ruling D10 keeps E6 with S5.
+  - Ruling D4: `Succeeded { receipt }` carries the final E+1 route receipt. A transfer-only completion manifest in immutable terminal history binds it, then K3's `Closed` and S6's receipts. There is no digest cycle and no new rendered phase.
+  - Ruling D5: a cancellation flag after T allows only exact settling and Pending, and the slot stays held.
+  - Ruling D8 (option A): the terminal, then the guard, then the slot, each against exact historical evidence. Decision 28's headless end already runs that order (approved with its three mutants), so nothing is realigned.
+  - Ruling D9: production stays refusing.
+  - The E0 review's A1 (D5's cancel-flag exception) and A2 (seal precedence and the exclusion from terminal replay), which E6 owns.
+  - The frozen route binding and log shape from "Slice E0".
+- **What it does** (`suffix_seal.rs`, a child of `tenant_provisioning`).
+  - **The seal**, the suffix's step 11: `Operations::seal_transfer_suffix(intent, owned, completion, snapshot, now)`.
+    - It re-reads its ownership (`suffix_holds`).
+    - **The slot.** The slot must be the one the transfer reserved at L, for its request; otherwise `actuator_not_owner`. A requested cancellation refuses `operation_cancelled` (D5), and an unpublished route refuses `operation_not_terminal`.
+    - **The completion.** The log's last `CompletionResolved` must carry exactly `completion` (its digest), under this owner's attempt and fence, with only `SealPrepared` events after it.
+      - Its completion must name the slot's receipt the way the frozen route binding does: the locator, the receipt's digest, its revision and generation A, and the route digest, all at the epoch its startup claimed.
+      - Any mismatch refuses `suffix_completion_mismatch`, before anything is written.
+    - **The manifest.** It writes the completion manifest (schema `vlite.tenant-deployment.transfer-completion.v1`) create-only at `transfer-completion/{digest}.json` and reads it back.
+      - It binds the operation, the tenant, the request, L, the phase two, T's receipt, the completion and its digest, the route receipt, the seal time, and the SHA-256 of the exact terminal bytes it freezes.
+      - The seal then appends `SealPrepared` naming the manifest, closes the suffix with the completion's digest (E1's `close_transfer_suffix`), and only then creates the terminal record from the manifest.
+    - **A retry.** It reuses a `SealPrepared` committed after this completion only if its manifest is exactly the one this seal would write at that manifest's own time. So the terminal's bytes are the first run's. Any other manifest refuses `suffix_completion_mismatch`.
+    - **A closed suffix.** The seal only finishes the terminal and refuses another completion.
+  - **The frozen terminal** (`sealed_suffix(intent)`).
+    - Any attempt, with no claim, recreates exactly the terminal the manifest froze, from the closed suffix's last `SealPrepared`.
+    - The manifest must bind this operation, its suffix and the completion it closed with; otherwise `operation_state_invalid`. A stored terminal other than those bytes refuses `operation_terminal_conflict`.
+  - **The release** (D8), through `transfer::end_suffix` and then `finish_suffix`, in this order:
+    1. the terminal: `sealed_suffix`, read again;
+    2. this operation's guard: `WriteEnabled` to `Released`, by tenant and operation. Another holder refuses `lifecycle_guard_held`.
+    3. the slot (`release_suffix`): the slot reserved at L, for this request, uncancelled and holding the very receipt the terminal sealed, released through `release_lifecycle`.
+
+    Each step is idempotent. A slot already released with this terminal's digest is done.
+  - **`work`** (`admin.rs`): any attempt finishes a transfer whose suffix closed, with no claim and no T (`finish_suffix`). The outcome reports `ended`.
+  - **Status.** No new phase (D4).
+    - A sealed transfer still reserved shows `succeeded`, with the command that releases it.
+    - A released transfer shows `succeeded`, with "the successor writer serves the tenant's route at the next epoch".
+    - An activated transfer shows its own next step: it cannot be cancelled, and T is not sent again.
+  - **A1.** `request_cancel` of a transfer its suffix owns refuses `operation_suffix_only` and writes nothing. It used to set the flag on the suffix's slot.
+  - **A2.** The generic seal refuses a transfer its suffix owns first, before it replays a stored terminal. A generic replay of the suffix's terminal would release the slot with the guard still write-enabled, skipping D8's guard step.
+- **What a parsed control state guarantees** (`valid_slot`).
+  - A receipt is never beside a cancellation flag, never for another request or operation, and always describes the published route (its digest, lineage and epoch).
+  - A cancel after a receipt refuses `retirement_required`, and E4 refuses under the flag.
+  - So the seal takes the published route from the receipt, and the tests build only representable states.
+- **Residuals, accepted.**
+  - **D5's race.** A cancellation can be requested after `request_cancel` read the journal but before its compare-and-swap, while the suffix claims. It sets the flag on a suffix-owned slot.
+    - The flag is never cleared, and only settling and Pending follow.
+    - E4 and the seal refuse `operation_cancelled`, and the slot stays held.
+  - **A stale suffix owner.** One paused after its final owner check could republish the route between the seal's snapshot read and its close. The terminal would then name a receipt the slot no longer holds. The release refuses, and the slot stays held (fail closed).
+  - **A lost acknowledgement plus a successor.** Once the slot is released and the next operation reserved the tenant, a stale end or finish refuses (`actuator_not_owner` or `lifecycle_guard_held`) and touches nothing.
+- **Not in E6.**
+  - E5's driver (the pool), the production ports and `work_transfer`'s suffix branch (claim, run, then `end_suffix`) wait for E5 and D9.
+    - Until then, the tests commit the completion the way step 10 will (`commit_completion`), with E1's test-only `ResolvedSuffixCompletion::for_test`.
+    - `work` finishes only a closed suffix.
+  - `suffix_completion_mismatch` is raised only in `suffix_seal.rs`, which `admin_tools.test.cjs` does not scan, so `NOT_FROM_PANEL_ROUTES` is unchanged.
+  - `docs/HA-ACA.md` changes:
+    - new rows for `suffix_completion_mismatch` and `operation_cancelled`;
+    - `operation_suffix_only` widened to the seal's replay and a cancellation;
+    - transfer step 3's end and the meaning of `ended`.
+- **Tests** (`suffix_seal_tests.rs`, plus one in `admin/tests/transfer_verbs.rs`).
+  - **The lab.** A known tenant that was never routed, whose old writer published a head at E=1, transferred to E=2 through the transfer verbs' own functions (the reservation, the binding, T and the handoff).
+    - E1 claims the suffix, and E4's `transfer_route` publishes the route.
+    - The completion is committed as step 10 will commit it.
+  - `dd009_e6_a_completed_suffix_seals_then_releases_the_guard_then_the_slot`, with a reader endpoint and with none (decision 32):
+    - the manifest's fields, `SealPrepared` and the close's digest;
+    - the terminal `Succeeded` with the route receipt;
+    - the guard released, then the slot;
+    - a rerun by the owner or by any attempt writes nothing, and the next operation reserves after it.
+  - `dd009_e6_an_interrupted_end_finishes_with_the_terminal_its_seal_froze`, five faults:
+    - the close fails after `SealPrepared`: the owner's retry reuses it, with one `SealPrepared`;
+    - the terminal's write fails: any attempt recreates the frozen bytes, with no claim;
+    - the guard's release fails: the slot stays held;
+    - the slot's release fails: the guard stays released;
+    - the slot release's acknowledgement is lost: it is read back.
+  - `dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route`. Each case refuses with nothing written:
+    - another completion;
+    - each of the six route-binding fields;
+    - an event after the completion;
+    - no committed completion;
+    - a route republished after the completion;
+    - an earlier owner's completion sealed by the next owner, and the stale owner itself (`actuator_fence_stale`);
+    - no route published (`operation_not_terminal`);
+    - the slot at another L, or for another request (`actuator_not_owner`);
+    - a committed `SealPrepared` whose manifest names another route receipt.
+  - `dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again`:
+    - a closed suffix whose manifest names another route receipt or another terminal digest refuses `operation_state_invalid` and writes nothing;
+    - a stored terminal sealed at another time refuses `operation_terminal_conflict`;
+    - with the guard released and the slot's release failed, a slot at another L or for another request refuses `actuator_not_owner`, and the slot stays held. Restored, the finish releases it.
+  - `dd009_e6_a_cancellation_that_raced_the_suffix_claim_is_never_sealed` (D5 and A1):
+    - the flag is set inside `request_cancel`'s compare-and-swap, while the suffix claims;
+    - the earlier grant's acting events and a later claim's refuse;
+    - E4 and the seal refuse `operation_cancelled`, and the generic seal `operation_suffix_only`;
+    - no terminal is written, and the slot stays held with its flag.
+  - `dd009_e6_the_generic_seal_refuses_a_suffix_owned_transfer_first` (A2): before the route and after E6 sealed it. Decision 28's end refuses alike. Nothing is written.
+  - `dd009_e6_a_generic_cancellation_refuses_a_suffix_owned_transfer` (A1).
+  - `dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard`.
+  - `transfer_verbs::dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t`, through the command line: status at `activated` and at `succeeded`, then `work` by another worker finishes the release with no claim and no T, and reports `ended`.
+- **Red** (`e6-red.txt`, made by `e6-scaffold.py`). The scaffold compiles: E6's methods refuse `operation_not_terminal`, and A1, A2 and the status arms are reverted.
+  - All 9 tests fail on assertions or on an unwrap of the scaffold's refusal. The refusals carry `operation_not_terminal` where `operation_suffix_only`, `operation_cancelled`, `operation_state_invalid` or `suffix_completion_mismatch` was expected.
+  - Green (`e6-green.txt`): 9 passed.
+- **Mutants, first run** (`mutations-e6-a.ps1` and `mutations-e6-b.ps1` with `mutate2.ps1`, in two side worktrees detached at `599c5495`; selector `-- server::tenant_provisioning`; each base 781 passed; `e6-mut-a.txt`, `e6-mut-b.txt`). 44 mutants: 31 killed, 13 survived.
+- **The survivors' tests** (`93b71cd7`, tests only). Each survivor's binding was reached only through another check, so the first tests could not tell it was gone:
+  - E6-M3: the slot for another operation with the same request. The seal refuses it (three rows), and so does the release with the guard released (three rows).
+  - E6-M7: a next owner resolves its own completion after an earlier owner's, and the seal takes the last one committed.
+  - E6-M8: a completion committed under this owner's fence by another attempt. E1 appends only the owner's own events, so the test writes it raw (`rewrite_last_event`).
+  - E6-M9: the same attempt, claimed again after another owner. The completion it resolved at its earlier fence is not this owner's.
+  - E6-M16a, b, d, e and f: the manifest rows now number 11, one per field the frozen terminal binds.
+  - E6-M19: after a seal whose close failed, the open suffix's journal is given the completion's digest raw (`edit_journal`). Nothing seals it (`operation_not_terminal`).
+  - E6-M20: a slot this operation already released, but with another terminal, is not this release done (`actuator_not_owner`).
+  - E6-M33 and E6-M33b: the new `dd009_e6_only_a_closed_suffix_with_its_completion_counts_as_closed`. No suffix, an open suffix, and a closed suffix without its completion (written raw) are not closed, so `work` finishes none of them.
+- **Mutants, re-run** (`mutations-e6-c.ps1` in the same two side worktrees, detached at `76155a40`, which carries `93b71cd7`; same selector; each base 789 passed; `e6-mut-c1.txt`, `e6-mut-c2.txt`). All 13 survivors are killed. Every file was restored byte-exact (SHA-256 checked).
+
+  In the table, "seal" is `dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route`, "history" `dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again`, "race" `dd009_e6_a_cancellation_that_raced_the_suffix_claim_is_never_sealed`, "generic" `dd009_e6_the_generic_seal_refuses_a_suffix_owned_transfer_first`, "cancel" `dd009_e6_a_generic_cancellation_refuses_a_suffix_owned_transfer`, "old end" `dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard`, "interrupted" `dd009_e6_an_interrupted_end_finishes_with_the_terminal_its_seal_froze`, "completed" `dd009_e6_a_completed_suffix_seals_then_releases_the_guard_then_the_slot`, "closed" `dd009_e6_only_a_closed_suffix_with_its_completion_counts_as_closed`, and "work" `transfer_verbs::dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t`.
+
+  | ID | Mutation | First run (`599c5495`) | Re-run (`76155a40`) |
+  |---|---|---|---|
+  | E6-M1 | the slot's cancellation flag ignored (D5) | race | |
+  | E6-M2 | the slot's lifecycle generation L ignored | history, seal | |
+  | E6-M3 | the slot's operation ignored | survived | seal, history |
+  | E6-M3b | the slot's request digest ignored | history, seal | |
+  | E6-M4a | the route binding's locator not compared | seal | |
+  | E6-M4b | the route binding's receipt digest not compared | seal | |
+  | E6-M4c | the route binding's revision not compared | seal | |
+  | E6-M4d | the route binding's generation A not compared | seal | |
+  | E6-M4e | the route binding's route digest not compared | seal | |
+  | E6-M4f | the route binding's epoch not compared | seal | |
+  | E6-M5 | the committed completion's digest not compared | seal | |
+  | E6-M6 | any event may follow the committed completion | seal | |
+  | E6-M7 | the first `CompletionResolved`, not the last | survived | seal |
+  | E6-M8 | the owner's attempt not compared | survived | seal |
+  | E6-M9 | the owner's fence not compared | survived | seal |
+  | E6-M10 | the seal's route binding skipped | seal | |
+  | E6-M11 | the seal's ownership re-read skipped | seal | |
+  | E6-M12 | a committed `SealPrepared` never reused (a new manifest each time) | interrupted, seal | |
+  | E6-M13 | a reused manifest not verified | seal | |
+  | E6-M14 | a closed suffix takes another completion | completed | |
+  | E6-M16a | the frozen terminal: the manifest's completion digest not compared | survived | history |
+  | E6-M16b | the frozen terminal: the manifest's completion not compared | survived | history |
+  | E6-M16c | the frozen terminal: the manifest's route binding skipped | history | |
+  | E6-M16d | the frozen terminal: the manifest's T receipt not compared | survived | history |
+  | E6-M16e | the frozen terminal: the manifest's lifecycle generation not compared | survived | history |
+  | E6-M16f | the frozen terminal: the manifest's request digest not compared | survived | history |
+  | E6-M17 | the frozen terminal's digest not compared | history | |
+  | E6-M18 | a stored terminal that differs is not a conflict | history | |
+  | E6-M19 | the frozen terminal before the suffix closed | survived | history |
+  | E6-M20 | the release's done check ignores the terminal digest | survived | history |
+  | E6-M21 | the release does not read the slot again (L, request, flag) | old end, history | |
+  | E6-M22 | D8: the slot before the guard | work, interrupted, old end, history, generic | |
+  | E6-M23 | D8: no guard release | work, completed, interrupted, old end, history, generic | |
+  | E6-M24 | D8: the guard before the terminal | race, history | |
+  | E6-M26 | A2 removed | race, generic | |
+  | E6-M27 | A2 after the terminal replay | generic | |
+  | E6-M28 | A1 removed | race, cancel | |
+  | E6-M29 | `work`'s finish branch removed | work | |
+  | E6-M30 | status: the arm of a sealed transfer still reserved | work | |
+  | E6-M31 | status: the arm of a released transfer | work | |
+  | E6-M32 | status: the arm of an activated transfer | work | |
+  | E6-M33 | `suffix_closed`: any suffix-owned journal | survived | closed |
+  | E6-M33b | `suffix_closed`: closed, without the completion | survived | closed |
+  | E6-M36 | `work`'s finish branch does not report `ended` | work | |
+
+### Review 9f1ca36a (E1): F2-F6 pinned (`0d26fe6f`)
+
+The pool's independent review of E1 (report `4055804a…`, at `3646871e`) showed no safety violation and six Majors.
+
+- F1 (an ambiguous append is idempotent only at the tail) is frozen into E5 v2 by ruling: single-flight appends, and every `Unknown` reconciled before progress ("Slice E0").
+- F2-F6 needed tests only. The production code already enforced each property, and the mutants below show that the earlier tests did not pin them.
+
+- **Tests** (`failover_suffix/contract_tests.rs` and `journal_tests.rs`):
+  - **F2**, each literal bound alone, accepted at the bound and refused one past it:
+    - `review_f2_a_text_is_at_most_2048_utf8_bytes`: 2048 and 2049 UTF-8 bytes, by the validator, the encoder and the decoder, whatever the character count;
+    - `review_f2_a_vector_holds_at_most_128_entries`: 128 and 129, for each vector of a pending classification and for a round's dependencies;
+    - `review_f2_an_event_is_at_most_65536_bytes`: 65536 and 65537 encoded bytes, and a valid encoding padded with whitespace to each;
+    - `review_f2_a_suffix_holds_at_most_256_events`: the 256th append lands, a distinct 257th refuses `suffix_capacity` and writes nothing, and a journal indexing 257 does not read.
+  - **F3** `review_f3_legacy_suffix_state_round_trips_byte_exact`: E0's suffix state is the 193-byte golden (no newline), with its four fields in order and both optional fields omitted while unset. Once set, each optional field has its exact encoding after them.
+  - **F4** `review_f4_an_ambiguous_claim_retry_needs_the_exact_resulting_generation`: once the owner has appended, a retry of the original claim with its predecessor refuses `actuator_fence_stale` and writes nothing.
+  - **F5** (ruling D5):
+    - `review_f5_a_claim_captures_cancellation_at_its_final_read`: a cancellation requested during the claim's journal write, after its earlier slot reads found none, is captured, and the grant cannot act.
+    - `review_f5_a_cancelled_owner_appends_all_nine_settling_events`: `RouteObserved` included; the four acting events refuse.
+  - **F6** `review_f6_close_refuses_a_readback_without_its_exact_completion_digest`: the close's write lands, then its read-back finds another digest, none, or bytes that do not parse, and the close refuses `operation_indeterminate`.
+- **Mutants** (`mutations-e1r.ps1` on the branch at `0d26fe6f`'s tree; selector `-- server::tenant_provisioning server::failover`; base 970 passed; `e1r-mut.txt`). All 13 killed, each by the test written for its property, with exactly one test failing per mutant.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | R-F2a | `MAX_TEXT` 2049 | `review_f2_a_text_is_at_most_2048_utf8_bytes` |
+  | R-F2b | `MAX_REFERENCES` 129 | `review_f2_a_vector_holds_at_most_128_entries` |
+  | R-F2c | `MAX_EVENT_BYTES` 65537 | `review_f2_an_event_is_at_most_65536_bytes` |
+  | R-F2d | `MAX_EVENTS` 257 | `review_f2_a_suffix_holds_at_most_256_events` |
+  | R-F2e | a text bounded in characters, not UTF-8 bytes | `review_f2_a_text_is_at_most_2048_utf8_bytes` |
+  | R-F2f | the references' bound removed | `review_f2_a_vector_holds_at_most_128_entries` |
+  | R-F2g | the rounds' bound removed | the same |
+  | R-F2h | the reasons' bound removed | the same |
+  | R-F3 | the suffix state's field order changed | `review_f3_legacy_suffix_state_round_trips_byte_exact` |
+  | R-F4 | an ambiguous claim settles at any later generation | `review_f4_an_ambiguous_claim_retry_needs_the_exact_resulting_generation` |
+  | R-F5a | the grant keeps the cancellation its first slot read found | `review_f5_a_claim_captures_cancellation_at_its_final_read` |
+  | R-F5b | `RouteObserved` is acting | `review_f5_a_cancelled_owner_appends_all_nine_settling_events` |
+  | R-F6 | the close's read-back digest not compared | `review_f6_close_refuses_a_readback_without_its_exact_completion_digest` |
+
+### Review of E0, A3: exact-byte journal goldens (`76155a40`)
+
+The E0 review's A3 asked that a journal with no suffix keep its exact pre-E0 bytes, field order included. The earlier tests compared keys, through `to_value`.
+
+- **Test** (`tenant_provisioning/tests.rs`, `dd009_e0_review_a3_a_journal_without_a_suffix_keeps_its_exact_bytes`):
+  - The real writer's claimed journal, without a step and with one, is byte for byte its pre-E0 golden.
+  - A journal from before the fence (no attempt, fence 0) and a closed one decode and re-encode to their exact bytes.
+  - A frozen copy of the pre-E0 struct reads each golden, and refuses a journal with a suffix.
+- **Mutants** (in `mutations-e6-c.ps1`, the same run at `76155a40`):
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | A3-M1 | the review's mutant: `closed` before `steps` | the A3 test |
+  | A3-M2 | an absent attempt written as `null` | the A3 test |
+  | A3-M3 | fence 0 written | the A3 test, and `arm::tests::an_untimed_legacy_handle_requires_operator_reconciliation` and `arm::tests::legacy_handles_decode_without_rewriting_the_journal` |
+
+### Seed-publish review B1-B3, and two of its test gaps (`2e81f7e5`)
+
+The coordinator's review of the seed facade (`review-seed.md`, on the pool's `9d105054`) found three Majors in `seed/bootstrap.rs`, each reproduced with a fixture test. It also predicted, without running them, three mutants that the tests would not kill. Each fix below is test-first.
+
+- **B1: a recovery base takes precedence over a claimed writer.**
+  - Before, a successor writer that a transfer left with a recovery base was refused `seed_publish_claimed`. That code's action, clearing a stopped seed publication with a headless transfer, is wrong for a live successor.
+  - `seed_publish` now checks the base first and refuses `seed_publish_base_present`, before and after the successor publishes its own head.
+  - `seed_publish_claimed` stays for the headless, base-free stopped publication. A head without a base still refuses `seed_publish_base_present`.
+- **B2: recovery binds the seed's own, unextended baseline.**
+  - Before, after a crash lost the publication receipt, recovery accepted any empty baseline under the claim with the seed's lineage, format and dimensions. It could write a receipt binding the seed to another database's head.
+  - Recovery now requires the manifest's database object to be the verified seed's (`seed.database_digest`), and a head with no index.
+  - It does not check the head's chain digest or sequence again. For an unindexed head, `open_archive_ha_at` (through `resolve_ha_baseline`) already requires the chain digest to be that database object's and the sequence to be its commit count (`cloud_backup/archive.rs`, the `None` arm of `index`). `Manifest::check` already requires exactly one database object (`cloud_backup.rs`, lines 840-849).
+- **B3: an oversized Published record is corrupt metadata, not an outage.**
+  - Before, a record past its 1 MiB bound surfaced as the store failure `cloud_store_failed` (502), unlike a malformed record within the bound, because `resolve_ha_baseline` reads the record with `ApiError::from`.
+  - `recovery_error` now maps exactly that error to `seed_publish_receipt_mismatch`: `cloud_store_failed` with the message "the cloud object is larger than expected", the only form `StoreError::TooLarge` takes. Other store failures still propagate.
+  - **CR-S5-8** (owner, `cloud_backup.rs`): in `resolve_ha_baseline`, map `StoreError::TooLarge` on the Published record to `cloud_set_corrupt`, as the archive's own reads already do (`missing_object` in `cloud_backup/archive.rs`). The facade's arm is then unused and can go.
+- **Test gaps** (the reviewer's predictions; the production code is unchanged):
+  - Gap 1: recovery's two authority reads must agree. A same-seed, unextended baseline published under the claim between them passes every other check.
+  - Gap 2: a concurrent create of the authority record is a race the facade resolves by reading the winner back, not a refusal.
+  - Gap 3 (the receipt's file and directory synchronization) needs a filesystem fault seam the facade does not have, so it stays a residual.
+- **Tests** (`seed/bootstrap_tests.rs`). The helper `publish_baseline` makes a second publication under the seed claim through the ordinary protocol.
+  - `review_b1_a_successor_with_a_recovery_base_refuses_base_present`.
+  - `review_b2_recovery_refuses_a_manifest_naming_another_database` (a `rewrite_manifest` `"database"` arm).
+  - `review_b2_recovery_refuses_a_different_valid_empty_baseline`: the reviewer's fixture.
+  - `review_b2_recovery_refuses_a_head_the_writer_extended`: the claimed writer appends a genuine checkpoint (`append_checkpoint_ha`).
+  - `review_b3_an_oversized_published_record_is_a_receipt_mismatch`.
+  - `review_gap_recovery_refuses_a_head_that_moved_between_its_reads`: the other baseline is published by a store hook between the two reads.
+  - `review_gap_a_concurrent_create_reads_the_winner_back`: the other record is created by a store hook just before the facade's create-only write. A matching record is claimed and published at E=1. Another scope's record refuses `authority_identity_mismatch` and stays unclaimed.
+- **Red** (`seedb-red.txt`, before the fix):
+  - B1 refused `seed_publish_claimed`.
+  - B2's replacement baseline was accepted: `unwrap_err` met `Ok`.
+  - B3 refused `cloud_store_failed`.
+  - The `"database"` row passed before the fix. The rewrite leaves the head's chain digest at the seed's, so the archive already refuses the manifest; the row is a pin.
+  - The extended-head and gap tests were written after the fix. Their red is their mutant below: SB-B2-index restores the pre-fix behaviour for that test, and SG-1 and SG-2 remove the guard each pins.
+- **Green:** 24 passed (`-- seed::bootstrap_tests`).
+- **Mutants** (in the branch's working tree, selector `-- seed::bootstrap_tests`). Both batches ran against `bootstrap.rs` exactly as `2e81f7e5` commits it, and the second also against its tests as committed:
+  - `mutations-seedb.ps1`, before the gap tests, base 22 passed (`seedb-mut.txt`);
+  - `mutations-seedg.ps1`, base 24 passed (`seedg-mut.txt`).
+
+  Every file was restored byte-exact.
+
+  | ID | Mutation | Killed by |
+  |---|---|---|
+  | SB-B1 | the claimed writer checked before the recovery base | `review_b1_a_successor_with_a_recovery_base_refuses_base_present` |
+  | SB-B2-digest | any single database object, not the seed's | `review_b2_recovery_refuses_a_different_valid_empty_baseline` |
+  | SB-B2-index | an extended (indexed) head accepted | `review_b2_recovery_refuses_a_head_the_writer_extended` |
+  | SB-B3 | the oversized-record arm removed | `review_b3_an_oversized_published_record_is_a_receipt_mismatch` |
+  | SG-1 | recovery's two authority reads not compared | `review_gap_recovery_refuses_a_head_that_moved_between_its_reads` |
+  | SG-2 | a concurrent create refuses `writer_authority_exists` instead of reading the winner back | `review_gap_a_concurrent_create_reads_the_winner_back` |
+  | SB-B2-digest-2 | SB-B2-digest again, over the test as refactored onto `publish_baseline` | `review_b2_recovery_refuses_a_different_valid_empty_baseline` |
+- **Docs.**
+  - `HA-ACA.md`: the rows for `seed_publish_claimed`, `seed_publish_base_present` and `seed_publish_receipt_mismatch`, in the decision 23(c) section and in S2's runbook rows (`83f8abed`, after S2's command `6988d6b7` merged with batch 28).
+    - The section's opening now points to S2's usage instead of saying the command does not exist yet.
+    - Its recovery sentence now says a rebuilt receipt records the publication only. It is not permission to publish or serve, and a later transfer makes it historical. This is the review's closing recommendation.
+  - `dd009-seed-publish.md`: step 2's precedence, the recovery paragraph and its runbook lines.
+  - Not mine: the review also finds "No environment variable is read" too broad in `dd009-s2-image.md` (line 596), because `azure::connect` reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER` for managed identity. That is S2's record.
+
+### Validation of this push (code as at `83f8abed`)
+
+- **The head.**
+  - E6 (`599c5495`) and its survivors' tests (`93b71cd7`).
+  - The E1 review's F2-F6 tests (`0d26fe6f`) and the A3 goldens (`76155a40`).
+  - The seed review (`2e81f7e5`).
+  - `cargo fmt` for the three test commits before it (`85e1b25c`). `0d26fe6f`, `93b71cd7` and `76155a40` each fail `cargo fmt --check` on their own. They are not rewritten, so the mutant runs above stay attributable to them.
+  - HA `8d2c7cd5` (batch 28, with S2's `authority seed-publish` `6988d6b7`), merged as `f318a3c8`.
+  - The seed rows in `HA-ACA.md` (`83f8abed`), then this record and one more `HA-ACA.md` sentence, both docs only.
+- **Results**, in a side worktree detached at `83f8abed` (`validate-push.ps1`):
+  - CI's suite (`cargo nextest run --locked --workspace --all-targets --all-features`, on Windows with `--test-threads 6` and `CARGO_PROFILE_DEV_DEBUG=0`; `e6-nextest.txt`): 6143 tests run, 6143 passed (5 slow), 30 skipped.
+  - Full lib (`cargo test --locked --features server --lib`; `e6-fulllib.txt`): 3452 passed, 0 failed, 10 ignored.
+  - `server_guard_differential`: 23 passed (`e6-guard.txt`). `guard.rs` is unchanged; the test ran because batch 28 is new on this branch.
+  - Clippy 1.100.0 (`--workspace --all-targets --all-features -- -D warnings`): clean (`e6-clippy.txt`). `cargo fmt --check`: clean.
+  - `node --test tests/admin_tools.test.cjs`: 1 passed. `tests/api_reference.py` (952 items), `tests/openapi_contract.py` (6 tests), `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass (`e6-checks.txt`).
+- **Not merged: HA `1da1a8dc` (batch 29).**
+  - It appeared after this validation began. A dry run (`git merge-tree`) merges it cleanly.
+  - Outside docs, it changes none of this branch's files: `writer_authority.rs` and its `bootstrap.rs`, `vlite-server.rs`, `Cargo.toml`, the CI workflow, the qualify scripts and their tests.
+  - Its tests run seed-publish once and assert no code that B1-B3 change.
