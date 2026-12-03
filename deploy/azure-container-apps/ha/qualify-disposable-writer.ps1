@@ -4,7 +4,8 @@ DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
 CLI: -Mode ValidateInputs|Plan|Run|Image|Postflight|Tool -Manifest <external s8-inputs.json>,
 plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight.
 ValidateInputs and Plan make no Azure call. Plan prints the plan and its exact command list
-(slice E3, s8-plan-commands.ps1); given phase 1's s8-image-inputs manifest, it prints phase 1's.
+(slice E3, s8-plan-commands.ps1), then the scenario table (slice E4, s8-scenarios.ps1); given
+phase 1's s8-image-inputs manifest, it prints phase 1's plan and list.
 Postflight only reads (one inventory and exact
 GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds vlite-server
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
@@ -86,6 +87,7 @@ param(
 . (Join-Path $PSScriptRoot 's8-build.ps1')
 . (Join-Path $PSScriptRoot 's8-image.ps1')
 . (Join-Path $PSScriptRoot 's8-plan-commands.ps1')
+. (Join-Path $PSScriptRoot 's8-scenarios.ps1')
 $script:VLiteS8Subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
 $script:VLiteS8Group = 'vlite-ha-test-20261126'
 $script:VLiteS8Root = "/subscriptions/$script:VLiteS8Subscription/resourceGroups/$script:VLiteS8Group"
@@ -1709,8 +1711,10 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 $plan = New-VLiteS8Plan $Inputs $InputRoot
                 $commands = Get-VLiteS8PhaseTwoCommands $plan
                 Assert-VLiteS8CommandScope $plan $commands
+                $scenarios = Get-VLiteS8ScenarioTable $plan
                 $result.plan = $plan
                 $result.commands = $commands
+                $result.scenarios = $scenarios
                 $result.status = 'S8_PLAN'
             } catch { $result.reasons = @($_.Exception.Message) }
         } else { $result.status = 'S8_INPUTS_VALID' }
@@ -1726,6 +1730,7 @@ function Format-VLiteS8Result($Result) {
     if ($Result.status -ceq 'S8_PLAN') {
         ConvertTo-VLiteS8Canonical $Result.plan
         'commands=' + (ConvertTo-VLiteS8Canonical @($Result.commands))
+        if ($Result.Contains('scenarios')) { 'scenarios=' + (ConvertTo-VLiteS8Canonical @($Result.scenarios)) }
     }
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
     if ($Result.status -ceq 'S8_TOOL_BUILT') { 'tools=' + (ConvertTo-VLiteS8Canonical $Result.tools) }

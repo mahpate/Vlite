@@ -2489,8 +2489,9 @@ try {
     Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
     $e3TwoCommands = @($e3TwoPlan.commands)
     $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
-    Assert ($e3Printed.Count -eq 6 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
-        $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands))) 'Plan does not print the plan and then its command list'
+    Assert ($e3Printed.Count -eq 7 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+        $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
+        $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios)))) 'Plan does not print the plan, its command list, then the scenario table'
     $e3LedgerTwo = Join-Path $scratch 'e3-ledger-phase2.jsonl'
     $script:D3Change = @{}
     $script:D3Calls.Clear()
@@ -2595,6 +2596,7 @@ try {
         foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
+                -not $e3Refused.Contains('scenarios') -and
                 ($e3Refused.reasons -join ';') -cmatch '^scope probe: [1-9][0-9]* commands$') "Plan ($($e3Probe.schema)) listed commands that failed its scope check: $($e3Refused.reasons -join '; ')"
         }
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
@@ -2621,6 +2623,31 @@ try {
         Assert (@(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($($case[0])) left keygen files"
     }
     $script:D3Change = @{}
+    # Slice E4: Plan prints the scenario table after the command list, for phase 2 only, with this
+    # run's exact fault actions. s8-scenarios.test.ps1 tests the table itself.
+    $e4Table = @($e3TwoPlan.scenarios)
+    Assert ((ConvertTo-VLiteS8Canonical $e4Table) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8ScenarioTable $e3TwoPlan.plan))) 'Plan printed another table than the plan''s'
+    Assert (-not $e3ImagePlan.Contains('scenarios') -and @(Format-VLiteS8Result $e3ImagePlan).Count -eq 6) 'Phase 1''s plan prints a scenario table'
+    $e4Fault = "$($appId.w0)/revisions/<revision>"
+    Assert ((@(@($e4Table | Where-Object { $_.id -ceq 'S8-01' })[0].actions | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq (@(
+        "POST $e4Fault/restart?api-version=2024-03-01", "POST $e4Fault/restart?api-version=2024-03-01", "POST $e4Fault/restart?api-version=2024-03-01",
+        "POST $e4Fault/deactivate?api-version=2024-03-01", "POST $e4Fault/activate?api-version=2024-03-01") -join "`n")) 'Plan''s S8-01 faults are not restart x3, then deactivate and activate, on this run''s w0'
+    # Plan refuses, printing nothing, when its table breaks an invariant or a fault leaves the run.
+    $e4Scenarios = ${function:Get-VLiteS8Scenarios}
+    $e4Actions = ${function:Get-VLiteS8FaultActions}
+    try {
+        ${function:Get-VLiteS8Scenarios} = { $all = & $e4Scenarios; ,@($all | Where-Object { $_.id -cne 'S8-13' }) }
+        $e4Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('plan') -and -not $e4Refused.Contains('commands') -and
+            -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'no row for S8-13') "Plan printed a table without S8-13: $($e4Refused.reasons -join '; ')"
+        ${function:Get-VLiteS8Scenarios} = $e4Scenarios
+        ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
+        $e4Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'reaches beyond w0, w1 and gw') "Plan printed a fault on the driver job: $($e4Refused.reasons -join '; ')"
+    } finally {
+        ${function:Get-VLiteS8Scenarios} = $e4Scenarios
+        ${function:Get-VLiteS8FaultActions} = $e4Actions
+    }
     Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"

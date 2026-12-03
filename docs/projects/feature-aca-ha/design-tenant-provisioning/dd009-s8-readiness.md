@@ -437,6 +437,105 @@
     C38, which drops the PE reader's bounds check, first survived, because the suite's only short PE failed the signature check anyway. A PE with a valid signature and magic, cut off before the linker version, now kills it;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the three suites CI runs on 5.1 pass there too (17 runs).
 
+## 6. The scenario table (slice E4)
+
+- **What it is.** `s8-scenarios.ps1` says how the campaign qualifies each case of the protocol matrix (S8-01 to S8-14) under the coordinator's rulings. `-Mode Plan` prints it after phase 2's command list as `scenarios=`, with each row's status in this harness version. Phase 1's Plan prints none. If the table breaks an invariant, Plan refuses and prints nothing. `s8-scenarios.test.ps1` tests the table, and CI runs it on pwsh and Windows PowerShell 5.1; `qualify-disposable-writer.test.ps1` tests the Plan wiring.
+- **Dispositions.**
+  - `live`: S8 runs it after the go, once each prerequisite in `requires` has landed.
+  - `refusal`: live too, and it passes only on an exact fail-closed refusal. That is its `codes`, or with `recordCode`, the code the product's first gate returns, which the run records.
+  - `offline`: no live S8 step. `coveredBy` names the suite and its scenarios, or the gap where it has none.
+  - `incomplete`: S8 can't evidence it inside the approved boundary, so the run reports it INCOMPLETE.
+  - `not-passed`: a product gate the campaign reports NOT PASSED. No S8 result claims it.
+- **Rulings, checked from each row's fields** (`Assert-VLiteS8Scenarios`), not row by row:
+  - a second transfer of the tenant waits for S5 slice E (`dd009-s5-prefix.md` 23.5(d));
+  - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer runs on the driver;
+  - the reader app waits for K1b and K2b (decision 26 addendum 2);
+  - a platform fault targets w0, w1 or gw, never the driver job (F6), and only an app its row uses.
+- **Platform faults** (decision 20(b)).
+  - ARM's replica operations are get and list only; there is no replica delete. The EmptyDir volume lives with its replica.
+  - So replica deletion and EmptyDir loss are both revision restarts. Scale 0↔1 is deactivate, then activate, of the same revision.
+  - Each action is a POST to `<app>/revisions/<revision>/{restart|deactivate|activate}?api-version=2024-03-01` on this run's w0, w1 or gw. The run reads the active revision first.
+  - `Get-VLiteS8FaultActions` refuses an unknown fault, or a target other than w0, w1 or gw, on its own; the live driver will call it directly.
+  - `Assert-VLiteS8FaultActionScope` refuses anything else: the driver job, the reader, an original, another run or group, another action, method or API version, a lowercase method, a case variant, a concrete revision name, or anything before the ID or after the API version.
+- **Status today.** Run refuses until the go, so every live and refusal row is `refused`. Each waits for `go` plus its own prerequisites.
+
+| Row | Disposition | Apps | Waits for, beyond the go | Codes, coverage or faults |
+|---|---|---|---|---|
+| campaign-driver | live | drv | S5 slice E | Executions only. D3 creates the job; it is never faulted (F6). |
+| campaign-create-primitive | not-passed | | | `create_primitive_unproven` |
+| campaign-od-006 | not-passed | | | `qualification_missing`, `quota_unproven`, `budget_unapproved` |
+| S8-01 | live, bootstrap transfer | w0, w1, gw, drv | S5 slice E | All four faults on w0 |
+| S8-02 | live | w0, w1, gw | | ARM projections; capacity file (24(d)) |
+| S8-02-isolation | incomplete | | | Needs an in-container read |
+| S8-03 | live, bootstrap transfer | w0, drv | S5 slice E | The seeded install (23(c)) |
+| S8-03-authority-missing | refusal | w0 | | `writer_authority_missing` |
+| S8-03-seed-claimed | refusal | w0, drv | S5 slice E | `writer_authority_claimed` |
+| S8-03-fresh-install | offline | | | `writer_image_base_missing`; S2 fresh-install test; needs a second tenant |
+| S8-03-interruptions | offline | | | S5 decision-23 crash table |
+| S8-04 | live, bootstrap transfer | w0, drv | S5 slice E | The latch until the first E=2 head |
+| S8-04-faults | offline | | | S7 B04, B05, A01; gap: no Applied or Unresolved fault cases |
+| S8-05 | live, second transfer | w0, w1, drv | S5 slice E | Revision restart of w0 |
+| S8-05-interruptions | offline | | | S7 B11, C01 |
+| S8-06A | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-06B | offline | | | S7 B01, B03 |
+| S8-07 | offline | | | S7 B06, B08, B09, B10 |
+| S8-08 | live, second transfer | w0, w1, gw, drv | S5 slice E | |
+| S8-08-residual | offline | | | S7 B02, B07 |
+| S8-09 | live, second transfer | rd, w0, w1, drv | S5 slice E, K1b, K2b | |
+| S8-09-set-readers | refusal, code recorded | drv | S5 slice E, K2b | The first gate's code |
+| S8-10 | offline | | | S7; gap: no response-suppression scenario |
+| S8-11 | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-11-disk-full | offline | | | S7 F01, F02 |
+| S8-12 | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-13 | offline | | | S7 A01, A02 |
+| S8-14 | live, bootstrap transfer | w0, drv | S5 slice E | Collection refused; no archive object deleted |
+| S8-14-classification | offline | | | S6 T3, T4, T5, T8, T10; gap: no live path yet |
+| S8-14-races | offline | | | S5 transfer and hold races |
+
+- **Drift guards.** The suite requires:
+  - the table's cases to equal the protocol matrix's rows;
+  - its S7 and S6 scenario names to equal S7's matrix and S6's failing-first table;
+  - every code it names to be a whole word in `src`;
+  - the table above to mirror each row's disposition, transfer, recorded code, apps and prerequisites.
+- **Evidence** (pwsh 7.6 and Windows PowerShell 5.1, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set):
+  - green: `s8-scenarios.test.ps1` passes 565 checks and `qualify-disposable-writer.test.ps1` 2138, on both shells;
+  - red first: the final suites, with their assertions made non-fatal, run against C `af9381e5`, the same on both shells:
+    - `s8-scenarios.test.ps1` evaluated 55 checks: 52 failed and 5 threw, each throw a missing E4 function. The 3 that pass compare two empty lists;
+    - `qualify-disposable-writer.test.ps1` evaluated 2137 checks: 4 failed (the printed lines, Plan's S8-01 actions and both Plan refusals) and 1 threw (the missing table function);
+  - mutants: 114, each run on pwsh. 110 mutate `s8-scenarios.ps1` and run against `s8-scenarios.test.ps1`; 4 mutate the Plan wiring in `qualify-disposable-writer.ps1` and run against `qualify-disposable-writer.test.ps1`.
+    - All are killed except the two comment-only controls, E00 and E110.
+    - They cover the table's data, every check in `Assert-VLiteS8Scenarios` including each type check, the fault actions and their scope, and the printed table's shape.
+    - The scratch checkout holds this change, so the mirror guard reads this section;
+  - the mirror guard: five edits to the table above each fail it (an app, a transfer, the recorded code, a prerequisite, a dropped row);
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Findings for the coordinator.**
+  1. **A true fresh install can't run live in this plan.**
+     - w0 and w1 share one authority target, so the run has one tenant, and that tenant is the seeded one.
+     - `authority init --writer-profile disposable-v1` there would create the record with the inputs' lineage, and seed-publish would then refuse it (`authority_identity_mismatch`).
+     - The row is offline, covered by S2's fresh-install case (`writer_authority/disposable/tests.rs`). Running it live needs a second tenant, so a separate writer configuration, which the 17-resource plan doesn't have.
+  2. **On the seeded path, w0's live refusals are not `writer_image_base_missing`.**
+     - Before seed-publish no record exists, so w0 refuses `writer_authority_missing`. That row needs no driver, so it can run right after the go.
+     - After seed-publish the seed-publisher holds the claim. The claimed check comes before the base check (`writer_authority/disposable.rs`, `prepare_image`), so w0 refuses `writer_authority_claimed`.
+  3. **S8-10 has no S7 scenario.** 23.5(d) assigns it to S7, but S7's matrix has no response-suppression case: `dd009-s7-harness.md` section 2 defers its Applied and Unresolved fault cases. The row records that gap, and S8-04-faults records the same gap for a suppressed head response.
+  4. **set_readers' first gate depends on the live state.**
+     - In `tenant_provisioning/worker/readers.rs` (`run`), the gates before any dispatch come in this order:
+       - `startable`;
+       - `reader_inputs::dispatch`, for example `reader_enrollment_required`;
+       - `aca::preflight`: `qualification_missing`, `quota_unproven`, `quota_exceeded`, then `budget_unapproved`;
+       - the pin scope and the fleet observation;
+       - `create_primitive_unproven`, which comes later.
+     - With no qualification evidence, the first gate is likely `qualification_missing`, not `create_primitive_unproven`.
+     - The row records whatever code the run observes. It requires Blocked, with nothing recorded, reserved or dispatched.
+  5. **S8-02's in-container obligations are INCOMPLETE.** The marker test and the open-descriptor observation need an in-container read. Decisions 20(b) and 20(c) approve no exec, relay or supervisor.
+  6. **S8-14 has no live classification.** S6 has no production adapter or live path (`dd009-s6-wiring.md`), so its dry-run classification stays with S6's tests. The live part is w0's refused collection and an unchanged archive.
+  7. **OD-006** is the tenant-provisioning PRD's: profile, quota and budget sources and qualification. The feature PRD's OD-006 (gateway replicas) is unrelated.
+  8. **Judgment calls.** The coordinator ruled on:
+     - S8-03, S8-05, S8-06, S8-08, S8-10 and S8-12;
+     - the reader rows, set_readers and the driver;
+     - the NOT PASSED gates.
+
+     The other rows are mine. They follow decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer.
+
 ## Not done
 
 - No Azure call (not even a read), no CI dispatch, and no code or PRD change.

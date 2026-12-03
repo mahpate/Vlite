@@ -15,7 +15,8 @@ grant's principal (read back from its identity) and the secret values only an ap
 create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the
 registry import, every create, then cleanup of the complete run and the postflight reads. A run
 that stops earlier cleans up the subset it ledgered, in the same order. The scenario steps are
-not listed: they stay refused until the coordinator's go.
+not listed: -Mode Plan prints them as the scenario table (s8-scenarios.ps1), and they stay refused
+until the coordinator's go.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists and the originals' projections. az runs
