@@ -364,13 +364,14 @@ Coordinator notes (2026-12-02) for the row implementers; they are not S7a work.
 
 1. **A01** arms `after-claim-before-first-head` at occurrence 2 **before** `continue`. Occurrence 1 is the pre-bind reach, and the post-bind worker reaches occurrence 2 as soon as it is spawned, so arming after `LISTENING` can miss it (ruling (a) on the S2 interface's section 11).
 2. S2d left two mutants alive that only a real process can kill: **J6** (seam registration after announce), which **F01** must kill, and **E2** (the binary awaits the first baseline instead of spawning the post-bind worker), which **A01** must kill. Those rows' evidence must show both killed.
+3. **N01** (S2d review G6, in S2 `6fd6ff4a`, going into batch 25). A disposable start now runs in this order: the plan; the nonce and the attempt's paths, with no filesystem effect; the restore's injection registration; the announcement and the continue gate; the create-new allocation of the intent `<root>/<fp>/e-<E:020>/intents/a-<nonce>.json` and then of the directory `<root>/<fp>/e-<E:020>/a-<nonce>/`; and the restore. Neither path exists at the continue gate, and the row asserts that before it occupies them. A collision refuses the start with `writer_image_attempt_exists` (409) and keeps the occupied bytes; the start never opens, adopts or writes them. The intent is created first, so an occupied intent stops the start before it writes anything, and the whole tree stays unchanged. That is the case the scenario table's N01 row sets up, by occupying both paths. An occupied directory alone leaves B's own new intent beside it, as S2's own test asserts. Either way B binds no listener and the authority record is unchanged. This supersedes the `writer_authority_unavailable` (503) that the scenario table's N01 row still names.
 
 ### Row requirements (from the S7/S8 dependency-gap audit)
 
 Pool c4c34fb9 at base `57a30379`; report `reports/c4c34fb9e64247899e78d002aa8029d5/a2cd93e3529243e29c0b94bc44d52a84.md` on commit `2bc99d57`, as the coordinator relayed it (2026-12-02). It found no unowned gap.
 
 1. The first process row is **R02**: an authentic seed and base, A parked at the pre-bind claim, and B's already-claimed refusal (B refuses before allocating). The audit's section 6(a) has the steps.
-2. **N01**: S2 moves the nonce announcement before allocation. The row waits for the attempt, pre-occupies the attempt directory, continues, then asserts S2's typed refusal and byte and tree preservation.
+2. **N01**: S2 moves the nonce announcement before allocation. The row waits for the attempt, pre-occupies the attempt directory, continues, then asserts S2's typed refusal and byte and tree preservation. S2 has done so (review G6); item 3 of the S2d requirements above gives the refusal, `writer_image_attempt_exists` (409), and what the row asserts.
 3. `during-restore-replay` is reached once per verified archived checkpoint, before its batch applies. Injection occurrences count writes within their phase, and `replay-write` counts batch writes. **B11** needs a seed with at least two real checkpoints; **F02** uses `replay-write` occurrences.
 4. **B04**, **R01** and **R02** arm after `wait-attempt` and before `continue`; the go gate refuses every other operation before `go`.
 5. **B10** sends no archive-status GET to a server parked at `before-backup-state-write`: the parked worker holds `Runtime::state`, and `Runtime::view` would block an async worker on it.
@@ -381,6 +382,20 @@ Pool c4c34fb9 at base `57a30379`; report `reports/c4c34fb9e64247899e78d002aa8029
 ### Row notes (from batch 21)
 
 S3 (e) is in HA as of `b417e420`. As the coordinator relayed it (2026-12-02), rows will observe its archive position-unknown triggers U1-U4 and its `writer_archive_position_recovered` event.
+
+### Startup refusals the rows assert
+
+A start that a row expects to fail must exit nonzero without binding a data listener. Its decision-22(c) refusal line must carry exactly the expected code and status, which the harness surfaces as `Kind::Refused` with `code()` and `status()` (S7b contract 8), and the row compares both exactly. The statuses below are the ones `refusal_status` in `src/server/writer_authority.rs` assigns at HA `700a5a96`.
+
+| Code | Status | Who refuses |
+|---|---|---|
+| `writer_authority_claimed` | 409 | R02's B, before it allocates (decision 22(f)) |
+| `writer_authority_conflict` | 409 | B03's A, R01's loser and both of R03's stale claims |
+| `writer_image_attempt_exists` | 409 | N01's B (item 3 of the S2d requirements) |
+| `writer_image_space_insufficient` | 507 | F01's and F02's A |
+| `writer_image_base_missing` | 409 | S7b's self-test, which has no base |
+
+This branch's base (`b417e420`) does not map `writer_image_attempt_exists` yet; S2 `6fd6ff4a` adds it. The first row runs on a base that includes it, and brings one named list of these pairs with a pure test that checks each against the server's own `WriterAuthority::refusal_line`.
 
 ### Evidence ledger
 
@@ -459,6 +474,7 @@ Each fix has a named test and, apart from F5, mutants that it kills (the evidenc
 ### Not yet
 
 - Arm, continue, wait-arrival and release end to end: R02.
+- The named list of the startup refusals the rows assert, and its check against the server's `WriterAuthority::refusal_line`: with the first row (S7a section, "Startup refusals the rows assert").
 - Wrappers for park and unpark, the archive trigger, transfer and `inject-storage-full` (D7): their rows.
 - A generator for the `--writer-image-capacity-file` fixture (`vlite.writer-image-capacity/1`). Its `binary_sha256` must be the SHA-256 of the exact binary spawned, and its filesystem the root's measured statfs name. It is planned for after S2's slice C2, when every disposable start needs it.
 
