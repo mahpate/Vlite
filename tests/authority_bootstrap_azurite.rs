@@ -15,7 +15,11 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -311,10 +315,12 @@ impl Fixture {
     }
 }
 
-/// A TCP proxy in front of Azurite. Once armed, it holds every request for a
-/// set's payload object (`GET …/objects/…`), which a disposable start sends
-/// only after its restore reservation and its allocation. It forwards
-/// everything else as it arrives.
+/// A TCP proxy in front of Azurite. Once armed, it holds the response to
+/// every request for a set's payload object (`GET …/objects/…`), which a
+/// disposable start sends only after its restore reservation and its
+/// allocation. The request itself reaches Azurite at once, so the upstream
+/// connection is never idle and closed under a held request, which the
+/// client would retry. Everything else passes as it arrives.
 struct Proxy {
     endpoint: String,
     gate: Arc<(Mutex<Gate>, Condvar)>,
@@ -346,14 +352,11 @@ impl Proxy {
                 let (Ok(client), Ok(server)) = (client, TcpStream::connect(&upstream)) else {
                     continue;
                 };
-                let (mut back, mut reply) =
-                    (client.try_clone().unwrap(), server.try_clone().unwrap());
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut reply, &mut back);
-                    let _ = back.shutdown(Shutdown::Both);
-                });
-                let gate = shared.clone();
-                std::thread::spawn(move || forward(client, server, &gate));
+                let (back, reply) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let payload = Arc::new(AtomicBool::new(false));
+                let (gate, answering) = (shared.clone(), payload.clone());
+                std::thread::spawn(move || answer(reply, back, &answering, &gate));
+                std::thread::spawn(move || forward(client, server, &payload));
             }
         });
         Self { endpoint, gate }
@@ -363,7 +366,7 @@ impl Proxy {
         self.gate.0.lock().unwrap().armed = true;
     }
 
-    /// Waits up to `timeout` for a held payload request.
+    /// Waits up to `timeout` for a held payload response.
     fn held(&self, timeout: Duration) -> bool {
         let (lock, condvar) = &*self.gate;
         let (state, _) = condvar
@@ -376,7 +379,7 @@ impl Proxy {
         self.gate.0.lock().unwrap().held
     }
 
-    /// Lets every held and later request through.
+    /// Lets every held and later response through.
     fn release(&self) {
         let (lock, condvar) = &*self.gate;
         lock.lock().unwrap().armed = false;
@@ -390,9 +393,10 @@ impl Drop for Proxy {
     }
 }
 
-/// Copies one connection's requests to Azurite, holding a payload request
-/// while the gate is armed.
-fn forward(mut client: TcpStream, mut server: TcpStream, gate: &(Mutex<Gate>, Condvar)) {
+/// Copies one connection's requests to Azurite as they arrive, marking the
+/// connection when one is for a payload object. HTTP/1.1 without pipelining:
+/// the next response on the connection is that request's.
+fn forward(mut client: TcpStream, mut server: TcpStream, payload: &AtomicBool) {
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let read = match client.read(&mut buffer) {
@@ -400,20 +404,44 @@ fn forward(mut client: TcpStream, mut server: TcpStream, gate: &(Mutex<Gate>, Co
             Ok(read) => read,
         };
         if payload_request(&buffer[..read]) {
-            let (lock, condvar) = gate;
-            let mut state = lock.lock().unwrap();
-            if state.armed {
-                state.held += 1;
-                condvar.notify_all();
-                state = condvar.wait_while(state, |state| state.armed).unwrap();
-            }
-            drop(state);
+            payload.store(true, Ordering::SeqCst);
         }
         if server.write_all(&buffer[..read]).is_err() {
             break;
         }
     }
     let _ = server.shutdown(Shutdown::Write);
+}
+
+/// Copies one connection's responses back, holding a payload request's
+/// response while the gate is armed. Whatever Azurite does meanwhile, the
+/// client sees it only after that response.
+fn answer(
+    mut server: TcpStream,
+    mut client: TcpStream,
+    payload: &AtomicBool,
+    gate: &(Mutex<Gate>, Condvar),
+) {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = match server.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        if payload.swap(false, Ordering::SeqCst) {
+            let (lock, condvar) = gate;
+            let mut state = lock.lock().unwrap();
+            if state.armed {
+                state.held += 1;
+                condvar.notify_all();
+                drop(condvar.wait_while(state, |state| state.armed).unwrap());
+            }
+        }
+        if client.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = client.shutdown(Shutdown::Both);
 }
 
 /// Whether `chunk` holds the request line of a `GET` of a set's payload

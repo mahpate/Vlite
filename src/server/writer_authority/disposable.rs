@@ -24,7 +24,7 @@ use super::super::{
         hash_file, sha_hex, work::RestorePermit,
     },
     cloud_recovery::{rename_no_replace, sync_directory},
-    image_quarantine::{self, Context, Peak, Reservation, Unknown},
+    image_quarantine::{self, Context, Evidence, Peak, Reservation, Unknown},
     tenant_provisioning::guard::Guards,
     writer_fence::{
         State, WriterFence, admission,
@@ -85,15 +85,36 @@ fn reserve_restore(
     peak: Peak,
 ) -> Result<Reservation, String> {
     let work = volume.work(&owner.hex(), "restore");
+    resample(|| image_quarantine::reserve(&work, context, volume.id(), peak.clone()))
+        .map_err(|error| image::capacity_refusal("reserve the restore's peak", &error, true))
+}
+
+/// S3's review of C1'' (items 3 and 4): the restored attempt's one release of
+/// its whole restore reservation. A release is a relative decrement whose
+/// readback can fail after its durable write, so it is never retried: a
+/// retry could release twice, or find the record gone.
+fn release_restore(volume: &Volume, reservation: &Reservation) -> Evidence<()> {
+    let released = volume.release(
+        &reservation.id,
+        reservation.peak.additional_bytes,
+        reservation.peak.inodes,
+    );
+    #[cfg(test)]
+    if released.is_ok() && tests::lose_release_answer() {
+        return Err(Unknown::Persistence);
+    }
+    released
+}
+
+/// Agent decision 8: takes a reservation's sample again while the ledger
+/// moved between a sample and its CAS (`Changed`), up to
+/// [`RESERVE_SAMPLES`] samples in all. Any other answer is final at once.
+fn resample<T>(mut reserve: impl FnMut() -> Evidence<T>) -> Evidence<T> {
     let mut samples = 1;
     loop {
-        match image_quarantine::reserve(&work, context, volume.id(), peak.clone()) {
+        match reserve() {
             Err(Unknown::Changed) if samples < RESERVE_SAMPLES => samples += 1,
-            result => {
-                return result.map_err(|error| {
-                    image::capacity_refusal("reserve the restore's peak", &error, true)
-                });
-            }
+            result => return result,
         }
     }
 }
@@ -266,11 +287,7 @@ impl WriterAuthority {
                 // released, once, before the attempt serves. A failed release
                 // is never retried: the attempt is quarantined, and whatever
                 // the ledger holds stays.
-                if let Err(error) = volume.release(
-                    &reservation.id,
-                    reservation.peak.additional_bytes,
-                    reservation.peak.inodes,
-                ) {
+                if let Err(error) = release_restore(&volume, &reservation) {
                     return Err(attempt.quarantine(
                         image::capacity_refusal(
                             "release the restore's capacity reservation",

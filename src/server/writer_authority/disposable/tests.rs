@@ -42,6 +42,23 @@ const CLAIM: &str = "vlite/prod/writer-attempts/v1/e-00000000000000000002/claim.
 const BUDGET: Option<(u64, u64)> = Some((8, 1 << 20));
 const DISPOSABLE: Option<WriterProfile> = Some(WriterProfile::DisposableV1);
 
+thread_local! {
+    /// Whether this thread's next successful restore release reports its
+    /// answer lost ([`lose_next_release`]).
+    static LOSE_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread's next successful restore release answer
+/// `Persistence`, as when C1's readback fails after its durable write.
+fn lose_next_release() {
+    LOSE_RELEASE.with(|lose| lose.set(true));
+}
+
+/// Consumed by `release_restore`: whether to report this release lost.
+pub(super) fn lose_release_answer() -> bool {
+    LOSE_RELEASE.with(|lose| lose.replace(false))
+}
+
 /// The coordination store as this writer sees it, counting its authority
 /// record reads and attempted writes.
 struct Counted {
@@ -291,10 +308,21 @@ fn capacity_key(root: &Path) -> PathBuf {
         .join(root.file_name().unwrap())
 }
 
+/// B2's strict space checks measure a permitted restore's `download/`
+/// natively, which Windows cannot (`compaction::free_bytes` is `None` off
+/// Unix). There, this thread's restores get ample measured space through
+/// B2's per-thread test override; Linux and macOS measure natively. Called on
+/// every thread that starts a disposable writer.
+fn measurable_restores() {
+    #[cfg(not(unix))]
+    crate::server::cloud_backup::FREE_BYTES.with(|free| free.set(Some(Some(u64::MAX))));
+}
+
 /// Slice C: makes `root` (not yet created, under an existing parent) a
 /// measurable image root on [`FILESYSTEM`] with ample space, and writes the
 /// matching [`capacity_json`] into `dir`; returns that file.
 pub(in crate::server::writer_authority) fn capacity_ready(root: &Path, dir: &Path) -> PathBuf {
+    measurable_restores();
     let key = capacity_key(root);
     image::capacity::inject_filesystem(&key, Some(FILESYSTEM));
     image::capacity::inject_measurement(
@@ -827,6 +855,47 @@ fn a_full_write_on_another_thread_is_missed_and_stays_the_refusal() {
     .join()
     .unwrap();
     assert_eq!(image::full_volume(&watch, error.clone()), error);
+}
+
+/// Agent decision 8: a restore reservation takes the ledger's sample again
+/// only when the ledger moved between the sample and its CAS (`Changed`), at
+/// most four samples in all, and nothing is charged before a CAS succeeds.
+/// Every other answer, `Capacity` included, is final at once.
+#[test]
+fn a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times() {
+    fn run(answers: &[Evidence<u8>]) -> (Evidence<u8>, usize) {
+        let mut calls = 0;
+        let result = resample(|| {
+            calls += 1;
+            answers.get(calls - 1).cloned().unwrap_or(Ok(9))
+        });
+        (result, calls)
+    }
+    let changed = Err(Unknown::Changed);
+    assert_eq!(run(&[Ok(1)]), (Ok(1), 1));
+    assert_eq!(
+        run(&[changed.clone(), changed.clone(), changed.clone(), Ok(1)]),
+        (Ok(1), 4)
+    );
+    assert_eq!(
+        run(&[
+            changed.clone(),
+            changed.clone(),
+            changed.clone(),
+            changed.clone(),
+            Ok(1)
+        ]),
+        (changed, 4)
+    );
+    for error in [
+        Unknown::Capacity,
+        Unknown::Persistence,
+        Unknown::Missing("ledger"),
+        Unknown::Unreadable("volume"),
+        Unknown::Invalid("capacity file mismatch"),
+    ] {
+        assert_eq!(run(&[Err(error.clone()), Ok(1)]), (Err(error), 1));
+    }
 }
 
 /// Decision 3 (S2c ruling): while the io::Error still exists, a full volume
@@ -1498,6 +1567,36 @@ mod flow {
         assert_eq!(fixture.puts(), 0);
     }
 
+    /// S3's review of C1'' (4): a release whose write is durable but whose
+    /// answer is lost (`Persistence`) is never retried. The restored attempt
+    /// is quarantined with 503 `writer_attempt_work_unavailable` and not
+    /// served; the ledger holds what the one release left, with no charge and
+    /// exactly one revision more. A retry would find the record gone and
+    /// answer otherwise.
+    #[test]
+    fn a_release_whose_answer_is_lost_is_never_retried() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        lose_next_release();
+        image::queue_nonce([0x2f; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_attempt_work_unavailable");
+        assert!(error.contains("release"), "{error}");
+        quarantined(
+            &fixture.attempt(&hex(0x2f)),
+            "writer_attempt_work_unavailable",
+            "restored",
+        );
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        assert_eq!(
+            ledger["revision"], 3,
+            "initialized, reserved, released once"
+        );
+        assert!(authority.image_paths().is_none());
+        assert_eq!(fixture.puts(), 0);
+    }
+
     /// A data store whose downloads fail with the text of a full local
     /// volume, though no local write failed.
     struct SaysFullVolume(Arc<Memory>);
@@ -1950,6 +2049,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         let startup = std::thread::spawn(move || {
+            measurable_restores();
             image::queue_nonce([0xc1; 16]);
             authority.prepare_image(&root)?;
             enroll(authority).map(|service| service.writer_fence.epoch())
@@ -2020,6 +2120,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         std::thread::spawn(move || {
+            measurable_restores();
             image::queue_nonce([byte; 16]);
             let _ = tx.send(authority.prepare_image(&root).map(drop));
         });
@@ -2119,6 +2220,7 @@ mod flow {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().to_path_buf();
         let worker = std::thread::spawn(move || {
+            measurable_restores();
             image::queue_nonce([0xf4; 16]);
             disposable.prepare_image(&root).unwrap();
             done.send("disposable").unwrap();
@@ -2228,6 +2330,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         std::thread::spawn(move || {
+            measurable_restores();
             image::queue_nonce([0xf5; 16]);
             let service = authority.prepare_image(&root).and_then(|_| {
                 let paths = authority.image_paths().unwrap();
@@ -2279,6 +2382,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         let (mut service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            measurable_restores();
             image::queue_nonce([0xf6; 16]);
             authority.prepare_image(&root).unwrap();
             let paths = authority.image_paths().unwrap();
@@ -2400,6 +2504,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         let (mut service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            measurable_restores();
             image::queue_nonce([byte; 16]);
             authority.prepare_image(&root).unwrap();
             let paths = authority.image_paths().unwrap();
@@ -2745,6 +2850,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         let (service, (database, backup_state)) = tokio::task::spawn_blocking(move || {
+            measurable_restores();
             image::queue_nonce([0xe5; 16]);
             authority.prepare_image(&root).unwrap();
             let paths = authority.image_paths().unwrap();
@@ -2786,6 +2892,7 @@ mod flow {
         let mut authority = fixture.authority(BUDGET);
         let root = fixture.root.clone();
         tokio::task::spawn_blocking(move || {
+            measurable_restores();
             image::queue_nonce([byte; 16]);
             authority.prepare_image(&root).unwrap();
             let (database, backup_state) = authority.image_paths().unwrap();
