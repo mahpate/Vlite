@@ -109,6 +109,22 @@ fn release_restore(volume: &Volume, reservation: &Reservation) -> Evidence<()> {
     released
 }
 
+/// Pool review `852b99d6` F1 (coordinator ruling): a start whose allocation
+/// fails synchronously, after its reservation and before any restore work
+/// could start (no download directory, no permit), releases that exact
+/// reservation, once, and refuses with the allocation's own `error`. A
+/// release whose answer is lost is never retried; the refusal says so, and
+/// the ledger holds what that one release left. A crash, or a reserve whose
+/// answer was lost, keeps the charge (decision 24(j)).
+fn release_unused(volume: &Volume, reservation: &Reservation, error: String) -> String {
+    match release_restore(volume, reservation) {
+        Ok(()) => error,
+        Err(released) => format!(
+            "{error}; the restore's reservation was released once, without a confirmed answer ({released:?}): the ledger holds what that release left"
+        ),
+    }
+}
+
 /// Slice C2d: a restored attempt whose work journal (C2b) cannot be created
 /// at `<attempt>/work/`. A full volume is 507; a `work/` the fresh attempt
 /// already holds is `writer_image_attempt_exists`, never opened or used; a
@@ -282,7 +298,8 @@ impl WriterAuthority {
         announce(&site, &self.store)?;
         // Decision 24(e), slice C's approved order: after the announcement
         // and before the attempt exists, the restore's measured peak is
-        // reserved on the volume's ledger. A refusal registers nothing.
+        // reserved on the volume's ledger. A refusal registers nothing; an
+        // allocation that then fails releases it once (review F1).
         let context = Context {
             writer_profile: "disposable-v1".into(),
             incarnation: record.installation_id.clone(),
@@ -292,7 +309,10 @@ impl WriterAuthority {
             measurement: Some(capacity.measurement()),
         };
         let reservation = reserve_restore(&volume, &context, &nonce, peak)?;
-        let mut attempt = Attempt::allocate(&root, planned, now())?;
+        let mut attempt = match Attempt::allocate(&root, planned, now()) {
+            Ok(attempt) => attempt,
+            Err(error) => return Err(release_unused(&volume, &reservation, error)),
+        };
         let restored = self.restore_image(
             &mut attempt,
             &observed,

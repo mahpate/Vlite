@@ -1623,6 +1623,81 @@ mod flow {
         assert_eq!(fixture.puts(), 0);
     }
 
+    /// Opens `fixture`'s image volume, as a first start does, and blocks its
+    /// epoch directory with a regular file, so each start's allocation fails
+    /// after its reservation. Returns the obstruction.
+    fn obstruct_allocation(fixture: &Fixture) -> PathBuf {
+        let root = image::validate_root(&fixture.root).unwrap();
+        let capacity = CapacityFile::load(&fixture.capacity).unwrap();
+        drop(Volume::open(&root, &capacity).unwrap());
+        let epoch = fixture.epoch_dir();
+        std::fs::create_dir_all(epoch.parent().unwrap()).unwrap();
+        std::fs::write(&epoch, b"layout obstruction").unwrap();
+        epoch
+    }
+
+    /// Pool review `852b99d6` F1 (coordinator ruling): a reservation whose
+    /// allocation fails synchronously, before any restore work could start,
+    /// is released once. Two such starts leave no charge on a volume with
+    /// room for exactly two peaks, and once the layout is corrected the next
+    /// start is admitted. (The review's regression test, asserting the fix.)
+    #[test]
+    fn review_allocation_failure_does_not_leak_unused_restore_reservations() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        fixture.edit_capacity(|value| {
+            value["budget_bytes"] = json!(2 * PEAK_BYTES + CAPACITY_OVERHEAD);
+        });
+        let epoch = obstruct_allocation(&fixture);
+        for (byte, revision) in [(0x71, 3), (0x72, 5)] {
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_authority_unavailable");
+            assert!(authority.image_paths().is_none());
+            assert!(!fixture.attempt(&hex(byte)).exists());
+            let ledger = fixture.ledger();
+            assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+            assert_eq!(ledger["revision"], revision, "reserved, then released once");
+        }
+        assert_eq!((fixture.puts(), fixture.env.pins()), (0, 0));
+        std::fs::remove_file(&epoch).unwrap();
+        image::queue_nonce([0x74; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        enroll(authority).unwrap();
+    }
+
+    /// F1's release is the one release: after a failed allocation, a release
+    /// whose write is durable but whose answer is lost is never retried. The
+    /// start refuses with the allocation's own code and says so; the ledger
+    /// holds what the one release left. A retry would find the record gone
+    /// and answer otherwise.
+    #[test]
+    fn a_failed_allocations_release_is_never_retried() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        obstruct_allocation(&fixture);
+        lose_next_release();
+        image::queue_nonce([0x75; 16]);
+        let error = fixture
+            .authority(BUDGET)
+            .prepare_image(&fixture.root)
+            .unwrap_err();
+        refused(&error, "writer_authority_unavailable");
+        assert!(
+            error.ends_with(
+                "; the restore's reservation was released once, without a confirmed answer (Persistence): the ledger holds what that release left"
+            ),
+            "{error}"
+        );
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        assert_eq!(
+            ledger["revision"], 3,
+            "initialized, reserved, released once"
+        );
+        assert_eq!(fixture.puts(), 0);
+    }
+
     /// Slice C2d: a claimed disposable writer's work port is its attempt's,
     /// with the fence's identity, over the volume's ledger and the attempt's
     /// own journal at `<attempt>/work/`, which each call writes before it
