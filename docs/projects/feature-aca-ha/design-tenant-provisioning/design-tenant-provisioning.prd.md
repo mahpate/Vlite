@@ -3101,21 +3101,32 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Unruled rows follow 20(b).
   - S8 `w0` becomes a disposable-v1 writer: `w1`'s body rule, the same secret set, and no new resources or grants. This applies decision 23's amendment of 20(a), so the legacy seed role is retired from S8. The driver keeps the writer that is not in use at 0 replicas, and admission refuses a legacy `w0` body.
   - Gates stay NOT PASSED.
-- **Decision 31 (2026-12-02, retained snapshot spools; amends 24(j); source: S3's C1″↔B2 port review, finding 3):**
+- **Decision 31 (2026-12-02, retained snapshot spools; amends 24(j); source: S3's C1″↔B2 port review, finding 3):** S3's text is in the [S3 admission plan](dd009-s3-admission.md), "Decision 31 amends 24(j)".
   - Problem: under 24(j), every disposable snapshot spool stays in U for the volume's life. Scheduled snapshots continue every `interval_secs` (`next_run` and `claim_due_at` exempt no profile). So a writer volume refuses every snapshot with 507 after about (C−H−U₀)/L snapshots. An unknown position then can't be recovered without a snapshot, so writes stay refused until the replica is replaced.
   - (a) Rejected: suppressing scheduled snapshots for disposable-v1. A longer replay chain needs a new baseline anyway, and it would change S3's schedule.
-  - (b) Now: the S8 capacity-file generator budgets the retained spools: C ≥ U₀ + the restore envelope + (S+1)·L + H, with H ≥ 2 MiB (2 × `MAX_LEDGER_BYTES`). Each scenario declares S; a scenario without it is refused. Owner: the CI child.
+  - (b) Now: the S8 capacity-file generator budgets the retained spools: C ≥ U₀ + E + (S+1)·L + H + J. E is the restore envelope (not the epoch), and H ≥ 2 MiB (2 × `MAX_LEDGER_BYTES`). Each scenario declares S; a scenario without it is refused. Owner: the CI child.
+    - J covers the append-only C2 journal, in bytes: J = n·ℓ + r·σ, where
+      - n = ⌈T/snap⌉·5 + ⌈T/ckpt⌉·2 + (manual runs + retries)·5 journal entries over the attempt's planned life T (5 per snapshot and 2 per checkpoint, per S3's 31(c) sizing);
+      - ℓ is the declared maximum encoded journal line in bytes (≤ `MAX_LINE_BYTES` = 64 KiB);
+      - r = max(⌈n/4096⌉, ⌈n·ℓ / 1 MiB⌉) rotations;
+      - σ is the declared maximum summary size in bytes (≤ `SUMMARY_MAX_BYTES` = 16 MiB).
+    - 4096 entries or 1 MiB per segment, and 4096 open items (otherwise a 503), remain C2 constants (S2 `bc1d1a8d`; implemented in pool C2b `b8fdcbfa`).
+    - C2b ruling (coordinator, 2026-12-03): every string field the work journal persists is JSON-inert printable ASCII (0x20-0x7E except `"` and `\`), validated on entry and on decode. Reason: with escaping, a valid state at 4096 items produced a 41.8 MB summary, over 16 MiB. The rule makes the summary bound hold by construction.
+    - The S8 generator declares ℓ and σ from C2's codec bounds.
+    - The CI child and S3 add J to the S8 readiness plan, the generator, `docs/HA-ACA.md` and the S3 plan.
   - (c) Before delivery: the live attempt reclaims its own superseded spools. This is a narrow exception to 24(j):
     - Only the live attempt, with its fence re-checked immediately before the unlink.
     - Only its own `Materialized` spool files under its own `backup-state/staging`.
     - Only a spool whose set is `Published` with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also `Published` and confirmed. The latest confirmed spool is always kept.
     - Never an `Unsettled`, failed, unknown or unwound spool. Never an image root, archive object, ledger or journal entry, or another attempt's root; dead attempts stay whole for S6.
     - Journal before delete: a durable reclamation entry (set, spool, bytes, superseding set and its receipt) is written before the unlink. Any doubt means the spool is retained.
-    - The IO spies change from "zero deletes" to "exactly the journaled reclamations, nothing else".
+    - The IO spies change from "zero deletes" to "exactly the journaled reclamations, nothing else", with one mutant per condition.
+    - In steady state, U ≤ U₀ + L + the failed or unknown spools.
+    - Until 31(c) lands, zero deletes hold.
     - Owner: S3, after C2 and the B2 production wiring.
   - Port clarifications from the same review:
     - A `Materialized` settle is a full release; `Unsettled` and unwind release nothing.
-    - A separate upload journal (C2) compacts only confirmed and settled entries.
+    - C2's work journal (S2's segmented design) never deletes or rewrites. Rotation writes a create-only summary that carries only the open state (unconfirmed objects, unsettled tickets, upload debt).
     - The restore reservation is fully released before serving and stays charged on failure.
     - A release is never retried in-process; Persistence stays charged.
     - A full ledger refuses `Invalid("capacity ledger full")` → 503.
