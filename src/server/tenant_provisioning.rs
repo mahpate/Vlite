@@ -2879,6 +2879,60 @@ pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_co
 pub(in crate::server) use binding::Binding;
 pub(in crate::server) use transfer::TransferLanded;
 
+/// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
+/// over the private seed types (S2 owns its parsing and policy admission).
+/// The seed is always unencrypted and initialized from the empty manifest.
+pub(super) struct SeedPublication {
+    installation: String,
+    scope: String,
+    staging: std::path::PathBuf,
+    seed_id: String,
+    config: seed::SeedConfig,
+}
+
+impl SeedPublication {
+    /// Refuses unsupported dimensions before any effect.
+    pub(super) fn new(
+        installation: String,
+        scope: String,
+        staging: std::path::PathBuf,
+        seed_id: String,
+        dimensions: usize,
+    ) -> Result<Self, ApiError> {
+        let config =
+            seed::SeedConfig::new(dimensions, seed::Encryption::None, br#"{"mode":"empty"}"#)?;
+        Ok(Self {
+            installation,
+            scope,
+            staging,
+            seed_id,
+            config,
+        })
+    }
+
+    /// Runs the facade and returns its serialized receipt.
+    pub(super) fn publish(
+        &self,
+        authority: &AuthorityStore,
+        sets: &super::cloud_backup::Sets,
+        guards: &Guards,
+        policy: &super::cloud_backup::PolicyCapture,
+    ) -> Result<serde_json::Value, ApiError> {
+        let receipt = seed::bootstrap::seed_publish(&seed::bootstrap::Publish {
+            authority,
+            sets,
+            guards,
+            policy,
+            installation: &self.installation,
+            scope: &self.scope,
+            staging: &self.staging,
+            seed_id: &self.seed_id,
+            config: &self.config,
+        })?;
+        serde_json::to_value(receipt).map_err(internal)
+    }
+}
+
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {
     Router::new()
