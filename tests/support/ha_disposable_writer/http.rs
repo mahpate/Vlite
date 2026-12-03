@@ -1,7 +1,9 @@
 //! A minimal std HTTP/1.1 client (one request per connection, `Connection:
-//! close`, absolute deadlines, bounded responses, never a retry) and the
-//! serialized data port of one writer, which tracks the writer's generated
-//! `x-request-id` counter (`<pid>-<counter>`, `src/server.rs`).
+//! close`, absolute deadlines, bounded responses, never a retry; a HEAD
+//! answer ends at its headers) and the serialized data port of one writer,
+//! which sends any of six methods with a JSON body or none and tracks the
+//! writer's generated `x-request-id` counter (`<pid>-<counter>`,
+//! `src/server.rs`) across all of them.
 
 use super::{HarnessError, HarnessResult, Kind};
 use serde_json::Value;
@@ -52,12 +54,39 @@ fn remaining(deadline: Instant, sent: bool, what: &str) -> Result<Duration, Exch
     Ok(left)
 }
 
+/// How a response's body ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// A chunked body, else `Content-Length` bytes, else everything to the
+    /// end of the connection.
+    Message,
+    /// The answer to HEAD: it ends at its headers and has no body, whatever
+    /// length they announce. Any byte after them is a protocol error.
+    Head,
+    /// Everything after the headers to the end of the connection, unframed:
+    /// the caller checks it against the headers itself.
+    Raw,
+}
+
 /// Sends `request` and reads the whole response before `deadline`.
 pub fn exchange(
     address: SocketAddr,
     request: &[u8],
     deadline: Instant,
     max_response: usize,
+) -> Result<RawResponse, ExchangeError> {
+    exchange_framed(address, request, deadline, max_response, Framing::Message)
+}
+
+/// [`exchange`] for a response framed as `framing` says. A HEAD answer is
+/// complete at the end of its headers: the read stops there, never waiting
+/// for the body they announce.
+pub fn exchange_framed(
+    address: SocketAddr,
+    request: &[u8],
+    deadline: Instant,
+    max_response: usize,
+    framing: Framing,
 ) -> Result<RawResponse, ExchangeError> {
     let failed = |sent: bool, what: &str, error: std::io::Error| ExchangeError {
         sent,
@@ -88,13 +117,18 @@ pub fn exchange(
                         ),
                     });
                 }
+                // The end of the headers may straddle two reads.
+                let scan = response.len().saturating_sub(3);
                 response.extend_from_slice(&chunk[..count]);
+                if framing == Framing::Head && find(&response[scan..], b"\r\n\r\n").is_some() {
+                    break;
+                }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(failed(true, "receive", error)),
         }
     }
-    parse_response(&response).map_err(|error| ExchangeError { sent: true, error })
+    parse_response(&response, framing).map_err(|error| ExchangeError { sent: true, error })
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -103,7 +137,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn parse_response(bytes: &[u8]) -> HarnessResult<RawResponse> {
+fn parse_response(bytes: &[u8], framing: Framing) -> HarnessResult<RawResponse> {
     let malformed =
         |what: &str| HarnessError::new(Kind::DataPort, format!("malformed HTTP response: {what}"));
     if bytes.is_empty() {
@@ -141,21 +175,34 @@ fn parse_response(bytes: &[u8]) -> HarnessResult<RawResponse> {
         body: Vec::new(),
     };
     let payload = &bytes[split + 4..];
-    let chunked = response
-        .header_values("transfer-encoding")
-        .iter()
-        .any(|value| value.eq_ignore_ascii_case("chunked"));
-    response.body = if chunked {
-        dechunk(payload)?
-    } else if let Some(length) = response.header_values("content-length").first() {
-        let length: usize = length.parse().map_err(|_| malformed("content-length"))?;
-        if payload.len() < length {
-            return Err(malformed("a body shorter than its content-length"));
+    match framing {
+        Framing::Head => {
+            if !payload.is_empty() {
+                return Err(malformed(&format!(
+                    "{} bytes after the headers of a HEAD response, which has no body",
+                    payload.len()
+                )));
+            }
         }
-        payload[..length].to_vec()
-    } else {
-        payload.to_vec()
-    };
+        Framing::Raw => response.body = payload.to_vec(),
+        Framing::Message => {
+            let chunked = response
+                .header_values("transfer-encoding")
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("chunked"));
+            response.body = if chunked {
+                dechunk(payload)?
+            } else if let Some(length) = response.header_values("content-length").first() {
+                let length: usize = length.parse().map_err(|_| malformed("content-length"))?;
+                if payload.len() < length {
+                    return Err(malformed("a body shorter than its content-length"));
+                }
+                payload[..length].to_vec()
+            } else {
+                payload.to_vec()
+            };
+        }
+    }
     Ok(response)
 }
 
@@ -179,35 +226,115 @@ fn dechunk(mut body: &[u8]) -> HarnessResult<Vec<u8>> {
     }
 }
 
-/// One data-port request.
+/// A data-port request method: exactly these six, so no other can be sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+}
+
+impl Method {
+    /// Every method, once.
+    pub const ALL: [Self; 6] = [
+        Self::Get,
+        Self::Head,
+        Self::Post,
+        Self::Put,
+        Self::Delete,
+        Self::Patch,
+    ];
+
+    /// The request line's method token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
+        }
+    }
+}
+
+/// One data-port request: a method, an origin-form path, and a JSON body or
+/// none.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
-    method: &'static str,
+    method: Method,
     path: String,
-    content_type: Option<&'static str>,
-    body: Vec<u8>,
+    /// The serialized JSON body, sent as `application/json`. Without one the
+    /// request sends `Content-Length: 0` and no type.
+    json: Option<Vec<u8>>,
 }
 
 impl RequestSpec {
+    /// `method` on `path`, with no body.
+    pub fn new(method: Method, path: &str) -> Self {
+        Self {
+            method,
+            path: path.to_owned(),
+            json: None,
+        }
+    }
+
+    /// The same request with `body` as its JSON body.
+    #[must_use]
+    pub fn json(mut self, body: &Value) -> Self {
+        self.json = Some(body.to_string().into_bytes());
+        self
+    }
+
+    /// `GET path`.
     pub fn get(path: &str) -> Self {
-        Self {
-            method: "GET",
-            path: path.to_owned(),
-            content_type: None,
-            body: Vec::new(),
-        }
+        Self::new(Method::Get, path)
     }
 
+    /// `HEAD path`: its observation ends at the response's headers, with an
+    /// empty body.
+    pub fn head(path: &str) -> Self {
+        Self::new(Method::Head, path)
+    }
+
+    /// `DELETE path`, with no body.
+    pub fn delete(path: &str) -> Self {
+        Self::new(Method::Delete, path)
+    }
+
+    /// `POST path`, with no body.
+    pub fn post_empty(path: &str) -> Self {
+        Self::new(Method::Post, path)
+    }
+
+    /// `POST path` with `body` as JSON.
+    pub fn post_json(path: &str, body: &Value) -> Self {
+        Self::new(Method::Post, path).json(body)
+    }
+
+    /// `PUT path` with `body` as JSON.
     pub fn put_json(path: &str, body: &Value) -> Self {
-        Self {
-            method: "PUT",
-            path: path.to_owned(),
-            content_type: Some("application/json"),
-            body: body.to_string().into_bytes(),
+        Self::new(Method::Put, path).json(body)
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// How the answer ends: a HEAD answer at its headers.
+    fn framing(&self) -> Framing {
+        match self.method {
+            Method::Head => Framing::Head,
+            _ => Framing::Message,
         }
     }
 
-    fn encode(&self, address: SocketAddr) -> HarnessResult<Vec<u8>> {
+    /// The request's bytes for the data port at `address`. A path that is
+    /// not origin-form, or holds whitespace or a control byte, is refused.
+    pub fn encode(&self, address: SocketAddr) -> HarnessResult<Vec<u8>> {
         if !self.path.starts_with('/')
             || self
                 .path
@@ -219,20 +346,19 @@ impl RequestSpec {
                 format!("invalid request path {:?}", self.path),
             ));
         }
+        let body = self.json.as_deref().unwrap_or_default();
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
-            self.method,
+            self.method.as_str(),
             self.path,
-            self.body.len()
+            body.len()
         );
-        if let Some(content_type) = self.content_type {
-            head.push_str("Content-Type: ");
-            head.push_str(content_type);
-            head.push_str("\r\n");
+        if self.json.is_some() {
+            head.push_str("Content-Type: application/json\r\n");
         }
         head.push_str("\r\n");
         let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(&self.body);
+        bytes.extend_from_slice(body);
         Ok(bytes)
     }
 }
@@ -420,7 +546,13 @@ impl DataPort {
 
     pub fn call(&self, request: &RequestSpec, deadline: Instant) -> HarnessResult<HttpObservation> {
         let bytes = self.admit(request)?;
-        let result = exchange(self.address, &bytes, deadline, MAX_RESPONSE);
+        let result = exchange_framed(
+            self.address,
+            &bytes,
+            deadline,
+            MAX_RESPONSE,
+            request.framing(),
+        );
         self.settle(result)
     }
 
@@ -431,12 +563,19 @@ impl DataPort {
         deadline: Instant,
     ) -> HarnessResult<PendingHttp> {
         let bytes = self.admit(request)?;
+        let framing = request.framing();
         let (sender, receiver) = mpsc::sync_channel(1);
         let address = self.address;
         let spawned = thread::Builder::new()
             .name("s7-pending-http".into())
             .spawn(move || {
-                let _ = sender.send(exchange(address, &bytes, deadline, MAX_RESPONSE));
+                let _ = sender.send(exchange_framed(
+                    address,
+                    &bytes,
+                    deadline,
+                    MAX_RESPONSE,
+                    framing,
+                ));
             });
         match spawned {
             Ok(handle) => Ok(PendingHttp {

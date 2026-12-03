@@ -190,10 +190,31 @@ impl WriterSpec {
         spec
     }
 
+    /// Self-test only: an operator command run by `program` instead of the
+    /// server binary; its whole stdout is kept.
+    pub fn self_test_tool<I, A>(program: impl Into<PathBuf>, args: I) -> Self
+    where
+        I: IntoIterator<Item = A>,
+        A: Into<OsString>,
+    {
+        let mut spec = Self::self_test_program(program, args);
+        spec.collect_stdout = true;
+        spec
+    }
+
     /// Sets `name` on top of the scrubbed environment.
     #[must_use]
     pub fn with_env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// `--writer-image-capacity-file <path>`: the writer-image capacity file
+    /// (`capacity::CapacityFile`) of a disposable-v1 start.
+    #[must_use]
+    pub fn capacity_file(mut self, path: &Path) -> Self {
+        self.args.push("--writer-image-capacity-file".into());
+        self.args.push(path.into());
         self
     }
 
@@ -1015,6 +1036,8 @@ struct StdoutState {
     /// An operator command's stdout, and the first reason it is unusable.
     text: Option<String>,
     text_error: Option<String>,
+    /// An operator command's stdout exactly as it was read, before framing.
+    raw: Option<Vec<u8>>,
 }
 
 impl StdoutWatch {
@@ -1026,8 +1049,31 @@ impl StdoutWatch {
                 closed: false,
                 text: collect.then(String::new),
                 text_error: None,
+                raw: collect.then(Vec::new),
             }),
             changed: Condvar::new(),
+        }
+    }
+
+    fn collects(&self) -> bool {
+        self.lock().raw.is_some()
+    }
+
+    /// Keeps the bytes an operator command printed, as read, within the
+    /// same bound as its text.
+    fn tap(&self, bytes: &[u8]) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if state.text_error.is_none()
+            && let Some(raw) = &mut state.raw
+        {
+            if raw.len() + bytes.len() > TOOL_STDOUT_CAP {
+                state.text_error = Some(format!(
+                    "printed more than {TOOL_STDOUT_CAP} bytes of stdout"
+                ));
+            } else {
+                raw.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -1084,9 +1130,31 @@ struct Drain {
     hits: Arc<AtomicU64>,
 }
 
+/// What an operator command printed, byte for byte, before framing: the
+/// frames' text is sanitized, so it cannot be hashed as the output.
+struct RawTap<R> {
+    inner: R,
+    watch: Option<Arc<StdoutWatch>>,
+}
+
+impl<R: Read> Read for RawTap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if let Some(watch) = &self.watch {
+            watch.tap(&buf[..count]);
+        }
+        Ok(count)
+    }
+}
+
 impl Drain {
     fn run(mut self, reader: impl Read, done: DrainDone) {
         let _done = done;
+        let watch = self.stdout.clone().filter(|watch| watch.collects());
+        let reader = RawTap {
+            inner: reader,
+            watch,
+        };
         let mut frames = FrameReader::new(self.stream, reader, MAX_FRAME);
         loop {
             let mut frame = match frames.next_frame() {
@@ -1854,6 +1922,20 @@ impl WriterProcess {
             )
         })?;
         Ok((status, text))
+    }
+
+    /// [`Self::wait_tool`], with the exact bytes the command printed on
+    /// stdout instead of its frames' text.
+    pub fn wait_tool_bytes(&self, deadline: Instant) -> HarnessResult<(ExitStatus, Vec<u8>)> {
+        let (status, _) = self.wait_tool(deadline)?;
+        let raw = self.stdout.lock().raw.clone();
+        let raw = raw.ok_or_else(|| {
+            self.failure(
+                "was not spawned as an operator command, so its stdout was not kept",
+                false,
+            )
+        })?;
+        Ok((status, raw))
     }
 
     /// TERM, a bounded grace, then KILL; then waits for complete logs. The
