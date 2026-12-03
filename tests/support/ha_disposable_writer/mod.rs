@@ -10,6 +10,8 @@
 //! fresh authority from a seed publication to R(E) through the binary's own
 //! operator verbs, and `image_root` reads a writer image root without
 //! writing: the server's offline attempt reader and a witness snapshot.
+//! `capacity` generates a disposable start's writer-image capacity file from
+//! the binary's own read-only probe, and checks it before writing it.
 //!
 //! Each target that loads this layer (`#[path]`, as
 //! `tests/ha_disposable_writer_azurite.rs` does) declares its tests with
@@ -41,6 +43,7 @@ pub mod ha_control;
 pub mod blob;
 pub mod bootstrap;
 pub mod capability;
+pub mod capacity;
 pub mod capture;
 pub mod control;
 pub mod endpoint;
