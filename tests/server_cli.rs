@@ -2543,10 +2543,11 @@ fn help_server_flags_match_the_launch_parser_exactly() {
     assert!(!path.exists());
 }
 
-/// CR-S5-S2b: the `authority` usage lists exactly the flags its parser
-/// accepts and marks the init-only ones, `--writer-profile` among them:
-/// `init` accepts every listed flag, and `show` refuses exactly the
-/// init-only ones as not its options.
+/// CR-S5-S2b and the DD-009 seed-publish wiring: the `authority` usage lists
+/// exactly the flags its parser accepts and marks the ones only some verbs
+/// accept, `--writer-profile` and the seed-publish flags among them: each
+/// verb accepts the unmarked flags and its own `<verb> only` ones, and
+/// refuses every other listed flag as not its option.
 #[test]
 fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
     let error = |args: &[&str]| {
@@ -2569,31 +2570,134 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
     let usage = error(&["authority"]);
     let usage = usage.split("; usage: ").nth(1).expect("usage").to_owned();
     assert!(
-        usage.ends_with("[init only: --writer-profile legacy|disposable-v1]"),
+        usage.starts_with("vlite-server authority init|show|seed-publish "),
+        "{usage}"
+    );
+    assert!(
+        usage.contains("[init only: --writer-profile legacy|disposable-v1]"),
         "{usage}"
     );
     let listed = flags(&usage);
     assert_eq!(
         listed.iter().map(String::as_str).collect::<Vec<_>>(),
         [
+            "--archive-policy-file",
+            "--dimensions",
             "--installation-id",
             "--lineage",
             "--scope-id",
+            "--seed-id",
             "--shared-key-file",
+            "--staging-dir",
             "--target-file",
             "--writer-profile",
         ]
     );
-    let (_, init_part) = usage.split_once("[init only").unwrap();
-    let init_only = flags(init_part);
-    for flag in &listed {
-        let init = error(&["authority", "init", flag.as_str(), "x"]);
-        assert!(!init.contains("is not an option"), "{flag}: {init}");
-        let show = error(&["authority", "show", flag.as_str(), "x"]);
-        assert_eq!(
-            show.contains("argument 1 is not an option of this command"),
-            init_only.contains(flag),
-            "{flag}: {show}"
+    let verbs = ["init", "show", "seed-publish"];
+    // The flags of every `[<verb> only ...]` bracket of that verb.
+    let only = |verb: &str| {
+        usage
+            .split('[')
+            .filter(|part| part.starts_with(&format!("{verb} only")))
+            .flat_map(|part| flags(part.split(']').next().unwrap()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let marked: std::collections::BTreeSet<_> = verbs.iter().flat_map(|verb| only(verb)).collect();
+    for verb in verbs {
+        let own = only(verb);
+        for flag in &listed {
+            let accepted = !marked.contains(flag) || own.contains(flag);
+            let refused = error(&["authority", verb, flag.as_str(), "x"]);
+            assert_eq!(
+                refused.contains("argument 1 is not an option of this command"),
+                !accepted,
+                "{verb} {flag}: {refused}"
+            );
+        }
+    }
+}
+
+/// DD-009 S5 23(c), wired by S2: `authority seed-publish` is an offline
+/// operator command. It refuses the protocol's own outputs, an unreadable
+/// target and a policy for another target before anything is seeded or
+/// any store is contacted, and it exits without serving.
+#[test]
+fn authority_seed_publish_refuses_before_any_effect_and_exits_without_serving() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| directory.path().join(name).to_str().unwrap().to_owned();
+    std::fs::create_dir(directory.path().join("staging")).unwrap();
+    let target = json!({"account":"devstoreaccount1","container":"vlite-data",
+        "coordination_container":"vlite-meta","prefix":"seed/",
+        "endpoint":"http://127.0.0.1:1/devstoreaccount1","auth":"emulator_shared_key"});
+    std::fs::write(path("target.json"), target.to_string()).unwrap();
+    // The published Azurite development key, not a credential.
+    std::fs::write(
+        path("emulator.key"),
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+    )
+    .unwrap();
+    let mut foreign = target.clone();
+    foreign["prefix"] = json!("other/");
+    std::fs::write(
+        path("policy.json"),
+        json!({"target": foreign, "enabled": true, "drill_every": 0,
+            "archive": {"enabled": true, "interval_secs": 60},
+            "disposable_writer": {"max_unarchived_commits": 8, "max_unarchived_bytes": 1048576}})
+        .to_string(),
+    )
+    .unwrap();
+    let args = [
+        "authority".to_owned(),
+        "seed-publish".into(),
+        "--target-file".into(),
+        path("target.json"),
+        "--shared-key-file".into(),
+        path("emulator.key"),
+        "--installation-id".into(),
+        "installation".into(),
+        "--scope-id".into(),
+        "scope".into(),
+        "--archive-policy-file".into(),
+        path("policy.json"),
+        "--staging-dir".into(),
+        path("staging"),
+        "--seed-id".into(),
+        "0123456789abcdef0123456789abcdef".into(),
+        "--dimensions".into(),
+        "3".into(),
+    ];
+    let refused = |extra: &[&str], says: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+            .args(&args)
+            .args(extra)
+            .env_remove("VLITE_ADMIN_DIR")
+            .env_remove("VLITE_AUTH_TOKEN")
+            .env_remove("VLITE_AUTH_TOKEN_FILE")
+            .env_remove("VLITE_SERVE_MODE")
+            .env_remove("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{extra:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{extra:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let line: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        let error = line["error"].as_str().unwrap();
+        assert!(error.starts_with(says), "{extra:?}: {error}");
+    };
+    for flag in ["--lineage", "--writer-id", "--bind"] {
+        refused(
+            &[flag, "0123456789abcdef"],
+            "invalid_arguments: argument 17 is not an option of this command",
         );
     }
+    refused(&[], "writer_authority_target_mismatch: ");
+    std::fs::remove_file(path("target.json")).unwrap();
+    refused(&[], "invalid_target: ");
+    assert_eq!(
+        std::fs::read_dir(directory.path().join("staging"))
+            .unwrap()
+            .count(),
+        0,
+        "nothing was seeded"
+    );
 }

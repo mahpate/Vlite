@@ -295,13 +295,13 @@ pub(super) struct Job {
 
 /// The policy a job runs under and its revision, read together when the
 /// job is admitted so the manifest names the policy actually used.
-struct Admitted {
-    policy: Policy,
-    revision: Option<u64>,
+pub(super) struct Admitted {
+    pub(super) policy: Policy,
+    pub(super) revision: Option<u64>,
 }
 
 impl Admitted {
-    fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
+    pub(super) fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
         let document = serde_json::to_vec(&self.policy).map_err(internal)?;
         Ok(cloud::PolicyCapture {
             revision_unix_ms: self.revision,
