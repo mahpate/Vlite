@@ -59,15 +59,7 @@ fn prepared_index_crash_adopts_holds_without_duplicates() {
 #[test]
 fn drained_partial_releases_and_unknown_outcomes_settle_exactly() {
     for released in 0..=3 {
-        let (env, verified, fake) = fixture();
-        // Three distinct old closures exercise first, middle and last boundaries.
-        for n in 1..3 {
-            let mut c = fake.plan.borrow().inventory.current[0].clone();
-            c.head.sequence += n;
-            c.head.chain_sha256 = format!("{n:064x}");
-            fake.plan.borrow_mut().inventory.current.push(c.clone());
-            fake.closures.borrow_mut().push(c);
-        }
+        let (env, verified, fake) = fixture_with_old_closures(3);
         let binding = fake.plan.borrow().binding.clone();
         let owner = fake.owner.borrow().clone();
         let held = begin(&fake, &env.sets, &verified, &binding).unwrap();
@@ -133,6 +125,116 @@ fn unexplained_absence_and_stale_owner_never_release() {
         *fake.fail_release_after.borrow_mut() = None;
         assert!(resume(&fake, &fake, &env.sets, &verified, &binding, &owner).is_err());
         assert_eq!(*fake.held.borrow(), remaining);
+    }
+}
+
+#[test]
+fn unexplained_later_absence_preflights_every_old_hold_before_release() {
+    for missing in [1, 2] {
+        let (env, verified, fake) = fixture_with_old_closures(3);
+        let binding = fake.plan.borrow().binding.clone();
+        let owner = fake.owner.borrow().clone();
+        let held = begin(&fake, &env.sets, &verified, &binding).unwrap();
+        *fake.fail_release_after.borrow_mut() = Some(0);
+        assert!(held.finish(&fake, &fake, &env.sets, &verified).is_err());
+        let history = journal::load(&fake, &fake, &binding, &owner).unwrap();
+        let receipt = history.receipt.unwrap();
+        assert_eq!(receipt.phase, Phase::Drained);
+        assert_eq!(receipt.old_holds.len(), 3);
+        assert!(history.settled.is_empty());
+        assert!(
+            !fake
+                .events
+                .borrow()
+                .iter()
+                .any(|event| event.starts_with("release:"))
+        );
+        let absent = &receipt.old_holds[missing];
+        assert!(!history.intents.contains(&absent.id));
+        assert_eq!(
+            fake.held.borrow_mut().remove(&absent.id),
+            Some(absent.clone())
+        );
+        let holds = fake.held.borrow().clone();
+        let entries = fake.entries.borrow().clone();
+        let events = fake.events.borrow().clone();
+        let journal = fake.journal.borrow().clone();
+        let pins = fake.pins.borrow().clone();
+        *fake.fail_release_after.borrow_mut() = None;
+
+        assert!(resume(&fake, &fake, &env.sets, &verified, &binding, &owner).is_err());
+        assert_eq!(*fake.held.borrow(), holds, "missing position {missing}");
+        assert_eq!(
+            *fake.entries.borrow(),
+            entries,
+            "missing position {missing}"
+        );
+        assert_eq!(*fake.events.borrow(), events);
+        assert_eq!(*fake.journal.borrow(), journal);
+        assert_eq!(*fake.pins.borrow(), pins);
+    }
+}
+
+#[test]
+fn closed_history_requires_every_release_settled_even_with_a_valid_chain() {
+    for remove_intent in [false, true] {
+        let (env, verified, fake) = fixture_with_old_closures(3);
+        let binding = fake.plan.borrow().binding.clone();
+        let owner = fake.owner.borrow().clone();
+        let proof = close(&fake, &env.sets, &verified);
+        let history = journal::load(&fake, &fake, &binding, &owner).unwrap();
+        let receipt = history.receipt.unwrap();
+        assert_eq!(receipt.phase, Phase::Closed);
+        assert_eq!(history.settled.len(), receipt.old_holds.len());
+        let last = &receipt.old_holds.last().unwrap().id;
+        for old in &receipt.old_holds {
+            assert_eq!(fake.held(&old.id).unwrap(), None);
+        }
+        for replacement in &receipt.replacement_holds {
+            assert_eq!(
+                fake.held(&replacement.id).unwrap(),
+                Some(replacement.clone())
+            );
+        }
+        {
+            let mut entries = fake.entries.borrow_mut();
+            let original_len = entries.len();
+            entries.retain(|entry| match &entry.event {
+                Event::ReleaseSettled { hold, .. } => hold != last,
+                Event::ReleaseIntent { hold, .. } => !remove_intent || hold != last,
+                _ => true,
+            });
+            assert_eq!(
+                original_len - entries.len(),
+                if remove_intent { 2 } else { 1 }
+            );
+            // Re-link the retained Closed checkpoint so only release history is invalid.
+            let mut previous = None;
+            for entry in entries.iter_mut() {
+                entry.previous = previous;
+                previous = Some(cloud::sha_hex(&encode(entry).unwrap()));
+            }
+            assert!(matches!(
+                &entries.last().unwrap().event,
+                Event::Checkpoint { digest } if digest == proof.digest()
+            ));
+        }
+        let holds = fake.held.borrow().clone();
+        let entries = fake.entries.borrow().clone();
+        let events = fake.events.borrow().clone();
+        let journal = fake.journal.borrow().clone();
+        let pins = fake.pins.borrow().clone();
+
+        assert!(matches!(
+            journal::load(&fake, &fake, &binding, &owner),
+            Err(ClosureError::Changed("closed release history"))
+        ));
+        assert!(resume(&fake, &fake, &env.sets, &verified, &binding, &owner).is_err());
+        assert_eq!(*fake.held.borrow(), holds);
+        assert_eq!(*fake.entries.borrow(), entries);
+        assert_eq!(*fake.events.borrow(), events);
+        assert_eq!(*fake.journal.borrow(), journal);
+        assert_eq!(*fake.pins.borrow(), pins);
     }
 }
 
