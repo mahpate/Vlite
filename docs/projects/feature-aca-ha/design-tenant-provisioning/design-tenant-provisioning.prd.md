@@ -3128,7 +3128,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Never an `Unsettled`, failed, unknown or unwound spool. Never an image root, archive object, ledger or journal entry, or another attempt's root; dead attempts stay whole for S6.
     - Journal before delete: a durable reclamation entry (set, spool, bytes, superseding set and its receipt) is written before the unlink. Any doubt means the spool is retained.
     - The IO spies change from "zero deletes" to "exactly the journaled reclamations, nothing else", with one mutant per condition.
-    - In steady state, U ≤ U₀ + L + the failed or unknown spools.
+    - In steady state, U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J. This includes the append-only journal bytes from 31(b), which reclamation never removes, and matches the [S3 admission plan](dd009-s3-admission.md)'s full bound.
     - Until 31(c) lands, zero deletes hold.
     - Owner: S3, after C2 and the B2 production wiring.
   - Port clarifications from the same review:
