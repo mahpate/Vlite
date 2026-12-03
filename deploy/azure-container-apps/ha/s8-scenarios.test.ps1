@@ -219,7 +219,7 @@ try {
     $wrapper = Get-RustFunction $admin 'pub(super) fn work('
     $delegation = (Get-SourceLines $wrapper @(') -> Result<Value, ApiError> {'))[0]
     Assert ($delegation -ge 0 -and (@($wrapper | Select-Object -Skip ($delegation + 1)) -join ' ') -ceq
-        'work_with( deployments, log, proofs, adapter, operation, None, attempt, now, ) }') 'work no longer only hands work_with no transfer authority: re-derive S8-09-set-readers'
+        'work_with( deployments, log, proofs, adapter, operation, None, attempt, &transfer::Unqualified, now, ) }') 'work no longer only hands work_with no transfer authority and the refusing production suffix runner: re-derive S8-09-set-readers'
     $workWith = Get-RustFunction $admin 'fn work_with('
     $withAnchors = @('super::worker::release_cancelled(', 'match (intent.kind() == Kind::Transfer, authority) {', '(false, None) => {}', 'let Some(done) = super::worker::work(')
     Assert (Test-SourceOrder $workWith $withAnchors) 'work_with no longer sweeps, then routes only a Transfer away, then selects: re-derive S8-09-set-readers'
