@@ -3202,6 +3202,17 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Neither is on HA `8d2c7cd5` yet.
   - The production ABSENT producer is unassigned. The candidate is the S4 child `bb285b84`, design first.
   - Gates stay NOT PASSED.
+  - **Production no-reader K3 closure for seeded disposable-v1 tenants: design B**, a restricted unreachability proof for never-materialized, never-routable tenants with an explicitly ABSENT seed approval. It is valid only while all six conditions hold:
+    - **C1 — authentic seed ABSENT genesis:** explicit, versioned approval is bound into the seed intent and receipt to the tenant, lineage and target.
+    - **C2 — no possible same-tenant binder:** the archive-target root is strictly empty, and there is no Create intent for the tenant.
+    - **C3 — never-selectable route genesis:** the tenant is unrouted at the bootstrap reservation; thereafter only E4 writer-only routes are allowed.
+    - **C4 — no reader-capable credential without retained materialization.**
+    - **C5 — live custody and source re-checks:** every producer call rechecks custody and its evidence sources.
+    - **C6 — preserve every K3 protection:** v2 authority bytes, unchanged v1 goldens, a hashed immutable manifest, an exact drain and E4 receipt, archive holds, and never a manufactured enrollment. The K3 v2 binding carries a tagged authority union.
+    - Anything unproven refuses or remains `Pending`; it never becomes empty success.
+  - **Boundary CR-HA-R2:** design A, the general register-before-reader-effect admission ledger, is required before any seeded tenant may ever gain readers. Enabling readers on a design-B tenant is an unsupported transition.
+  - **Production C4 / external IAM history: NOT PASSED.** The S8 campaign qualifies C4 only for its own resource group; that evidence does not establish production C4.
+  - Sources: design A, `1bfd6b4549b378b8bc8f9adfe22ff4544d0ac15e:reports/ccdc3a60bf9c49139e9dc74cb0ad012f/80600ea7fe5448a28a9fc58d636b3417.md`; red-team of design B, `ba43aa1ecfa59e3dfefc4f0e5b93c114fc0e861d:reports/098ab4b050054bd1a56e1e1942e4f2a4/2f85875ff63741b38465a94a64d16b24.md`.
 - **Decision 33 (2026-12-02, at most one failover per tenant; option A; the full ruling of 2026-12-03 follows below):**
   - Finding: this delivery's HA completes at most one failover per tenant. On Container Apps the old writer's EmptyDir dies with its replica, and without exec nothing can prove it closed. Under the no-relaxation rules that transfer stays unfinished and blocks every later failover. Seeded tenants are blocked from their first activation.
     - *Reconciled by 33(b) (2026-12-03):* the seeded bootstrap itself lands and serves, but it stays Pending, so a seeded tenant gets no further transfer.
