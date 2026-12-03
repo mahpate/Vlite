@@ -157,6 +157,14 @@ required-features = ["server"]
 name = "server_compaction"
 required-features = ["server", "compaction-test-hooks"]
 
+# DD-009 S7: the two-process disposable-writer Azurite harness (#[ignore]d:
+# Linux only; run with --ignored --test-threads=1 and VLITE_AZURITE_BLOB_ENDPOINT).
+# Requiring the test-only barrier feature makes a build without it refuse the
+# target instead of silently compiling it empty.
+[[test]]
+name = "ha_disposable_writer_azurite"
+required-features = ["server", "ha-fault-barriers"]
+
 [[test]]
 name = "grpc"
 required-features = ["grpc"]

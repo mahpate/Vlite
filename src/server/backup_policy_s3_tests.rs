@@ -2399,3 +2399,291 @@ fn disposable_unconfirmed_first_publications_never_open_the_latch() {
         position_known(&env, what);
     }
 }
+
+// --------------- DD-009 S3 (f): only HA objects, and a successor's own set
+
+/// Every object of both stores, by store and name.
+fn objects(env: &Env) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut objects = std::collections::BTreeMap::new();
+    for (store, memory) in [("meta", &env.meta), ("data", &env.data)] {
+        for name in memory.names() {
+            objects.insert(format!("{store} {name}"), memory.raw(&name).unwrap());
+        }
+    }
+    objects
+}
+
+/// Waits for the next wall-clock second, so that the next set id sorts after
+/// every earlier one (set ids carry seconds and a random suffix).
+fn next_second() {
+    let now = crate::current_time_ms();
+    std::thread::sleep(std::time::Duration::from_millis(1_010 - now % 1_000));
+}
+
+/// DD-009 S3 (f), design 4.1 row 13: a successor's first baseline never
+/// continues its predecessor's archive.
+/// - Epoch E archives a baseline at C0 and a checkpoint at C0+1, then commits
+///   one more record that it never archives. The transfer freezes E's head
+///   as the base of epoch E+1.
+/// - E+1 restores that exact base with the calls writer startup makes
+///   (`restore_base`: pin, fetch, `restore_ha_head`, release): E's archived
+///   records, lineage and sequence, without the unarchived record. It
+///   claims and runs an archive cycle before it has any head.
+/// - The cycle publishes a new set at the restored sequence, which is E's
+///   head sequence, under E+1 and its own writer and with no archive index.
+///   It changes none of E's objects, and only then does E+1 serve data.
+#[test]
+fn disposable_successor_baseline_never_continues_old_index() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = archived(budget, 0x64);
+    let c0 = sequence(&env) - 1;
+    let report = env.runtime.archive_now(&h).unwrap();
+    assert_eq!(report["checkpoint"]["sequence"], c0 + 1);
+    let frozen = head(&store).unwrap();
+    assert!(frozen.index_sha256.is_some());
+    write(&env, 99).unwrap();
+    let observed = store.read().unwrap();
+    store
+        .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+        .unwrap();
+    let recovering = store.read().unwrap();
+    assert_eq!(recovering.record.base.as_ref(), Some(&frozen));
+    assert!(recovering.record.head.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let sets = Sets::new(
+        env.meta.clone(),
+        env.data.clone(),
+        false,
+        "vlite/prod/".into(),
+    );
+    let now = crate::current_time_ms();
+    let pin = sets
+        .pin(
+            &frozen.set_id,
+            "successor base",
+            cloud::PinKind::Operation,
+            now,
+        )
+        .unwrap();
+    let download = dir.path().join("download");
+    cloud::create_private_subdir(&download).unwrap();
+    let fetched = sets
+        .fetch_with(&frozen.set_id, &pin.id, &download, 1 << 30)
+        .unwrap();
+    sets.restore_ha_head(&fetched, &download, &frozen).unwrap();
+    sets.release(&frozen.set_id, &pin.id, now).unwrap();
+    let detail = maintenance::inspect_detail(&fetched.database).unwrap();
+    assert_eq!(
+        (detail.inspection.commits, detail.lineage),
+        (frozen.sequence, env.service.lineage)
+    );
+    {
+        let restored = Database::open_read_only(&fetched.database).unwrap();
+        let owner = env.service.database.read().unwrap();
+        let original = owner.as_ref().unwrap();
+        for id in [1, 2, 3, 4, 10] {
+            assert_eq!(restored.get(id).unwrap(), original.get(id).unwrap(), "{id}");
+        }
+        assert!(original.get(99).unwrap().is_some());
+        assert!(restored.get(99).unwrap().is_none());
+    }
+
+    let (claim, _) = store.claim(&recovering, BASE).unwrap();
+    assert_eq!(claim.epoch, frozen.epoch + 1);
+    let writer_id = claim.writer_id.clone();
+    let identity = AttemptIdentity {
+        installation_id: INSTALLATION_ID.into(),
+        scope_id: "runtime".into(),
+        lineage: lineage_hex(env.service.lineage).unwrap(),
+        target: serde_json::from_value(target()).unwrap(),
+        epoch: claim.epoch,
+        writer_id: claim.writer_id.clone(),
+        attempt: AttemptNonce::new([0x65; 16]),
+    };
+    let fence = WriterFence::disposable(
+        AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+        claim,
+        identity.clone(),
+        claim_linkage(),
+        budget,
+    )
+    .unwrap();
+    fence.transition(FenceState::Recovering).unwrap();
+    fence.transition(FenceState::Serving).unwrap();
+    let mut successor = Service::new(Database::open(&fetched.database).unwrap());
+    successor
+        .ops
+        .configure(
+            None,
+            Some(fetched.database.clone()),
+            None,
+            &ops::Schedule::default(),
+        )
+        .unwrap();
+    Arc::get_mut(&mut successor.serve).unwrap().mode = crate::server::ServeMode::Writer;
+    fence
+        .install_meter(successor.database.write().unwrap().as_mut().unwrap())
+        .unwrap();
+    successor.writer_fence = fence;
+    let connector: Connector = {
+        let (meta, data) = (env.meta.clone(), env.data.clone());
+        Box::new(move |target: &Target| {
+            Ok(Sets::new(
+                meta.clone(),
+                data.clone(),
+                false,
+                target.prefix.clone(),
+            ))
+        })
+    };
+    let runtime =
+        Runtime::open_attempt_with(dir.path().join("backup-state"), &identity, connector).unwrap();
+    runtime.seed_installation(INSTALLATION_ID).unwrap();
+    let h2 = Handle::new(&successor);
+    runtime
+        .configure(disposable_policy(budget.commits, budget.bytes), &h2, BASE)
+        .unwrap();
+    assert_eq!(
+        code(successor.writer_fence.admit_mutation()),
+        "writer_archive_not_ready"
+    );
+
+    let before = objects(&env);
+    let report = runtime.archive_now(&h2).unwrap();
+    let new = head(&store).unwrap();
+    assert_ne!(new.set_id, frozen.set_id);
+    assert_eq!(report["set_id"], new.set_id.as_str());
+    assert_eq!(
+        (new.epoch, new.sequence, new.index_sha256.as_deref()),
+        (frozen.epoch + 1, frozen.sequence, None)
+    );
+    let manifest = env
+        .data
+        .raw(&format!("vlite/prod/sets/{}/manifest.json", new.set_id))
+        .unwrap();
+    let manifest = cloud::parse_ha_manifest(&manifest).unwrap();
+    assert_eq!(
+        (manifest.authority.epoch, manifest.authority.writer_id),
+        (frozen.epoch + 1, writer_id)
+    );
+    assert_eq!(manifest.manifest.database.commits, frozen.sequence);
+    let after = objects(&env);
+    for (name, bytes) in &before {
+        if name != "meta vlite/prod/authority.json" {
+            assert_eq!(after.get(name), Some(bytes), "{name} changed");
+        }
+    }
+    let first_head = format!("meta vlite/prod/writer-attempts/v1/e-{:020}/", new.epoch);
+    for name in after.keys().filter(|name| !before.contains_key(*name)) {
+        assert!(
+            name.contains(&format!("/sets/{}/", new.set_id)) || name.starts_with(&first_head),
+            "{name}"
+        );
+    }
+    assert!(successor.writer_fence.ready());
+    let mut owner = successor.database.write().unwrap();
+    owner
+        .as_mut()
+        .unwrap()
+        .put(11, &[11.0, 0.25, 1.0], b"s3")
+        .unwrap();
+}
+
+/// DD-009 S3 (f), design 4.1 row 14: a disposable writer publishes only HA
+/// objects, and only the head its authority selects counts.
+/// - Its first baseline, a later snapshot whose head CAS is not applied, and
+///   a checkpoint publish HA manifests naming this epoch, scope and writer,
+///   and an HA index. No legacy manifest and no legacy `archive.json` is ever
+///   written.
+/// - The failed snapshot leaves a newer Published set that the authority never
+///   selected, listed first and recorded as the runtime's last set. The
+///   checkpoint still extends the authority's head set and adds nothing to
+///   the orphan.
+#[test]
+fn disposable_publishes_only_ha_objects() {
+    let budget = Budget {
+        commits: 5,
+        bytes: 1 << 20,
+    };
+    let (env, store, h) = archived(budget, 0x66);
+    let first = head(&store).unwrap();
+    let writer_id = store.read().unwrap().record.writer_id.unwrap();
+    next_second();
+    env.meta.fault(Op::Put, AUTHORITY, Fault::Before, 0, 1);
+    assert_eq!(code(env.runtime.run_now(&h)), "writer_rebase_required");
+    assert_eq!(head(&store).unwrap(), first);
+    let listing = env.runtime.list().unwrap();
+    let orphan = listing["sets"][0]["set_id"].as_str().unwrap().to_owned();
+    assert_ne!(orphan, first.set_id);
+    assert_eq!(listing["sets"][0]["record"]["state"], "published");
+    assert_eq!(listing["sets"][1]["set_id"], first.set_id.as_str());
+    env.runtime
+        .update(|loaded| loaded.status.last_set = Some(orphan.clone()))
+        .unwrap();
+    let orphaned = |objects: &std::collections::BTreeMap<String, Vec<u8>>| {
+        objects
+            .keys()
+            .filter(|name| name.contains(&format!("/sets/{orphan}/")))
+            .count()
+    };
+    let before = orphaned(&objects(&env));
+    write(&env, 11).unwrap();
+    let report = env.runtime.archive_now(&h).unwrap();
+    assert_eq!(report["set_id"], first.set_id.as_str());
+    let extended = head(&store).unwrap();
+    assert_eq!(
+        (extended.set_id.as_str(), extended.sequence),
+        (first.set_id.as_str(), first.sequence + 2)
+    );
+    assert_eq!(orphaned(&objects(&env)), before);
+    let mut manifests = Vec::new();
+    for name in env.data.names() {
+        assert!(!name.ends_with("/archive.json"), "{name}");
+        if name.ends_with("/manifest.json") {
+            let bytes = env.data.raw(&name).unwrap();
+            assert!(
+                serde_json::from_slice::<Manifest>(&bytes).is_err(),
+                "{name}"
+            );
+            let manifest = cloud::parse_ha_manifest(&bytes).unwrap();
+            assert_eq!(
+                (
+                    manifest.schema.as_str(),
+                    manifest.authority.epoch,
+                    manifest.authority.writer_id.as_str(),
+                    manifest.authority.scope_id.as_str(),
+                ),
+                (
+                    "vlite.cloud-backup-ha-manifest/1",
+                    first.epoch,
+                    writer_id.as_str(),
+                    "runtime"
+                ),
+                "{name}"
+            );
+            manifests.push(manifest.manifest.set_id);
+        }
+    }
+    manifests.sort();
+    let mut expected = vec![first.set_id.clone(), orphan];
+    expected.sort();
+    assert_eq!(manifests, expected);
+    let index = env
+        .data
+        .raw(&format!(
+            "vlite/prod/sets/{}/objects/{}",
+            first.set_id,
+            extended.index_sha256.unwrap()
+        ))
+        .unwrap();
+    assert_eq!(
+        cloud::archive::parse_ha_index(&index).unwrap().set_id,
+        first.set_id
+    );
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    assert_ne!(index["schema"], cloud::archive::ARCHIVE_SCHEMA);
+}

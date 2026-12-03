@@ -13,8 +13,9 @@ use vlite::{
     server::{
         BearerToken, CloudRestore, GatewayTrust, GatewayTrustConfig, GroupCommitConfig, Managed,
         ManagedHandle, ReaderApply, ReaderApplyConfig, RecoveryError, RestoreMode, ServeMode,
-        ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configured_admin_router,
-        read_token_file, secret_projection::SecretProjection, selected_database,
+        ServerOptions, Service, TenantDeploymentsConfig, WriterAuthority, configure_then_bind,
+        configured_admin_router, read_token_file, secret_projection::SecretProjection,
+        selected_database,
     },
 };
 
@@ -1362,25 +1363,21 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         }
         None => service,
     };
-    let listener = match listener {
-        Some(listener) => listener,
-        None => match TcpListener::bind(config.bind).await {
-            Ok(listener) => listener,
+    // Review F1 (decision 22c): a disposable writer binds its data listener
+    // only once its router is configured (`configure_then_bind` below), so a
+    // refusal there, such as retained backup state, never binds one.
+    let disposable = config.writer_image_root.is_some();
+    let bound = if disposable {
+        None
+    } else {
+        match bind_data(listener, config.bind).await {
+            Ok(bound) => Some(bound),
             Err(error) => {
                 stop_apply(apply.take()).await;
                 let _ = service.close().await;
                 stop_trust(trust).await;
                 return Err(error.into());
             }
-        },
-    };
-    let address = match listener.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            stop_apply(apply.take()).await;
-            let _ = service.close().await;
-            stop_trust(trust).await;
-            return Err(error.into());
         }
     };
     let service = match &trust {
@@ -1416,7 +1413,17 @@ async fn run() -> Result<i32, Box<dyn Error>> {
     let started = match managed {
         Some(managed) => managed
             .serve(service.clone(), active, config.durability)
-            .map(|(router, handle)| (router, Some(handle))),
+            .map(|(router, handle)| (router, Some(handle), None)),
+        None if disposable => {
+            let bind = config.bind;
+            configure_then_bind(
+                service.clone(),
+                options(&config, database_path),
+                move || bind_data(None, bind),
+            )
+            .await
+            .map(|(router, bound)| (router, None, Some(bound)))
+        }
         None if config.archive_policy_file.is_some() => {
             let configuring = service.clone();
             let options = options(&config, database_path);
@@ -1428,12 +1435,12 @@ async fn run() -> Result<i32, Box<dyn Error>> {
                     )
                 })
                 .and_then(|result| result)
-                .map(|router| (router, None))
+                .map(|router| (router, None, None))
         }
         None => configured_admin_router(service.clone(), options(&config, database_path))
-            .map(|router| (router, None)),
+            .map(|router| (router, None, None)),
     };
-    let (router, handle) = match started {
+    let (router, handle, late) = match started {
         Ok(started) => started,
         Err(error) => {
             // Never leave a scheduler or the database open on failed startup.
@@ -1443,6 +1450,9 @@ async fn run() -> Result<i32, Box<dyn Error>> {
             return Err(error.into());
         }
     };
+    let (listener, address) = bound
+        .or(late)
+        .expect("the data listener is bound before or after the router");
     if config.archive_policy_file.is_some() {
         if config.writer_image_root.is_some() {
             // Decision 22(e): a disposable writer's first baseline publication
@@ -1472,6 +1482,19 @@ async fn run() -> Result<i32, Box<dyn Error>> {
         )
         .await,
     )
+}
+
+/// The data listener, already bound or bound now, and its address.
+async fn bind_data(
+    listener: Option<TcpListener>,
+    bind: SocketAddr,
+) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(bind).await?,
+    };
+    let address = listener.local_addr()?;
+    Ok((listener, address))
 }
 
 /// Stops a gateway trust's control-state poller (blocking join, off the

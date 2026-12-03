@@ -9,7 +9,7 @@
   5. Only this attempt's confirmed baseline opens the latch; recheck, cached status or a late receipt never do.
   6. New 503 codes `writer_archive_not_ready`, `writer_archive_position_unknown` and `writer_unarchived_budget_exceeded`; existing codes stay at their layers.
 - **Base.** Branch `mahpate-ha-s3-admission`, created from `origin/mahpate-vlite-ha-continue` at `68a4d5fc7f5e21ea67273789f0145d7261c4a7ac` (CI green). Baseline on stable 1.99.1: `cargo test --locked --features server --lib --no-fail-fast` 2970 passed, 0 failed, 10 ignored; `tests/api_reference.py` OK (952 public API items, Rust 390); `cargo fmt --check` passes.
-- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`, and slice (e), as the coordinator approved, changes one line in `Sets::publish_ha` (an unconfirmed set-record commit answers through the `Api` variant). Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. Slice (g) adds `src/server/cloud_backup/tests/quarantine.rs`, a child of `cloud_backup`'s test module. At the coordinator's request it also edits `docs/HA-ACA.md` (the retention paragraph and the refusal codes), and, as an approved REG-008 opt-in edit, the collect route in `src/openapi.json` with two `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`; later, the same way, the drill and restore routes' 409 codes. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
+- **Write scope.** `src/server/writer_fence.rs`, `writer_fence_wiring_tests.rs`, `backup_policy.rs`, `group_commit.rs`, `ops.rs`, `src/lib.rs` (the commit-admission hook and its tests only), the new `src/server/archive_admission.rs`, `writer_attempt.rs` and `archive_meter_tests.rs` (declared from `writer_fence.rs` as `writer_fence::admission`, `writer_fence::attempt` and the test-only `writer_fence::meter_tests`), the new `src/server/backup_policy_s3_tests.rs` (declared from `backup_policy.rs`), slice (f)'s new `src/server/backup_policy_legacy_tests.rs` (declared from `backup_policy.rs` as `legacy_tests`) with its golden transcript `backup_policy_legacy_tests.golden`, and this file. The coordinator added two `src/server.rs` sites for CR-S3-4 only: the last arm of `From<Error> for ApiError` and the first statement of `Service::successor`. Decision 24(h) lent `src/server/cloud_backup.rs` and `cloud_backup/archive.rs` for slices (d) and (g); slice (d) adds only the two barrier call sites in `Sets::publish_ha` and `Sets::append_checkpoint_ha`, and slice (e), as the coordinator approved, changes one line in `Sets::publish_ha` (an unconfirmed set-record commit answers through the `Api` variant). Slice (d) also adds `src/server/archive_barrier.rs`, declared from `writer_fence.rs` as `writer_fence::barrier_site` and compiled only for tests and the `ha-fault-barriers` feature, and part 2 adds `src/server/writer_first_head.rs`, declared as `writer_fence::first_head`. Slice (g) adds `src/server/cloud_backup/tests/quarantine.rs`, a child of `cloud_backup`'s test module. At the coordinator's request it also edits `docs/HA-ACA.md` (the retention paragraph and the refusal codes), and, as an approved REG-008 opt-in edit, the collect route in `src/openapi.json` with two `APPROVED_OPENAPI_ADDITION_EDITS` entries in `tests/graph_surface_parity.rs`; later, the same way, the drill and restore routes' 409 codes. No other S2, S5, integrator, `Cargo.*`, `.github`, `deploy` or PRD file is edited; needed changes there are change requests (CR-S3-n) at the end.
 - **Method.** As in `dd009-s5-prefix.md`. Each test is written first and run against the code before its implementation. Where a test needs an API that does not exist yet, a compiling scaffold that keeps the old behaviour is added first, so the red is behavioural, not a compile error; the scaffold is recorded with its red. After the implementation, each guard is reverted by one exact, unique text replacement (`mutate.ps1`: the file is restored and its SHA-256 re-checked) and the failing tests are listed. Negative cases that already held before the change are named and do not count as failing-first evidence.
 - **Mutation selector** (unless a row says otherwise): `cargo test --locked --features server --lib --no-fail-fast -- server::writer_fence server::backup_policy`.
 - **Validation per pushed slice.** `cargo fmt --check`; `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (CI's lint toolchain); `cargo test --locked --features server --lib --no-fail-fast` on stable 1.99.1; `python tests/api_reference.py`.
@@ -57,7 +57,7 @@
   2. Only `confirm_snapshot` opens the latch, and only for this attempt. Covered here, with the identity comparison mutation-tested (Mb12-Mb14).
   3. Ownership is rechecked while the latch waits. Covered here: `disposable_recheck_fences_a_transfer_before_the_first_head`.
   4. `/ready` stays false until the latch opens, and archive capability stays separate. Covered here.
-  5. Legacy is byte-for-byte unchanged. Here: legacy fences take the old branches, and the existing suites pass. The full regression test comes in slice (f).
+  5. Legacy is byte-for-byte unchanged. Here: legacy fences take the old branches, and the existing suites pass. The full regression test is slice (f)'s `legacy_archive_and_admission_are_byte_compatible`.
 - **Decision.**
   - `WriterFence::disposable(store, claim, identity, budget)` builds the fence of a DD-009 disposable writer. It refuses an `AttemptIdentity` that does not name the claim, keeps the budget immutable on the fence (`budget()`, `is_disposable()`, no lock) and holds the latch state (`admission::Admission`) under the existing gate mutex. `WriterFence::new` is unchanged: no admission, no budget, so every legacy predicate takes its old branch.
   - `archive_authorized()` is ownership only (`verify_before_commit`); `Handle::check_authority`, `Handle::ha_error` and `Runtime::authorized` now call it. It never consults the latch, the archived position or the budget, which only archive work can restore.
@@ -1170,6 +1170,288 @@
   - At `378e8bb0`, apart from that timeout: full lib 3231 passed, 1 failed, 10 ignored; legacy selectors 302/0/5; parity 7/0; the Python checks unchanged; `cargo fmt --check` passes; both `cargo check` builds finish with no warning.
 - **Not in this slice.** Design rows 13 (a successor's baseline never continues the old index) and 14 (a disposable writer publishes only HA objects) go with (f), the legacy compatibility test.
 
+## (f) Legacy byte compatibility, a successor's own set and HA-only objects (design 4.1 rows 13-14, 4.2 row 312; coordinator condition 2)
+
+- **Base.** `c71df6c1`: (e) as pushed, on the merge `9e33be5c` of HA `617be8f1`. Code commit `ecc7f621`: `d0e3be13`, where the legacy test and rows 13 and 14 ran green and through `Mf1`-`Mr4`, plus the `install_meter` test below, folded in (`git diff --stat d0e3be13 ecc7f621`: `archive_meter_tests.rs` only).
+- **Source.**
+  - Coordinator condition 2: the engine hook "is absent for legacy databases, proven by a byte-identical legacy regression test (wire bytes, authority I/O counts, readiness, persisted runtime)".
+  - Design 4.2 row 312, `legacy_archive_and_admission_are_byte_compatible`: "Run old helpers without opt-in, with a bogus authority object to catch accidental consultation. Serialize policy without new settings; exercise initial-base skip, checkpoint and readiness." Expected: "Existing wire bytes, authority I/O counts, default readiness, persisted runtime/counter semantics and legacy `archive.json` unchanged." Section 5 item 6 adds: "No dual publication, even temporarily."
+  - Design 4.1 row 13, `disposable_successor_baseline_never_continues_old_index`: "Publish/checkpoint E; restore exact frozen base through existing recovery fixture; claim E+1 with new attempt/runtime; call archive path before first head. Include same restored sequence as predecessor." Expected: "New set/manifest with E+1 and own writer; no old-set checkpoint/object modification; new head starts with `index_sha256=None`. Assert restored application records, lineage and sequence exactly, excluding predecessor's extra unarchived record."
+  - Design 4.1 row 14, `disposable_publishes_only_ha_objects`: "Observe both Memory stores during initial baseline and later checkpoint; put a newer Published orphan in listing." Expected: "No legacy manifest publication and no `/archive.json` added/updated; only authority-selected HA head counts. Inspect manifest schema/authority, not just absence of one filename."
+- **Tests.**
+  - `legacy_archive_and_admission_are_byte_compatible`, in the new `backup_policy_legacy_tests.rs` (`server::backup_policy::legacy_tests`), with its golden transcript `backup_policy_legacy_tests.golden`. The file needs nothing of S3: it has its own fixture, so the base compiles it with only the `mod` line added. Two legacy profiles run one script through the real router (`configured_routes`, with an admin directory and the backup runtime) and the runtime:
+    - **No authority.** Standalone, committing through group commit. Its target holds an invalid authority object, `vlite/prod/authority.json`, that any consultation would read.
+    - **The legacy authority.** Serve mode writer with `WriterFence::new(..).with_target(..)` serving epoch 1, committing directly. After the script, a head CAS lands and its readback is refused (unresolved), and then come a write, `/ready`, a checkpoint and the status view.
+    - **The script.** `/ready`; the status view; `PUT /v1/admin/cloud-backup` with a policy that has no `disposable_writer`; `archive_now` before any set (`pitr_baseline_missing`); `initial_base`, which publishes, and again, which skips; a tenant `PUT`, `GET` and search; `archive_now` (a checkpoint); `POST /v1/admin/cloud-backup/run` (a second set); a `PUT`; `archive_now`; the status view, the sets listing, `serve-status` and `/ready`.
+    - **Recorded for each step.** The status, the `x-vlite-epoch` header and the body bytes. Also every object-store call in issue order with its write condition (`put(create)`, `put(match "N")`), through a recording `ObjectStore` around the two fakes. At the end, `state.json`, the runtime directory's files and every stored object: JSON objects in full, others by size, in normalized-name order.
+    - **Normalized.** 13-digit Unix milliseconds and `*_ms` values become `<ms>`. Set ids become `<setN>`. 16-, 32-, 40- and 64-hex values become numbered placeholders, by first appearance. The temporary root becomes `<root>`. An empty body is written `(empty)`, so no line ends in a space. Set ids carry seconds and a random suffix, so the script waits for the next second before each later set, which keeps the listing order fixed.
+    - **What the golden pins.**
+      - Without an authority, `authority.json` is never read.
+      - With the legacy authority, every tenant write reads it exactly twice and every read never, and each archive step issues the same reads and the same conditional writes (`put(match "N")`) as before.
+      - `initial_base` skips with no store call.
+      - The policy serializes without `disposable_writer`.
+      - The manifests, set records, bundles and legacy `archive.json` are byte-identical up to the placeholders.
+      - After an unresolved head, the legacy writer still serves (`PUT` 204, `/ready` 200), and its next checkpoint extends the set whose head landed, as before S3.
+  - `install_meter_refuses_every_other_fence_and_installs_nothing` (`server::writer_fence::meter_tests`; condition 2's "absent for legacy databases" at the engine seam). A serving legacy writer authority and a disabled fence both refuse `install_meter` with `NOT_DISPOSABLE`, and the database then commits unmetered. A disposable fence's meter still installs on that database afterwards, and refuses the next frame (`ArchiveNotReady`), so the refused calls installed nothing. In production, `install_commit_meter` (crate-private) is reached only through `WriterFence::install_meter`, which S2's disposable startup alone calls.
+  - `disposable_successor_baseline_never_continues_old_index` (row 13):
+    - Epoch E archives a baseline at C0 and a checkpoint at C0+1, then commits record 99, which it never archives. The transfer freezes E's head (with its index) as epoch E+1's base.
+    - E+1 restores that base with the calls writer startup's private `restore_base` makes: `pin`, `fetch_with`, `restore_ha_head`, `release`. The restored database has E's lineage and the head's sequence, records 1-4 and 10 equal to E's, and no record 99.
+    - E+1 claims, builds a disposable fence and the meter on that database, and opens a fresh attempt runtime (`open_attempt_with`). Before any head it refuses data (`writer_archive_not_ready`), and it runs `archive_now`.
+    - That cycle publishes a new set at E's head sequence: epoch E+1, its own writer in the HA manifest, `index_sha256` none. No object that existed before the cycle changes except `authority.json`, and every new object is under the new set or E+1's `writer-attempts` prefix. Only then is data admitted.
+  - `disposable_publishes_only_ha_objects` (row 14):
+    - After the baseline and one write, the next snapshot's head CAS is not applied (`writer_rebase_required`). That leaves a newer Published set the authority never selected: first in the listing, and then also recorded as the runtime's `last_set`.
+    - A checkpoint after one more write still extends the authority's head set (C0+2), and adds no object under the orphan.
+    - Every `manifest.json` in the data store decodes as an HA manifest (`vlite.cloud-backup-ha-manifest/1`, this epoch, scope and writer) and not as a legacy `Manifest`. There are exactly two (the baseline and the orphan), and no `archive.json` anywhere. The head's index decodes as an HA index for the head's set, not the legacy archive schema.
+- **Red.** None of the three is failing-first evidence, and none can be.
+  - The legacy test must pass at the pre-S3 base, because it is captured there.
+    - At `68a4d5fc`, with only the `mod` line and the two new files (the scratch worktree `s3-gold-g`), two independent captures were identical (1541 lines each), and compare mode passes: `test result: ok. 1 passed`.
+    - The same file, byte for byte, passes at `d0e3be13`, at `ecc7f621` and at the merge `d9f3fbbd`. So the S3 slices, and the HA batches merged since (through batch 20), change nothing that this script observes.
+    - The first capture found a fixture error, not a product change: publication answered 500 because the configured admin directory did not exist on disk. The fixture now creates it.
+  - Rows 13 and 14 guard behaviour that slices (c) and (d) built: the snapshot route for an unknown position or a transferred epoch, `resolve_ha_baseline` on the authority head, and HA-only publication. They use S3 APIs (`WriterFence::disposable`, `install_meter`), so they cannot compile at the base, and at the head they passed on their first run. The `install_meter` test likewise guards slice (c)'s refusal. The mutants below show what each pins.
+- **Green.** At `d0e3be13`, the legacy test and rows 13 and 14: 3 passed, 0 failed. The `install_meter` test on top: 1 passed.
+- **Mutations** (`Mf` legacy, `Mr` rows 13 and 14).
+  - `Mf1`-`Mr4` ran on `d0e3be13` through `mutate-multi.ps1` in two lanes, selector `server::backup_policy::legacy_tests server::backup_policy::s3_tests server::writer_fence`: 103 tests run, 3 ignored. All 11 are killed. Within this selector, `Mf3`, `Mf5` and `Mf7` are caught only by the legacy golden, and `Mr4` only by row 13.
+  - `Mf8` and `Mf9` ran on the `ecc7f621` tree, which is `d0e3be13` plus the `install_meter` test.
+  - For the golden, the message names the first transcript line that differs, with the mutant's line on the left. Test names are shortened to their distinctive part.
+
+  | ID | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|
+  | Mf1 | A legacy fence (no admission) refuses data: `admit_mutation`'s `None => Ok(())` arm returns `Err(AuthorityError::Unavailable.into())` | 89 passed, 14 failed | `legacy_archive_and_admission_..`: line 552, `GET /ready -> 503 epoch 1` for `200`; 13 fence and wiring tests (e.g. `mutation_reads_authority_before_commit_and_before_ack`, `read_routes_do_not_read_authority_while_serving`) |
+  | Mf2 | `ready()` needs a confirmed baseline from every fence (`is_some_and` for `is_none_or`) | 95 passed, 8 failed | `legacy_archive_and_admission_..`: line 556, `PUT /v1/admin/cloud-backup -> 502 epoch 1` for `200`; 7 fence and wiring tests |
+  | Mf3 | A legacy fence always needs a snapshot (`needs_snapshot`'s `.unwrap_or(true)`) | 102 passed, 1 failed | `legacy_archive_and_admission_..` only: line 9, the first `archive_now` publishes a set instead of `error 409 pitr_baseline_missing` |
+  | Mf4 | A legacy writer's `initial_base` never skips (`if handle.writer_fence.is_disposable() && ..`) | 100 passed, 3 failed | `legacy_archive_and_admission_..`: line 23, `initial_base again` reads `owner.json` and publishes; `disposable_initial_base_never_skips_..` and `disposable_first_head_barriers_pause_exactly_..` |
+  | Mf5 | The policy serializes an absent budget (`#[serde(default)]` without `skip_serializing_if`) | 102 passed, 1 failed | `legacy_archive_and_admission_..` only: line 7, the configure response holds `"disposable_writer":null` |
+  | Mf6 | Every publication cuts the ledger (`let cut = if true {`) | 98 passed, 5 failed | `legacy_archive_and_admission_..`: line 14, the first publication fails before its set record; 4 S3 tests, among them `a_legacy_collection_keeps_its_report_status_and_audit_bytes` |
+  | Mf7 | A legacy publication silently reads the authority and ignores it (`let _ = self.read_authority();` first in `Sets::publish`) | 102 passed, 1 failed | `legacy_archive_and_admission_..` only: line 14, an extra `io meta get vlite/prod/authority.json` |
+  | Mr1 | No snapshot route in `archive_cycle`: neither an unknown position nor a transferred epoch takes a snapshot (`if observed.is_some() && false {`) | 93 passed, 10 failed | `disposable_successor_..`: the successor's `archive_now` answers `pitr_baseline_missing`; 9 more S3 tests |
+  | Mr2 | `archive_once` never takes the HA path (`authority().filter(\|_\| false)`) | 93 passed, 10 failed | `disposable_successor_..` and `disposable_publishes_only_..`: the checkpoint answers `cloud_set_corrupt` (`unsupported manifest schema`); `legacy_archive_and_admission_..`: line 572; 7 more S3 tests |
+  | Mr3 | Dual publication: an HA checkpoint also writes the set's legacy `archive.json` | 101 passed, 2 failed | `disposable_publishes_only_..`: `vlite/prod/sets/<set>/archive.json`; `legacy_archive_and_admission_..`: line 634, `io data put(create) vlite/prod/sets/<set1>/archive.json` |
+  | Mr4 | A snapshot's head carries its base's index (`index_sha256: observed.record.base..index_sha256`) | 102 passed, 1 failed | `disposable_successor_..` only: the successor's run answers `cloud_set_corrupt` (`an archived checkpoint object is missing`) |
+  | Mf8 | `install_meter` without its guard installs the meter before it begins the ledger (selector `server::writer_fence`, 70 tests run, 3 ignored) | 69 passed, 1 failed | `install_meter_refuses_every_other_fence_..` only: the legacy call left a meter behind, so the disabled fence's call answers left `"internal_error: invalid query: a commit meter is already installed"`, right `"internal_error: not a DD-009 disposable writer"` |
+  | Mf9 | `install_meter`'s guard removed, in the same order | 70 passed, 0 failed | Survives, and is equivalent: `begin_ledger` refuses a fence with no admission with the same `NOT_DISPOSABLE` before anything is installed. The guard is defence in depth. |
+
+  - Not run: an engine mutant that installs a meter on a legacy database through the startup wiring, which is S2's file. Inside S3's scope, `Mf8` is that failure.
+- **Validation**, at the merge `d9f3fbbd`: HA `d386fc1b` (batch 20) merged into the code commit `ecc7f621`, as the coordinator asked. The merge was clean; git auto-merged `writer_fence.rs`, where S2d's `before-local-flush` reach in `Meter::admit` lands.
+  - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass. Both `cargo check` builds (`--features server --lib` and `--features "server ha-fault-barriers" --lib`) finish with no warning.
+  - Full lib: 3272 passed, 0 failed, 10 ignored. That is 3258 at `ecc7f621` plus a net 14 tests that HA `d386fc1b` brings.
+  - Legacy selectors `server::writer_authority server::writer_fence server::backup_policy server::cloud_backup server::compaction`: 312 passed, 0 failed, 5 ignored (306 plus a net 6 from HA).
+  - `graph_surface_parity`: 7 passed, 0 failed. The three Python checks are unchanged (952 items; 69 method/actions across 58 paths; OK).
+  - The four tests of this slice pass at the merge. The golden is unchanged, so nothing that batches 19 and 20 bring (K3's reader closure, S2d's fault sites, control hooks, injection seam and `open_attempt` wiring) is visible to the legacy script.
+  - At `ecc7f621`, before the merge: fmt and clippy 1.100 pass, and both `cargo check` builds finish with no warning. Full lib 3258/0/10 (3254 at `9e33be5c`, plus this slice's four tests). Legacy selectors 306/0/5 (302 plus the four). Parity 7/0, and the Python checks unchanged.
+  - At `d0e3be13`, where the three tests and `Mf1`-`Mr4` ran: full lib 3257/0/10; legacy selectors 305/0/5; parity 7/0; the Python checks unchanged.
+
+## B2 ↔ C port (S6 slice B2; agreed with S2 for slice C)
+
+- **Status.** Agreed, 2026-12-02. The coordinator's ruling starts B2 now against this port, so B2 does not wait for S2's queue. B2 implements it test-first against a fake port; the real port plugs in when C lands, and production wiring follows C. No production gate changes. The proposal (4aa22cb7) changed as follows:
+  - **Coordinator rulings on the proposal.** (a) The interim port-less disposable runtime is accepted, with conditions (item 6). (b) The zero-delete spies are accepted, with one exact allowed replacement (item 5).
+  - **S2's review.** S2 accepted, with amendments A1-A3 and conditions C1-C2, all taken. The coordinator accepted A1 and A2, and made both of the permit's space checks strict (item 3).
+    - A1: the permit binds the pre-claim attempt (nonce and E), not `AttemptIdentity`. The restore precedes the claim, and only the claim carries the writer (24(a)).
+    - A2: the check before the replay tests the plan's remaining peak.
+    - A3: the permit also refuses a reservation with no inode.
+    - C1: the permit shares the legacy download and replay code.
+    - C2: the runbook gives both meanings of `writer_image_space_insufficient`.
+  - **B2's own amendment.** The spool's reservation follows the ledger cut (item 1), so neither refusal strands the other.
+- **Source.**
+  - Decision 24(d), (e) and (j), and the decision 24 addendum's B2 scope: the retained attempt-owned snapshot spool, the upload and work-registry hooks, and the metadata-only plan and fetch permits.
+  - `dd009-s6-wiring.md`: section 3 (the snapshot staging, `fetch_with`/replay and HA upload rows), section 4.1 steps 4-6, and the slice B and C rows of section 6.
+- **Where.**
+  - A new file `src/server/cloud_backup/work.rs`, module `cloud_backup::work`, with `pub(in crate::server)` items. S3 owns it.
+  - C implements the trait in its own files and mints `RestorePermit`.
+  - It reuses S6 slice A's `image_quarantine::{Evidence, Unknown, Reservation}`, S2c's `cloud_backup::archive::RestorePlan` and S3's `writer_fence::attempt::{AttemptIdentity, AttemptNonce}`. Every other type below is new.
+
+### The port
+
+```rust
+/// One attempt's work: C's capacity ledger on the attempt's private volume
+/// and its durable work journal. Implemented by C, called by B2. Every
+/// method blocks for a bounded time and fails closed.
+pub(in crate::server) trait AttemptWork: Send + Sync {
+    /// The attempt this port accounts for.
+    fn attempt(&self) -> &AttemptIdentity;
+    /// Local work, before the spool file exists: register it and reserve
+    /// its peak on the attempt's volume.
+    fn reserve_spool(&self, spool: &Spool) -> Evidence<Reservation>;
+    /// After the copy: charge the spool, or keep its reservation charged.
+    fn settle_spool(&self, spool: &Spool, reservation: &Reservation, outcome: SpoolOutcome)
+        -> Evidence<()>;
+    /// Shared work, before the first store write of one HA baseline or checkpoint.
+    fn register_uploads(&self, batch: &UploadBatch) -> Evidence<UploadTicket>;
+    /// After that step ends, whatever its outcome.
+    fn settle_uploads(&self, ticket: &UploadTicket, settled: &Settlement) -> Evidence<()>;
+}
+
+pub(in crate::server) struct Spool {
+    /// `snapshot-{32 lowercase hex}.vlite`: 16 fresh random bytes, the work id.
+    pub name: String,
+    /// `{backup-state}/staging/{name}`, the attempt's own runtime directory.
+    pub path: PathBuf,
+    /// The database length read under the write lock: exactly the bytes copied.
+    pub source_bytes: u64,
+}
+
+pub(in crate::server) enum SpoolOutcome {
+    /// Created, copied and synced, `bytes` long.
+    Materialized { bytes: u64 },
+    /// Not created, not completed, or of unknown outcome.
+    Unsettled { reason: &'static str },
+}
+
+pub(in crate::server) struct UploadBatch {
+    pub set_id: String,
+    pub kind: UploadKind,
+    /// Every data-store object the step can create.
+    pub objects: Vec<UploadEntry>,
+}
+pub(in crate::server) enum UploadKind { Baseline, Checkpoint }
+pub(in crate::server) struct UploadEntry {
+    pub name: String, // the full object key
+    pub role: &'static str,
+    pub sha256: String,
+    pub bytes: u64, // exact, so also the byte ceiling
+}
+pub(in crate::server) struct UploadTicket(pub String);
+pub(in crate::server) struct Settlement {
+    /// Objects whose exact bytes were read back.
+    pub confirmed: Vec<String>,
+    pub head: HeadOutcome,
+}
+pub(in crate::server) enum HeadOutcome { Advanced(HeadRef), NotAdvanced, Unknown }
+
+/// C's committed restore reservation for one attempt's exact base. Minted
+/// before the claim, so it binds the pre-claim attempt: its nonce and E.
+pub(in crate::server) struct RestorePermit { /* private: attempt, epoch, base, plan, reservation, destination */ }
+impl RestorePermit {
+    /// Refuses `Unknown::Invalid` for an all-zero nonce, E = 0, a base that
+    /// does not precede E, an empty reservation id, sample revision 0 or no
+    /// inode; and `Unknown::Capacity` for a peak below `plan.needed()`.
+    pub(in crate::server) fn new(attempt: AttemptNonce, epoch: u64, base: HeadRef,
+        plan: RestorePlan, reservation: Reservation, destination: PathBuf) -> Evidence<Self>;
+}
+impl Sets {
+    /// The only disposable download and replay entrypoint. Consumes the permit.
+    pub(in crate::server) fn restore_permitted(&self, permit: RestorePermit, pin_id: &str)
+        -> Result<(Fetched, Option<Replayed>), ApiError>;
+    /// This `Sets` publishes for the port's attempt: HA baselines and
+    /// checkpoints register their uploads.
+    pub(in crate::server) fn with_attempt_work(self, work: Arc<dyn AttemptWork>) -> Self;
+}
+impl Runtime {
+    /// C installs the port on a disposable writer's runtime before it is shared.
+    pub(super) fn with_attempt_work(self, work: Arc<dyn AttemptWork>) -> Self;
+}
+```
+
+### Semantics (decision 24(d), (e) and (j))
+
+1. **The retained snapshot spool (local work).** It applies to every disposable writer snapshot: the first head, an unknown position and a transferred epoch. Checkpoints spool nothing (their segment is in memory).
+   - Under the database write lock, B2 reads the database length L and cuts the ledger. A successful cut changes nothing: `Admission::cut_snapshot` marks the position unknown only when it refuses. Then B2 draws a fresh name and calls `reserve_spool`, after the cut, before the file exists and before any byte is copied. So a refused cut leaves no reservation, and a refused reservation leaves no state.
+   - C registers the spool as this attempt's work and reserves its peak by sample CAS on the volume ledger, durably, before it returns. C rounds L up to the volume's allocation and adds one inode. Decision 24(d)'s checked arithmetic applies, with equality admitted.
+     - B2 calls it under the database write lock, so C's cross-process lock wait is bounded and refuses `Changed` (503).
+     - C refuses a spool path outside this attempt's `backup-state/staging` with `Unknown::Invalid`.
+   - B2 then refuses a reservation that does not bind: an empty id, sample revision 0, fewer than L bytes or no inode. Nothing is created.
+   - Then `create_new` (owner-only), the copy and the sync, and `settle_spool(Materialized { bytes })`. C charges the allocated bytes to U and may release the unmaterialized rest of that reservation, never more. That is the only release.
+   - A failure after the reservation (a name that exists, a copy or sync error) calls `settle_spool(Unsettled)`. The whole reservation stays charged, and whatever exists stays.
+   - An unwind runs no settle. An unsettled reservation stays charged by C's default.
+   - The spool is retained, and charged, for the attempt's whole life, on success, error and unwind. Nothing unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
+   - The legacy snapshot keeps its `NamedTempFile` byte for byte.
+2. **Uploads (shared work).**
+   - `register_uploads` runs before the first store write of one step, with every data-store object the step can create: its exact name, role, SHA-256 and bytes (the byte ceiling).
+     - An HA baseline (`Sets::publish_ha`): its database and bundle objects and its manifest.
+     - An HA checkpoint (`append_checkpoint_ha`): its segment, bundle and index objects.
+     - Coordination-store records (the set record) and the authority head are protocol metadata, not uploads, and are not registered.
+   - `settle_uploads` runs after the step ends, whatever its outcome: the objects read back exactly (`confirmed`), and the head outcome.
+     - `Advanced` means the head CAS returned this head.
+     - `Unknown` means only an unresolved head CAS.
+     - `NotAdvanced` covers everything else, including a lost CAS and a set record that was never confirmed (no CAS was tried).
+   - A registered object that is not confirmed is possibly-late debt, as is every object of a ticket that is never settled (an unwind). An old writer's late bytes never settle anything.
+   - Registration belongs to the `Sets` that the runtime connects for its attempt. A `Sets` without a port (legacy, readers, recovery, tests) registers nothing and is unchanged.
+3. **The plan and fetch permits (restore).**
+   - C's startup order (24(e), with G6):
+     1. one observation;
+     2. `Sets::restore_plan(&base)`, which reads metadata only (no pin, no payload);
+     3. the nonce and the paths;
+     4. the injection registration;
+     5. the announcement and its continue gate;
+     6. the plan's reservation on the ledger;
+     7. `Attempt::allocate`;
+     8. the empty `download/`;
+     9. `RestorePermit::new`;
+     10. `restore_permitted`.
+   - C checks the restore envelope before it reserves: a peak of at least `plan.needed()`, and sizes within the capacity file's `restore_envelope`. So the permit's own capacity check is a backstop.
+   - `RestorePermit::new` binds the pre-claim attempt (A1): its nonce and E, never `AttemptIdentity`, which needs the claim's writer. After the claim, C builds the `AttemptWork` port on the same ledger handle, and its `attempt().attempt` equals the permit's nonce. It refuses:
+     - `Unknown::Invalid` for an all-zero nonce, E = 0, a base whose epoch is not below E, an empty reservation id, sample revision 0, or no inode (A3);
+     - `Unknown::Capacity` for a reservation peak below `plan.needed()` (equality admitted).
+   - Before creating anything, `restore_permitted` checks:
+     - the destination is an existing, real, empty directory;
+     - the plan, re-derived from the base's metadata, equals the permit's exactly. The record must also name the base's manifest, and its database and bundle must have the plan's sizes;
+     - the free space there is measurable and covers `plan.needed()`.
+   - Then it downloads and replays to the exact head. Only a head with checkpoints replays. Before the replay extends the file, the free space must again be measurable and cover the plan's remaining peak (A2): `plan.needed()` less the bytes already allocated under the destination, saturating.
+     - The legacy replay formula, `restore_space_needed(D + S, 0)` = 2(D + S) + M, would refuse a permit admitted at exact equality whenever the database is larger than the bundle: after the download the free space is 2(D + S) + B + M − D.
+     - The replay is in place, so the plan already covers it.
+   - Both checks are strict (the coordinator's condition). Neither reuses `check_restore_space`, which admits unmeasurable free space (the legacy skip). Unmeasurable or short space refuses 507 `writer_image_space_insufficient` before the effect.
+   - It shares the legacy code (C1): the one download body of `fetch_with`, and the one `replay_checkpoints`, `apply_segments` and `seal`. The space check is their only parameter. So S2d's seams stay as they are and apply to it:
+     - the download writer's inject seam, keyed by the download path (the permit's destination is the attempt's registered download);
+     - `during-restore-replay`, once per checkpoint;
+     - F5's local and engine write reports, when they land.
+   - It never deletes, renames or truncates. On failure the bytes stay, for C to keep charged.
+   - It consumes the permit, so reusing one does not compile.
+   - The legacy `fetch`, `fetch_with` and `restore_ha_head` are unchanged.
+4. **Errors**, using S6 slice A's `Unknown`.
+   - **Before an effect**, every error refuses the effect, and nothing starts.
+     - `Capacity` answers 507 `writer_image_space_insufficient`, S2's startup code (`dd009-s2-interface.md` sections 8 and 10). A running writer can now answer it as well. B2 adds its `docs/HA-ACA.md` row, which gives both meanings (C2): S2's startup refusal (before the intent, or quarantined at stage `intent`) and the running writer's. C adds no separate row.
+     - Every other variant answers 503 `writer_attempt_work_unavailable`, a new code whose `docs/HA-ACA.md` row lands with B2. These are:
+       - `Changed`, after C's bounded retry;
+       - `Persistence`, for an ambiguous commit;
+       - `Missing`, `Unreadable` and `Invalid`, where exclusivity or durability is unproven.
+     - An ambiguous reservation or registration stays charged or open in C (24(e)). B2 never asks for a refund.
+     - A port whose `attempt()` differs from the fence's attempt refuses with the same 503.
+   - **After an effect**, a failed settle never changes the step's outcome, because the head may already have moved. B2 logs it (`writer_attempt_work_unsettled`), and the item stays charged or open, which is the safe default.
+   - **Permit refusals:**
+     - a missing, symlinked or non-empty destination: 500 `internal_error`;
+     - a plan that differs: 502 `cloud_set_corrupt`;
+     - unmeasurable or short free space: 507 `writer_image_space_insufficient`;
+     - everything else, as `fetch_with` answers.
+5. **Zero-delete (24(j)), verified by IO spies at the real entrypoints** (`run_now`, the archive cycle's checkpoint and `restore_permitted`).
+   - **The coordinator's rule (ruling (b)).** The only replacement allowed is the runtime's atomic write of exactly `{backup-state}/state.json`: a create-new temp in the same directory, then a rename over it. Any other rename, truncation or unlink refuses, including one of that temp. `state.json` is S3's current-attempt metadata, as `image.json` is S2's.
+   - **An attempt runtime's state writes.** An attempt runtime (`Runtime::open_attempt`) writes its state without `NamedTempFile`, whose drop unlinks the temp after a failed write. It creates `.state.json.{32 hex}.tmp` (create-new, owner-only), writes and syncs it, renames it over `state.json`, and syncs the directory. A failure leaves the temp in place. A legacy runtime keeps `NamedTempFile`.
+   - **An event spy, where the kernel reports events** (Linux inotify, on the attempt's `backup-state`, its `staging` and the restore destination). It refuses:
+     - any unlink;
+     - any rename other than a step-created temp onto `state.json` in `backup-state`;
+     - any change to a file that existed before the step.
+     Inotify cannot tell a truncation from a write on a file the step created, so the tree spy pins those files' final bytes.
+   - **A tree spy, on every platform.** It records each entry's path, length, SHA-256 and identity before and after: the Unix device and inode, or the Windows volume serial and file index. Every earlier entry except `state.json` must keep its identity and bytes, and each spool must hold exactly the database's bytes. A file created and removed within the step is invisible to it, which is why the event spy runs where it can.
+   - **Recording stores.** No Delete, and every data-store Put is a `Create` of a new name.
+6. **Until C** (the coordinator's ruling (a)).
+   - A disposable runtime with no port keeps its spools, retained but not charged, and registers no uploads. So S2's disposable tests and the binary keep working.
+   - **Its disk exposure:** one retained spool, as large as the database, for every disposable snapshot (each scheduled or manual run, including the first baseline). Only two things bound it:
+     - S2a's startup free-space check;
+     - the fail-closed storage-full refusal. A copy that fills the volume fails the snapshot, and the partial spool stays.
+   - **The port-mandatory flip** lands in the same batch as C's CR-S3-7 wiring, with a test that pins it. A port-less disposable snapshot then refuses 503 `writer_attempt_work_unavailable` before any effect: no spool file, no reservation and no Put.
+   - The interim never reaches a release: the coordinator holds any HA fast-forward that would separate the flip from C.
+7. **B2's tests and mutants** (planned).
+   - Tests:
+     - the spool, retained and charged on success, error and unwind;
+     - a refused or unbound reservation, which creates nothing;
+     - registration before every data Put, exactly the objects written;
+     - settlement and head outcomes;
+     - permit refusals before any file, and permit consumption;
+     - the permit's refusals of a zero nonce, E = 0, a base not below E, an unbound reservation, no inode and a short peak;
+     - both permit space checks at exact equality (including a database larger than the bundle at the replay check), one byte short, and unmeasurable;
+     - the IO spies;
+     - the (f) legacy golden, unchanged;
+     - with C, the port-mandatory flip.
+   - Mutants:
+     - the spool retained only on success (the slice B row's "TempDir retained only on success");
+     - the reservation after the copy;
+     - an error settling the spool as `Materialized`, which lets C release its reservation;
+     - the segment or the index missing from the registry (the slice B row's mutant);
+     - registration after the first Put;
+     - the permit's plan check, emptiness check or fail-closed space check skipped;
+     - unmeasurable free space admitted (`None`) at either permit check;
+     - the legacy replay formula used at the replay check;
+     - the permit accepting no inode or a zero nonce;
+     - a failed settle failing a published step.
+
 ## Change requests
 
 Raised by this slice series for files outside its write scope. Each names its owner, the exact change, and the S3 test that proves the S3 side.
@@ -1202,3 +1484,9 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Build a `disposable-v1` writer's archive runtime with `backup_policy::Runtime::open_attempt(dir, &attempt)` on this attempt's own `backup-state` directory (`dd009-s2-interface.md` section 4), never with `Runtime::open`. `attempt` is the same `AttemptIdentity` handed to `WriterFence::disposable`; the runtime takes its `before-backup-state-write` site from it. It refuses startup with `writer_archive_state_not_fresh` when the directory holds anything, and never clears it. A legacy start keeps `Runtime::open`. Available since part 1, `bfffc7e5`.
   2. Publish `claim.json` under the namespace the collector probes: `{prefix}{cloud_backup::WRITER_ATTEMPTS}v1/e-{E:020}/claim.json` in the coordination store, beside `writer_fence::first_head::first_head_name`. Build the name from that constant rather than a literal, so the probe and the publication cannot drift. HA `63197e0f` has no claim publication yet.
   - S3 side: `disposable_runtime_opens_only_a_fresh_attempt_directory`, `disposable_backup_state_write_pauses_before_the_state_file_is_replaced` and `managed_writer_history_refuses_a_missing_or_unmarked_record` (its `claim.json` case).
+- **CR-S3-7 (owner, S2 slice C: `writer_authority.rs`, `writer_authority/image*`, `src/server/admin.rs`, `src/bin/vlite-server.rs`). Wire the B2 ↔ C port** (see the port section above).
+  1. Implement `cloud_backup::work::AttemptWork` for one attempt on the private-volume ledger and the work journal: process-safe serialization, sample CAS, durable before returning. An ambiguous outcome stays charged or open, and unproven exclusivity is an error (24(e)).
+  2. Install it on every disposable writer's runtime with `Runtime::with_attempt_work`, right after `Runtime::open_attempt` (`admin.rs:444`), before the runtime is shared.
+  3. In `restore_base`'s disposable path, follow the order in the port section, item 3: reserve the plan's peak before `Attempt::allocate`, then mint `RestorePermit::new(nonce, E, base, plan, reservation, download/)` for the empty `download/`, and call `Sets::restore_permitted` instead of `fetch_with` and `restore_ha_head`. Keep the operation pin and its release around it, and map its 507 as today's startup refusal.
+  4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that.
+  - S3 side: B2's tests, listed in the port section, item 7.

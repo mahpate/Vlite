@@ -21,6 +21,11 @@ The coordinator issued decision 20 under the user's delegation, ruling on the ga
 - **(g) Zero budgets are valid** (section 7; gap G1). D-S8-2 approves an explicit zero, so the harness must accept it.
 - **(h) Profile from the authority marker** (section 3, "New-profile descriptor" row; gap G3). The profile comes from the authority marker (CR-S5-1). Setup runs `vlite-server authority init --writer-profile disposable-v1` (CR-S5-S2b), and evidence reads `writer_profile` from `authority show`. No `profile.json`.
 - **(i) Reuse an existing managed environment** (section 4 topology). Reuse whichever environment past pilots proved reachable from the driver. Create no environment, so no new `ME_` group appears. Run-owned resources are container apps, the ACR and a storage account (plus role assignments on them), all run-tagged and deleted by exact ID.
+- **Superseded (2026-12-02; decision 22 addendum in the design PRD; S7/S8 gap audit G12).** The following imported instructions are superseded and kept only as history:
+  - the precise live pauses, interruptions and interleavings in section 5's matrix rows S8-03 to S8-10;
+  - section 5's barrier-hook preamble;
+  - the barrier instructions in `dd009-s8-readiness.md`: the `ha-fault-barriers` image build, step 7's barrier control, and G5's in-replica supervisor or relay option.
+  Precise live pauses belong to S7 (decisions 20(b) and 23(f)). No barrier feature, relay or supervisor goes into a deployed image. The live rows keep only the platform faults in (b). (f)'s legacy-reader exception is superseded by Q7: after CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the reader backstop refuses a legacy-configured reader on a marked authority.
 
 How the harness implements these rulings, and what is still missing, is recorded in `dd009-s8-readiness.md`.
 
