@@ -1251,6 +1251,7 @@
     - C1: the permit shares the legacy download and replay code.
     - C2: the runbook gives both meanings of `writer_image_space_insufficient`.
   - **B2's own amendment.** The spool's reservation follows the ledger cut (item 1), so neither refusal strands the other.
+  - **The C1″ review (2026-12-02).** S3 checked C1″ (`1cd33b88`, the capacity ledger) against this port. The coordinator's rulings on that review amend items 1 to 4 where marked: a materialized spool's full release (item 1), the upload journal (item 2), the restore reservation's release (item 3), and the release, ledger and runbook errors (item 4). Decision 31 amends 24(j) for item 1.
 - **Source.**
   - Decision 24(d), (e) and (j), and the decision 24 addendum's B2 scope: the retained attempt-owned snapshot spool, the upload and work-registry hooks, and the metadata-only plan and fetch permits.
   - `dd009-s6-wiring.md`: section 3 (the snapshot staging, `fetch_with`/replay and HA upload rows), section 4.1 steps 4-6, and the slice B and C rows of section 6.
@@ -1349,10 +1350,20 @@ impl Runtime {
      - B2 calls it under the database write lock, so C's cross-process lock wait is bounded and refuses `Changed` (503).
      - C refuses a spool path outside this attempt's `backup-state/staging` with `Unknown::Invalid`.
    - B2 then refuses a reservation that does not bind: an empty id, sample revision 0, fewer than L bytes or no inode. Nothing is created.
-   - Then `create_new` (owner-only), the copy and the sync, and `settle_spool(Materialized { bytes })`. C charges the allocated bytes to U and may release the unmaterialized rest of that reservation, never more. That is the only release.
+   - Then `create_new` (owner-only), the copy and the sync, and `settle_spool(Materialized { bytes })`. C measures U by walking the volume, so the spool's allocated bytes are already charged there. C therefore releases the reservation's whole outstanding amount, and the C1″ ledger removes the record (C1″ review, ruling 1). That is the only release. `Unsettled` and an unwind release nothing.
    - A failure after the reservation (a name that exists, a copy or sync error) calls `settle_spool(Unsettled)`. The whole reservation stays charged, and whatever exists stays.
    - An unwind runs no settle. An unsettled reservation stays charged by C's default.
    - The spool is retained, and charged, for the attempt's whole life, on success, error and unwind. Nothing unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
+     - **Decision 31 amends 24(j).**
+       - (b) The S8 capacity-file generator budgets the retained spools: C ≥ U₀ + the restore envelope + (S+1)·L + H, with H ≥ 2 MiB and S declared per scenario.
+       - (c) S3 owns it, and it comes before delivery, after C2 and B2's production wiring. The live attempt reclaims its own superseded spools, under these conditions:
+         - only the live attempt, with its fence re-checked immediately before the unlink;
+         - only its own `Materialized` spool files, under its own `backup-state/staging`;
+         - only a spool whose set is Published with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also Published and confirmed. The latest confirmed spool is always kept;
+         - never an `Unsettled`, failed, unknown or unwound spool, an image root, an archive object, a ledger or journal entry, or another attempt's root. Dead attempts stay whole for S6;
+         - a durable reclamation entry (the set, the spool, its bytes, and the superseding set with its receipt) is written before the unlink. Any doubt means retain.
+       - The IO spies then allow exactly the journaled reclamations and nothing else, with a mutant for each condition. In steady state, U ≤ U₀ + L + the failed or unknown spools.
+       - Until 31(c) lands, zero deletes hold.
    - The legacy snapshot keeps its `NamedTempFile` byte for byte.
 2. **Uploads (shared work).**
    - `register_uploads` runs before the first store write of one step, with every data-store object the step can create: its exact name, role, SHA-256 and bytes (the byte ceiling).
@@ -1365,6 +1376,9 @@ impl Runtime {
      - `NotAdvanced` covers everything else, including a lost CAS and a set record that was never confirmed (no CAS was tried).
    - A registered object that is not confirmed is possibly-late debt, as is every object of a ticket that is never settled (an unwind). An old writer's late bytes never settle anything.
    - Registration belongs to the `Sets` that the runtime connects for its attempt. A `Sets` without a port (legacy, readers, recovery, tests) registers nothing and is unchanged.
+   - The work journal is C2's, and it is separate from the capacity ledger, which refuses zero-byte charges (C1″ review, ruling 2).
+     - C2 may compact only entries that are both confirmed and settled. Unconfirmed objects and unsettled tickets stay for the attempt's life.
+     - A journal at its read bound refuses new registrations (503 `writer_attempt_work_unavailable`). It never drops one.
 3. **The plan and fetch permits (restore).**
    - C's startup order (24(e), with G6):
      1. one observation;
@@ -1378,6 +1392,7 @@ impl Runtime {
      9. `RestorePermit::new`;
      10. `restore_permitted`.
    - C checks the restore envelope before it reserves: a peak of at least `plan.needed()`, and sizes within the capacity file's `restore_envelope`. So the permit's own capacity check is a backstop.
+   - After a successful restore, and before serving, C releases the whole restore reservation, whose bytes are then in U. On failure it stays charged (C1″ review, ruling 4).
    - `RestorePermit::new` binds the pre-claim attempt (A1): its nonce and E, never `AttemptIdentity`, which needs the claim's writer. After the claim, C builds the `AttemptWork` port on the same ledger handle, and its `attempt().attempt` equals the permit's nonce. It refuses:
      - `Unknown::Invalid` for an all-zero nonce, E = 0, a base whose epoch is not below E, an empty reservation id, sample revision 0, or no inode (A3);
      - `Unknown::Capacity` for a reservation peak below `plan.needed()` (equality admitted).
@@ -1405,7 +1420,10 @@ impl Runtime {
        - `Missing`, `Unreadable` and `Invalid`, where exclusivity or durability is unproven.
      - An ambiguous reservation or registration stays charged or open in C (24(e)). B2 never asks for a refund.
      - A port whose `attempt()` differs from the fence's attempt refuses with the same 503.
+     - A capacity ledger write over C1's bound refuses `Invalid("capacity ledger full")`: 503 (C1″ review, ruling 6).
+     - `Invalid("volume identity")`, `Invalid("capacity file mismatch")` and a full ledger or journal never clear on a retry. The operator restores the capacity file that admitted the outstanding charges, or replaces the volume or the replica. C2's runbook owns that path (ruling 7).
    - **After an effect**, a failed settle never changes the step's outcome, because the head may already have moved. B2 logs it (`writer_attempt_work_unsettled`), and the item stays charged or open, which is the safe default.
+     - C2 never retries a release in-process. `Persistence` on a release leaves the record charged, and `Missing` on a full-release path is an error, never success. Both reach B2 as a failed settle (C1″ review, ruling 5).
    - **Permit refusals:**
      - a missing, symlinked or non-empty destination: 500 `internal_error`;
      - a plan that differs: 502 `cloud_set_corrupt`;
@@ -1681,7 +1699,31 @@ impl Runtime {
     - The port-mandatory flip lands with its test (item 6).
     - S2's disposable tests then install a port. The fake is `cloud_backup::work::fake`.
   - Until C wires them, nothing outside the tests reaches `RestorePermit`, `Space::Permit` or `restore_permitted`. They carry `#[cfg_attr(not(test), allow(dead_code))]` until then.
-  - `restore_permitted` takes the existing replay seams (S2d's inject seam and `during-restore-replay`) and will take F5's write reports when they land (C1).
+  - `restore_permitted` takes S2d's seams through the shared bodies (C1): the inject seam, `during-restore-replay` and, since the merge below, F5's local and engine write reports.
+  - Decision 31(c), S3's own, after C2 and the B2 wiring: the live attempt reclaims its own superseded spools (port item 1). It is journaled before each unlink, and the IO spies change from zero deletes to exactly the journaled reclamations.
+- **Merge of HA `700a5a96`** (`ab4af157`, for batch 27, at the coordinator's request). B2 (`b0e15282`) and HA's S2d F5 (batch 25) both changed the restore bodies.
+  - There was one conflict, in `replay_checkpoints` (`cloud_backup/archive.rs`), and both sides are kept:
+    - B2's `space.before_replay(..)`, where `Space::Legacy` is the previous `check_restore_space` call;
+    - F5's `note_engine_write` on the follower's open.
+  - The rest auto-merged in place:
+    - F5's `create`, `LocalWrites`, `into_inner` and `sync_all` reports now sit in `fetch_in`, which the legacy fetch and `restore_permitted` share;
+    - its extend (`apply_segments`) and close (`seal`) reports are unchanged;
+    - `docs/HA-ACA.md` keeps one row per code.
+
+    So every local download and replay write of a permitted restore still feeds `image::LocalFull`.
+  - **Validation at `ab4af157`** (Windows, stable 1.99.1; clippy 1.100):
+    - `cargo fmt --check` passes, and so does clippy with `-D warnings`. Both `cargo check` builds finish with no warning.
+    - **Full lib (`server`):** 3361 passed, 0 failed, 10 ignored. The first run had 3359 passed and 2 failed: two `server::gateway_mode` tests answered 504 instead of 200 or 503 while the host was loaded (`dashboard_users_keep_their_role_and_never_reach_admin_routes`, `stale_missing_or_invalid_reader_epoch_falls_back_to_writer`). Both passed 3 of 3 alone on the same binary, and then in the rerun. Neither B2 nor the merge touches gateway code.
+    - Within it: B2 17 of 17, and (f)'s golden passes.
+    - **Full lib (`server ha-fault-barriers`):** 3398 passed, 0 failed, 10 ignored.
+    - **The coordinator's selector** (`--features "server ha-fault-barriers" --lib -- server::writer_authority::disposable server::cloud_backup`), with S2's F5 tests: 131 passed, 0 failed, 1 ignored.
+    - **Legacy selectors:** 334 passed, 0 failed, 5 ignored.
+    - `graph_surface_parity`: 7 passed, 0 failed.
+    - `python tests/api_reference.py`: 952 items, unchanged. `python tests/admin_route_coverage.py`: 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py`: OK.
+    - `node tests/admin_tools.test.cjs`: passes.
+    - **Linux** (WSL, Ubuntu 24.04, stable 1.99.1, a `git archive` of `ab4af157`), selector `server::writer_authority::disposable server::cloud_backup server::backup_policy::b2_tests server::backup_policy::legacy_tests`:
+      - with `server ha-fault-barriers`: 152 passed, 0 failed, 1 ignored. These include the three `flow::gate` tests (`an_attempt_occupied_at_the_continue_gate_is_refused_and_kept`, `a_download_write_injection_armed_at_the_continue_gate_is_consumed` and `a_replay_write_injection_armed_at_the_continue_gate_is_consumed`), S2's C1 tests (`only_a_typed_local_full_write_is_space_insufficient`, `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient`, `storage_full_on_a_download_or_replay_write_quarantines_at_intent` and `the_replay_barrier_is_reached_once_per_archived_checkpoint`), B2's 17 tests and (f)'s golden;
+      - with `server`: 150 passed, 0 failed, 1 ignored, again with B2's 17 tests and the golden.
 
 
 ## Change requests
