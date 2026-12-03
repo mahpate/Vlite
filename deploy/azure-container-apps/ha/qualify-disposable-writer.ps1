@@ -79,7 +79,7 @@ Apps and the driver job (slice D3, Invoke-VLiteS8ProvisionApps) follow once ever
 is Confirmed. Each body is the admitted redacted body plus the run tags and the run ACR pulled
 with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
 (s8-secrets.ps1) from this process's keygen material, so app creation never resumes in another
-process. The reader app refuses until K1b and K2b (decision 26).
+process. The reader app is refused: readers on seeded tenants are absent in this delivery (decision 32).
 Cleanup preconditions are trusted controller observations bound to planSha256
 and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
@@ -1115,7 +1115,7 @@ function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Trans
     return $baseline
 }
 
-# Slice E3: the apps and the driver job, in creation order (the reader waits for K1b and K2b).
+# Slice E3: the apps and the driver job, in creation order (the reader is absent, decision 32).
 $script:VLiteS8AppOrder = @('w0', 'w1', 'gw', 'drv')
 
 function Invoke-VLiteS8PhaseTwo {
@@ -1292,7 +1292,7 @@ function Get-VLiteS8AppHashedBody($Plan, $Entry) {
     # bindings, the run tags and the run ACR pulled with the role's own identity.
     if ($Entry.type -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw 'not an app or the driver job' }
     $role = $Entry.role
-    if ($role -ceq 'rd') { throw 'the reader app waits for K1b and K2b (decision 26): strict enrollment v2 from generate_dd009' }
+    if ($role -ceq 'rd') { throw 'the reader app is absent by decision 32: readers on seeded tenants stay refused and uncreated (boundary CR-HA-R1)' }
     $hashed = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Plan.bodies[$role])
     $tags = @{}
     if ($hashed.Contains('tags')) { $tags = $hashed.tags }
@@ -1456,7 +1456,7 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
     }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($role in $Roles) {
-        if ($role -ceq 'rd') { throw 'the reader app waits for K1b and K2b (decision 26)' }
+        if ($role -ceq 'rd') { throw 'the reader app is absent by decision 32: readers on seeded tenants stay refused and uncreated (boundary CR-HA-R1)' }
         if ($role -cnotin @('w0', 'w1', 'gw', 'drv') -or -not $seen.Add($role)) { throw 'app roles are w0, w1, gw and drv, each at most once' }
     }
     foreach ($intent in $Ledger) {

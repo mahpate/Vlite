@@ -253,7 +253,7 @@ function Invoke-VLiteS8GatewayKeygen {
 }
 
 function Get-VLiteS8SecretValues($Plan, [string]$Role, $Material, [string]$ClientId) {
-    if ($Role -ceq 'rd') { throw 'the reader app waits for K1b and K2b (decision 26): its reader-config is generate_dd009 output' }
+    if ($Role -ceq 'rd') { throw 'the reader app is absent by decision 32: no reader secrets are projected (boundary CR-HA-R1)' }
     if (-not $script:VLiteS8SecretNames.ContainsKey($Role)) { throw "no secret set for $Role" }
     if ($null -eq $Material -or $Material.runId -cne $Plan.runId) { throw "secret values need this run's in-memory keygen material" }
     if ($ClientId -cnotmatch $script:VLiteS8GuidPattern) { throw "$Role targets need its identity's client ID" }
