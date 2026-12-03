@@ -2960,6 +2960,8 @@ pub(in crate::server) use transfer::TransferLanded;
 #[cfg(test)]
 pub(in crate::server) mod landed_fixture;
 
+pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
+
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
 /// over the private seed types (S2 owns its parsing and policy admission).
 /// The seed is always unencrypted and initialized from the empty manifest.
@@ -3011,6 +3013,33 @@ impl SeedPublication {
             config: &self.config,
         })?;
         serde_json::to_value(receipt).map_err(internal)
+    }
+
+    pub(super) fn publish_approved(
+        &self,
+        authority: &AuthorityStore,
+        sets: &super::cloud_backup::Sets,
+        guards: &Guards,
+        policy: &super::cloud_backup::PolicyCapture,
+        approval: &AbsentSeedApproval,
+        target_bytes: &[u8],
+    ) -> Result<serde_json::Value, ApiError> {
+        seed::no_readers_authorization::approved_publish(
+            &seed::bootstrap::Publish {
+                authority,
+                sets,
+                guards,
+                policy,
+                installation: &self.installation,
+                scope: &self.scope,
+                staging: &self.staging,
+                seed_id: &self.seed_id,
+                config: &self.config,
+            },
+            approval,
+            target_bytes,
+        )
+        .map_err(seed::no_readers_authorization::api)
     }
 }
 
