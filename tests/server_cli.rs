@@ -2569,8 +2569,15 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
     };
     let usage = error(&["authority"]);
     let usage = usage.split("; usage: ").nth(1).expect("usage").to_owned();
+    // DD-009 S7 bootstrap: `prepare-transfer` exists only in fault-barrier
+    // builds (a_release_build_refuses_authority_prepare_transfer_...).
+    let barriers = cfg!(feature = "ha-fault-barriers");
     assert!(
-        usage.starts_with("vlite-server authority init|show|seed-publish "),
+        usage.starts_with(if barriers {
+            "vlite-server authority init|show|seed-publish|prepare-transfer "
+        } else {
+            "vlite-server authority init|show|seed-publish "
+        }),
         "{usage}"
     );
     assert!(
@@ -2578,22 +2585,31 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
         "{usage}"
     );
     let listed = flags(&usage);
+    let mut expected = vec![
+        "--archive-policy-file",
+        "--dimensions",
+        "--installation-id",
+        "--lineage",
+        "--scope-id",
+        "--seed-id",
+        "--shared-key-file",
+        "--staging-dir",
+        "--target-file",
+        "--writer-profile",
+    ];
+    if barriers {
+        expected.extend(["--expected-epoch", "--expected-etag", "--expected-revision"]);
+        expected.sort_unstable();
+    }
     assert_eq!(
         listed.iter().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "--archive-policy-file",
-            "--dimensions",
-            "--installation-id",
-            "--lineage",
-            "--scope-id",
-            "--seed-id",
-            "--shared-key-file",
-            "--staging-dir",
-            "--target-file",
-            "--writer-profile",
-        ]
+        expected
     );
-    let verbs = ["init", "show", "seed-publish"];
+    let verbs: &[&str] = if barriers {
+        &["init", "show", "seed-publish", "prepare-transfer"]
+    } else {
+        &["init", "show", "seed-publish"]
+    };
     // The flags of every `[<verb> only ...]` bracket of that verb.
     let only = |verb: &str| {
         usage
@@ -2603,7 +2619,7 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let marked: std::collections::BTreeSet<_> = verbs.iter().flat_map(|verb| only(verb)).collect();
-    for verb in verbs {
+    for &verb in verbs {
         let own = only(verb);
         for flag in &listed {
             let accepted = !marked.contains(flag) || own.contains(flag);
@@ -2700,4 +2716,424 @@ fn authority_seed_publish_refuses_before_any_effect_and_exits_without_serving() 
         0,
         "nothing was seeded"
     );
+}
+
+/// DD-009 S7 bootstrap: `authority prepare-transfer` exists only in test and
+/// fault-barrier builds. A release build refuses it as an unknown verb
+/// before it reads any argument or target, and neither the `authority` usage
+/// nor `--help` names it.
+#[cfg(not(feature = "ha-fault-barriers"))]
+#[test]
+fn a_release_build_refuses_authority_prepare_transfer_as_an_unknown_verb() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+        .args([
+            "authority",
+            "prepare-transfer",
+            "--target-file",
+            "missing-target.json",
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            "0123456789abcdef0123456789abcdef",
+            "--expected-etag",
+            "\"0x1\"",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let line: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    let error = line["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(
+            "invalid_arguments: the verb must be init, show or seed-publish; usage: vlite-server authority init|show|seed-publish "
+        ),
+        "{error}"
+    );
+    for absent in ["prepare-transfer", "--expected-"] {
+        assert!(!error.contains(absent), "{error}");
+    }
+    let help = Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help.contains("vlite-server authority init|show|seed-publish "),
+        "{help}"
+    );
+    assert!(!help.contains("prepare-transfer"), "{help}");
+}
+
+/// DD-009 S7 bootstrap (fault-barrier builds): `authority prepare-transfer`
+/// through the binary, against a fake Blob endpoint.
+#[cfg(feature = "ha-fault-barriers")]
+mod prepare_transfer {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const REVISION: &str = "0123456789abcdef0123456789abcdef";
+    const ETAG: &str = "\"0x8D0000000000001\"";
+    const RECORD: &str = "/devstoreaccount1/vlite-meta/boot/authority.json";
+
+    /// How [`FakeBlob`] treats the first PUT.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OnPut {
+        /// A conditional write: applied when its `If-Match` is the current
+        /// ETag, else 412.
+        Apply,
+        /// Read whole, then its connection is closed unanswered, as is every
+        /// request after it: the answer and every readback are lost.
+        Lose,
+    }
+
+    struct State {
+        body: Vec<u8>,
+        etag: String,
+        lost: bool,
+        log: Vec<String>,
+    }
+
+    /// A Blob endpoint holding one valid E=1 disposable-v1 authority record,
+    /// served one request per connection. It logs each request's method and
+    /// path.
+    struct FakeBlob {
+        address: SocketAddr,
+        state: Arc<Mutex<State>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeBlob {
+        fn start(on_put: OnPut) -> Self {
+            let record = json!({"schema":"vlite.writer-authority/1",
+                "installation_id":"installation","scope_id":"scope",
+                "lineage":"0123456789abcdef","writer_id":null,"epoch":1,
+                "revision":REVISION,"phase":"recovering","base":null,"head":null,
+                "claimed_unix_ms":null,"writer_profile":"disposable-v1"});
+            let state = Arc::new(Mutex::new(State {
+                body: serde_json::to_vec(&record).unwrap(),
+                etag: ETAG.into(),
+                lost: false,
+                log: Vec::new(),
+            }));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let (state, stop) = (state.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((stream, _)) => serve(stream, &state, on_put),
+                            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                        }
+                    }
+                })
+            };
+            Self {
+                address,
+                state,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.state.lock().unwrap().log.clone()
+        }
+
+        /// The current record and its ETag.
+        fn record(&self) -> (Value, String) {
+            let state = self.state.lock().unwrap();
+            (
+                serde_json::from_slice(&state.body).unwrap(),
+                state.etag.clone(),
+            )
+        }
+    }
+
+    impl Drop for FakeBlob {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn serve(stream: std::net::TcpStream, state: &Mutex<State>, on_put: OnPut) {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        if reader.read_line(&mut head).is_err() {
+            return;
+        }
+        let mut parts = head.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let path = parts.next().unwrap_or("").to_owned();
+        let mut headers = std::collections::BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.is_empty() {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let length = headers
+            .get("content-length")
+            .and_then(|length| length.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let mut state = state.lock().unwrap();
+        state.log.push(format!("{method} {path}"));
+        if state.lost || path != RECORD {
+            return;
+        }
+        let response = match method.as_str() {
+            "GET" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                state.body.len(),
+                state.etag
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(state.body.iter().copied())
+            .collect::<Vec<_>>(),
+            "PUT" if on_put == OnPut::Lose => {
+                state.lost = true;
+                return;
+            }
+            "PUT" if headers.get("if-match") == Some(&state.etag) => {
+                state.body = body;
+                state.etag = "\"0x8D0000000000002\"".into();
+                format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nETag: {}\r\nConnection: close\r\n\r\n",
+                    state.etag
+                )
+                .into_bytes()
+            }
+            "PUT" => b"HTTP/1.1 412 Precondition Failed\r\nx-ms-error-code: ConditionNotMet\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            _ => return,
+        };
+        drop(state);
+        let mut stream = reader.into_inner();
+        let _ = stream.write_all(&response);
+        let _ = stream.flush();
+    }
+
+    /// A target file for `fake` and the emulator key file, in `directory`.
+    fn target(directory: &Path, fake: &FakeBlob) -> (String, String) {
+        let target = directory.join("target.json");
+        std::fs::write(
+            &target,
+            json!({"account":"devstoreaccount1","container":"vlite-data",
+                "coordination_container":"vlite-meta","prefix":"boot/",
+                "endpoint":format!("http://{}/devstoreaccount1", fake.address),
+                "auth":"emulator_shared_key"})
+            .to_string(),
+        )
+        .unwrap();
+        let key = directory.join("emulator.key");
+        // The published Azurite development key, not a credential.
+        std::fs::write(
+            &key,
+            "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+        )
+        .unwrap();
+        (
+            target.to_str().unwrap().to_owned(),
+            key.to_str().unwrap().to_owned(),
+        )
+    }
+
+    /// Runs `authority prepare-transfer` with `args`, without any of the
+    /// environment variables the server reads.
+    fn run(args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_vlite-server"))
+            .args(["authority", "prepare-transfer"])
+            .args(args)
+            .env_remove("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE")
+            .env_remove("VLITE_ADMIN_DIR")
+            .env_remove("VLITE_SERVE_MODE")
+            .env_remove("VLITE_WRITER_PROFILE")
+            .output()
+            .unwrap()
+    }
+
+    /// The `error` of a failed run's last stderr line.
+    fn error(output: &std::process::Output) -> String {
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        let line: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        line["error"].as_str().unwrap().to_owned()
+    }
+
+    /// Each required flag, the epoch, the revision and the ETag are checked
+    /// before the target is read; only then is a missing target refused.
+    #[test]
+    fn authority_prepare_transfer_refuses_its_arguments_before_reading_the_target() {
+        let complete = [
+            "--target-file",
+            "missing-target.json",
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            REVISION,
+            "--expected-etag",
+            ETAG,
+        ];
+        let refused = |args: &[&str], says: &str| {
+            let output = run(args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let refusal = error(&output);
+            assert!(refusal.starts_with(says), "{args:?}: {refusal}");
+        };
+        for at in [0, 2, 4, 6] {
+            let mut args = complete.to_vec();
+            let flag = args.remove(at);
+            args.remove(at);
+            refused(
+                &args,
+                &format!("invalid_arguments: {flag} is required; usage: "),
+            );
+        }
+        let with = |flag: &str, value: &'static str| {
+            let mut args = complete.to_vec();
+            let at = args.iter().position(|arg| *arg == flag).unwrap();
+            args[at + 1] = value;
+            args
+        };
+        refused(
+            &with("--expected-epoch", "0"),
+            "invalid_arguments: --expected-epoch must be a positive decimal integer; ",
+        );
+        refused(
+            &with("--expected-revision", "0123456789ABCDEF0123456789ABCDEF"),
+            "invalid_arguments: --expected-revision must be 32 lowercase hexadecimal characters; ",
+        );
+        refused(
+            &with("--expected-etag", ""),
+            "invalid_arguments: --expected-etag must be 1 to 256 characters without controls; ",
+        );
+        refused(
+            &[&complete[..], &["--lineage", "0123456789abcdef"]].concat(),
+            "invalid_arguments: argument 9 is not an option of this command; ",
+        );
+        refused(&complete, "invalid_target: ");
+    }
+
+    /// One CAS from the expectation: exit 0 and one JSON line whose CAS and
+    /// readback are equal, E=2 and `recovering`; the same expectation again
+    /// is stale, refused before any write.
+    #[test]
+    fn authority_prepare_transfer_prints_one_line_of_one_cas_and_a_rerun_is_stale() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = FakeBlob::start(OnPut::Apply);
+        let (target, key) = target(directory.path(), &fake);
+        let args = [
+            "--target-file",
+            &target,
+            "--shared-key-file",
+            &key,
+            "--expected-epoch",
+            "1",
+            "--expected-revision",
+            REVISION,
+            "--expected-etag",
+            ETAG,
+        ];
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        let printed: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(printed["cas"], printed["readback"]);
+        let (record, etag) = fake.record();
+        assert_eq!(printed["readback"], json!({"record": record, "etag": etag}));
+        assert_eq!(record["epoch"], 2);
+        assert_eq!(record["phase"], "recovering");
+        assert_ne!(record["revision"], REVISION);
+        let (get, put) = (format!("GET {RECORD}"), format!("PUT {RECORD}"));
+        let (get, put) = (get.as_str(), put.as_str());
+        assert_eq!(fake.log(), [get, put, get]);
+        let stale = run(&args);
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        let refusal = error(&stale);
+        assert!(
+            refusal.starts_with(
+                "authority_mismatch: intent does not match observation; nothing was sent; "
+            ),
+            "{refusal}"
+        );
+        assert_eq!(fake.log(), [get, put, get, get]);
+        assert_eq!(fake.record(), (record, etag));
+    }
+
+    /// The CAS's answer and every readback lost: `transfer_unresolved`, exit
+    /// 4, and exactly one PUT was sent; a stale ETag sends none and exits 1.
+    #[test]
+    fn authority_prepare_transfer_exits_4_on_an_unknown_outcome_and_never_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let fake = FakeBlob::start(OnPut::Lose);
+        let (target, key) = target(directory.path(), &fake);
+        let args = |etag: &'static str| {
+            [
+                "--target-file".to_owned(),
+                target.clone(),
+                "--shared-key-file".into(),
+                key.clone(),
+                "--expected-epoch".into(),
+                "1".into(),
+                "--expected-revision".into(),
+                REVISION.into(),
+                "--expected-etag".into(),
+                etag.into(),
+            ]
+        };
+        let get = format!("GET {RECORD}");
+        let get = get.as_str();
+        let stale = run(&args("\"0x8D0000000000009\"").each_ref().map(String::as_str));
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        let refusal = error(&stale);
+        assert!(refusal.starts_with("authority_mismatch: "), "{refusal}");
+        assert!(refusal.contains(ETAG.trim_matches('"')), "{refusal}");
+        assert_eq!(fake.log(), [get]);
+        let output = run(&args(ETAG).each_ref().map(String::as_str));
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let unresolved = error(&output);
+        assert!(
+            unresolved.starts_with(
+                "transfer_unresolved: the CAS outcome is unknown and it is never retried; "
+            ),
+            "{unresolved}"
+        );
+        let log = fake.log();
+        let puts = log.iter().filter(|line| line.starts_with("PUT ")).count();
+        assert_eq!(puts, 1, "{log:?}");
+        let at = log
+            .iter()
+            .position(|line| line.starts_with("PUT "))
+            .unwrap();
+        assert_eq!(log[..at], [get, get], "{log:?}");
+        assert!(log.len() > at + 1, "a readback follows the CAS: {log:?}");
+        assert!(log[at + 1..].iter().all(|line| line == get), "{log:?}");
+    }
 }
