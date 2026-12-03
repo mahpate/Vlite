@@ -41,9 +41,12 @@
 //!   steps 2-6 over [`Managed`] wrapping the production [`AuthorityAdapter`]
 //!   on the production slot port [`ControlSlots`] (CR-S5-L1), then the
 //!   handoff. It is the only production constructor of [`Managed`]. The
-//!   only other production phase-two driver is [`stage`]'s, over an adapter
-//!   that reads and writes nothing: it reads a transfer's journal for its
-//!   cancel and its status.
+//!   other production phase-two drivers are [`stage`]'s, over an adapter
+//!   that reads and writes nothing (it reads a transfer's journal for its
+//!   cancel and its status), and [`resume::settle`]'s (decision 23(e),
+//!   slice E), over an adapter that reads the authority and checks custody
+//!   and nothing else: it settles a T whose attempt ended after dispatching
+//!   it, sealing only G4's exact `Landed`.
 
 use std::sync::Arc;
 
@@ -203,14 +206,32 @@ fn lifecycle(error: ApiError) -> Error {
 /// and, unless the step only settles (`settling`), no cancellation is
 /// requested.
 fn check_slot(slots: &impl LifecycleSlots, owner: &Owner, settling: bool) -> Result<Slot, Error> {
+    check_holder(
+        slots,
+        &owner.tenant,
+        &owner.operation_id,
+        &owner.target,
+        settling,
+    )
+}
+
+/// [`check_slot`] for lifecycle operation `operation_id` of `tenant` on
+/// `target`, whichever attempt asks.
+fn check_holder(
+    slots: &impl LifecycleSlots,
+    tenant: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+    settling: bool,
+) -> Result<Slot, Error> {
     let slot = slots
-        .slot(&owner.tenant)
+        .slot(tenant)
         .map_err(|SlotUnavailable| Error::Lifecycle("lifecycle_slot_unavailable"))?
         .ok_or(Error::Lifecycle("lifecycle_slot_not_held"))?;
-    if slot.tenant != owner.tenant || slot.operation_id != owner.operation_id {
+    if slot.tenant != tenant || slot.operation_id != operation_id {
         return Err(Error::Lifecycle("lifecycle_slot_foreign"));
     }
-    if slot.target.as_ref() != Some(&owner.target) {
+    if slot.target.as_ref() != Some(target) {
         return Err(Error::Lifecycle("lifecycle_target_mismatch"));
     }
     if slot.cancellation_requested && !settling {
@@ -772,7 +793,12 @@ pub(in crate::server) fn transfer(run: TransferRun<'_>) -> Result<Transferred, A
         .map_err(refusal)?;
     }
     let receipt = driver.hand_over(&id).map_err(refusal)?;
-    let (_, digest, _) = sealed(&journal, &id).map_err(refusal)?;
+    let Stage::Landed {
+        receipt: digest, ..
+    } = sealed(&journal, &id).map_err(refusal)?
+    else {
+        return Err(refusal(Error::Invalid));
+    };
     Ok(Transferred {
         phase_two_id: id,
         receipt: digest,
@@ -800,12 +826,13 @@ fn acknowledged(
     }
 }
 
-/// Phase-two operation `id`'s sealed `TransferPrepared` record, read back:
-/// T's epoch, the SHA-256 of the record's exact bytes (decision 28's
-/// transfer receipt), and whether T was headless: the record it moved, the
-/// one its compare-and-swap was conditioned on, had no head (decision
-/// 23(c)). Any other record is `Invalid`.
-fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String, bool), Error> {
+/// Phase-two operation `id`'s sealed `TransferPrepared` record, read back,
+/// as [`Stage::Landed`]: T's epoch, the SHA-256 of the record's exact bytes
+/// (decision 28's transfer receipt), whether T was headless (the record it
+/// moved, the one its compare-and-swap was conditioned on, had no head:
+/// decision 23(c)), and T's candidate record. Any other record is
+/// `Invalid`.
+fn sealed(journal: &OperationJournal, id: &str) -> Result<Stage, Error> {
     let name = journal.object_name(id)?;
     let blob = journal
         .store
@@ -816,9 +843,9 @@ fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String, bool), E
         })?;
     let record = decode_record(&blob.bytes)?;
     validate_record(&record, id)?;
-    let (epoch, headless) = match (&record.status.terminal, &record.execution) {
+    let (candidate, headless) = match (&record.status.terminal, &record.execution) {
         (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => (
-            execution.candidate.as_ref().ok_or(Error::Invalid)?.epoch,
+            execution.candidate.as_ref().ok_or(Error::Invalid)?,
             execution
                 .expected
                 .as_ref()
@@ -829,11 +856,12 @@ fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String, bool), E
         ),
         _ => return Err(Error::Invalid),
     };
-    Ok((
-        epoch,
-        format!("{:x}", Sha256::digest(&blob.bytes)),
+    Ok(Stage::Landed {
+        epoch: candidate.epoch,
+        receipt: format!("{:x}", Sha256::digest(&blob.bytes)),
         headless,
-    ))
+        record: Box::new(candidate.clone()),
+    })
 }
 
 /// DD-009 decision 23(a): where a lifecycle transfer's phase two stands,
@@ -847,12 +875,15 @@ pub(in crate::server) enum Stage {
     /// T was dispatched (`Reconciling`) and its outcome is not settled.
     Dispatched,
     /// T landed and is sealed: the epoch it moved to, the transfer receipt
-    /// (the SHA-256 of the sealed record's exact bytes), and whether T was
-    /// headless (the record it moved had no head: decision 23(c)).
+    /// (the SHA-256 of the sealed record's exact bytes), whether T was
+    /// headless (the record it moved had no head: decision 23(c)), and T's
+    /// candidate record (E+1, base frozen, no writer), which step 7 binds
+    /// to, never T's version.
     Landed {
         epoch: u64,
         receipt: String,
         headless: bool,
+        record: Box<Record>,
     },
 }
 
@@ -936,14 +967,7 @@ pub(in crate::server) fn stage(
     };
     match reader.history(&id) {
         Ok(TransferHistory::NotDispatched) => Ok(Stage::NotDispatched),
-        Ok(TransferHistory::Landed) => {
-            let (epoch, receipt, headless) = sealed(&journal, &id).map_err(refusal)?;
-            Ok(Stage::Landed {
-                epoch,
-                receipt,
-                headless,
-            })
-        }
+        Ok(TransferHistory::Landed) => sealed(&journal, &id).map_err(refusal),
         // `Unread` answers no authority read, which only the history of a
         // dispatched (`Reconciling`) operation makes.
         Err(Error::Indeterminate) if current.status.phase == OperationPhase::Reconciling => {
@@ -1065,6 +1089,11 @@ fn lifecycle_refusal(code: &'static str) -> ApiError {
     };
     ApiError::new(status, code, message)
 }
+
+// DD-009 slice E (E2): the exact landed gate, a resumer's settlement of a
+// dispatched T.
+#[path = "failover_lifecycle_resume.rs"]
+pub(in crate::server) mod resume;
 
 // DD-009 slice E: the production suffix of a managed transfer (steps 7-10),
 // behind its facade.
