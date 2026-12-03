@@ -25,7 +25,7 @@ the managed transfer end-to-end (S5 owns that integration).
   Encrypted `SeedConfig` is refused with `seed::unsupported` before any
   local or remote write.
 
-## Contract
+## Legacy (unapproved) contract
 
 `Publish` takes built `AuthorityStore`, `Sets`, `Guards`, an admitted
 `PolicyCapture`, installation, scope, an existing staging directory, the
@@ -72,11 +72,234 @@ larger than expected", which the facade maps; CR-S5-8 asks
 reads already report an oversized record or manifest). Unavailable stores
 retain their existing errors. Recovery never claims or republishes.
 
-The only remote writes are the authority, archive owner and the ordinary HA
+For the legacy path, the only remote writes are the authority, archive owner and the ordinary HA
 set protocol. No guard is changed, no control-state object is written, no
 route or operation journal is touched, and no listener or worker is started.
 
-## Test-first evidence
+## WP-B1: explicit ABSENT origin
+
+The optional, seed-only CLI pair is `--tenant-id <32 lowercase hex>
+--approve-no-readers absent-v1`. Both are required together; no profile,
+empty inventory, desired count, environment default or existing seed
+implies approval. Admission validates the pair before connecting and the
+disposable policy before any write. The ordinary engine configuration and
+engine `/1` receipt are unchanged, as are legacy publication `/1` bytes.
+
+Approved records are strict, fixed-order compact JSON without a newline,
+bounded to 64 KiB, with duplicate/unknown fields and noncanonical bytes
+refused. The engine receipt is the exception: its exact original bytes,
+including LF, are copied unchanged. There are five create-only objects at
+`{A}seed-origins/v1/{tenant}/`, in this order:
+
+1. `approval-request.json` (`vlite.seed-absent-request/1`): tenant,
+   installation, scope, seed, database-configuration digest, connected
+   locator, exact target-file SHA-256, explicit Approval.
+2. `seed-receipt.json`: the verified original engine receipt.
+3. `seed-intent.json` (`vlite.seed-absent-intent/1`): the request's bindings,
+   actual generated lineage, database digest, and exact request/receipt refs.
+4. `seed-publish-receipt.json` (`vlite.tenant-seed-publish-receipt/2`):
+   the original five publication fields, tenant/installation/scope/seed/
+   lineage/target bindings, explicit Approval and the finalized intent ref.
+   The local publication receipt contains these exact same canonical bytes.
+5. `no-readers-authorization.json`
+   (`vlite.seed-no-readers-authorization/1`): origin bindings, explicit
+   Approval, database-configuration digest and refs to all four prerequisites.
+
+Approval is exactly
+`{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}`.
+The locator's ordered fields are `account`, `container`,
+`coordination_container` (effective container), `prefix`, and `endpoint`
+(explicit null when absent). References are `name`, `sha256`, `etag`, with
+verbatim nonempty readback ETags. Full derived names, not suffixes, bind the
+acyclic request/receipt -> intent -> publication -> authorization graph.
+The named Rust wire structs and independent byte/hash fixtures pin the
+complete field order.
+
+With no request, every local seed/publication artifact, authority and other
+origin object must be absent. Approval is never retrofitted. Request
+readback precedes seeding; exact engine-receipt retention and intent
+readback precede authority creation/claim. A new intent requires exclusive
+authority creation; an already-finalized identical intent permits ordinary
+verified recovery. Every evidence write uses Create and exact bounded
+readback even on success, conflict or unknown acknowledgement. Missing or
+transient readback is pending, unequal existing bytes refuse, and no object
+is replaced or deleted. Existing approved local receipts require exact
+bytes, unlike legacy parsed-equality recovery.
+
+| Interruption | Approved rerun |
+|---|---|
+| Before request | No approved origin; fresh preflight is required. |
+| Request, before/during seed | Exact request resumes; torn artifacts remain refused. |
+| Seed, before intent | Verify the existing seed, retain its exact receipt and finalize intent. |
+| Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. |
+| Claimed, no head | Refuse; only managed headless transfer can clear the claim. |
+| Head, before local/remote receipt | Verify the unextended seed baseline, without another claim/publication. |
+| Receipt, before authorization | Retain only the identical chain, then finalize authorization. |
+| Authorization, before stdout | Re-read/reverify all evidence; no second claim/publication. |
+
+Historical verification uses `Sets::open_archive_ha_at` on the receipt's
+exact initial head, checks Published/manifest metadata, writer/epoch,
+installation/scope/lineage, V5 dimensions/configuration, zero live records
+and the one seed database digest, with no index. It does not confuse the
+historical seed writer with the current successor. All five retained
+sources are read again before success. Missing genesis evidence after the
+current head ceases to be the recoverable seed baseline is not reconstructed.
+These bounded double reads detect observed changes; they do not prove an
+atomic snapshot or historical IAM exclusion.
+
+The reusable verifier returns a private `VerifiedSeedAbsent` proof. Its
+per-call API additionally reverifies current K1, matches stable target and
+claim/nonce/binding generation, requires the exact retained authorization
+ref and ABSENT-only reader-policy digest, and rejects reader memberships.
+That policy digest is SHA-256 of canonical Approval, **not** SeedConfig or
+inventory revision. The archive digest hashes exact consistent target-file
+bytes; it is **not** K1/K3's claim-specific `target_sha256`. WP-B4 must use
+the current verified K1 binding for the latter.
+
+`ResolvedSeedOrigin` has one production constructor, scoped to tenant
+provisioning, and no production caller in WP-B1. WP-B4 must supply the
+authentic held Transfer intent/live slot and its target bytes. Missing
+trusted provenance remains `Unsupported::TenantProvenance`; wire fields
+cannot construct a capability. This implements C1 only, enables no readers,
+does not qualify IAM history or C2-C6, and leaves gates **NOT PASSED**.
+
+### Prefix-listing prerequisite
+
+Before adding the subtree, existing list/list_page sites were inspected in
+cloud_backup, reader_apply, writer_authority and tenant_provisioning.
+Archive listing and data collection enumerate `A/sets/` (or a particular
+set); reader-pin enumeration uses `A/reader-pins/`; janitor history uses
+`A/writer-attempts/`. Reader follower/startup consumers use that same Sets
+listing. WP-B3's generic strict scan is called on those child pin roots and
+the operation store's `/reader-materializations/`, `/archive-targets/` and
+`/operations/` roots, never all of A. Operation pagination and target
+generation classification also use those operation-store child roots.
+Writer-authority list implementations are test-store forwarding methods.
+None classifies unknown `A/seed-origins/` objects as sets or corrupt state.
+`b1_archive_listing_ignores_seed_origins_subtree` pins set/tombstone and
+reader-pin isolation. The new legacy preflight deliberately checks only
+`A/seed-origins/v1/` to prevent approval downgrade.
+
+### Amendment 1 target binding
+
+The seed command alone reads bounded target bytes before unchanged
+`WriterAuthority::connect`, reads them again afterwards, and requires exact
+byte equality plus parsed `Target` equality with its private retained
+target. Missing, unreadable, oversized, unparseable or inconsistent inputs
+refuse with connect's existing consistency error before effects.
+`bind_target` independently tests all refusal cases and the exact digest.
+No WriterAuthority field, constructor, connect implementation or literal
+was changed. Residual: connect's internal bytes are not visible; a
+semantically equal but byte-different rewrite restored during connect
+hashes the restored bytes. Those bytes describe exactly the connected
+Target (`deny_unknown_fields`). This supersedes the design's no-third-read
+handoff.
+
+## WP-B1 implementation evidence
+
+This section is this work's evidence; the older S5 evidence below is not
+reused as a WP-B1 pass. No real tenant, live Azure validation, gate passage,
+reader enablement, C4 qualification or WP-B4 integration is claimed.
+
+The initial compiling refusal stub returned
+`Unsupported(TenantProvenance)` from approved publication. Command:
+`cargo test --locked --features server --lib --
+server::tenant_provisioning::seed::no_readers_authorization::tests`.
+Result: **2 passed, 1 assertion failure**, 3615 filtered out.
+`b1_explicit_absent_genesis_retains_exact_chain` failed on the stub's
+refusal; the approval-validation and prefix-isolation tests passed.
+This is behavioral red, not a compile failure. Process deviation: only
+these initial three tests preceded implementation; the rest of the matrix
+was added while implementing, not all before implementation.
+As a later oracle qualification (not retroactive red-first evidence), the
+then-existing `b1_` matrix was run in a fresh external copy with the
+original refusal body restored: **8 passed, 15 assertion failures**, 3614
+filtered out. All failures were behavioral, including genesis, ordering,
+anti-retrofit, crash, foreign-binding, graph, historical-publication,
+live-K1, configuration, source-reentry and local-file fixtures. The full
+failure names and output are in the mutation directory's `red-oracle.log`.
+
+All Cargo target directories were outside the checkout:
+`%TEMP%\vlite-dd009-wpb1-target` and
+`%TEMP%\vlite-dd009-wpb1-fast-target`. The latter used
+`CARGO_PROFILE_TEST_DEBUG=0` to reduce Windows link output. Logs are
+`%TEMP%\dd009-wpb1-{targeted,full,barriers,clippy,origin}.log`.
+The later isolated stub qualification used
+`%TEMP%\vlite-dd009-wpb1-red-target`.
+
+| Command | Observed result |
+|---|---|
+| `cargo test --locked --features server --lib -- server::tenant_provisioning::seed server::writer_authority server::reader_apply::closure` | 350 passed, 0 failed |
+| `cargo test --locked --features server --lib` | 3627 passed, 0 failed, 10 existing ignored |
+| `cargo test --locked --features "server ha-fault-barriers" --lib -- server::tenant_provisioning server::writer_authority` | 1007 passed, 0 failed |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | Passed |
+| `python tests/api_reference.py` | Passed, 952 documented API items; no site row or binary usage change required |
+
+Unix-only symlink coverage is `#[cfg(unix)]`: it cannot run on this Windows
+worker; CI's Linux jobs run it. WP-B4's bridge test and M24 are not
+applicable here. The successor fixture uses actual claim/first-head
+receipts and K1 revalidation; it exercises distinct archive/current-target
+hash domains, policy-digest substitution, stale live claims and reader
+memberships without supplying any production Transfer provenance.
+
+The isolated mutation run uses `%TEMP%\dd009-wpb1-mutants-kqunaktc`,
+with per-mutant patches/logs and `results.json`. Each mutant starts from
+a fresh source copy outside the checkout; the shared external build path
+is reused only for incremental compiler artifacts. The command per
+mutant is `cargo test --locked --features server --lib -- b1_`.
+Only a compiled test assertion failure counts as killed; compile failures
+and lint failures do not.
+
+**23 compiled variants killed, no survivors or invalid runs.** Each row
+lists one observed assertion failure (several variants killed more tests).
+All names below have the `b1_` prefix; CLI denotes the writer-authority
+test module, otherwise the seed-authorization test module.
+
+| Mutant | Executed change | Killing test |
+|---|---|---|
+| M01 | Default omitted pair to approval | CLI `b1_cli_approval_pair_is_explicit_versioned_and_seed_only` |
+| M02 | Accept `absent-v2` | `b1_cli_approval_pair_is_explicit_versioned_and_seed_only` |
+| M03 | Skip existing-database preflight | `b1_no_retroactive_approval_on_existing_artifacts_or_authority` |
+| M04 | Seed before request readback | `b1_request_precedes_seed_and_intent_precedes_authority` |
+| M05 | Create authority before intent readback | `b1_request_precedes_seed_and_intent_precedes_authority` |
+| M06 | Adopt conflict without readback | `b1_create_only_adopts_only_exact_readback` |
+| M07 | Invent a ref on missing readback | `b1_unknown_without_readback_never_advances` |
+| M08 | Use Match instead of Create | `b1_create_only_adopts_only_exact_readback` |
+| M09 | Return acknowledgement ETag | `b1_create_only_adopts_only_exact_readback` |
+| M10 | Omit tenant comparison | `b1_foreign_tenant_lineage_identity_and_target_refuse` |
+| M11 | Omit lineage comparisons | `b1_foreign_tenant_lineage_identity_and_target_refuse` |
+| M12 | Ignore coordination container/prefix/endpoint | `b1_foreign_tenant_lineage_identity_and_target_refuse` |
+| M13 | Accept the authorization suffix under a foreign root | `b1_tampered_refs_and_foreign_paths_refuse` |
+| M14 | Skip reference hash and ETag checks | `b1_tampered_refs_and_foreign_paths_refuse` |
+| M15 | Return a proof from authorization without prerequisites | `b1_missing_intent_receipt_request_and_schema_refuse` |
+| M16 | Accept extra fields and noncanonical input | `b1_new_records_have_independent_canonical_goldens` |
+| M17 | Strip the engine receipt LF before retention/hash | `b1_new_records_have_independent_canonical_goldens` |
+| M18 | Skip historical HA authentication | `b1_historical_publication_is_authenticated_not_just_json` |
+| M19 | Confuse current claim hash with stable archive hash (boundary variation; see below) | `b1_live_k1_target_hash_is_not_seed_archive_hash` |
+| M20 | Skip the plan's policy-configuration comparison | `b1_live_k1_target_hash_is_not_seed_archive_hash` |
+| M21 | Skip closing source reads | `b1_source_change_on_reentry_is_not_cached_success` |
+| M22 | Skip size and empty-ETag checks | `b1_limits_nonregular_files_and_store_failures_refuse` |
+| M23 | Attempt another claim on head recovery | `b1_crash_matrix_preserves_artifacts_and_one_claim` |
+| M24 | WP-B4 drain/holds bridge | Not applicable: WP-B4 ownership |
+
+M19 qualification: WP-B1 returns `VerifiedSeedAbsent`, which has no
+`target_sha256` output; WP-B1 does not construct `AuthorizedAbsent`. The
+design's exact erroneous-return mutant belongs to WP-B4's projection and
+was **not** executed here. The compiled WP-B1 variation substitutes
+`verified.binding().target_sha256` for the stable archive digest comparison;
+the real successor test fails, proving the domains are not interchangeable.
+Structurally, WP-B1 cannot emit the wrong K3 target field because it emits
+no such field. WP-B4 must still test its actual AuthorizedAbsent projection
+and M24; this is not evidence that that future adapter is correct.
+
+The mutation snapshot preceded final error-family mapping checks and
+additional forged-publication/target-byte assertions. No origin verifier
+or evidence-persistence predicate changed afterwards; the final full,
+targeted, barrier, formatting and clippy checks above cover the resulting
+source. No mutation instrumentation remains in production.
+
+## Original S5 facade: test-first evidence
 
 First added the facade signature with `Err(failed())` and 11 in-memory tests,
 then ran:
@@ -118,7 +341,7 @@ policy and no memory bindings. A hook changes the seed to another valid,
 same-lineage, zero-live-record database after seed verification; the upload
 digest check refuses it before any archive data is written.
 
-## Mutants
+## Original S5 facade: mutants
 
 Nine semantic mutants were enabled individually in a temporary instrumented
 facade, one selected test per invocation of the same cargo selector above.
@@ -148,7 +371,7 @@ writer/E/lineage without changing the shared authority or archive modules.
 The fixtures update the manifest hash, Published record and authority head
 hash together, so a stale hash alone cannot kill these mutants.
 
-## Validation
+## Original S5 facade: validation
 
 Logs are outside the checkout, under the process temporary directory:
 `dd009-seed-publish-red.log`, `dd009-seed-publish-green.log`,

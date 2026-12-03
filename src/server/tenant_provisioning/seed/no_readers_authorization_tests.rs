@@ -1,0 +1,1042 @@
+use super::super::bootstrap_tests::Env;
+use super::*;
+
+const TENANT: &str = "11111111111111111111111111111111";
+const TARGET: &[u8] =
+    br#"{"account":"account","container":"data","coordination_container":"meta","prefix":"seed/"}"#;
+
+fn run(env: &Env) -> Result<serde_json::Value> {
+    approved_publish(
+        &env.input(),
+        &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+        TARGET,
+    )
+}
+
+fn load(env: &Env) -> Result<VerifiedSeedAbsent> {
+    let input = env.input();
+    let lineage = input.authority.read().unwrap().record.lineage;
+    load_with(env, TENANT, "installation", "scope", &lineage, TARGET)
+}
+
+fn load_with(
+    env: &Env,
+    tenant: &str,
+    installation: &str,
+    scope: &str,
+    lineage: &str,
+    target_bytes: &[u8],
+) -> Result<VerifiedSeedAbsent> {
+    let origin = ResolvedSeedOrigin::for_test(Origin {
+        sets: env.input().sets,
+        tenant,
+        installation,
+        scope,
+        lineage,
+        target_bytes,
+    });
+    load_no_readers_authorization(&origin)
+}
+
+fn assert_code<T>(result: Result<T>, code: Code) {
+    assert!(
+        matches!(result, Err(AuthorizationError::Refused(found)) if found == code),
+        "expected {code:?}"
+    );
+}
+
+#[test]
+fn b1_explicit_absent_genesis_retains_exact_chain() {
+    let env = Env::new();
+    let approval = AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap();
+    let receipt = approved_publish(&env.input(), &approval, TARGET).unwrap();
+    assert_eq!(receipt["schema"], "vlite.tenant-seed-publish-receipt/2");
+    let (store, prefix) = env.input().sets.coordination();
+    for leaf in [
+        "approval-request.json",
+        "seed-receipt.json",
+        "seed-intent.json",
+        "seed-publish-receipt.json",
+        "no-readers-authorization.json",
+    ] {
+        assert!(
+            store
+                .get(
+                    &format!("{prefix}seed-origins/v1/{TENANT}/{leaf}"),
+                    MAX_BYTES
+                )
+                .is_ok()
+        );
+    }
+    let proof = load(&env).unwrap();
+    let final_blob = store.get(&proof.reference().name, MAX_BYTES).unwrap();
+    assert_eq!(proof.reference().sha256, sha256_hex(&final_blob.bytes));
+    assert_eq!(proof.reference().etag, final_blob.etag);
+    assert_eq!(proof.tenant(), TENANT);
+    let local = std::fs::read(
+        env.dir
+            .path()
+            .join(format!("{}.seed-publish-receipt.json", env.input().seed_id)),
+    )
+    .unwrap();
+    let remote = store.get(&names(&prefix, TENANT)[3], MAX_BYTES).unwrap();
+    assert_eq!(local, remote.bytes);
+    assert_ne!(local.last(), Some(&b'\n'));
+    let seed_blob = store.get(&names(&prefix, TENANT)[1], MAX_BYTES).unwrap();
+    assert_eq!(seed_blob.bytes.last(), Some(&b'\n'));
+    let intent: Intent = decode(
+        &store
+            .get(&names(&prefix, TENANT)[2], MAX_BYTES)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert_eq!(intent.seed_receipt.sha256, sha256_hex(&seed_blob.bytes));
+    assert_ne!(
+        intent.seed_receipt.sha256,
+        sha256_hex(seed_blob.bytes.strip_suffix(b"\n").unwrap())
+    );
+}
+
+#[test]
+fn b1_cli_approval_pair_is_explicit_versioned_and_seed_only() {
+    assert!(AbsentSeedApproval::new(TENANT.into(), "absent-v1").is_ok());
+    for version in ["", "ABSENT-v1", "absent-v2", "absent"] {
+        assert!(AbsentSeedApproval::new(TENANT.into(), version).is_err());
+    }
+    for tenant in ["", "111", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+        assert!(AbsentSeedApproval::new(tenant.into(), "absent-v1").is_err());
+    }
+}
+
+#[test]
+fn b1_archive_listing_ignores_seed_origins_subtree() {
+    use crate::server::cloud_backup::Cond;
+    let env = Env::new();
+    let (store, prefix) = env.input().sets.coordination();
+    let before = env.input().sets.list().unwrap();
+    store
+        .put(
+            &format!("{prefix}seed-origins/v1/{TENANT}/unknown"),
+            b"not a set",
+            Cond::Create,
+        )
+        .unwrap();
+    let after = env.input().sets.list().unwrap();
+    assert_eq!(before.sets.len(), after.sets.len());
+    assert_eq!(before.tombstoned, after.tombstoned);
+    assert!(env.input().sets.reader_pins().unwrap().is_empty());
+}
+
+#[test]
+fn b1_legacy_seed_bytes_unchanged_and_not_authorized() {
+    let env = Env::new();
+    let receipt = bootstrap::seed_publish(&env.input()).unwrap();
+    assert_eq!(receipt.schema, "vlite.tenant-seed-publish-receipt/1");
+    let mut expected = serde_json::to_vec(&receipt).unwrap();
+    expected.push(b'\n');
+    assert_eq!(
+        std::fs::read(local_receipt(&env.input())).unwrap(),
+        expected
+    );
+    assert!(
+        !env.meta
+            .names()
+            .iter()
+            .any(|name| name.contains("seed-origins"))
+    );
+    assert_code(load(&env), Code::MissingAuthorization);
+}
+
+#[test]
+fn b1_no_retroactive_approval_on_existing_artifacts_or_authority() {
+    for artifact in ["database", "receipt", "publication", "authority"] {
+        let env = Env::new();
+        let input = env.input();
+        let path = match artifact {
+            "database" => paths(input.staging, input.seed_id).unwrap().0,
+            "receipt" => paths(input.staging, input.seed_id).unwrap().1,
+            _ => local_receipt(&input),
+        };
+        if artifact == "authority" {
+            input
+                .authority
+                .create_profiled("installation", "scope", "0000000000000001", None)
+                .unwrap();
+        } else {
+            std::fs::write(&path, b"preserve").unwrap();
+        }
+        let before = env.meta.names();
+        assert_code(run(&env), Code::LegacyOrigin);
+        assert_eq!(env.meta.names(), before);
+        if artifact != "authority" {
+            assert_eq!(std::fs::read(path).unwrap(), b"preserve");
+        }
+    }
+}
+
+#[test]
+fn b1_missing_approval_cannot_resume_approved_origin() {
+    let env = Env::new();
+    run(&env).unwrap();
+    let before = env.meta.names();
+    assert!(bootstrap::seed_publish(&env.input()).is_err());
+    assert_eq!(before, env.meta.names());
+    let other =
+        AbsentSeedApproval::new("22222222222222222222222222222222".into(), "absent-v1").unwrap();
+    assert_code(
+        approved_publish(&env.input(), &other, TARGET),
+        Code::LegacyOrigin,
+    );
+    let target = [TARGET, b" "].concat();
+    assert_code(
+        approved_publish(
+            &env.input(),
+            &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+            &target,
+        ),
+        Code::Conflict,
+    );
+}
+
+#[test]
+fn b1_request_precedes_seed_and_intent_precedes_authority() {
+    use cloud::fake::{Fault, Op};
+    for leaf in ["approval-request.json", "seed-intent.json"] {
+        let env = Env::new();
+        env.meta.fault(
+            Op::Get,
+            leaf,
+            Fault::Before,
+            if leaf == "approval-request.json" {
+                2
+            } else {
+                3
+            },
+            1,
+        );
+        assert!(run(&env).is_err());
+        assert!(matches!(
+            env.input().authority.read(),
+            Err(crate::server::authority::AuthorityError::Missing)
+        ));
+        if leaf == "approval-request.json" {
+            assert!(
+                !paths(env.dir.path(), env.input().seed_id)
+                    .unwrap()
+                    .0
+                    .exists()
+            );
+        }
+    }
+    let env = Env::new();
+    let dir = env.dir.path().to_path_buf();
+    let seed_id = env.input().seed_id.to_owned();
+    env.meta.hook(Op::Put, "approval-request.json", move || {
+        assert!(!dir.join(format!("{seed_id}.vlite")).exists());
+    });
+    run(&env).unwrap();
+}
+
+#[test]
+fn b1_unknown_without_readback_never_advances() {
+    use cloud::fake::{Fault, Op};
+    for leaf in LEAVES {
+        let env = Env::new();
+        env.meta.fault(Op::Put, leaf, Fault::Before, 0, 1);
+        assert!(matches!(
+            run(&env),
+            Err(AuthorizationError::Pending(Pending::Readback))
+        ));
+        assert!(
+            !env.meta
+                .names()
+                .iter()
+                .any(|name| name.ends_with("no-readers-authorization.json"))
+        );
+        run(&env).unwrap();
+        load(&env).unwrap();
+    }
+}
+
+#[test]
+fn b1_crash_matrix_preserves_artifacts_and_one_claim() {
+    use cloud::fake::{Fault, Op};
+    for leaf in LEAVES {
+        for fault in [Fault::Before, Fault::After] {
+            let env = Env::new();
+            env.meta.fault(Op::Put, leaf, fault, 0, 1);
+            let first = run(&env);
+            if fault == Fault::Before {
+                assert!(first.is_err());
+            } else {
+                first.unwrap();
+            }
+            let receipt = run(&env).unwrap();
+            let authority = env.input().authority.read().unwrap();
+            assert_eq!(authority.record.epoch, 1);
+            assert_eq!(run(&env).unwrap(), receipt);
+            assert_eq!(env.input().authority.read().unwrap(), authority);
+        }
+    }
+    let env = Env::new();
+    let request = names("seed/", TENANT)[0].clone();
+    env.meta
+        .fault(Op::Put, "seed-receipt.json", Fault::Before, 0, 1);
+    assert!(run(&env).is_err());
+    assert!(env.meta.raw(&request).is_some());
+    std::fs::write(
+        paths(env.dir.path(), env.input().seed_id).unwrap().0,
+        b"torn",
+    )
+    .unwrap();
+    assert_code(run(&env), Code::ReceiptBinding);
+    for skip in [0, 1] {
+        let env = Env::new();
+        env.meta
+            .fault(Op::Put, "authority.json", Fault::Before, skip, 1);
+        assert!(run(&env).is_err());
+        run(&env).unwrap();
+        assert_eq!(env.input().authority.read().unwrap().record.epoch, 1);
+    }
+    let env = Env::new();
+    env.data.fault(Op::Put, "/objects/", Fault::Refuse, 0, 1);
+    assert!(run(&env).is_err());
+    let claimed = env.input().authority.read().unwrap();
+    assert!(claimed.record.writer_id.is_some());
+    assert!(claimed.record.head.is_none());
+    assert!(run(&env).is_err());
+    assert_eq!(env.input().authority.read().unwrap(), claimed);
+    let env = Env::new();
+    let receipt = run(&env).unwrap();
+    let original = env.input().authority.read().unwrap();
+    std::fs::remove_file(local_receipt(&env.input())).unwrap();
+    for index in [3, 4] {
+        env.meta.remove(&names("seed/", TENANT)[index]);
+    }
+    assert_eq!(run(&env).unwrap(), receipt);
+    assert_eq!(env.input().authority.read().unwrap(), original);
+}
+
+// Rebuild every reference after an edit, so binding tests cannot pass merely due to stale hashes.
+fn rewrite(env: &Env, mut edit: impl FnMut(usize, &mut serde_json::Value)) {
+    let paths = names("seed/", TENANT);
+    let mut refs: Vec<ObjectRef> = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&env.meta.raw(path).unwrap()).unwrap();
+        edit(index, &mut value);
+        match index {
+            2 => {
+                value["approval_request"] = serde_json::to_value(&refs[0]).unwrap();
+                value["seed_receipt"] = serde_json::to_value(&refs[1]).unwrap();
+            }
+            3 => {
+                value["seed_intent"] = serde_json::to_value(&refs[2]).unwrap();
+                value["seed_receipt_digest"] = refs[1].sha256.clone().into();
+            }
+            4 => {
+                for (field, source) in [
+                    ("approval_request", 0),
+                    ("seed_receipt", 1),
+                    ("seed_intent", 2),
+                    ("seed_publish_receipt", 3),
+                ] {
+                    value[field] = serde_json::to_value(&refs[source]).unwrap();
+                }
+            }
+            _ => {}
+        }
+        let bytes = match index {
+            0 => canonical(&serde_json::from_value::<Request>(value).unwrap()).unwrap(),
+            1 => {
+                let mut bytes =
+                    serde_json::to_vec(&serde_json::from_value::<SeedReceipt>(value).unwrap())
+                        .unwrap();
+                bytes.push(b'\n');
+                bytes
+            }
+            2 => canonical(&serde_json::from_value::<Intent>(value).unwrap()).unwrap(),
+            3 => canonical(&serde_json::from_value::<ApprovedReceipt>(value).unwrap()).unwrap(),
+            _ => canonical(&serde_json::from_value::<Authorization>(value).unwrap()).unwrap(),
+        };
+        env.meta.set_raw(path, &bytes);
+        refs.push(read(env.meta.as_ref(), path).unwrap().unwrap().reference);
+    }
+}
+
+#[test]
+fn b1_foreign_tenant_lineage_identity_and_target_refuse() {
+    for (field, foreign, code) in [
+        (
+            "tenant_id",
+            "22222222222222222222222222222222",
+            Code::Tenant,
+        ),
+        ("lineage", "fedcba9876543210", Code::Lineage),
+        ("installation_id", "foreign", Code::Identity),
+        ("scope_id", "foreign", Code::Identity),
+        (
+            "seed_id",
+            "22222222222222222222222222222222",
+            Code::Identity,
+        ),
+        (
+            "archive_target_sha256",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            Code::Target,
+        ),
+    ] {
+        for index in [0, 2, 3, 4] {
+            if field == "lineage" && index == 0 {
+                continue;
+            }
+            let env = Env::new();
+            run(&env).unwrap();
+            rewrite(&env, |i, value| {
+                if i == index {
+                    value[field] = foreign.into();
+                }
+            });
+            assert_code(load(&env), code);
+        }
+    }
+    for field in [
+        "account",
+        "container",
+        "coordination_container",
+        "prefix",
+        "endpoint",
+    ] {
+        let env = Env::new();
+        run(&env).unwrap();
+        rewrite(&env, |i, value| {
+            if i != 1 {
+                value["archive_target"][field] = "foreign".into();
+            }
+        });
+        assert_code(load(&env), Code::Target);
+    }
+}
+
+#[test]
+fn b1_tampered_refs_and_foreign_paths_refuse() {
+    for (index, field) in [
+        (2, "approval_request"),
+        (2, "seed_receipt"),
+        (3, "seed_intent"),
+        (4, "approval_request"),
+        (4, "seed_intent"),
+        (4, "seed_receipt"),
+        (4, "seed_publish_receipt"),
+    ] {
+        for (part, replacement, code) in [
+            ("name", "foreign/no-readers-authorization.json", Code::Path),
+            (
+                "sha256",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                Code::Digest,
+            ),
+            ("etag", "stale", Code::Etag),
+        ] {
+            let env = Env::new();
+            run(&env).unwrap();
+            let path = &names("seed/", TENANT)[index];
+            let bytes = env.meta.raw(path).unwrap();
+            let changed = match index {
+                2 => {
+                    let mut record: Intent = decode(&bytes).unwrap();
+                    let reference = if field == "approval_request" {
+                        &mut record.approval_request
+                    } else {
+                        &mut record.seed_receipt
+                    };
+                    alter_ref(reference, part, replacement);
+                    canonical(&record).unwrap()
+                }
+                3 => {
+                    let mut record: ApprovedReceipt = decode(&bytes).unwrap();
+                    alter_ref(&mut record.seed_intent, part, replacement);
+                    canonical(&record).unwrap()
+                }
+                _ => {
+                    let mut record: Authorization = decode(&bytes).unwrap();
+                    let reference = match field {
+                        "approval_request" => &mut record.approval_request,
+                        "seed_intent" => &mut record.seed_intent,
+                        "seed_receipt" => &mut record.seed_receipt,
+                        _ => &mut record.seed_publish_receipt,
+                    };
+                    alter_ref(reference, part, replacement);
+                    canonical(&record).unwrap()
+                }
+            };
+            env.meta.set_raw(path, &changed);
+            // Earlier-edge validation precedes the now-stale later refs.
+            assert_code(load(&env), code);
+        }
+    }
+}
+
+fn alter_ref(reference: &mut ObjectRef, part: &str, replacement: &str) {
+    match part {
+        "name" => reference.name = replacement.into(),
+        "sha256" => reference.sha256 = replacement.into(),
+        _ => reference.etag = replacement.into(),
+    }
+}
+
+#[test]
+fn b1_missing_intent_receipt_request_and_schema_refuse() {
+    for (index, code) in [
+        (0, Code::MissingRequest),
+        (1, Code::MissingReceipt),
+        (2, Code::MissingIntent),
+        (3, Code::MissingReceipt),
+        (4, Code::MissingAuthorization),
+    ] {
+        let env = Env::new();
+        run(&env).unwrap();
+        env.meta.remove(&names("seed/", TENANT)[index]);
+        assert_code(load(&env), code);
+    }
+    for index in [0, 2, 3, 4] {
+        let env = Env::new();
+        run(&env).unwrap();
+        rewrite(&env, |i, value| {
+            if i == index {
+                value["schema"] = "foreign/1".into();
+            }
+        });
+        assert_code(load(&env), Code::Schema);
+        let env = Env::new();
+        run(&env).unwrap();
+        rewrite(&env, |i, value| {
+            if i == index {
+                value["no_readers_approval"]["mode"] = "readers".into();
+            }
+        });
+        assert_code(load(&env), Code::Approval);
+    }
+}
+
+#[test]
+fn b1_historical_publication_is_authenticated_not_just_json() {
+    for field in ["database", "writer", "epoch", "head"] {
+        let env = Env::new();
+        run(&env).unwrap();
+        rewrite(&env, |index, value| match (field, index) {
+            ("database", 1) => value["database_digest"] = "f".repeat(64).into(),
+            ("database", 2) => value["database_digest"] = "f".repeat(64).into(),
+            ("writer", 3) => value["writer_id"] = "f".repeat(32).into(),
+            ("epoch", 3) => value["epoch"] = 2.into(),
+            ("head", 3) => {
+                value["head"]["set_id"] = "19700101T000000Z-0123456789abcdef".into();
+            }
+            _ => {}
+        });
+        assert_code(load(&env), Code::Publication);
+    }
+    let env = Env::new();
+    run(&env).unwrap();
+    let lineage = env.input().authority.read().unwrap().record.lineage;
+    // Historical proof does not depend on today's authority or its writer/epoch.
+    env.meta.remove("seed/authority.json");
+    load_with(&env, TENANT, "installation", "scope", &lineage, TARGET).unwrap();
+    let manifest = env
+        .data
+        .names()
+        .into_iter()
+        .find(|name| name.ends_with("manifest.json"))
+        .unwrap();
+    env.data.set_raw(&manifest, b"forged");
+    assert_code(
+        load_with(&env, TENANT, "installation", "scope", &lineage, TARGET),
+        Code::Publication,
+    );
+}
+
+#[test]
+fn b1_reader_policy_digest_is_not_database_or_inventory_digest() {
+    let env = Env::new();
+    run(&env).unwrap();
+    let proof = load(&env).unwrap();
+    let expected = br#"{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}"#;
+    assert_eq!(proof.configuration_sha256(), sha256_hex(expected));
+    assert_ne!(proof.configuration_sha256(), env.input().config.digest());
+}
+
+fn successor(env: &Env) -> VerifiedEnrollment {
+    use crate::server::{
+        reader_apply::enrollment, writer_authority::image, writer_fence::first_head,
+    };
+    let input = env.input();
+    let observed = input.authority.read().unwrap();
+    let archive = input
+        .sets
+        .open_archive_ha_at(observed.record.head.as_ref().unwrap())
+        .unwrap();
+    let prepared = input
+        .authority
+        .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+        .unwrap();
+    let (claim, _) = input.authority.claim(&prepared, 2_000).unwrap();
+    let mut ha = archive.manifest;
+    let uploads: Vec<_> = ha
+        .manifest
+        .objects
+        .iter()
+        .map(|entry| {
+            cloud::Upload::bytes(
+                if entry.role == cloud::ROLE_DATABASE {
+                    cloud::ROLE_DATABASE
+                } else {
+                    cloud::ROLE_BUNDLE
+                },
+                env.data
+                    .raw(&format!(
+                        "seed/sets/{}/objects/{}",
+                        ha.manifest.set_id, entry.sha256
+                    ))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    ha.manifest.set_id = cloud::new_set_id(2_000).unwrap();
+    ha.authority.epoch = claim.epoch;
+    ha.authority.writer_id = claim.writer_id.clone();
+    input
+        .sets
+        .publish_ha(
+            input.authority,
+            &claim,
+            &ha,
+            &uploads,
+            2_000,
+            &cloud::fake::open,
+        )
+        .unwrap();
+    let observed = input.authority.read().unwrap();
+    let record = &observed.record;
+    let base = record.base.as_ref().unwrap();
+    let bytes = serde_json::to_vec(&image::Receipt {
+        schema: "vlite.writer-image-receipt/1".into(),
+        attempt: image::AttemptRecord {
+            installation_id: record.installation_id.clone(),
+            scope_id: record.scope_id.clone(),
+            lineage: record.lineage.clone(),
+            target: serde_json::from_slice(TARGET).unwrap(),
+            epoch: record.epoch,
+            nonce: "b".repeat(32),
+            revision: "a".repeat(32),
+            etag: "\"source\"".into(),
+            base: image::BaseRef {
+                set_id: base.set_id.clone(),
+                epoch: base.epoch,
+                sequence: base.sequence,
+                manifest_sha256: base.manifest_sha256.clone(),
+            },
+        },
+        writer_id: record.writer_id.clone().unwrap(),
+        claim_epoch: record.epoch,
+        claim_revision: "c".repeat(32),
+        claimed_unix_ms: 2_000,
+    })
+    .unwrap();
+    image::decode_claim_receipt(&bytes).unwrap();
+    env.meta
+        .put(
+            &image::coordination_name("seed/", record.epoch, "claim.json"),
+            &bytes,
+            Cond::Create,
+        )
+        .unwrap();
+    let first = first_head::FirstHead {
+        schema: "vlite.writer-first-head/1".into(),
+        epoch: record.epoch,
+        writer_id: record.writer_id.clone().unwrap(),
+        attempt_nonce: "b".repeat(32),
+        claim_receipt_sha256: sha256_hex(&bytes),
+        head: record.head.clone().unwrap(),
+        head_revision: record.revision.clone(),
+        head_etag: observed.etag,
+        memory_binding_generation: 0,
+    }
+    .encode()
+    .unwrap();
+    env.meta
+        .put(
+            &first_head::first_head_name("seed/", record.epoch),
+            &first,
+            Cond::Create,
+        )
+        .unwrap();
+    enrollment::verify(input.sets, "seed/", TARGET, enrollment::Expect::default()).unwrap()
+}
+
+fn absent_plan(verified: &VerifiedEnrollment, proof: &VerifiedSeedAbsent) -> closure::Plan {
+    let target = verified.target();
+    closure::Plan {
+        binding: closure::Binding {
+            operation: "operation".into(),
+            lifecycle_generation: 1,
+            epoch: target.epoch,
+            writer: target.writer_id.clone(),
+            nonce: target.startup_attempt_nonce.clone(),
+            binding_generation: target.memory_binding_generation,
+            authority: closure::Authority::NoReadersAuthorization(proof.reference().clone()),
+        },
+        inventory: closure::Inventory {
+            revision: "d".repeat(64),
+            configuration_sha256: proof.configuration_sha256().into(),
+            desired: 0,
+            old: vec![],
+            successors: vec![],
+            current: vec![],
+            replacement: vec![],
+            inflight: vec![],
+            restores: vec![],
+            writer_roots: vec![],
+        },
+        route: closure::Route {
+            generation: 1,
+            sha256: "e".repeat(64),
+            readers: vec![],
+            binding_generation: 0,
+        },
+    }
+}
+
+#[test]
+fn b1_live_k1_target_hash_is_not_seed_archive_hash() {
+    let env = Env::new();
+    run(&env).unwrap();
+    let verified = successor(&env);
+    let proof = load(&env).unwrap();
+    assert_eq!(verified.target().archive_target_sha256, sha256_hex(TARGET));
+    assert_ne!(verified.binding().target_sha256, sha256_hex(TARGET));
+    let plan = absent_plan(&verified, &proof);
+    let origin = ResolvedSeedOrigin::for_test(Origin {
+        sets: env.input().sets,
+        tenant: TENANT,
+        installation: "installation",
+        scope: "scope",
+        lineage: verified.target().lineage.as_str(),
+        target_bytes: TARGET,
+    });
+    let retained = read(env.meta.as_ref(), &proof.reference().name)
+        .unwrap()
+        .unwrap();
+    let verify = |plan: &closure::Plan| {
+        verify_no_readers_authorization(
+            &origin,
+            RetainedAuthorization {
+                name: &retained.reference.name,
+                bytes: &retained.bytes,
+                etag: &retained.reference.etag,
+                expected: proof.reference(),
+            },
+            &verified,
+            plan,
+        )
+    };
+    assert_eq!(verify(&plan).unwrap().reference(), proof.reference());
+    for wrong in [env.input().config.digest(), "f".repeat(64)] {
+        let mut plan = plan.clone();
+        plan.inventory.configuration_sha256 = wrong;
+        assert_code(verify(&plan), Code::Configuration);
+    }
+    let mut foreign = plan.clone();
+    foreign.binding.epoch += 1;
+    assert_code(verify(&foreign), Code::LiveBinding);
+    let mut readers = plan.clone();
+    readers.route.readers.push("reader".into());
+    assert_code(verify(&readers), Code::Configuration);
+    let record = env.input().authority.read().unwrap();
+    env.input()
+        .authority
+        .prepare_transfer(&record, record.record.epoch, &record.record.revision)
+        .unwrap();
+    assert_code(verify(&plan), Code::LiveBinding);
+}
+
+#[test]
+fn b1_source_change_on_reentry_is_not_cached_success() {
+    for index in 0..5 {
+        for change_kind in ["remove", "etag", "bytes"] {
+            let env = Env::new();
+            run(&env).unwrap();
+            let previous = load(&env).unwrap().reference().clone();
+            let path = names("seed/", TENANT)[index].clone();
+            let memory = env.meta.clone();
+            let change = path.clone();
+            let mut bytes = env.meta.raw(&path).unwrap();
+            if change_kind == "bytes" {
+                bytes.push(b' ');
+            }
+            // Authorization is read once as a presence check and again in the chain.
+            // Authority + presence + five records + historical Published record precede closing reads.
+            env.meta.hook_nth(8 + index, move || {
+                if change_kind == "remove" {
+                    memory.remove(&change);
+                } else {
+                    memory.set_raw(&change, &bytes);
+                }
+            });
+            let result = load(&env);
+            assert!(matches!(
+                result,
+                Err(AuthorizationError::Pending(Pending::Changed))
+            ));
+            env.meta.disarm_nth();
+            if change_kind == "remove" {
+                assert!(env.meta.raw(&path).is_none());
+            }
+            // A later call also refuses, rather than reusing the earlier proof.
+            if index == 4 && change_kind == "etag" {
+                let next = load(&env).unwrap();
+                assert_code(check_ref(&previous, next.reference()), Code::Etag);
+            } else {
+                assert!(load(&env).is_err());
+            }
+        }
+    }
+}
+
+struct Scripted {
+    reads: std::sync::atomic::AtomicUsize,
+    result: u8,
+    body: Option<Vec<u8>>,
+    etag: String,
+}
+
+impl ObjectStore for Scripted {
+    fn get(&self, _: &str, _: u64) -> std::result::Result<cloud::Blob, StoreError> {
+        if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(StoreError::NotFound);
+        }
+        self.body
+            .as_ref()
+            .map(|bytes| cloud::Blob {
+                bytes: bytes.clone(),
+                etag: self.etag.clone(),
+            })
+            .ok_or(StoreError::NotFound)
+    }
+    fn put(&self, _: &str, _: &[u8], cond: Cond<'_>) -> std::result::Result<String, StoreError> {
+        assert!(matches!(cond, Cond::Create));
+        match self.result {
+            0 => Ok("ack-etag-not-readback-etag".into()),
+            1 => Err(StoreError::Conflict),
+            2 => Err(StoreError::Unknown("must-not-leak-secret".into())),
+            3 => Err(StoreError::TooLarge),
+            _ => Err(StoreError::Failed("must-not-leak-secret".into())),
+        }
+    }
+    fn download(
+        &self,
+        _: &str,
+        _: &mut dyn std::io::Write,
+        _: u64,
+    ) -> std::result::Result<u64, StoreError> {
+        panic!("no download")
+    }
+    fn put_file(&self, _: &str, _: &Path, _: Cond<'_>) -> std::result::Result<String, StoreError> {
+        panic!("no put_file")
+    }
+    fn delete(&self, _: &str) -> std::result::Result<(), StoreError> {
+        panic!("no delete")
+    }
+    fn list(&self, _: &str) -> std::result::Result<Vec<String>, StoreError> {
+        panic!("no list")
+    }
+}
+
+fn scripted(result: u8, body: Option<Vec<u8>>, etag: &str) -> Scripted {
+    Scripted {
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        result,
+        body,
+        etag: etag.into(),
+    }
+}
+
+#[test]
+fn b1_create_only_adopts_only_exact_readback() {
+    for leaf in LEAVES {
+        for result in 0..3 {
+            let store = scripted(result, Some(b"exact".to_vec()), "\"actual!etag\"");
+            let reference = retain(&store, leaf, b"exact").unwrap();
+            assert_eq!(reference.etag, "\"actual!etag\"");
+            assert_eq!(reference.sha256, sha256_hex(b"exact"));
+            for bytes in [b"unequal".to_vec(), b"exact\n".to_vec()] {
+                let store = scripted(result, Some(bytes), "readback");
+                assert_code(
+                    retain(&store, leaf, b"exact"),
+                    if result == 0 {
+                        Code::ReadbackMismatch
+                    } else {
+                        Code::Conflict
+                    },
+                );
+            }
+            let store = scripted(result, None, "readback");
+            assert!(matches!(
+                retain(&store, leaf, b"exact"),
+                Err(AuthorizationError::Pending(Pending::Readback))
+            ));
+        }
+    }
+}
+
+#[test]
+fn b1_limits_nonregular_files_and_store_failures_refuse() {
+    for (error, code, status) in [
+        (
+            AuthorizationError::Pending(Pending::Readback),
+            "cloud_store_unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            refused(Code::Store),
+            "cloud_store_failed",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            unavailable_origin(),
+            "seed_configuration_unsupported",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let error = api(error);
+        assert_eq!(error.code, code);
+        assert_eq!(error.status, status);
+    }
+    assert!(bounded(&vec![0; MAX_BYTES as usize]).is_ok());
+    assert_code(bounded(&vec![0; MAX_BYTES as usize + 1]), Code::Capacity);
+    for (store, code) in [
+        (
+            scripted(0, Some(vec![0; MAX_BYTES as usize + 1]), "tag"),
+            Code::Capacity,
+        ),
+        (scripted(0, Some(b"exact".to_vec()), ""), Code::Etag),
+        (scripted(3, None, "tag"), Code::Capacity),
+        (scripted(4, None, "tag"), Code::Store),
+    ] {
+        let error = retain(&store, "name", b"exact").unwrap_err();
+        assert_eq!(error, refused(code));
+        assert!(!format!("{error:?}").contains("must-not-leak-secret"));
+    }
+    for kind in ["directory", "torn", "oversize"] {
+        let env = Env::new();
+        run(&env).unwrap();
+        let path = local_receipt(&env.input());
+        std::fs::remove_file(&path).unwrap();
+        match kind {
+            "directory" => std::fs::create_dir(&path).unwrap(),
+            "torn" => std::fs::write(&path, b"{").unwrap(),
+            _ => std::fs::write(&path, vec![b'x'; MAX_BYTES as usize + 1]).unwrap(),
+        }
+        assert!(run(&env).is_err());
+        assert!(path.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn b1_local_symlink_receipt_is_preserved_and_refused() {
+    let env = Env::new();
+    run(&env).unwrap();
+    let path = local_receipt(&env.input());
+    let target = env.dir.path().join("original");
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(run(&env).is_err());
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn b1_new_records_have_independent_canonical_goldens() {
+    const APPROVAL: &[u8] = br#"{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}"#;
+    assert_eq!(canonical(&approval()).unwrap(), APPROVAL);
+    // Wire-only short identities isolate field order from the separately tested binding grammar.
+    const REQUEST: &[u8] = br#"{"schema":"vlite.seed-absent-request/1","tenant_id":"t","installation_id":"i","scope_id":"s","seed_id":"d","seed_configuration_digest":"c","archive_target":{"account":"a","container":"b","coordination_container":"c","prefix":"p/","endpoint":null},"archive_target_sha256":"h","no_readers_approval":{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}}"#;
+    const INTENT: &[u8] = br#"{"schema":"vlite.seed-absent-intent/1","tenant_id":"t","installation_id":"i","scope_id":"s","seed_id":"d","lineage":"l","archive_target":{"account":"a","container":"b","coordination_container":"c","prefix":"p/","endpoint":null},"archive_target_sha256":"h","seed_configuration_digest":"c","database_digest":"b","no_readers_approval":{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"},"approval_request":{"name":"r","sha256":"h","etag":"\"e\""},"seed_receipt":{"name":"s","sha256":"h","etag":"\"e\""}}"#;
+    const RECEIPT: &[u8] = br#"{"schema":"vlite.tenant-seed-publish-receipt/2","seed_receipt_digest":"h","writer_id":"w","epoch":1,"head":{"epoch":1,"set_id":"s","manifest_sha256":"m","index_sha256":null,"sequence":0,"chain_sha256":"c"},"tenant_id":"t","installation_id":"i","scope_id":"s","seed_id":"d","lineage":"l","archive_target":{"account":"a","container":"b","coordination_container":"c","prefix":"p/","endpoint":null},"archive_target_sha256":"h","no_readers_approval":{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"},"seed_intent":{"name":"i","sha256":"h","etag":"\"e\""}}"#;
+    const AUTHORIZATION: &[u8] = br#"{"schema":"vlite.seed-no-readers-authorization/1","tenant_id":"t","installation_id":"i","scope_id":"s","seed_id":"d","lineage":"l","archive_target":{"account":"a","container":"b","coordination_container":"c","prefix":"p/","endpoint":null},"archive_target_sha256":"h","seed_configuration_digest":"c","no_readers_approval":{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"},"approval_request":{"name":"r","sha256":"h","etag":"\"e\""},"seed_intent":{"name":"i","sha256":"h","etag":"\"e\""},"seed_receipt":{"name":"s","sha256":"h","etag":"\"e\""},"seed_publish_receipt":{"name":"p","sha256":"h","etag":"\"e\""}}"#;
+    assert_eq!(
+        canonical(&decode::<Request>(REQUEST).unwrap()).unwrap(),
+        REQUEST
+    );
+    assert_eq!(
+        canonical(&decode::<Intent>(INTENT).unwrap()).unwrap(),
+        INTENT
+    );
+    assert_eq!(
+        canonical(&decode::<ApprovedReceipt>(RECEIPT).unwrap()).unwrap(),
+        RECEIPT
+    );
+    assert_eq!(
+        canonical(&decode::<Authorization>(AUTHORIZATION).unwrap()).unwrap(),
+        AUTHORIZATION
+    );
+    for (bytes, hash) in [
+        (
+            APPROVAL,
+            "f3116fb53c2c660de2027fc19a08cde9368f3962abdcc7afb4b566eadd38d87f",
+        ),
+        (
+            REQUEST,
+            "9effd685bfe46157f91b8ce2c1bec715b13b304f2452d398339da7b378876c51",
+        ),
+        (
+            INTENT,
+            "8f149e222c716694c6c626586023c151a2442b993127310440015601a6b658b8",
+        ),
+        (
+            RECEIPT,
+            "c5b83e1a45920398f5f68ad359b87a822570ef5fa100d649367dea0e9d143618",
+        ),
+        (
+            AUTHORIZATION,
+            "e899539caa07ff330b6bb8bfef977f73e2335087eff731ab21ac13804f754e2b",
+        ),
+    ] {
+        assert_eq!(sha256_hex(bytes), hash);
+    }
+    let env = Env::new();
+    run(&env).unwrap();
+    for index in [0, 2, 3, 4] {
+        let original = env.meta.raw(&names("seed/", TENANT)[index]).unwrap();
+        fn valid(index: usize, bytes: &[u8]) -> bool {
+            match index {
+                0 => decode::<Request>(bytes).is_ok(),
+                2 => decode::<Intent>(bytes).is_ok(),
+                3 => decode::<ApprovedReceipt>(bytes).is_ok(),
+                _ => decode::<Authorization>(bytes).is_ok(),
+            }
+        }
+        assert!(valid(index, &original));
+        for suffix in [b"\n".as_slice(), b" ".as_slice()] {
+            assert!(!valid(index, &[original.as_slice(), suffix].concat()));
+        }
+        let text = std::str::from_utf8(&original).unwrap();
+        for replacement in [
+            text.replacen('{', "{\"extra\":1,", 1),
+            text.replacen('{', "{\"schema\":\"duplicate\",", 1),
+            text.replacen(
+                "\"no_readers_approval\":{",
+                "\"no_readers_approval\":null,\"unused\":{",
+                1,
+            ),
+            text.replace(",\"endpoint\":null", ""),
+        ] {
+            assert!(!valid(index, replacement.as_bytes()));
+        }
+    }
+}
