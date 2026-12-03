@@ -447,6 +447,17 @@ try {
         @('legacy seed writer', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('/data/vectors.vlite') + @($a[4..($a.Count - 1)]) } }, 'bodies\.w0 must run --writer-profile disposable-v1 .*ruling A'),
         @('w0 with the legacy profile', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[1] = 'legacy' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
         @('w0 root outside /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = '/tmp/writer-images' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
+        # F2 ruling 4: a disposable-v1 writer serves no memory bindings (decision 27(a)). The product's
+        # startup refusal, writer_memory_bindings_unsupported, stays the backstop.
+        @('w0 with a memory bindings file', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--memory-bindings-file', '/run/vlite/memory-bindings.json') } }, 'bodies\.w0 must not configure memory bindings'),
+        @('w1 with a memory bindings file', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args += @('--memory-bindings-file', '/data/memory-bindings.json') } }, 'bodies\.w1 must not configure memory bindings'),
+        @('w0 with memory bindings from env', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @(@{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/run/vlite/memory-bindings.json' }) } }, 'bodies\.w0 must not configure memory bindings'),
+        @('w1 with memory bindings from env', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].env += @(@{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/data/memory-bindings.json' }) } }, 'bodies\.w1 must not configure memory bindings'),
+        # Every body runs the server binary itself, so the argument checks see its whole command line.
+        @('w0 with the bindings flag in its command', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].command = @('/usr/local/bin/vlite-server', '--memory-bindings-file', '/run/vlite/memory-bindings.json') } }, 'bodies\.w0 command must be exactly \["/usr/local/bin/vlite-server"\]'),
+        @('gateway under a shell', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].command = @('/bin/sh', '-c') } }, 'bodies\.gw command must be exactly'),
+        @('driver job without a command', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].Remove('command') } }, 'bodies\.drv command must be exactly'),
+        @('reader command as one string', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].command = '/usr/local/bin/vlite-server' } }, 'bodies\.rd command must be exactly'),
         @('reader outside reader mode', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'reader'),
         @('gateway outside gateway mode', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'gateway'),
         @('reader with two replicas', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
