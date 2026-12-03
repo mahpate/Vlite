@@ -2918,7 +2918,10 @@ pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use suffix_journal::SuffixOwned;
 pub(in crate::server) use transfer::TransferLanded;
+#[cfg(test)]
+pub(in crate::server) mod landed_fixture;
 
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
 /// over the private seed types (S2 owns its parsing and policy admission).
