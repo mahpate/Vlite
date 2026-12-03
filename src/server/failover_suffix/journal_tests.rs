@@ -1049,3 +1049,6 @@ fn review_f6_close_refuses_a_readback_without_its_exact_completion_digest() {
         }
     }
 }
+
+#[path = "e1_review_tests.rs"]
+mod e1_review;

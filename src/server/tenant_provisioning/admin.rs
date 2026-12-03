@@ -2425,6 +2425,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
 mod tests {
     use super::*;
     mod custody;
+    mod legacy_goldens;
     mod transfer_verbs;
     use crate::server::cloud_backup::fake::{Fault, Memory, Op};
     use crate::server::control_state::Route;

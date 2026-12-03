@@ -9,6 +9,7 @@
 //! records what was sent, for the fixture's manifest and its finish check: a
 //! live child with an outstanding barrier fails the case and is killed.
 
+use super::bootstrap::{AuthorityView, Transfer};
 use super::capability::{Capability, RunId};
 use super::frames::{self, AttemptExpectation, clip};
 use super::ha_control::{self, Client, Site};
@@ -211,6 +212,8 @@ struct LedgerState {
     attempt: Option<Site>,
     continued: bool,
     barriers: Vec<Entry>,
+    /// The one transfer: sent, refused, unresolved or applied.
+    transfer: Option<&'static str>,
 }
 
 fn site_json(site: &Site) -> Value {
@@ -272,6 +275,7 @@ impl Ledger {
             "go": state.go,
             "attempt": state.attempt.as_ref().map(site_json),
             "continued": state.continued,
+            "transfer": state.transfer,
             "barriers": state
                 .barriers
                 .iter()
@@ -331,6 +335,7 @@ pub struct Control {
     go_sent: bool,
     site: Option<Site>,
     continued: bool,
+    transfer_sent: bool,
 }
 
 impl fmt::Debug for Control {
@@ -379,6 +384,7 @@ impl Control {
             go_sent: false,
             site: None,
             continued: false,
+            transfer_sent: false,
         })
     }
 
@@ -659,5 +665,77 @@ impl Control {
             .map_err(|error| self.failed("disarm", error))?;
         self.set_state(armed, BarrierState::Disarmed);
         Ok(())
+    }
+
+    /// Moves the authority to the next epoch through this child's control
+    /// (S2d's `prepare-transfer`), conditioned on the epoch, revision and
+    /// ETag of `current`, the `show` taken just before. The server attaches
+    /// the attempt's authority only once `continue` has released its
+    /// announcement, so a transfer needs the continued attempt and waits for
+    /// the journal's `authority_attached`: a row transfers while its attempt
+    /// is parked at a barrier. One shot, as the server's is: sent at most
+    /// once and never retried, after a refusal, a lost reply or
+    /// `transfer_unresolved` (the CAS may still apply). The reply's CAS and
+    /// readback are parsed strictly and must be equal;
+    /// `bootstrap::check_transferred` checks them against `current`.
+    pub fn prepare_transfer(&mut self, current: &AuthorityView) -> HarnessResult<Transfer> {
+        let Some(site) = self.site.clone() else {
+            return Err(self.local("a transfer needs the announced attempt; wait for it first"));
+        };
+        if !self.continued {
+            return Err(self.local(
+                "a transfer needs the continued attempt: the server attaches its authority only after continue",
+            ));
+        }
+        if self.transfer_sent {
+            return Err(
+                self.local("a transfer is one-shot: it was already sent and is never retried")
+            );
+        }
+        let Some(etag) = current.etag.clone() else {
+            return Err(self.local("the show a transfer is conditioned on printed no ETag"));
+        };
+        if (current.epoch, current.scope_id.as_str()) != (site.epoch, site.tenant.as_str()) {
+            return Err(self.local(&format!(
+                "the show is of E={} for {}, not this attempt's E={} for {}",
+                current.epoch, current.scope_id, site.epoch, site.tenant
+            )));
+        }
+        let attached = self
+            .child
+            .journal_event(Instant::now() + JOURNAL_LAG, |event| {
+                event.event == "authority_attached"
+            });
+        if attached.is_err() {
+            return Err(self.local("the journal shows no authority_attached for the attempt"));
+        }
+        self.transfer_sent = true;
+        self.ledger.lock().transfer = Some("sent");
+        let reply = self
+            .client
+            .prepare_transfer(&site, current.epoch, &current.revision, &etag);
+        let outcome = match &reply {
+            Ok(_) => "answered",
+            Err(ha_control::Error::Remote { code, .. }) if code == "transfer_unresolved" => {
+                "unresolved"
+            }
+            Err(error) if definite(error) => "refused",
+            Err(_) => "unresolved",
+        };
+        self.ledger.lock().transfer = Some(outcome);
+        let reply = reply.map_err(|error| self.failed("prepare-transfer", error))?;
+        let pid = self.pid();
+        let protocol = |why: String| {
+            HarnessError::new(Kind::Protocol, format!("the transfer's reply {why}")).with_pid(pid)
+        };
+        let value: Value = serde_json::from_str(&reply)
+            .map_err(|error| protocol(format!("is not JSON: {error}")))?;
+        let transfer =
+            Transfer::parse(&value).map_err(|why| protocol(format!("is invalid: {why}")))?;
+        if transfer.cas != transfer.readback {
+            return Err(protocol("has a readback that differs from its CAS".into()));
+        }
+        self.ledger.lock().transfer = Some("applied");
+        Ok(transfer)
     }
 }

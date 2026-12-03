@@ -31,6 +31,14 @@ pub const WRITER_AUTHORITY_CONFLICT: Refusal = Refusal {
     status: 409,
 };
 
+/// B04's A, until the coordinator re-freezes B04: a transfer during its
+/// pre-bind park, so the archive policy's ownership check at startup finds
+/// the authority moved, and the start refuses before it binds.
+pub const WRITER_AUTHORITY_UNAVAILABLE: Refusal = Refusal {
+    code: "writer_authority_unavailable",
+    status: 503,
+};
+
 /// N01's B: its create-new attempt collided (S2d review G6), and the occupied
 /// bytes are kept.
 pub const WRITER_IMAGE_ATTEMPT_EXISTS: Refusal = Refusal {
@@ -51,9 +59,10 @@ pub const WRITER_IMAGE_BASE_MISSING: Refusal = Refusal {
 };
 
 /// Every refusal above, in the harness doc's order.
-pub const ROW_REFUSALS: [Refusal; 5] = [
+pub const ROW_REFUSALS: [Refusal; 6] = [
     WRITER_AUTHORITY_CLAIMED,
     WRITER_AUTHORITY_CONFLICT,
+    WRITER_AUTHORITY_UNAVAILABLE,
     WRITER_IMAGE_ATTEMPT_EXISTS,
     WRITER_IMAGE_SPACE_INSUFFICIENT,
     WRITER_IMAGE_BASE_MISSING,

@@ -183,6 +183,19 @@ DD-009 managed target is never collected (`cloud_backup_collection_disabled`);
 see the refusal codes below. A version older than this refusal ignores the
 managed markers, so never run collection on a managed prefix from one.
 
+A DD-009 disposable writer's live attempt reclaims only its own superseded
+snapshot spools (decision 31(c)). Once a later snapshot of the same attempt
+is published and its head receipt confirmed, the previous confirmed spool is
+journaled in the attempt's work journal, checked to be the file it copied,
+and unlinked only after the writer's ownership is rechecked. It logs
+`writer_spool_reclaimed`. A refusal logs `writer_spool_retained` with the
+reason `journal`, `identity`, `fence` or `unlink`, and keeps that spool for
+the attempt's life. The latest confirmed spool stays, and so does every
+spool whose snapshot failed, stayed unknown or was never confirmed. Nothing
+else is removed, and a dead attempt's files are never touched. Until S6
+slice C installs the attempt's work port, a disposable writer keeps every
+spool.
+
 For an **admin-directory writer**, configure cloud backup with
 `PUT /v1/admin/cloud-backup` before initializing authority:
 `authority init --installation-id` must use the `installation_id` shown by
@@ -288,6 +301,35 @@ vlite-server authority seed-publish --target-file C:\private\authority-target.js
 - The seed claim is cleared only by the managed transfer at T, which makes the
   seed head the base a disposable writer restores. Never clear or replace the
   writer directly.
+
+## Measure a disposable writer's image volume (DD-009, read-only)
+
+Run `vlite-server writer-image-probe --writer-image-root <dir>` as a run-owned
+job with the writer's binary, image and volume specification. It reads no
+environment variables, authority record or capacity file. The required flag
+is accepted exactly once; there are no other flags or environment fallbacks.
+The directory is never created: an existing root must be a real directory,
+not a symlink; otherwise exactly its immediate parent must already be a real,
+non-symlink directory. The probe creates, writes, locks and renames nothing.
+
+Success prints one compact JSON line with schema
+`vlite.writer-image-measurement/1`, `platform` (OS, architecture, filesystem,
+and lowercase SHA-256 of the running executable), and `volume` (`measured`,
+`total_bytes`, `available_bytes`, `total_inodes`, `available_inodes`).
+`measured` is `root` or `parent`. Linux uses the measured directory's
+`fstatvfs`: byte counts use `f_frsize`, and availability uses unprivileged
+`f_bavail` and `f_favail`, not privileged free space. Zero block size, zero
+total inodes, overflow or any unobservable value is refused, never replaced
+with zero. Other platforms refuse with `writer_image_measurement_unavailable`
+(`Linux statvfs required`).
+
+The S8 generator copies `platform` into its capacity document and must refuse
+a binary, OS or architecture mismatch with phase 1. This measurement is not a
+capacity budget, writer admission, or qualification result. Errors print
+`{"error":"<code>: <message>"}` on stderr and exit 1: `invalid_arguments`
+(400 if mapped), `writer_image_root_unverified` (409), or
+`writer_image_measurement_unavailable` (503). Success exits 0.
+A database named `writer-image-probe` needs a `./` path prefix.
 
 ## Planned or unplanned writer failover
 
@@ -1393,6 +1435,49 @@ Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
 
+#### ACA old-volume closure limitation (Decision 33)
+
+**Gate `aca-old-volume-closure`: NOT PASSED.** Decision 33 limits this
+DD-009 delivery on Container Apps to **at most one completed failover per
+tenant**. A landed transfer publishes the successor route and the successor
+serves, but that handoff is not suffix completion. While any old registered
+volume is inaccessible, its round stays retained `Unknown` and the suffix
+stays `Pending`, with custody held (guard, slot and reservation). Completion
+requires at least one volume round; an empty roster cannot bypass it.
+This is the post-T delivery boundary, not a qualification of the T-only
+commands above.
+
+For a seeded tenant, the bootstrap transfer lands and the successor serves,
+but the bootstrap suffix stays `Pending`: **no further transfer after
+bootstrap** is available in this delivery. The operator sees:
+
+- The next `tenant-deployment transfer` refused with 409 `lifecycle_reserved`:
+  `another operation or migration holds the tenant`. The transfer reserves
+  through `src/server/tenant_provisioning/transfer.rs:293-298`; the held-slot
+  refusal is in `src/server/control_state.rs:1326-1335` (409 status at
+  lines 239-240).
+- A restart of the claimed epoch refused with
+  `writer_authority_claimed: explicit failover is required before another writer starts`
+  (`src/server/writer_authority/disposable.rs:125-129`). Restarting does not
+  release the held slot or make another transfer possible.
+
+No current exec-free source can close an old EmptyDir the successor cannot
+read. ARM revision/replica GET/LIST, Activity Log or system-log messages,
+replica absence, desired readers zero, a higher epoch and elapsed lease or
+termination bounds never prove closure or `PlatformDisposed`. Keep the
+custody and unknown work; do not clear records or delete retained data to
+unblock the tenant. A silence timer may only trigger an irreversible local
+stop, never custody release or a refund of unknown work.
+
+**CR-HA-R3 is deferred, not implemented in this delivery:**
+`SelfClosedRetained/v1` would provide graceful-only, retained-only
+cooperative closure by a live, fenced old writer. It would allow planned
+transfers to complete, not crash completion. `PlatformDisposed` remains
+unavailable without a supported exact-lifetime platform source. See
+Decision 33 in the
+[tenant-provisioning PRD](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md)
+for the evidence and required closure conditions; no safety gate is relaxed.
+
 ### Publish a seed to a managed target (DD-009 decision 23(c))
 
 `vlite-server authority seed-publish` (its usage is in
@@ -1610,7 +1695,7 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
 | `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
 | `writer_attempt_work_unavailable` | 503 | A disposable writer's attempt work port (S6 slice C's capacity ledger and work journal on the writer image volume) did not admit a snapshot spool or one archive step's uploads. The ledger changed under its bounded retry, a commit was ambiguous, or exclusivity or durability is unproven. It is also the answer when the runtime's port accounts for another attempt. It refuses before the spool file exists and before the step's first store write. An ambiguous reservation or registration stays charged. It cannot occur before slice C installs the port. Some causes never clear on a retry: the volume's identity changed (a remount or a replaced volume), the ledger is bound to another capacity file while charges are outstanding, or the capacity ledger or the work journal is full. | Let the archive retry; new writes stay limited by the unarchived budget meanwhile. If it persists, inspect the attempt's ledger and work journal under the writer image root. For the causes that never clear, restore the capacity file that admitted the outstanding charges, or replace the volume (on ACA, the replica), as S2's capacity runbook describes. Never delete retained spools or ledger or journal records to clear it. |
-| `writer_image_space_insufficient` | 507 | Two meanings. **At a `--writer-profile disposable-v1` start:** the exact base's restore plan needs more free space than the image root has, or the free space cannot be measured. This refusal comes before the intent, so nothing is registered. Alternatively, the volume filled during the restore's download or replay, and the attempt is quarantined at stage `intent`. **On a running disposable writer:** the attempt's ledger has no reservable space for a snapshot spool or for an archive step's uploads, or a spool's copy filled the volume. The snapshot is not taken, a partial spool stays, and writes stay limited by the unarchived budget. A permitted restore whose strict space check fails answers it too. Retained snapshot spools count against the budget (decision 31): a capacity file sized without them runs out after a few snapshots. | Grow or free the writer image volume without deleting any attempt's retained work, then start again or let the archive retry. Never remove retained spools or downloads to make room. Size the capacity file's budget for the restore envelope plus (S+1) database-sized spools, where S is the scenario's declared snapshot count, plus at least 2 MiB of ledger overhead (decision 31(b)). |
+| `writer_image_space_insufficient` | 507 | Two meanings. **At a `--writer-profile disposable-v1` start:** the exact base's restore plan needs more free space than the image root has, or the free space cannot be measured. This refusal comes before the intent, so nothing is registered. Alternatively, the volume filled during the restore's download or replay, and the attempt is quarantined at stage `intent`. **On a running disposable writer:** the attempt's ledger has no reservable space for a snapshot spool or for an archive step's uploads, or a spool's copy filled the volume. The snapshot is not taken, a partial spool stays, and writes stay limited by the unarchived budget. A permitted restore whose strict space check fails answers it too. Retained snapshot spools count against the budget (decision 31): a capacity file sized without them runs out after a few snapshots. Once slice C installs the port, the live attempt reclaims each spool that a later confirmed snapshot supersedes (decision 31(c)), but failed, unknown and unsettled spools stay. | Grow or free the writer image volume without deleting any attempt's retained work, then start again or let the archive retry. Never remove retained spools or downloads to make room. Size the capacity file's budget for the restore envelope plus (S+1) database-sized spools, where S is the scenario's declared snapshot count, plus at least 2 MiB of ledger overhead (decision 31(b)). |
 | `cloud_backup_collection_disabled` | 409 | Collection is refused because the archive is quarantine-only: this server is a DD-009 disposable writer, the target's writer authority names a writer profile, or the target holds managed writer history (`writer-attempts/`) beside a missing or unmarked authority record. It is refused before the catalog is read, and nothing changes. | Leave the target's staging sets, pending deletions and late uploads in place; collection of a managed archive is not provided. Never delete or re-create the authority record or `writer-attempts/` objects to get past the refusal. |
 | `cloud_backup_drill_disabled` | 409 | A DD-009 disposable writer never drills a backup set: the download would land on its image volume, outside its reserved space. | Drill the set from another server. |
 | `cloud_backup_restore_disabled` | 409 | A DD-009 disposable writer never restores a backup set, for the same reason. | Restore offline from another server ([Restore an archive checkpoint offline](#restore-an-archive-checkpoint-offline)). |

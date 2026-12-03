@@ -982,11 +982,13 @@ thread_local! {
 }
 
 /// DD-009 S6 slice B2: copies the database, after [`prepare_snapshot`] and
-/// under the owner lock, into a new owner-only file at `path` that nothing
-/// removes (decision 24(j)). A name that exists refuses, and a failed copy
-/// leaves whatever it wrote. A full volume is 507
-/// `writer_image_space_insufficient`. Returns the bytes copied.
-pub(super) fn copy_retained(db: &mut Database, path: &FilePath) -> Result<u64, ApiError> {
+/// under the owner lock, into a new owner-only file at `path`. A name that
+/// exists refuses, and a failed copy leaves whatever it wrote. A full
+/// volume is 507 `writer_image_space_insufficient`. Returns the bytes
+/// copied and the file's identity, read from the handle that wrote it
+/// after its sync. Only the live attempt's runtime ever removes the file,
+/// once a later confirmed snapshot supersedes it (decision 31(c)).
+pub(super) fn copy_retained(db: &mut Database, path: &FilePath) -> Result<Retained, ApiError> {
     let failed = |action: &str, error: std::io::Error| {
         let message = format!("cannot {action} the snapshot spool: {error}");
         if super::writer_authority::image::is_full(&error) {
@@ -1002,10 +1004,22 @@ pub(super) fn copy_retained(db: &mut Database, path: &FilePath) -> Result<u64, A
         return Err(failed("copy", kind.into()));
     }
     let copied = copy_database(db, &mut file)?.map_err(|error| failed("copy", error))?;
+    let identity = super::backup_policy::reclaim::identity(&file);
     if let Some(directory) = path.parent() {
         admin::sync_directory(directory)?;
     }
-    Ok(copied)
+    Ok(Retained {
+        bytes: copied,
+        identity,
+    })
+}
+
+/// A retained snapshot spool's copy.
+pub(super) struct Retained {
+    pub bytes: u64,
+    /// `None` where it could not be read: the spool is then kept for the
+    /// attempt's life (decision 31(c)).
+    pub identity: Option<super::backup_policy::reclaim::FileId>,
 }
 
 /// Verifies the staged copy, publishes it without clobbering and writes its

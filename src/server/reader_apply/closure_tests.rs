@@ -4,24 +4,24 @@ use std::{cell::RefCell, collections::BTreeMap};
 
 type PinObjects = BTreeMap<String, Result<(Vec<u8>, String)>>;
 
-struct Fake {
-    owner: RefCell<Owner>,
-    entries: RefCell<Vec<Entry>>,
+pub(super) struct Fake {
+    pub(super) owner: RefCell<Owner>,
+    pub(super) entries: RefCell<Vec<Entry>>,
     fail_append: RefCell<bool>,
     lose_append_ack: RefCell<bool>,
     fail_release_after: RefCell<Option<usize>>,
     lose_release_ack: RefCell<bool>,
     fail_held_once: RefCell<bool>,
-    plan: RefCell<Plan>,
+    pub(super) plan: RefCell<Plan>,
     enrollment: RefCell<Vec<u8>>,
-    pins: RefCell<PinObjects>,
+    pub(super) pins: RefCell<PinObjects>,
     closures: RefCell<Vec<ReferenceClosure>>,
-    held: RefCell<BTreeMap<String, HeldReference>>,
+    pub(super) held: RefCell<BTreeMap<String, HeldReference>>,
     serving: RefCell<Vec<Serving>>,
-    route: RefCell<Route>,
-    drain: RefCell<DrainProof>,
-    journal: RefCell<BTreeMap<String, Vec<u8>>>,
-    events: RefCell<Vec<String>>,
+    pub(super) route: RefCell<Route>,
+    pub(super) drain: RefCell<DrainProof>,
+    pub(super) journal: RefCell<BTreeMap<String, Vec<u8>>>,
+    pub(super) events: RefCell<Vec<String>>,
     fail_route: RefCell<bool>,
     fail_drain: RefCell<bool>,
 }
@@ -184,7 +184,7 @@ fn closure(head: HeadRef) -> ReferenceClosure {
     }
 }
 
-fn fixture() -> (
+pub(super) fn fixture() -> (
     crate::server::cloud_recovery::tests::Env,
     VerifiedEnrollment,
     Fake,
@@ -234,13 +234,16 @@ fn fixture() -> (
         writer: target.writer_id.clone(),
         nonce: target.startup_attempt_nonce.clone(),
         binding_generation: target.memory_binding_generation,
-        enrollment: object(
+        authority: Authority::ReaderEnrollment(object(
             "ops/reader-materializations/tenant/app/g8/enrollment.json",
             &cloud::sha_hex(&record),
-        ),
+        )),
     };
     let mut binding = binding;
-    binding.enrollment.etag = "enrollment-etag".into();
+    let Authority::ReaderEnrollment(object) = &mut binding.authority else {
+        unreachable!()
+    };
+    object.etag = "enrollment-etag".into();
     let route = Route {
         generation: 8,
         sha256: "e".repeat(64),
