@@ -1353,7 +1353,7 @@ impl Runtime {
    - Then `create_new` (owner-only), the copy and the sync, and `settle_spool(Materialized { bytes })`. C measures U by walking the volume, so the spool's allocated bytes are already charged there. C therefore releases the reservation's whole outstanding amount, and the C1″ ledger removes the record (C1″ review, ruling 1). That is the only release. `Unsettled` and an unwind release nothing.
    - A failure after the reservation (a name that exists, a copy or sync error) calls `settle_spool(Unsettled)`. The whole reservation stays charged, and whatever exists stays.
    - An unwind runs no settle. An unsettled reservation stays charged by C's default.
-   - The spool is retained, and charged, for the attempt's whole life, on success, error and unwind. Nothing unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
+   - The spool is retained, and charged, on success, error and unwind, until decision 31(c) (below) reclaims it once a later confirmed snapshot supersedes it. Nothing else unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
      - **Decision 31 amends 24(j).**
        - (b) The S8 capacity-file generator budgets the retained spools: C ≥ U₀ + the restore envelope + (S+1)·L + H, with H ≥ 2 MiB and S declared per scenario.
        - (c) S3 owns it, and it comes before delivery, after C2 and B2's production wiring. The live attempt reclaims its own superseded spools, under these conditions:
@@ -1363,7 +1363,7 @@ impl Runtime {
          - never an `Unsettled`, failed, unknown or unwound spool, an image root, an archive object, a ledger or journal entry, or another attempt's root. Dead attempts stay whole for S6;
          - a durable reclamation entry (the set, the spool, its bytes, and the superseding set with its receipt) is written before the unlink. Any doubt means retain.
        - The IO spies then allow exactly the journaled reclamations and nothing else, with a mutant for each condition. In steady state, U ≤ U₀ + L + the failed or unknown spools.
-       - Until 31(c) lands, zero deletes hold.
+       - 31(c) is implemented against the fake port (see "Decision 31(c)", Implementation). Until slice C installs a real port, no runtime records a spool, so zero deletes still hold in production.
    - The legacy snapshot keeps its `NamedTempFile` byte for byte.
 2. **Uploads (shared work).**
    - `register_uploads` runs before the first store write of one step, with every data-store object the step can create: its exact name, role, SHA-256 and bytes (the byte ceiling).
@@ -1497,7 +1497,7 @@ impl Runtime {
        4. with a port, `reserve_spool`, then the binding check `Spool::check`;
        5. `ops::copy_retained`: create-new and owner-only, copy, then sync the file and its directory. A full volume is 507.
      - After the lock, `Spooling::settle` settles the reservation: `Materialized` only when the spool holds exactly L bytes, otherwise `Unsettled`. A failed settle is only logged.
-     - The spool is staged as `Staged::Spool(path)`, which nothing removes.
+     - The spool is staged as `Staged::Spool(path)`, which nothing removes (until decision 31(c)'s reclamation, below).
      - A legacy snapshot keeps `ops::snapshot`'s `NamedTempFile`. `ops::snapshot` is now `prepare_snapshot` plus `copy_database`, with the same effect.
   2. **Uploads (item 2).**
      - `Runtime::attach` gives the port to the `Sets` that `publish` and `archive_once` connect. It goes through `Runtime::attempt_work`, which:
@@ -1700,7 +1700,7 @@ impl Runtime {
     - S2's disposable tests then install a port. The fake is `cloud_backup::work::fake`.
   - Until C wires them, nothing outside the tests reaches `RestorePermit`, `Space::Permit` or `restore_permitted`. They carry `#[cfg_attr(not(test), allow(dead_code))]` until then.
   - `restore_permitted` takes S2d's seams through the shared bodies (C1): the inject seam, `during-restore-replay` and, since the merge below, F5's local and engine write reports.
-  - Decision 31(c), S3's own, after C2 and the B2 wiring: the live attempt reclaims its own superseded spools (port item 1). It is journaled before each unlink, and the IO spies change from zero deletes to exactly the journaled reclamations.
+  - Decision 31(c), S3's own, after C2 and the B2 wiring: the live attempt reclaims its own superseded spools (port item 1). It is journaled before each unlink, and the IO spies change from zero deletes to exactly the journaled reclamations. Done against the fake port: see "Decision 31(c)", Implementation.
 - **Merge of HA `700a5a96`** (`ab4af157`, for batch 27, at the coordinator's request). B2 (`b0e15282`) and HA's S2d F5 (batch 25) both changed the restore bodies.
   - There was one conflict, in `replay_checkpoints` (`cloud_backup/archive.rs`), and both sides are kept:
     - B2's `space.before_replay(..)`, where `Space::Legacy` is the previous `check_restore_space` call;
@@ -1890,9 +1890,9 @@ This section is that contract.
     - Retries every 30 s, with the outcome only in logs. Reporting it in `GET /v1/admin/cloud-backup`'s status would be an API change.
     - There is no process barrier between the opening and the record. The in-process tests cover that window. An S7 row for it would need a new decision-22 site, `after-latch-open-before-admission-record`.
 
-## Decision 31(c): the live attempt reclaims its own superseded spools (design for review)
+## Decision 31(c): the live attempt reclaims its own superseded spools (implemented against the fake port)
 
-**Status (2026-12-02): proposed; no code.** S2 accepted the port method for C2, with amendments that S2 revised the same day (item 2): the journal rotates by segment, so its bound never limits an attempt's life, and the half-bound watermark is withdrawn. The coordinator's review is pending. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it, and it lands after C2 and B2's production wiring. Until 31(c) lands, zero deletes hold.
+**Status (2026-12-03): implemented and tested against B2's fake port; see "Implementation" at the end of this section.** S2 accepted the port method for C2, with amendments that S2 revised the same day (item 2): the journal rotates by segment, so its bound never limits an attempt's life, and the half-bound watermark is withdrawn. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it. The coordinator's queue put it after the admission-evidence design and before the port-mandatory flip, against the fake port. Until slice C installs a real port, no runtime records a spool, so zero deletes still hold in production.
 
 1. **What may be reclaimed.** Each condition is the coordinator's; the mutant that removes it is in item 7.
    - Only by the live attempt's own runtime, and only from its in-memory spool record (item 3). Nothing scans a directory. A new attempt starts with an empty record and a fresh `backup-state` (`Runtime::open_attempt` refuses retained state), so it never reaches a dead attempt's spools. Dead attempts stay whole for S6.
@@ -2001,6 +2001,105 @@ This section is that contract.
      - a port-less runtime that reclaims;
      - a failed reclamation that fails the cycle.
 8. **Docs.** `docs/HA-ACA.md` gains the two events with the implementation. There is no new error code.
+
+### Implementation (2026-12-03, against B2's fake port)
+
+- **Base.** `302a6ef0` (the admission-evidence design), on the merge `0beb8ba0` of HA `ab294867` (batch 26b). HA is not merged again.
+- **Where.** All S3's files:
+  - new `src/server/backup_policy_reclaim.rs` (`backup_policy::reclaim`): the file identity (`FileId`, read from an open handle as `tenant_provisioning::seed`'s `facts` reads it), the no-follow open, the record (`Spools`) and the reclamation;
+  - new `src/server/backup_policy_reclaim_tests.rs` (`backup_policy::reclaim_tests`): the 12 tests below;
+  - `cloud_backup/work.rs`: `Reclamation`; `Superseding`, with `Superseding::of` (the receipt in the observation a head CAS returned); the required trait method `reclaim_spool`; and the fake's journal with C2's cross-check;
+  - `backup_policy.rs`: `Spooling::settle` also returns the spool to record, `Runtime.spools` holds the record, and `publish`'s HA branch hands each confirmed snapshot to `Spools::confirmed`, after its confirmation and before the run answers;
+  - `ops.rs`: `copy_retained` returns the spool's length and its identity, read from the handle that wrote it, after its sync;
+  - `backup_policy_b2_tests.rs`: the fixtures are `pub(super)`, the spies gain `retained_except` and `inotify::check_except`, and `b2_snapshot_spool_..`'s second snapshot now reclaims the first;
+  - `docs/HA-ACA.md`: a paragraph after the retention paragraph (the rule and the two events), and one sentence in the 507 row.
+- **What the implementation settled.** Items 1 to 6 are implemented as written, with these refinements.
+  1. **One slot.** Each confirmed snapshot supersedes the recorded spool, so the record holds at most one spool, the latest, and a cycle reclaims at most one. Item 4's "oldest first" and "stops this cycle's reclamations" never apply.
+  2. **A confirmed snapshot whose own spool cannot be recorded** (its `Materialized` settle was refused, or its identity could not be read) still supersedes the recorded spool. The slot is then empty, and its own spool is kept for the attempt's life.
+  3. **An entry carries the port that settled it** (`reclaim::Settled`). Only a runtime with a port can record a spool, by construction, and the reclamation journals through that same port.
+  4. **The order** (item 4): the journal, then the file check, then the fence, then the unlink and the directory sync. The first refusal keeps the spool. The slot already holds the new latest by then, so a refused spool is never offered again. A panic in the port propagates, as B2's do; the slot's lock is never held across the port call.
+  5. **The logs.** `writer_spool_reclaimed` (info: the spool, its set, its bytes and the superseding set) and `writer_spool_retained` (warn: the same, with `reason` `journal`, `identity`, `fence` or `unlink`, and a `detail`).
+  6. **The trait method is required.** C2 must implement `reclaim_spool`, with S2's cross-check, or the merge does not compile. A refusing default would hide an omission and let the spools pile up. The fake is the only implementer today.
+- **Tests.** 12 new in `server::backup_policy::reclaim_tests`, each with its own attempt nonce (0x70 to 0x84), and one changed B2 test.
+  - `reclaim_keeps_only_the_latest_confirmed_spool`: three confirmed snapshots. After the second the first is gone, and after the third the second; the third stays. The fake journaled exactly the first two:
+    - each with its own set and head, and the superseding set's receipt (set, head, revision and ETag, read back from the authority);
+    - each while its file was still there;
+    - the first after its superseding set's uploads settled.
+  - `reclaim_keeps_every_spool_whose_set_was_not_confirmed`: run 1 confirms, a middle run is not confirmed, and run 3 confirms. The middle run reclaims nothing, and run 3 reclaims run 1's spool only. Five middle runs:
+    - a refused upload;
+    - an unresolved head CAS (`writer_authority_unresolved`);
+    - a copy that fills the volume (unsettled);
+    - a store panic during the upload (unwound);
+    - a head CAS whose confirmation read is refused (`writer_authority_unavailable`: the receipt is not applied).
+  - `reclaim_keeps_a_spool_whose_materialized_settle_was_refused`: its confirmed set still supersedes the spool before it. It is never journaled; the next confirmed spool is.
+  - `reclaim_keeps_a_spool_without_an_identity`: the same shape, with its identity unreadable (`reclaim::NO_IDENTITY`).
+  - `reclaim_a_journal_refusal_keeps_the_spool_for_good`: the cycle answers its set, and the latch stays open. The spool is offered once and never again; the next spool is reclaimed.
+  - `reclaim_a_cross_check_refusal_keeps_the_spool`: the fake refuses, as C2 does, an unregistered spool, another path, other bytes and an earlier reclaim entry. Each keeps the spool, and the cycle answers its set.
+  - `reclaim_an_identity_mismatch_keeps_the_file`: between the journal entry and the check, the spool is replaced by another file with the same bytes, grown by one byte, or (Unix) replaced by a link to it. Nothing is unlinked.
+  - `reclaim_rechecks_the_fence_immediately_before_the_unlink`: the authority moves to a prepared transfer while the port journals. The recheck fences the writer, nothing is unlinked, and the cycle still answers its confirmed set.
+  - `reclaim_an_unlink_error_keeps_the_spool_for_good`: never offered again; the next spool is reclaimed.
+  - `reclaim_a_checkpoint_and_a_planted_file_reclaim_nothing`: a file planted in `staging` under a spool's name, and a checkpoint, reclaim nothing. The next snapshot reclaims only the spool before it.
+  - `reclaim_the_io_spies_see_exactly_the_journaled_reclamations`: across a superseding snapshot, the tree spy and (Linux) the event spy see exactly one removal, the journaled spool, and nothing else.
+  - `reclaim_steady_state_keeps_the_latest_and_the_unconfirmed`: six cycles, with a refused upload and a full volume among them. After each confirmed cycle, `staging` holds exactly the latest confirmed spool and the unconfirmed ones; three reclamations.
+  - Changed: `b2_snapshot_spool_is_reserved_before_it_exists_and_retained`. Its second snapshot now reclaims the first, journaled first, under `retained_except`.
+  - Pins, unchanged:
+    - `b2_a_port_less_disposable_runtime_retains_its_spools_uncharged`: no port, no record, and both spools stay;
+    - (f)'s legacy golden;
+    - `b2_zero_delete_at_the_real_entrypoints`, whose zero-delete rule still holds, because none of its steps confirms a second snapshot.
+- **Red.** The scaffold: the port method, its types and the fake's journal; a `reclaim` module with only the test hooks; and `ops.rs` and `backup_policy.rs` as at `302a6ef0`, plus the two module lines. Nothing reclaims.
+  - **Windows** (selector `reclaim_tests` and `b2_tests`): `test result: FAILED. 16 passed; 13 failed`. The 13 are the 12 new tests and `b2_snapshot_spool_..`, each at a reclamation assertion. For example:
+    - `the first spool is reclaimed`, with two spools left;
+    - `left: []` for the journal;
+    - `one reclamation, journaled before its unlink: []`.
+
+    The steady-state test first failed on a test defect, a write before the first baseline (`ArchiveNotReady`). Fixed, it failed red at `cycle 1`: two spools for one.
+  - **Linux** (WSL, stable 1.99.1; the selector also runs `legacy_tests`), with the final tests: `test result: FAILED. 17 passed; 13 failed`, the same 13.
+  - **Not failing-first:** none. Each of the 12 fails on the scaffold.
+  - **Test change after the red:** the identity test's last count included its own renamed spool (`Attempt::spools` lists every `snapshot-*` name). It now checks the two spools by name.
+- **Green.** Selector `server::backup_policy::reclaim_tests server::backup_policy::b2_tests server::backup_policy::legacy_tests`: on Windows 30 passed, 0 failed; on Linux 30 passed, 0 failed, with the inotify spy and the link case.
+- **Mutations** (`MC`).
+  - Each mutation is one exact, unique text replacement, or three in one file for MC13. They ran on this section's code, before its commit, through `mutate.py` in WSL (Ubuntu 24.04, stable 1.99.1). It journals each mutation and restores every file. After the batch, the six changed source files matched the Windows worktree byte for byte (SHA-256).
+  - One lane suffices. Linux runs every test, including the inotify spy and the link case, so it also sees MC12c and MC18, which only it can observe.
+  - Selector `server::backup_policy::reclaim_tests server::backup_policy::b2_tests` (29 tests).
+  - 19 mutants, all killed. The second column maps them onto item 7's list. Two of item 7's mutants cannot be written as code; they are pinned instead (after the table).
+
+  | ID | Item 7 | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|---|
+  | MC1 | No fence re-check | The `fence.archive_authorized()` check before the unlink removed | 28 passed, 1 failed | `reclaim_rechecks_the_fence_..`: the earlier spool is gone, one spool left of the two kept |
+  | MC2 | The fence checked before the journal entry | The fence check moved before `reclaim_spool` and the file check | 28 passed, 1 failed | The same: the transfer lands while the port journals, after the check |
+  | MC3 | A directory scan | After the record's reclamation, every other `snapshot-*` file in `staging` is removed | 19 passed, 10 failed | Ten, among them `reclaim_a_checkpoint_and_a_planted_file_..`, where the planted `snapshot-abab…ab.vlite` is removed, and the journal, cross-check, identity, unlink, fence and steady-state tests |
+  | MC5 | A refused `Materialized` settle reclaimed | `Ok(()) \| Err(_)` in `Spooling::settle`'s settle match | 28 passed, 1 failed | `reclaim_keeps_a_spool_whose_materialized_settle_was_refused`: `B is not recorded`, and B is journaled |
+  | MC6 | A failed publication's spool reclaimed | The spool recorded at its settle, before its publication, superseding the recorded spool with the authority's current head as the receipt | 17 passed, 12 failed | `b2_snapshot_spool_..` and every reclaim test but the identity test; for example `reclaim_a_journal_refusal_..`, `left: 0`, `right: 1` |
+  | MC7 | An unconfirmed set's spool reclaimed | `Spools::confirmed` called before the confirmation's `?` in `publish` | 28 passed, 1 failed | `reclaim_keeps_every_spool_whose_set_was_not_confirmed`, its receipt-not-applied case: `an unconfirmed set supersedes nothing` |
+  | MC8 | A spool superseded by an unconfirmed set reclaimed | Before the confirmation's `?`, the recorded spool reclaimed, superseded by this cycle's receipt | 28 passed, 1 failed | The same case and message |
+  | MC9 | The latest confirmed spool reclaimed | After the earlier spool, the slot's new latest reclaimed too | 15 passed, 14 failed | Fourteen, among them `b2_zero_delete_..` (`left: 0`, `right: 1`), `b2_snapshot_spool_..` (`the spool is retained, as uploaded`) and the steady-state test (`cycle 0`, no spool left) |
+  | MC10 | The unlink before the journal entry | `unlink` moved before `reclaim_spool` | 21 passed, 8 failed | Eight, among them `b2_snapshot_spool_..`: `the spool is journaled before its unlink` (the fake's `present` flag) |
+  | MC11 | An unlink after a journal refusal | `reclaim_spool`'s error ignored (`.ok()`) | 27 passed, 2 failed | `reclaim_a_journal_refusal_..`: the refused spool is gone; `reclaim_a_cross_check_refusal_..`: `an unregistered spool: the spool stays` |
+  | MC12 | An unlink after an identity mismatch | The file check (`unchanged`) removed | 28 passed, 1 failed | `reclaim_an_identity_mismatch_keeps_the_file`: `another file with the same bytes: the file at the spool's path is kept` |
+  | MC12b | The same | The length check removed (`if false && meta.len() != bytes`) | 28 passed, 1 failed | The same test: `one more byte: ..` |
+  | MC12c | The same | The file opened with `File::open`, which follows links | 28 passed, 1 failed | The same test: `a link to the spool: ..` (Unix only) |
+  | MC12d | The same | The identity comparison removed | 28 passed, 1 failed | The same test: `another file with the same bytes: ..` |
+  | MC13 | A refused reclamation retried at the next cycle | `reclaim` returns whether it reclaimed, and a refused spool goes back into the slot | 27 passed, 2 failed | `reclaim_a_journal_refusal_..` (`never offered again`, `left: 1`, `right: 0`) and `reclaim_an_unlink_error_..` (`never offered again`) |
+  | MC14 | A checkpoint confirmation that reclaims | After `confirm_checkpoint`, the recorded spool reclaimed, superseded by the authority's current head | 27 passed, 2 failed | `b2_zero_delete_..`: `checkpoint: staging/snapshot-… was removed, replaced or changed`; `reclaim_a_checkpoint_and_a_planted_file_..`: its journal |
+  | MC16 | A failed reclamation that fails the cycle | A refusal panics (`Err((reason, detail)) => panic!(..)`) | 24 passed, 5 failed | The five refusal tests, each with its reason: `journal: Persistence`, `journal: Invalid("reclaim of an unregistered spool")`, `identity: another file`, `fence: writer_authority_unavailable`, `unlink: permission denied` |
+  | MC17 | The IO spies | After the unlink, `backup-state/installation-id` removed too | 27 passed, 2 failed | `b2_snapshot_spool_..` and `reclaim_the_io_spies_..`: `installation-id was removed, replaced or changed` |
+  | MC18 | The IO spies | After the unlink, `installation-id` renamed away and back | 28 passed, 1 failed | `reclaim_the_io_spies_..` only, through the event spy: `Event { dir: "…/backup-state", name: "installation-id", mask: 64, .. } renames a file other than a new state temp` |
+
+  - Not written as code:
+    - **"An `Unsettled` spool reclaimed."** An `Unsettled` settle happens only when the copy failed, and then `Spooling::settle` returns the copy's error. The cycle fails at `staged.settle()?`, before any confirmation, and there is no `Retained` (length and identity) to record. Recording one would need a fabricated identity, which MC12d's check refuses. The full-volume case of `reclaim_keeps_every_spool_whose_set_was_not_confirmed` and the steady-state test pin it.
+    - **"A port-less runtime that reclaims."** A record (`reclaim::Settled`) holds the port that settled it, and a port-less runtime has none, so it records nothing by construction. `b2_a_port_less_disposable_runtime_retains_its_spools_uncharged` pins it.
+    - The regular-file check in `unchanged` is defence in depth and has no mutant. The no-follow open, the length and the identity already refuse anything else at that path, so no mutant of it alone could be killed.
+- **Validation**, on the mutants' tree: `302a6ef0` plus 31(c). HA is not merged again.
+  - `cargo fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` pass. Both `cargo check` builds (`--features server --lib` and `--features "server ha-fault-barriers" --lib`) finish with no warning.
+  - Full lib with `--features server`: 3399 passed, 0 failed, 10 ignored. That is 3387 at `0beb8ba0` plus the 12 new tests. With `--features "server ha-fault-barriers"`: 3437 passed, 0 failed, 10 ignored (3425 plus the 12). Both include:
+    - (f)'s golden and B2's 17;
+    - S2's disposable tests;
+    - C1″'s 22 `writer_authority::image::capacity` tests;
+    - the legacy selectors of design section 5.
+  - `graph_surface_parity`: 7 passed, 0 failed.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; every new item is crate-private. `python tests/admin_route_coverage.py`: PASS, 69 method/actions across 58 paths, unchanged. `python tests/graph_build_boundary.py` and `python tests/ci_workflows.py`: OK.
+  - `node tests/admin_tools.test.cjs` passes. `qualify-disposable-writer.test.ps1`: 2148 checks passed. `s8-scenarios.test.ps1`: 565 checks passed.
+  - On Linux (WSL, stable 1.99.1), the green selector passes: 30 tests, with the inotify spy and the link case.
 
 
 ## Change requests
