@@ -565,6 +565,84 @@ Slice C (decision 24(d) and (e): the capacity file and the reservation ledger) i
   5. The C2 startup order above.
 - **Queue.** The coordinator puts `authority seed-publish` (S5's facade, pool `9d105054`) after this push and before C2, as the S7 R02 and S8-03 critical path.
 
+## Seed publication: `authority seed-publish` (S5 23(c) facade `9d105054`)
+
+The coordinator queued this wiring before C2, as the S7 R02 and S8-03 critical path. Commits:
+- `f8e74e68`: merge of pool `9d105054` (S5's facade, rulings R1 and R2, on HA `b417e420`).
+- The next commit: the wiring, with the coordinator's ownership exception in `backup_policy.rs`.
+
+Code: `src/server/writer_authority.rs`, `tenant_provisioning.rs`, `backup_policy.rs` (visibility only), `src/bin/vlite-server.rs`, `tests/server_cli.rs`, `tests/writer_authority_azurite.rs` and `docs/HA-ACA.md`.
+
+- **The verb.** `vlite-server authority seed-publish --target-file <json> [--shared-key-file <path>] --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>` sits beside `init|show` in `AUTHORITY_USAGE` and in the binary's usage line. It runs inside the existing `authority` subcommand, which prints JSON and exits, so nothing serves and no listener binds.
+  - There is no `--lineage` and no writer-ID flag: both are the protocol's outputs. An encryption, profile or listener flag is "not an option of this command".
+  - Everything below runs before the facade seeds or writes anything:
+    1. the flags, each required;
+    2. the seed ID (32 lowercase hex) and the dimensions (a decimal integer), refused as `invalid_arguments`;
+    3. `tenant_provisioning::SeedPublication::new`, which builds the seed configuration: unencrypted, from the empty manifest, refusing unsupported dimensions (`seed_configuration_unsupported`);
+    4. the connection: `WriterAuthority::connect` builds the authority store, the target and the sets from the one target file;
+    5. the policy admission (confirmed by the coordinator): `read_writer_policy`, then `check_writer_target` against the connected target, then a required `disposable_writer` budget, else `invalid_arguments: archive_policy_invalid`;
+    6. the capture: `backup_policy::Admitted { policy, revision: Some(now) }.capture()`, the writer runtime's own builder.
+  - The facade then runs with `Guards::of(&store)`, the lifecycle guard beside the authority record, which a writer's claim also reads.
+  - The command prints the facade's receipt. The facade also writes that receipt create-only in the staging directory.
+- **The adapter.** `tenant_provisioning::SeedPublication` adapts the private seed types without widening `SeedConfig`. It always passes `Encryption::None` and the empty manifest.
+- **The ownership exception (granted).** In `backup_policy.rs`: `pub(super)` on `struct Admitted`, its fields `policy` and `revision`, and `fn capture`. This is visibility only, so the seed set's policy capture comes from the same builder as a writer runtime's.
+- **The injected connection.** `authority_command_with` now takes a connection that returns the whole `WriterAuthority` (store, target and sets). `init` and `show` use its store, as before.
+
+Agent decisions, for confirmation:
+1. The policy admission above (the coordinator confirmed it).
+2. `NOT_FROM_PANEL_ROUTES` is unchanged. Its scan reads only `tenant_provisioning.rs`, `tenant_provisioning/admin.rs` and `control_state.rs`, and the facade raises the three seed-publish codes in `seed/bootstrap.rs`. Listing them fails the test's own check. With the facade's snippet applied in a detached worktree at `f8e74e68`, `node --test tests/admin_tools.test.cjs` failed `codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES`, naming exactly the three codes. Their runbook rows, with `authority_identity_mismatch`'s, are in `docs/HA-ACA.md`.
+3. The receipt is printed whole, including the claim's full `writer_id` (it is in the facade's receipt schema). `authority show` prints only `writer_present`. The same receipt is in the staging directory.
+4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses.
+5. No environment variable is read, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction.
+
+Red:
+- The lib tests (Windows, `ha-fault-barriers`): `1 passed; 4 failed`. Each of the four new tests failed with `invalid_arguments: the verb must be init or show`; `authority_init_writes_the_requested_profile_and_show_names_it` passed on the new connection.
+- `tests/server_cli.rs` (Windows, with the wiring stashed): `0 passed; 2 failed`, on the old usage and on `the verb must be init or show`.
+
+Green (tests in `writer_authority::tests` unless noted):
+- `authority_seed_publish_prints_the_receipt_of_one_disposable_claim`:
+  - the printed receipt equals the receipt file;
+  - the authority is `disposable-v1`, `serving` at E=1, its head the receipt's, with no base;
+  - the seed set's capture is the admitted policy's (SHA-256 of its canonical JSON, retention fields and a revision);
+  - a rerun prints the same receipt and changes no authority bytes or objects.
+- `authority_seed_publish_refuses_its_arguments_before_any_effect`: each missing required flag; `--lineage`, `--writer-id`, `--writer-profile`, `--encryption-key-file`, `--secret-ref` and `--bind`; five bad seed IDs; seven non-decimal and three unsupported dimensions. The connection is never reached, the staging directory and both stores stay empty, and no value is echoed.
+- `authority_seed_publish_admits_only_a_disposable_policy_of_its_own_target`: an invalid, a disabled, a budgetless, a foreign-target and a missing policy file each refuse, with the staging directory and both stores untouched.
+- `authority_seed_publish_is_refused_while_the_lifecycle_guard_holds_writes`: `lifecycle_write_disabled` with no claim, head or data object; after the guard is released, the rerun publishes at E=1.
+- `a_published_seed_is_the_base_a_disposable_writer_restores_after_the_transfer` (Linux, or `ha-fault-barriers`): seed publication, then `prepare_transfer` (the seed head becomes the E=2 base), then `prepare_image` restores exactly the seed: the receipt's set and sequence at base epoch 1, an empty database of 3 dimensions.
+- `tests/server_cli.rs`: `authority_usage_lists_exactly_the_flags_each_verb_accepts` now checks three verbs from their `<verb> only` brackets. `authority_seed_publish_refuses_before_any_effect_and_exits_without_serving` covers the real binary: the protocol's outputs, a foreign policy and a missing target refuse before anything is seeded.
+- `tests/writer_authority_azurite.rs` `seed_publish_prints_its_receipt_and_a_rerun_reconstructs_it` (ignored; CI's `ha-azurite` lane): the real binary against Azurite 3.38.0 prints the receipt; `authority show` reads `disposable-v1`, `serving`, E=1, the receipt's head and no base; a rerun prints the same receipt and `show` is unchanged.
+
+Mutants: Windows `ha-fault-barriers` lib filters `writer_authority::tests::authority_seed_publish` and `writer_authority::tests::a_published_seed`. Each is a single edit, and all were killed.
+
+| ID | Single edit | Killing tests |
+|---|---|---|
+| SP1 | a policy without a `disposable_writer` budget is admitted | `authority_seed_publish_admits_only_a_disposable_policy_of_its_own_target` |
+| SP2 | a policy for another target is admitted (`check_writer_target`'s result is dropped) | the same |
+| SP3 | any nonempty seed ID reaches the target | `authority_seed_publish_refuses_its_arguments_before_any_effect` ("refused arguments must not reach the target") |
+| SP4 | non-decimal dimensions are not refused as arguments | the same |
+| SP5 | dimensions too large for `usize` become a supported count | the same ("must not reach the target") |
+| SP6 | `--lineage` is accepted (and ignored) by seed-publish | the same |
+| SP7 | the adapter asks for an encrypted seed | the receipt, guard and transfer tests (`seed_configuration_unsupported: encrypted seed publication is not supported`) |
+| SP8 | the capture names no admission revision | `authority_seed_publish_prints_the_receipt_of_one_disposable_claim` |
+| SP9 | the lifecycle guard is read under another prefix than the authority's | `authority_seed_publish_is_refused_while_the_lifecycle_guard_holds_writes` |
+
+The lane ran on a copy of the tree taken before the lint fix below (a test-only type alias). That tree's unmutated selection passed 6 of 6 in the green run.
+
+## Validation (seed publication, merged head `f8e74e68` plus the wiring)
+
+- `cargo fmt --all -- --check`: clean (Linux).
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` on Linux, stable 1.99.1 and 1.100.1: clean, after a test-local `type Edit = fn(&mut Value);` fixed `clippy::type_complexity` on the policy cases.
+  - The first stable run printed that error while its summary line said 0: `$(rustc --version)` inside the summary's `echo` reset `$?` before it was read.
+  - The runner now captures each exit code first. The same runner pattern recorded S2d's `d8e185c8` stable result, and that run's file ends in `Finished` with no diagnostics, so it stands.
+- `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV, Linux): clean.
+- `cargo test --locked --features server --lib --no-fail-fast`: Windows 3294 passed, 0 failed, 10 ignored; Linux 3357 passed, 0 failed, 10 ignored. That is S2d's 3273 and 3335, plus the facade's 17 tests and these four (five on Linux, where the transfer test also runs).
+- The seed selection (the six tests above, `authority_init_writes_the_requested_profile_and_show_names_it` included): 6 passed on Windows `ha-fault-barriers`, on Linux default and on Linux `ha-fault-barriers`.
+- `tests/server_cli.rs` 31 passed and `tests/server_writer_authority_cli.rs` 6 passed (Windows).
+- `tests/writer_authority_azurite.rs -- --ignored --test-threads=1` (Linux, a private Azurite 3.38.0 container): 5 passed, the new case included.
+- `node --test tests/admin_tools.test.cjs`: passed (it scans the changed `tenant_provisioning.rs`).
+- `python tests/api_reference.py`: OK, 952 public API items, unchanged. `vlite-server` subcommands and flags are outside its inventory.
+- `python tests/graph_build_boundary.py`: OK, 10 tests.
+
 ## D7 control command (owner-applied snippet)
 
 Coordinator, 2026-12-02: there is no live owner of `barrier/control*.rs`, so a pool worker applies this snippet as its brief; S2 does not implement it. The text below is S2d's snippet verbatim, with only its heading levels changed to fit this record. The coordinator folds in S2d's finding on the Linux `os error 11` flake in `control_tests`.
