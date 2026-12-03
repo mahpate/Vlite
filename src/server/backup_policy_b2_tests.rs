@@ -2,12 +2,15 @@
 //! disposable writer's archive work belongs to its startup attempt
 //! (decision 24(d), (e) and (j)).
 //! - Each snapshot's spool is cut, then reserved through slice C's port
-//!   before it exists, and retained, charged, for the attempt's whole life.
+//!   before it exists, and retained, charged, until a later confirmed
+//!   snapshot of the same attempt supersedes it (decision 31(c); see
+//!   `reclaim_tests`).
 //! - Each HA baseline or checkpoint registers its uploads before its first
 //!   write and settles them after it ends.
 //! - A permitted restore checks its space strictly.
 //! - Nothing at the real entrypoints deletes, renames or truncates
-//!   anything, except the runtime's atomic replacement of `state.json`.
+//!   anything, except the runtime's atomic replacement of `state.json` and
+//!   the reclamation of a superseded spool that the port journaled first.
 //!
 //! The port is the test fake, `cloud_backup::work::fake`.
 use super::s3_tests::{
@@ -36,7 +39,7 @@ const BUDGET: Budget = Budget {
     commits: 1 << 20,
     bytes: 1 << 40,
 };
-const PREFIX: &str = "vlite/prod/";
+pub(super) const PREFIX: &str = "vlite/prod/";
 
 // ------------------------------------------------------------- fixtures
 
@@ -131,7 +134,7 @@ fn spied(env: &Env, events: &Events) -> Connector {
 
 /// Which port the attempt's runtime has.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Port {
+pub(super) enum Port {
     /// None: the interim until slice C.
     None,
     /// The fake, for this attempt.
@@ -142,17 +145,17 @@ enum Port {
 
 /// A disposable writer whose archive runtime is its attempt's own
 /// (`Runtime::open_attempt_with`, as S2d builds it), on spied stores.
-struct Attempt {
-    env: Env,
-    store: AuthorityStore,
-    h: Handle,
-    root: tempfile::TempDir,
-    runtime: Arc<Runtime>,
-    events: Events,
-    port: Option<Arc<Fake>>,
+pub(super) struct Attempt {
+    pub(super) env: Env,
+    pub(super) store: AuthorityStore,
+    pub(super) h: Handle,
+    pub(super) root: tempfile::TempDir,
+    pub(super) runtime: Arc<Runtime>,
+    pub(super) events: Events,
+    pub(super) port: Option<Arc<Fake>>,
 }
 
-fn attempt(nonce: u8, port: Port) -> Attempt {
+pub(super) fn attempt(nonce: u8, port: Port) -> Attempt {
     let (env, store) = setup_disposable_as(BUDGET, nonce);
     let h = Handle::new(&env.service);
     let identity = h
@@ -196,20 +199,20 @@ fn attempt(nonce: u8, port: Port) -> Attempt {
 }
 
 impl Attempt {
-    fn backup_state(&self) -> PathBuf {
+    pub(super) fn backup_state(&self) -> PathBuf {
         self.root.path().join("backup-state")
     }
 
-    fn staging(&self) -> PathBuf {
+    pub(super) fn staging(&self) -> PathBuf {
         self.backup_state().join("staging")
     }
 
-    fn port(&self) -> &Fake {
+    pub(super) fn port(&self) -> &Fake {
         self.port.as_deref().expect("a ported attempt")
     }
 
     /// The spools in staging, by name, with their bytes.
-    fn spools(&self) -> BTreeMap<String, Vec<u8>> {
+    pub(super) fn spools(&self) -> BTreeMap<String, Vec<u8>> {
         std::fs::read_dir(self.staging())
             .unwrap()
             .map(|entry| entry.unwrap())
@@ -255,14 +258,14 @@ fn baseline_object(env: &Env, set_id: &str, role: &str) -> String {
 
 /// The position of the first event that starts with `prefix`.
 #[track_caller]
-fn at(events: &[String], prefix: &str) -> usize {
+pub(super) fn at(events: &[String], prefix: &str) -> usize {
     events
         .iter()
         .position(|event| event.starts_with(prefix))
         .unwrap_or_else(|| panic!("no `{prefix}` event in {events:#?}"))
 }
 
-fn count(events: &[String], prefix: &str) -> usize {
+pub(super) fn count(events: &[String], prefix: &str) -> usize {
     events
         .iter()
         .filter(|event| event.starts_with(prefix))
@@ -290,7 +293,7 @@ fn set_writes(events: &[String]) -> Vec<&String> {
 
 /// One file's length, SHA-256 and identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Seen {
+pub(super) struct Seen {
     len: u64,
     sha256: String,
     id: (u64, u64),
@@ -344,7 +347,7 @@ fn identity(_: &FilePath) -> (u64, u64) {
 }
 
 /// Every file under `root`, by its path relative to `root`.
-fn tree(root: &FilePath) -> BTreeMap<PathBuf, Seen> {
+pub(super) fn tree(root: &FilePath) -> BTreeMap<PathBuf, Seen> {
     let mut seen = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -374,9 +377,25 @@ fn tree(root: &FilePath) -> BTreeMap<PathBuf, Seen> {
 /// which the runtime replaces atomically.
 #[track_caller]
 fn retained(before: &BTreeMap<PathBuf, Seen>, after: &BTreeMap<PathBuf, Seen>, what: &str) {
+    retained_except(before, after, what, &BTreeSet::new());
+}
+
+/// Decision 31(c): as [`retained`], except that the files in `reclaimable`
+/// (paths relative to the root, each journaled by the port before the
+/// step's unlink) may be gone. Nothing else may be.
+#[track_caller]
+pub(super) fn retained_except(
+    before: &BTreeMap<PathBuf, Seen>,
+    after: &BTreeMap<PathBuf, Seen>,
+    what: &str,
+    reclaimable: &BTreeSet<PathBuf>,
+) {
     for (path, seen) in before {
         if path == FilePath::new("state.json") {
             assert!(after.contains_key(path), "{what}: state.json is gone");
+            continue;
+        }
+        if reclaimable.contains(path) && !after.contains_key(path) {
             continue;
         }
         assert_eq!(
@@ -390,13 +409,13 @@ fn retained(before: &BTreeMap<PathBuf, Seen>, after: &BTreeMap<PathBuf, Seen>, w
 
 /// The event spy, where the kernel reports file events.
 #[cfg(target_os = "linux")]
-mod inotify {
+pub(super) mod inotify {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
     /// One kernel file event in a watched directory.
     #[derive(Clone, Debug)]
-    pub(super) struct Event {
+    pub(in crate::server::backup_policy) struct Event {
         pub dir: PathBuf,
         pub name: String,
         pub mask: u32,
@@ -404,13 +423,13 @@ mod inotify {
     }
 
     /// Watches directories for every creation, change, rename and removal.
-    pub(super) struct Watch {
+    pub(in crate::server::backup_policy) struct Watch {
         fd: i32,
         dirs: BTreeMap<i32, PathBuf>,
     }
 
     impl Watch {
-        pub(super) fn new(dirs: &[&Path]) -> Self {
+        pub(in crate::server::backup_policy) fn new(dirs: &[&Path]) -> Self {
             // SAFETY: no arguments but flags; the descriptor is owned here.
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             assert!(
@@ -445,7 +464,7 @@ mod inotify {
         }
 
         /// Every event since the watch began or was last drained.
-        pub(super) fn drain(&mut self) -> Vec<Event> {
+        pub(in crate::server::backup_policy) fn drain(&mut self) -> Vec<Event> {
             let mut events = Vec::new();
             let mut buffer = vec![0u8; 1 << 16];
             loop {
@@ -501,15 +520,34 @@ mod inotify {
         state_dir: &Path,
         what: &str,
     ) -> BTreeSet<(PathBuf, String)> {
+        check_except(events, state_dir, what, &BTreeSet::new())
+    }
+
+    /// Decision 31(c): as [`check`], except that the step may unlink each
+    /// file in `reclaimable` (directory and name, each journaled by the
+    /// port before the step's unlink), and nothing else.
+    #[track_caller]
+    pub(in crate::server::backup_policy) fn check_except(
+        events: &[Event],
+        state_dir: &Path,
+        what: &str,
+        reclaimable: &BTreeSet<(PathBuf, String)>,
+    ) -> BTreeSet<(PathBuf, String)> {
         let mut created = BTreeSet::new();
         let mut moving = BTreeMap::new();
         for event in events {
             let key = (event.dir.clone(), event.name.clone());
             assert_eq!(
-                event.mask & (libc::IN_DELETE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF),
+                event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF),
                 0,
-                "{what}: {event:?} removes or moves a watched file"
+                "{what}: {event:?} removes or moves a watched directory"
             );
+            if event.mask & libc::IN_DELETE != 0 {
+                assert!(
+                    reclaimable.contains(&key),
+                    "{what}: {event:?} removes a file that was not journaled for reclamation"
+                );
+            }
             if event.mask & libc::IN_CREATE != 0 {
                 created.insert(key.clone());
             }
@@ -552,7 +590,8 @@ mod inotify {
 /// exists, under the attempt's own `staging`, then created, copied and
 /// settled as materialized, before the baseline registers its uploads.
 /// The spool stays: the database's exact bytes, as uploaded. A second
-/// snapshot takes a new spool and leaves the first untouched.
+/// snapshot takes a new spool. Once that set is confirmed, the first spool
+/// is journaled, then reclaimed (decision 31(c)), and nothing else changes.
 #[test]
 fn b2_snapshot_spool_is_reserved_before_it_exists_and_retained() {
     let a = attempt(0x51, Port::Own);
@@ -615,15 +654,28 @@ fn b2_snapshot_spool_is_reserved_before_it_exists_and_retained() {
         format!("settle_spool {name} materialized {}", spool.source_bytes)
     );
 
-    // A second snapshot: a new spool; the first one keeps its identity and
-    // bytes.
+    // A second snapshot: a new spool. The first one, superseded by a
+    // confirmed set, is journaled, then reclaimed; nothing else changes.
     write(&a.env, 100).unwrap();
     let before = tree(&a.backup_state());
     a.runtime.run_now(&a.h).unwrap();
-    retained(&before, &tree(&a.backup_state()), "second snapshot");
+    let first = PathBuf::from(STAGING).join(name);
+    retained_except(
+        &before,
+        &tree(&a.backup_state()),
+        "second snapshot",
+        &BTreeSet::from([first]),
+    );
     let spools = a.spools();
-    assert_eq!(spools.len(), 2, "{:?}", spools.keys());
+    assert_eq!(spools.len(), 1, "{:?}", spools.keys());
+    assert!(!spools.contains_key(name), "{:?}", spools.keys());
     assert_eq!(a.port().spools.lock().unwrap().len(), 2);
+    let reclaims = a.port().reclaims.lock().unwrap().clone();
+    let [(reclaimed, present)] = reclaims.as_slice() else {
+        panic!("one reclamation expected: {reclaims:?}");
+    };
+    assert_eq!(&reclaimed.spool, name);
+    assert!(present, "the spool is journaled before its unlink");
 }
 
 /// Port section, items 1 and 4: a refused or unbound reservation creates
