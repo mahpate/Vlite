@@ -226,6 +226,11 @@ impl WriterFence {
         self.budget().is_some()
     }
 
+    /// A disposable writer's startup attempt; `None` for any other fence.
+    pub(super) fn attempt(&self) -> Option<attempt::AttemptIdentity> {
+        self.with_admission(|_, admission| admission.identity().clone())
+    }
+
     /// The disposable writer's unarchived budget, fixed for the attempt.
     pub(super) fn budget(&self) -> Option<admission::Budget> {
         self.inner.as_ref().and_then(|inner| inner.budget)

@@ -23,6 +23,9 @@ use crate::server::{
 pub(in crate::server) const CAPACITY_SCHEMA: &str = "vlite.writer-image-capacity/1";
 pub(in crate::server) const MAX_CAPACITY_FILE_BYTES: u64 = 16 * 1024;
 pub(in crate::server) const CAPACITY_DIR: &str = "capacity-v1";
+const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
+const MAX_VOLUME_BYTES: u64 = 4 * 1024;
+const MAX_WALK_ENTRIES: usize = 100_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +66,16 @@ impl CapacityFile {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(invalid("capacity input is not a regular file"));
         }
-        let file = File::open(path).map_err(|_| invalid("cannot open capacity file"))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(path)
+            .map_err(|_| invalid("cannot open capacity file"))?;
         if !file
             .metadata()
             .map_err(|_| invalid("cannot inspect capacity file"))?
@@ -253,6 +265,7 @@ struct Charge {
 struct Ledger {
     schema: String,
     volume: String,
+    file_sha256: String,
     revision: u64,
     reservations: Vec<Charge>,
 }
@@ -304,7 +317,7 @@ fn lock(file: &File, exclusive: bool) -> Evidence<()> {
     }
 }
 
-fn regular(path: &Path) -> Evidence<File> {
+fn regular(path: &Path, writable: bool) -> Evidence<File> {
     let metadata = fs::symlink_metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Unknown::Missing("capacity metadata")
@@ -315,15 +328,54 @@ fn regular(path: &Path) -> Evidence<File> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(Unknown::Invalid("capacity metadata is not a regular file"));
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
         .open(path)
-        .map_err(|_| Unknown::Unreadable("capacity metadata"))
+        .map_err(|_| Unknown::Unreadable("capacity metadata"))?;
+    if !file
+        .metadata()
+        .map_err(|_| Unknown::Unreadable("capacity metadata"))?
+        .is_file()
+    {
+        return Err(Unknown::Invalid("capacity metadata is not a regular file"));
+    }
+    Ok(file)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Evidence<T> {
-    serde_json::from_reader(regular(path)?).map_err(|_| Unknown::Invalid("capacity metadata JSON"))
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Evidence<T> {
+    let mut bytes = Vec::new();
+    regular(path, false)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unknown::Unreadable("capacity metadata"))?;
+    if bytes.len() as u64 > limit {
+        return Err(Unknown::Invalid("capacity metadata size"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Unknown::Invalid("capacity metadata JSON"))
+}
+
+fn check_lock_path(file: &File, path: &Path) -> Evidence<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file
+            .metadata()
+            .map_err(|_| Unknown::Unreadable("ledger lock"))?;
+        let current =
+            fs::symlink_metadata(path).map_err(|_| Unknown::Invalid("capacity lock replaced"))?;
+        if opened.dev() != current.dev() || opened.ino() != current.ino() {
+            return Err(Unknown::Invalid("capacity lock replaced"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, path);
+    Ok(())
 }
 
 impl Volume {
@@ -380,7 +432,7 @@ impl Volume {
             private_file(&lock_path).map_err(|_| Unknown::Persistence)?
         } else {
             loop {
-                match regular(&lock_path) {
+                match regular(&lock_path, true) {
                     Err(Unknown::Missing(_)) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -389,6 +441,7 @@ impl Volume {
             }
         };
         lock(&guard, true)?;
+        check_lock_path(&guard, &lock_path)?;
         let volume_path = directory.join("volume.json");
         while !initialized
             && !volume_path
@@ -400,8 +453,12 @@ impl Volume {
             }
             drop(guard);
             std::thread::sleep(Duration::from_millis(5));
-            guard = regular(&lock_path)?;
+            guard = regular(&lock_path, true)?;
             lock(&guard, true)?;
+            check_lock_path(&guard, &lock_path)?;
+        }
+        if self::identity(root)? != identity {
+            return Err(Unknown::Invalid("volume identity"));
         }
         if initialized {
             for entry in fs::read_dir(root).map_err(|_| Unknown::Unreadable("root entries"))? {
@@ -437,12 +494,13 @@ impl Volume {
             volume.write_ledger(&Ledger {
                 schema: "vlite.writer-image-ledger/1".into(),
                 volume: record.volume,
+                file_sha256: file.file_sha256.clone(),
                 revision: 1,
                 reservations: Vec::new(),
             })?;
             sync_dir(root)?;
         }
-        let record: VolumeRecord = read_json(&volume_path)?;
+        let record: VolumeRecord = read_json(&volume_path, MAX_VOLUME_BYTES)?;
         if record.schema != "vlite.writer-image-volume/1"
             || !hex(&record.volume, 32)
             || record.volume.bytes().all(|b| b == b'0')
@@ -480,18 +538,24 @@ impl Volume {
 
     fn locked(&self, exclusive: bool) -> Evidence<File> {
         if identity(&self.0.root)? != self.0.identity {
-            return Err(Unknown::Invalid("volume identity changed"));
+            return Err(Unknown::Invalid("volume identity"));
         }
-        let file = regular(&self.directory().join("ledger.lock"))?;
+        let path = self.directory().join("ledger.lock");
+        let file = regular(&path, true)?;
         lock(&file, exclusive)?;
+        check_lock_path(&file, &path)?;
+        if identity(&self.0.root)? != self.0.identity {
+            return Err(Unknown::Invalid("volume identity"));
+        }
         Ok(file)
     }
 
     fn read_ledger(&self) -> Evidence<Ledger> {
-        let ledger: Ledger = read_json(&self.directory().join("ledger.json"))?;
+        let ledger: Ledger = read_json(&self.directory().join("ledger.json"), MAX_LEDGER_BYTES)?;
         let mut ids = std::collections::HashSet::new();
         if ledger.schema != "vlite.writer-image-ledger/1"
             || ledger.volume != self.id()
+            || !hex(&ledger.file_sha256, 64)
             || ledger.revision == 0
             || ledger.reservations.iter().any(|r| {
                 !hex(&r.id, 32)
@@ -508,15 +572,19 @@ impl Volume {
         {
             return Err(Unknown::Invalid("capacity ledger"));
         }
-        totals(&ledger)?;
+        totals(&ledger).map_err(|_| Unknown::Invalid("capacity ledger"))?;
         Ok(ledger)
     }
 
     fn write_ledger(&self, ledger: &Ledger) -> Evidence<()> {
+        let bytes = serde_json::to_vec(ledger).map_err(|_| Unknown::Persistence)?;
+        if bytes.len() as u64 > MAX_LEDGER_BYTES {
+            return Err(Unknown::Capacity);
+        }
         let directory = self.directory();
         let temporary = directory.join(format!("ledger.json.{}.tmp", &nonce()?[..16]));
         let mut file = private_file(&temporary).map_err(|_| Unknown::Persistence)?;
-        file.write_all(&serde_json::to_vec(ledger).map_err(|_| Unknown::Persistence)?)
+        file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|_| Unknown::Persistence)?;
         fs::rename(&temporary, directory.join("ledger.json")).map_err(|_| Unknown::Persistence)?;
@@ -545,12 +613,27 @@ impl Volume {
         })
     }
 
+    fn check_binding(&self, ledger: &Ledger) -> Evidence<()> {
+        if ledger.file_sha256 != self.0.file.file_sha256
+            && ledger
+                .reservations
+                .iter()
+                .any(|r| r.bytes > 0 || r.inodes > 0)
+        {
+            return Err(Unknown::Invalid("capacity file mismatch"));
+        }
+        Ok(())
+    }
+
     pub(in crate::server) fn release(
         &self,
         reservation: &str,
         bytes: u64,
         inodes: u64,
     ) -> Evidence<()> {
+        if bytes == 0 && inodes == 0 {
+            return Err(Unknown::Invalid("empty release"));
+        }
         let _guard = self.locked(true)?;
         let mut ledger = self.read_ledger()?;
         let record = ledger
@@ -563,6 +646,7 @@ impl Volume {
         }
         record.bytes -= bytes;
         record.inodes -= inodes;
+        ledger.reservations.retain(|r| r.bytes > 0 || r.inodes > 0);
         ledger.revision = ledger.revision.checked_add(1).ok_or(Unknown::Persistence)?;
         self.write_ledger(&ledger)
     }
@@ -598,6 +682,7 @@ impl CapacityReservation for Work {
     fn sample(&self) -> Evidence<CapacitySample> {
         let _guard = self.volume.locked(false)?;
         let ledger = self.volume.read_ledger()?;
+        self.volume.check_binding(&ledger)?;
         self.volume
             .sample_with(&ledger, measure(&self.volume.0.root)?)
     }
@@ -612,6 +697,10 @@ impl CapacityReservation for Work {
         }
         let _guard = self.volume.locked(true)?;
         let mut ledger = self.volume.read_ledger()?;
+        if ledger.revision != sample.revision {
+            return Err(Unknown::Changed);
+        }
+        self.volume.check_binding(&ledger)?;
         let expected = self.volume.sample_with(
             &ledger,
             Usage {
@@ -638,6 +727,7 @@ impl CapacityReservation for Work {
             peak_inodes: peak.inodes,
             sample_revision: sample.revision,
         });
+        ledger.file_sha256 = self.volume.0.file.file_sha256.clone();
         ledger.revision = ledger.revision.checked_add(1).ok_or(Unknown::Persistence)?;
         self.volume.write_ledger(&ledger)?;
         Ok(Reservation {
@@ -696,7 +786,29 @@ pub(in crate::server) fn inject_measurement(root: &Path, measured: Option<Measur
     MEASUREMENTS
         .lock()
         .expect("capacity measurement injection poisoned")
-        .insert(root.to_path_buf(), measured);
+        .insert(injection_key(root), measured);
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+fn injection_key(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+static WALK_CAPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(any(test, feature = "ha-fault-barriers"))]
+pub(in crate::server) fn inject_walk_cap(root: &Path, cap: Option<usize>) {
+    let mut caps = WALK_CAPS
+        .lock()
+        .expect("capacity walk cap injection poisoned");
+    let key = injection_key(root);
+    if let Some(cap) = cap {
+        caps.insert(key, cap);
+    } else {
+        caps.remove(&key);
+    }
 }
 
 #[cfg(any(test, feature = "ha-fault-barriers"))]
@@ -710,7 +822,7 @@ pub(in crate::server) fn inject_filesystem(root: &Path, name: Option<&str>) {
     FILESYSTEMS
         .lock()
         .expect("capacity filesystem injection poisoned")
-        .insert(root.to_path_buf(), name.map(str::to_owned));
+        .insert(injection_key(root), name.map(str::to_owned));
 }
 
 fn measure(root: &Path) -> Evidence<Usage> {
@@ -718,7 +830,7 @@ fn measure(root: &Path) -> Evidence<Usage> {
     if let Some(value) = MEASUREMENTS
         .lock()
         .map_err(|_| Unknown::Unreadable("measurement injection"))?
-        .get(root)
+        .get(&injection_key(root))
     {
         return value
             .map(|m| Usage {
@@ -808,7 +920,7 @@ fn filesystem(root: &Path) -> Evidence<String> {
     if let Some(value) = FILESYSTEMS
         .lock()
         .map_err(|_| Unknown::Unreadable("filesystem injection"))?
-        .get(root)
+        .get(&injection_key(root))
     {
         return value
             .clone()
@@ -819,7 +931,7 @@ fn filesystem(root: &Path) -> Evidence<String> {
 
 #[cfg(target_os = "linux")]
 fn native_filesystem(root: &Path) -> Evidence<String> {
-    let magic = statfs(root)?.f_type as u64;
+    let magic = statfs(root)?.f_type as u32 as u64;
     Ok(match magic {
         0xef53 => "ext4".into(),
         0x58465342 => "xfs".into(),
@@ -843,7 +955,15 @@ fn native_measure(root: &Path) -> Evidence<Usage> {
         .metadata()
         .map_err(|_| Unknown::Unreadable("root metadata"))?
         .dev();
-    let used = walk(root, device, entry_metadata)?;
+    let cap = MAX_WALK_ENTRIES;
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    let cap = WALK_CAPS
+        .lock()
+        .map_err(|_| Unknown::Unreadable("walk cap injection"))?
+        .get(&injection_key(root))
+        .copied()
+        .unwrap_or(cap);
+    let used = walk(root, device, cap, entry_metadata)?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: the directory fd and output buffer are valid for fstatvfs.
     if unsafe { libc::fstatvfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -892,14 +1012,19 @@ fn entry_metadata(path: &Path) -> Evidence<Entry> {
     })
 }
 
-fn walk(root: &Path, device: u64, inspect: impl Fn(&Path) -> Evidence<Entry>) -> Evidence<u64> {
+fn walk(
+    root: &Path,
+    device: u64,
+    cap: usize,
+    inspect: impl Fn(&Path) -> Evidence<Entry>,
+) -> Evidence<u64> {
     let mut pending = vec![root.to_path_buf()];
     let mut visited = std::collections::HashSet::new();
     let mut entries = 0usize;
     let mut used = 0u64;
     while let Some(path) = pending.pop() {
         entries += 1;
-        if entries > 100_000 {
+        if entries > cap {
             return Err(Unknown::Unreadable("volume entry limit"));
         }
         let metadata = inspect(&path)?;
@@ -916,7 +1041,7 @@ fn walk(root: &Path, device: u64, inspect: impl Fn(&Path) -> Evidence<Entry>) ->
                 for entry in
                     fs::read_dir(path).map_err(|_| Unknown::Unreadable("volume subtree"))?
                 {
-                    if pending.len() >= 100_000 - entries {
+                    if pending.len() >= cap - entries {
                         return Err(Unknown::Unreadable("volume entry limit"));
                     }
                     pending.push(

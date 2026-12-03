@@ -380,6 +380,17 @@ pub(super) struct Journal {
     /// Set by the sealing CAS once no step is uncertain; no further action
     /// may be recorded (so none can be dispatched) after it.
     pub(super) closed: bool,
+    /// DD-009 slice E (decision 23(e), ruling D1): the transfer suffix's
+    /// state (`suffix_journal::SuffixState`). The suffix's own claim sets it
+    /// and nothing clears it: from then on the operation is owned in
+    /// suffix-only mode, so the generic claim, every generic journal
+    /// mutation (fenced or by attempt), [`Operations::holds`] and the
+    /// generic seal refuse it (`operation_suffix_only`), and only the
+    /// suffix's own methods change it. Absent on every other journal, whose
+    /// bytes it leaves unchanged. A binary that predates it refuses a
+    /// journal that has it (an unknown field), which fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) suffix: Option<suffix_journal::SuffixState>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -663,8 +674,12 @@ fn current(journal: &Journal, mark: u64, epoch: Option<u64>) -> Result<(), ApiEr
 
 /// The journal is owned by `attempt` and, for a fenced caller, still at
 /// its fence generation `epoch`. A superseded generation is refused first,
-/// whoever owns the journal now.
+/// whoever owns the journal now. An operation its transfer suffix owns is
+/// owned by no generic caller (`operation_suffix_only`, ruling D1).
 fn owned(journal: &Journal, attempt: &str, epoch: Option<u64>) -> Result<(), ApiError> {
+    if journal.suffix.is_some() {
+        return Err(suffix_only());
+    }
     if epoch.is_some_and(|epoch| epoch != journal.fence) {
         return Err(fence_stale());
     }
@@ -672,6 +687,16 @@ fn owned(journal: &Journal, attempt: &str, epoch: Option<u64>) -> Result<(), Api
         return Err(not_owner());
     }
     Ok(())
+}
+
+/// DD-009 slice E (ruling D1): a generic claim, journal change or seal of
+/// an operation its transfer suffix owns. Only the suffix's own methods
+/// act on it.
+fn suffix_only() -> ApiError {
+    conflict(
+        "operation_suffix_only",
+        "the operation is owned by its transfer suffix (T landed), and only the suffix's own steps may claim, change or seal it",
+    )
 }
 
 fn step_conflict() -> ApiError {
@@ -1079,6 +1104,7 @@ impl Operations {
                     fence: 0,
                     steps: Vec::new(),
                     closed: false,
+                    suffix: None,
                 },
                 None,
             ),
@@ -1186,7 +1212,10 @@ impl Operations {
     /// owner's later journal mutations whatever its identity or token. The
     /// fence high-water mark is raised after the journal write (review R1);
     /// if that fails the claim reports an error and a retry by the same
-    /// attempt raises it without changing the journal.
+    /// attempt raises it without changing the journal. An operation its
+    /// transfer suffix owns is never claimed here, by its owner or with a
+    /// proof (`operation_suffix_only`, ruling D1): only the suffix's own
+    /// claim takes it over.
     pub(super) fn claim(
         &self,
         operation_id: &str,
@@ -1202,6 +1231,7 @@ impl Operations {
         };
         let held =
             self.update_journal(operation_id, |journal| match journal.attempt.as_deref() {
+                _ if journal.suffix.is_some() => Err(suffix_only()),
                 Some(owner) if owner == attempt => Ok((None, fence(journal.claim_epoch(attempt)))),
                 Some(owner)
                     if prior.is_none_or(|proof| {
@@ -1525,8 +1555,13 @@ impl Operations {
             transfer::check_cancellable(self, intent)?;
         }
         // Close the journal by CAS so no action can be recorded (and so
-        // dispatched) between this check and the terminal write.
+        // dispatched) between this check and the terminal write. A journal
+        // its transfer suffix owns is sealed by the suffix alone (ruling
+        // D1; slice E's transfer seal): this generic seal refuses it.
         self.update_journal(&intent.operation_id, |journal| {
+            if journal.suffix.is_some() {
+                return Err(suffix_only());
+            }
             if journal
                 .steps
                 .iter()
@@ -2870,6 +2905,12 @@ pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+// DD-009 slice E: the transfer suffix's journal methods. The file sits with
+// the suffix's other files, but the module is this one's child, so it
+// shares the journal's private compare-and-swap, fence and high-water
+// helpers instead of keeping a second owner store (ruling D1).
+#[path = "failover_suffix/journal.rs"]
+mod suffix_journal;
 mod transfer;
 mod worker;
 
@@ -2878,6 +2919,60 @@ pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_co
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
 pub(in crate::server) use transfer::TransferLanded;
+
+/// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
+/// over the private seed types (S2 owns its parsing and policy admission).
+/// The seed is always unencrypted and initialized from the empty manifest.
+pub(super) struct SeedPublication {
+    installation: String,
+    scope: String,
+    staging: std::path::PathBuf,
+    seed_id: String,
+    config: seed::SeedConfig,
+}
+
+impl SeedPublication {
+    /// Refuses unsupported dimensions before any effect.
+    pub(super) fn new(
+        installation: String,
+        scope: String,
+        staging: std::path::PathBuf,
+        seed_id: String,
+        dimensions: usize,
+    ) -> Result<Self, ApiError> {
+        let config =
+            seed::SeedConfig::new(dimensions, seed::Encryption::None, br#"{"mode":"empty"}"#)?;
+        Ok(Self {
+            installation,
+            scope,
+            staging,
+            seed_id,
+            config,
+        })
+    }
+
+    /// Runs the facade and returns its serialized receipt.
+    pub(super) fn publish(
+        &self,
+        authority: &AuthorityStore,
+        sets: &super::cloud_backup::Sets,
+        guards: &Guards,
+        policy: &super::cloud_backup::PolicyCapture,
+    ) -> Result<serde_json::Value, ApiError> {
+        let receipt = seed::bootstrap::seed_publish(&seed::bootstrap::Publish {
+            authority,
+            sets,
+            guards,
+            policy,
+            installation: &self.installation,
+            scope: &self.scope,
+            staging: &self.staging,
+            seed_id: &self.seed_id,
+            config: &self.config,
+        })?;
+        serde_json::to_value(receipt).map_err(internal)
+    }
+}
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {
