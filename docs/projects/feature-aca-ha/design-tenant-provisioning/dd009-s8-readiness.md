@@ -1,6 +1,6 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2 and its follow-ups F2b and F2c. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
@@ -226,14 +226,16 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | S6 slice C, wired by S2's slice C2 (24(d)) | Every disposable writer start, so w0 and w1 | Not yet encoded: `configurations.capacity` stays hash-only. Section 8 designs the generator |
 | The capacity secret in `templates.ps1` | The writers' secret sets, which are exactly `templates.ps1`'s generation-1 sets (D3 ruling 1) | Section 8 |
 | An approved capacity measurement manifest | The capacity file's budget and envelope (24(d)) | Section 8 |
+| S6 C1″ (`1cd33b88`, in batch 27): `MAX_LEDGER_BYTES` is 1 MiB | The capacity file's headroom H (decision 31(b)) | Section 8 |
+| Each writer scenario's S (decision 31(b)), and decision 31(c) (S3) | The capacity file's budget check | Declared with the driver steps; re-derived when 31(c) lands (section 8) |
 | The S8 driver steps (23(f): the CI child), after S5 slice E | Every live and refusal row | Run refuses before any scenario step |
 | S7's scenario rows (decision 29) | The offline rows that cite them | Section 6 names each row's S7 cases |
 
 - **The reader app.** K1b and K2b are on HA (batches 16 and 18b), but lifting rd's refusal is more than a flag.
   - Its `reader.json` is the exact `generate_dd009` output for a `VerifiedEnrollment`, derived from the run's own authenticated `claim.json` and `first-head.json`. So rd can only be created after a writer's claim, which makes it a driver step.
-  - No product entry point produces that output. `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and on HA `700a5a96` nothing outside their tests calls them. `set_readers` takes a submitted reader profile and, for a managed tenant, checks it against the authenticated derivation, but for the seeded tenant it refuses first, at `archive_target_unbound` (ruling B).
+  - No product entry point produces that output. `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and on HA `ab294867` nothing outside their tests calls them. `set_readers` takes a submitted reader profile and, for a managed tenant, checks it against the authenticated derivation, but for the seeded tenant it refuses first, at `archive_target_unbound` (ruling B).
   - S8-09 therefore needs a product CR (for example a read-only CLI that runs `enrollment::verify` and prints `generate_dd009`'s bytes), or a coordinator ruling. This is open.
-- **The capacity flag.** It is not in `src` at HA `700a5a96`. S6 slice C1's parser is on `mahpate-ha-c1-capacity` (`bd1b126f`); section 8 follows it.
+- **The capacity flag.** S6 slice C1's parser has been on HA since batch 26 (C1′ `bd1b126f`, in HA `ab294867`), and section 8 follows it. No writer start reads a capacity file yet: `--writer-image-capacity-file` is not in `src`, because S2's slice C2 wires it.
 - **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
 
 ## 3. Gaps G1-G13: how each was resolved
@@ -262,7 +264,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2152 checks | 2152 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2155 checks | 2155 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 559 checks | 559 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 263 checks | 263 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 168 checks | 168 checks |
@@ -271,6 +273,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
 
 - The longest suite is `qualify-disposable-writer.test.ps1`: locally about 4.5 minutes on pwsh and 7 on Windows PowerShell 5.1.
+- **No suite depends on the directory it starts in** (F2b, HA-COORD 2026-12-02). Each takes the checkout from its own location (`$PSScriptRoot`), never from the caller's directory. CI starts every suite in the checkout, which hides such a dependence, so `qualify-disposable-writer.test.ps1` runs its body from a fresh foreign git repository, as both PowerShell's location and the process's current directory.
 - **Evidence for F2**, under the same conditions:
   - green: `s8-scenarios.test.ps1` passes 559 checks on both shells. Two are new: section 1's resource and grant tables must equal the plan;
   - red first: the final suite, with its assertions made non-fatal, run against E4c `710f133f`. On both shells it evaluated 559 checks, and exactly those two failed, because sections 1-4 there were still the decision-19 snapshot;
@@ -278,6 +281,13 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 12 edits to the two tables: a dropped resource row, two ranks, the tagged column, an `s8-pins` container, two names, a dropped and an extra grant, a missing AcrPull, a dropped grants row and a Reader grant shown as Contributor;
     - 5 edits to the plan in `qualify-disposable-writer.ps1`: two ranks swapped, two grants' roles changed, an `s8-pins` container added and the job dropped;
   - a fresh worktree of the F2 commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for F2b** (HA-COORD 2026-12-02), under the same conditions:
+  - cause: `qualify-disposable-writer.test.ps1` took its commit and its checkout from `git rev-parse` in the caller's directory. Started from another repository, its checkout cases built their paths there and passed the outside-checkout check. The phase-1 case then reached the build that the failed-build case before it still forced. CI starts in the checkout, so it passed;
+  - fix: both come from `git -C $PSScriptRoot`, and the suite asserts they are the harness's own HEAD and checkout. The failed-build case clears its forced result, and the refusal cases after it assert that none is left. The body runs from a fresh foreign repository, so every CI run exercises this;
+  - green: 2155 checks on both shells, three of them new, started both in the checkout and in another checkout of the repository;
+  - red first: the final suite, with its assertions made non-fatal and its three old behaviours restored, as at F2 `8acf2d21` (both caller-directory calls and the inherited result). On both shells it evaluated 2048 checks: 319 failed and 32 threw, the first failure being that the suite's commit, the foreign repository's, is not its checkout's HEAD;
+  - mutants: 5, each run on pwsh in its own scratch worktree. All are killed except the comment-only control Q00: the commit from the caller's directory, the checkout from the caller's directory, the inherited forced result, and a relative output root, which resolves in the foreign repository and refuses as missing instead of as inside the checkout;
+  - two fresh worktrees of this commit: every HA PowerShell suite passes started in the checkout, and again started in another git repository (19 runs each).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
@@ -496,11 +506,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 ## 8. The writer-image capacity file (decision 24(d), design only)
 
 - **Why.** Once S2's slice C2 wires S6 slice C into startup, every disposable-v1 writer start requires `--writer-image-capacity-file <json>` (schema `vlite.writer-image-capacity/1`, the shape in `dd009-s6-wiring.md` section 4.3), and startup refuses any drift from it. The coordinator asked for its generator to be designed into the driver now and implemented later (2026-12-02). Nothing in this section is implemented: `configurations.capacity` stays hash-only until then.
-- **The parser it must satisfy.** S6 slice C1 parses the file in `src/server/writer_authority/image/capacity.rs` (`c9fd5b6e` and `bd1b126f` on `mahpate-ha-c1-capacity`, not on HA at `700a5a96`). The generator must produce exactly what that parser admits:
+- **The parser it must satisfy.** S6 slice C1 parses the file in `src/server/writer_authority/image/capacity.rs`. C1′ `bd1b126f` has been on HA since batch 26, and C1″ `1cd33b88` (its review fixes, in batch 27) keeps the same fields and rules. The generator must produce exactly what that parser admits:
   - strict JSON, with no unknown or missing field, at most 16 KiB;
   - `schema` `vlite.writer-image-capacity/1` and `writer_profile` `disposable-v1`;
   - a `measurement_profile_id` of 1-128 characters from `A-Za-z0-9._-`;
   - `measurement_sha256` and `platform.binary_sha256` of 64 lowercase hex;
+  - a `restore_envelope` of six fields: `max_database_bytes`, `max_bundle_bytes`, `max_replay_segment_bytes`, `max_restored_bytes`, `additional_peak_bytes` and `additional_peak_inodes`;
   - every number a u64, `budget_bytes` and `restore_envelope.additional_peak_inodes` above zero, and `max_restored_bytes` at least `max_database_bytes`.
   - The file's own SHA-256 becomes the S6 capacity-profile digest.
   - If C2 changes any of this, the generator follows C2's code, not this list.
@@ -517,7 +528,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `platform.os`, `platform.architecture` | The receipt's platform, `linux/amd64`, mapped by a fixed table to `linux` and `x86_64`. Any other platform refuses | Phase 1 |
 | `platform.filesystem` | The approved measurement manifest's measured value for the writers' `/data` volume, an `EmptyDir` in the reused environment | Input |
 | `measurement_profile_id`, `measurement_sha256` | The approved measurement manifest's ID and its own SHA-256 | Input |
-| `budget_bytes`, `overhead_bytes`, `free_reserve_bytes`, `restore_envelope` | Copied from the approved measurement manifest, never computed or defaulted | Input |
+| `budget_bytes` (C) | The approved measurement manifest. The generator refuses it unless decision 31(b)'s bound holds for every scenario (below) | Input |
+| `overhead_bytes` (H) | The approved manifest's headroom. The generator refuses it below 2 × `MAX_LEDGER_BYTES`, 2 MiB | Input |
+| `free_reserve_bytes`, `restore_envelope` | Copied from the approved manifest, never computed or defaulted. The generator refuses an `additional_peak_bytes` below the permit's envelope (below) | Input |
 
 - **The binary hash**, a new phase-1 step after `az acr repository show`:
   1. `az acr run --registry vhas8Racr --subscription <S8 subscription> --platform linux/amd64 --timeout 600 --no-logs --output json --file <task> /dev/null`.
@@ -532,10 +545,25 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - The writers' own startup check is the live verification: a writer that serves has passed it. A drift refuses the start, and the run records that as INCOMPLETE and never edits the file.
   - An option for the coordinator: a read-only product probe (a CR to S6 slice C) that prints the four values `check_platform` observes, run as a driver execution after slice E. It would observe the filesystem directly, without exec.
 - **The measurement manifest.** A new input record that replaces `configurations.capacity`.
-  - It holds `measurement_profile_id`, the measured platform (`os`, `architecture`, `filesystem` and the `binary_sha256` it measured), and the budget, overhead, free reserve and restore envelope. It is pinned by hash and listed in `approvals`.
+  - It holds `measurement_profile_id`, the measured platform (`os`, `architecture`, `filesystem` and the `binary_sha256` it measured), the budget, headroom, free reserve and restore envelope, the largest snapshot spool, and the volume's available bytes and inodes at start. It is pinned by hash and listed in `approvals`.
   - No fixture or test value is admitted (24(d): no defaults and no fixture profiles). For example, C1's test profile `measured-profile` refuses.
   - The generator refuses a manifest whose measured binary, OS or architecture differs from phase 1's, so a new candidate needs a new measurement. That is my recommendation; the coordinator rules on it (open question 1).
   - Who produces the manifest, by which measurement and on which apps, is outside this harness and not yet designed or assigned (open question 2).
+- **The budget** (decision 31(b), binding; coordinator, 2026-12-02). The file must budget the retained snapshot spools: C ≥ U₀ + E + (S+1)·L + H, in checked u64 arithmetic, with equality admitted and an overflow refused.
+  - U₀, the restored image at start, is `max_restored_bytes`, because `restore_peak` refuses any larger restore.
+  - E, the restore envelope, is what the permit reserves: `additional_peak_bytes`. The generator refuses it below 2(D+S_seg)+B+M, where D is `max_database_bytes`, S_seg `max_replay_segment_bytes`, B `max_bundle_bytes` and M `RESTORE_SPACE_MARGIN` (64 MiB, `cloud_backup.rs`). Otherwise a restore within those maxima would refuse at its own permit.
+  - L, the largest snapshot spool (about the database's size), is the manifest's measured value.
+  - H is `overhead_bytes`, at least 2 × `MAX_LEDGER_BYTES`, which is 2 MiB (C1″ review finding F10): the ledger plus one temporary copy, because `write_ledger` writes `ledger.json.<nonce>.tmp`, then renames it over `ledger.json`.
+  - C1″ measures U live, as a block walk of the whole image root that includes the ledger, the spools and leftover temporary files. So H is headroom, not fixed usage. This supersedes F2b's first design, which added the bound to a ledger-free fixed usage and so counted that usage twice.
+  - S is the number of snapshot spools the scenario's writer volume retains (next bullet).
+- **S per scenario** (31(b)).
+  - Every live or refusal row whose apps include w0 or w1 declares S, and the generator refuses a row without one. It checks the bound for each row, so the largest S binds the one file both writers get.
+  - Until decision 31(c) lands (S3), S counts every snapshot the writer takes in the scenario. After it, S is 1 plus the scenario's failed or unknown snapshots, because superseded confirmed spools are then reclaimed.
+  - The rows gain S with the driver steps (section 2), and are re-derived when 31(c) lands.
+- **The admission inequalities** (24(d), C1″'s `admit`), in checked arithmetic with equality allowed: U+R+P+H ≤ C, R+P+free_reserve ≤ the available bytes, and the reserved inodes plus the peak's ≤ the available inodes.
+  - The budget bound above is the first at its worst case.
+  - The other two depend on the live volume, so the writer checks them at every reservation. Offline, the generator checks them at the restore's permit (R = 0, P = E) against the manifest's measured available bytes and inodes.
+- **Drift guards.** The harness pins `MAX_LEDGER_BYTES` and `RESTORE_SPACE_MARGIN` and checks them against their source constants, the way E4b guards the product's source order, so a changed bound fails the suite before any run.
 - **Where it runs.** Offline, in `New-VLiteS8Plan`, from the image receipt and the manifest. So ValidateInputs refuses a bad manifest before any Azure call, and `-Mode Plan` prints the file's SHA-256 and its bytes, which are not secret.
 - **How the writers get it.**
   - It is projected like the archive policy, as the secret `templates.ps1` names for it (proposed: `writer-image-capacity-g1`, at `/run/vlite/writer-image-capacity.json`).
@@ -547,6 +575,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - zero, two, malformed, upper-case or short marker lines refuse, and so does a failed run;
   - the platform table maps only `linux/amd64`;
   - a manifest refuses when it is unapproved, carries a fixture value, has another binary or platform, or has a missing or extra field;
+  - each term of 31(b)'s bound: equality admitted, one byte more refused, and an overflowing sum refused. An `additional_peak_bytes` one byte below the permit's envelope refuses, and so does an `overhead_bytes` one byte below 2 MiB. A writer row without S refuses, and the largest S binds. The pinned `MAX_LEDGER_BYTES` and `RESTORE_SPACE_MARGIN` must equal their source constants;
   - a writer body without the flag, with another path or without the secret refuses, and so does an rd, gw or drv body with it;
   - a drift guard checks that the field list and rules equal C2's parser, the way E4b guards the product's source order.
 
