@@ -98,10 +98,16 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
     if record.phase == Phase::Serving && record.head.is_some() && record.base.is_none() {
         return recover(input, &seed, &observed);
     }
+    // Seed review B1: a recovery base means a transfer froze a head, so a
+    // writer claimed over it is that transfer's successor, not a seed
+    // publication that stopped before its head. The base takes precedence.
+    if record.base.is_some() {
+        return Err(base_present());
+    }
     if record.writer_id.is_some() {
         return Err(claimed());
     }
-    if record.base.is_some() || record.head.is_some() {
+    if record.head.is_some() {
         return Err(base_present());
     }
     if record.phase != Phase::Recovering {
@@ -207,6 +213,13 @@ fn recovery_error(error: cloud::HaPublicationError) -> ApiError {
         | "cloud_set_corrupt"
         | "cloud_object_invalid"
         | "cloud_object_not_found" => mismatch(),
+        // Seed review B3: metadata beyond its bound is corrupt, not a store
+        // outage. The store reports it only as this exact error (its
+        // `StoreError::TooLarge`). CR-S5-8 asks `resolve_ha_baseline` to
+        // report it as `cloud_set_corrupt`, after which this arm is unused.
+        "cloud_store_failed" if error.message == "the cloud object is larger than expected" => {
+            mismatch()
+        }
         _ => error,
     }
 }
@@ -223,6 +236,12 @@ fn recover(
         .ok_or_else(mismatch)?;
     let record = &observed.record;
     let manifest = &ha.manifest;
+    let head = record.head.as_ref().ok_or_else(mismatch)?;
+    let database: Vec<_> = manifest
+        .objects
+        .iter()
+        .filter(|object| object.role == cloud::ROLE_DATABASE)
+        .collect();
     // A transfer or head advance during readback cannot produce our receipt.
     if record != &expected.record
         || record.base.is_some()
@@ -235,6 +254,12 @@ fn recover(
         || manifest.database.format_version != 5
         || manifest.database.dimensions != input.config.dimensions
         || manifest.database.live_records != 0
+        // Seed review B2: the head is the seed's own baseline, unextended:
+        // the manifest's one database object is the verified seed's, and the
+        // head has no index. For an unindexed head the archive already binds
+        // the head's chain digest and sequence to that object and its commits.
+        || !matches!(database.as_slice(), [object] if object.sha256 == seed.database_digest)
+        || head.index_sha256.is_some()
     {
         return Err(mismatch());
     }
@@ -244,7 +269,7 @@ fn recover(
         seed_receipt_digest: sha256_hex(&read_regular(&seed_path)?),
         writer_id: ha.authority.writer_id,
         epoch: record.epoch,
-        head: record.head.clone().ok_or_else(mismatch)?,
+        head: head.clone(),
     };
     write_receipt(input, &receipt)?;
     Ok(receipt)

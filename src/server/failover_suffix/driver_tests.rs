@@ -117,11 +117,11 @@ impl Fake {
             writer: t.writer_id.clone(),
             nonce: t.startup_attempt_nonce.clone(),
             binding_generation: t.memory_binding_generation,
-            enrollment: closure::ObjectRef {
+            authority: closure::Authority::ReaderEnrollment(closure::ObjectRef {
                 name: "ops/reader-materializations/tenant/app/g8/enrollment.json".into(),
                 sha256: cloud::sha_hex(&enrollment),
                 etag: "enrollment-etag".into(),
-            },
+            }),
         };
         let mut route =
             control_state::Route::dedicated_for_test(&lab.intent().tenant_id, binding.epoch);

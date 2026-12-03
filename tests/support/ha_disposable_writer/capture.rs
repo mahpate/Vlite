@@ -2,8 +2,12 @@
 //! child: S2d's `vlite.ha-control/1` journal, every frame validated against
 //! the child's run and PID, kept in a bounded list and in its own log
 //! (`logs/<label>.control.jsonl`). For every child: its decision-22(c)
-//! startup refusal line. Anything malformed is a violation, and a violation
-//! fails the case.
+//! startup refusal line, and the server's structured log events in stderr
+//! order. Anything malformed in the journal or the refusal is a violation,
+//! and a violation fails the case. The event log is bounded too: an event
+//! dropped at the bound, or a line that could have been one but could not
+//! be read, is counted as missed, and once one is missed no wait can rule
+//! an event out and no absence or count can be checked.
 
 use super::capability::RunId;
 use super::frames::{self, Frame, JournalEvent, StartupRefusal};
@@ -14,12 +18,37 @@ use std::time::Instant;
 
 /// The journal events one capture keeps; later events are only counted.
 pub const MAX_EVENTS: usize = 4096;
+/// The server log events one capture keeps; later ones are only counted.
+pub const MAX_LOG_EVENTS: usize = 4096;
 const MAX_VIOLATIONS: usize = 32;
+
+/// One structured server log event: a whole stderr line that is a JSON
+/// object with a string `event` (`frames::log_event`), in stderr order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEvent {
+    /// Its stderr frame number.
+    pub seq: u64,
+    pub event: String,
+    /// The whole object.
+    pub fields: Value,
+}
+
+/// Why a wait for a log event ended without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogMiss {
+    Deadline,
+    /// stderr closed: nothing more comes.
+    Closed,
+    /// An event was missed, and it could have been the one awaited.
+    Incomplete,
+}
 
 #[derive(Default)]
 struct State {
     events: Vec<JournalEvent>,
     dropped: u64,
+    log_events: Vec<LogEvent>,
+    log_missed: u64,
     violations: Vec<String>,
     violations_dropped: u64,
     refusal: Option<StartupRefusal>,
@@ -71,6 +100,9 @@ impl Capture {
             self.journal(frame);
             return;
         }
+        if self.log_event(frame) {
+            return;
+        }
         let refusal = frames::parse_refusal_line(&frame.text);
         let mut state = self.lock();
         match refusal {
@@ -86,6 +118,44 @@ impl Capture {
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// Keeps `frame` if it is a log event, and says whether it was one. A
+    /// line that could have been one but cannot be read (a truncated line
+    /// that starts as an object, or one that starts as an object but is not
+    /// JSON) is counted as missed and still goes on to the refusal check.
+    fn log_event(&self, frame: &Frame) -> bool {
+        let parsed = frames::log_event(frame);
+        let event = parsed
+            .as_ref()
+            .and_then(|fields| fields["event"].as_str())
+            .map(str::to_owned);
+        let unreadable = parsed.is_none() && frame.text.trim_start().starts_with('{');
+        if event.is_none() && !unreadable {
+            return false;
+        }
+        let mut state = self.lock();
+        let taken = match (event, parsed) {
+            (Some(event), Some(fields)) => {
+                if state.log_events.len() < MAX_LOG_EVENTS {
+                    state.log_events.push(LogEvent {
+                        seq: frame.seq,
+                        event,
+                        fields,
+                    });
+                } else {
+                    state.log_missed += 1;
+                }
+                true
+            }
+            _ => {
+                state.log_missed += 1;
+                false
+            }
+        };
+        drop(state);
+        self.changed.notify_all();
+        taken
     }
 
     fn journal(&self, frame: &Frame) {
@@ -151,6 +221,52 @@ impl Capture {
         self.lock().refusal.clone()
     }
 
+    /// The log events kept so far, in stderr order, and how many were
+    /// missed.
+    pub fn log_events(&self) -> (Vec<LogEvent>, u64) {
+        let state = self.lock();
+        (state.log_events.clone(), state.log_missed)
+    }
+
+    /// The first kept log event at index `from` or later that is named
+    /// `name` and whose fields satisfy `predicate`, waiting until
+    /// `deadline`. A miss is reported at once when stderr closed without
+    /// it, or when an event was missed, since that one could have been it.
+    pub fn wait_log_event(
+        &self,
+        from: usize,
+        name: &str,
+        deadline: Instant,
+        mut predicate: impl FnMut(&Value) -> bool,
+    ) -> Result<LogEvent, LogMiss> {
+        let mut state = self.lock();
+        loop {
+            if let Some(event) = state
+                .log_events
+                .iter()
+                .skip(from)
+                .find(|event| event.event == name && predicate(&event.fields))
+            {
+                return Ok(event.clone());
+            }
+            if state.log_missed > 0 {
+                return Err(LogMiss::Incomplete);
+            }
+            if state.closed {
+                return Err(LogMiss::Closed);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LogMiss::Deadline);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// The events once `satisfied` holds; `None` at the deadline, or as soon
     /// as stderr closed without it.
     pub fn until(
@@ -178,12 +294,14 @@ impl Capture {
         }
     }
 
-    /// The journal's part of a manifest entry.
+    /// The journal's part of a manifest entry, with the event log's counts.
     pub fn summary(&self) -> Value {
         let state = self.lock();
         json!({
             "events": state.events.len(),
             "dropped": state.dropped,
+            "log_events": state.log_events.len(),
+            "log_missed": state.log_missed,
             "closed": state.closed,
         })
     }

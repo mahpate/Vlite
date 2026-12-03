@@ -39,11 +39,13 @@ use super::super::{
 };
 
 pub(in crate::server) mod capacity;
+pub(in crate::server) mod journal;
 mod root;
 #[cfg(test)]
 mod tests;
 mod witness;
 
+pub(in crate::server) mod probe;
 pub(in crate::server) mod reader;
 
 pub(in crate::server) use root::{Root, validate_root};

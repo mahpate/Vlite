@@ -22,6 +22,7 @@ use crate::server::tenant_provisioning::{
     TransferLanded,
     guard::{self, Guards, Refusal, State},
     reader_inputs::{self, ReaderClass},
+    suffix_seal::tests as suffix_seal_tests,
 };
 
 /// The target's coordination prefix and the identity of its store.
@@ -3227,4 +3228,118 @@ fn dd009_e2_a_settlement_refuses_what_it_cannot_prove() {
     let error = settle_landed(&lab, &id).unwrap_err();
     assert_eq!(error.code, "transfer_refused", "{}", error.message);
     assert_eq!(lab.objects(), objects, "a changed seal: wrote");
+}
+
+/// DD-009 slice E6, through the command line. A transfer whose T moved a
+/// head keeps its slot: `reserved` (T landed). Once its suffix publishes
+/// the successor's route (E4) the status shows `activated` with the
+/// transfer's own next step. Sealed with the guard's release failing, it
+/// shows `succeeded` with the release still to run. `work` by another
+/// attempt then finishes it with no claim and no T: the authority record
+/// and the operation journal are unchanged, the guard and then the slot
+/// are released, and the status shows the transfer ended.
+#[test]
+fn dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t() {
+    let lab = Lab::build(Some(WriterProfile::DisposableV1), true, None, false);
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("e6", SEEDED, &report));
+    let worked = lab.work(&id, "worker-1").unwrap();
+    assert_eq!(worked["transfer"]["ended"], false, "{worked}");
+    assert_eq!(lab.status(&id)["operation"]["phase"], "reserved");
+    let deployments = lab.deployments();
+    let (ops, objects) = (&deployments.ops, &deployments.objects);
+    let intent = lab.intent(&id);
+    let landed = transfer::landed(ops, &intent).unwrap().unwrap();
+    let predecessor = ops.suffix_predecessor(&id).unwrap();
+    let owned = ops
+        .claim_suffix(objects, &intent, "suffix-a", &landed, &predecessor)
+        .unwrap();
+    let mut route = Route::dedicated_for_test(SEEDED, landed.epoch());
+    route.reader = None;
+    let published = objects
+        .update(NOW, |s| {
+            s.transfer_route(
+                SEEDED,
+                &id,
+                owned.lifecycle_generation(),
+                None,
+                &route,
+                s.generation() + 1,
+                &"7".repeat(64),
+            )
+        })
+        .unwrap();
+    let Some(Slot::Reserved {
+        receipt: Some(receipt),
+        ..
+    }) = published.lifecycle(SEEDED).map(|entry| &entry.slot)
+    else {
+        panic!("the route's receipt")
+    };
+    let status = lab.status(&id);
+    assert_eq!(status["operation"]["phase"], "activated", "{status}");
+    assert!(
+        status["operation"]["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("the successor writer's route is published"),
+        "{status}"
+    );
+    let completion = suffix_seal_tests::commit_completion(
+        ops,
+        &owned,
+        &suffix_seal_tests::completion(&intent, &owned, &landed, receipt),
+    );
+    lab.target
+        .fault(Op::Put, guard::OBJECT, Fault::Refuse, 0, 1);
+    let error = transfer::end_suffix(
+        ops,
+        objects,
+        &authority(&lab.target, AUTHORITY),
+        &intent,
+        &owned,
+        &completion,
+        NOW,
+    )
+    .unwrap_err();
+    assert_eq!(
+        lab.guard(),
+        Some((State::WriteEnabled, id.clone())),
+        "{error:?}"
+    );
+    let status = lab.status(&id);
+    assert_eq!(status["operation"]["phase"], "succeeded", "{status}");
+    assert!(
+        status["operation"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("not released yet"),
+        "{status}"
+    );
+    let record = lab.record();
+    let journal = lab.control.raw(&journal_object(&id)).unwrap();
+    let finished = lab.work(&id, "worker-2").unwrap();
+    assert_eq!(finished["outcome"], "transferred", "{finished}");
+    assert_eq!(finished["transfer"]["ended"], true, "{finished}");
+    assert_eq!(finished["transfer"]["epoch"], landed.epoch(), "{finished}");
+    assert_eq!(lab.record(), record, "no T");
+    assert_eq!(
+        lab.control.raw(&journal_object(&id)).unwrap(),
+        journal,
+        "no claim"
+    );
+    assert_eq!(lab.guard(), Some((State::Released, id.clone())));
+    assert!(matches!(
+        lab.slot(SEEDED),
+        Some(Slot::Released { operation_id, .. }) if operation_id == id
+    ));
+    let status = lab.status(&id);
+    assert_eq!(status["operation"]["phase"], "succeeded", "{status}");
+    assert!(
+        status["operation"]["next_step"]
+            .as_str()
+            .unwrap()
+            .starts_with("none: the transfer ended"),
+        "{status}"
+    );
 }
