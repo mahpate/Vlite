@@ -1677,13 +1677,16 @@ pub(super) fn work(
         operation,
         None,
         attempt,
+        &transfer::Unqualified,
         now,
     )
 }
 
 /// [`work`], where `authority` is the coordination store of the target of
 /// the transfer `operation` (DD-009 decision 23(a)): the work of a transfer
-/// needs it and runs [`work_transfer`], and it serves nothing else.
+/// needs it and runs [`work_transfer`], and it serves nothing else. A
+/// transfer's suffix runs with `runner` (slice E): production passes
+/// [`transfer::Unqualified`] (ruling D9).
 #[allow(clippy::too_many_arguments)]
 fn work_with(
     deployments: &Deployments,
@@ -1693,6 +1696,7 @@ fn work_with(
     operation: Option<&str>,
     authority: Option<&transfer::Authority>,
     attempt: &str,
+    runner: &dyn transfer::SuffixRunner,
     now: u64,
 ) -> Result<Value, ApiError> {
     // A malformed ID is refused before any store request, sweep included.
@@ -1748,6 +1752,7 @@ fn work_with(
                     &intent,
                     authority,
                     attempt,
+                    runner,
                     &recovered,
                     now,
                 )
@@ -1820,13 +1825,28 @@ fn not_a_transfer() -> ApiError {
 
 /// What one `work` of a transfer left behind once T landed: its phase-two
 /// operation, T's epoch and receipt, whether the operation journal records
-/// T, and whether the transfer ended (DD-009 decision 28).
+/// T, whether the transfer ended (DD-009 decision 28), and why its suffix,
+/// if this work ran it, is pending (slice E).
 struct LandedT {
     phase_two_id: String,
     epoch: u64,
     receipt: String,
     journaled: bool,
     ended: bool,
+    pending: Option<&'static str>,
+}
+
+impl LandedT {
+    fn of(found: &transfer::TransferLanded, journaled: bool) -> Self {
+        Self {
+            phase_two_id: found.phase_two_id().to_owned(),
+            epoch: found.epoch(),
+            receipt: found.receipt().to_owned(),
+            journaled,
+            ended: false,
+            pending: None,
+        }
+    }
 }
 
 /// The outcome a transfer's `work` reports when T did not land in it, from
@@ -1855,25 +1875,33 @@ fn outcome_of(stage: Result<Stage, ApiError>, no_t_follows: impl FnOnce() -> boo
 /// ([`transfer::record`]). Decision 28: a headless transfer (T moved a
 /// record with no head) of a never-routed tenant then ends
 /// ([`transfer::end`]: seals `Transferred`, releases the guard, then the
-/// slot); any other transfer keeps its slot for the suffix (slice E). A
-/// headless transfer whose T landed and is journaled but whose end was
-/// interrupted is ended first, by any attempt, with no claim and no T
-/// ([`transfer::finishable`]); so is a transfer whose suffix sealed it
-/// (slice E6, [`transfer::finish_suffix`]: the guard, then the slot). T
-/// stands whatever fails after it; anything left undone keeps the slot
-/// held and refuses. The outcome names where T
+/// slot). Any other transfer runs its suffix with `runner` (slice E,
+/// [`transfer::suffix`]): production runs none yet and refuses
+/// (`qualification_missing`, ruling D9) with the slot held; elsewhere the
+/// suffix is claimed and run, and a completed one ends the transfer
+/// (sealed `Succeeded`, the guard, then the slot) while a pending one keeps
+/// custody. Where a suffix may run, a transfer whose T landed resumes it
+/// by any attempt, with no step 1-6 and no T ([`transfer::resumable`],
+/// ruling D1 C). A headless transfer whose T landed and is journaled but
+/// whose end was interrupted is ended first, by any attempt, with no claim
+/// and no T ([`transfer::finishable`]); so is a transfer whose suffix
+/// sealed it (slice E6, [`transfer::finish_suffix`]: the guard, then the
+/// slot). T stands whatever fails after it; anything left undone keeps the
+/// slot held and refuses. The outcome names where T
 /// stands after the attempt, read from the transfer's phase two, and is
 /// audited ([`outcome_of`]): `transferred` (T landed and is sealed),
 /// `blocked` (T was not dispatched and none can follow) or `unknown`
 /// (dispatched and unsettled, unreadable, or not dispatched while another
 /// attempt may still dispatch it). A refusal names the operation, the
 /// attempt and that outcome.
+#[allow(clippy::too_many_arguments)]
 fn work_transfer(
     deployments: &Deployments,
     log: Option<&audit::Log>,
     intent: &Intent,
     authority: &transfer::Authority,
     attempt: &str,
+    runner: &dyn transfer::SuffixRunner,
     recovered: &[Value],
     now: u64,
 ) -> Result<Value, ApiError> {
@@ -1886,26 +1914,22 @@ fn work_transfer(
         // the terminal, the guard, then the slot).
         if ops.suffix_closed(id)? {
             let found = transfer::landed(ops, intent)?.ok_or_else(state_invalid)?;
-            let t = landed.insert(LandedT {
-                phase_two_id: found.phase_two_id().to_owned(),
-                epoch: found.epoch(),
-                receipt: found.receipt().to_owned(),
-                journaled: transfer::journaled(intent, &ops.journal(id)?, found.receipt())?,
-                ended: false,
-            });
+            let journaled = transfer::journaled(intent, &ops.journal(id)?, found.receipt())?;
+            let t = landed.insert(LandedT::of(&found, journaled));
             transfer::finish_suffix(ops, objects, authority, intent, now)?;
             t.ended = true;
             return Ok(());
         }
-        match transfer::finishable(ops, objects, intent)? {
+        if let Some(found) = transfer::finishable(ops, objects, intent)? {
+            let t = landed.insert(LandedT::of(&found, true));
+            transfer::end(ops, objects, authority, intent, now)?;
+            t.ended = true;
+            return Ok(());
+        }
+        let t = match transfer::resumable(ops, objects, authority, intent, runner)? {
             Some(found) => {
-                landed = Some(LandedT {
-                    phase_two_id: found.phase_two_id().to_owned(),
-                    epoch: found.epoch(),
-                    receipt: found.receipt().to_owned(),
-                    journaled: true,
-                    ended: false,
-                });
+                let journaled = transfer::journaled(intent, &ops.journal(id)?, found.receipt())?;
+                landed.insert(LandedT::of(&found, journaled))
             }
             None => {
                 let done = transfer::work(deployments.slots(), ops, authority, intent, attempt)?;
@@ -1915,17 +1939,22 @@ fn work_transfer(
                     receipt: done.receipt.clone(),
                     journaled: false,
                     ended: false,
+                    pending: None,
                 });
                 transfer::record(ops, intent, &done)?;
                 t.journaled = true;
-                if transfer::finishable(ops, objects, intent)?.is_none() {
+                if transfer::finishable(ops, objects, intent)?.is_some() {
+                    transfer::end(ops, objects, authority, intent, now)?;
+                    t.ended = true;
                     return Ok(());
                 }
+                t
             }
-        }
-        transfer::end(ops, objects, authority, intent, now)?;
-        if let Some(t) = landed.as_mut() {
-            t.ended = true;
+        };
+        match transfer::suffix(ops, objects, authority, intent, attempt, runner, now)? {
+            Some(transfer::SuffixRun::Ended) => t.ended = true,
+            Some(transfer::SuffixRun::Pending(reason)) => t.pending = Some(reason),
+            None => {}
         }
         Ok(())
     };
@@ -1948,6 +1977,9 @@ fn work_transfer(
         event["receipt_digest"] = json!(t.receipt);
         event["journal_recorded"] = json!(t.journaled);
         event["ended"] = json!(t.ended);
+        if let Some(reason) = t.pending {
+            event["suffix_pending"] = json!(reason);
+        }
     }
     if let Err(error) = &result {
         event["code"] = json!(error.code);
@@ -1965,6 +1997,7 @@ fn work_transfer(
                 "receipt_digest": t.receipt,
                 "journal_recorded": t.journaled,
                 "ended": t.ended,
+                "suffix_pending": t.pending,
             },
             // A failed readback must not mask the recorded outcome.
             "operation": view(deployments, intent).ok(),
@@ -2169,6 +2202,7 @@ pub(super) fn run(
             Some(&operation),
             Some(&authority),
             &attempt,
+            &transfer::Unqualified,
             now,
         ),
     }
