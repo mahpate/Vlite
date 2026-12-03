@@ -1520,7 +1520,10 @@ impl Sets {
             return Ok(None);
         };
         let key = self.record_key(&head.set_id);
-        let blob = self.meta.get(&key, META_MAX).map_err(ApiError::from)?;
+        let blob = self.meta.get(&key, META_MAX).map_err(|error| match error {
+            StoreError::TooLarge => corrupt("the authority head's Published record is too large"),
+            error => ApiError::from(error),
+        })?;
         let record = decode_record(&key, &blob.bytes, &head.set_id)?;
         if record.state != SetState::Published
             || record.installation_id != observed.record.installation_id
@@ -3677,6 +3680,44 @@ mod tests {
             );
         }
         assert!(env.data.names().is_empty());
+    }
+
+    #[test]
+    fn ha_baseline_resolution_rejects_oversized_published_record() {
+        let env = setup();
+        let (authority, claim) = setup_ha(&env);
+        let (manifest, uploads) = prepare_ha(&env, &authority, &claim, BASE);
+        let published = env
+            .sets
+            .publish_ha(&authority, &claim, &manifest, &uploads, BASE, &open)
+            .unwrap();
+        let head = published.record.head.as_ref().unwrap();
+        let key = env.sets.record_key(&head.set_id);
+        env.meta.set_raw(&key, &vec![b'x'; META_MAX as usize + 1]);
+
+        let error = ApiError::from(env.sets.resolve_ha_baseline(&authority).unwrap_err());
+        assert_eq!(error.code, "cloud_set_corrupt");
+    }
+
+    #[test]
+    fn ha_baseline_resolution_preserves_published_record_store_errors() {
+        let env = setup();
+        let (authority, claim) = setup_ha(&env);
+        let (manifest, uploads) = prepare_ha(&env, &authority, &claim, BASE);
+        let published = env
+            .sets
+            .publish_ha(&authority, &claim, &manifest, &uploads, BASE, &open)
+            .unwrap();
+        let head = published.record.head.as_ref().unwrap();
+        let key = env.sets.record_key(&head.set_id);
+        for (fault, code) in [
+            (Fault::Refuse, "cloud_store_failed"),
+            (Fault::Before, "cloud_store_unavailable"),
+        ] {
+            env.meta.fault(Op::Get, &key, fault, 0, 1);
+            let error = ApiError::from(env.sets.resolve_ha_baseline(&authority).unwrap_err());
+            assert_eq!(error.code, code, "{fault:?}");
+        }
     }
 
     #[test]
