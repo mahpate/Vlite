@@ -27,23 +27,27 @@
 mod ha_disposable_writer;
 
 use ha_disposable_writer::blob::{
-    self, BlobClient, CallFailure, CallResult, ContainerApi, ContainerPair,
+    self, BlobClient, BlobItem, BlobObject, BlobReader, CallFailure, CallResult, ContainerApi,
+    ContainerPair, ListPage, ListQuery,
 };
 use ha_disposable_writer::bootstrap::{self, AuthorityView, Phase, SeedReceipt, Transfer};
 use ha_disposable_writer::capability::{Capability, RunId};
+use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
-use ha_disposable_writer::control::{self, BarrierPoint, BarrierScope, Control};
+use ha_disposable_writer::control::{
+    self, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+};
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
 use ha_disposable_writer::fixture::{
-    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case,
+    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case, run_case_with,
 };
 use ha_disposable_writer::frames::{
     self, Announcements, AttemptExpectation, Frame, FrameReader, JournalEvent, Ring, StdoutEvent,
     StdoutProtocol, Stream,
 };
 use ha_disposable_writer::ha_control;
-use ha_disposable_writer::http::{RequestCounter, RequestSpec};
+use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestCounter, RequestSpec};
 use ha_disposable_writer::image_root;
 use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
@@ -54,6 +58,7 @@ use ha_disposable_writer::refusals::{
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
@@ -69,13 +74,21 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 57] = [
+const EXPECTED_TESTS: [&str; 73] = [
     "announced_attempt_parses_into_an_exact_site",
+    "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
+    "blob_listing_xml_parses_strictly_with_entities_and_markers",
+    "blob_reader_lists_and_gets_only_the_fixtures_own_containers",
+    "blob_reader_refuses_short_bodies_partial_lists_and_stuck_markers",
     "bootstrap_checks_refuse_any_single_field_mismatch",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
+    "capacity_documents_hold_the_servers_rules_and_the_31b_bounds",
+    "capacity_file_is_generated_from_the_probe_of_the_exact_binary",
+    "capacity_probe_measurements_parse_strictly",
+    "capacity_probe_must_agree_with_the_harness_own_observations",
     "cleanup_never_lists_or_deletes_unrelated_containers",
     "container_create_expects_201_and_cleanup_expects_202_or_404",
     "container_roster_is_persisted_before_the_second_create",
@@ -87,6 +100,8 @@ const EXPECTED_TESTS: [&str; 57] = [
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
     "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
+    "data_port_requests_encode_each_method_with_and_without_a_json_body",
+    "data_port_sends_every_method_with_a_json_body_or_none",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
     "endpoint_gate_reads_no_cloud_credentials",
@@ -101,12 +116,18 @@ const EXPECTED_TESTS: [&str; 57] = [
     "frame_reader_is_bounded_and_ring_reports_truncation",
     "go_gate_holds_startup_until_go_and_go_is_one_shot",
     "guard_is_installed_immediately_after_spawn",
+    "head_responses_end_at_their_headers_and_never_wait_for_a_body",
     "image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links",
+    "journal_reads_find_commands_rechecks_and_consumed_triggers",
     "listening_frames_parse_and_validate_a_loopback_port",
     "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
+    "operator_stdout_bytes_are_kept_exactly_as_printed",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
+    "park_states_are_decided_from_the_journal_alone",
+    "parks_hold_the_monitor_and_shutdown_until_unparked",
+    "parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal",
     "r02_an_already_claimed_start_is_refused_before_it_allocates",
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
@@ -2656,6 +2677,319 @@ s7_test! {
     }
 }
 
+// The writer-image capacity file (decision 24(d)): generated from the
+// binary's own probe, and checked before it is written.
+
+/// A line of `writer-image-probe`'s output, as a value.
+fn probe_value(measured: &str, available_bytes: u64) -> Value {
+    json!({
+        "schema": capacity::MEASUREMENT_SCHEMA,
+        "platform": {"os": "testos", "architecture": "testarch", "filesystem": "0xabc", "binary_sha256": "b".repeat(64)},
+        "volume": {"measured": measured, "total_bytes": 1u64 << 42, "available_bytes": available_bytes, "total_inodes": 1_000_000, "available_inodes": 999_000},
+    })
+}
+
+/// The exact bytes the probe prints for `value`: compact JSON and a newline.
+fn probe_bytes(value: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// The test's own SHA-256, independent of the support layer's.
+fn sha256_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+s7_test! {
+    fn capacity_probe_measurements_parse_strictly() {
+        let good = probe_bytes(&probe_value("root", 1 << 40));
+        let parsed = capacity::Measurement::parse(&good).unwrap();
+        let platform = capacity::Platform { os: "testos".into(), architecture: "testarch".into(), filesystem: "0xabc".into(), binary_sha256: "b".repeat(64) };
+        let volume = capacity::VolumeMeasurement { measured: capacity::Measured::Root, total_bytes: 1 << 42, available_bytes: 1 << 40, total_inodes: 1_000_000, available_inodes: 999_000 };
+        assert_eq!(parsed, capacity::Measurement { platform, volume, sha256: sha256_of(&good) });
+        assert_ne!(parsed.sha256, sha256_of(&good[..good.len() - 1]), "the digest covers the newline");
+        let parent = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 0))).unwrap();
+        assert_eq!((parent.volume.measured, parent.volume.available_bytes), (capacity::Measured::Parent, 0));
+
+        let text = String::from_utf8(good.clone()).unwrap();
+        let mut refused: Vec<(&str, Vec<u8>)> = vec![
+            ("no newline", good[..good.len() - 1].to_vec()),
+            ("CRLF", text.replace('\n', "\r\n").into_bytes()),
+            ("two lines", good.repeat(2)),
+            ("a blank line first", format!("\n{text}").into_bytes()),
+            ("only a newline", b"\n".to_vec()),
+            ("non-ASCII", text.replace("testos", "t\u{e9}stos").into_bytes()),
+            ("a tab between tokens", text.replacen(',', ",\t", 1).into_bytes()),
+            ("not JSON", b"{\"schema\": \n".to_vec()),
+            ("an array", b"[]\n".to_vec()),
+        ];
+        type Edit = (&'static str, fn(&mut Value));
+        let edits: Vec<Edit> = vec![
+            ("an unknown top-level field", |v| v["extra"] = json!(1)),
+            ("no volume", |v| { v.as_object_mut().unwrap().remove("volume"); }),
+            ("another schema", |v| v["schema"] = json!("vlite.writer-image-measurement/2")),
+            ("a platform that is not an object", |v| v["platform"] = json!("linux")),
+            ("an unknown platform field", |v| v["platform"]["kernel"] = json!("6.6")),
+            ("no filesystem", |v| { v["platform"].as_object_mut().unwrap().remove("filesystem"); }),
+            ("an empty OS", |v| v["platform"]["os"] = json!("")),
+            ("an OS with a space", |v| v["platform"]["os"] = json!("test os")),
+            ("a numeric architecture", |v| v["platform"]["architecture"] = json!(64)),
+            ("an uppercase digest", |v| v["platform"]["binary_sha256"] = json!("B".repeat(64))),
+            ("a short digest", |v| v["platform"]["binary_sha256"] = json!("b".repeat(63))),
+            ("an unknown volume field", |v| v["volume"]["free"] = json!(1)),
+            ("no available inodes", |v| { v["volume"].as_object_mut().unwrap().remove("available_inodes"); }),
+            ("measured both", |v| v["volume"]["measured"] = json!("both")),
+            ("a negative count", |v| v["volume"]["total_bytes"] = json!(-1)),
+            ("a fractional count", |v| v["volume"]["available_bytes"] = json!(1.5)),
+            ("a string count", |v| v["volume"]["total_inodes"] = json!("1000000")),
+            ("more bytes available than total", |v| v["volume"]["available_bytes"] = json!((1u64 << 42) + 1)),
+            ("more inodes available than total", |v| v["volume"]["available_inodes"] = json!(1_000_001)),
+            ("no bytes", |v| { v["volume"]["total_bytes"] = json!(0); v["volume"]["available_bytes"] = json!(0); }),
+            ("no inodes", |v| { v["volume"]["total_inodes"] = json!(0); v["volume"]["available_inodes"] = json!(0); }),
+        ];
+        for (case, edit) in edits {
+            let mut value = probe_value("root", 1 << 40);
+            edit(&mut value);
+            refused.push((case, probe_bytes(&value)));
+        }
+        for (case, bytes) in refused {
+            let error = capacity::Measurement::parse(&bytes).expect_err(case);
+            assert_eq!(error.kind(), Kind::Protocol, "{case}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    fn capacity_documents_hold_the_servers_rules_and_the_31b_bounds() {
+        use capacity::{CapacityOptions, Envelope, KIB, MIB, Scenario};
+        for (records, bound) in [(0, 0), (1, 64 * KIB + 16 * MIB), (16, MIB + 16 * MIB), (17, 17 * 64 * KIB + 2 * 16 * MIB), (4096, 256 * MIB + 256 * 16 * MIB)] {
+            assert_eq!(capacity::journal_bound(records), Some(bound), "J for n={records}");
+        }
+        assert_eq!(capacity::journal_bound(u64::MAX), None);
+
+        let measurement = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 1 << 40))).unwrap();
+        let options = CapacityOptions::default();
+        let envelope = options.envelope;
+        let document = capacity::document(&measurement, &options).unwrap();
+        let keys = |value: &Value| {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&document), ["budget_bytes", "free_reserve_bytes", "measurement_profile_id", "measurement_sha256", "overhead_bytes", "platform", "restore_envelope", "schema", "writer_profile"]);
+        assert_eq!(document["schema"], "vlite.writer-image-capacity/1");
+        assert_eq!(document["writer_profile"], "disposable-v1");
+        assert_eq!(document["measurement_profile_id"], "s7-harness-fixture-v1");
+        assert_eq!(document["measurement_sha256"], json!(measurement.sha256));
+        assert_eq!(document["platform"], json!({"os": "testos", "architecture": "testarch", "filesystem": "0xabc", "binary_sha256": "b".repeat(64)}), "the probe's platform, value for value");
+        let numbers = [&document["budget_bytes"], &document["overhead_bytes"], &document["free_reserve_bytes"]].map(Value::as_u64);
+        assert_eq!(numbers, [Some(options.budget_bytes), Some(options.overhead_bytes), Some(options.free_reserve_bytes)]);
+        assert_eq!(document["restore_envelope"], json!({
+            "max_database_bytes": envelope.max_database_bytes,
+            "max_bundle_bytes": envelope.max_bundle_bytes,
+            "max_replay_segment_bytes": envelope.max_replay_segment_bytes,
+            "max_restored_bytes": envelope.max_restored_bytes,
+            "additional_peak_bytes": envelope.additional_peak_bytes,
+            "additional_peak_inodes": envelope.additional_peak_inodes,
+        }));
+        let bytes = capacity::encode(&document).unwrap();
+        assert!(bytes.len() <= 16 * 1024 && bytes.ends_with(b"}\n"), "{}", bytes.len());
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), document);
+        let oversized = capacity::encode(&json!({"padding": "x".repeat(16 * 1024)})).unwrap_err();
+        assert!(oversized.message().contains("above the server's 16384"), "{oversized}");
+
+        let refuse = |options: &CapacityOptions, measurement: &capacity::Measurement, why: &str| {
+            let error = capacity::document(measurement, options).expect_err(why);
+            assert_eq!(error.kind(), Kind::Fixture, "{why}: {error}");
+            assert!(error.message().contains(why), "{why}: {error}");
+        };
+        // Decision 31(b): C >= U0 + E + (S+1)L + H + J, with equality admitted,
+        // and every term counted.
+        let scenario = options.scenario;
+        let least = capacity::least_budget(&options).unwrap();
+        let sum = envelope.max_restored_bytes + envelope.additional_peak_bytes + (scenario.snapshots + 1) * scenario.largest_spool_bytes + options.overhead_bytes + capacity::journal_bound(scenario.journal_records).unwrap();
+        assert_eq!(least, sum);
+        assert!(least <= options.budget_bytes, "the defaults hold their own bound: {least}");
+        let exact = CapacityOptions { budget_bytes: least, ..options };
+        capacity::document(&measurement, &exact).unwrap();
+        let bound = "decision 31(b)'s bound";
+        refuse(&CapacityOptions { budget_bytes: least - 1, ..options }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { snapshots: scenario.snapshots + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { largest_spool_bytes: scenario.largest_spool_bytes + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { scenario: Scenario { journal_records: scenario.journal_records + 1, ..scenario }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { overhead_bytes: options.overhead_bytes + 1, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { envelope: Envelope { max_restored_bytes: envelope.max_restored_bytes + 1, ..envelope }, ..exact }, &measurement, bound);
+        refuse(&CapacityOptions { envelope: Envelope { additional_peak_bytes: envelope.additional_peak_bytes + 1, ..envelope }, ..exact }, &measurement, bound);
+        // The measured volume holds C and the free reserve, with equality admitted.
+        let mut tight = measurement.clone();
+        tight.volume.available_bytes = options.budget_bytes + options.free_reserve_bytes;
+        capacity::document(&tight, &options).unwrap();
+        tight.volume.available_bytes -= 1;
+        refuse(&options, &tight, "below the budget and free reserve");
+        // The permit's peak covers a restore at the envelope's three maxima
+        // (`RestorePlan::needed`), with equality admitted: the defaults sit on it.
+        let need = 2 * (envelope.max_database_bytes + envelope.max_replay_segment_bytes) + envelope.max_bundle_bytes + 64 * MIB;
+        assert_eq!(capacity::envelope_need(&envelope), Some(need));
+        assert_eq!(envelope.additional_peak_bytes, need);
+        let peak = "a restore at the envelope's maxima needs";
+        refuse(&CapacityOptions { envelope: Envelope { max_database_bytes: envelope.max_database_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        refuse(&CapacityOptions { envelope: Envelope { max_bundle_bytes: envelope.max_bundle_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        refuse(&CapacityOptions { envelope: Envelope { max_replay_segment_bytes: envelope.max_replay_segment_bytes + 1, ..envelope }, ..options }, &measurement, peak);
+        // The server's own rules, and the least overhead.
+        refuse(&CapacityOptions { budget_bytes: 0, ..options }, &measurement, "the budget is zero");
+        refuse(&CapacityOptions { envelope: Envelope { additional_peak_inodes: 0, ..envelope }, ..options }, &measurement, "reserves no inode");
+        refuse(&CapacityOptions { envelope: Envelope { max_restored_bytes: envelope.max_database_bytes - 1, ..envelope }, ..options }, &measurement, "smaller than the largest database");
+        capacity::document(&measurement, &CapacityOptions { overhead_bytes: 2 * MIB, ..options }).unwrap();
+        refuse(&CapacityOptions { overhead_bytes: 2 * MIB - 1, ..options }, &measurement, "below 2097152");
+        let mut upper = measurement.clone();
+        upper.platform.binary_sha256 = "B".repeat(64);
+        refuse(&options, &upper, "64 lowercase hex");
+        let mut short = measurement.clone();
+        short.sha256.pop();
+        refuse(&options, &short, "64 lowercase hex");
+        // Overflow is refused, never wrapped.
+        refuse(&CapacityOptions { scenario: Scenario { snapshots: u64::MAX, ..scenario }, ..options }, &measurement, "bound overflows");
+        refuse(&CapacityOptions { scenario: Scenario { journal_records: u64::MAX / 2, ..scenario }, ..options }, &measurement, "bound overflows");
+        refuse(&CapacityOptions { free_reserve_bytes: u64::MAX, ..options }, &measurement, "the budget and free reserve overflow");
+        refuse(&CapacityOptions { envelope: Envelope { max_database_bytes: u64::MAX, max_restored_bytes: u64::MAX, ..envelope }, ..options }, &measurement, "need overflows");
+    }
+}
+
+s7_test! {
+    fn capacity_probe_must_agree_with_the_harness_own_observations() {
+        let program = WriterSpec::program();
+        let bytes = std::fs::read(program).unwrap();
+        assert!(bytes.len() > 64 * 1024, "the server binary spans many read chunks");
+        assert_eq!(capacity::binary_sha256(program).unwrap(), sha256_of(&bytes));
+        assert_eq!(capacity::filesystem_name(Path::new("/proc")).unwrap(), "0x9fa0", "procfs has no name of its own");
+        assert_eq!(capacity::filesystem_name(Path::new("/dev/shm")).unwrap(), "tmpfs");
+        let absent = std::env::temp_dir().join(format!("dd009-s7-absent-{}", ContainerPair::fresh().unwrap().id()));
+        assert!(!absent.exists());
+        assert_eq!(capacity::filesystem_name(&absent).unwrap_err().kind(), Kind::Fixture);
+        let nul = Path::new(OsStr::from_bytes(b"/tmp/a\0b"));
+        assert!(capacity::filesystem_name(nul).unwrap_err().message().contains("NUL"));
+        assert_eq!(capacity::binary_sha256(&absent).unwrap_err().kind(), Kind::Fixture);
+        // The probe must agree with them, value for value, and have measured
+        // the directory it should have.
+        let measurement = capacity::Measurement::parse(&probe_bytes(&probe_value("parent", 1))).unwrap();
+        let platform = measurement.platform.clone();
+        capacity::check_probe(&measurement, capacity::Measured::Parent, &platform).unwrap();
+        let wrong = capacity::check_probe(&measurement, capacity::Measured::Root, &platform).unwrap_err();
+        assert!(wrong.message().contains("measured the Parent, not the Root"), "{wrong}");
+        type Drift = (&'static str, fn(&mut capacity::Platform));
+        let drifts: [Drift; 4] = [
+            ("os", |p| p.os = "linux".into()),
+            ("architecture", |p| p.architecture = "x86_64".into()),
+            ("filesystem", |p| p.filesystem = "ext4".into()),
+            ("binary_sha256", |p| p.binary_sha256 = "c".repeat(64)),
+        ];
+        for (field, drift) in drifts {
+            let mut observed = platform.clone();
+            drift(&mut observed);
+            let error = capacity::check_probe(&measurement, capacity::Measured::Parent, &observed).unwrap_err();
+            assert_eq!(error.kind(), Kind::Fixture, "{field}: {error}");
+            assert!(error.message().contains("is not the harness's own observation"), "{field}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    fn operator_stdout_bytes_are_kept_exactly_as_printed() {
+        run_case("tool-bytes", |fixture| {
+            // A CR before the newline, a byte that is not UTF-8, a tab, and no
+            // final newline: printf's escapes, so the argument itself is ASCII.
+            let spec = WriterSpec::self_test_tool("/usr/bin/printf", [r#"{"a":1}\r\n\377\tz"#]);
+            let tool = fixture.spawn_writer("bytes", spec)?;
+            let (status, bytes) = tool.wait_tool_bytes(soon(30))?;
+            assert!(status.success(), "{status:?}");
+            assert_eq!(bytes, b"{\"a\":1}\r\n\xff\tz");
+            // The frames' text is sanitized: the CR dropped, the byte replaced,
+            // and a newline added after the unterminated line.
+            let (_, text) = tool.wait_tool(soon(30))?;
+            assert_eq!(text, "{\"a\":1}\n\u{fffd}\tz\n");
+            let plain = fixture.spawn_writer("plain", WriterSpec::self_test_program("/usr/bin/printf", ["x"]))?;
+            let error = plain.wait_tool_bytes(soon(30)).unwrap_err();
+            assert!(error.message().contains("was not spawned as an operator command"), "{error}");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// The capacity file from the real probe (C2a) of the exact binary the writers launch. The
+    /// probe measures the absent root's parent and creates nothing. The file is owner-only,
+    /// beside the authority's files, exactly its document, and its platform is the harness's own
+    /// observation. A label whose file exists is refused before the probe runs. A budget below
+    /// decision 31(b)'s bound, and a file inside the image root, are refused and write nothing.
+    /// Once the root exists, the probe measures the root itself.
+    fn capacity_file_is_generated_from_the_probe_of_the_exact_binary() {
+        // Every probe hashes the whole debug binary, which an unoptimized SHA-256 takes seconds
+        // to do, so this case gets four times the default budget.
+        let budget = FixtureOptions { budget: Duration::from_secs(240), ..FixtureOptions::default() };
+        run_case_with("capacity-file", budget, |fixture| {
+            let files = fixture.authority_files("cap")?;
+            let parent = files.image_root.parent().unwrap().to_path_buf();
+            assert!(!files.image_root.exists(), "the writer creates its image root itself");
+            let before = image_root::tree(&parent)?;
+            let options = capacity::CapacityOptions::default();
+            let file = fixture.capacity_file("cap", &files, &options)?;
+            // The probe measured the root's parent and wrote nothing.
+            assert!(!files.image_root.exists(), "the probe never creates the root");
+            assert_eq!(image_root::tree(&parent)?, before);
+            assert_eq!(file.measurement.volume.measured, capacity::Measured::Parent);
+            // The file is owner-only, beside the authority's files, outside the image root, and
+            // exactly its document, with its digest.
+            assert_eq!(file.path, files.dir.join("capacity-cap.json"));
+            assert!(!file.path.starts_with(&files.image_root));
+            assert_eq!(std::fs::symlink_metadata(&file.path).unwrap().permissions().mode() & 0o777, 0o600);
+            let bytes = std::fs::read(&file.path).unwrap();
+            assert_eq!(sha256_of(&bytes), file.sha256);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), file.document);
+            assert_eq!(file.document, capacity::document(&file.measurement, &options)?);
+            // Its platform is the running binary's, by the test's own observation: coreutils
+            // hashes the binary, independently of the harness and of the probe.
+            let hashed = std::process::Command::new("/usr/bin/sha256sum").arg(WriterSpec::program()).output().unwrap();
+            assert!(hashed.status.success(), "{hashed:?}");
+            let binary = String::from_utf8(hashed.stdout).unwrap().split_whitespace().next().unwrap().to_owned();
+            assert_eq!(file.document["platform"], json!({
+                "os": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "filesystem": capacity::filesystem_name(&parent)?,
+                "binary_sha256": binary,
+            }));
+            // A file is created new: the same label again is refused before the probe runs.
+            let again = fixture.capacity_file("cap", &files, &options).unwrap_err();
+            assert_eq!(again.kind(), Kind::Fixture, "{again}");
+            assert!(again.message().contains("capacity-cap.json already exists"), "{again}");
+            assert_eq!(std::fs::read(&file.path).unwrap(), bytes);
+            // A budget below decision 31(b)'s bound fails loudly and writes nothing.
+            let least = capacity::least_budget(&options).unwrap();
+            let short = capacity::CapacityOptions { budget_bytes: least - 1, ..options };
+            let refused = fixture.capacity_file("short", &files, &short).unwrap_err();
+            assert!(refused.message().contains("decision 31(b)'s bound"), "{refused}");
+            assert!(!files.dir.join("capacity-short.json").exists());
+            // A capacity file inside the image root is refused before the probe runs, and is
+            // written nowhere.
+            let inside = fixture::AuthorityFiles { image_root: files.dir.clone(), ..files.clone() };
+            let refused = fixture.capacity_file("inside", &inside, &options).unwrap_err();
+            assert!(refused.message().contains("inside the image root"), "{refused}");
+            assert!(!fixture.root().join("logs/probe-inside.stdout.log").exists(), "no probe ran");
+            assert!(!files.dir.join("capacity-inside.json").exists());
+            // Once the root exists, the probe measures the root itself.
+            std::fs::create_dir(&files.image_root).unwrap();
+            std::fs::set_permissions(&files.image_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let rooted = fixture.capacity_file("root", &files, &options)?;
+            assert_eq!(rooted.measurement.volume.measured, capacity::Measured::Root);
+            assert_eq!(rooted.measurement.platform, file.measurement.platform);
+            Ok(())
+        });
+    }
+}
+
 // The rows' bootstrap and observations: a seed publication taken to R(E)
 // through the binary's own verbs, and the server's structured log events.
 
@@ -3092,7 +3426,7 @@ s7_test! {
         control.wait_arrival(&parked, soon(30)).unwrap();
         let root = fixture.root().to_path_buf();
         let failed = fixture.finish().expect_err("an outstanding barrier fails finish");
-        let why = "still had outstanding barriers at finish, so it was killed: after-claim-before-first-head@1 (armed)";
+        let why = "still had outstanding barriers or parks at finish, so it was killed: after-claim-before-first-head@1 (armed)";
         assert!(failed.message().contains(why), "{failed}");
         let status = writer.exit_status().unwrap().expect("finish reaped the parked writer");
         assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
@@ -3142,6 +3476,1107 @@ s7_test! {
             assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["transfer"], "applied");
             control.release(&parked, soon(30))?;
             a.wait_exit(soon(30))?;
+            Ok(())
+        });
+    }
+}
+
+// S3 requests 6 and 10: the data port sends any of six methods, with a JSON
+// body or none, and a HEAD response ends at its headers; a read-only Blob
+// view lists and reads exactly the fixture's own two containers.
+
+/// A writer's data port and the request ID each of its calls must carry.
+struct Sequenced {
+    port: DataPort,
+    pid: u32,
+    calls: u64,
+}
+
+impl Sequenced {
+    /// The next call, which must take `<pid>-<calls + 1>`.
+    fn call(&mut self, request: &RequestSpec) -> HarnessResult<HttpObservation> {
+        self.calls += 1;
+        let id = format!("{}-{}", self.pid, self.calls);
+        assert_eq!(self.port.next_request_id()?, id, "the next request ID");
+        let observed = self.port.call(request, soon(10))?;
+        assert_eq!(
+            (observed.counter, observed.request_id.as_str()),
+            (self.calls, id.as_str()),
+            "{observed:?}"
+        );
+        Ok(observed)
+    }
+
+    /// The same through a pending call.
+    fn pending(&mut self, request: &RequestSpec) -> HarnessResult<HttpObservation> {
+        self.calls += 1;
+        let observed = self.port.begin_call(request, soon(10))?.finish(soon(10))?;
+        assert_eq!(observed.counter, self.calls, "{observed:?}");
+        Ok(observed)
+    }
+}
+
+/// The `error.code` of a JSON error answer.
+fn error_code(observed: &HttpObservation) -> Option<String> {
+    observed.json().ok()?["error"]["code"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// A loopback fake server's answer to one connection, and whether it then
+/// holds the connection open until the test releases it.
+struct Canned {
+    answer: Vec<u8>,
+    hold: bool,
+}
+
+impl Canned {
+    fn closing(answer: impl Into<Vec<u8>>) -> Self {
+        Self {
+            answer: answer.into(),
+            hold: false,
+        }
+    }
+
+    fn held(answer: impl Into<Vec<u8>>) -> Self {
+        Self {
+            answer: answer.into(),
+            hold: true,
+        }
+    }
+}
+
+/// A loopback fake server that answers one connection per canned answer, in
+/// order, and returns the request heads it read. A held connection stays
+/// open until the test sends on the release channel, or 30 s pass.
+fn fake_server(
+    canned: Vec<Canned>,
+) -> (
+    SocketAddr,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<Vec<String>>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut heads = Vec::new();
+        for Canned { answer, hold } in canned {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).unwrap() {
+                    0 => break,
+                    count => head.extend_from_slice(&chunk[..count]),
+                }
+            }
+            stream.write_all(&answer).unwrap();
+            if hold {
+                let _ = released.recv_timeout(Duration::from_secs(30));
+            }
+            heads.push(String::from_utf8(head).unwrap());
+        }
+        heads
+    });
+    (address, release, server)
+}
+
+/// A 200 that carries exactly `body`, with `headers`.
+fn ok_with(headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 200 OK\r\n{headers}content-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+/// One List Blobs page as Azurite writes it, for a fake service.
+fn listing_page(
+    container: &str,
+    prefix: &str,
+    marker: Option<&str>,
+    names: &[&str],
+    next: Option<&str>,
+) -> Vec<u8> {
+    let blobs: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                "<Blob><Name>{name}</Name><Properties><Etag>0x8D{}</Etag>\
+                 <Content-Length>{}</Content-Length></Properties></Blob>",
+                name.len(),
+                name.len()
+            )
+        })
+        .collect();
+    let marker = marker.map_or("<Marker/>".to_owned(), |marker| {
+        format!("<Marker>{marker}</Marker>")
+    });
+    let next = next.map_or("<NextMarker/>".to_owned(), |next| {
+        format!("<NextMarker>{next}</NextMarker>")
+    });
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><EnumerationResults \
+         ServiceEndpoint=\"http://127.0.0.1:10000/devstoreaccount1\" ContainerName=\"{container}\">\
+         <Prefix>{prefix}</Prefix>{marker}<MaxResults>1</MaxResults><Blobs>{blobs}</Blobs>{next}\
+         </EnumerationResults>"
+    );
+    ok_with("content-type: application/xml\r\n", xml.as_bytes())
+}
+
+/// A List Blobs page of two blobs, the second named with every entity.
+const LISTING: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+    r#"<EnumerationResults ServiceEndpoint="http://127.0.0.1:10000/devstoreaccount1" ContainerName="dd009-c-data">"#,
+    "<Prefix>s7/x/</Prefix><Marker>m0</Marker><MaxResults>2</MaxResults><Blobs>",
+    "<Blob><Name>s7/x/a.json</Name><Properties><Creation-Time>Thu, 03 Dec 2026 16:57:14 GMT</Creation-Time>",
+    "<Last-Modified>Thu, 03 Dec 2026 16:57:14 GMT</Last-Modified><Etag>0x1FD6BBA4857A220</Etag>",
+    "<Content-Length>18</Content-Length><Content-Type>application/octet-stream</Content-Type>",
+    "<BlobType>BlockBlob</BlobType><LeaseStatus>unlocked</LeaseStatus></Properties></Blob>",
+    "<Blob><Name>s7/x/b c&amp;d&lt;e&gt;&apos;f&quot;.json</Name><Properties><Etag>0x1FF662FF4BA2B90</Etag>",
+    "<Content-Length>0</Content-Length></Properties></Blob>",
+    "</Blobs><NextMarker>eyJ2IjoxfQ</NextMarker></EnumerationResults>",
+);
+
+s7_test! {
+    /// S3 request 6: every method, on any origin-form path, with a JSON body
+    /// (`Content-Type: application/json`) or none (`Content-Length: 0` and no type). The
+    /// convenience constructors are exactly those requests, and every method refuses the
+    /// same paths.
+    fn data_port_requests_encode_each_method_with_and_without_a_json_body() {
+        let at = address("127.0.0.1:43210");
+        let text = |request: &RequestSpec| String::from_utf8(request.encode(at).unwrap()).unwrap();
+        let body = json!({"k": [1, "x"]});
+        let methods = [(Method::Get, "GET"), (Method::Head, "HEAD"), (Method::Post, "POST"), (Method::Put, "PUT"), (Method::Delete, "DELETE"), (Method::Patch, "PATCH")];
+        assert_eq!(Method::ALL, methods.map(|(method, _)| method), "every method, once");
+        for (method, token) in methods {
+            assert_eq!(method.as_str(), token);
+            let empty = RequestSpec::new(method, "/v1/a/b?c=d");
+            assert_eq!(empty.method(), method);
+            assert_eq!(text(&empty), format!("{token} /v1/a/b?c=d HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+            let with_body = empty.json(&body);
+            assert_eq!(with_body.method(), method);
+            assert_eq!(
+                text(&with_body),
+                format!("{token} /v1/a/b?c=d HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{{\"k\":[1,\"x\"]}}")
+            );
+            for refused in ["", "v1/x", "/a b", "/a\tb", "/a\r\nX-Injected: 1", "/a\u{7f}"] {
+                let error = RequestSpec::new(method, refused).json(&body).encode(at).unwrap_err();
+                assert_eq!(error.kind(), Kind::DataPort, "{token} {refused:?}");
+                assert!(error.message().contains("invalid request path"), "{error}");
+            }
+        }
+        for (convenience, general) in [
+            (RequestSpec::get("/health"), RequestSpec::new(Method::Get, "/health")),
+            (RequestSpec::head("/health"), RequestSpec::new(Method::Head, "/health")),
+            (RequestSpec::delete("/v1/vectors/7"), RequestSpec::new(Method::Delete, "/v1/vectors/7")),
+            (RequestSpec::post_empty("/v1/admin/cloud-backup/run"), RequestSpec::new(Method::Post, "/v1/admin/cloud-backup/run")),
+            (RequestSpec::post_json("/v1/search", &body), RequestSpec::new(Method::Post, "/v1/search").json(&body)),
+            (RequestSpec::put_json("/v1/vectors/7", &body), RequestSpec::new(Method::Put, "/v1/vectors/7").json(&body)),
+        ] {
+            assert_eq!((convenience.method(), text(&convenience)), (general.method(), text(&general)));
+        }
+    }
+}
+
+s7_test! {
+    /// A HEAD response ends at its headers: its observation has an empty body at once, never
+    /// waiting for the body its Content-Length announces (the fake server holds the connection
+    /// open), and any byte after its headers is a protocol error, not a body. Its x-request-id
+    /// advances and is validated like any call's, pending or not, and a GET still reads the
+    /// body the same headers announce.
+    fn head_responses_end_at_their_headers_and_never_wait_for_a_body() {
+        let head = |id: &str, after: &str| format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 15\r\nx-request-id: {id}\r\n\r\n{after}");
+        let (address, release, server) = fake_server(vec![
+            Canned::held(head("4242-1", "")),
+            Canned::held(head("4242-2", "")),
+            Canned::closing(head("4242-3", r#"{"status":"ok"}"#)),
+            Canned::closing(head("4242-9", "")),
+            Canned::held(head("4343-1", r#"{"status":"ok"}"#)),
+        ]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let started = Instant::now();
+        let observed = port.call(&RequestSpec::head("/health"), soon(10)).unwrap();
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert!(elapsed < Duration::from_secs(3), "a HEAD never waits for its announced body: {elapsed:?}");
+        assert_eq!((observed.status, observed.header("content-length"), observed.body.as_slice()), (200, Some("15"), &b""[..]));
+        assert_eq!((observed.counter, observed.request_id.as_str()), (1, "4242-1"));
+        let started = Instant::now();
+        let observed = port.begin_call(&RequestSpec::head("/health"), soon(10)).unwrap().finish(soon(10)).unwrap();
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert!(elapsed < Duration::from_secs(3), "a pending HEAD never waits either: {elapsed:?}");
+        assert_eq!((observed.counter, observed.body.len()), (2, 0));
+        let get = port.call(&RequestSpec::get("/health"), soon(10)).unwrap();
+        assert_eq!((get.counter, get.body.as_slice()), (3, &br#"{"status":"ok"}"#[..]));
+        let skipped = port.call(&RequestSpec::head("/health"), soon(10)).unwrap_err();
+        assert_eq!(skipped.kind(), Kind::DataPort);
+        assert!(skipped.message().contains("4242-9") && skipped.message().contains("4242-4"), "{skipped}");
+        assert!(port.next_request_id().is_err(), "a mismatched HEAD refuses the port like any call");
+        let trailing = DataPort::new(address, 4343).unwrap();
+        let refused = trailing.call(&RequestSpec::head("/health"), soon(10)).unwrap_err();
+        release.send(()).unwrap();
+        assert_eq!(refused.kind(), Kind::DataPort);
+        assert!(refused.message().contains("15 bytes after the headers of a HEAD response"), "{refused}");
+        let heads = server.join().unwrap();
+        let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
+        assert_eq!(lines, ["HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1", "GET /health HTTP/1.1", "HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1"]);
+    }
+}
+
+s7_test! {
+    /// S3 request 6 on a plain local legacy writer: each of the six methods, with a JSON body
+    /// or none, gets the exact status and `error.code` its route defines (`src/server.rs`). A
+    /// HEAD answers its GET route's status and announced length with no body, pending too. A
+    /// route without the method answers 405: with the JSON code where the router installs its
+    /// fallback (`/health`), bare with `Allow` elsewhere (the archive trigger). Every call
+    /// takes the next request ID.
+    fn data_port_sends_every_method_with_a_json_body_or_none() {
+        run_case("data-port-methods", |fixture| {
+            let mut writer = fixture.spawn_writer("methods", legacy(fixture, "methods"))?;
+            let mut port = Sequenced { port: writer.wait_listening(soon(30))?, pid: writer.pid(), calls: 0 };
+            let health = port.call(&RequestSpec::get("/health"))?;
+            assert_eq!((health.status, health.body.as_slice()), (200, &br#"{"status":"ok"}"#[..]));
+            for head in [port.call(&RequestSpec::head("/health"))?, port.pending(&RequestSpec::head("/health"))?] {
+                assert_eq!((head.status, head.header("content-length"), head.body.len()), (200, Some("15"), 0), "{head:?}");
+            }
+            // PUT with a JSON body: 204, an ETag and no body.
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/7", &json!({"vector": [1.0, 2.0]})))?;
+            assert_eq!((put.status, put.body.len()), (204, 0), "{put:?}");
+            assert!(put.header("etag").is_some(), "{put:?}");
+            // POST with a JSON body: an exact search.
+            let search = port.call(&RequestSpec::post_json("/v1/search", &json!({"vector": [1.0, 2.0], "k": 1})))?;
+            assert_eq!(search.status, 200, "{search:?}");
+            let hits = search.json()?["hits"].as_array().cloned().unwrap_or_default();
+            assert_eq!(hits.iter().map(|hit| hit["id"].clone()).collect::<Vec<_>>(), [json!("7")], "{search:?}");
+            // PATCH with a JSON body, parsed and then refused: a format-4 file has no metadata updates.
+            let patch = RequestSpec::new(Method::Patch, "/v1/vectors/7/metadata").json(&json!({"metadata": {"color": {"type": "string", "value": "red"}}}));
+            let patched = port.call(&patch)?;
+            assert_eq!((patched.status, error_code(&patched).as_deref()), (409, Some("upgrade_required")), "{patched:?}");
+            // DELETE with no body; then GET's 404, and HEAD's with its announced length and no body.
+            let deleted = port.call(&RequestSpec::delete("/v1/vectors/7"))?;
+            assert_eq!((deleted.status, deleted.json()?), (200, json!({"deleted": true})), "{deleted:?}");
+            let missing = port.call(&RequestSpec::get("/v1/vectors/7"))?;
+            assert_eq!((missing.status, error_code(&missing).as_deref()), (404, Some("not_found")), "{missing:?}");
+            let length = missing.body.len().to_string();
+            let head = port.call(&RequestSpec::head("/v1/vectors/7"))?;
+            assert_eq!((head.status, head.header("content-length"), head.body.len()), (404, Some(length.as_str()), 0), "{head:?}");
+            // POST with no body: the archive trigger, which a writer without cloud backup refuses.
+            let run = port.call(&RequestSpec::post_empty("/v1/admin/cloud-backup/run"))?;
+            assert_eq!((run.status, error_code(&run).as_deref()), (409, Some("admin_directory_disabled")), "{run:?}");
+            // Wrong methods.
+            for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
+                let wrong = port.call(&RequestSpec::new(method, "/health"))?;
+                assert_eq!((wrong.status, error_code(&wrong).as_deref(), wrong.header("allow")), (405, Some("method_not_allowed"), Some("GET,HEAD")), "{wrong:?}");
+            }
+            for method in [Method::Get, Method::Head, Method::Put, Method::Delete, Method::Patch] {
+                let wrong = port.call(&RequestSpec::new(method, "/v1/admin/cloud-backup/run"))?;
+                assert_eq!((wrong.status, wrong.header("allow"), wrong.body.len()), (405, Some("POST"), 0), "{wrong:?}");
+            }
+            assert_eq!(port.port.next_request_id()?, format!("{}-{}", port.pid, port.calls + 1));
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// The List Blobs parser: the five XML entities unescaped in names, the ETag quoted as its
+    /// header carries it, the next page's marker (none when `NextMarker` is empty or missing),
+    /// an empty page, and a refusal, never a partial page, for a malformed or unexpected
+    /// document.
+    fn blob_listing_xml_parses_strictly_with_entities_and_markers() {
+        let query = ListQuery { container: "dd009-c-data", prefix: "s7/x/", marker: Some("m0"), max_results: Some(2) };
+        let parse = |xml: &str, query: &ListQuery| blob::parse_list_page(xml.as_bytes(), query);
+        let expected = ListPage {
+            blobs: vec![
+                BlobItem { name: "s7/x/a.json".into(), etag: "\"0x1FD6BBA4857A220\"".into(), length: 18 },
+                BlobItem { name: "s7/x/b c&d<e>'f\".json".into(), etag: "\"0x1FF662FF4BA2B90\"".into(), length: 0 },
+            ],
+            next_marker: Some("eyJ2IjoxfQ".into()),
+        };
+        assert_eq!(parse(LISTING, &query).unwrap(), expected);
+        for last in ["<NextMarker/>", "<NextMarker></NextMarker>", "<NextMarker />", ""] {
+            let page = parse(&LISTING.replace("<NextMarker>eyJ2IjoxfQ</NextMarker>", last), &query).unwrap();
+            assert_eq!(page, ListPage { next_marker: None, ..expected.clone() }, "{last:?}");
+        }
+        // An empty page, with a byte-order mark and whitespace between the elements.
+        let empty = "\u{feff}<?xml version=\"1.0\"?>\n<EnumerationResults ContainerName=\"dd009-c-data\">\n  <Prefix>s7/none/</Prefix>\n  <Marker/>\n  <MaxResults>5000</MaxResults>\n  <Blobs/>\n  <NextMarker/>\n</EnumerationResults>\n";
+        let none = ListQuery { prefix: "s7/none/", marker: None, max_results: None, ..query };
+        assert_eq!(parse(empty, &none).unwrap(), ListPage { blobs: vec![], next_marker: None });
+        let refused = |xml: &[u8], query: &ListQuery, why: &str| {
+            let error = blob::parse_list_page(xml, query).expect_err(why);
+            assert_eq!(error.kind(), Kind::Protocol, "{why}: {error}");
+            assert!(error.message().contains("malformed or unexpected"), "{why}: {error}");
+            error
+        };
+        for (why, from, to) in [
+            ("a truncated document", "</EnumerationResults>", ""),
+            ("a mismatched end tag", "</Blobs>", "</Blob>"),
+            ("another root", "EnumerationResults", "Enumeration"),
+            ("another container", "ContainerName=\"dd009-c-data\"", "ContainerName=\"dd009-c-coord\""),
+            ("no container", " ContainerName=\"dd009-c-data\"", ""),
+            ("an unknown attribute", "ContainerName=", "Version=\"1\" ContainerName="),
+            ("a repeated attribute", "ContainerName=", "ServiceEndpoint=\"x\" ContainerName="),
+            ("another prefix", "<Prefix>s7/x/</Prefix>", "<Prefix>s7/</Prefix>"),
+            ("another marker", "<Marker>m0</Marker>", "<Marker/>"),
+            ("another page size", "<MaxResults>2</MaxResults>", "<MaxResults>3</MaxResults>"),
+            ("a second blob list", "</Blobs>", "</Blobs><Blobs/>"),
+            ("a delimiter", "<Blobs>", "<Delimiter>/</Delimiter><Blobs>"),
+            ("a blob prefix", "<Blobs>", "<Blobs><BlobPrefix><Name>s7/x/d/</Name></BlobPrefix>"),
+            ("a snapshot", "<Name>s7/x/a.json</Name>", "<Name>s7/x/a.json</Name><Snapshot>2026-12-03T16:57:14Z</Snapshot>"),
+            ("an encoded name", "<Name>s7/x/a.json</Name>", "<Name Encoded=\"true\">s7/x/a.json</Name>"),
+            ("a second name", "<Name>s7/x/a.json</Name>", "<Name>s7/x/a.json</Name><Name>s7/x/c</Name>"),
+            ("no name", "<Name>s7/x/a.json</Name>", ""),
+            ("an empty name", "<Name>s7/x/a.json</Name>", "<Name></Name>"),
+            ("a name outside the prefix", "<Name>s7/x/a.json</Name>", "<Name>s7/y/a.json</Name>"),
+            ("no properties", "<Properties><Etag>0x1FF662FF4BA2B90</Etag><Content-Length>0</Content-Length></Properties>", ""),
+            ("no ETag", "<Etag>0x1FD6BBA4857A220</Etag>", ""),
+            ("an empty ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag/>"),
+            ("a quoted ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag>&quot;0x1FD6BBA4857A220&quot;</Etag>"),
+            ("a second ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag>0x1FD6BBA4857A220</Etag><Etag>0x1</Etag>"),
+            ("no length", "<Content-Length>18</Content-Length>", ""),
+            ("a negative length", "<Content-Length>18</Content-Length>", "<Content-Length>-18</Content-Length>"),
+            ("a padded length", "<Content-Length>18</Content-Length>", "<Content-Length>018</Content-Length>"),
+            ("a fractional length", "<Content-Length>18</Content-Length>", "<Content-Length>1.8</Content-Length>"),
+            ("a second length", "<Content-Length>18</Content-Length>", "<Content-Length>18</Content-Length><Content-Length>18</Content-Length>"),
+            ("a nested property", "<BlobType>BlockBlob</BlobType>", "<BlobType><Block/></BlobType>"),
+            ("an unknown entity", "&amp;d", "&nbsp;d"),
+            ("a character reference", "&amp;d", "&#38;d"),
+            ("a bare ampersand", "&amp;d", "&d"),
+            ("a comment", "<Blobs>", "<Blobs><!-- x -->"),
+            ("a CDATA section", "<Prefix>s7/x/</Prefix>", "<Prefix><![CDATA[s7/x/]]></Prefix>"),
+            ("a doctype", "<EnumerationResults ", "<!DOCTYPE x><EnumerationResults "),
+            ("a processing instruction", "<Blobs>", "<Blobs><?x y?>"),
+            ("mixed content", "<Blobs>", "<Blobs>text"),
+            ("text in a blob", "<Blob><Name>s7/x/a.json", "<Blob>text<Name>s7/x/a.json"),
+            ("content after the root", "</EnumerationResults>", "</EnumerationResults><x/>"),
+        ] {
+            let count = if from == "EnumerationResults" { 2 } else { 1 };
+            assert_eq!(LISTING.matches(from).count(), count, "{why}: {from}");
+            refused(LISTING.replace(from, to).as_bytes(), &query, why);
+        }
+        let nested = format!("<LeaseStatus>{}{}</LeaseStatus>", "<a>".repeat(20), "</a>".repeat(20));
+        let deep = refused(LISTING.replace("<LeaseStatus>unlocked</LeaseStatus>", &nested).as_bytes(), &query, "a deep nest");
+        assert!(deep.message().contains("deeper than 16"), "{deep}");
+        let mut invalid = LISTING.as_bytes().to_vec();
+        invalid[LISTING.find("a.json").unwrap()] = 0xff;
+        refused(&invalid, &query, "not UTF-8");
+        let start = LISTING.find("<Blobs>").unwrap();
+        let end = LISTING.find("<NextMarker>").unwrap();
+        refused(format!("{}{}", &LISTING[..start], &LISTING[end..]).as_bytes(), &query, "no blob list");
+        let one = ListQuery { max_results: Some(1), ..query };
+        refused(LISTING.replace("<MaxResults>2</MaxResults>", "<MaxResults>1</MaxResults>").as_bytes(), &one, "more blobs than the page size");
+        refused(LISTING.replace("<Marker>m0</Marker>", "<Marker>m1</Marker>").as_bytes(), &query, "another marker echo");
+    }
+}
+
+s7_test! {
+    /// The read-only view against a loopback fake service. A get sends the name percent-encoded
+    /// with `/` kept, SharedKey-signed, and needs a 200 whose body is exactly its
+    /// Content-Length, within the cap, with one strong ETag. A listing follows NextMarker and
+    /// fails whole, never partially, on a failed page, a repeated name or a marker that does not
+    /// advance. A container other than the pair's two is refused before anything is sent. The
+    /// canonicalized resource lowercases and sorts its parameters, one per line.
+    fn blob_reader_refuses_short_bodies_partial_lists_and_stuck_markers() {
+        assert_eq!(
+            blob::canonicalized_resource("/devstoreaccount1/c", &[("restype", "container"), ("comp", "list"), ("Prefix", "s7/x y/"), ("maxresults", "1"), ("marker", "m=1&n")]),
+            "/devstoreaccount1/devstoreaccount1/c\ncomp:list\nmarker:m=1&n\nmaxresults:1\nprefix:s7/x y/\nrestype:container"
+        );
+        assert_eq!(blob::canonicalized_resource("/devstoreaccount1/c/s7/a%20b", &[]), "/devstoreaccount1/devstoreaccount1/c/s7/a%20b");
+        assert_eq!(blob::percent_encode("s7/x/b c&d<e>'f\"+%=?#~.-_\u{e9}", true), "s7/x/b%20c%26d%3Ce%3E%27f%22%2B%25%3D%3F%23~.-_%C3%A9");
+        assert_eq!(blob::percent_encode("s7/x/", false), "s7%2Fx%2F");
+        let pair = ContainerPair::fresh().unwrap();
+        let data = pair.data().to_owned();
+        let page = |marker: Option<&str>, names: &[&str], next: Option<&str>| listing_page(&data, "s7/x/", marker, names, next);
+        let etag = "etag: \"0x8D1\"\r\n";
+        let (address, _release, server) = fake_server(vec![
+            Canned::closing(ok_with(etag, b"hello")),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ncontent-length: 10\r\n\r\nhello".to_vec()),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ncontent-length: 3\r\n\r\nhello".to_vec()),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec()),
+            Canned::closing(ok_with("", b"hello")),
+            Canned::closing(ok_with("etag: W/\"0x8D1\"\r\n", b"hello")),
+            Canned::closing(ok_with("etag: \"0x8D1\"\r\netag: \"0x8D2\"\r\n", b"hello")),
+            Canned::closing(b"HTTP/1.1 404 The specified blob does not exist.\r\nx-ms-error-code: BlobNotFound\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Canned::closing(ok_with(etag, b"hello")),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/b"], None)),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/b"], Some("m1"))),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/a"], None)),
+        ]);
+        let emulator = gate_with(Some(&format!("http://{address}/devstoreaccount1")), None).0.unwrap();
+        let client = BlobClient::new(&emulator);
+        let reader = BlobReader::new(&client, &pair, soon(60));
+        let name = "s7/x/b c&d.json";
+        assert_eq!(reader.get(&data, name).unwrap(), BlobObject { bytes: b"hello".to_vec(), etag: "\"0x8D1\"".into() });
+        for (why, needle) in [
+            ("a short body", "5 bytes, not its Content-Length 10"),
+            ("a long body", "5 bytes, not its Content-Length 3"),
+            ("a chunked body", "exactly one Content-Length"),
+            ("no ETag", "one strong ETag"),
+            ("a weak ETag", "one strong ETag"),
+            ("two ETags", "one strong ETag"),
+            ("a 404", "answered 404 (BlobNotFound), not 200"),
+        ] {
+            let error = reader.get(&data, name).expect_err(why);
+            assert_eq!(error.kind(), Kind::Containers, "{why}: {error}");
+            assert!(error.message().contains(needle), "{why}: {error}");
+        }
+        let capped = reader.clone().with_max_blob(4).get(&data, name).unwrap_err();
+        assert!(capped.message().contains("exceeds the 4-byte cap"), "{capped}");
+        let paged = reader.clone().with_page_size(NonZeroU32::MIN);
+        let names = |items: Vec<BlobItem>| items.into_iter().map(|item| item.name).collect::<Vec<_>>();
+        assert_eq!(names(paged.list(&data, "s7/x/").unwrap()), ["s7/x/a", "s7/x/b"]);
+        for (why, needle) in [("a failed page", "answered 503, not 200"), ("a stuck marker", "did not advance"), ("a repeated name", "repeats s7/x/a")] {
+            let error = paged.list(&data, "s7/x/").expect_err(why);
+            assert!(error.message().contains(needle), "{why}: {error}");
+        }
+        let journal = client.journal();
+        for foreign in [format!("{data}x"), "dd009-other-coord".into(), pair.id().to_owned(), String::new()] {
+            assert_eq!(reader.list(&foreign, "s7/x/").unwrap_err().kind(), Kind::Fixture, "{foreign:?}");
+            assert_eq!(reader.get(&foreign, name).unwrap_err().kind(), Kind::Fixture, "{foreign:?}");
+        }
+        assert_eq!(client.journal(), journal, "a refused call journals nothing");
+        let heads = server.join().unwrap();
+        let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
+        let get = format!("GET /devstoreaccount1/{data}/s7/x/b%20c%26d.json HTTP/1.1");
+        let first = format!("GET /devstoreaccount1/{data}?restype=container&comp=list&prefix=s7%2Fx%2F&maxresults=1 HTTP/1.1");
+        let next = format!("GET /devstoreaccount1/{data}?restype=container&comp=list&prefix=s7%2Fx%2F&maxresults=1&marker=m1 HTTP/1.1");
+        assert_eq!(lines[..9], vec![get.as_str(); 9][..]);
+        assert_eq!(lines[9..], [&first, &next, &first, &next, &first, &next, &first, &next].map(String::as_str));
+        assert_eq!(journal.len(), heads.len(), "every request is journaled: {journal:?}");
+        for head in &heads {
+            assert!(head.contains("\r\nx-ms-version: 2021-08-06\r\n") && head.contains("\r\nAuthorization: SharedKey devstoreaccount1:"), "{head}");
+        }
+    }
+}
+
+s7_test! {
+    /// S3 request 10 on a bootstrapped fixture. Both containers, listed under the authority's
+    /// prefix whole and one blob per page, give the same complete list, one GET per page. Every
+    /// listed blob reads back with the listed length and ETag, and the authority record's ETag
+    /// is the one `show` printed; a get over its cap fails, never truncating. A prefix with no
+    /// blobs lists empty. A foreign container is refused with nothing journaled, and the view
+    /// only ever sends GET.
+    fn blob_reader_lists_and_gets_only_the_fixtures_own_containers() {
+        run_case("blob-reader", |fixture| {
+            let files = fixture.authority_files("reader")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let pair = fixture.containers().clone();
+            let prefix = "s7/reader/";
+            let start = fixture.blob().journal().len();
+            let mut listings = Vec::new();
+            for container in pair.names() {
+                let whole = fixture.list_blobs(container, prefix)?;
+                assert!(!whole.is_empty() && whole.iter().all(|item| item.name.starts_with(prefix)), "{container}: {whole:?}");
+                let before = fixture.blob().journal().len();
+                let paged = fixture.blobs().with_page_size(NonZeroU32::MIN).list(container, prefix)?;
+                assert_eq!(paged, whole, "{container}: one blob per page lists the same");
+                let pages = fixture.blob().journal()[before..].to_vec();
+                assert_eq!(pages.len(), whole.len(), "{container}: one page per blob: {pages:?}");
+                assert!(pages.iter().all(|line| line.contains("comp=list") && line.contains("maxresults=1")), "{pages:?}");
+                assert!(!pages[0].contains("marker=") && pages[1..].iter().all(|line| line.contains("&marker=")), "{pages:?}");
+                listings.push(whole);
+            }
+            let record = format!("{prefix}authority.json");
+            let listed = listings[1].iter().find(|item| item.name == record).expect("the authority record in the coordination container").clone();
+            assert_eq!(Some(&listed.etag), boot.recovering.etag.as_ref(), "the record's ETag is the one show printed");
+            for (container, listing) in pair.names().into_iter().zip(&listings) {
+                for item in listing {
+                    let object = fixture.get_blob(container, &item.name)?;
+                    assert_eq!((object.bytes.len() as u64, &object.etag), (item.length, &item.etag), "{container}/{}", item.name);
+                }
+            }
+            let length = usize::try_from(listed.length).unwrap();
+            let capped = fixture.blobs().with_max_blob(length - 1).get(pair.coord(), &record).unwrap_err();
+            assert_eq!(capped.kind(), Kind::Containers, "{capped}");
+            assert!(capped.message().contains(&format!("exceeds the {}-byte cap", length - 1)), "{capped}");
+            assert_eq!(fixture.blobs().with_max_blob(length).get(pair.coord(), &record)?.bytes.len(), length);
+            for container in pair.names() {
+                assert_eq!(fixture.list_blobs(container, "s7/reader/none/")?, [], "{container}");
+            }
+            let sent = fixture.blob().journal()[start..].to_vec();
+            assert!(sent.iter().all(|line| line.starts_with("GET /devstoreaccount1/dd009-")), "read-only: {sent:?}");
+            let journal = fixture.blob().journal();
+            for foreign in [format!("{}x", pair.data()), format!("dd009-{}-decoy", pair.id()), "devstoreaccount1".into(), String::new()] {
+                for refused in [fixture.list_blobs(&foreign, prefix).unwrap_err(), fixture.get_blob(&foreign, &record).unwrap_err()] {
+                    assert_eq!(refused.kind(), Kind::Fixture, "{foreign:?}: {refused}");
+                    assert!(refused.message().contains("only its own two containers"), "{refused}");
+                }
+            }
+            assert_eq!(fixture.blob().journal(), journal, "a refused call journals nothing");
+            Ok(())
+        });
+    }
+}
+
+// S3 requests 3 and 4: parks of the monitor and the shutdown, decided from
+// the journal alone, and archive triggers waited for until consumed.
+
+/// A synthetic control journal line.
+fn journal_line(event: &str, command: Value, detail: Value) -> JournalEvent {
+    JournalEvent {
+        event: event.into(),
+        id: None,
+        site: Value::Null,
+        command,
+        detail,
+    }
+}
+
+/// A synthetic `park_point_entered` of `task`.
+fn park_entered(task: &str) -> JournalEvent {
+    journal_line("park_point_entered", json!({"task": task}), Value::Null)
+}
+
+/// A synthetic `park_point_completed` of `task`.
+fn park_completed(task: &str, ok: bool) -> JournalEvent {
+    journal_line(
+        "park_point_completed",
+        json!({"task": task}),
+        json!({"ok": ok}),
+    )
+}
+
+/// A synthetic successful `command_completed` of `op` for `task`.
+fn task_done(op: &str, task: &str) -> JournalEvent {
+    journal_line(
+        "command_completed",
+        json!({"op": op, "task": task}),
+        json!({"ok": true, "result": null}),
+    )
+}
+
+/// The index of the first event at `from` or later that matches `predicate`.
+fn position(
+    events: &[JournalEvent],
+    from: usize,
+    predicate: impl Fn(&JournalEvent) -> bool,
+) -> usize {
+    events
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, event)| predicate(event))
+        .map(|(index, _)| index)
+        .expect("the journal holds the event")
+}
+
+s7_test! {
+    /// Request 3's decisions, on synthetic journals. S2d journals every line under the lock that
+    /// guards its park flags, and sets a flag before it journals the park's completion: an entry
+    /// after that completion waits, an entry before it is unsettled until an unpark, and anything
+    /// out of turn is refused.
+    fn park_states_are_decided_from_the_journal_alone() {
+        use control::ParkTask::{Monitor, Shutdown};
+        let park = || task_done("park", "monitor");
+        let state = |events: &[JournalEvent], applied| control::park_state(events, Monitor, applied);
+        // Never entered, or the last entry completed before or after the park: the next entry waits.
+        assert_eq!(state(&[park()], 0), Ok(ParkState::Pending));
+        assert_eq!(state(&[park_entered("monitor"), park_completed("monitor", true), park()], 2), Ok(ParkState::Pending));
+        assert_eq!(state(&[park_entered("monitor"), park(), park_completed("monitor", true)], 1), Ok(ParkState::Pending));
+        // An entry after the park's completion waits there.
+        assert_eq!(state(&[park(), park_entered("monitor")], 0), Ok(ParkState::Parked(1)));
+        assert_eq!(state(&[park_entered("monitor"), park(), park_completed("monitor", true), park_entered("monitor")], 1), Ok(ParkState::Parked(3)));
+        // An entry before it, not completed, raced the park.
+        assert_eq!(state(&[park_entered("monitor"), park()], 1), Ok(ParkState::Unsettled(0)));
+        // The other task's lines and other events are not this task's.
+        let received = journal_line("command_received", json!({"op": "park", "task": "monitor"}), Value::Null);
+        let mixed = [park_entered("shutdown"), received, park(), park_entered("monitor")];
+        assert_eq!(state(&mixed, 2), Ok(ParkState::Parked(3)));
+        assert_eq!(control::park_state(&mixed, Shutdown, 2), Ok(ParkState::Unsettled(0)));
+        let malformed = |event: &str, command: Value, detail: Value| vec![journal_line(event, command, detail), park()];
+        for (events, applied, why) in [
+            (vec![park(), park_entered("monitor"), park_completed("monitor", true)], 0, "the monitor passed its park point at journal event 2 while parked: it entered at 1, after the park at 0"),
+            (vec![park_entered("monitor"), park_completed("monitor", false), park()], 2, "the monitor park point entered at journal event 0 failed at 1: the control failed"),
+            (vec![park_entered("monitor"), park_entered("monitor"), park()], 2, "the monitor entered its park point again at journal event 1, without completing its entry at 0"),
+            (vec![park_completed("monitor", true), park()], 1, "the monitor completed a park point at journal event 0 that it never entered"),
+            (malformed("park_point_entered", json!({"task": "monitor", "extra": 1}), Value::Null), 1, "journal event 0 (park_point_entered) has a malformed command"),
+            (malformed("park_point_entered", json!({"task": "reader"}), Value::Null), 1, "has a malformed command"),
+            (malformed("park_point_completed", Value::Null, json!({"ok": true})), 1, "has a malformed command"),
+            (malformed("park_point_entered", json!({"task": "monitor"}), json!({})), 1, "has a malformed detail"),
+            (malformed("park_point_completed", json!({"task": "monitor"}), json!({"ok": "yes"})), 1, "has a malformed detail"),
+            (malformed("park_point_completed", json!({"task": "monitor"}), json!({"ok": true, "extra": 1})), 1, "has a malformed detail"),
+            (vec![park_entered("monitor"), park()], 0, "journal event 0 is park_point_entered, not a command_completed"),
+            (vec![park()], 1, "journal event 1 is not in the journal (1 events)"),
+        ] {
+            let refused = state(&events, applied).unwrap_err();
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+        // The shutdown passes its park point once: an entry before its park is found.
+        let early = [park_entered("shutdown"), park_completed("shutdown", true), task_done("park", "shutdown")];
+        assert_eq!(control::entered_before(&early, Shutdown, 2), Ok(Some(0)));
+        assert_eq!(control::entered_before(&early, Shutdown, 0), Ok(None));
+        assert_eq!(control::entered_before(&early, Monitor, 3), Ok(None));
+        let refused = control::entered_before(&malformed("park_point_entered", json!({}), Value::Null), Shutdown, 2).unwrap_err();
+        assert!(refused.contains("has a malformed command"), "{refused}");
+        // An unsettled entry's completion, once journaled.
+        let raced = [park_entered("monitor"), park(), task_done("unpark", "monitor"), park_entered("shutdown"), park_completed("shutdown", true), park_completed("monitor", true)];
+        assert_eq!(control::entry_completed(&raced[..5], Monitor, 0), None);
+        assert_eq!(control::entry_completed(&raced, Monitor, 0), Some(Ok(5)));
+        let failed = control::entry_completed(&[park_entered("monitor"), park(), park_completed("monitor", false)], Monitor, 0);
+        assert!(failed.unwrap().unwrap_err().contains("failed at 2: the control failed"));
+    }
+}
+
+s7_test! {
+    /// The rest of requests 3 and 4's journal reads, on synthetic journals: a task command's own
+    /// completion at a cursor or later, two monitor completions as the proof of a whole recheck,
+    /// and a trigger consumed at the attempt's site. A journal decision waits for its journal, ends
+    /// at once when stderr closed without it, and is refused once the journal dropped an event.
+    fn journal_reads_find_commands_rechecks_and_consumed_triggers() {
+        let park = json!({"op": "park", "task": "monitor"});
+        let refused = json!({"ok": false, "code": "not_started", "error": "go gate is not open"});
+        let commands = [
+            task_done("park", "monitor"),
+            task_done("park", "shutdown"),
+            journal_line("command_completed", park.clone(), refused),
+            journal_line("command_received", park.clone(), Value::Null),
+            task_done("unpark", "monitor"),
+            task_done("park", "monitor"),
+        ];
+        assert_eq!(control::command_completed(&commands, 0, &park), Some((0, true)));
+        assert_eq!(control::command_completed(&commands, 1, &park), Some((2, false)));
+        assert_eq!(control::command_completed(&commands, 3, &park), Some((5, true)));
+        assert_eq!(control::command_completed(&commands, 6, &park), None);
+        assert_eq!(control::command_completed(&commands, 0, &json!({"op": "unpark", "task": "shutdown"})), None);
+        // Two monitor completions at the cursor or later prove one whole recheck after it.
+        let cycles = [
+            park_entered("monitor"), park_completed("monitor", true), park_entered("shutdown"), park_entered("monitor"),
+            park_completed("monitor", true), park_completed("shutdown", true), park_entered("monitor"), park_completed("monitor", true),
+        ];
+        assert_eq!(control::rechecked(&cycles, 0), Some(Ok(4)));
+        assert_eq!(control::rechecked(&cycles, 1), Some(Ok(4)));
+        assert_eq!(control::rechecked(&cycles, 2), Some(Ok(7)));
+        assert_eq!(control::rechecked(&cycles[..7], 2), None, "the shutdown's completion is not the monitor's");
+        assert_eq!(control::rechecked(&cycles, 5), None);
+        let failed = control::rechecked(&[park_completed("monitor", true), park_completed("monitor", false)], 0);
+        assert!(failed.unwrap().unwrap_err().contains("the monitor's park point failed at journal event 1"));
+        let malformed = control::rechecked(&[journal_line("park_point_completed", json!({"task": "monitor"}), Value::Null)], 0);
+        assert!(malformed.unwrap().unwrap_err().contains("has a malformed detail"));
+        // A consumed trigger names the attempt's site.
+        let site = ha_control::Site { tenant: "scope-1".into(), attempt: "ab".repeat(16), epoch: 2, request: None };
+        let consumed = |site: &ha_control::Site| {
+            let detail = json!({"tenant": site.tenant, "attempt": site.attempt, "epoch": site.epoch, "request": null});
+            journal_line("archive_trigger_consumed", Value::Null, detail)
+        };
+        let other = ha_control::Site { epoch: 3, ..site.clone() };
+        let triggers = [consumed(&site), task_done("park", "monitor"), consumed(&site), consumed(&other)];
+        assert_eq!(control::trigger_consumed(&triggers, 0, &site), Some(Ok(0)));
+        assert_eq!(control::trigger_consumed(&triggers, 1, &site), Some(Ok(2)));
+        assert!(control::trigger_consumed(&triggers, 3, &site).unwrap().unwrap_err().contains("journal event 3 consumed an archive trigger at"));
+        assert_eq!(control::trigger_consumed(&triggers, 4, &site), None);
+        // A decision on the captured journal.
+        let run = RunId::new("s7-decide-1").unwrap();
+        let frame = |seq: u64, event: &str| Frame {
+            stream: Stream::Stderr,
+            seq,
+            text: format!(
+                r#"{{"command":null,"detail":null,"event":"{event}","id":null,"pid":4242,"run":"s7-decide-1","schema":"vlite.ha-control/1","site":null}}"#
+            ),
+            truncated: false,
+            terminated: true,
+        };
+        let journal = Capture::new(Some(run.clone()), 4242, None);
+        journal.observe(&frame(1, "control_bound"));
+        assert_eq!(journal.journal_len(), 1);
+        assert_eq!(journal.decide(Instant::now(), |events| (events.len() == 1).then_some("one")), Ok("one"));
+        assert_eq!(journal.decide(Instant::now(), |events| (events.len() == 2).then_some("two")), Err(LogMiss::Deadline));
+        journal.close();
+        let started = Instant::now();
+        assert_eq!(journal.decide(soon(30), |events| (events.len() == 2).then_some("two")), Err(LogMiss::Closed));
+        assert!(started.elapsed() < Duration::from_secs(5), "a closed journal never waits out its deadline");
+        let full = Capture::new(Some(run), 4242, None);
+        for seq in 1..=(capture::MAX_EVENTS as u64) {
+            full.observe(&frame(seq, "command_received"));
+        }
+        assert_eq!(full.decide(Instant::now(), |events| (events.len() == capture::MAX_EVENTS).then_some(())), Ok(()));
+        full.observe(&frame(capture::MAX_EVENTS as u64 + 1, "command_completed"));
+        let started = Instant::now();
+        assert_eq!(full.decide(soon(30), |_| Some(())), Err(LogMiss::Incomplete), "no decision once the journal dropped an event");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// Selects the scripted control child of
+/// `parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal`.
+const SCRIPTED_CONTROL_VAR: &str = "VLITE_HA_S7_SCRIPTED_CONTROL";
+const SCRIPTED_CONTROL_TEST: &str =
+    "parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal";
+
+/// A journal line the scripted control writes: its event, command and detail.
+type ScriptLine = (&'static str, Value, Value);
+
+/// One command the scripted control expects: its op and task, the journal lines it writes
+/// before and after the command's completion, the code it refuses with, if any, and whether it
+/// replies at all.
+struct ScriptStep {
+    op: &'static str,
+    task: Option<&'static str>,
+    before: Vec<ScriptLine>,
+    after: Vec<ScriptLine>,
+    refusal: Option<&'static str>,
+    reply: bool,
+}
+
+/// The scripted control child: it reads its capability, binds a loopback control port, prints
+/// `CONTROL_READY`, and answers its script's commands in turn, journaling each command's lines
+/// as S2d does, all before its reply. A command off the script is refused.
+fn scripted_control() -> ! {
+    let path = std::env::var_os(process::CONTROL_VAR).expect("the capability path");
+    let capability: Value =
+        serde_json::from_slice(&std::fs::read(path).expect("the capability")).expect("its JSON");
+    let run = capability["run"].as_str().expect("its run").to_owned();
+    let pid = std::process::id();
+    let journal = |event: &str, id: Option<u64>, command: &Value, detail: &Value| {
+        let line = json!({"schema": "vlite.ha-control/1", "event": event, "run": run, "pid": pid, "id": id, "site": null, "command": command, "detail": detail});
+        eprintln!("{line}");
+    };
+    let entry = |task: &str| ("park_point_entered", json!({"task": task}), Value::Null);
+    let completion = |task: &str| {
+        (
+            "park_point_completed",
+            json!({"task": task}),
+            json!({"ok": true}),
+        )
+    };
+    let step = |op, task, before, after, refusal, reply| ScriptStep {
+        op,
+        task,
+        before,
+        after,
+        refusal,
+        reply,
+    };
+    let script = vec![
+        step("go", None, vec![], vec![], None, true),
+        // A refused park, and one whose refusal's reply is lost.
+        step(
+            "park",
+            Some("shutdown"),
+            vec![],
+            vec![],
+            Some("not_started"),
+            true,
+        ),
+        step(
+            "park",
+            Some("shutdown"),
+            vec![],
+            vec![],
+            Some("not_started"),
+            false,
+        ),
+        // A park that races the monitor's entry, and the unpark that settles it.
+        step(
+            "park",
+            Some("monitor"),
+            vec![entry("monitor")],
+            vec![],
+            None,
+            true,
+        ),
+        step(
+            "unpark",
+            Some("monitor"),
+            vec![],
+            vec![completion("monitor")],
+            None,
+            true,
+        ),
+        step(
+            "park",
+            Some("monitor"),
+            vec![],
+            vec![entry("monitor")],
+            None,
+            true,
+        ),
+        // An unpark whose reply is lost.
+        step(
+            "unpark",
+            Some("monitor"),
+            vec![],
+            vec![completion("monitor")],
+            None,
+            false,
+        ),
+        step(
+            "park",
+            Some("monitor"),
+            vec![],
+            vec![entry("monitor")],
+            None,
+            true,
+        ),
+        // A shutdown that entered its park point before its park.
+        step(
+            "park",
+            Some("shutdown"),
+            vec![entry("shutdown")],
+            vec![],
+            None,
+            true,
+        ),
+    ];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback control port");
+    let port = listener.local_addr().expect("its address").port();
+    // A newline first: the test harness may have left a partial line.
+    print!("\nCONTROL_READY {port}\n");
+    std::io::stdout().flush().expect("stdout");
+    let mut steps = script.into_iter();
+    for stream in listener.incoming() {
+        let mut stream = stream.expect("a control connection");
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+            .expect("a request line");
+        let request: Value = serde_json::from_str(&line).expect("a JSON request");
+        let id = request["id"].as_u64();
+        let mut command = request.clone();
+        for key in ["run", "token", "id"] {
+            command.as_object_mut().expect("an object").remove(key);
+        }
+        journal("command_received", id, &command, &Value::Null);
+        let next = steps
+            .next()
+            .filter(|step| request["op"] == step.op && request["task"].as_str() == step.task);
+        let Some(step) = next else {
+            journal(
+                "command_completed",
+                id,
+                &command,
+                &json!({"ok": false, "code": "off_script", "error": "off the script"}),
+            );
+            stream
+                .write_all(b"ERR off_script \"off the script\"\n")
+                .expect("the refusal");
+            continue;
+        };
+        for (event, command, detail) in &step.before {
+            journal(event, None, command, detail);
+        }
+        let reply = match step.refusal {
+            None => {
+                journal(
+                    "command_completed",
+                    id,
+                    &command,
+                    &json!({"ok": true, "result": null}),
+                );
+                "OK null\n".to_owned()
+            }
+            Some(code) => {
+                journal(
+                    "command_completed",
+                    id,
+                    &command,
+                    &json!({"ok": false, "code": code, "error": "refused"}),
+                );
+                format!("ERR {code} \"refused\"\n")
+            }
+        };
+        for (event, command, detail) in &step.after {
+            journal(event, None, command, detail);
+        }
+        if step.reply {
+            stream.write_all(reply.as_bytes()).expect("the reply");
+        }
+    }
+    panic!("the scripted control's listener closed");
+}
+
+s7_test! {
+    /// Request 3's control side, against a scripted control child that journals each command as
+    /// S2d does, so every case is exact. A refused park changes nothing, even when its reply is
+    /// lost. A park that raced the monitor's entry is settled by an unpark, then sent again, and
+    /// returns the entry after it. An unpark whose reply is lost is settled by its journaled
+    /// completion. A shutdown that entered its park point before its park is not parked. Parks
+    /// still outstanding at finish kill the child. Local refusals send nothing.
+    fn parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal() {
+        if std::env::var_os(SCRIPTED_CONTROL_VAR).is_some() {
+            scripted_control();
+        }
+        let mut fixture = Fixture::with_options("scripted-parks", no_artifacts()).unwrap();
+        let capability = fixture.capability("scripted").unwrap();
+        let args = [SCRIPTED_CONTROL_TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"];
+        let spec = WriterSpec::self_test_program(std::env::current_exe().unwrap(), args)
+            .control(&capability)
+            .with_env(SCRIPTED_CONTROL_VAR, "1");
+        let mut child = fixture.spawn_writer("scripted", spec).unwrap();
+        let mut control = child.wait_control(soon(30)).unwrap();
+        let ledger = child.handle().ledger().expect("the child's ledger").clone();
+        let local = |error: HarnessError, why: &str| {
+            let message = error.message();
+            assert!(error.kind() == Kind::Control && message.contains(why) && message.contains("nothing was sent"), "{why}: {error}");
+        };
+        local(control.park(ParkTask::Monitor, soon(10)).unwrap_err(), "park before go");
+        control.go().unwrap();
+        let refused = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!((refused.kind(), refused.code()), (Kind::Control, Some("not_started")), "{refused}");
+        assert!(ledger.outstanding().is_empty(), "a refusal changes nothing: {:?}", ledger.outstanding());
+        let lost = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!(lost.kind(), Kind::Control, "{lost}");
+        assert!(lost.message().contains("refused park shutdown (journal event 5); its reply was lost"), "{lost}");
+        assert!(ledger.outstanding().is_empty(), "a refusal settled by the journal changes nothing: {:?}", ledger.outstanding());
+        local(control.unpark(ParkTask::Shutdown).unwrap_err(), "the shutdown is not parked");
+        local(control.wait_parked(ParkTask::Shutdown, soon(10)).unwrap_err(), "the shutdown is not parked");
+        // The park raced the monitor's entry: an unpark settles it, and the park is sent again.
+        let parked = control.park(ParkTask::Monitor, soon(10)).unwrap();
+        let names: Vec<String> = child.journal_events().into_iter().map(|event| event.event).collect();
+        assert_eq!(
+            names[6..15],
+            [
+                "command_received", "park_point_entered", "command_completed",
+                "command_received", "command_completed", "park_point_completed",
+                "command_received", "command_completed", "park_point_entered",
+            ],
+            "the raced park, the unpark, the entry's completion, and the park sent again: {names:?}"
+        );
+        assert_eq!(parked, Parked { task: ParkTask::Monitor, applied: 13, entered: Some(14) });
+        assert_eq!(control.wait_parked(ParkTask::Monitor, soon(10)).unwrap(), 14);
+        assert_eq!(ledger.outstanding(), ["monitor parked"]);
+        local(control.park(ParkTask::Monitor, soon(10)).unwrap_err(), "the monitor is already parked");
+        local(control.monitor_rechecked(control.journal_cursor(), soon(10)).unwrap_err(), "the monitor is parked");
+        // A lost reply is settled by the journal.
+        assert_eq!(control.unpark(ParkTask::Monitor).unwrap(), 16, "the unpark's journaled completion");
+        assert!(ledger.outstanding().is_empty(), "{:?}", ledger.outstanding());
+        assert_eq!(ledger.summary()["parks"], json!({"monitor": "unparked", "shutdown": null}));
+        let parked = control.park(ParkTask::Monitor, soon(10)).unwrap();
+        assert_eq!(parked, Parked { task: ParkTask::Monitor, applied: 19, entered: Some(20) });
+        // A shutdown that entered its park point before its park is not parked.
+        let late = control.park(ParkTask::Shutdown, soon(10)).unwrap_err();
+        assert_eq!(late.kind(), Kind::Protocol, "{late}");
+        assert!(late.message().contains("entered its park point at journal event 22, before the park at 23: it is not parked"), "{late}");
+        assert_eq!(ledger.outstanding(), ["monitor parked", "shutdown parked"]);
+        assert!(child.journal_violations().is_empty(), "{:?}", child.journal_violations());
+        let root = fixture.root().to_path_buf();
+        let failed = fixture.finish().expect_err("outstanding parks fail finish");
+        let why = "still had outstanding barriers or parks at finish, so it was killed: monitor parked, shutdown parked";
+        assert!(failed.message().contains(why), "{failed}");
+        let status = child.exit_status().unwrap().expect("finish reaped the child");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+s7_test! {
+    /// Request 3 against the real binary: a disposable A at E, serving, its monitor rechecking
+    /// every 500 ms. Two monitor completions after a cursor prove a recheck. Parked, the monitor
+    /// waits at an entry after its park; a transfer to E+1 then leaves A serving, and a recheck
+    /// proof is refused. Unparked, the monitor completes that entry only after the unpark
+    /// arrived, and its recheck fences A. The shutdown, parked earlier, then waits at its park
+    /// point while A answers 503 `writer_authority_unavailable`, and A exits only once it is
+    /// unparked.
+    fn parks_hold_the_monitor_and_shutdown_until_unparked() {
+        run_case("parks", |fixture| {
+            let files = fixture.authority_files("parks")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let epoch = boot.epoch();
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("parks")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            let cursor = control.journal_cursor();
+            let proof = control.monitor_rechecked(cursor, soon(15))?;
+            assert!(proof > cursor, "{proof} after {cursor}");
+            // Parked, the monitor waits at an entry after the park's completion.
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            let entered = monitor.entered.expect("the monitor waits at its park point");
+            assert!(entered > monitor.applied, "{monitor:?}");
+            let events = a.journal_events();
+            assert_eq!((events[monitor.applied].event.as_str(), &events[monitor.applied].command), ("command_completed", &json!({"op": "park", "task": "monitor"})));
+            assert_eq!((events[entered].event.as_str(), &events[entered].command), ("park_point_entered", &json!({"task": "monitor"})));
+            let refused = control.monitor_rechecked(control.journal_cursor(), soon(15)).expect_err("parked");
+            assert!(refused.message().contains("the monitor is parked") && refused.message().contains("nothing was sent"), "{refused}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            // A transfer to E+1: the parked monitor cannot recheck, so A still serves.
+            let current = fixture.show("show-serving", &files)?;
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.header("x-vlite-epoch")), (200, Some(epoch.to_string().as_str())), "{ready:?}");
+            let (logged, missed) = a.handle().capture().log_events();
+            assert!(missed == 0 && !logged.iter().any(|event| event.event == "writer_fenced"), "no fence while the monitor is parked");
+            // Unparked, the monitor completes its entry only after the unpark arrived, and its
+            // recheck fences A.
+            control.unpark(ParkTask::Monitor)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?.fields;
+            assert_eq!((fenced["local_epoch"].as_u64(), fenced["observed_epoch"].as_u64()), (Some(epoch), Some(epoch + 1)), "{fenced}");
+            let events = a.journal_events();
+            let unpark = position(&events, monitor.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "monitor"}));
+            let completion = position(&events, entered + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "monitor"}));
+            assert!(unpark < completion, "the entry at {entered} completed at {completion}, before the unpark arrived at {unpark}");
+            assert_eq!(events[completion].detail, json!({"ok": true}));
+            // The fence stops A: its shutdown waits at its park point, and A answers meanwhile.
+            let waiting = control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            assert!(waiting > shutdown.applied, "{waiting} after {shutdown:?}");
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.json()?["error"]["code"].as_str()), (503, Some("writer_authority_unavailable")), "{ready:?}");
+            assert_eq!(a.exit_status()?, None, "A runs while its shutdown is parked");
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.journal_events();
+            let unpark = position(&events, shutdown.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "shutdown"}));
+            let completion = position(&events, waiting + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "shutdown"}));
+            assert!(unpark < completion, "the shutdown completed its park point at {completion}, before the unpark arrived at {unpark}");
+            let ledger = a.handle().ledger().expect("A's control ledger").summary();
+            assert_eq!(ledger["parks"], json!({"monitor": "unparked", "shutdown": "unparked"}));
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 4 against the real binary: A at E, serving, with a frame to archive and
+    /// `after-upload-before-response@1` armed at its site. `archive_trigger` is refused before
+    /// the announcement, with nothing sent; then it returns once the journal shows the trigger
+    /// consumed at A's site, and the consumed trigger's cycle reaches the barrier. Released, the
+    /// cycle ends, and a second trigger is consumed after the first: one consumption per trigger.
+    fn archive_trigger_waits_for_its_consumption_at_the_attempt_site() {
+        run_case("archive-trigger", |fixture| {
+            let files = fixture.authority_files("trigger")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("trigger")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            let early = control.archive_trigger(soon(10)).expect_err("before the announcement");
+            assert!(early.message().contains("names the announced attempt") && early.message().contains("nothing was sent"), "{early}");
+            let site = control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &json!({"vector": [1.0, 0.0, 0.0]})), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let upload = control.arm(BarrierPoint::AfterUploadBeforeResponse, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let consumed = control.archive_trigger(soon(30))?;
+            let events = a.journal_events();
+            assert_eq!(events[consumed].event, "archive_trigger_consumed");
+            assert_eq!(events[consumed].detail, json!({"tenant": site.tenant, "attempt": site.attempt, "epoch": site.epoch, "request": null}));
+            control.wait_arrival(&upload, soon(30))?;
+            control.release(&upload, soon(30))?;
+            let again = control.archive_trigger(soon(30))?;
+            assert!(again > consumed, "{again} after {consumed}");
+            let consumptions = a.journal_events().iter().filter(|event| event.event == "archive_trigger_consumed").count();
+            assert_eq!(consumptions, 2, "one consumption per trigger");
+            assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["archive_triggers"], 2);
             Ok(())
         });
     }
@@ -3263,6 +4698,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 57);
+        assert_eq!(EXPECTED_TESTS.len(), 73);
     }
 }

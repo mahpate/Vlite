@@ -16,7 +16,7 @@
 //! serve the self-tests and the rows; the harness never fabricates
 //! authority JSON.
 
-use super::blob::{BlobClient, ContainerApi, ContainerPair};
+use super::blob::{BlobClient, BlobItem, BlobObject, BlobReader, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
@@ -33,6 +33,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 /// Where failed cases copy their evidence for the CI artifact.
@@ -142,8 +143,8 @@ impl PolicyOptions {
     }
 }
 
-/// A live child with a barrier still armed or unresolved: it is killed at
-/// finish, never terminated into a possibly paused shutdown.
+/// A live child with a barrier or park still outstanding or unresolved: it
+/// is killed at finish, never terminated into a possibly paused shutdown.
 fn outstanding_in_live(writer: &WriterHandle) -> Option<Vec<String>> {
     let outstanding = writer.ledger()?.outstanding();
     (!outstanding.is_empty() && matches!(writer.cell().exited(), Ok(None))).then_some(outstanding)
@@ -562,6 +563,31 @@ fn private_dir(path: &Path) -> HarnessResult<()> {
     })
 }
 
+/// A failed operator command as `Kind::Refused`, with the code its error
+/// line names, if any.
+fn operator_failure(label: &str, tool: &WriterProcess, status: &ExitStatus) -> HarnessError {
+    let error = tool
+        .refusal()
+        .map(|refusal| refusal.error)
+        .unwrap_or_else(|| "it printed no error line".into());
+    let mut failure = HarnessError::new(
+        Kind::Refused,
+        format!(
+            "operator {label} failed ({}): {}",
+            exit_text(status),
+            frames::clip(&error)
+        ),
+    )
+    .with_pid(tool.pid());
+    if let Some((code, _)) = error
+        .split_once(": ")
+        .filter(|(code, _)| frames::valid_code(code))
+    {
+        failure = failure.with_code(code);
+    }
+    failure
+}
+
 /// The root's private subdirectories and the emulator key file.
 fn prepare(root: &Path, emulator: &Emulator) -> HarnessResult<PathBuf> {
     for dir in ["logs", "control", "secrets"] {
@@ -688,6 +714,24 @@ impl Fixture {
 
     pub fn containers(&self) -> &ContainerPair {
         &self.pair
+    }
+
+    /// A read-only view of this fixture's two containers, its requests
+    /// journaled with the fixture's client and bounded by its deadline.
+    pub fn blobs(&self) -> BlobReader {
+        BlobReader::new(&self.blob, &self.pair, self.deadline)
+    }
+
+    /// Every blob under `prefix` in `container`, one of this fixture's two:
+    /// [`BlobReader::list`].
+    pub fn list_blobs(&self, container: &str, prefix: &str) -> HarnessResult<Vec<BlobItem>> {
+        self.blobs().list(container, prefix)
+    }
+
+    /// The exact bytes and ETag of `name` in `container`, one of this
+    /// fixture's two: [`BlobReader::get`].
+    pub fn get_blob(&self, container: &str, name: &str) -> HarnessResult<BlobObject> {
+        self.blobs().get(container, name)
     }
 
     /// `secrets/emulator.key`, removed before any packaging.
@@ -833,26 +877,7 @@ impl Fixture {
         let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
         let (status, stdout) = tool.wait_tool(self.deadline)?;
         if !status.success() {
-            let error = tool
-                .refusal()
-                .map(|refusal| refusal.error)
-                .unwrap_or_else(|| "it printed no error line".into());
-            let mut failure = HarnessError::new(
-                Kind::Refused,
-                format!(
-                    "operator {label} failed ({}): {}",
-                    exit_text(&status),
-                    frames::clip(&error)
-                ),
-            )
-            .with_pid(tool.pid());
-            if let Some((code, _)) = error
-                .split_once(": ")
-                .filter(|(code, _)| frames::valid_code(code))
-            {
-                failure = failure.with_code(code);
-            }
-            return Err(failure);
+            return Err(operator_failure(label, &tool, &status));
         }
         serde_json::from_str(&stdout).map_err(|error| {
             HarnessError::new(
@@ -863,10 +888,21 @@ impl Fixture {
         })
     }
 
+    /// [`Self::operator`], returning the exact bytes the command printed on
+    /// stdout, for a caller that hashes them.
+    pub fn operator_bytes(&mut self, label: &str, args: &[OsString]) -> HarnessResult<Vec<u8>> {
+        let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
+        let (status, stdout) = tool.wait_tool_bytes(self.deadline)?;
+        if !status.success() {
+            return Err(operator_failure(label, &tool, &status));
+        }
+        Ok(stdout)
+    }
+
     /// Success: stops every child, removes secret files and the owned
     /// containers, then exactly the owned tree. Any problem on the way is a
     /// failure, and its evidence is retained. A live child with an
-    /// outstanding barrier, or a broken journal, is such a problem.
+    /// outstanding barrier or park, or a broken journal, is such a problem.
     pub fn finish(mut self) -> HarnessResult<()> {
         self.finished = true;
         let mut problems = Vec::new();
@@ -875,7 +911,8 @@ impl Fixture {
             let stopped = match outstanding_in_live(writer) {
                 Some(outstanding) => {
                     problems.push(format!(
-                        "{} still had outstanding barriers at finish, so it was killed: {}",
+                        "{} still had outstanding barriers or parks at finish, so it was killed: \
+                         {}",
                         writer.cell().describe(),
                         outstanding.join(", ")
                     ));
@@ -978,7 +1015,7 @@ impl Fixture {
             let outstanding = outstanding_in_live(writer);
             if let Some(outstanding) = &outstanding {
                 problems.push(format!(
-                    "{} still had outstanding barriers, so it was killed: {}",
+                    "{} still had outstanding barriers or parks, so it was killed: {}",
                     cell.describe(),
                     outstanding.join(", ")
                 ));
@@ -1299,11 +1336,21 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a non-string panic".into())
 }
 
-/// Runs `body` in a fresh fixture: success finishes it, an error or a panic
-/// fails it (retaining evidence) and fails the test. What it prints is
-/// redacted.
+/// Runs `body` in a fresh fixture with the default options
+/// ([`run_case_with`]).
 pub fn run_case(case: &str, body: impl FnOnce(&mut Fixture) -> HarnessResult<()>) {
-    let mut fixture = Fixture::with_options(case, FixtureOptions::default())
+    run_case_with(case, FixtureOptions::default(), body);
+}
+
+/// Runs `body` in a fresh fixture made with `options`: success finishes it,
+/// an error or a panic fails it (retaining evidence) and fails the test.
+/// What it prints is redacted.
+pub fn run_case_with(
+    case: &str,
+    options: FixtureOptions,
+    body: impl FnOnce(&mut Fixture) -> HarnessResult<()>,
+) {
+    let mut fixture = Fixture::with_options(case, options)
         .unwrap_or_else(|error| panic!("S7 case {case}: the fixture refused: {error}"));
     match panic::catch_unwind(AssertUnwindSafe(|| body(&mut fixture))) {
         Ok(Ok(())) => {

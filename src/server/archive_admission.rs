@@ -13,6 +13,7 @@ use super::super::{
     backup_policy::{DisposableWriterPolicy, Policy, check_writer_target},
     cloud_backup::archive::Checkpoint,
 };
+use super::admission_record::RecordState;
 use super::attempt::{AttemptIdentity, AttemptNonce, ClaimLinkage};
 use super::first_head::{FirstHead, SCHEMA as FIRST_HEAD_SCHEMA, Unpublished};
 use crate::CommitRefusal;
@@ -231,6 +232,8 @@ pub(crate) struct Admission {
     ledger: Option<Ledger>,
     generation: u64,
     first_head: FirstHeadState,
+    first_head_digest: Option<String>,
+    pub(super) admission_record: RecordState,
 }
 
 impl Admission {
@@ -244,6 +247,8 @@ impl Admission {
             ledger: None,
             generation: 0,
             first_head: FirstHeadState::Unbuilt,
+            first_head_digest: None,
+            admission_record: RecordState::default(),
         }
     }
 
@@ -594,7 +599,10 @@ impl Admission {
             return;
         };
         match outcome {
-            Ok(()) if pending.as_slice() == bytes => self.first_head = FirstHeadState::Published,
+            Ok(()) if pending.as_slice() == bytes => {
+                self.first_head_digest = Some(super::super::cloud_backup::sha_hex(bytes));
+                self.first_head = FirstHeadState::Published;
+            }
             Err(Unpublished::Conflict) => {
                 self.first_head = FirstHeadState::Conflict;
                 self.mark_unknown("first_head_conflict");
@@ -655,6 +663,20 @@ impl Admission {
         Ok(opened)
     }
 
+    pub(super) fn build_admission_record(
+        &mut self,
+        receipt: &SnapshotReceipt,
+        observed: &Observed,
+    ) -> Result<(), &'static str> {
+        self.admission_record.build(
+            &self.identity,
+            &self.linkage,
+            self.first_head_digest.as_deref(),
+            receipt.observed.record.head.as_ref(),
+            observed,
+        )
+    }
+
     /// Structured log fields; no secret and no record content.
     pub(crate) fn log_fields(&self) -> Value {
         let (position, unknown) = match self.position {
@@ -671,6 +693,7 @@ impl Admission {
             "archived_sequence": position,
             "unknown_reason": unknown,
             "first_head": self.first_head.label(),
+            "admission_record": self.admission_record.label(),
         })
     }
 }

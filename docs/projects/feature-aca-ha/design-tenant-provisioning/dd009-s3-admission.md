@@ -1357,7 +1357,7 @@ impl Runtime {
      - **Decision 31 amends 24(j).**
        - (b) The S8 capacity-file generator budgets the retained spools: C ≥ U₀ + the restore envelope + (S+1)·L + H, with H ≥ 2 MiB and S declared per scenario.
        - (c) S3 owns it, and it comes before delivery, after C2 and B2's production wiring. The live attempt reclaims its own superseded spools, under these conditions:
-         - only the live attempt, with its fence re-checked immediately before the unlink;
+         - only the live attempt, with its fence re-checked immediately before the unlink (review 9e5b16c8 F1 refined this: the fence re-check now precedes the file check, which is immediately before the unlink, so only local syscalls separate the fence from the unlink);
          - only its own `Materialized` spool files, under its own `backup-state/staging`;
          - only a spool whose set is Published with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also Published and confirmed. The latest confirmed spool is always kept;
          - never an `Unsettled`, failed, unknown or unwound spool, an image root, an archive object, a ledger or journal entry, or another attempt's root. Dead attempts stay whole for S6;
@@ -1932,7 +1932,7 @@ This section is that contract.
    - **Cross-check (S2's amendment 1).** Before journaling, `reclaim_spool` refuses with `Unknown::Invalid` (503) unless the journal holds, for this attempt:
      - the spool's `reserve_spool` registration;
      - a `Materialized` settle of exactly `bytes`;
-     - no earlier reclaim entry.
+     - no reclaim entry since that registration. This is C2's open state, not the name's lifetime (review 9e5b16c8 F2): a reclaim entry closes the registration, and a later registration of the same name opens it again, to be reclaimed once. S3 relies on nothing stronger, because its identity check binds each reclamation to the file it recorded.
 
      It also recomputes `path` from the spool ID under this attempt's `backup-state/staging`, and refuses a mismatch. S3's own checks stay. An error still means the spool is retained, never retried.
    - **The journal (S2's amendment 2, revised).**
@@ -1950,14 +1950,15 @@ This section is that contract.
 4. **When and in what order.** Once `confirm_snapshot` returns `Ok` for set n, the cycle thread reclaims each earlier confirmed entry, oldest first. This happens in `Runtime::publish`'s HA branch, after `confirmed` is `Ok` and before the run answers. At that point the thread still holds the run slot, but neither the database lock nor the state lock.
    1. Build its `Reclamation`, superseded by set n.
    2. `reclaim_spool`. Any error keeps this spool and stops this cycle's reclamations.
-   3. Check the file without following links: a regular file at the entry's path, with the recorded identity and exactly `bytes`. Any difference keeps it.
-   4. Re-check the fence: `WriterFence::archive_authorized`, immediately before the unlink. A refusal keeps the spool and stops.
+   3. Re-check the fence: `WriterFence::archive_authorized`. A refusal keeps the spool and stops.
+   4. Check the file without following links, immediately before the unlink: a regular file at the entry's path, with the recorded identity and exactly `bytes`. Any difference keeps it. Review 9e5b16c8 F1 put this check after the fence re-check: no remote I/O may sit between the check and the unlink, or a spool renamed aside and replaced during the fence's authority read gets the replacement deleted.
    5. `remove_file`, then sync the staging directory. An error keeps the entry, marked kept.
    6. Drop the entry, and log `writer_spool_reclaimed` (spool, set, bytes, superseding set).
 
-   Any refusal logs `writer_spool_retained` with its reason (`journal`, `identity`, `fence` or `unlink`). A reclamation never changes the cycle's outcome or its HTTP answer, as a failed settle never does (port item 4).
+   Any refusal logs `writer_spool_retained` with its reason (`journal`, `fence`, `identity` or `unlink`). A reclamation never changes the cycle's outcome or its HTTP answer, as a failed settle never does (port item 4).
 5. **Residuals.**
-   - The fence check and the unlink are not atomic. A transfer between them lets a just-fenced attempt unlink one spool that a later confirmed set of its own had already superseded. It is the same class as the final-check residual (B02), and the journal entry precedes the unlink.
+   - The fence check and the unlink are not atomic. A transfer between them lets a just-fenced attempt unlink one spool that a later confirmed set of its own had already superseded. It is the same class as the final-check residual (B02), and the journal entry precedes the unlink. Since review 9e5b16c8 F1, only local syscalls separate them: the identity check's no-follow open and `fstat`, then the unlink.
+   - **The namespace assumption (review 9e5b16c8 F1).** The attempt's directories are private to its single writer process: the writer creates `backup-state` (when absent) and `staging` itself, 0700 under its own uid (`cloud_backup::create_private_subdir`), inside the image root, whose group and other bits S2 refuses. A concurrent mutator with the writer's uid is out of scope. The remaining local window, between the identity check's `fstat` and `remove_file`, is a documented residual: a same-uid rename in that window could still delete a replacement. No Windows handle-bound delete is needed, because production is Linux.
    - A crash after the journal entry leaves the file present or absent. S6's inventory reads it as S2 states:
      - an intent with the file present is retained, and the walk still counts it in U;
      - an intent with the file absent is reclaimed;
@@ -1985,7 +1986,7 @@ This section is that contract.
    - The IO spies change from zero deletes to exactly the journaled reclamations: an unlink is allowed only at a path the fake port journaled, after that entry. The `state.json` replacement rule is unchanged.
    - Mutants, each killed by a named test:
      - no fence re-check;
-     - the fence checked before the journal entry rather than immediately before the unlink;
+     - the fence checked before the journal entry, or the file checked before the fence's remote read (review 9e5b16c8 F1);
      - reclaiming from a directory scan rather than the record;
      - an `Unsettled` spool reclaimed;
      - a spool whose `Materialized` settle was refused reclaimed;
@@ -2017,7 +2018,7 @@ This section is that contract.
   1. **One slot.** Each confirmed snapshot supersedes the recorded spool, so the record holds at most one spool, the latest, and a cycle reclaims at most one. Item 4's "oldest first" and "stops this cycle's reclamations" never apply.
   2. **A confirmed snapshot whose own spool cannot be recorded** (its `Materialized` settle was refused, or its identity could not be read) still supersedes the recorded spool. The slot is then empty, and its own spool is kept for the attempt's life.
   3. **An entry carries the port that settled it** (`reclaim::Settled`). Only a runtime with a port can record a spool, by construction, and the reclamation journals through that same port.
-  4. **The order** (item 4): the journal, then the file check, then the fence, then the unlink and the directory sync. The first refusal keeps the spool. The slot already holds the new latest by then, so a refused spool is never offered again. A panic in the port propagates, as B2's do; the slot's lock is never held across the port call.
+  4. **The order** (item 4): the journal, then the fence, then the file check, then the unlink and the directory sync. Until review 9e5b16c8 F1 the file check came before the fence (see that section below). The first refusal keeps the spool. The slot already holds the new latest by then, so a refused spool is never offered again. A panic in the port propagates, as B2's do; the slot's lock is never held across the port call.
   5. **The logs.** `writer_spool_reclaimed` (info: the spool, its set, its bytes and the superseding set) and `writer_spool_retained` (warn: the same, with `reason` `journal`, `identity`, `fence` or `unlink`, and a `detail`).
   6. **The trait method is required.** C2 must implement `reclaim_spool`, with S2's cross-check, or the merge does not compile. A refusing default would hide an omission and let the spools pile up. The fake is the only implementer today.
 - **Tests.** 12 new in `server::backup_policy::reclaim_tests`, each with its own attempt nonce (0x70 to 0x84), and one changed B2 test.
@@ -2034,9 +2035,9 @@ This section is that contract.
   - `reclaim_keeps_a_spool_whose_materialized_settle_was_refused`: its confirmed set still supersedes the spool before it. It is never journaled; the next confirmed spool is.
   - `reclaim_keeps_a_spool_without_an_identity`: the same shape, with its identity unreadable (`reclaim::NO_IDENTITY`).
   - `reclaim_a_journal_refusal_keeps_the_spool_for_good`: the cycle answers its set, and the latch stays open. The spool is offered once and never again; the next spool is reclaimed.
-  - `reclaim_a_cross_check_refusal_keeps_the_spool`: the fake refuses, as C2 does, an unregistered spool, another path, other bytes and an earlier reclaim entry. Each keeps the spool, and the cycle answers its set.
+  - `reclaim_a_cross_check_refusal_keeps_the_spool`: the fake refuses, as C2 does, an unregistered spool, another path, other bytes and an earlier reclaim entry (since review 9e5b16c8 F2, the case is named "a closed registration"). Each keeps the spool, and the cycle answers its set.
   - `reclaim_an_identity_mismatch_keeps_the_file`: between the journal entry and the check, the spool is replaced by another file with the same bytes, grown by one byte, or (Unix) replaced by a link to it. Nothing is unlinked.
-  - `reclaim_rechecks_the_fence_immediately_before_the_unlink`: the authority moves to a prepared transfer while the port journals. The recheck fences the writer, nothing is unlinked, and the cycle still answers its confirmed set.
+  - `reclaim_rechecks_the_fence_after_the_journal_entry` (named `reclaim_rechecks_the_fence_immediately_before_the_unlink` until review 9e5b16c8 F1): the authority moves to a prepared transfer while the port journals. The recheck fences the writer, nothing is unlinked, and the cycle still answers its confirmed set.
   - `reclaim_an_unlink_error_keeps_the_spool_for_good`: never offered again; the next spool is reclaimed.
   - `reclaim_a_checkpoint_and_a_planted_file_reclaim_nothing`: a file planted in `staging` under a spool's name, and a checkpoint, reclaim nothing. The next snapshot reclaims only the spool before it.
   - `reclaim_the_io_spies_see_exactly_the_journaled_reclamations`: across a superseding snapshot, the tree spy and (Linux) the event spy see exactly one removal, the journaled spool, and nothing else.
@@ -2101,6 +2102,53 @@ This section is that contract.
   - `node tests/admin_tools.test.cjs` passes. `qualify-disposable-writer.test.ps1`: 2148 checks passed. `s8-scenarios.test.ps1`: 565 checks passed.
   - On Linux (WSL, stable 1.99.1), the green selector passes: 30 tests, with the inotify spy and the link case.
 
+### Review 9e5b16c8: F1 and F2 (2026-12-03)
+
+Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400eac28f9af488c631a/68adcae664dd4d548b19876456272ee3.md`, commit `de503e21`) found two defects, both reproduced. Coordinator ruling: both land in the same batch as, or before, S2's C2d part 2 and the port-mandatory flip. Base: this branch with HA `ee1d9ac7` (batch 33) merged.
+
+- **F1 (medium): the file check did not bind the unlink.** The order was the journal, the file check, the fence, then the unlink. The fence's re-check reads the authority, which is remote I/O. A spool renamed aside and replaced during that read had already passed the file check, so the unlink deleted the replacement.
+  - **Change.** `reclaim` now runs the journal, the fence, the file check, then the unlink (item 4, steps 2 to 5). No remote I/O sits between the file check and the unlink. Only local syscalls (the no-follow open, `fstat`, the unlink) now separate the fence from the unlink: the accepted residual of item 5, which now also states the namespace assumption.
+  - **New test, `reclaim_checks_the_identity_after_the_fence_read`** (nonce 0x85). The fake port's `on_reclaim` arms a one-shot hook on the fence's authority `Get`. The hook renames the spool aside (`.moved`) and writes a sentinel of the same length at its path. Afterwards:
+    - the sentinel survives with its bytes;
+    - the moved spool keeps its length;
+    - the process log holds exactly one outcome for the spool, `writer_spool_retained` with reason `identity` and detail `another file`;
+    - the fence still serves, and the cycle answers its confirmed set.
+  - **Renamed.** `reclaim_rechecks_the_fence_immediately_before_the_unlink` is now `reclaim_rechecks_the_fence_after_the_journal_entry` (step 3). The identity test's doc now names step 4. `docs/HA-ACA.md`'s 31(c) paragraph states the new order and lists the reasons in it.
+- **F2 (low): the fake was stronger than C2's journal.** The fake refused any name it had ever reclaimed. C2's journal (`writer_authority/image/journal.rs`, `check_transition` and `apply`) keeps open state only, so a name reclaimed once can be registered, settled and reclaimed again.
+  - **Change.** The port doc (`cloud_backup/work.rs`, `reclaim_spool`) and the fake now state and model open state:
+    - only the name's latest registration can be open;
+    - a reclaim closes one registration;
+    - a later registration opens the name again.
+
+    The fake's refusal is `reclaim of a closed registration`. S3 relies on nothing stronger, because its file check binds each reclamation to the file it recorded. S2 adds the journal-side test.
+  - **New test, `reclaim_the_port_journals_once_per_registration`** (nonce 0x86). After a confirmed snapshot reclaims spool A, a second reclaim of A is refused. A new registration of A is refused while it is only reserved. Once it settles `Materialized`, it is reclaimed once, then refused again with `reclaim of a closed registration`. The journal holds A twice.
+  - **Renamed.** The cross-check test's "an earlier reclaim entry" case is now named "a closed registration". It still refuses.
+- **Red** on Windows. The scaffold is both tests, the renames and the docs, on the pre-review `reclaim` and fake. Selector `server::backup_policy::reclaim_tests::`: `test result: FAILED. 12 passed; 2 failed`.
+  - `reclaim_checks_the_identity_after_the_fence_read`: `the sentinel at the spool's path survives`, `left: Err(NotFound)`, `right: Ok(true)`. The old order deleted the replacement.
+  - `reclaim_the_port_journals_once_per_registration`: `a new registration opens the name again`, `left: Err(Invalid("reclaim journaled before"))`, `right: Ok(())`.
+  - **Not failing-first:** none of the two.
+  - **Test change after the red.** The reserved-only refusal (`the open registration is the new one, not yet materialized`) was added after the first green, to kill MR8. It passes on the pre-review fake too, whose lifetime check refuses.
+- **Green.** Selector `server::backup_policy::reclaim_tests server::backup_policy::b2_tests server::backup_policy::legacy_tests`: 32 passed, 0 failed on Windows, before and after that test change.
+- **Mutations (MR).** One exact, unique text replacement each, run on the Windows lane by `mutate-multi.ps1`, which restores every file and re-checks its SHA-256. Selector `server::backup_policy::reclaim_tests server::backup_policy::b2_tests` (31 tests). 8 mutants, all killed.
+
+  | ID | Condition | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|---|
+  | MR1 | F1: the file check before the fence's remote read | The pre-review order: the `unchanged` check moved before `fence.archive_authorized()` | 30 passed, 1 failed | `reclaim_checks_the_identity_after_the_fence_read`: `the sentinel at the spool's path survives`, `left: Err(NotFound)` |
+  | MR2 | The fence checked before the journal entry | `fence.archive_authorized()` moved before `reclaim_spool` | 29 passed, 2 failed | `reclaim_rechecks_the_fence_after_the_journal_entry`: one spool kept of the two; the identity test's hook, which now fires after the unlink, finds no spool to rename (`NotFound`) |
+  | MR3 | No fence re-check | The `fence.archive_authorized()` check removed | 29 passed, 2 failed | The same two, with the same messages |
+  | MR4 | No file check | The `unchanged` check removed | 29 passed, 2 failed | `reclaim_checks_the_identity_after_the_fence_read` (`left: Err(NotFound)`) and `reclaim_an_identity_mismatch_keeps_the_file` (`another file with the same bytes: the file at the spool's path is kept`) |
+  | MR5 | The unlink before the file check | `unlink` moved before `unchanged` | 29 passed, 2 failed | The same two, with the same messages |
+  | MR6 | F2: the fake's lifetime check | `if closed >= registered` became `if closed > 0` | 30 passed, 1 failed | `reclaim_the_port_journals_once_per_registration`: `a new registration opens the name again`, `left: Err(Invalid("reclaim of a closed registration"))` |
+  | MR7 | F2: a closed registration reclaimed again | `if closed >= registered` became `if closed > registered` | 29 passed, 2 failed | `reclaim_the_port_journals_once_per_registration` (`its registration is closed`) and `reclaim_a_cross_check_refusal_keeps_the_spool` (`a closed registration: refused`, `left: 2`, `right: 1`) |
+  | MR8 | F2: the name's first registration checked, not its open one | `registrations.last()` became `registrations.first()` | 30 passed, 1 failed | `reclaim_the_port_journals_once_per_registration`: `the open registration is the new one, not yet materialized` |
+
+  - MR1 is the mutant the review asked for: the pre-review order itself.
+  - The local check-to-unlink window (item 5's residual) has no mutant. It is not a code path; no in-process test can rename between `fstat` and `remove_file`.
+- **Validation**, on this branch with HA `ee1d9ac7` merged:
+  - `cargo fmt --check` passes, and so does `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`.
+  - Full lib with `--features server`: 3607 passed, 0 failed, 10 ignored. With `--features "server ha-fault-barriers"`: 3647 passed, 0 failed, 10 ignored. Both include (f)'s legacy golden, B2's tests and the legacy selectors of design section 5.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; nothing public changed.
+  - On Linux (WSL, stable 1.99.1), the green selector passes: 32 passed, 0 failed, with the inotify spy and the link case.
 
 ## Change requests
 
@@ -2144,3 +2192,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route-binding generation of E5's step 4.
   2. Map its error type one to one onto `PortError::{Pending, Refused}`, unless E5's `driver.rs` exists when S3 implements it, in which case the adapter returns `PortError` itself.
   - S3 side: the producer and verifier tests in that section's item 8, including the end-to-end `a_published_admission_record_verifies_against_its_startup`.
+- **CR-S3-9 (owner: the coordinator, the PRD). Decision 31(c)'s order, after review 9e5b16c8 F1.**
+  - `design-tenant-provisioning.prd.md`, decision 31(c)'s first condition, reads "Only the live attempt, with its fence re-checked immediately before the unlink." Since F1, the file check is what runs immediately before the unlink; the fence re-check precedes it, and only local syscalls separate the two.
+  - Proposed text: "Only the live attempt, with its fence re-checked after the journal entry, and the file checked immediately before the unlink, with no remote I/O between that check and the unlink. The attempt's directories are private to its single writer process (0700, its uid); the local check-to-unlink window is a documented residual."
+  - S3 side: `reclaim_checks_the_identity_after_the_fence_read` and `reclaim_rechecks_the_fence_after_the_journal_entry` (section "Review 9e5b16c8: F1 and F2").

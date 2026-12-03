@@ -25,6 +25,13 @@ Older [gateway boundary tables](projects/feature-aca-ha/gateway.md) and
 [local test evidence](projects/feature-aca-ha/gateway-test-plan.md) are not
 proof of current writer HA or ACA qualification.
 
+The [draft delivery record at HA d38a57d3](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#delivery-record-draft-as-of-ha-d38a57d3)
+indexes the checked CI results, remaining gates and S8 evidence placeholders.
+It is not a delivery declaration or production qualification. The
+[old-volume closure limitation](#aca-old-volume-closure-limitation-decision-33)
+still holds: seeded bootstrap custody remains Pending and blocks another
+transfer; second-transfer S8 rows are BLOCKED / NOT EXECUTED.
+
 ## What has been measured
 
 - **Reader lag (MEAS-002):** A writer and reader in the same temporary ACA job
@@ -186,10 +193,11 @@ managed markers, so never run collection on a managed prefix from one.
 A DD-009 disposable writer's live attempt reclaims only its own superseded
 snapshot spools (decision 31(c)). Once a later snapshot of the same attempt
 is published and its head receipt confirmed, the previous confirmed spool is
-journaled in the attempt's work journal, checked to be the file it copied,
-and unlinked only after the writer's ownership is rechecked. It logs
+journaled in the attempt's work journal. Then the writer's ownership is
+rechecked, and the spool is checked to be the file it copied immediately
+before it is unlinked. It logs
 `writer_spool_reclaimed`. A refusal logs `writer_spool_retained` with the
-reason `journal`, `identity`, `fence` or `unlink`, and keeps that spool for
+reason `journal`, `fence`, `identity` or `unlink`, and keeps that spool for
 the attempt's life. The latest confirmed spool stays, and so does every
 spool whose snapshot failed, stayed unknown or was never confirmed. Nothing
 else is removed, and a dead attempt's files are never touched. Until S6
