@@ -5,13 +5,17 @@ DD-009 S8 scenario table (coordinator decision 21 slice E4).
 Each case of the S8 protocol matrix (dd009-s8-protocol.md section 5, S8-01 to S8-14) has at least
 one row, saying how this campaign qualifies it under the coordinator's rulings:
 - live: S8 runs it after the go, once each prerequisite in `requires` has landed;
-- refusal: live too, and it passes only on an exact fail-closed refusal. That is `codes`, or for
-  `recordCode` the exact code the product's first gate returns, which the run records;
+- refusal: live too, and it passes only on one exact fail-closed refusal, its one code in `codes`.
+  Each is derived from the product's source order, which s8-scenarios.test.ps1 drift-guards (E4
+  rulings 2 and 4, rulings A and B). A case's refusal rows are listed in the order the run
+  observes them;
 - offline: no live S8 step. `coveredBy` names the suite and its scenarios, or the gap where it has
   none yet. Decision 20(b) keeps barriers and fault injection out of every deployed image;
 - incomplete: S8 cannot evidence it inside the approved boundary, so the run reports INCOMPLETE;
 - not-passed: a product gate the campaign reports NOT PASSED. No S8 result claims it.
 Campaign rows are not protocol cases: the driver job's executions and the NOT PASSED gates.
+`transfer` names the tenant transfer a row runs at or after: none, the bootstrap transfer (E=1 to
+E=2, S8-03) or the second.
 The rulings are checked from each row's fields, not row by row:
 - every driver (drv) execution waits for S5 slice E (D3 rulings 3 and 4), so a row that uses drv
   requires it; so does a second transfer of the tenant (dd009-s5-prefix.md 23.5(d)), and every
@@ -21,6 +25,10 @@ The rulings are checked from each row's fields, not row by row:
   replica delete (replicas are get and list only), and the EmptyDir volume lives with its replica,
   so replica deletion and EmptyDir loss are revision restarts; scale 0<->1 is deactivate, then
   activate, of the same revision.
+Both writers are disposable-v1 on the one seeded tenant (ruling A). The driver keeps the writer not
+in use at 0 replicas, with the same deactivate and activate actions, so exactly one writer contends
+for each claim after a transfer: w0 claims at the bootstrap transfer, and w1 is activated for the
+second.
 -Mode Plan prints the table with each row's status in this harness version. Run refuses until the
 go, so every live and refusal row waits for it and for its own prerequisites.
 #>
@@ -32,8 +40,8 @@ $script:VLiteS8ScenarioRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
 # Prerequisites beyond the go itself.
 $script:VLiteS8ScenarioPrerequisites = @('S5 slice E', 'K1b', 'K2b')
 $script:VLiteS8ScenarioTransfers = @('none', 'bootstrap', 'second')
-$script:VLiteS8ScenarioFields = @('id', 'case', 'title', 'disposition', 'uses', 'requires', 'transfer', 'faults', 'codes', 'recordCode',
-    'coveredBy', 'note')
+$script:VLiteS8ScenarioFields = @('id', 'case', 'title', 'disposition', 'uses', 'requires', 'transfer', 'faults', 'codes', 'coveredBy',
+    'note')
 # The scenarios each covering suite names: S7's matrix (dd009-s7-harness.md section 2), the
 # decision-23 crash table and race tests (dd009-s5-prefix.md 23.3; protocol section 3, S5 row),
 # S6's failing-first tests (dd009-s6-quarantine.md) and S2's fresh-install refusal
@@ -55,10 +63,9 @@ $script:VLiteS8PlatformFaults = [ordered]@{
 $script:VLiteS8RevisionPlaceholder = '<revision>'
 
 function New-VLiteS8Scenario([string]$Id, [string]$Case, [string]$Title, [string]$Disposition, [string]$Note, [string[]]$Uses = @(),
-    [string[]]$Requires = @(), [string]$Transfer = 'none', [object[]]$Faults = @(), [string[]]$Codes = @(), [switch]$RecordCode,
-    $CoveredBy = $null) {
+    [string[]]$Requires = @(), [string]$Transfer = 'none', [object[]]$Faults = @(), [string[]]$Codes = @(), $CoveredBy = $null) {
     return [ordered]@{ id = $Id; case = $Case; title = $Title; disposition = $Disposition; uses = @($Uses); requires = @($Requires)
-        transfer = $Transfer; faults = @($Faults); codes = @($Codes); recordCode = [bool]$RecordCode; coveredBy = $CoveredBy; note = $Note }
+        transfer = $Transfer; faults = @($Faults); codes = @($Codes); coveredBy = $CoveredBy; note = $Note }
 }
 
 function New-VLiteS8Fault([string]$Fault, [string]$Target) { return [ordered]@{ fault = $Fault; target = $Target } }
@@ -82,7 +89,8 @@ function Get-VLiteS8Scenarios {
             'qualification_missing', 'quota_unproven', 'budget_unapproved') -Note (
             'The tenant-provisioning PRD''s OD-006: with no profile schema, quota or budget source and no qualification, the ' +
             'product''s preflight refuses (aca.rs preflight), and the qualification protocol''s quota_storage gate stays ' +
-            'quota_unproven. S8-11''s isolated disk-full quota is the same open decision.')),
+            'quota_unproven. S8-11''s isolated disk-full quota is the same open decision. Live, set_readers refuses before ' +
+            'preflight (S8-09-set-readers), so no S8 step reaches it (ruling B).')),
         (New-VLiteS8Scenario 'S8-01' 'S8-01' 'Image, app, revision, replica, head and attempt identity' 'live' -Uses @('w0', 'w1', 'gw', 'drv') `
             -Requires $slice -Transfer 'bootstrap' -Faults $allFaults -Note (
             'Every app runs the phase-1 receipt''s digest. App, revision, replica and container identity are captured at each ' +
@@ -95,22 +103,27 @@ function Get-VLiteS8Scenarios {
             'capacity file, whose filesystem is the private volume''s statfs name (decision 24(d)).')),
         (New-VLiteS8Scenario 'S8-02-isolation' 'S8-02' 'Private volume: markers and open descriptors' 'incomplete' -Note (
             'The old attempt''s marker, the successor''s marker and the open database and sidecar descriptors need an ' +
-            'in-container read. Decisions 20(b) and 20(c) approve no exec, relay or supervisor.')),
+            'in-container read, and no exec, relay or supervisor is approved (decisions 20(b) and 20(c), E4 ruling 5). A ' +
+            'later proposal would be a non-interactive, read-only observation through the server''s own endpoints or logs.')),
         (New-VLiteS8Scenario 'S8-03' 'S8-03' 'Seeded install' 'live' -Uses @('w0', 'drv') -Requires $slice -Transfer 'bootstrap' -Note (
             'Decision 23(c): the seed, then authority seed-publish (the E=1 head), then tenant-deployment transfer-report | ' +
             'transfer --request-file | work moves E=1 to E=2 and hands the guard off; w0 restores the seed set and claims ' +
-            '(S2c). Route activation, which ends the protocol''s one approved first install, is slice E''s (23.5(d)); until ' +
-            'then S8 observes w0 directly.')),
+            '(S2c), with w1 at 0 replicas so that w0 alone contends (ruling A). Route activation, which ends the ' +
+            'protocol''s one approved first install, is slice E''s (23.5(d)); until then S8 observes w0 directly.')),
         (New-VLiteS8Scenario 'S8-03-authority-missing' 'S8-03' 'Writer start before any authority record' 'refusal' -Uses 'w0' `
             -Codes 'writer_authority_missing' -Note (
-            'w0 starts when D3 creates it, before any driver execution: no record exists, so it refuses before allocating.')),
+            'The first of S8-03''s two refusals. w0 starts when D3 creates it, before any driver execution: no record ' +
+            'exists, so prepare_image''s authority read refuses before anything is allocated.')),
         (New-VLiteS8Scenario 'S8-03-seed-claimed' 'S8-03' 'Writer start between seed-publish and the bootstrap transfer' 'refusal' `
             -Uses @('w0', 'drv') -Requires $slice -Codes 'writer_authority_claimed' -Note (
-            'The seed-publisher holds the claim, and only T clears it (dd009-s5-prefix.md 23.3). The claimed check precedes ' +
-            'the base check (writer_authority/disposable.rs prepare_image), so this is not writer_image_base_missing.')),
+            'The second, after S8-03-authority-missing (E4 ruling 2): the seed-publisher holds the claim, and only T clears ' +
+            'it (dd009-s5-prefix.md 23.3). prepare_image (writer_authority/disposable.rs) reads the authority, then checks ' +
+            'the profile, the claim and the base, in that order, so w0 refuses writer_authority_claimed, not ' +
+            'writer_image_base_missing.')),
         (New-VLiteS8Scenario 'S8-03-fresh-install' 'S8-03' 'True fresh install' 'offline' -Codes 'writer_image_base_missing' `
             -CoveredBy (New-VLiteS8Coverage 'S2' 'disposable-fresh-install' (
-                'A live run needs a second tenant: w0 and w1 share one authority target, and that tenant is the seeded one.')) -Note (
+                'Not live-qualified (E4 ruling 1): a live run would need a second tenant, and none is provisioned for it; w0 ' +
+                'and w1 share the seeded tenant''s one authority target.')) -Note (
             'authority init --writer-profile disposable-v1, then a disposable writer: refused, the PRD''s fresh-install ' +
             'boundary (decisions 20(a), 23(c)).')),
         (New-VLiteS8Scenario 'S8-03-interruptions' 'S8-03' 'Interruptions of the seeded install' 'offline' `
@@ -124,7 +137,8 @@ function Get-VLiteS8Scenarios {
         (New-VLiteS8Scenario 'S8-04-faults' 'S8-04' 'First-head failures and suppressed responses' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('B04', 'B05', 'A01') (
                 'Failed or mismatched snapshot uploads, a head CAS conflict and a suppressed head response need the fault ' +
-                'transport; dd009-s7-harness.md section 2 defers its Applied and Unresolved cases.')) -Note (
+                'transport; dd009-s7-harness.md section 2 defers its Applied and Unresolved cases. A recorded gap (E4 ruling ' +
+                '3), on S7''s row backlog.')) -Note (
             'Fault injection and barriers stay out of deployed images (decision 20(b)).')),
         (New-VLiteS8Scenario 'S8-05' 'S8-05' 'Restart from the selected base' 'live' -Uses @('w0', 'w1', 'drv') -Requires $slice `
             -Transfer 'second' -Faults @(New-VLiteS8Fault 'revision-restart' 'w0') -Note (
@@ -152,12 +166,16 @@ function Get-VLiteS8Scenarios {
             'product''s path is recorded as harness-side. Strict enrollment v2 authenticates claim.json and first-head.json ' +
             'from real Blob (K1). The new-E baseline needs the second transfer.')),
         (New-VLiteS8Scenario 'S8-09-set-readers' 'S8-09' 'The product''s set_readers path, to its first gate' 'refusal' -Uses 'drv' `
-            -Requires @($slice, 'K2b') -RecordCode -Note (
-            'Driven only to its first gate. The run records the exact refusal code and requires Blocked with nothing ' +
-            'recorded, reserved or dispatched. It claims no live K2 actuator qualification.')),
+            -Requires @($slice, 'K2b') -Transfer 'bootstrap' -Codes 'archive_target_unbound' -Note (
+            'Driven only to its first gate (ruling B), after S8-03''s bootstrap transfer, which needs a published control ' +
+            'state: tenant-deployment readers --request-file, then work --operation with its ID, since plain work selects ' +
+            'only creates. The tenant is seeded, not created (23(c)), so no create bound an archive target, and ' +
+            'archive_target::for_reader refuses archive_target_unbound before reader_inputs::dispatch and aca::preflight. ' +
+            'The run requires Blocked with nothing claimed, reserved or dispatched. Re-derive this row if slice E ever ' +
+            'binds an archive target to a seeded tenant. It claims no live K2 actuator qualification.')),
         (New-VLiteS8Scenario 'S8-10' 'S8-10' 'Unknown outcomes' 'offline' -CoveredBy (New-VLiteS8Coverage 'S7' -Gap (
             'S7''s matrix has no response-suppression scenario yet; dd009-s7-harness.md section 2 defers its Applied and ' +
-            'Unresolved fault cases.')) -Note (
+            'Unresolved fault cases. A recorded gap (E4 ruling 3), on S7''s row backlog.')) -Note (
             'Suppressing a real response needs the S7 fault transport (23.5(d)), and a controller crash between T and the ' +
             'guard handoff is never injected (F6).')),
         (New-VLiteS8Scenario 'S8-11' 'S8-11' 'Cold restore and readiness' 'live' -Uses @('w0', 'w1', 'drv') -Requires $slice -Transfer 'second' -Note (
@@ -232,7 +250,6 @@ function Assert-VLiteS8Scenarios($Rows) {
             @($row.codes | Sort-Object -Unique).Count -ne $row.codes.Count) {
             throw "$label codes must be distinct product codes"
         }
-        if ($row.recordCode -isnot [bool]) { throw "$label recordCode must be a boolean" }
         # The rulings, from the row's own fields. A second transfer is checked first: it needs slice E
         # even if driver executions stop needing it (23.5(d)).
         if ($row.transfer -ceq 'second' -and $row.requires -cnotcontains 'S5 slice E') { throw "$label transfers the tenant a second time before S5 slice E (23.5(d))" }
@@ -244,15 +261,16 @@ function Assert-VLiteS8Scenarios($Rows) {
         $live = $row.disposition -cin @('live', 'refusal')
         if ($live) {
             if ($row.uses.Count -eq 0 -or $null -ne $row.coveredBy) { throw "$label runs live on its apps and names no covering suite" }
-        } elseif ($row.uses.Count -or $row.requires.Count -or $row.recordCode) {
+        } elseif ($row.uses.Count -or $row.requires.Count) {
             # A transfer needs the driver and a fault needs its app, so neither gets this far.
-            throw "$label has no live step, so it uses no app or prerequisite and records no code"
+            throw "$label has no live step, so it uses no app or prerequisite"
         }
         switch -CaseSensitive ($row.disposition) {
-            'live' { if ($row.codes.Count -or $row.recordCode) { throw "$label is live, not a refusal" } }
+            'live' { if ($row.codes.Count) { throw "$label is live, not a refusal" } }
             'refusal' {
-                if (($row.codes.Count -gt 0) -eq $row.recordCode -or $row.faults.Count) {
-                    throw "$label passes only on its exact code, or on the first gate's code it records"
+                # E4 rulings 2 and 4: one exact code, derived from the product's order, never one the run records.
+                if ($row.codes.Count -ne 1 -or $row.faults.Count) {
+                    throw "$label passes only on its exact code: one code and no fault"
                 }
             }
             'offline' {
