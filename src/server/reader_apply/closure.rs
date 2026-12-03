@@ -303,6 +303,18 @@ pub(in crate::server) fn begin(
 }
 
 impl ParentHeld {
+    pub(in crate::server) fn route(&self) -> &Route {
+        &self.receipt.plan.route
+    }
+
+    pub(in crate::server) fn checkpoint(&self) -> &str {
+        &self.checkpoint
+    }
+
+    pub(in crate::server) fn plan_digest(&self) -> Result<String> {
+        Ok(cloud::sha_hex(&encode(&self.receipt.plan)?))
+    }
+
     /// Route publication is allowed only after `begin` returns this owned state.
     pub(in crate::server) fn finish(
         mut self,

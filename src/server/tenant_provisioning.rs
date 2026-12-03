@@ -2918,6 +2918,7 @@ pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use suffix_journal::SuffixOwned;
 pub(in crate::server) use transfer::TransferLanded;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
