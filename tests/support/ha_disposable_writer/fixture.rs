@@ -1,19 +1,31 @@
 //! The per-case fixture. It owns a fresh container pair (with a roster that
 //! is durable before each create), a private root outside the checkout, the
 //! emulator key file, control capabilities, its children and their watchdog.
+//! The fixture, and with it its failure path, exists before the first
+//! container operation, so a setup error or panic also retains evidence,
+//! removes secret files and cleans exactly the owned containers.
 //! Success removes exactly the owned tree and containers. A failure retains
 //! the tree, removes secret files, writes a manifest, proves a secret scan
-//! and only then copies evidence for the CI artifact and deletes containers.
+//! and only then copies evidence for the CI artifact and deletes containers;
+//! a final scan then covers every retained file, and an artifact survives
+//! only if it passes. A container is deleted only when this fixture proved
+//! it created it (201): an uncertain create is retained and reported as a
+//! possible leak, never deleted. Every diagnostic is redacted.
+//! Authority files and the real operator commands (`authority init` and
+//! `show`) serve the S7b self-tests and later rows; the harness never
+//! fabricates authority JSON.
 
 use super::blob::{BlobClient, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
-use super::process::{DRAIN_GRACE, WriterHandle, WriterProcess, WriterSpec};
+use super::frames;
+use super::process::{DRAIN_GRACE, WriterHandle, WriterProcess, WriterSpec, exit_text};
 use super::watchdog::Watchdog;
-use super::{HarnessError, HarnessResult, Kind, slug};
+use super::{HarnessError, HarnessResult, Kind, fresh_bytes, hex, slug};
 use serde_json::{Value, json};
 use std::any::Any;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -35,6 +47,59 @@ const KEY_FILE: &str = "secrets/emulator.key";
 /// Called before each container create with its index, its name and the
 /// roster's path.
 pub type CreateObserver = dyn FnMut(usize, &str, &Path) -> HarnessResult<()>;
+
+/// Self-test only: wraps the fixture's container client to inject faults
+/// into its creates and deletes. The wrapper forwards to the client it is
+/// given, whose clones share one request journal.
+pub type ContainerWrapper = dyn FnOnce(BlobClient) -> Box<dyn ContainerApi + Send>;
+
+/// The writer profile an authority is created for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterProfile {
+    /// An unmarked record, for a legacy writer.
+    Legacy,
+    DisposableV1,
+}
+
+/// One writer authority's files: its target and archive policy, under
+/// `authority-<label>/`, the fixture's emulator key file, and the image root
+/// inside a private `a/` (the writer creates the root itself).
+#[derive(Clone, Debug)]
+pub struct AuthorityFiles {
+    pub dir: PathBuf,
+    pub target: PathBuf,
+    pub policy: PathBuf,
+    pub key: PathBuf,
+    pub image_root: PathBuf,
+    pub installation_id: String,
+    pub scope_id: String,
+    pub lineage: String,
+}
+
+impl AuthorityFiles {
+    /// A disposable-v1 writer of this authority.
+    pub fn disposable(&self) -> WriterSpec {
+        WriterSpec::disposable(&self.image_root, &self.target, &self.key, &self.policy)
+    }
+
+    /// `--target-file <target> --shared-key-file <key>`: the store options
+    /// of an operator command.
+    pub fn store_args(&self) -> Vec<OsString> {
+        vec![
+            "--target-file".into(),
+            self.target.clone().into(),
+            "--shared-key-file".into(),
+            self.key.clone().into(),
+        ]
+    }
+}
+
+/// A live child with a barrier still armed or unresolved: it is killed at
+/// finish, never terminated into a possibly paused shutdown.
+fn outstanding_in_live(writer: &WriterHandle) -> Option<Vec<String>> {
+    let outstanding = writer.ledger()?.outstanding();
+    (!outstanding.is_empty() && matches!(writer.cell().exited(), Ok(None))).then_some(outstanding)
+}
 
 /// Where a failure's evidence is copied.
 #[derive(Clone, Debug, Default)]
@@ -73,6 +138,7 @@ pub struct FixtureOptions {
     /// A preselected pair; self-tests use it to provoke a 409.
     pub pair: Option<ContainerPair>,
     pub before_create: Option<Box<CreateObserver>>,
+    pub container_api: Option<Box<ContainerWrapper>>,
 }
 
 impl Default for FixtureOptions {
@@ -82,6 +148,7 @@ impl Default for FixtureOptions {
             artifact_dir: ArtifactDir::FromEnv,
             pair: None,
             before_create: None,
+            container_api: None,
         }
     }
 }
@@ -90,13 +157,15 @@ impl Default for FixtureOptions {
 pub enum ContainerState {
     /// Recorded before its create was sent.
     Intended,
-    /// Created by this fixture (201).
+    /// Created by this fixture (201): owned.
     Created,
     /// It already existed (409): another owner's, never deleted.
     Foreign,
-    /// The create was refused with another status.
+    /// The create was refused with another status, or never sent.
     NotCreated,
-    /// The create's outcome is unknown, so cleanup must try.
+    /// The create may have reached the emulator but its outcome was lost.
+    /// Nothing proves this fixture created it, so it is never deleted: it is
+    /// retained and reported as a possible leak.
     Unknown,
     /// Deleted by cleanup (202).
     Deleted,
@@ -120,9 +189,10 @@ impl ContainerState {
         }
     }
 
-    /// Whether cleanup must delete it.
+    /// Whether cleanup must delete it: only what this fixture proved it
+    /// created.
     pub fn owned(self) -> bool {
-        matches!(self, Self::Created | Self::Unknown | Self::CleanupFailed)
+        matches!(self, Self::Created | Self::CleanupFailed)
     }
 }
 
@@ -191,9 +261,21 @@ impl Roster {
         evidence::write_json(&self.path, &self.to_json(), Kind::Fixture)
     }
 
+    /// The containers this fixture may have created without proof: never
+    /// deleted, retained and reported for reconciliation.
+    pub fn possible_leaks(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.state == ContainerState::Unknown)
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
     /// Creates each container in order. The whole intent is durable before
     /// the first create, and each outcome is durable before the next create.
-    /// Any outcome but 201 refuses; a 409 container is never deleted.
+    /// Any outcome but 201 refuses; a 409 container is never deleted, and
+    /// neither is one whose create may have been sent but whose outcome was
+    /// lost.
     pub fn create_all(
         &mut self,
         api: &dyn ContainerApi,
@@ -204,6 +286,8 @@ impl Roster {
         for index in 0..self.entries.len() {
             let name = self.entries[index].name.clone();
             observer(index, &name, &self.path)?;
+            // In flight: a panic during the call leaves it a possible leak.
+            self.entries[index].state = ContainerState::Unknown;
             let outcome = api.create(&name, deadline);
             let entry = &mut self.entries[index];
             let refusal = match outcome {
@@ -226,12 +310,25 @@ impl Roster {
                         "creating container {name} answered {status}, not 201"
                     ))
                 }
-                Err(error) => {
-                    entry.state = ContainerState::Unknown;
-                    entry.detail = Some(error.message().to_owned());
+                Err(failure) if !failure.sent => {
+                    entry.state = ContainerState::NotCreated;
+                    entry.detail = Some(format!("create never sent: {}", failure.error.message()));
                     Some(format!(
-                        "creating container {name} has an unknown outcome: {}",
-                        error.message()
+                        "creating container {name} failed before anything was sent: {}",
+                        failure.error.message()
+                    ))
+                }
+                Err(failure) => {
+                    entry.state = ContainerState::Unknown;
+                    entry.detail = Some(format!(
+                        "create may have reached the emulator, but its outcome was lost: {}",
+                        failure.error.message()
+                    ));
+                    Some(format!(
+                        "creating container {name} has an unknown outcome: {}. Nothing proves \
+                         this fixture created it, so it is never deleted: it is retained and \
+                         reported as a possible leak",
+                        failure.error.message()
                     ))
                 }
             };
@@ -259,10 +356,10 @@ impl Roster {
                     entry.detail = Some(format!("delete answered {status}"));
                     failures.push(format!("{} answered {status}", entry.name));
                 }
-                Err(error) => {
+                Err(failure) => {
                     entry.state = ContainerState::CleanupFailed;
-                    entry.detail = Some(error.message().to_owned());
-                    failures.push(format!("{}: {}", entry.name, error.message()));
+                    entry.detail = Some(failure.error.message().to_owned());
+                    failures.push(format!("{}: {}", entry.name, failure.error.message()));
                 }
             }
         }
@@ -281,15 +378,20 @@ impl Roster {
     }
 }
 
-/// What a failure left behind.
+/// What a failure left behind. Every text in it is redacted.
 #[derive(Debug)]
 pub struct Retained {
     pub case: String,
+    pub reason: String,
     pub root: PathBuf,
     pub manifest: PathBuf,
-    /// The copy for the CI artifact, made only after a passing secret scan.
+    /// The copy for the CI artifact. It survives only after the final secret
+    /// scan of every retained file passed.
     pub artifact: Option<PathBuf>,
+    /// The final scan, when every scan passed.
     pub scan: Option<ScanReport>,
+    /// Containers whose create outcome was lost: never deleted.
+    pub possible_leaks: Vec<String>,
     pub problems: Vec<String>,
 }
 
@@ -303,6 +405,12 @@ impl Retained {
         );
         if let Some(artifact) = &self.artifact {
             text.push_str(&format!("; artifact copy {}", artifact.display()));
+        }
+        if !self.possible_leaks.is_empty() {
+            text.push_str(&format!(
+                "; possible container leaks, retained for reconciliation: {}",
+                self.possible_leaks.join(", ")
+            ));
         }
         if !self.problems.is_empty() {
             text.push_str(&format!("; problems: {}", self.problems.join("; ")));
@@ -318,6 +426,9 @@ pub struct Fixture {
     deadline: Instant,
     emulator: Emulator,
     blob: BlobClient,
+    /// What creates and deletes the containers: the client, or a self-test's
+    /// wrapper of it.
+    api: Box<dyn ContainerApi + Send>,
     pair: ContainerPair,
     roster: Roster,
     key_file: PathBuf,
@@ -448,48 +559,35 @@ impl Fixture {
         let (key_file, watchdog) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
+                // Nothing remote exists yet; the key file goes with the root.
                 let _ = fs::remove_dir_all(&root);
                 return Err(error);
             }
         };
         let blob = BlobClient::new(&emulator);
-        let mut roster = Roster::new(root.join(ROSTER), emulator.endpoint(), &pair);
-        let mut observer = options
-            .before_create
-            .unwrap_or_else(|| Box::new(|_, _, _| Ok(())));
-        if let Err(error) = roster.create_all(&blob, observer.as_mut(), deadline) {
-            drop(watchdog);
-            return Err(match roster.cleanup(&blob, cleanup_deadline()) {
-                Ok(()) => {
-                    let _ = fs::remove_dir_all(&root);
-                    error
-                }
-                Err(cleanup) => HarnessError::new(
-                    error.kind(),
-                    format!(
-                        "{}; cleanup failed too, so {} is retained: {}",
-                        error.message(),
-                        root.display(),
-                        cleanup.message()
-                    ),
-                ),
-            });
-        }
+        let api: Box<dyn ContainerApi + Send> = match options.container_api {
+            Some(wrap) => wrap(blob.clone()),
+            None => Box::new(blob.clone()),
+        };
         let mut secrets = SecretSet::default();
         secrets.add(
             "emulator key (text)",
             emulator.key_text().as_bytes().to_vec(),
         );
         secrets.add("emulator key (bytes)", emulator.key().to_vec());
-        Ok(Self {
+        // The guard exists before the first container operation: a setup
+        // error or a panic (an observer's too) retains evidence, removes the
+        // secret files and cleans exactly the owned containers.
+        let mut fixture = Self {
             case: case.to_owned(),
             id: pair.id().to_owned(),
+            roster: Roster::new(root.join(ROSTER), emulator.endpoint(), &pair),
             root,
             deadline,
             emulator,
             blob,
+            api,
             pair,
-            roster,
             key_file,
             secrets,
             capabilities: Vec::new(),
@@ -498,7 +596,25 @@ impl Fixture {
             artifact_dir,
             removed_secret_files: Vec::new(),
             finished: false,
-        })
+        };
+        let mut observer = options
+            .before_create
+            .unwrap_or_else(|| Box::new(|_, _, _| Ok(())));
+        let created = fixture
+            .roster
+            .create_all(fixture.api.as_ref(), observer.as_mut(), deadline);
+        if let Err(error) = created {
+            let retained = fixture.fail_inner(
+                &format!("the fixture's containers could not be created: {error}"),
+                Vec::new(),
+                false,
+            );
+            return Err(HarnessError::new(
+                error.kind(),
+                format!("{}; {}", retained.reason, retained.describe()),
+            ));
+        }
+        Ok(fixture)
     }
 
     pub fn case(&self) -> &str {
@@ -545,6 +661,12 @@ impl Fixture {
         Ok(capability)
     }
 
+    /// Adds a secret the fixture did not create, such as a canary child's
+    /// token, to everything it redacts and scans for.
+    pub fn add_secret(&mut self, label: &str, bytes: Vec<u8>) {
+        self.secrets.add(label, bytes);
+    }
+
     /// Spawns a child the fixture and its watchdog own.
     pub fn spawn_writer(&mut self, label: &str, spec: WriterSpec) -> HarnessResult<WriterProcess> {
         let valid = (1..=40).contains(&label.len())
@@ -569,15 +691,151 @@ impl Fixture {
         Ok(process)
     }
 
+    /// Writes one authority's target and archive policy for this fixture's
+    /// container pair, under `authority-<label>/`, and creates its private
+    /// `a/`. Its prefix, scope and installation derive from the label and
+    /// this fixture; its lineage is fresh.
+    pub fn authority_files(&mut self, label: &str) -> HarnessResult<AuthorityFiles> {
+        let valid = (1..=24).contains(&label.len())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("authority label {label:?} is not 1-24 of [a-z0-9-]"),
+            ));
+        }
+        let dir = self.root.join(format!("authority-{label}"));
+        private_dir(&dir)?;
+        private_dir(&dir.join("a"))?;
+        let target = json!({
+            "account": endpoint::ACCOUNT,
+            "container": self.pair.data(),
+            "coordination_container": self.pair.coord(),
+            "prefix": format!("s7/{label}/"),
+            "endpoint": self.emulator.endpoint(),
+            "auth": "emulator_shared_key",
+        });
+        let policy = json!({
+            "target": target,
+            "enabled": true,
+            "interval_secs": 604_800,
+            "drill_every": 0,
+            "archive": {"enabled": true, "interval_secs": 60},
+            "disposable_writer": {
+                "max_unarchived_commits": 64,
+                "max_unarchived_bytes": 67_108_864,
+            },
+        });
+        let files = AuthorityFiles {
+            target: dir.join("target.json"),
+            policy: dir.join("policy.json"),
+            key: self.key_file.clone(),
+            image_root: dir.join("a").join("writer-images"),
+            installation_id: format!("s7-{}", self.id),
+            scope_id: format!("s7-{label}-{}", self.id),
+            lineage: hex(&fresh_bytes::<8>(Kind::Fixture)?),
+            dir,
+        };
+        evidence::write_json(&files.target, &target, Kind::Fixture)?;
+        evidence::write_json(&files.policy, &policy, Kind::Fixture)?;
+        Ok(files)
+    }
+
+    /// Creates the authority at E=1 with no base through the real
+    /// `vlite-server authority init`, for `profile`, and returns the summary
+    /// it printed.
+    pub fn init_authority(
+        &mut self,
+        label: &str,
+        files: &AuthorityFiles,
+        profile: WriterProfile,
+    ) -> HarnessResult<Value> {
+        let mut args: Vec<OsString> = vec!["authority".into(), "init".into()];
+        args.extend(files.store_args());
+        args.extend(
+            [
+                "--installation-id",
+                files.installation_id.as_str(),
+                "--scope-id",
+                files.scope_id.as_str(),
+                "--lineage",
+                files.lineage.as_str(),
+            ]
+            .map(OsString::from),
+        );
+        if profile == WriterProfile::DisposableV1 {
+            args.extend(["--writer-profile", "disposable-v1"].map(OsString::from));
+        }
+        self.operator(label, &args)
+    }
+
+    /// The summary `vlite-server authority show` prints for `files`.
+    pub fn show_authority(&mut self, label: &str, files: &AuthorityFiles) -> HarnessResult<Value> {
+        let mut args: Vec<OsString> = vec!["authority".into(), "show".into()];
+        args.extend(files.store_args());
+        self.operator(label, &args)
+    }
+
+    /// Runs an operator command of the server binary as an owned, watched
+    /// child and returns the JSON document it printed. A failed command is
+    /// `Kind::Refused`, with the code its error line names, if any.
+    pub fn operator(&mut self, label: &str, args: &[OsString]) -> HarnessResult<Value> {
+        let tool = self.spawn_writer(label, WriterSpec::tool(args.iter().cloned()))?;
+        let (status, stdout) = tool.wait_tool(self.deadline)?;
+        if !status.success() {
+            let error = tool
+                .refusal()
+                .map(|refusal| refusal.error)
+                .unwrap_or_else(|| "it printed no error line".into());
+            let mut failure = HarnessError::new(
+                Kind::Refused,
+                format!(
+                    "operator {label} failed ({}): {}",
+                    exit_text(&status),
+                    frames::clip(&error)
+                ),
+            )
+            .with_pid(tool.pid());
+            if let Some((code, _)) = error
+                .split_once(": ")
+                .filter(|(code, _)| frames::valid_code(code))
+            {
+                failure = failure.with_code(code);
+            }
+            return Err(failure);
+        }
+        serde_json::from_str(&stdout).map_err(|error| {
+            HarnessError::new(
+                Kind::Protocol,
+                format!("operator {label} printed no JSON document: {error}"),
+            )
+            .with_pid(tool.pid())
+        })
+    }
+
     /// Success: stops every child, removes secret files and the owned
     /// containers, then exactly the owned tree. Any problem on the way is a
-    /// failure, and its evidence is retained.
+    /// failure, and its evidence is retained. A live child with an
+    /// outstanding barrier, or a broken journal, is such a problem.
     pub fn finish(mut self) -> HarnessResult<()> {
         self.finished = true;
         let mut problems = Vec::new();
         let mut all_reaped = true;
         for writer in &self.writers {
-            if let Err(error) = writer.cell().terminate(FINISH_TERM, FINISH_KILL) {
+            let stopped = match outstanding_in_live(writer) {
+                Some(outstanding) => {
+                    problems.push(format!(
+                        "{} still had outstanding barriers at finish, so it was killed: {}",
+                        writer.cell().describe(),
+                        outstanding.join(", ")
+                    ));
+                    writer.cell().kill(FINISH_KILL)
+                }
+                None => writer.cell().terminate(FINISH_TERM, FINISH_KILL),
+            };
+            if let Err(error) = stopped {
                 all_reaped = false;
                 problems.push(error.to_string());
             }
@@ -585,6 +843,20 @@ impl Fixture {
                 problems.push(format!(
                     "the output drains of {} did not finish",
                     writer.cell().describe()
+                ));
+            }
+            if let Some(violation) = writer.stdout_violation() {
+                problems.push(format!(
+                    "{} broke its stdout protocol: {violation}",
+                    writer.cell().describe()
+                ));
+            }
+            let violations = writer.capture().violations();
+            if !violations.is_empty() {
+                problems.push(format!(
+                    "{} broke the control journal or refusal line protocol: {}",
+                    writer.cell().describe(),
+                    violations.join("; ")
                 ));
             }
         }
@@ -595,7 +867,8 @@ impl Fixture {
             ));
         }
         self.remove_secret_files(&mut problems);
-        if all_reaped && let Err(error) = self.roster.cleanup(&self.blob, cleanup_deadline()) {
+        if all_reaped && let Err(error) = self.roster.cleanup(self.api.as_ref(), cleanup_deadline())
+        {
             problems.push(error.to_string());
         }
         if problems.is_empty() {
@@ -615,7 +888,7 @@ impl Fixture {
         let retained = self.fail_inner(&reason, problems, false);
         Err(HarnessError::new(
             Kind::Fixture,
-            format!("{reason}; {}", retained.describe()),
+            format!("{}; {}", retained.reason, retained.describe()),
         ))
     }
 
@@ -654,7 +927,15 @@ impl Fixture {
         let mut processes = Vec::new();
         for writer in &self.writers {
             let cell = writer.cell();
-            let stopped = if kill_now {
+            let outstanding = outstanding_in_live(writer);
+            if let Some(outstanding) = &outstanding {
+                problems.push(format!(
+                    "{} still had outstanding barriers, so it was killed: {}",
+                    cell.describe(),
+                    outstanding.join(", ")
+                ));
+            }
+            let stopped = if kill_now || outstanding.is_some() {
                 cell.kill(DROP_KILL)
             } else {
                 cell.terminate(FINISH_TERM, FINISH_KILL)
@@ -673,17 +954,40 @@ impl Fixture {
                     cell.describe()
                 ));
             }
-            processes.push(json!({
+            if let Some(violation) = writer.stdout_violation() {
+                problems.push(format!(
+                    "{} broke its stdout protocol: {violation}",
+                    cell.describe()
+                ));
+            }
+            let violations = writer.capture().violations();
+            if !violations.is_empty() {
+                problems.push(format!(
+                    "{} broke the control journal or refusal line protocol: {}",
+                    cell.describe(),
+                    violations.join("; ")
+                ));
+            }
+            let logs: Vec<String> = writer
+                .logs()
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(writer.control_log())
+                .map(|log| evidence::relative(&self.root, log))
+                .collect();
+            let mut entry = json!({
                 "label": cell.label(),
                 "pid": cell.pid(),
                 "outcome": outcome,
-                "logs": writer
-                    .logs()
-                    .iter()
-                    .map(|log| evidence::relative(&self.root, log))
-                    .collect::<Vec<_>>(),
+                "logs": logs,
                 "secret_hits": writer.secret_hits(),
-            }));
+            });
+            if let (Value::Object(entry), Value::Object(more)) =
+                (&mut entry, writer.evidence(&self.root))
+            {
+                entry.extend(more);
+            }
+            processes.push(entry);
         }
         let fired = self.watchdog.cancel();
         let actions = self.watchdog.actions();
@@ -692,6 +996,14 @@ impl Fixture {
         }
         // Secret files never reach packaging.
         self.remove_secret_files(&mut problems);
+        let leaks = self.roster.possible_leaks();
+        if !leaks.is_empty() {
+            problems.push(format!(
+                "possible container leaks: the create outcome of {} was lost, so nothing proves \
+                 this fixture created them; they are retained, never deleted",
+                leaks.join(", ")
+            ));
+        }
         let manifest = self.root.join("manifest.json");
         let redacted: Vec<String> = problems
             .iter()
@@ -706,6 +1018,7 @@ impl Fixture {
             "root": self.root.display().to_string(),
             "emulator": self.emulator.endpoint(),
             "containers": self.roster.containers_json(),
+            "possible_leaks": leaks,
             "processes": processes,
             "removed_secret_files": self.removed_secret_files,
             "watchdog": {"fired": fired, "actions": actions},
@@ -717,7 +1030,7 @@ impl Fixture {
         // The scan must pass before anything is copied for upload.
         let mut scan = None;
         let mut artifact = None;
-        match self.scan_and_record() {
+        match self.scan_and_record("initial") {
             Ok(report) => {
                 scan = Some(report);
                 if let Some(dir) = &self.artifact_dir {
@@ -732,7 +1045,9 @@ impl Fixture {
         // Containers go only after packaging, and only once every child is
         // reaped: a live child might still use them.
         let cleanup = if all_reaped {
-            self.roster.cleanup(&self.blob, cleanup_deadline()).err()
+            self.roster
+                .cleanup(self.api.as_ref(), cleanup_deadline())
+                .err()
         } else {
             Some(HarnessError::new(
                 Kind::Containers,
@@ -746,41 +1061,71 @@ impl Fixture {
         let cleanup_json = json!({
             "schema": "vlite.ha-s7-cleanup/1",
             "containers": self.roster.containers_json(),
-            "error": cleanup.map(|error| error.to_string()),
+            "possible_leaks": self.roster.possible_leaks(),
+            "error": cleanup.map(|error| self.secrets.redact(&error.to_string()).0),
         });
-        match evidence::write_json(&cleanup_path, &cleanup_json, Kind::Evidence) {
-            Ok(()) => {
-                if let Some(copy) = &artifact
-                    && let Err(error) =
-                        self.copy_late(copy, &[cleanup_path, self.roster.path().to_path_buf()])
-                {
+        if let Err(error) = evidence::write_json(&cleanup_path, &cleanup_json, Kind::Evidence) {
+            problems.push(error.to_string());
+        }
+        // The final scan covers every retained file, the late ones included,
+        // with or without an artifact copy, and its report lists them. The
+        // copy gets the late files only if they pass; otherwise it is
+        // withdrawn, so nothing unproven is uploaded.
+        if scan.is_some() {
+            match self.scan_and_record("final") {
+                Ok(report) => {
+                    scan = Some(report);
+                    if let Some(copy) = &artifact
+                        && let Err(error) = self.copy_late(copy)
+                    {
+                        problems.push(error.to_string());
+                        artifact = None;
+                    }
+                }
+                Err(error) => {
                     problems.push(error.to_string());
+                    scan = None;
+                    if let Some(copy) = artifact.take()
+                        && let Err(error) = fs::remove_dir_all(&copy)
+                    {
+                        problems.push(format!(
+                            "withdraw the artifact copy {}: {error}",
+                            copy.display()
+                        ));
+                    }
                 }
             }
-            Err(error) => problems.push(error.to_string()),
         }
         Retained {
             case: self.case.clone(),
+            reason,
             root: self.root.clone(),
             manifest,
             artifact,
             scan,
-            problems,
+            possible_leaks: self.roster.possible_leaks(),
+            problems: problems
+                .iter()
+                .map(|problem| self.secrets.redact(problem).0)
+                .collect(),
         }
     }
 
-    /// Scans the retained tree and records the report, scanned too.
-    fn scan_and_record(&self) -> HarnessResult<ScanReport> {
+    /// Scans the retained tree and records the report (`phase`, and every
+    /// file it read), which is then scanned too.
+    fn scan_and_record(&self, phase: &str) -> HarnessResult<ScanReport> {
         let report = self.secrets.scan_tree(&self.root)?;
         let path = self.root.join("secret-scan.json");
         let json = json!({
             "schema": "vlite.ha-s7-secret-scan/1",
+            "phase": phase,
             "self_check": "passed",
             "files": report.files,
             "directories": report.directories,
             "bytes": report.bytes,
             "needles": report.needles,
             "labels": self.secrets.labels(),
+            "paths": report.paths,
         });
         evidence::write_json(&path, &json, Kind::Evidence)?;
         self.secrets.scan_paths(&self.root, &[path])?;
@@ -814,14 +1159,19 @@ impl Fixture {
         self.secrets.scan_tree(copy).map(|_| ())
     }
 
-    /// Adds files written after the artifact copy, once they scan clean.
-    fn copy_late(&self, copy: &Path, paths: &[PathBuf]) -> HarnessResult<()> {
-        self.secrets.scan_paths(&self.root, paths)?;
-        for path in paths {
-            let name = path.file_name().unwrap_or_default();
-            copy_file(path, &copy.join(name))?;
-        }
-        Ok(())
+    /// Adds the files written after the artifact copy (cleanup, the final
+    /// roster and the final scan report, all covered by the final scan) and
+    /// scans the copy again. A copy that fails is withdrawn.
+    fn copy_late(&self, copy: &Path) -> HarnessResult<()> {
+        let late = ["cleanup.json", ROSTER, "secret-scan.json"];
+        let copied = late
+            .iter()
+            .try_for_each(|file| copy_file(&self.root.join(file), &copy.join(file)))
+            .and_then(|()| self.secrets.scan_tree(copy).map(|_| ()));
+        copied.map_err(|error| {
+            let _ = fs::remove_dir_all(copy);
+            error.context("the artifact copy was withdrawn")
+        })
     }
 }
 
@@ -902,7 +1252,8 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
 }
 
 /// Runs `body` in a fresh fixture: success finishes it, an error or a panic
-/// fails it (retaining evidence) and fails the test.
+/// fails it (retaining evidence) and fails the test. What it prints is
+/// redacted.
 pub fn run_case(case: &str, body: impl FnOnce(&mut Fixture) -> HarnessResult<()>) {
     let mut fixture = Fixture::with_options(case, FixtureOptions::default())
         .unwrap_or_else(|error| panic!("S7 case {case}: the fixture refused: {error}"));
@@ -914,7 +1265,11 @@ pub fn run_case(case: &str, body: impl FnOnce(&mut Fixture) -> HarnessResult<()>
         }
         Ok(Err(error)) => {
             let retained = fixture.fail(&format!("the case failed: {error}"));
-            panic!("S7 case {case} failed: {error}\n{}", retained.describe());
+            panic!(
+                "S7 case {case} failed: {}\n{}",
+                retained.reason,
+                retained.describe()
+            );
         }
         Err(payload) => {
             let retained = fixture.fail(&format!(

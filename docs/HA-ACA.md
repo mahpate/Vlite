@@ -111,7 +111,7 @@ backend has no admin path); files without a v4 lineage are refused.
 Stop that server before starting the authority-enabled writer.
 
 ```text
-vlite-server authority init|show --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1]
+vlite-server authority init|show|seed-publish --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]
 ```
 
 ```powershell
@@ -248,6 +248,44 @@ Policy updates and each publish/archive refuse mismatches with HTTP 409
 A concurrent head change returns HTTP 409 `writer_rebase_required`; the next
 cycle takes a new snapshot rather than retrying the stale head observation.
 Without authority, snapshot and checkpoint publication remain unchanged.
+
+### Publish a disposable writer's seed (DD-009, offline)
+
+`authority seed-publish` gives a new `disposable-v1` target its first head
+without a writer process. In an existing staging directory it creates an
+unencrypted, empty V5 seed database and its seed receipt. It creates the
+authority if absent, with the seed's lineage and the `disposable-v1` profile,
+claims it once at E=1 and publishes the seed through the ordinary HA set
+protocol. It then prints the publication receipt
+(`vlite.tenant-seed-publish-receipt/1`: `seed_receipt_digest`, the claim's
+`writer_id` and `epoch`, and the `head`), and writes the same receipt
+create-only as `<seed-id>.seed-publish-receipt.json` in the staging directory.
+It starts no writer and binds no listener.
+
+```powershell
+vlite-server authority seed-publish --target-file C:\private\authority-target.json `
+  --installation-id <installation-id> --scope-id <scope-id> `
+  --archive-policy-file C:\private\archive-policy.json `
+  --staging-dir C:\private\seed-staging --seed-id <32 lowercase hex> --dimensions <n>
+```
+
+- The lineage and the writer ID are outputs of the protocol, so neither is a
+  flag. Encrypted seeds are not supported.
+- `--archive-policy-file` is the disposable writer's own policy, admitted as
+  its start admits it: enabled with `archive.enabled`, the authority target,
+  and a `disposable_writer` budget. A refusal
+  (`invalid_arguments: archive_policy_invalid` or
+  `writer_authority_target_mismatch`) comes before anything is seeded or
+  written. The seed set records that policy.
+- A lifecycle guard that holds writes refuses before the claim
+  (`lifecycle_write_disabled`).
+- A rerun resumes after any interruption. An existing seed is verified, never
+  overwritten, and a published seed head reconstructs the receipt without a
+  second claim. A partial seed (`seed_artifact_unverified`) is kept; use a new
+  staging directory or seed ID, which is a new lineage.
+- The seed claim is cleared only by the managed transfer at T, which makes the
+  seed head the base a disposable writer restores. Never clear or replace the
+  writer directly.
 
 ## Planned or unplanned writer failover
 
@@ -1558,6 +1596,8 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_archive_not_ready` | 503 | This writer attempt's first archive baseline is not confirmed; data admission stays closed. | Restore archive access and wait for this attempt's confirmed baseline. An ownership recheck alone cannot open admission. |
 | `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
 | `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
+| `writer_attempt_work_unavailable` | 503 | A disposable writer's attempt work port (S6 slice C's capacity ledger and work journal on the writer image volume) did not admit a snapshot spool or one archive step's uploads. The ledger changed under its bounded retry, a commit was ambiguous, or exclusivity or durability is unproven. It is also the answer when the runtime's port accounts for another attempt. It refuses before the spool file exists and before the step's first store write. An ambiguous reservation or registration stays charged. It cannot occur before slice C installs the port. Some causes never clear on a retry: the volume's identity changed (a remount or a replaced volume), the ledger is bound to another capacity file while charges are outstanding, or the capacity ledger or the work journal is full. | Let the archive retry; new writes stay limited by the unarchived budget meanwhile. If it persists, inspect the attempt's ledger and work journal under the writer image root. For the causes that never clear, restore the capacity file that admitted the outstanding charges, or replace the volume (on ACA, the replica), as S2's capacity runbook describes. Never delete retained spools or ledger or journal records to clear it. |
+| `writer_image_space_insufficient` | 507 | Two meanings. **At a `--writer-profile disposable-v1` start:** the exact base's restore plan needs more free space than the image root has, or the free space cannot be measured. This refusal comes before the intent, so nothing is registered. Alternatively, the volume filled during the restore's download or replay, and the attempt is quarantined at stage `intent`. **On a running disposable writer:** the attempt's ledger has no reservable space for a snapshot spool or for an archive step's uploads, or a spool's copy filled the volume. The snapshot is not taken, a partial spool stays, and writes stay limited by the unarchived budget. A permitted restore whose strict space check fails answers it too. Retained snapshot spools count against the budget (decision 31): a capacity file sized without them runs out after a few snapshots. | Grow or free the writer image volume without deleting any attempt's retained work, then start again or let the archive retry. Never remove retained spools or downloads to make room. Size the capacity file's budget for the restore envelope plus (S+1) database-sized spools, where S is the scenario's declared snapshot count, plus at least 2 MiB of ledger overhead (decision 31(b)). |
 | `cloud_backup_collection_disabled` | 409 | Collection is refused because the archive is quarantine-only: this server is a DD-009 disposable writer, the target's writer authority names a writer profile, or the target holds managed writer history (`writer-attempts/`) beside a missing or unmarked authority record. It is refused before the catalog is read, and nothing changes. | Leave the target's staging sets, pending deletions and late uploads in place; collection of a managed archive is not provided. Never delete or re-create the authority record or `writer-attempts/` objects to get past the refusal. |
 | `cloud_backup_drill_disabled` | 409 | A DD-009 disposable writer never drills a backup set: the download would land on its image volume, outside its reserved space. | Drill the set from another server. |
 | `cloud_backup_restore_disabled` | 409 | A DD-009 disposable writer never restores a backup set, for the same reason. | Restore offline from another server ([Restore an archive checkpoint offline](#restore-an-archive-checkpoint-offline)). |
@@ -1565,6 +1605,10 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_memory_bindings_unsupported` | 409 | A `--writer-profile disposable-v1` start configures a memory-bindings file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). DD-009 v1 tenants are not memory tenants. The refusal comes before the image root is created or the authority is read; nothing is created or claimed. | Remove the flag and the variable from the disposable writer's configuration, then start it again. Keep memory bindings on legacy writers. Do not switch the target's writer profile to work around the refusal. |
 | `writer_archive_state_not_fresh` | 409 | A `--writer-profile disposable-v1` start found its attempt's private `backup-state` directory not empty: retained backup state such as a staging download, `state.json` or an installation ID. A disposable writer's archive runtime never clears or reuses retained state, so the start stops after its claim and before any listener binds, and the files are kept. A fresh attempt directory cannot normally hold anything. | Preserve the attempt directory under the writer image root and investigate what wrote into it; do not delete the files to retry. The attempt is claimed, so the next start refuses `writer_authority_claimed` until the guarded failover procedure moves the authority. |
 | `writer_image_attempt_exists` | 409 | A `--writer-profile disposable-v1` start found its new attempt's intent or directory already present under the writer image root when it allocated it. Attempt nonces are 128-bit random, so something else created that path. The start stops before any restore or claim; the existing files are kept and never used. | Preserve the writer image root and investigate what created the path; do not delete or reuse it. Nothing was claimed, so a new start draws a new nonce. |
+| `seed_publish_claimed` | 409 | `authority seed-publish` found a writer holding the seed authority with no committed seed head. | Preserve the staging artifacts. Use the managed headless transfer to clear the claim at T, then rerun `authority seed-publish` at E+1. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | 409 | `authority seed-publish` found an authority with a recovery base or a head, or one that is not an empty bootstrap target. | Preserve it. Use the ordinary restore or transfer path, not seed publication. |
+| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the staged publication receipt does not describe this seed's publication. | Preserve all artifacts and investigate the identity or receipt mismatch. Do not claim, replace the receipt or choose a newer listed set. |
+| `authority_identity_mismatch` | 409 | The authority's installation ID, scope ID, lineage or writer profile differs from what `authority seed-publish` was given or seeded. | Verify the target and the staging inputs. Never reset the authority to make them match. |
 | `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
 | `reader_memory_bindings_unsupported` | 409 | A reader with a strict `vlite.reader-enrollment/2` target configures a memory-bindings file through `--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`. Configuration validation refuses before binding a listener, reading authority, or changing reader pins or slots. | Remove both the flag and variable before restarting the strict reader. Legacy readers and writers are unchanged; do not remove strict enrollment to bypass the refusal. |
 | `reader_anchor_unavailable` | 409 | The tenant's writer apps are missing or not valid Container App resource IDs, so the reader app cannot be shown distinct. | Establish verified writer-app anchors before resolving the reader; do not assume the reader app is distinct. |
@@ -1581,6 +1625,8 @@ Statuses and meanings come from `src/server/archive_admission.rs`,
 `src/server/cloud_backup.rs`, `src/server/backup_policy.rs` (the collection,
 drill and restore refusals, and `Runtime::open_attempt`, its status from
 `writer_authority.rs::refusal_status`),
+`src/server/tenant_provisioning/seed/bootstrap.rs` (the seed-publish
+refusals, using `tenant_provisioning.rs::conflict`),
 `src/server/reader_apply/strict.rs` (using
 `follower.rs::error`) and `src/server/tenant_provisioning/reader_inputs.rs`
 (using `tenant_provisioning.rs::conflict`), with the

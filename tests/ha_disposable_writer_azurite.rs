@@ -1,10 +1,14 @@
-//! DD-009 S7a: the two-process Azurite harness infrastructure and its
-//! self-tests (coordinator decision 29, amending decision 22(g)).
+//! DD-009 S7a and S7b: the two-process Azurite harness infrastructure and its
+//! self-tests (coordinator decision 29, amending decision 22(g)). S7a is the
+//! support layer, the fixture and the CI lane. S7b wires S2d's control
+//! client (D2): spawn with `VLITE_HA_CONTROL`, `CONTROL_READY` and token
+//! authentication, the go gate, bounded `wait-attempt` timeouts, a startup
+//! refusal before any announcement surfacing through the client, and the
+//! control journal captured into evidence. `arm`, `continue` and `release`
+//! run end to end first in R02.
 //!
 //! Scenario rows (B01-B11, C01, R01-R03, N01, F01-F02, A01-A02) are not here:
-//! each lands only once its D0-D8 dependencies have landed. The real control
-//! handshake (go, wait-attempt, continue) is S2d's (D2) and stays unwired;
-//! only its frame parsing is tested, on synthetic frames.
+//! each lands only once its D0-D8 dependencies have landed.
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -19,35 +23,48 @@
 #[path = "support/ha_disposable_writer/mod.rs"]
 mod ha_disposable_writer;
 
-use ha_disposable_writer::blob::{self, BlobClient, ContainerApi, ContainerPair};
+use ha_disposable_writer::blob::{
+    self, BlobClient, CallFailure, CallResult, ContainerApi, ContainerPair,
+};
 use ha_disposable_writer::capability::{Capability, RunId};
+use ha_disposable_writer::capture::{self, Capture};
+use ha_disposable_writer::control::{self, BarrierPoint, BarrierScope, Control};
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
-use ha_disposable_writer::fixture::{self, ArtifactDir, Fixture, FixtureOptions, Roster, run_case};
-use ha_disposable_writer::frames::{
-    self, AttemptExpectation, Frame, FrameReader, Ring, StdoutEvent, StdoutProtocol, Stream,
+use ha_disposable_writer::fixture::{
+    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case,
 };
+use ha_disposable_writer::frames::{
+    self, Announcements, AttemptExpectation, Frame, FrameReader, JournalEvent, Ring, StdoutEvent,
+    StdoutProtocol, Stream,
+};
+use ha_disposable_writer::ha_control;
 use ha_disposable_writer::http::{RequestCounter, RequestSpec};
-use ha_disposable_writer::process::{Termination, WriterSpec};
+use ha_disposable_writer::process::{
+    self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
+};
+use ha_disposable_writer::refusals::{self, ROW_REFUSALS, WRITER_IMAGE_BASE_MISSING};
 use ha_disposable_writer::watchdog::Watchdog;
-use ha_disposable_writer::{HarnessResult, Kind};
+use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use vlite::server::WriterAuthority;
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 32] = [
+const EXPECTED_TESTS: [&str; 50] = [
     "announced_attempt_parses_into_an_exact_site",
+    "barrier_arming_checks_scope_and_order_before_sending",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
@@ -55,8 +72,11 @@ const EXPECTED_TESTS: [&str; 32] = [
     "container_create_expects_201_and_cleanup_expects_202_or_404",
     "container_roster_is_persisted_before_the_second_create",
     "containers_are_a_fresh_dns_valid_pair_with_a_short_random_id",
+    "control_journal_is_captured_into_evidence",
     "control_ready_frames_parse_strictly",
     "control_ready_is_recognized_anywhere_in_stdout_once_per_child",
+    "control_session_spawns_with_only_the_capability_path_and_control_ready_first",
+    "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
     "data_port_calls_are_serialized_and_request_ids_tracked",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
@@ -66,56 +86,59 @@ const EXPECTED_TESTS: [&str; 32] = [
     "endpoint_gate_refuses_a_non_loopback_endpoint",
     "endpoint_gate_refuses_an_absent_endpoint",
     "failure_retains_the_tree_outside_the_checkout_with_a_container_manifest",
+    "final_secret_scan_covers_every_retained_file_with_or_without_an_artifact",
     "forced_second_create_failure_cleans_up_the_first",
     "frame_reader_is_bounded_and_ring_reports_truncation",
+    "go_gate_holds_startup_until_go_and_go_is_one_shot",
     "guard_is_installed_immediately_after_spawn",
     "listening_frames_parse_and_validate_a_loopback_port",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
     "reap_is_bounded_term_then_kill",
+    "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
+    "row_refusals_match_the_servers_refusal_lines",
+    "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
+    "setup_failures_and_panics_retain_evidence_through_the_fixture_guard",
     "spawns_the_real_server_as_a_plain_local_legacy_writer",
+    "startup_refusal_lines_parse_strictly",
+    "stderr_capture_validates_journal_frames_and_keeps_one_refusal",
     "stdout_and_stderr_drain_on_separate_threads",
+    "stdout_protocol_holds_for_each_childs_whole_stream",
     "success_removes_only_the_owned_tree",
+    "terminate_and_kill_reap_and_record_the_exit_status",
+    "uncertain_container_creates_are_retained_and_never_deleted",
+    "unwatched_children_are_reaped_inline_within_a_bound",
+    "verification_never_reaps_and_a_foreign_reap_is_never_signalled",
+    "wait_attempt_is_bounded_and_times_out_without_an_announcement",
 ];
 
 const CI_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
-
-macro_rules! s7_test {
-    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
-        $(#[$meta])*
-        #[test]
-        #[ignore = "DD-009 S7 harness: Linux, loopback Azurite 3.38.0 in VLITE_AZURITE_BLOB_ENDPOINT; run with --ignored --test-threads=1"]
-        fn $name() $body
-    };
-}
 
 fn soon(seconds: u64) -> Instant {
     Instant::now() + Duration::from_secs(seconds)
 }
 
-/// True once `pid` is no longer an unreaped child of this process. A child
-/// the harness failed to reap is killed and reaped here, so a failing
-/// assertion leaks no process.
+/// Whether `pid` is no longer an unreaped child of this process. It only
+/// observes (`WNOWAIT`): it never reaps or signals, so it never competes
+/// with the child's owner.
 fn reaped(pid: u32) -> bool {
-    let pid = pid as libc::pid_t;
-    let mut status = 0;
-    // SAFETY: WNOHANG never blocks; ECHILD means `pid` is not (or no longer)
-    // an unreaped child of this process.
-    let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if result == -1 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+    process::observe_child(pid).expect("observe the child") == Observed::NotAChild
+}
+
+/// Asserts that the harness reaped `pid`. A child it failed to reap is
+/// killed through its owning cell before the assertion fails, so a failure
+/// leaks no process and nothing reaps or signals beside the owner.
+fn assert_reaped(pid: u32, what: &str) {
+    if reaped(pid) {
+        return;
     }
-    if result == 0 {
-        // SAFETY: still an unreaped child of ours, so the PID is not reused.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, &mut status, 0);
-        }
+    if let Some(owner) = process::owner_of(pid) {
+        let _ = owner.kill(Duration::from_secs(10));
     }
-    false
+    panic!("{what}: pid {pid} is still an unreaped child");
 }
 
 /// Runs the gate over a synthetic environment and records every name read.
@@ -196,6 +219,380 @@ fn stdout(text: &str) -> Frame {
 
 fn address(text: &str) -> SocketAddr {
     text.parse().unwrap()
+}
+
+/// A legacy writer with a fresh capability, held at its go gate, and its
+/// control client.
+fn controlled(
+    fixture: &mut Fixture,
+    label: &str,
+) -> HarnessResult<(Capability, WriterProcess, Control)> {
+    let capability = fixture.capability(label)?;
+    let spec = legacy(fixture, label).control(&capability);
+    let mut writer = fixture.spawn_writer(label, spec)?;
+    let control = writer.wait_control(soon(30))?;
+    Ok((capability, writer, control))
+}
+
+/// A raw client on `control`'s port, for commands the harness never sends.
+fn raw_client(control: &Control, run: &RunId, token: String) -> ha_control::Client {
+    ha_control::Client::new(
+        control.port(),
+        run.as_str().to_owned(),
+        token,
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
+/// The server's refusal code.
+fn remote_code<T>(result: Result<T, ha_control::Error>) -> String {
+    match result {
+        Err(ha_control::Error::Remote { code, .. }) => code,
+        Err(other) => panic!("expected a server refusal, got {other}"),
+        Ok(_) => panic!("expected a server refusal; the command succeeded"),
+    }
+}
+
+/// How many `event` journal frames name command `op`.
+fn count(events: &[JournalEvent], event: &str, op: &str) -> usize {
+    events
+        .iter()
+        .filter(|journal| journal.event == event && journal.command["op"] == op)
+        .count()
+}
+
+fn holds_token(bytes: &[u8], token: &str) -> bool {
+    bytes
+        .windows(token.len())
+        .any(|window| window.eq_ignore_ascii_case(token.as_bytes()))
+}
+
+fn no_attempt() -> AttemptExpectation {
+    AttemptExpectation {
+        tenant: "s7-none".into(),
+        epoch: 1,
+    }
+}
+
+/// Faults injected into the fixture's container calls; everything else
+/// reaches the emulator.
+#[derive(Clone, Default)]
+struct Faults {
+    /// The real PUT of this name is sent and answered, and its answer is lost.
+    lose_create_answer: Option<String>,
+    /// The create of this name fails before anything is sent.
+    refuse_create: Option<String>,
+    /// Every delete fails before anything is sent.
+    refuse_deletes: bool,
+}
+
+struct Faulty {
+    inner: BlobClient,
+    faults: Faults,
+}
+
+impl ContainerApi for Faulty {
+    fn create(&self, name: &str, deadline: Instant) -> CallResult {
+        if self.faults.refuse_create.as_deref() == Some(name) {
+            return Err(CallFailure {
+                sent: false,
+                error: HarnessError::new(
+                    Kind::Injected,
+                    format!("S7 self-test: PUT {name} failed before anything was sent"),
+                ),
+            });
+        }
+        let status = self.inner.create(name, deadline)?;
+        if self.faults.lose_create_answer.as_deref() == Some(name) {
+            return Err(CallFailure {
+                sent: true,
+                error: HarnessError::new(
+                    Kind::Injected,
+                    format!("S7 self-test: the {status} answer to PUT {name} was lost"),
+                ),
+            });
+        }
+        Ok(status)
+    }
+
+    fn delete(&self, name: &str, deadline: Instant) -> CallResult {
+        if self.faults.refuse_deletes {
+            return Err(CallFailure {
+                sent: false,
+                error: HarnessError::new(
+                    Kind::Injected,
+                    format!("S7 self-test: DELETE {name} failed before anything was sent"),
+                ),
+            });
+        }
+        self.inner.delete(name, deadline)
+    }
+}
+
+/// Wraps the fixture's client in `faults`, keeping a clone of it, and so its
+/// request journal, in `seen`.
+fn faulty(
+    faults: Faults,
+    seen: &Arc<Mutex<Option<BlobClient>>>,
+) -> Option<Box<fixture::ContainerWrapper>> {
+    let seen = seen.clone();
+    Some(Box::new(
+        move |client: BlobClient| -> Box<dyn ContainerApi + Send> {
+            *seen.lock().unwrap() = Some(client.clone());
+            Box::new(Faulty {
+                inner: client,
+                faults,
+            })
+        },
+    ))
+}
+
+/// The requests a fixture's client sent, by verb and container.
+fn sent_requests(seen: &Arc<Mutex<Option<BlobClient>>>) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .as_ref()
+        .expect("the fixture's client")
+        .journal()
+}
+
+fn request(verb: &str, name: &str) -> String {
+    format!("{verb} /devstoreaccount1/{name}?restype=container")
+}
+
+fn container_states(path: &Path) -> Vec<String> {
+    read_json(path)["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Writes a secret into the retained tree when cleanup deletes a container,
+/// as a log flushed after the first scan would; the delete then proceeds.
+struct PlantOnDelete {
+    inner: BlobClient,
+    path: PathBuf,
+}
+
+impl ContainerApi for PlantOnDelete {
+    fn create(&self, name: &str, deadline: Instant) -> CallResult {
+        self.inner.create(name, deadline)
+    }
+
+    fn delete(&self, name: &str, deadline: Instant) -> CallResult {
+        std::fs::write(&self.path, format!("late {DEVELOPMENT_KEY}"))
+            .expect("plant the late secret");
+        self.inner.delete(name, deadline)
+    }
+}
+
+/// Refuses every delete with an error that echoes the canary token, as an
+/// emulator echoing a secret would; creates reach the emulator.
+struct EchoOnDelete {
+    inner: BlobClient,
+    token: Arc<Mutex<String>>,
+}
+
+impl ContainerApi for EchoOnDelete {
+    fn create(&self, name: &str, deadline: Instant) -> CallResult {
+        self.inner.create(name, deadline)
+    }
+
+    fn delete(&self, name: &str, _deadline: Instant) -> CallResult {
+        Err(CallFailure {
+            sent: false,
+            error: HarnessError::new(
+                Kind::Injected,
+                format!(
+                    "S7 canary: deleting {name} echoed {}",
+                    self.token.lock().unwrap()
+                ),
+            ),
+        })
+    }
+}
+
+/// Blocks until child `pid` has exited, without reaping it.
+fn wait_zombie(pid: u32) {
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid output buffer.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: WNOWAIT leaves the child unreaped for its owner.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+    }
+}
+
+/// Selects the F2 canary child: `<mode>:<report file>`.
+const CANARY_VAR: &str = "VLITE_HA_S7_CANARY";
+const CANARY_TEST: &str = "secret_bearing_names_never_reach_diagnostics_or_stderr";
+
+/// The F2 canary, run as a child process so its whole stdout and stderr can
+/// be checked. A capability token sits in a file name (`file`), a directory
+/// name (`dir`), or a container cleanup error added after the manifest
+/// (`late`), and fixtures fail through every path that returns or prints a
+/// diagnostic. It asserts the token is absent from every returned
+/// diagnostic, then reports the token and the retained roots.
+struct Canary {
+    mode: String,
+    token: Arc<Mutex<String>>,
+    needles: Vec<(String, Vec<u8>)>,
+    roots: Vec<PathBuf>,
+    pairs: Vec<ContainerPair>,
+}
+
+impl Canary {
+    fn options(&self) -> FixtureOptions {
+        let mut options = no_artifacts();
+        if self.mode == "late" {
+            let token = self.token.clone();
+            options.container_api = Some(Box::new(
+                move |client: BlobClient| -> Box<dyn ContainerApi + Send> {
+                    Box::new(EchoOnDelete {
+                        inner: client,
+                        token,
+                    })
+                },
+            ));
+        }
+        options
+    }
+
+    fn token(&self) -> String {
+        self.token.lock().unwrap().clone()
+    }
+
+    /// Makes the token one of `fixture`'s secrets and plants it.
+    fn prepare(&mut self, fixture: &mut Fixture) {
+        if self.needles.is_empty() {
+            let capability = fixture.capability("canary").unwrap();
+            *self.token.lock().unwrap() = capability.token_hex();
+            self.needles = capability.needles();
+        } else {
+            for (label, bytes) in &self.needles {
+                fixture.add_secret(label, bytes.clone());
+            }
+        }
+        self.roots.push(fixture.root().to_path_buf());
+        self.pairs.push(fixture.containers().clone());
+        let token = self.token();
+        let logs = fixture.root().join("logs");
+        match self.mode.as_str() {
+            "file" => std::fs::write(logs.join(format!("{token}.log")), b"clean").unwrap(),
+            "dir" => {
+                std::fs::create_dir(logs.join(&token)).unwrap();
+                std::fs::write(logs.join(&token).join("clean.log"), b"clean").unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    /// The token is absent from `text`, which shows it was withheld or redacted.
+    fn check(&self, text: &str, what: &str) {
+        assert!(
+            !holds_token(text.as_bytes(), &self.token()),
+            "the canary token reached {what}"
+        );
+        let marker = if self.mode == "late" {
+            "<redacted control token"
+        } else {
+            "the name is withheld"
+        };
+        assert!(text.contains(marker), "{what} lacks {marker:?}: {text}");
+    }
+
+    fn run(spec: &str) {
+        let (mode, report) = spec.split_once(':').expect("<mode>:<report file>");
+        let mut canary = Canary {
+            mode: mode.to_owned(),
+            token: Arc::default(),
+            needles: Vec::new(),
+            roots: Vec::new(),
+            pairs: Vec::new(),
+        };
+        // Fail, then print the description as a case would.
+        let mut fixture = Fixture::with_options("canary-fail", canary.options()).unwrap();
+        canary.prepare(&mut fixture);
+        let retained = fixture.fail("S7 canary: a deliberate failure");
+        assert!(
+            retained.scan.is_none(),
+            "the scan refused the planted secret"
+        );
+        let returned = format!(
+            "{}\n{}\n{}",
+            retained.reason,
+            retained.problems.join("\n"),
+            retained.describe()
+        );
+        canary.check(&returned, "a returned diagnostic");
+        eprintln!("{}", retained.describe());
+        if canary.mode != "late" {
+            // The scan's own error withholds the name, before any later redaction.
+            let mut secrets = SecretSet::default();
+            for (label, bytes) in &canary.needles {
+                secrets.add(label.clone(), bytes.clone());
+            }
+            let error = secrets
+                .scan_tree(&retained.root)
+                .expect_err("the planted name fails the scan");
+            canary.check(error.message(), "the scan's own error");
+            // run_case: a case that fails, and one that panics, print their diagnostics.
+            let failing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_case("canary-error", |fixture| {
+                    canary.prepare(fixture);
+                    // The error, and so the case's reason, names the token.
+                    Err(HarnessError::new(
+                        Kind::Injected,
+                        format!("S7 canary: a deliberate error naming {}", canary.token()),
+                    ))
+                })
+            }));
+            let message = failing
+                .expect_err("run_case fails the case")
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap();
+            canary.check(&message, "run_case's failure");
+            let panicking = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_case("canary-panic", |fixture| {
+                    canary.prepare(fixture);
+                    panic!("S7 canary: a deliberate panic");
+                })
+            }));
+            assert!(panicking.is_err());
+        }
+        // A fixture dropped unfinished prints its note.
+        let mut dropped = Fixture::with_options("canary-drop", canary.options()).unwrap();
+        canary.prepare(&mut dropped);
+        drop(dropped);
+        // Containers whose deletes the canary refused.
+        let client = BlobClient::new(&endpoint::gate_from_env().unwrap());
+        for pair in &canary.pairs {
+            for name in pair.names() {
+                assert!(
+                    matches!(client.delete(name, soon(10)).unwrap(), 202 | 404),
+                    "{name}"
+                );
+            }
+        }
+        let mut lines = vec![canary.token()];
+        lines.extend(canary.roots.iter().map(|root| root.display().to_string()));
+        std::fs::write(report, lines.join("\n")).unwrap();
+    }
 }
 
 // 1. Endpoint gate.
@@ -440,8 +837,14 @@ s7_test! {
             client.exists(pair.coord(), soon(10)).unwrap(),
             "a container the fixture did not create is never deleted"
         );
-        assert!(!fixture::root_for("forced-second-create", pair.id()).exists());
+        // A setup failure is a failure: its evidence is retained, without the key file.
+        let root = fixture::root_for("forced-second-create", pair.id());
+        let cleanup = read_json(&root.join("cleanup.json"));
+        let states: Vec<&str> = cleanup["containers"].as_array().unwrap().iter().map(|entry| entry["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["deleted", "foreign"]);
+        assert!(!root.join("secrets/emulator.key").exists());
         assert_eq!(client.delete(pair.coord(), soon(10)).unwrap(), 202);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -511,6 +914,141 @@ s7_test! {
         for decoy in &decoys {
             assert_eq!(client.delete(decoy, soon(10)).unwrap(), 202);
         }
+    }
+}
+
+s7_test! {
+    fn uncertain_container_creates_are_retained_and_never_deleted() {
+        // A failed call says whether its request may have reached the emulator: never when no
+        // connection opened, possibly once one did.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let unreachable = gate_with(Some(&format!("http://127.0.0.1:{port}/devstoreaccount1")), None).0.unwrap();
+        let failure = BlobClient::new(&unreachable).create("dd009-s7-probe-data", soon(5)).unwrap_err();
+        assert!(!failure.sent, "{failure}");
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // Reads the whole request, then closes without an answer.
+            let (mut stream, _) = silent.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0; 4096];
+            while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).unwrap() {
+                    0 => break,
+                    count => received.extend_from_slice(&chunk[..count]),
+                }
+            }
+            received
+        });
+        let answerless = gate_with(Some(&format!("http://{address}/devstoreaccount1")), None).0.unwrap();
+        let failure = BlobClient::new(&answerless).create("dd009-s7-probe-data", soon(5)).unwrap_err();
+        assert!(failure.sent, "{failure}");
+        let received = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(received.starts_with("PUT /devstoreaccount1/dd009-s7-probe-data?restype=container "), "{received}");
+        let client = BlobClient::new(&endpoint::gate_from_env().unwrap());
+        // A lost 409: another owner holds the second name, the fixture's real PUT reaches the
+        // emulator, and its answer is lost. Nothing proves ownership, so nothing deletes it.
+        let pair = ContainerPair::fresh().unwrap();
+        assert_eq!(client.create(pair.coord(), soon(10)).unwrap(), 201, "another owner's container");
+        let seen = Arc::default();
+        let options = FixtureOptions {
+            pair: Some(pair.clone()),
+            container_api: faulty(Faults { lose_create_answer: Some(pair.coord().into()), ..Faults::default() }, &seen),
+            ..no_artifacts()
+        };
+        let error = Fixture::with_options("lost-create-answer", options).expect_err("an uncertain create refuses the fixture");
+        assert_eq!(error.kind(), Kind::Containers, "{error}");
+        assert!(error.message().contains("possible leak") && error.message().contains(pair.coord()), "{error}");
+        assert_eq!(
+            sent_requests(&seen),
+            [request("PUT", pair.data()), request("PUT", pair.coord()), request("DELETE", pair.data())],
+            "no DELETE of the container whose create is uncertain"
+        );
+        assert!(client.exists(pair.coord(), soon(10)).unwrap(), "the other owner's container survives");
+        assert!(!client.exists(pair.data(), soon(10)).unwrap(), "the proven container is cleaned up");
+        let root = fixture::root_for("lost-create-answer", pair.id());
+        assert_eq!(read_json(&root.join("manifest.json"))["possible_leaks"], json!([pair.coord()]));
+        assert_eq!(container_states(&root.join("cleanup.json")), ["deleted", "unknown"]);
+        assert_eq!(read_json(&root.join("cleanup.json"))["possible_leaks"], json!([pair.coord()]));
+        assert_eq!(client.delete(pair.coord(), soon(10)).unwrap(), 202);
+        std::fs::remove_dir_all(&root).unwrap();
+        // Nothing sent: the create cannot have had an effect, so it is not a possible leak, and
+        // still never deleted.
+        let pair = ContainerPair::fresh().unwrap();
+        let seen = Arc::default();
+        let options = FixtureOptions {
+            pair: Some(pair.clone()),
+            container_api: faulty(Faults { refuse_create: Some(pair.coord().into()), ..Faults::default() }, &seen),
+            ..no_artifacts()
+        };
+        let error = Fixture::with_options("unsent-create", options).expect_err("a failed create refuses the fixture");
+        assert!(error.message().contains("before anything was sent"), "{error}");
+        assert!(!error.message().contains("possible leak"), "{error}");
+        assert_eq!(sent_requests(&seen), [request("PUT", pair.data()), request("DELETE", pair.data())]);
+        for name in pair.names() {
+            assert!(!client.exists(name, soon(10)).unwrap(), "{name}");
+        }
+        let root = fixture::root_for("unsent-create", pair.id());
+        assert_eq!(read_json(&root.join("manifest.json"))["possible_leaks"], json!([]));
+        assert_eq!(container_states(&root.join("cleanup.json")), ["deleted", "not-created"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+s7_test! {
+    fn setup_failures_and_panics_retain_evidence_through_the_fixture_guard() {
+        let client = BlobClient::new(&endpoint::gate_from_env().unwrap());
+        // An observer panics before the second create: unwinding drops the fixture, whose guard
+        // cleans the created container, removes the key file and retains the evidence.
+        let pair = ContainerPair::fresh().unwrap();
+        let options = FixtureOptions {
+            pair: Some(pair.clone()),
+            before_create: Some(Box::new(|index, _, _| {
+                assert_eq!(index, 0, "S7 self-test: an observer panics before the second create");
+                Ok(())
+            })),
+            ..no_artifacts()
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Fixture::with_options("observer-panic", options).map(|_| ())
+        }));
+        assert!(panicked.is_err(), "the observer's panic propagates");
+        for name in pair.names() {
+            assert!(!client.exists(name, soon(10)).unwrap(), "{name}");
+        }
+        let root = fixture::root_for("observer-panic", pair.id());
+        let manifest = read_json(&root.join("manifest.json"));
+        assert!(manifest["reason"].as_str().unwrap().contains("dropped without finish or fail"), "{manifest}");
+        assert_eq!(manifest["removed_secret_files"], json!(["secrets/emulator.key"]));
+        assert_eq!(container_states(&root.join("cleanup.json")), ["deleted", "intended"]);
+        assert!(!root.join("secrets/emulator.key").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        // A create error, then a cleanup error: the key file still goes, the evidence is
+        // retained, and the container its delete failed for stays owned and reported.
+        let pair = ContainerPair::fresh().unwrap();
+        let seen = Arc::default();
+        let faults = Faults {
+            refuse_create: Some(pair.coord().into()),
+            refuse_deletes: true,
+            ..Faults::default()
+        };
+        let options = FixtureOptions {
+            pair: Some(pair.clone()),
+            container_api: faulty(faults, &seen),
+            ..no_artifacts()
+        };
+        let error = Fixture::with_options("create-and-delete-errors", options).expect_err("the fixture refuses");
+        assert!(error.message().contains("container cleanup failed") && error.message().contains(pair.data()), "{error}");
+        let root = fixture::root_for("create-and-delete-errors", pair.id());
+        assert!(!root.join("secrets/emulator.key").exists(), "the key file goes although cleanup failed");
+        let manifest = read_json(&root.join("manifest.json"));
+        assert_eq!(manifest["removed_secret_files"], json!(["secrets/emulator.key"]));
+        assert_eq!(container_states(&root.join("cleanup.json")), ["cleanup-failed", "not-created"]);
+        assert!(client.exists(pair.data(), soon(10)).unwrap(), "the container whose delete failed stays");
+        assert_eq!(client.delete(pair.data(), soon(10)).unwrap(), 202);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -588,6 +1126,9 @@ s7_test! {
         for file in ["manifest.json", "secret-scan.json", "cleanup.json", "containers.roster"] {
             assert!(artifact.join(file).is_file(), "{file}");
         }
+        // The files written after the first copy reach it in their final form.
+        assert_eq!(read_json(&artifact.join("secret-scan.json"))["phase"], "final");
+        assert_eq!(container_states(&artifact.join("containers.roster")), ["deleted", "deleted"]);
         assert!(files(&artifact).iter().all(|file| file.extension() != Some(OsStr::new("vlite"))));
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&artifacts).unwrap();
@@ -691,6 +1232,106 @@ s7_test! {
             assert!(problems.contains(&format!("logs/unscannable.{unscannable}")), "{problems}");
             assert!(retained.scan.is_none() && retained.artifact.is_none(), "{unscannable}");
             assert!(std::fs::read_dir(&artifacts).unwrap().next().is_none(), "{unscannable}");
+            std::fs::remove_dir_all(&retained.root).unwrap();
+            std::fs::remove_dir_all(&artifacts).unwrap();
+        }
+    }
+}
+
+s7_test! {
+    fn secret_bearing_names_never_reach_diagnostics_or_stderr() {
+        if let Some(spec) = std::env::var_os(CANARY_VAR) {
+            return Canary::run(spec.to_str().unwrap());
+        }
+        let reports = scratch("canary-reports");
+        run_case("secret-names", |fixture| {
+            for mode in ["file", "dir", "late"] {
+                let report = reports.join(format!("{mode}.txt"));
+                let args = [CANARY_TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"];
+                let mut spec = WriterSpec::self_test_program(std::env::current_exe().unwrap(), args)
+                    .with_env(ENDPOINT_VAR, std::env::var_os(ENDPOINT_VAR).unwrap())
+                    .with_env(CANARY_VAR, format!("{mode}:{}", report.display()));
+                if let Some(key) = std::env::var_os(KEY_VAR) {
+                    spec = spec.with_env(KEY_VAR, key);
+                }
+                let child = fixture.spawn_writer(&format!("canary-{mode}"), spec)?;
+                let status = child.wait_exit(fixture.deadline())?;
+                assert!(child.handle().drains_done(soon(10)), "{mode}: the canary's output is complete");
+                let text = std::fs::read_to_string(&report).unwrap_or_default();
+                let _ = std::fs::remove_file(&report);
+                let mut lines = text.lines();
+                let token = lines.next().unwrap_or_default().to_owned();
+                // The canary's token is this case's secret too, so no evidence of it is uploaded.
+                for form in [token.clone(), token.to_uppercase()] {
+                    fixture.add_secret("canary token", form.into_bytes());
+                }
+                let (stdout_log, stderr_log) = child.log_paths();
+                let output = [std::fs::read(stdout_log).unwrap(), std::fs::read(stderr_log).unwrap()].concat();
+                let printed = String::from_utf8_lossy(&output);
+                assert!(status.success() && token.len() == 64, "{mode}: the canary failed its own checks ({status:?})");
+                assert!(!holds_token(&output, &token), "{mode}: the token reached the canary's stdout or stderr");
+                // Every path printed its diagnostics.
+                let marker = if mode == "late" { "<redacted control token" } else { "the name is withheld" };
+                assert!(printed.contains(marker), "{mode}: {printed}");
+                assert!(printed.contains("S7 case canary-fail retained its evidence"), "{mode}: {printed}");
+                assert!(printed.contains("S7 fixture canary-drop: S7 case canary-drop retained its evidence"), "{mode}: {printed}");
+                if mode != "late" {
+                    assert!(printed.contains("S7 case canary-error failed: "), "{mode}: {printed}");
+                    assert!(printed.contains("S7 case canary-panic retained its evidence"), "{mode}: {printed}");
+                }
+                for root in lines {
+                    std::fs::remove_dir_all(root).unwrap();
+                }
+            }
+            Ok(())
+        });
+        std::fs::remove_dir(&reports).unwrap();
+    }
+}
+
+s7_test! {
+    fn final_secret_scan_covers_every_retained_file_with_or_without_an_artifact() {
+        // Without an artifact copy too, the final scan covers the files written after the
+        // first (cleanup, the final roster), and its report lists every retained file.
+        let mut fixture = Fixture::with_options("final-scan", no_artifacts()).unwrap();
+        fixture.capability("final").unwrap();
+        let retained = fixture.fail("S7 self-test: the final scan");
+        assert!(retained.problems.is_empty(), "{:?}", retained.problems);
+        let scan = retained.scan.clone().expect("every scan passed");
+        let report = read_json(&retained.root.join("secret-scan.json"));
+        assert_eq!((&report["phase"], &report["self_check"]), (&json!("final"), &json!("passed")));
+        let listed: Vec<String> = report["paths"].as_array().unwrap().iter().map(|path| path.as_str().unwrap().to_owned()).collect();
+        let retained_files: Vec<String> = files(&retained.root)
+            .iter()
+            .map(|file| file.strip_prefix(&retained.root).unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(listed, retained_files, "every final regular file is in the final scan");
+        for late in ["cleanup.json", "containers.roster", "manifest.json", "secret-scan.json"] {
+            assert!(listed.iter().any(|path| path == late), "{late}: {listed:?}");
+        }
+        assert_eq!(scan.paths, listed);
+        std::fs::remove_dir_all(&retained.root).unwrap();
+        // A secret that first appears after the first scan, here while the containers are
+        // cleaned, fails the final scan: no proof, and the artifact copy is withdrawn.
+        for with_artifact in [false, true] {
+            let artifacts = scratch("late-secret");
+            let pair = ContainerPair::fresh().unwrap();
+            let late = fixture::root_for("late-secret", pair.id()).join("logs/late.log");
+            let options = FixtureOptions {
+                pair: Some(pair),
+                artifact_dir: if with_artifact { ArtifactDir::At(artifacts.clone()) } else { ArtifactDir::Disabled },
+                container_api: Some(Box::new(move |client: BlobClient| -> Box<dyn ContainerApi + Send> {
+                    Box::new(PlantOnDelete { inner: client, path: late })
+                })),
+                ..FixtureOptions::default()
+            };
+            let fixture = Fixture::with_options("late-secret", options).unwrap();
+            let retained = fixture.fail("S7 self-test: a secret written after the first scan");
+            let problems = retained.problems.join("\n");
+            assert!(problems.contains("in logs/late.log"), "{with_artifact}: {problems}");
+            assert!(!problems.contains(DEVELOPMENT_KEY), "{with_artifact}");
+            assert!(retained.scan.is_none() && retained.artifact.is_none(), "{with_artifact}: {retained:?}");
+            assert!(std::fs::read_dir(&artifacts).unwrap().next().is_none(), "{with_artifact}: nothing to upload");
             std::fs::remove_dir_all(&retained.root).unwrap();
             std::fs::remove_dir_all(&artifacts).unwrap();
         }
@@ -824,7 +1465,7 @@ s7_test! {
             let error = fixture.spawn_writer("injected", spec).expect_err("the injected failure surfaces");
             assert_eq!(error.kind(), Kind::Injected, "{error}");
             let pid = error.pid().expect("the injected failure names the spawned child");
-            assert!(reaped(pid), "the guard installed at spawn killed and reaped the child before the error returned");
+            assert_reaped(pid, "the guard installed at spawn killed and reaped the child before the error returned");
             Ok(())
         });
     }
@@ -1068,19 +1709,29 @@ s7_test! {
                 }
                 other => panic!("a live writer stops on TERM: {other:?}"),
             }
-            assert!(reaped(pid));
-            // A stopped child cannot act on TERM: the bounded grace ends in KILL.
+            assert_reaped(pid, "a graceful stop reaps");
+            // A stopped child cannot act on TERM: the bounded grace ends in KILL. The stop is
+            // observed, never assumed from SIGSTOP's delivery, and the observation never reaps.
             let mut stopped = fixture.spawn_writer("stopped", legacy(fixture, "stopped"))?;
             stopped.wait_listening(soon(30))?;
             let pid = stopped.pid();
+            let unstopped = stopped.wait_stopped(Instant::now() + Duration::from_millis(200))?;
+            assert!(!unstopped, "a running child is never reported stopped");
             assert!(stopped.signal(libc::SIGSTOP)?);
+            assert!(stopped.wait_stopped(soon(10))?, "the child is observed stopped");
+            assert_eq!(process::observe_child(pid)?, Observed::Stopped, "observing did not consume the stop");
+            let (term_grace, kill_grace) = (Duration::from_millis(1500), Duration::from_secs(10));
             let started = Instant::now();
-            match stopped.terminate(Duration::from_millis(1500), Duration::from_secs(10))? {
+            match stopped.terminate(term_grace, kill_grace)? {
                 Termination::AfterKill(status) => assert_eq!(status.signal(), Some(libc::SIGKILL)),
                 other => panic!("a stopped child is killed after the TERM grace: {other:?}"),
             }
-            assert!(started.elapsed() < Duration::from_secs(11));
-            assert!(reaped(pid));
+            let elapsed = started.elapsed();
+            assert!(elapsed >= term_grace, "the TERM grace was waited out: {elapsed:?}");
+            // At most both graces, the drains' bound and scheduling slack.
+            let bound = term_grace + kill_grace + process::DRAIN_GRACE + Duration::from_secs(5);
+            assert!(elapsed < bound, "{elapsed:?} exceeds {bound:?}");
+            assert_reaped(pid, "a killed child is reaped");
             // Once reaped, the PID is never signalled again.
             assert!(matches!(
                 stopped.terminate(Duration::from_secs(1), Duration::from_secs(1))?,
@@ -1100,6 +1751,9 @@ s7_test! {
             let pid = writer.pid();
             // Stopped, the child cannot act on TERM: a drop that waited out a TERM grace would block.
             assert!(writer.signal(libc::SIGSTOP)?);
+            assert!(writer.wait_stopped(soon(10))?, "the child is observed stopped");
+            // The drop's own bounds and scheduling slack.
+            let bound = process::DROP_REAP + process::DROP_DRAIN + Duration::from_secs(5);
             let (sender, receiver) = mpsc::channel();
             let started = Instant::now();
             let thread = std::thread::spawn(move || {
@@ -1113,12 +1767,12 @@ s7_test! {
                 let _ = sender.send(message);
             });
             let message = receiver
-                .recv_timeout(Duration::from_secs(20))
+                .recv_timeout(bound)
                 .expect("dropping a guard during a panic must not block");
             assert_eq!(message.as_deref(), Some("S7a deliberate panic while a process guard is live"));
-            assert!(started.elapsed() < Duration::from_secs(20));
+            assert!(started.elapsed() < bound);
             thread.join().expect("the guard's drop did not panic while unwinding");
-            assert!(reaped(pid));
+            assert_reaped(pid, "the guard's drop reaped the stopped child");
             Ok(())
         });
     }
@@ -1134,6 +1788,7 @@ s7_test! {
             assert_eq!(fixture.watchdog().deadline(), fixture.deadline());
             // A stopped child and a wait only its death can end: the watchdog must escalate to KILL and reap.
             assert!(writer.signal(libc::SIGSTOP)?);
+            assert!(writer.wait_stopped(soon(10))?, "the child is observed stopped");
             let watchdog = Watchdog::start("s7a-self-test", Instant::now() + Duration::from_secs(2))?;
             watchdog.watch(writer.cell())?;
             assert!(!watchdog.fired());
@@ -1142,9 +1797,199 @@ s7_test! {
             assert!(watchdog.wait_fired(soon(30)));
             let actions = watchdog.actions().join("\n");
             assert!(actions.contains(&format!("pid {pid}")) && actions.contains("KILL"), "{actions}");
-            assert!(reaped(pid));
+            assert_reaped(pid, "the watchdog's stop reaped the child");
             Ok(())
         });
+    }
+}
+
+s7_test! {
+    fn verification_never_reaps_and_a_foreign_reap_is_never_signalled() {
+        // After its exit watcher fails, the owner never signals a child something else reaped
+        // (ECHILD: its PID may be reused); any other failure is killed and reaped.
+        let failure = |errno| process::watch_failure(&std::io::Error::from_raw_os_error(errno));
+        assert_eq!(failure(libc::ECHILD), WatchFailure::ReapedElsewhere);
+        for errno in [libc::EINVAL, libc::EPERM, libc::EFAULT] {
+            assert_eq!(failure(errno), WatchFailure::KillAndReap, "{errno}");
+        }
+        run_case("non-reaping", |fixture| {
+            let mut writer = fixture.spawn_writer("observed", legacy(fixture, "observed"))?;
+            writer.wait_listening(soon(30))?;
+            let pid = writer.pid();
+            assert_eq!(process::observe_child(pid)?, Observed::Running);
+            assert!(!reaped(pid));
+            // Under the owner's lock nothing else reaps: the child dies and stays a zombie while
+            // the verification observes it, twice, without consuming its status.
+            writer.cell().while_held(|held| -> HarnessResult<()> {
+                assert!(held.signal(libc::SIGKILL)?);
+                wait_zombie(pid);
+                assert!(!reaped(pid), "a zombie is still an unreaped child");
+                assert_eq!(process::observe_child(pid)?, Observed::Exited, "the verification consumed nothing");
+                Ok(())
+            })?;
+            // Released, the owner reaps it and keeps its status.
+            let status = writer.wait_exit(soon(10))?;
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "only the owner consumed the exit status");
+            assert_reaped(pid, "the owner reaped the child");
+            assert!(process::owner_of(pid).is_none(), "a reaped child has no owner left to signal it");
+            // The exit watcher's waitid fails (injected) while the child runs on. After ECHILD the
+            // owner never signals it again, for its PID may have been reused: it is lost. After
+            // any other failure the owner kills it and reaps it within a bound.
+            let (cwd, logs) = (fixture.root().to_path_buf(), fixture.root().join("logs"));
+            let silent = || WriterSpec::self_test_program("sleep", ["infinity"]);
+            let lost = WriterProcess::spawn("echild", &silent().inject_watch_error(libc::ECHILD), &cwd, &logs, &SecretSet::default())?;
+            let pid = lost.pid();
+            let error = lost.wait_exit(soon(10)).expect_err("a lost child has no exit status");
+            let observed = process::observe_child(pid)?;
+            if observed == Observed::Running {
+                // Nothing else will reap it, so the test ends its own child before asserting.
+                // SAFETY: it is unreaped (observed running), and its lost owner never signals it.
+                assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+                let mut raw = 0;
+                // SAFETY: a blocking reap of this process's own killed child.
+                assert_eq!(unsafe { libc::waitpid(pid as libc::pid_t, &mut raw, 0) }, pid as libc::pid_t);
+            }
+            assert_eq!(observed, Observed::Running, "the lost child was never signalled");
+            assert!(error.message().contains("never signalled again"), "{error}");
+            assert!(process::owner_of(pid).is_none(), "a lost child has no owner to signal it");
+            drop(lost);
+            let killed = WriterProcess::spawn("einval", &silent().inject_watch_error(libc::EINVAL), &cwd, &logs, &SecretSet::default())?;
+            let status = killed.wait_exit(soon(10))?;
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "the owner killed the child it could not watch");
+            assert_reaped(killed.pid(), "the owner reaped it");
+            Ok(())
+        });
+    }
+}
+
+/// Spawns `spec` on another thread, where its exit watcher fails to start,
+/// and returns what the spawn's error names: the child's PID. The spawn
+/// returns only after its guard's drop, so a bounded receive bounds the drop.
+fn spawn_unwatched(
+    fixture: &Fixture,
+    label: &'static str,
+    spec: WriterSpec,
+) -> mpsc::Receiver<Option<u32>> {
+    let (cwd, logs) = (fixture.root().to_path_buf(), fixture.root().join("logs"));
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let error = WriterProcess::spawn(
+            label,
+            &spec.inject_watcher_start_failure(),
+            &cwd,
+            &logs,
+            &SecretSet::default(),
+        )
+        .expect_err("the watcher failure surfaces");
+        assert_eq!(error.kind(), Kind::Process, "{error}");
+        assert!(
+            error.message().contains("start the exit watcher"),
+            "{error}"
+        );
+        let _ = sender.send(error.pid());
+    });
+    receiver
+}
+
+s7_test! {
+    fn unwatched_children_are_reaped_inline_within_a_bound() {
+        run_case("unwatched", |fixture| {
+            let bound = process::DROP_REAP + process::DROP_DRAIN + Duration::from_secs(5);
+            // The exit watcher fails to start: the error returns once the guard has killed the
+            // child and reaped it inline. Polled, the reap follows the exit, not the bound.
+            let started = Instant::now();
+            let receiver = spawn_unwatched(fixture, "unwatched", legacy(fixture, "unwatched"));
+            let pid = receiver.recv_timeout(bound).expect("the drop returned within its bounds").expect("it names the child");
+            let elapsed = started.elapsed();
+            assert!(elapsed < process::DROP_REAP, "the killed child was reaped as it exited: {elapsed:?}");
+            assert_reaped(pid, "the guard reaped the unwatched child");
+            // A child that outlives its KILL (the first KILL is lost, as for a child the OS cannot
+            // kill at once): the drop still returns within its bounds, and the child keeps an
+            // owner that reaps it later. The child never touches its output, so closed pipes
+            // cannot end it, and only a signal does.
+            let started = Instant::now();
+            let spec = WriterSpec::self_test_program("sleep", ["infinity"]).inject_lost_kill();
+            let receiver = spawn_unwatched(fixture, "unkillable", spec);
+            let pid = receiver.recv_timeout(bound).expect("the drop returned within its bounds").expect("it names the child");
+            let elapsed = started.elapsed();
+            assert!(elapsed >= process::DROP_REAP, "it waited out the reap bound: {elapsed:?}");
+            assert!(!reaped(pid), "the child outlived its lost KILL");
+            let owner = process::owner_of(pid).expect("an unreaped child keeps its owner");
+            let termination = owner.kill(Duration::from_secs(10))?;
+            assert!(
+                matches!(termination, Termination::AfterKill(status) if status.signal() == Some(libc::SIGKILL)),
+                "{termination:?}"
+            );
+            assert_reaped(pid, "its owner reaped it");
+            assert!(process::owner_of(pid).is_none());
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn stdout_protocol_holds_for_each_childs_whole_stream() {
+        // A child spawned with a capability offers its control port before any data
+        // listener; one spawned without never offers one.
+        let data = address("127.0.0.1:43210");
+        let listening = stdout("LISTENING http://127.0.0.1:43210");
+        let mut controlled = StdoutProtocol::for_child(true);
+        assert_eq!(controlled.order(), Announcements::ControlFirst);
+        let early = controlled.observe(&listening).unwrap_err();
+        assert!(early.message().contains("before CONTROL_READY"), "{early}");
+        let mut controlled = StdoutProtocol::for_child(true);
+        assert_eq!(controlled.observe(&stdout("CONTROL_READY 41234")).unwrap(), StdoutEvent::ControlReady(41234));
+        assert_eq!(controlled.observe(&listening).unwrap(), StdoutEvent::Listening(data));
+        let mut plain = StdoutProtocol::for_child(false);
+        assert_eq!(plain.order(), Announcements::NoControl);
+        let unexpected = plain.observe(&stdout("CONTROL_READY 41234")).unwrap_err();
+        assert!(unexpected.message().contains("without a control capability"), "{unexpected}");
+        assert_eq!(plain.observe(&listening).unwrap(), StdoutEvent::Listening(data));
+        assert_eq!(StdoutProtocol::default().order(), Announcements::AnyOrder, "synthetic frames only");
+        // Live: the stdout drain validates every frame, also after a wait returned, and both
+        // the waits and finish surface a violation anywhere in the stream.
+        let gates = scratch("stdout-gates");
+        let gate = gates.join("gate");
+        let gate_path = CString::new(gate.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(gate_path.as_ptr(), 0o600) }, 0);
+        let cases = [
+            // The second LISTENING is printed only after the first wait returned.
+            ("trailing-duplicate", false, r#"printf 'LISTENING http://127.0.0.1:41001\n'; read line < "$0"; printf 'LISTENING http://127.0.0.1:41002\n'"#, "a second LISTENING frame"),
+            ("late-control", true, r"printf 'LISTENING http://127.0.0.1:41001\nCONTROL_READY 41002\n'", "before CONTROL_READY"),
+            ("unexpected-control", false, r"printf 'CONTROL_READY 41002\nLISTENING http://127.0.0.1:41001\n'", "without a control capability"),
+        ];
+        for (label, controlled, script, violation) in cases {
+            let mut fixture = Fixture::with_options(&format!("stdout-{label}"), no_artifacts()).unwrap();
+            let mut spec = WriterSpec::self_test_program("/bin/sh", [OsStr::new("-c"), OsStr::new(script), gate.as_os_str()]);
+            if controlled {
+                spec = spec.control(&fixture.capability(label).unwrap());
+            }
+            let mut child = fixture.spawn_writer(label, spec).unwrap();
+            let mut opened = None;
+            if label == "trailing-duplicate" {
+                let port = child.wait_listening(soon(10)).expect("the first LISTENING is valid");
+                assert_eq!(port.address(), address("127.0.0.1:41001"));
+                // Read and write, so opening never blocks and the line waits for the child.
+                let mut gate = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+                gate.write_all(b"go\n").unwrap();
+                opened = Some(gate);
+            }
+            child.wait_exit(soon(10)).unwrap();
+            assert!(child.handle().drains_done(soon(10)), "{label}");
+            drop(opened);
+            let error = child.wait_listening(soon(5)).unwrap_err();
+            assert_eq!(error.kind(), Kind::Protocol, "{label}: {error}");
+            assert!(error.message().contains(violation), "{label}: {error}");
+            assert!(child.stdout_violation().unwrap().contains(violation), "{label}");
+            let root = fixture.root().to_path_buf();
+            let failed = fixture.finish().expect_err("a stdout violation fails the case");
+            assert!(failed.message().contains("broke its stdout protocol") && failed.message().contains(violation), "{label}: {failed}");
+            let manifest = read_json(&root.join("manifest.json"));
+            assert!(manifest["processes"][0]["stdout_violation"].as_str().unwrap().contains(violation), "{label}: {manifest}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::remove_dir_all(&gates).unwrap();
     }
 }
 
@@ -1281,31 +2126,525 @@ s7_test! {
     }
 }
 
+// S7b. The control client: spawn with VLITE_HA_CONTROL, CONTROL_READY and
+// token authentication, the go gate, bounded wait-attempt timeouts, a
+// startup refusal before any announcement, the journal as evidence, and
+// recorded stops. Arm, continue and release run end to end first in R02.
+
+s7_test! {
+    fn control_session_spawns_with_only_the_capability_path_and_control_ready_first() {
+        run_case("control-spawn", |fixture| {
+            let (capability, mut writer, mut control) = controlled(fixture, "spawn")?;
+            let database = fixture.root().join("spawn.vlite");
+            assert_eq!(control.run(), capability.run());
+            // The child's initial environment names the capability by path, as its only
+            // VLITE_ variable; neither it nor argv holds the token.
+            let environ = std::fs::read(format!("/proc/{}/environ", writer.pid())).unwrap();
+            let expected = [b"VLITE_HA_CONTROL=".as_slice(), capability.path().as_os_str().as_bytes()].concat();
+            let vlite: Vec<&[u8]> = environ
+                .split(|&byte| byte == 0)
+                .filter(|variable| variable.starts_with(b"VLITE_"))
+                .collect();
+            assert_eq!(vlite, [expected.as_slice()]);
+            let cmdline = std::fs::read(format!("/proc/{}/cmdline", writer.pid())).unwrap();
+            assert!(!holds_token(&environ, &capability.token_hex()) && !holds_token(&cmdline, &capability.token_hex()));
+            // CONTROL_READY is its first stdout frame, and the startup holds before the database.
+            let first = writer.ring().frames.into_iter().find(|frame| frame.stream == Stream::Stdout).expect("a stdout frame");
+            assert_eq!((first.seq, first.text), (1, format!("CONTROL_READY {}", control.port())));
+            assert!(!database.exists(), "the go gate holds the startup before the database");
+            let bound = writer.journal_event(soon(10), |event| event.event == "control_bound")?;
+            assert_eq!((bound.detail, bound.site), (json!({"port": control.port()}), Value::Null));
+            // A child has one client, and a child without a capability has none.
+            assert_eq!(writer.wait_control(soon(1)).unwrap_err().kind(), Kind::Control);
+            let mut plain = fixture.spawn_writer("plain", legacy(fixture, "plain"))?;
+            assert_eq!(plain.wait_control(soon(1)).unwrap_err().kind(), Kind::Control);
+            control.go()?;
+            let port = writer.wait_listening(soon(30))?;
+            assert_ne!(port.address().port(), control.port());
+            assert_eq!(port.call(&RequestSpec::get("/health"), soon(10))?.status, 200);
+            assert!(database.is_file());
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn control_token_authenticates_and_a_wrong_token_or_run_is_refused() {
+        run_case("control-auth", |fixture| {
+            let (capability, mut writer, mut control) = controlled(fixture, "auth")?;
+            let other = fixture.capability("auth-other")?;
+            assert_eq!(remote_code(raw_client(&control, capability.run(), other.token_hex()).go()), "unauthorized");
+            assert_eq!(remote_code(raw_client(&control, other.run(), capability.token_hex()).go()), "run_mismatch");
+            let events = writer.journal_until(soon(10), |events| {
+                events.iter().any(|event| event.event == "authentication_refused")
+                    && events.iter().any(|event| event.event == "ownership_refused")
+            })?;
+            let unauthorized = events.iter().find(|event| event.event == "authentication_refused").unwrap();
+            assert_eq!(unauthorized.detail["supplied_run"], capability.run().as_str());
+            assert_eq!(unauthorized.command["op"], "go");
+            let foreign = events.iter().find(|event| event.event == "ownership_refused").unwrap();
+            assert_eq!(foreign.detail["supplied_run"], other.run().as_str());
+            assert!(!events.iter().any(|event| event.event == "command_received"), "a refused request reaches no command");
+            assert!(!events.iter().any(|event| event.event == "go_gate"), "neither refusal opened the gate");
+            // Neither refusal used up the one-shot go: the capability's run and token open it.
+            control.go()?;
+            writer.wait_listening(soon(30))?;
+            let gate = writer.journal_event(soon(10), |event| event.event == "go_gate")?;
+            assert_eq!(gate.detail, json!({"ok": true}));
+            assert_eq!(writer.secret_hits(), 0);
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn go_gate_holds_startup_until_go_and_go_is_one_shot() {
+        run_case("go-gate", |fixture| {
+            let (capability, mut writer, mut control) = controlled(fixture, "gate")?;
+            let database = fixture.root().join("gate.vlite");
+            let raw = raw_client(&control, capability.run(), capability.token_hex());
+            // Before go the server refuses every other command, and the harness sends none.
+            assert_eq!(remote_code(raw.wait_attempt(1000)), "not_started");
+            let early = control.wait_attempt(&no_attempt(), soon(5)).unwrap_err();
+            assert_eq!((early.kind(), early.code()), (Kind::Control, None), "{early}");
+            assert!(early.message().contains("before go"), "{early}");
+            let stdout: Vec<String> = writer.ring().frames.into_iter().filter(|frame| frame.stream == Stream::Stdout).map(|frame| frame.text).collect();
+            assert_eq!(stdout, [format!("CONTROL_READY {}", control.port())], "nothing but CONTROL_READY before go");
+            assert!(!database.exists());
+            control.go()?;
+            let port = writer.wait_listening(soon(30))?;
+            assert_eq!(port.call(&RequestSpec::get("/health"), soon(10))?.status, 200);
+            assert!(database.is_file());
+            // go is one-shot: the harness refuses a second without sending it, and the server
+            // refuses one too.
+            let again = control.go().unwrap_err();
+            assert_eq!((again.kind(), again.code()), (Kind::Control, None), "{again}");
+            assert!(again.message().contains("one-shot"), "{again}");
+            assert_eq!(remote_code(raw.go()), "conflict");
+            let events = writer.journal_until(soon(10), |events| count(events, "command_completed", "go") == 2)?;
+            assert_eq!(count(&events, "command_received", "go"), 2, "one go from the harness and one raw");
+            let completed: Vec<&Value> = events
+                .iter()
+                .filter(|event| event.event == "command_completed" && event.command["op"] == "go")
+                .map(|event| &event.detail)
+                .collect();
+            assert_eq!(completed[0], &json!({"ok": true, "result": null}));
+            assert_eq!(completed[1]["code"], "conflict");
+            assert_eq!(events.iter().filter(|event| event.event == "go_gate").count(), 1);
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn wait_attempt_is_bounded_and_times_out_without_an_announcement() {
+        // The budget sent is what is left of the deadline, never more than the server's 30 s
+        // bound, and less than a millisecond is never sent.
+        let now = Instant::now();
+        for (left, sent) in [
+            (Duration::from_secs(100), Some(30_000)),
+            (Duration::from_secs(30), Some(30_000)),
+            (Duration::from_millis(29_999), Some(29_999)),
+            (Duration::from_millis(1_500), Some(1_500)),
+            (Duration::from_millis(1), Some(1)),
+            (Duration::from_micros(999), None),
+            (Duration::ZERO, None),
+        ] {
+            assert_eq!(control::wait_budget(now + left, now), sent, "{left:?}");
+        }
+        assert_eq!(control::wait_budget(now, now + Duration::from_secs(1)), None);
+        assert_eq!(control::SERVER_WAIT_MAX, Duration::from_secs(30));
+        assert!(control::CLIENT_DEADLINE > control::SERVER_WAIT_MAX && control::CLIENT_DEADLINE <= Duration::from_secs(60));
+        run_case("wait-attempt", |fixture| {
+            let (_capability, mut writer, mut control) = controlled(fixture, "wait")?;
+            control.go()?;
+            let port = writer.wait_listening(soon(30))?;
+            // A legacy writer announces no attempt: the server's bounded wait answers timeout.
+            let started = Instant::now();
+            let timed_out = control.wait_attempt(&no_attempt(), Instant::now() + Duration::from_millis(1500)).unwrap_err();
+            let waited = started.elapsed();
+            assert_eq!((timed_out.kind(), timed_out.code()), (Kind::Control, Some("timeout")), "{timed_out}");
+            assert!(waited >= Duration::from_millis(1400) && waited < Duration::from_secs(15), "{waited:?}");
+            // A timeout does not fail the run: the next bounded wait times out the same way.
+            let again = control.wait_attempt(&no_attempt(), Instant::now() + Duration::from_millis(300)).unwrap_err();
+            assert_eq!(again.code(), Some("timeout"), "{again}");
+            // A passed deadline, and continue or arm without an announced attempt, are refused here.
+            let late = control.wait_attempt(&no_attempt(), Instant::now()).unwrap_err();
+            assert_eq!((late.kind(), late.code()), (Kind::Control, None), "{late}");
+            let early_continue = control.continue_attempt().unwrap_err();
+            assert_eq!((early_continue.kind(), early_continue.code()), (Kind::Control, None), "{early_continue}");
+            let early_arm = control.arm(BarrierPoint::BeforeHeadCas, BarrierScope::Attempt, NonZeroU32::MIN).unwrap_err();
+            assert_eq!((early_arm.kind(), early_arm.code()), (Kind::Control, None), "{early_arm}");
+            let last = control.wait_attempt(&no_attempt(), Instant::now() + Duration::from_millis(200)).unwrap_err();
+            assert_eq!(last.code(), Some("timeout"), "{last}");
+            let events = writer.journal_until(soon(10), |events| count(events, "command_completed", "wait-attempt") == 3)?;
+            let sent: Vec<u64> = events
+                .iter()
+                .filter(|event| event.event == "command_received" && event.command["op"] == "wait-attempt")
+                .map(|event| event.command["timeout_ms"].as_u64().unwrap())
+                .collect();
+            assert_eq!(sent.len(), 3, "only the three bounded waits were sent: {sent:?}");
+            assert!(sent[0] > 1000 && sent[0] <= 1500 && sent[1] <= 300 && sent[2] <= 200, "{sent:?}");
+            for completed in events.iter().filter(|event| event.event == "command_completed" && event.command["op"] == "wait-attempt") {
+                assert_eq!(completed.detail["code"], "timeout", "{:?}", completed.detail);
+            }
+            for op in ["continue", "arm"] {
+                assert_eq!(count(&events, "command_received", op), 0, "{op} was never sent");
+            }
+            assert!(!events.iter().any(|event| event.event == "attempt_announced"));
+            assert_eq!(port.call(&RequestSpec::get("/health"), soon(10))?.status, 200, "the writer still serves");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn refusal_before_announce_surfaces_through_the_client() {
+        run_case("refusal", |fixture| {
+            // The real `authority init`, for a disposable writer: E=1 and no archived base.
+            let files = fixture.authority_files("base")?;
+            let created = fixture.init_authority("authority-init", &files, WriterProfile::DisposableV1)?;
+            assert_eq!((created["epoch"].as_u64(), created["phase"].as_str()), (Some(1), Some("recovering")));
+            assert_eq!((&created["base"], &created["writer_present"]), (&Value::Null, &json!(false)));
+            assert_eq!(created["writer_profile"], "disposable-v1");
+            assert_eq!((created["scope_id"].as_str(), created["lineage"].as_str()), (Some(files.scope_id.as_str()), Some(files.lineage.as_str())));
+            let capability = fixture.capability("refusal")?;
+            let spec = files.disposable().control(&capability);
+            let args: Vec<String> = spec.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            for pair in [["--writer-profile", "disposable-v1"], ["--serve-mode", "writer"], ["--bind", "127.0.0.1:0"]] {
+                assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+            }
+            assert!(!args.iter().any(|arg| arg == "--create-if-missing"), "no database is created: {args:?}");
+            assert_eq!(spec.env(), [(OsString::from("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE"), files.key.clone().into_os_string())]);
+            let mut writer = fixture.spawn_writer("refusal", spec)?;
+            let mut control = writer.wait_control(soon(30))?;
+            let expected = AttemptExpectation {
+                tenant: files.scope_id.clone(),
+                epoch: 2,
+            };
+            let refused = match control.go() {
+                Ok(()) => control.wait_attempt(&expected, soon(30)).expect_err("no attempt is announced without a base"),
+                // The child can refuse and exit before go's own reply is written.
+                Err(error) => error,
+            };
+            assert_eq!(refusals::reported(&refused), WRITER_IMAGE_BASE_MISSING.expected(), "{refused}");
+            assert_eq!(refused.pid(), Some(writer.pid()));
+            let status = writer.exit_status()?.expect("the refusing child was reaped");
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let line = writer.refusal().expect("its refusal line");
+            assert!(line.error.starts_with(&format!("{}: ", WRITER_IMAGE_BASE_MISSING.code)), "{line:?}");
+            // It refused after go and before any attempt: nothing announced, served or allocated.
+            let events = writer.journal_events();
+            assert!(events.iter().any(|event| event.event == "go_gate" && event.detail == json!({"ok": true})));
+            assert!(!events.iter().any(|event| matches!(event.event.as_str(), "attempt_announced" | "continue_gate" | "authority_attached")));
+            assert!(!writer.ring().frames.iter().any(|frame| frame.stream == Stream::Stdout && frame.text.starts_with("LISTENING")));
+            assert_eq!(std::fs::read_dir(&files.image_root).unwrap().count(), 0, "no attempt directory");
+            assert!(writer.journal_violations().is_empty(), "{:?}", writer.journal_violations());
+            // The authority is exactly as created.
+            assert_eq!(fixture.show_authority("authority-show", &files)?, created);
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn control_journal_is_captured_into_evidence() {
+        let artifacts = scratch("control-journal");
+        let mut fixture = Fixture::with_options("control-journal", artifacts_at(&artifacts)).unwrap();
+        let (capability, mut writer, mut control) = controlled(&mut fixture, "journal").unwrap();
+        control.go().unwrap();
+        writer.wait_listening(soon(30)).unwrap();
+        let pid = writer.pid();
+        // TERM passes the control's shutdown park point, which the journal records.
+        let termination = writer.terminate(Duration::from_secs(20), Duration::from_secs(10)).unwrap();
+        assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+        let events = writer.journal_events();
+        for expected in ["control_bound", "command_received", "command_completed", "go_gate", "park_point_entered", "park_point_completed"] {
+            assert!(events.iter().any(|event| event.event == expected), "{expected}: {events:?}");
+        }
+        assert!(writer.journal_violations().is_empty(), "{:?}", writer.journal_violations());
+        let retained = fixture.fail("S7b self-test: the control journal is evidence");
+        assert!(retained.problems.is_empty(), "{:?}", retained.problems);
+        let artifact = retained.artifact.clone().expect("an artifact copy");
+        for tree in [&retained.root, &artifact] {
+            let log = std::fs::read_to_string(tree.join("logs/journal.control.jsonl")).unwrap();
+            let parsed: Vec<JournalEvent> = log
+                .lines()
+                .map(|line| frames::parse_journal_frame(line, capability.run().as_str(), pid).unwrap().expect("a journal frame"))
+                .collect();
+            assert_eq!(parsed, events, "{}", tree.display());
+        }
+        let manifest = read_json(&artifact.join("manifest.json"));
+        let process = &manifest["processes"][0];
+        assert_eq!(process["label"], "journal");
+        assert_eq!(process["logs"], json!(["logs/journal.stdout.log", "logs/journal.stderr.log", "logs/journal.control.jsonl"]));
+        assert_eq!((&process["stopped"], &process["refusal"], &process["violations"]), (&json!("term"), &Value::Null, &json!([])));
+        let summary = &process["control"];
+        assert_eq!(summary["run"], capability.run().as_str());
+        assert_eq!(summary["port"], control.port());
+        assert_eq!((&summary["go"], &summary["attempt"], &summary["barriers"]), (&json!(true), &Value::Null, &json!([])));
+        assert_eq!(summary["journal"], json!({"events": events.len(), "dropped": 0, "closed": true, "log": "logs/journal.control.jsonl"}));
+        for file in files(&artifact) {
+            assert!(!holds_token(&std::fs::read(&file).unwrap(), &capability.token_hex()), "{}", file.display());
+        }
+        std::fs::remove_dir_all(&retained.root).unwrap();
+        std::fs::remove_dir_all(&artifacts).unwrap();
+    }
+}
+
+s7_test! {
+    fn terminate_and_kill_reap_and_record_the_exit_status() {
+        let mut fixture = Fixture::with_options("exit-status", no_artifacts()).unwrap();
+        let mut killed = fixture.spawn_writer("killed", legacy(&fixture, "killed")).unwrap();
+        killed.wait_listening(soon(30)).unwrap();
+        let killed_pid = killed.pid();
+        assert_eq!((killed.exit_status().unwrap(), killed.stopped()), (None, None));
+        let termination = killed.kill(Duration::from_secs(10)).unwrap();
+        let Termination::AfterKill(status) = termination else {
+            panic!("KILL ends a live child: {termination:?}");
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_reaped(killed_pid, "kill reaps");
+        assert_eq!((killed.exit_status().unwrap(), killed.stopped()), (Some(status), Some(termination)));
+        assert!(killed.handle().drains_done(Instant::now()), "kill returns with complete logs");
+        // Once reaped, every stop reports that status, and the first stop stays recorded.
+        assert_eq!(killed.kill(Duration::from_secs(1)).unwrap(), Termination::AlreadyExited(status));
+        assert_eq!(killed.terminate(Duration::from_secs(1), Duration::from_secs(1)).unwrap(), Termination::AlreadyExited(status));
+        assert_eq!(killed.stopped(), Some(termination));
+        let mut termed = fixture.spawn_writer("termed", legacy(&fixture, "termed")).unwrap();
+        termed.wait_listening(soon(30)).unwrap();
+        let termed_pid = termed.pid();
+        let termination = termed.terminate(Duration::from_secs(20), Duration::from_secs(10)).unwrap();
+        let Termination::AfterTerm(term_status) = termination else {
+            panic!("a live writer stops on TERM: {termination:?}");
+        };
+        assert_reaped(termed_pid, "terminate reaps");
+        assert_eq!((termed.exit_status().unwrap(), termed.stopped()), (Some(term_status), Some(termination)));
+        // A child that exited by itself: an operator command without a verb.
+        let exited = fixture.spawn_writer("exited", WriterSpec::tool(["authority"])).unwrap();
+        let exit = exited.wait_exit(soon(30)).unwrap();
+        assert_eq!(exit.code(), Some(1));
+        let retained = fixture.fail("S7b self-test: stops and exit statuses are evidence");
+        assert!(retained.problems.is_empty(), "{:?}", retained.problems);
+        let manifest = read_json(&retained.root.join("manifest.json"));
+        let entry = |label: &str| {
+            manifest["processes"].as_array().unwrap().iter().find(|process| process["label"] == label).unwrap().clone()
+        };
+        assert_eq!((&entry("killed")["stopped"], &entry("killed")["exit"]), (&json!("kill"), &json!({"code": null, "signal": libc::SIGKILL})));
+        assert_eq!(
+            (&entry("termed")["stopped"], &entry("termed")["exit"]),
+            (&json!("term"), &json!({"code": term_status.code(), "signal": term_status.signal()}))
+        );
+        let exited_entry = entry("exited");
+        assert_eq!((&exited_entry["stopped"], &exited_entry["exit"]), (&json!("already-exited"), &json!({"code": 1, "signal": null})));
+        assert_eq!((&exited_entry["refusal"]["code"], &exited_entry["refusal"]["status"]), (&Value::Null, &Value::Null));
+        assert!(exited_entry["refusal"]["error"].as_str().unwrap().starts_with("invalid_arguments: "), "{exited_entry}");
+        assert_eq!(exited_entry["control"], Value::Null);
+        std::fs::remove_dir_all(&retained.root).unwrap();
+    }
+}
+
+s7_test! {
+    fn startup_refusal_lines_parse_strictly() {
+        let typed = r#"{"code":"writer_image_base_missing","error":"writer_image_base_missing: the writer authority names no archived base","status":409}"#;
+        let refusal = frames::parse_refusal_line(typed).unwrap().unwrap();
+        assert_eq!((refusal.code.as_deref(), refusal.status), (Some("writer_image_base_missing"), Some(409)));
+        assert_eq!(refusal.error, "writer_image_base_missing: the writer authority names no archived base");
+        let reordered = frames::parse_refusal_line(r#"{"status":507,"error":"writer_image_space_insufficient: full","code":"writer_image_space_insufficient"}"#);
+        assert_eq!(reordered.unwrap().unwrap().status, Some(507));
+        let untyped = frames::parse_refusal_line(r#"{"error":"internal error: the runtime stopped"}"#).unwrap().unwrap();
+        assert_eq!((untyped.code, untyped.status), (None, None));
+        for other in [
+            "",
+            "plain text",
+            "[1]",
+            "{}",
+            r#"{"event":"startup_or_shutdown_failure","message":"writer_fenced: x"}"#,
+            r#"{"error":"x","event":"y"}"#,
+            r#"{"code":"writer_fenced","status":409}"#,
+            r#"{"command":null,"detail":null,"event":"go_gate","id":null,"pid":1,"run":"r","schema":"vlite.ha-control/1","site":null}"#,
+        ] {
+            assert_eq!(frames::parse_refusal_line(other).unwrap(), None, "{other}");
+        }
+        for refused in [
+            r#"{"code":"writer_fenced","error":"writer_fenced: x"}"#,
+            r#"{"error":"writer_fenced: x","status":409}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced: x","status":99}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced: x","status":600}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced: x","status":"409"}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced: x","status":409.5}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced: x","status":-409}"#,
+            r#"{"code":"Writer_fenced","error":"Writer_fenced: x","status":409}"#,
+            r#"{"code":"","error":": x","status":409}"#,
+            r#"{"code":"writer fenced","error":"writer fenced: x","status":409}"#,
+            r#"{"code":7,"error":"7: x","status":409}"#,
+            r#"{"code":"writer_fenced","error":"writer_claimed: x","status":409}"#,
+            r#"{"code":"writer_fenced","error":"writer_fencedx: x","status":409}"#,
+            r#"{"code":"writer_fenced","error":"writer_fenced","status":409}"#,
+            r#"{"code":"writer_fenced","error":"","status":409}"#,
+            r#"{"code":"writer_fenced","error":7,"status":409}"#,
+            r#"{"error":""}"#,
+            r#"{"error":null}"#,
+        ] {
+            assert_eq!(frames::parse_refusal_line(refused).unwrap_err().kind(), Kind::Protocol, "{refused}");
+        }
+    }
+}
+
+s7_test! {
+    /// Every startup refusal the rows assert is one the server types: the
+    /// line the binary prints for it (`WriterAuthority::refusal_line`)
+    /// carries exactly that code and status, and the strict parser reads it
+    /// back unchanged.
+    fn row_refusals_match_the_servers_refusal_lines() {
+        let mut codes = HashSet::new();
+        for refusal in ROW_REFUSALS {
+            assert!(codes.insert(refusal.code), "{refusal:?} is listed twice");
+            let error = format!("{}: a startup refusal a row asserts", refusal.code);
+            let line = WriterAuthority::refusal_line(&error);
+            assert_eq!(line, json!({"code": refusal.code, "error": error, "status": refusal.status}), "{refusal:?}");
+            let parsed = frames::parse_refusal_line(&line.to_string()).unwrap().expect("a refusal line");
+            assert_eq!(
+                (parsed.code.as_deref(), parsed.status, parsed.error.as_str()),
+                (Some(refusal.code), Some(refusal.status), error.as_str())
+            );
+        }
+    }
+}
+
+s7_test! {
+    fn stderr_capture_validates_journal_frames_and_keeps_one_refusal() {
+        let run = RunId::new("s7-capture-1").unwrap();
+        let journal = |event: &str, run: &str, pid: u32| {
+            format!(
+                r#"{{"command":null,"detail":null,"event":"{event}","id":null,"pid":{pid},"run":"{run}","schema":"vlite.ha-control/1","site":null}}"#
+            )
+        };
+        let frame = |seq: u64, text: String| Frame {
+            stream: Stream::Stderr,
+            seq,
+            text,
+            truncated: false,
+            terminated: true,
+        };
+        let capture = Capture::new(Some(run.clone()), 4242, None);
+        capture.observe(&frame(1, journal("control_bound", "s7-capture-1", 4242)));
+        capture.observe(&frame(2, r#"{"event":"request","request_id":"4242-1"}"#.into()));
+        capture.observe(&frame(3, journal("go_gate", "other-run", 4242)));
+        capture.observe(&frame(4, journal("go_gate", "s7-capture-1", 4243)));
+        let mut cut = frame(5, journal("go_gate", "s7-capture-1", 4242));
+        cut.truncated = true;
+        capture.observe(&cut);
+        let mut unterminated = frame(6, journal("go_gate", "s7-capture-1", 4242));
+        unterminated.terminated = false;
+        capture.observe(&unterminated);
+        capture.observe(&frame(7, r#"{"code":"writer_fenced","error":"writer_fenced: fenced","status":409}"#.into()));
+        capture.observe(&frame(8, r#"{"code":"writer_fenced","error":"writer_fenced: again","status":409}"#.into()));
+        capture.observe(&frame(9, r#"{"code":"Bad","error":"Bad: x","status":409}"#.into()));
+        capture.observe(&frame(10, journal("go_gate", "s7-capture-1", 4242)));
+        let events: Vec<String> = capture.events().into_iter().map(|event| event.event).collect();
+        assert_eq!(events, ["control_bound", "go_gate"], "only this run's and child's complete frames");
+        let violations = capture.violations();
+        assert_eq!(violations.len(), 6, "{violations:#?}");
+        for seq in [3, 4, 5, 6, 8, 9] {
+            assert!(violations.iter().any(|violation| violation.starts_with(&format!("stderr frame {seq}:"))), "{seq}: {violations:#?}");
+        }
+        assert_eq!(capture.refusal().map(|refusal| refusal.error), Some("writer_fenced: fenced".into()), "the first refusal line is kept");
+        // A child without a capability prints no journal frame.
+        let plain = Capture::new(None, 4242, None);
+        plain.observe(&frame(1, journal("control_bound", "s7-capture-1", 4242)));
+        assert!(plain.events().is_empty());
+        assert_eq!(plain.violations().len(), 1, "{:?}", plain.violations());
+        // A wait ends at its deadline, and at once when stderr closed without the events.
+        assert!(capture.until(Instant::now(), |events| events.len() == 2).is_some());
+        assert!(capture.until(Instant::now(), |events| events.len() == 3).is_none());
+        capture.close();
+        let started = Instant::now();
+        assert!(capture.until(soon(30), |events| events.len() == 3).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5), "a closed capture never waits out its deadline");
+        // The journal is bounded.
+        let bounded = Capture::new(Some(run), 4242, None);
+        for seq in 1..=(capture::MAX_EVENTS as u64 + 3) {
+            bounded.observe(&frame(seq, journal("command_received", "s7-capture-1", 4242)));
+        }
+        assert_eq!(bounded.events().len(), capture::MAX_EVENTS);
+        assert_eq!(bounded.summary()["dropped"], 3);
+    }
+}
+
+s7_test! {
+    fn barrier_arming_checks_scope_and_order_before_sending() {
+        let names: Vec<&str> = BarrierPoint::ALL.iter().map(|barrier| barrier.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "before-head-cas",
+                "after-final-authority-check-before-ack",
+                "after-restore-before-claim",
+                "after-claim-before-first-head",
+                "after-first-head-before-ready",
+                "after-upload-before-response",
+                "before-new-write-admission",
+                "after-commit-check-before-local-mutation",
+                "before-local-flush",
+                "before-backup-state-write",
+                "during-restore-replay",
+            ],
+            "S2d's barriers, in the order of its parse_barrier"
+        );
+        let request: Vec<&str> = BarrierPoint::ALL.iter().filter(|barrier| barrier.request_scoped()).map(|barrier| barrier.name()).collect();
+        assert_eq!(
+            request,
+            ["after-final-authority-check-before-ack", "before-new-write-admission", "after-commit-check-before-local-mutation", "before-local-flush"]
+        );
+        let startup: Vec<&str> = BarrierPoint::ALL.iter().filter(|barrier| barrier.before_continue()).map(|barrier| barrier.name()).collect();
+        assert_eq!(
+            startup,
+            ["after-restore-before-claim", "after-claim-before-first-head", "after-first-head-before-ready", "during-restore-replay"]
+        );
+        let pid = 4242;
+        let request = |id: &str| BarrierScope::Request(id.into());
+        for (barrier, scope, continued) in [
+            (BarrierPoint::AfterRestoreBeforeClaim, BarrierScope::Attempt, false),
+            (BarrierPoint::DuringRestoreReplay, BarrierScope::Attempt, false),
+            (BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, false),
+            (BarrierPoint::BeforeHeadCas, BarrierScope::Attempt, true),
+            (BarrierPoint::BeforeBackupStateWrite, BarrierScope::Attempt, true),
+            (BarrierPoint::BeforeLocalFlush, request("4242-3"), true),
+            (BarrierPoint::BeforeNewWriteAdmission, request("4242-1"), false),
+            (BarrierPoint::AfterFinalAuthorityCheckBeforeAck, request("4242-18446744073709551615"), true),
+        ] {
+            assert!(control::check_arm(barrier, &scope, continued, pid).is_ok(), "{barrier:?} {scope:?} {continued}");
+        }
+        let mut refused = vec![
+            (BarrierPoint::AfterRestoreBeforeClaim, BarrierScope::Attempt, true),
+            (BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, true),
+            (BarrierPoint::AfterFirstHeadBeforeReady, BarrierScope::Attempt, true),
+            (BarrierPoint::DuringRestoreReplay, BarrierScope::Attempt, true),
+            (BarrierPoint::BeforeLocalFlush, BarrierScope::Attempt, false),
+            (BarrierPoint::AfterCommitCheckBeforeLocalMutation, BarrierScope::Attempt, true),
+            (BarrierPoint::BeforeHeadCas, request("4242-3"), true),
+            (BarrierPoint::AfterRestoreBeforeClaim, request("4242-1"), false),
+        ];
+        for id in ["4243-3", "4242-0", "4242-03", "4242-", "-3", "4242-3-1", "4242-+3", "x-3", "", "4242", "4242-123456789012345678901"] {
+            refused.push((BarrierPoint::BeforeLocalFlush, request(id), true));
+        }
+        for (barrier, scope, continued) in refused {
+            let error = control::check_arm(barrier, &scope, continued, pid).unwrap_err();
+            assert_eq!((error.kind(), error.code()), (Kind::Control, None), "{barrier:?} {scope:?} {continued}: {error}");
+        }
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
     fn registered_tests_match_the_static_expectation() {
-        let list = |ignored: bool| -> Vec<String> {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(["--list", "--format", "terse"]);
-            if ignored {
-                command.arg("--ignored");
-            }
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let mut names: Vec<String> = String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_suffix(": test").map(str::to_owned))
-                .collect();
-            names.sort();
-            names
-        };
         let mut expected = EXPECTED_TESTS.to_vec();
         expected.sort_unstable();
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
-        assert_eq!(list(false), EXPECTED_TESTS, "every registered test is expected");
-        assert_eq!(list(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 32);
+        assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
+        assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
+        assert_eq!(EXPECTED_TESTS.len(), 50);
     }
 }

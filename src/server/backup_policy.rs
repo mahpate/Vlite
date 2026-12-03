@@ -295,13 +295,13 @@ pub(super) struct Job {
 
 /// The policy a job runs under and its revision, read together when the
 /// job is admitted so the manifest names the policy actually used.
-struct Admitted {
-    policy: Policy,
-    revision: Option<u64>,
+pub(super) struct Admitted {
+    pub(super) policy: Policy,
+    pub(super) revision: Option<u64>,
 }
 
 impl Admitted {
-    fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
+    pub(super) fn capture(&self) -> Result<cloud::PolicyCapture, ApiError> {
         let document = serde_json::to_vec(&self.policy).map_err(internal)?;
         Ok(cloud::PolicyCapture {
             revision_unix_ms: self.revision,
@@ -419,6 +419,14 @@ pub(super) struct Runtime {
     /// error on the next poll is not recorded again.
     #[cfg(any(test, feature = "ha-fault-barriers"))]
     poll_error: Mutex<Option<String>>,
+    /// DD-009 S6 slice B2: the attempt work port slice C installs on a
+    /// disposable writer's runtime ([`Runtime::with_attempt_work`]). `None`
+    /// until C (the interim keeps its spools uncharged) and for every other
+    /// runtime.
+    work: Option<Arc<dyn cloud::work::AttemptWork>>,
+    /// Set by [`Runtime::open_attempt`]: every file of this runtime is the
+    /// attempt's work, so its state writes never unlink (24(j)).
+    retain: bool,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -426,6 +434,88 @@ struct Unwinding<'a> {
     runtime: &'a Runtime,
     handle: &'a Handle,
     id: &'a str,
+}
+
+/// A snapshot's copy, made under the database lock.
+enum Copied {
+    /// A legacy snapshot's temporary file.
+    Temp(tempfile::NamedTempFile),
+    /// A disposable writer's spool, settled outside the lock.
+    Spool(Spooling),
+}
+
+/// A disposable writer's spool and its copy's outcome, before its
+/// reservation settles.
+struct Spooling {
+    spool: cloud::work::Spool,
+    charge: Option<(
+        Arc<dyn cloud::work::AttemptWork>,
+        super::image_quarantine::Reservation,
+    )>,
+    copied: Result<u64, ApiError>,
+}
+
+/// A snapshot's staged copy.
+enum Staged {
+    /// A legacy snapshot's temporary file, removed when dropped.
+    Temp(tempfile::NamedTempFile),
+    /// A disposable writer's retained spool, which nothing removes (24(j)).
+    Spool(PathBuf),
+}
+
+impl Copied {
+    fn settle(self) -> Result<Staged, ApiError> {
+        match self {
+            Self::Temp(temp) => Ok(Staged::Temp(temp)),
+            Self::Spool(spooling) => spooling.settle().map(Staged::Spool),
+        }
+    }
+}
+
+impl Spooling {
+    /// Settles the spool's reservation after the copy, outside the database
+    /// lock: materialized only when the spool holds exactly the database's
+    /// bytes, otherwise unsettled, which keeps the reservation charged. A
+    /// failed settle is only logged; an unwind before it settles nothing.
+    /// Returns the spool's path, or the copy's error.
+    fn settle(self) -> Result<PathBuf, ApiError> {
+        let Self {
+            spool,
+            charge,
+            copied,
+        } = self;
+        let copied = copied.and_then(|bytes| {
+            if bytes == spool.source_bytes {
+                Ok(bytes)
+            } else {
+                Err(internal(format!(
+                    "the snapshot spool {} holds {bytes} bytes, not the database's {}",
+                    spool.name, spool.source_bytes
+                )))
+            }
+        });
+        if let Some((work, reservation)) = charge {
+            let outcome = match &copied {
+                Ok(bytes) => cloud::work::SpoolOutcome::Materialized { bytes: *bytes },
+                Err(_) => cloud::work::SpoolOutcome::Unsettled {
+                    reason: "spool_copy_failed",
+                },
+            };
+            if let Err(error) = work.settle_spool(&spool, &reservation, outcome) {
+                cloud::work::unsettled("spool", &spool.name, &error);
+            }
+        }
+        copied.map(|_| spool.path)
+    }
+}
+
+impl Staged {
+    fn path(&self) -> &FilePath {
+        match self {
+            Self::Temp(temp) => temp.path(),
+            Self::Spool(path) => path,
+        }
+    }
 }
 
 impl Loaded {
@@ -807,6 +897,44 @@ fn write_atomic(dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError
     admin::sync_directory(dir)
 }
 
+/// DD-009 S6 slice B2 (decision 24(j)): an attempt runtime's atomic
+/// replacement of `name`, which never unlinks anything. A new owner-only
+/// temp in the same directory, `.{name}.{32 hex}.tmp`, is written and
+/// synced, then renamed over `name`. A failure leaves the temp in place,
+/// unlike `NamedTempFile`, whose drop removes it. The test faults fail the
+/// write after its temp is synced (`false`) or after its rename (`true`).
+fn write_retained(dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
+    #[cfg(test)]
+    let fault = WRITE_FAULT
+        .with(|f| f.take())
+        .or_else(|| dir_fault(dir, |f| f.0.take()).flatten());
+    let temp = dir.join(format!(".{name}.{}.tmp", cloud::work::work_id()?));
+    let mut file = cloud::create_private_file(&temp).map_err(internal)?;
+    file.write_all(bytes).map_err(internal)?;
+    file.sync_all().map_err(internal)?;
+    drop(file);
+    #[cfg(test)]
+    if fault == Some(false) {
+        return Err(internal("injected write fault"));
+    }
+    std::fs::rename(&temp, dir.join(name)).map_err(internal)?;
+    #[cfg(test)]
+    if fault == Some(true) {
+        return Err(internal("injected write fault"));
+    }
+    admin::sync_directory(dir)
+}
+
+/// The runtime's state and installation writes: retained for an attempt
+/// runtime, a `NamedTempFile` replacement otherwise.
+fn write_file(retain: bool, dir: &FilePath, name: &str, bytes: &[u8]) -> Result<(), ApiError> {
+    if retain {
+        write_retained(dir, name, bytes)
+    } else {
+        write_atomic(dir, name, bytes)
+    }
+}
+
 fn real_directory(path: &FilePath) -> std::io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(io_error(format!(
@@ -1006,7 +1134,7 @@ impl Runtime {
                 ))
             };
         }
-        write_atomic(&self.dir, INSTALLATION, id.as_bytes())?;
+        write_file(self.retain, &self.dir, INSTALLATION, id.as_bytes())?;
         loaded.installation = Some(id.to_owned());
         Ok(())
     }
@@ -1048,7 +1176,7 @@ impl Runtime {
         } else {
             cloud::create_private_subdir(&dir)?;
         }
-        Self::load(dir, connector).map(|runtime| runtime.at_site(attempt))
+        Self::load(dir, connector, true).map(|runtime| runtime.at_site(attempt))
     }
 
     /// The attempt's barrier site: its tenant scope, nonce and epoch, with
@@ -1075,11 +1203,11 @@ impl Runtime {
         if real_directory(&staging)? {
             std::fs::remove_dir_all(&staging)?;
         }
-        Self::load(dir, connector)
+        Self::load(dir, connector, false)
     }
 
     /// Opens the runtime on `dir`, whose staging directory is absent.
-    fn load(dir: PathBuf, connector: Connector) -> std::io::Result<Self> {
+    fn load(dir: PathBuf, connector: Connector, retain: bool) -> std::io::Result<Self> {
         let staging = dir.join(STAGING);
         cloud::create_private_subdir(&staging)?;
         let (policy, mut status) = match read_document(&dir)? {
@@ -1089,7 +1217,7 @@ impl Runtime {
         // A job saved by a process that stopped mid-run: record it once.
         if let Some(job) = interrupt(&mut status, None, now()) {
             let bytes = encode(policy.as_ref(), &status).map_err(|e| io_error(e.message))?;
-            write_atomic(&dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
+            write_file(retain, &dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
             logs::stderr(
                 "warn",
                 "cloud_backup",
@@ -1124,7 +1252,7 @@ impl Runtime {
         if reconcile_clock(&mut loaded, now()) {
             let bytes =
                 encode(loaded.policy.as_ref(), &loaded.status).map_err(|e| io_error(e.message))?;
-            write_atomic(&dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
+            write_file(retain, &dir, STATE, &bytes).map_err(|e| io_error(e.message))?;
         }
         Ok(Self {
             dir,
@@ -1142,7 +1270,17 @@ impl Runtime {
             trigger: None,
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             poll_error: Mutex::default(),
+            work: None,
+            retain,
         })
+    }
+
+    /// DD-009 S6 slice B2: slice C installs its attempt work port on a
+    /// disposable writer's runtime, before the runtime is shared (CR-S3-7).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_attempt_work(mut self, work: Arc<dyn cloud::work::AttemptWork>) -> Self {
+        self.work = Some(work);
+        self
     }
 
     /// Tests: `trigger` stands in for the harness's control.
@@ -1184,6 +1322,62 @@ impl Runtime {
 
     fn staging(&self) -> PathBuf {
         self.dir.join(STAGING)
+    }
+
+    /// DD-009 S6 slice B2: the attempt work port, for a disposable writer's
+    /// fence only. A port that accounts for another attempt refuses 503
+    /// `writer_attempt_work_unavailable`; `None` is the interim until C, and
+    /// every other runtime.
+    fn attempt_work(
+        &self,
+        handle: &Handle,
+    ) -> Result<Option<Arc<dyn cloud::work::AttemptWork>>, ApiError> {
+        let (Some(work), Some(attempt)) = (&self.work, handle.writer_fence.attempt()) else {
+            return Ok(None);
+        };
+        if *work.attempt() != attempt {
+            return Err(cloud::work::unavailable(
+                "the archive runtime's attempt work port accounts for another attempt",
+            ));
+        }
+        Ok(Some(work.clone()))
+    }
+
+    /// `sets`, registering its HA uploads with the attempt's port, if any.
+    fn attach(&self, handle: &Handle, sets: Sets) -> Result<Sets, ApiError> {
+        Ok(match self.attempt_work(handle)? {
+            Some(work) => sets.with_attempt_work(work),
+            None => sets,
+        })
+    }
+
+    /// DD-009 S6 slice B2, under the database lock and after the cut: a
+    /// disposable writer's snapshot spool (port section, item 1). The
+    /// database is checked and synced, then its length is the spool's. Its
+    /// peak is reserved and must bind before the file exists; then it is
+    /// created (create-new, owner-only) and copied. It settles outside the
+    /// lock ([`Spooling::settle`]). Without a port (until C) it is retained
+    /// but not charged.
+    fn spool(&self, handle: &Handle, db: &mut Database) -> Result<Spooling, ApiError> {
+        ops::prepare_snapshot(db)?;
+        let bytes = db.file.0.metadata().map_err(internal)?.len();
+        let spool = cloud::work::Spool::new(&self.staging(), bytes)?;
+        let charge = match self.attempt_work(handle)? {
+            Some(work) => {
+                let reservation = work
+                    .reserve_spool(&spool)
+                    .map_err(|error| cloud::work::refusal(&error, "the snapshot spool"))?;
+                spool.check(&reservation)?;
+                Some((work, reservation))
+            }
+            None => None,
+        };
+        let copied = ops::copy_retained(db, &spool.path);
+        Ok(Spooling {
+            spool,
+            charge,
+            copied,
+        })
     }
 
     /// Pins a set for a restore or drill run by this process. The pin is
@@ -1261,7 +1455,7 @@ impl Runtime {
         if let Some(site) = &self.site {
             barrier::reach(Barrier::BeforeBackupStateWrite, site);
         }
-        write_atomic(&self.dir, STATE, &bytes)
+        write_file(self.retain, &self.dir, STATE, &bytes)
     }
 
     /// `update` whose persistence failure is logged: the in-memory status is
@@ -1355,7 +1549,7 @@ impl Runtime {
                 let mut bytes = [0u8; 8];
                 getrandom::fill(&mut bytes).map_err(internal)?;
                 let id = hex(&bytes);
-                write_atomic(&self.dir, INSTALLATION, id.as_bytes())?;
+                write_file(self.retain, &self.dir, INSTALLATION, id.as_bytes())?;
                 loaded.installation = Some(id);
             }
             handle.check_authority(&policy.target, loaded.installation.as_deref())?;
@@ -1364,7 +1558,7 @@ impl Runtime {
             let abandoned = if changed { status.pending.take() } else { None };
             status.policy_updated_unix_ms = Some(now);
             let bytes = encode(Some(&policy), &status)?;
-            if let Err(error) = write_atomic(&self.dir, STATE, &bytes) {
+            if let Err(error) = write_file(self.retain, &self.dir, STATE, &bytes) {
                 logs::stderr(
                     "error",
                     "cloud_backup",
@@ -1813,7 +2007,7 @@ impl Runtime {
         }
         handle.check_authority(&admitted.policy.target, Some(installation))?;
         let authorize = || self.authorized(handle);
-        let sets = (self.connector)(&admitted.policy.target)?;
+        let sets = self.attach(handle, (self.connector)(&admitted.policy.target)?)?;
         authorize()?;
         sets.ensure_owner(installation, now)?;
         enum OpenArchive {
@@ -2139,7 +2333,7 @@ impl Runtime {
         let capture = admitted.capture()?;
         let authority = handle.check_authority(&admitted.policy.target, Some(installation))?;
         let authorize = || self.authorized(handle);
-        let sets = (self.connector)(&admitted.policy.target)?;
+        let sets = self.attach(handle, (self.connector)(&admitted.policy.target)?)?;
         // The connector can block (token, network): recheck after it returns.
         authorize()?;
         sets.ensure_owner(installation, now)?;
@@ -2185,8 +2379,16 @@ impl Runtime {
             } else {
                 None
             };
-            (ops::snapshot(db, &self.staging())?.1, memory, cut)
+            // DD-009 S6 slice B2: after the cut, a disposable writer's copy is
+            // its attempt's retained spool.
+            let copied = if cut.is_some() {
+                Copied::Spool(self.spool(handle, db)?)
+            } else {
+                Copied::Temp(ops::snapshot(db, &self.staging())?.1)
+            };
+            (copied, memory, cut)
         };
+        let staged = staged.settle()?;
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
         drop(admin);
@@ -2874,6 +3076,10 @@ mod s3_tests;
 mod legacy_tests;
 
 #[cfg(test)]
+#[path = "backup_policy_b2_tests.rs"]
+mod b2_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::cloud_backup::fake::{Fault, Memory, Op};
     use super::*;
@@ -3378,6 +3584,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(saved(&env)["status"]["job"].is_null());
         assert!(status(&runtime)["job"].is_null());
+        // A legacy runtime's failed write leaves no temp behind; only an
+        // attempt runtime keeps one (S6 slice B2, decision 24(j)).
+        let temps: Vec<String> = std::fs::read_dir(env.root.join("cloud-backup"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(temps.is_empty(), "{temps:?}");
         // Renamed but unconfirmed: the job is on disk, nothing remote ran,
         // and the next start records it.
         WRITE_FAULT.with(|f| f.set(Some(true)));
