@@ -1362,7 +1362,7 @@ impl Runtime {
          - only a spool whose set is Published with a confirmed head receipt (exact readback), and only once a later set of the same attempt is also Published and confirmed. The latest confirmed spool is always kept;
          - never an `Unsettled`, failed, unknown or unwound spool, an image root, an archive object, a ledger or journal entry, or another attempt's root. Dead attempts stay whole for S6;
          - a durable reclamation entry (the set, the spool, its bytes, and the superseding set with its receipt) is written before the unlink. Any doubt means retain.
-       - The IO spies then allow exactly the journaled reclamations and nothing else, with a mutant for each condition. In steady state, U ≤ U₀ + L + the failed or unknown spools.
+       - The IO spies then allow exactly the journaled reclamations and nothing else, with a mutant for each condition. In steady state, U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J.
        - Until 31(c) lands, zero deletes hold.
    - The legacy snapshot keeps its `NamedTempFile` byte for byte.
 2. **Uploads (shared work).**
@@ -1965,7 +1965,7 @@ This section is that contract.
 
      A crash during the append leaves a torn final line, which counts as not written. Its call never returned `Ok`, so S3 unlinked nothing. The next attempt never touches any of these.
 6. **Steady state.**
-   - After any run of confirmed snapshots, the attempt's spools in `staging` are exactly the latest confirmed one, plus every failed, unknown, unsettled or kept spool. So U ≤ U₀ + L + those spools, as decision 31 states.
+   - After any run of confirmed snapshots, the attempt's spools in `staging` are exactly the latest confirmed one, plus every failed, unknown, unsettled or kept spool. So U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J, as decision 31 states.
    - During a cycle, before its confirmation, the new spool and the latest confirmed one coexist. That is 2L, which 31(b)'s (S+1)·L covers for S ≥ 1. Decision 31(b)'s sizing still budgets the worst case.
    - **The journal grows (sizing point, raised with the coordinator).** Rotation means the journal's entry bound never limits an attempt's life. But nothing reclaims the journal (24(j)), and its bytes count in U through the walk.
      - Each snapshot adds 5 entries: its spool's registration and settle, its uploads' registration and settle, and one reclaim. Each checkpoint adds 2. At about 300 B per entry, that is about 1.5 KB per snapshot and 600 B per checkpoint.

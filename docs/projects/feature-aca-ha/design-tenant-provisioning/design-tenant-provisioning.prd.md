@@ -2834,6 +2834,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Every suffix effect is fenced at the resource; ARM-acting steps still need `ActuatorStopped`.
   - (f) Effect on S8: until slice E, a tenant's slot stays held after a transfer with a head.
     - S8-05, S8-06 case A, live S8-08 and S8-12 need a second transfer, so they run live only after slice E.
+      - *Amended by decision 33(d) (2026-12-03):* on Container Apps the seeded bootstrap stays Pending with custody held, so the second-transfer rows (S8-05, S8-06A, S8-08, S8-11, S8-12) are BLOCKED / NOT EXECUTED in this delivery. Slice E alone does not unblock them.
     - S8-06 case B, the S8-08 residual and S8-10 run in S7.
     - S8-03 runs as the seeded install.
     - Owners: S5 child (L1 plus the core and the seed-publish facade); S2 (the seed-publish CLI wiring); the CI child (S8 driver steps).
@@ -3127,7 +3128,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Never an `Unsettled`, failed, unknown or unwound spool. Never an image root, archive object, ledger or journal entry, or another attempt's root; dead attempts stay whole for S6.
     - Journal before delete: a durable reclamation entry (set, spool, bytes, superseding set and its receipt) is written before the unlink. Any doubt means the spool is retained.
     - The IO spies change from "zero deletes" to "exactly the journaled reclamations, nothing else", with one mutant per condition.
-    - In steady state, U ≤ U₀ + L + the failed or unknown spools.
+    - In steady state, U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J. This includes the append-only journal bytes from 31(b), which reclamation never removes, and matches the [S3 admission plan](dd009-s3-admission.md)'s full bound.
     - Until 31(c) lands, zero deletes hold.
     - Owner: S3, after C2 and the B2 production wiring.
   - Port clarifications from the same review:
@@ -3201,8 +3202,20 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Neither is on HA `8d2c7cd5` yet.
   - The production ABSENT producer is unassigned. The candidate is the S4 child `bb285b84`, design first.
   - Gates stay NOT PASSED.
-- **Decision 33 (2026-12-02, at most one failover per tenant; option A):**
+  - **Production no-reader K3 closure for seeded disposable-v1 tenants: design B**, a restricted unreachability proof for never-materialized, never-routable tenants with an explicitly ABSENT seed approval. It is valid only while all six conditions hold:
+    - **C1 — authentic seed ABSENT genesis:** explicit, versioned approval is bound into the seed intent and receipt to the tenant, lineage and target.
+    - **C2 — no possible same-tenant binder:** the archive-target root is strictly empty, and there is no Create intent for the tenant.
+    - **C3 — never-selectable route genesis:** the tenant is unrouted at the bootstrap reservation; thereafter only E4 writer-only routes are allowed.
+    - **C4 — no reader-capable credential without retained materialization.**
+    - **C5 — live custody and source re-checks:** every producer call rechecks custody and its evidence sources.
+    - **C6 — preserve every K3 protection:** v2 authority bytes, unchanged v1 goldens, a hashed immutable manifest, an exact drain and E4 receipt, archive holds, and never a manufactured enrollment. The K3 v2 binding carries a tagged authority union.
+    - Anything unproven refuses or remains `Pending`; it never becomes empty success.
+  - **Boundary CR-HA-R2:** design A, the general register-before-reader-effect admission ledger, is required before any seeded tenant may ever gain readers. Enabling readers on a design-B tenant is an unsupported transition.
+  - **Production C4 / external IAM history: NOT PASSED.** The S8 campaign qualifies C4 only for its own resource group; that evidence does not establish production C4.
+  - Sources: design A, `1bfd6b4549b378b8bc8f9adfe22ff4544d0ac15e:reports/ccdc3a60bf9c49139e9dc74cb0ad012f/80600ea7fe5448a28a9fc58d636b3417.md`; red-team of design B, `ba43aa1ecfa59e3dfefc4f0e5b93c114fc0e861d:reports/098ab4b050054bd1a56e1e1942e4f2a4/2f85875ff63741b38465a94a64d16b24.md`.
+- **Decision 33 (2026-12-02, at most one failover per tenant; option A; the full ruling of 2026-12-03 follows below):**
   - Finding: this delivery's HA completes at most one failover per tenant. On Container Apps the old writer's EmptyDir dies with its replica, and without exec nothing can prove it closed. Under the no-relaxation rules that transfer stays unfinished and blocks every later failover. Seeded tenants are blocked from their first activation.
+    - *Reconciled by 33(b) (2026-12-03):* the seeded bootstrap itself lands and serves, but it stays Pending, so a seeded tenant gets no further transfer.
   - Ruling: option A, safe, with the limitation documented. When a transfer loses the old replica's volume:
     - T lands, the route is published and the successor serves;
     - the suffix stays `Pending` with custody held;
@@ -3210,14 +3223,54 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - This is recorded as a NOT PASSED gate. Build only a sound option.
   - Not taken:
     - B, graceful self-closure, where a live old writer certifies its own shutdown: 100-160 hours, and crash failovers stay blocked.
+      - *Recorded by 33(c) (2026-12-03) as deferred boundary CR-HA-R3.* Not built in this delivery.
     - C, an operator-attested release after a crash: about 15-25 hours, but it relaxes a safety gate, so only the user can approve it.
+      - Unchanged by 33(a): nothing builds it, and an operator attestation is not a closure source in this delivery.
   - Pool `d298026c` (report `c539e5c4:reports/d298026c55cc4268a7c4fbc929b96512/eeaf9a135d634527bc5309c09171532e.md`) checked three ways to prove the old volume gone:
     - (i) cooperative self-closure by a live, fenced old writer: sound with conditions, but unavailable today, and it can't close a producer lost before its final evidence. It is recorded only as a possible conditional follow-up.
+      - *Now CR-HA-R3, per 33(c).*
     - (ii) ARM GET/LIST, logs and the Activity Log: unsound as destruction proof.
+      - *33(a) gives the full list of rejected sources.*
     - (iii) the fence plus a self-termination bound and clock skew: unsound, because the authority is an epoch/writer/ETag CAS, not a lease.
     - Its section 10 `SelfClosedRetained/v1` is a proposal only.
+      - *33(c) records section 10's text as boundary CR-HA-R3. It is deferred and not implemented.*
+  - **Full ruling (2026-12-03): inaccessible old-volume rounds on Azure Container Apps.** Evidence, pool `d298026c`:
+    - the synthesis report `c539e5c4:reports/d298026c55cc4268a7c4fbc929b96512/eeaf9a135d634527bc5309c09171532e.md`;
+    - the three prerequisite reports it cites: cooperative closure (`8f5f62a8:reports/d298026c55cc4268a7c4fbc929b96512/af7aef8716eb4556a06899a55761db6b.md`), clocks and timers (`b3fd1dc2:reports/d298026c55cc4268a7c4fbc929b96512/fa22120ccfa04d19ab60479599e0cd73.md`) and platform contracts (`9641adbc:reports/d298026c55cc4268a7c4fbc929b96512/46f7fd6315dd4084907884bd8f201232.md`);
+    - the D9 plan `879e3018` (`reports/879e3018794c41eb9f2a8ffb2c3e61ff/a4286333b3814225b4e7ca5bb793b044.md:68-94,133-146`, its sections 2 and 5; its candidate platform attestation is a design premise, not an available producer).
+  - (a) **No closure source in this delivery.** No current exec-free source can positively close an old attempt's volume round whose EmptyDir the successor cannot read. These never construct closure or PlatformDisposed:
+    - ARM revision or replica GET/LIST;
+    - the Activity Log;
+    - system-log messages;
+    - replica absence;
+    - desired readers = 0;
+    - a higher epoch;
+    - elapsed time, lease or termination bounds.
+    - Such rounds stay retained Unknown (24(f)). The suffix stays Pending with custody held (guard, slot, reservation), and the tenant's next transfer stays blocked.
+    - A silence timer may trigger only an irreversible local stop.
+    - 24(g) and 24(j) are unchanged: no product deletion, rename, truncation or reuse, and no refund of unknown work.
+  - (b) **Consequence, stated plainly here and in `docs/HA-ACA.md`.** In this delivery, on Container Apps:
+    - a landed transfer publishes the successor route and the successor serves;
+    - the suffix cannot complete while any old registered volume is inaccessible, and a completion requires at least one volume round;
+    - a claimed epoch refuses any restart (`writer_authority_claimed: explicit failover is required`), and the held slot blocks the next transfer.
+    - So a tenant gets at most one completed failover. A seeded bootstrap stays Pending, so seeded tenants get no further transfer.
+    - New gate, **NOT PASSED**: `aca-old-volume-closure`.
+    - The [ACA old-volume closure runbook](../../../HA-ACA.md#aca-old-volume-closure-limitation-decision-33) records this consequence, the source-backed transfer/restart refusal codes and the deferred CR-HA-R3 boundary.
+  - (c) **Deferred, not in this delivery: boundary CR-HA-R3, `SelfClosedRetained/v1`.** Graceful-only, retained-only cooperative closure by a live, fenced old writer, using the synthesis's recommended text (its section 10) and its 100-160 h estimate. It needs:
+    - a register-before-work membership;
+    - irreversible admission close;
+    - all work settled;
+    - capabilities closed;
+    - no-reopen;
+    - one create-new final evidence record.
+    - It would let planned transfers complete; crash completion stays unavailable.
+    - PlatformDisposed stays unavailable until a supported, exact-lifetime platform source exists.
+  - (d) **S8 impact.**
+    - The second-transfer rows (S8-05, S8-06A, S8-08, S8-11, S8-12) are BLOCKED / NOT EXECUTED while bootstrap custody is held. This amends 23(f), which ran them live after slice E (see the note there).
+    - S8-01's fault repetitions record exact identities and Pending; nothing is inferred as disposal.
   - Follow-ups: the ABSENT producer, CR-S3-8, and the CI child's capacity measurement campaign with S2's probe `vlite-server writer-image-probe --writer-image-root <dir>` (C2a).
   - Wall-clock estimate to HA delivery: 50-75 hours, plus 15-25 hours if decision 33's disposal evidence is built.
+    - *Reconciled by 33(a) and (c) (2026-12-03):* the 15-25 hours was option C's estimate, and option C stays not taken. No disposal evidence is built in this delivery, so that addition does not apply. CR-HA-R3's 100-160 h is deferred and is not part of the 50-75 hours.
   - Gates stay NOT PASSED.
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
@@ -3242,6 +3295,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Done: CR-S5-2 (this record).
   - With the S2 session: CR-S3-1, disposable startup wiring (build the fence with the disposable profile; open the latch only after this attempt's confirmed first new-E baseline; install the admin budget; map the server errors). CR-S3-7: C2 wires the B2 ↔ C attempt work port, and the 503 `writer_attempt_work_unavailable` flip lands in the same batch (see "B2 ↔ C port").
   - With the pool: CR-S3-8, the S3 admission-evidence producer (design `302a6ef0`; see decision 31(c) accepted).
+  - Deferred boundary items, not in this delivery: CR-HA-R1 (seeded-origin binding repair, decision 32(b)) and CR-HA-R3 (`SelfClosedRetained/v1`, decision 33(c)).
   - Reassigned by decision 17: CR-S5-1 (landed; production-creation acceptance item 2 above remains open), CR-S5-L1, CR-S5-L3 (the `Journal.fence` wording at `tenant_provisioning.rs:333`) and CR-S5-L5 (landed) belong to the S5 child; CR-S4-2 and CR-S4-5 go to the pool. CR-S4-1 (trusted opt-in dispatch) depends on the now-landed CR-S5-1 classifier; CR-S5-L4 (suffix releases only from step 7-10 receipts) waits for S2c. The S4 integration (the successor writer-only route CAS consuming S3's admission completion and the parent-held reader stage) follows S3 and S5.
 - **Runbook codes.**
   - `failover_managed_target` and `failover_profile_unavailable`: `docs/HA-ACA.md` (manual failover and the automatic tick) and the feature PRD helper item 7. In report, execute and the tick, classification from the authority record's writer-profile marker (CR-S5-1, `9677e133`) refuses a `disposable-v1` managed target with `failover_managed_target`, or a store read error with `failover_profile_unavailable`, before anything is changed; the tick returns `Held` with the code. No marker is legacy; a missing record keeps `failover_authority_missing` and an invalid one `failover_authority_invalid`.
@@ -3253,8 +3307,9 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - `writer_image_space_insufficient` (507; B2 and C2): its `docs/HA-ACA.md` row cites the decision 31(b) budget. The J term is not yet in that row; the CI child and S3 add it. See decision 31.
   - `writer_attempt_work_unavailable` (503): its `docs/HA-ACA.md` row exists. A port-less disposable runtime starts answering it only with CR-S3-7. See "B2 ↔ C port".
   - `writer_image_attempt_exists` (409; S2d G6): its `docs/HA-ACA.md` row exists. See the coordinator rulings of 2026-12-02, 16:00-17:20 PST.
+  - The [ACA old-volume closure runbook](../../../HA-ACA.md#aca-old-volume-closure-limitation-decision-33) records decision 33(b). On Container Apps a tenant gets at most one completed failover: the suffix stays Pending while any old registered volume is inaccessible, a claimed epoch refuses restart with `writer_authority_claimed` (explicit failover is required), the held slot refuses the next transfer with `lifecycle_reserved`, and seeded tenants get no further transfer. Gate `aca-old-volume-closure` is NOT PASSED; CR-HA-R3 stays deferred.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
-- **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
+- **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, the `aca-old-volume-closure` gate (decision 33(b)) is NOT PASSED, and actuator takeover still fails closed with `actuator_fence_unproven`.
 
 ### Clock and scale follow-up: exact outstanding prerequisites (2026-12-01 UTC)
 

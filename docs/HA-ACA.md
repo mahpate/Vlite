@@ -1376,6 +1376,49 @@ Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
 
+#### ACA old-volume closure limitation (Decision 33)
+
+**Gate `aca-old-volume-closure`: NOT PASSED.** Decision 33 limits this
+DD-009 delivery on Container Apps to **at most one completed failover per
+tenant**. A landed transfer publishes the successor route and the successor
+serves, but that handoff is not suffix completion. While any old registered
+volume is inaccessible, its round stays retained `Unknown` and the suffix
+stays `Pending`, with custody held (guard, slot and reservation). Completion
+requires at least one volume round; an empty roster cannot bypass it.
+This is the post-T delivery boundary, not a qualification of the T-only
+commands above.
+
+For a seeded tenant, the bootstrap transfer lands and the successor serves,
+but the bootstrap suffix stays `Pending`: **no further transfer after
+bootstrap** is available in this delivery. The operator sees:
+
+- The next `tenant-deployment transfer` refused with 409 `lifecycle_reserved`:
+  `another operation or migration holds the tenant`. The transfer reserves
+  through `src/server/tenant_provisioning/transfer.rs:293-298`; the held-slot
+  refusal is in `src/server/control_state.rs:1326-1335` (409 status at
+  lines 239-240).
+- A restart of the claimed epoch refused with
+  `writer_authority_claimed: explicit failover is required before another writer starts`
+  (`src/server/writer_authority/disposable.rs:125-129`). Restarting does not
+  release the held slot or make another transfer possible.
+
+No current exec-free source can close an old EmptyDir the successor cannot
+read. ARM revision/replica GET/LIST, Activity Log or system-log messages,
+replica absence, desired readers zero, a higher epoch and elapsed lease or
+termination bounds never prove closure or `PlatformDisposed`. Keep the
+custody and unknown work; do not clear records or delete retained data to
+unblock the tenant. A silence timer may only trigger an irreversible local
+stop, never custody release or a refund of unknown work.
+
+**CR-HA-R3 is deferred, not implemented in this delivery:**
+`SelfClosedRetained/v1` would provide graceful-only, retained-only
+cooperative closure by a live, fenced old writer. It would allow planned
+transfers to complete, not crash completion. `PlatformDisposed` remains
+unavailable without a supported exact-lifetime platform source. See
+Decision 33 in the
+[tenant-provisioning PRD](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md)
+for the evidence and required closure conditions; no safety gate is relaxed.
+
 ### Publish a seed to a managed target (DD-009 decision 23(c))
 
 **Not a command yet.** The logic of `vlite-server authority seed-publish` is in
