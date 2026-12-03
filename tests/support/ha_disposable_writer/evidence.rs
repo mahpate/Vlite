@@ -31,13 +31,14 @@ impl fmt::Debug for SecretSet {
     }
 }
 
-/// What a scan covered.
+/// What a scan covered: every regular file it read, by relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanReport {
     pub files: usize,
     pub directories: usize,
     pub bytes: u64,
     pub needles: usize,
+    pub paths: Vec<String>,
 }
 
 impl SecretSet {
@@ -164,20 +165,35 @@ impl SecretSet {
         Ok(())
     }
 
+    /// Refuses an entry whose name holds a secret. The diagnostic names only
+    /// its directory, never the entry: printing the name would print the
+    /// secret.
+    fn check_name(&self, root: &Path, path: &Path) -> HarnessResult<()> {
+        let Some(label) = path
+            .file_name()
+            .and_then(|name| self.first_in(name.as_bytes()))
+        else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .map(|parent| relative(root, parent))
+            .unwrap_or_default();
+        Err(evidence(format!(
+            "the secret scan found the {label} in the name of an entry of {}/; the name is \
+             withheld",
+            self.redact(&parent).0
+        )))
+    }
+
     fn scan_file(&self, root: &Path, path: &Path, report: &mut ScanReport) -> HarnessResult<()> {
+        self.check_name(root, path)?;
         let rel = relative(root, path);
         let undemonstrable = |why: String| {
             evidence(format!(
                 "the secret scan cannot be demonstrated for {rel}: {why}"
             ))
         };
-        if let Some(name) = path.file_name()
-            && let Some(label) = self.first_in(name.as_bytes())
-        {
-            return Err(evidence(format!(
-                "the secret scan found the {label} in the name of {rel}"
-            )));
-        }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -199,20 +215,27 @@ impl SecretSet {
         }
         report.files += 1;
         report.bytes += bytes;
+        report.paths.push(rel);
         Ok(())
     }
 
-    /// Scans every entry below `root`, file names included, never following
-    /// a symlink. Anything that is not a regular file or a directory fails
-    /// closed: the scan cannot be demonstrated for it.
-    pub fn scan_tree(&self, root: &Path) -> HarnessResult<ScanReport> {
-        self.self_check()?;
-        let mut report = ScanReport {
+    fn empty_report(&self) -> ScanReport {
+        ScanReport {
             files: 0,
             directories: 0,
             bytes: 0,
             needles: self.needles.len(),
-        };
+            paths: Vec::new(),
+        }
+    }
+
+    /// Scans every entry below `root`, file names included, never following
+    /// a symlink. Every entry's name is checked before anything else about
+    /// it is reported. Anything that is not a regular file or a directory
+    /// fails closed: the scan cannot be demonstrated for it.
+    pub fn scan_tree(&self, root: &Path) -> HarnessResult<ScanReport> {
+        self.self_check()?;
+        let mut report = self.empty_report();
         let mut pending = vec![root.to_path_buf()];
         while let Some(dir) = pending.pop() {
             let rel = relative(root, &dir);
@@ -242,6 +265,7 @@ impl SecretSet {
             }
             entries.sort();
             for path in entries {
+                self.check_name(root, &path)?;
                 let rel = relative(root, &path);
                 let kind = fs::symlink_metadata(&path)
                     .map_err(|error| {
@@ -251,14 +275,6 @@ impl SecretSet {
                     })?
                     .file_type();
                 if kind.is_dir() {
-                    if let Some(label) = path
-                        .file_name()
-                        .and_then(|name| self.first_in(name.as_bytes()))
-                    {
-                        return Err(evidence(format!(
-                            "the secret scan found the {label} in the name of {rel}"
-                        )));
-                    }
                     pending.push(path);
                 } else if kind.is_file() {
                     self.scan_file(root, &path, &mut report)?;
@@ -277,18 +293,14 @@ impl SecretSet {
                 root.display()
             )));
         }
+        report.paths.sort();
         Ok(report)
     }
 
     /// Scans the named regular files below `root`.
     pub fn scan_paths(&self, root: &Path, paths: &[PathBuf]) -> HarnessResult<ScanReport> {
         self.self_check()?;
-        let mut report = ScanReport {
-            files: 0,
-            directories: 0,
-            bytes: 0,
-            needles: self.needles.len(),
-        };
+        let mut report = self.empty_report();
         for path in paths {
             self.scan_file(root, path, &mut report)?;
         }

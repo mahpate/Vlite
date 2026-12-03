@@ -1,7 +1,8 @@
 //! The Azurite Blob container calls the harness needs, and nothing more:
 //! create, delete and an existence probe of exactly named containers,
 //! SharedKey-signed. There is deliberately no list operation: cleanup acts
-//! only on names the fixture's roster owns.
+//! only on names the fixture's roster owns. A call that produced no status
+//! says whether any byte of its request may have reached the emulator.
 
 use super::endpoint::{ACCOUNT, Emulator};
 use super::http;
@@ -15,12 +16,45 @@ const VERSION: &str = "2021-08-06";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE: usize = 64 * 1024;
 
+/// A container call that produced no status.
+#[derive(Debug)]
+pub struct CallFailure {
+    /// Whether any byte of the request may have reached the emulator. When
+    /// false the call cannot have had an effect.
+    pub sent: bool,
+    pub error: HarnessError,
+}
+
+impl fmt::Display for CallFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({})",
+            self.error.message(),
+            if self.sent {
+                "the request may have reached the emulator"
+            } else {
+                "nothing was sent"
+            }
+        )
+    }
+}
+
+impl From<CallFailure> for HarnessError {
+    fn from(failure: CallFailure) -> Self {
+        failure.error
+    }
+}
+
+/// A container call's status, or why there is none.
+pub type CallResult = Result<u16, CallFailure>;
+
 /// Container creation and deletion, by exact name.
 pub trait ContainerApi {
     /// The status of `PUT ?restype=container`: 201 when created.
-    fn create(&self, name: &str, deadline: Instant) -> HarnessResult<u16>;
+    fn create(&self, name: &str, deadline: Instant) -> CallResult;
     /// The status of `DELETE ?restype=container`: 202 when deleted.
-    fn delete(&self, name: &str, deadline: Instant) -> HarnessResult<u16>;
+    fn delete(&self, name: &str, deadline: Instant) -> CallResult;
 }
 
 /// A SharedKey client of the gate-approved emulator. Clones share one
@@ -74,12 +108,15 @@ impl BlobClient {
         }
     }
 
-    fn request(&self, verb: &str, name: &str, deadline: Instant) -> HarnessResult<u16> {
+    fn request(&self, verb: &str, name: &str, deadline: Instant) -> CallResult {
         if !dns_valid(name) {
-            return Err(HarnessError::new(
-                Kind::Containers,
-                format!("refusing a request for {name:?}: not a DNS-valid container name"),
-            ));
+            return Err(CallFailure {
+                sent: false,
+                error: HarnessError::new(
+                    Kind::Containers,
+                    format!("refusing a request for {name:?}: not a DNS-valid container name"),
+                ),
+            });
         }
         let path = format!("/{ACCOUNT}/{name}");
         self.journal
@@ -102,21 +139,22 @@ impl BlobClient {
         let deadline = deadline.min(Instant::now() + REQUEST_TIMEOUT);
         http::exchange(address, request.as_bytes(), deadline, MAX_RESPONSE)
             .map(|response| response.status)
-            .map_err(|failure| {
-                HarnessError::new(
+            .map_err(|failure| CallFailure {
+                sent: failure.sent,
+                error: HarnessError::new(
                     Kind::Containers,
                     format!("{verb} container {name}: {}", failure.error.message()),
-                )
+                ),
             })
     }
 }
 
 impl ContainerApi for BlobClient {
-    fn create(&self, name: &str, deadline: Instant) -> HarnessResult<u16> {
+    fn create(&self, name: &str, deadline: Instant) -> CallResult {
         self.request("PUT", name, deadline)
     }
 
-    fn delete(&self, name: &str, deadline: Instant) -> HarnessResult<u16> {
+    fn delete(&self, name: &str, deadline: Instant) -> CallResult {
         self.request("DELETE", name, deadline)
     }
 }

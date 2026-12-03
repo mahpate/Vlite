@@ -30,6 +30,11 @@ impl AttemptNonce {
     pub(crate) fn hex(&self) -> String {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
+
+    /// All zeroes, which is never a nonce.
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0 == [0; 16]
+    }
 }
 
 impl std::fmt::Debug for AttemptNonce {

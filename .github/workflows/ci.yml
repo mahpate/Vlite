@@ -650,7 +650,8 @@ jobs:
   # against Azurite 3.38.0 installed from npm under RUNNER_TEMP (Blob service only, 127.0.0.1:10000, the
   # development account, a fixed chaos seed). Each target runs in its own cargo invocation even after another
   # one fails, never retried; the step prints a per-target table and fails at the end, and failed runs upload
-  # sanitized emulator and test logs. Test executables run in a directory under RUNNER_TEMP because the
+  # a sanitized copy of the emulator and test logs, only once the sanitizer succeeded (otherwise nothing is
+  # uploaded and the job stays failed). Test executables run in a directory under RUNNER_TEMP because the
   # cloud-backup and gateway fixtures create directories in ".". The DD-009 S7 harness target
   # ha_disposable_writer_azurite and the S7 bootstrap target authority_bootstrap_azurite (`authority
   # prepare-transfer` exists only in fault-barrier builds) are the only ones built and run with
@@ -775,23 +776,34 @@ jobs:
           fi
           echo "All ${#rows[@]} HA Azurite targets passed."
       - name: Sanitize the Azurite and test logs
+        id: sanitize
         if: failure()
         run: |
+          set -euo pipefail
           logs="$RUNNER_TEMP/ha-azurite-logs"
+          staged="$RUNNER_TEMP/ha-azurite-artifact"
           [ -d "$logs" ] || exit 0
+          # Only a sanitized copy is uploaded, and only if every step here succeeded: a failed
+          # sanitizer fails this step, which withholds the upload and keeps the job failed.
+          rm -rf "$staged"
+          cp -R "$logs" "$staged"
+          # Regular files and directories only: no symlink, fifo or socket reaches the artifact.
+          find "$staged" -mindepth 1 ! -type f ! -type d -delete
           # S7 evidence never holds capability or key files; drop any outright, whatever their content.
-          find "$logs" -type f \( -name '*.capability' -o -name '*.key' \) -delete
+          find "$staged" -type f \( -name '*.capability' -o -name '*.key' \) -delete
           # Only development-account fixtures run here; still keep credentials of any shape out of the artifact.
-          find "$logs" -type f -exec sed -i -E \
+          find "$staged" -type f -exec sed -i -E \
             -e 's#(SharedKey(Lite)? [^:[:space:]]+:)[A-Za-z0-9+/=]+#\1<redacted>#g' \
             -e 's#(Bearer )[A-Za-z0-9._~+/=-]+#\1<redacted>#g' \
             -e 's#((AccountKey|sig)=)[^;&"[:space:]]+#\1<redacted>#g' \
             -e 's#vlk_[A-Za-z0-9_-]+#vlk_<redacted>#g' {} +
+          left="$(find "$staged" -mindepth 1 \( ! -type f ! -type d -o -name '*.capability' -o -name '*.key' \) -print)"
+          if [ -n "$left" ]; then echo "::error::the sanitizer left entries it must remove"; exit 1; fi
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() && steps.sanitize.outcome == 'success'
         with:
           name: ha-azurite-logs
-          path: ${{ runner.temp }}/ha-azurite-logs
+          path: ${{ runner.temp }}/ha-azurite-artifact
           if-no-files-found: ignore
 
   wasm:

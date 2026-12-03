@@ -13,8 +13,8 @@ Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 creates; only the suites call it until then.
 
-Schema s8-inputs version 4 follows decision 20, with decision 25's documents and tools and
-the harness's own tool build (D3 ruling 1):
+Schema s8-inputs version 5 follows decision 20, with decision 25's documents and tools, the
+harness's own tool build (D3 ruling 1) and slice F's retired configuration records:
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId; a manifest cannot list or widen them.
@@ -29,6 +29,10 @@ the harness's own tool build (D3 ruling 1):
   build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
   its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
   never takes its own baseline, and starts only from that one plus exactly the run ACR.
+- (a, decision 23, ruling A) w0 and w1 are both disposable-v1 writers on the one seeded tenant:
+  seed-publish creates the marked record and no legacy writer runs on one, so body admission
+  refuses a legacy w0. The driver keeps the writer not in use at 0 replicas (deactivate, then
+  activate, as for scale 0<->1), so exactly one writer contends for each claim after a transfer.
 - (h) The writer profile comes from the authority marker: identity carries the
   installationId/scopeId/lineage/writerProfile for `authority init --writer-profile`,
   and S5 maps profileMarker and managedTransfer. There is no profile file.
@@ -44,6 +48,12 @@ the harness's own tool build (D3 ruling 1):
   the configuration records projected as secrets, and tools.vliteServer is the vlite-server
   that runs gateway-keygen: the harness's build of candidateSha (Tool mode), pinned by its
   SHA-256, with the build receipt as tools.vliteServerBuild.
+- (D3 ruling 4, slice F) The hash-only configurations.writer, archiveAuthority and
+  trustGateway records are retired, and a manifest that still has one refuses: the bodies,
+  documents, identity and keygen supersede each, so nothing remains to bind. The writers'
+  command lines are bodies.w0/w1, and every file they read is a document, the archive policy
+  or the in-run key bundle; the archive authority is documents.archive-target plus identity;
+  the gateway trust is documents.gateway-config and backend-trust, with keys generated in-run.
 Records map path/sha256, relative to the external manifest directory. Source mappings
 are repository-relative Git paths, hashed from exact Git blobs. Input validation checks
 artifacts, not the truth of an approval or a test report.
@@ -468,17 +478,14 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     Assert-VLiteS8SecretProjection $Role $secretNames $volumes $container $label
     $arguments = @($container.args)
     switch ($Role) {
-        'w0' {
-            if (-not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $arguments -ccontains 'disposable-v1') {
-                throw "$label is the legacy seed writer (decision 20a): writer mode without the disposable-v1 profile"
-            }
-        }
-        'w1' {
+        # Ruling A: both writers are disposable-v1. Decision 23 retired the legacy seed writer of
+        # 20(a): seed-publish creates the marked record, and no legacy writer runs on one.
+        { $_ -ceq 'w0' -or $_ -ceq 'w1' } {
             $root = [array]::IndexOf($arguments, '--writer-image-root')
             if (-not (Test-VLiteS8ArgPair $arguments '--writer-profile' 'disposable-v1') -or
                 -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $root -lt 0 -or $root + 1 -ge $arguments.Count -or
                 $arguments[$root + 1] -cnotmatch '\A/data/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z') {
-                throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data"
+                throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data (ruling A: no legacy writer runs on a marked record)"
             }
         }
         'rd' {
@@ -539,8 +546,8 @@ function Test-VLiteS8Inputs {
     }
     try {
         Check-Exact $Inputs $script:VLiteS8InputFields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 4) {
-            throw 'unknown s8-inputs schema/version (version 4 required)'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 5) {
+            throw 'unknown s8-inputs schema/version (version 5 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -568,8 +575,18 @@ function Test-VLiteS8Inputs {
             throw ('configurations.reader is retired (decision 26): a disposable-v1 reader is strict enrollment v2, ' +
                 'generated in-run from a VerifiedEnrollment (K1/K2); a legacy config refuses reader_enrollment_required')
         }
-        Check-Exact $Inputs.configurations @('writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault',
-            'capacity', 'budget', 'localImageHelp') 'configurations'
+        # D3 ruling 4 (slice F): hash-only records that the bodies, documents and identity supersede.
+        $retired = [ordered]@{
+            writer = 'bodies.w0 and w1 carry the writers'' command lines, and the documents, configurations.budget and the in-run key bundle every file they read'
+            archiveAuthority = 'documents.archive-target and identity carry the authority store, prefix and lineage'
+            trustGateway = 'documents.gateway-config and backend-trust carry the trust, with its keys generated in-run'
+        }
+        if ($Inputs.configurations -is [Collections.IDictionary]) {
+            foreach ($name in @($Inputs.configurations.Keys)) {
+                if ($name -cin @($retired.Keys)) { throw "configurations.$name is retired (D3 ruling 4): $($retired[$name])" }
+            }
+        }
+        Check-Exact $Inputs.configurations @('lifecycleFault', 'capacity', 'budget', 'localImageHelp') 'configurations'
         foreach ($name in @($Inputs.configurations.Keys)) { Check-Record $Inputs.configurations[$name] "configurations.$name" }
         # G2: the S2 flags and their frozen help line, from the image's own help output.
         $help = Read-VLiteS8RecordText $InputRoot $Inputs.configurations.localImageHelp 'configurations.localImageHelp'

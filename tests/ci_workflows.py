@@ -530,12 +530,28 @@ class Policy(unittest.TestCase):
         self.assertEqual(run.count("cargo test"), 1)
         self.assertEqual(run.count("set +e"), 1)
         self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -gt 0 ]; then', run)
-        # Capability and key files never reach the artifact, whatever their content.
+        # Capability and key files never reach the artifact, whatever their content: the sanitizer edits a
+        # staged copy only, and fails closed.
         sanitize = steps["name: Sanitize the Azurite and test logs"]
-        delete = "find \"$logs\" -type f \\( -name '*.capability' -o -name '*.key' \\) -delete\n"
-        self.assertIn(delete, sanitize)
+        self.assertTrue(sanitize.startswith("name: Sanitize the Azurite and test logs\n        id: sanitize\n"
+                                            "        if: failure()\n"), sanitize[:200])
+        self.assertIn("          set -euo pipefail\n", sanitize)
+        copy = 'cp -R "$logs" "$staged"\n'
+        special = "find \"$staged\" -mindepth 1 ! -type f ! -type d -delete\n"
+        delete = "find \"$staged\" -type f \\( -name '*.capability' -o -name '*.key' \\) -delete\n"
+        verify = 'if [ -n "$left" ]; then echo "::error::the sanitizer left entries it must remove"; exit 1; fi'
+        for line in (copy, special, delete, verify):
+            self.assertIn(line, sanitize)
+        self.assertLess(sanitize.index(copy), sanitize.index(special))
+        self.assertLess(sanitize.index(special), sanitize.index(delete))
         self.assertLess(sanitize.index(delete), sanitize.index("sed -i -E"))
-        self.assertIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
+        self.assertLess(sanitize.index("sed -i -E"), sanitize.index(verify))
+        self.assertNotIn('find "$logs"', sanitize, "the raw logs are copied, never edited")
+        # A failed sanitizer withholds the upload, and only the sanitized copy is ever uploaded.
+        upload = steps["uses: actions/upload-artifact@v4"]
+        self.assertIn("        if: failure() && steps.sanitize.outcome == 'success'\n", upload)
+        self.assertIn("path: ${{ runner.temp }}/ha-azurite-artifact\n", upload)
+        self.assertNotIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
 
 
 class MutantsWorkflow(unittest.TestCase):
