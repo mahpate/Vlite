@@ -16,7 +16,7 @@
 //! serve the self-tests and the rows; the harness never fabricates
 //! authority JSON.
 
-use super::blob::{BlobClient, ContainerApi, ContainerPair};
+use super::blob::{BlobClient, BlobItem, BlobObject, BlobReader, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
@@ -714,6 +714,24 @@ impl Fixture {
 
     pub fn containers(&self) -> &ContainerPair {
         &self.pair
+    }
+
+    /// A read-only view of this fixture's two containers, its requests
+    /// journaled with the fixture's client and bounded by its deadline.
+    pub fn blobs(&self) -> BlobReader {
+        BlobReader::new(&self.blob, &self.pair, self.deadline)
+    }
+
+    /// Every blob under `prefix` in `container`, one of this fixture's two:
+    /// [`BlobReader::list`].
+    pub fn list_blobs(&self, container: &str, prefix: &str) -> HarnessResult<Vec<BlobItem>> {
+        self.blobs().list(container, prefix)
+    }
+
+    /// The exact bytes and ETag of `name` in `container`, one of this
+    /// fixture's two: [`BlobReader::get`].
+    pub fn get_blob(&self, container: &str, name: &str) -> HarnessResult<BlobObject> {
+        self.blobs().get(container, name)
     }
 
     /// `secrets/emulator.key`, removed before any packaging.

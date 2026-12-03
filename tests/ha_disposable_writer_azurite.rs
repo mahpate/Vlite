@@ -27,7 +27,8 @@
 mod ha_disposable_writer;
 
 use ha_disposable_writer::blob::{
-    self, BlobClient, CallFailure, CallResult, ContainerApi, ContainerPair,
+    self, BlobClient, BlobItem, BlobObject, BlobReader, CallFailure, CallResult, ContainerApi,
+    ContainerPair, ListPage, ListQuery,
 };
 use ha_disposable_writer::bootstrap::{self, AuthorityView, Phase, SeedReceipt, Transfer};
 use ha_disposable_writer::capability::{Capability, RunId};
@@ -44,7 +45,7 @@ use ha_disposable_writer::frames::{
     StdoutProtocol, Stream,
 };
 use ha_disposable_writer::ha_control;
-use ha_disposable_writer::http::{RequestCounter, RequestSpec};
+use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestCounter, RequestSpec};
 use ha_disposable_writer::image_root;
 use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
@@ -71,9 +72,12 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 61] = [
+const EXPECTED_TESTS: [&str; 67] = [
     "announced_attempt_parses_into_an_exact_site",
     "barrier_arming_checks_scope_and_order_before_sending",
+    "blob_listing_xml_parses_strictly_with_entities_and_markers",
+    "blob_reader_lists_and_gets_only_the_fixtures_own_containers",
+    "blob_reader_refuses_short_bodies_partial_lists_and_stuck_markers",
     "bootstrap_checks_refuse_any_single_field_mismatch",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
@@ -92,6 +96,8 @@ const EXPECTED_TESTS: [&str; 61] = [
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
     "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
+    "data_port_requests_encode_each_method_with_and_without_a_json_body",
+    "data_port_sends_every_method_with_a_json_body_or_none",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
     "endpoint_gate_reads_no_cloud_credentials",
@@ -106,6 +112,7 @@ const EXPECTED_TESTS: [&str; 61] = [
     "frame_reader_is_bounded_and_ring_reports_truncation",
     "go_gate_holds_startup_until_go_and_go_is_one_shot",
     "guard_is_installed_immediately_after_spawn",
+    "head_responses_end_at_their_headers_and_never_wait_for_a_body",
     "image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links",
     "listening_frames_parse_and_validate_a_loopback_port",
     "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
@@ -3392,6 +3399,543 @@ s7_test! {
         });
     }
 }
+
+// S3 requests 6 and 10: the data port sends any of six methods, with a JSON
+// body or none, and a HEAD response ends at its headers; a read-only Blob
+// view lists and reads exactly the fixture's own two containers.
+
+/// A writer's data port and the request ID each of its calls must carry.
+struct Sequenced {
+    port: DataPort,
+    pid: u32,
+    calls: u64,
+}
+
+impl Sequenced {
+    /// The next call, which must take `<pid>-<calls + 1>`.
+    fn call(&mut self, request: &RequestSpec) -> HarnessResult<HttpObservation> {
+        self.calls += 1;
+        let id = format!("{}-{}", self.pid, self.calls);
+        assert_eq!(self.port.next_request_id()?, id, "the next request ID");
+        let observed = self.port.call(request, soon(10))?;
+        assert_eq!(
+            (observed.counter, observed.request_id.as_str()),
+            (self.calls, id.as_str()),
+            "{observed:?}"
+        );
+        Ok(observed)
+    }
+
+    /// The same through a pending call.
+    fn pending(&mut self, request: &RequestSpec) -> HarnessResult<HttpObservation> {
+        self.calls += 1;
+        let observed = self.port.begin_call(request, soon(10))?.finish(soon(10))?;
+        assert_eq!(observed.counter, self.calls, "{observed:?}");
+        Ok(observed)
+    }
+}
+
+/// The `error.code` of a JSON error answer.
+fn error_code(observed: &HttpObservation) -> Option<String> {
+    observed.json().ok()?["error"]["code"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// A loopback fake server's answer to one connection, and whether it then
+/// holds the connection open until the test releases it.
+struct Canned {
+    answer: Vec<u8>,
+    hold: bool,
+}
+
+impl Canned {
+    fn closing(answer: impl Into<Vec<u8>>) -> Self {
+        Self {
+            answer: answer.into(),
+            hold: false,
+        }
+    }
+
+    fn held(answer: impl Into<Vec<u8>>) -> Self {
+        Self {
+            answer: answer.into(),
+            hold: true,
+        }
+    }
+}
+
+/// A loopback fake server that answers one connection per canned answer, in
+/// order, and returns the request heads it read. A held connection stays
+/// open until the test sends on the release channel, or 30 s pass.
+fn fake_server(
+    canned: Vec<Canned>,
+) -> (
+    SocketAddr,
+    mpsc::Sender<()>,
+    std::thread::JoinHandle<Vec<String>>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release, released) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut heads = Vec::new();
+        for Canned { answer, hold } in canned {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).unwrap() {
+                    0 => break,
+                    count => head.extend_from_slice(&chunk[..count]),
+                }
+            }
+            stream.write_all(&answer).unwrap();
+            if hold {
+                let _ = released.recv_timeout(Duration::from_secs(30));
+            }
+            heads.push(String::from_utf8(head).unwrap());
+        }
+        heads
+    });
+    (address, release, server)
+}
+
+/// A 200 that carries exactly `body`, with `headers`.
+fn ok_with(headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 200 OK\r\n{headers}content-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+/// One List Blobs page as Azurite writes it, for a fake service.
+fn listing_page(
+    container: &str,
+    prefix: &str,
+    marker: Option<&str>,
+    names: &[&str],
+    next: Option<&str>,
+) -> Vec<u8> {
+    let blobs: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                "<Blob><Name>{name}</Name><Properties><Etag>0x8D{}</Etag>\
+                 <Content-Length>{}</Content-Length></Properties></Blob>",
+                name.len(),
+                name.len()
+            )
+        })
+        .collect();
+    let marker = marker.map_or("<Marker/>".to_owned(), |marker| {
+        format!("<Marker>{marker}</Marker>")
+    });
+    let next = next.map_or("<NextMarker/>".to_owned(), |next| {
+        format!("<NextMarker>{next}</NextMarker>")
+    });
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><EnumerationResults \
+         ServiceEndpoint=\"http://127.0.0.1:10000/devstoreaccount1\" ContainerName=\"{container}\">\
+         <Prefix>{prefix}</Prefix>{marker}<MaxResults>1</MaxResults><Blobs>{blobs}</Blobs>{next}\
+         </EnumerationResults>"
+    );
+    ok_with("content-type: application/xml\r\n", xml.as_bytes())
+}
+
+/// A List Blobs page of two blobs, the second named with every entity.
+const LISTING: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+    r#"<EnumerationResults ServiceEndpoint="http://127.0.0.1:10000/devstoreaccount1" ContainerName="dd009-c-data">"#,
+    "<Prefix>s7/x/</Prefix><Marker>m0</Marker><MaxResults>2</MaxResults><Blobs>",
+    "<Blob><Name>s7/x/a.json</Name><Properties><Creation-Time>Thu, 03 Dec 2026 16:57:14 GMT</Creation-Time>",
+    "<Last-Modified>Thu, 03 Dec 2026 16:57:14 GMT</Last-Modified><Etag>0x1FD6BBA4857A220</Etag>",
+    "<Content-Length>18</Content-Length><Content-Type>application/octet-stream</Content-Type>",
+    "<BlobType>BlockBlob</BlobType><LeaseStatus>unlocked</LeaseStatus></Properties></Blob>",
+    "<Blob><Name>s7/x/b c&amp;d&lt;e&gt;&apos;f&quot;.json</Name><Properties><Etag>0x1FF662FF4BA2B90</Etag>",
+    "<Content-Length>0</Content-Length></Properties></Blob>",
+    "</Blobs><NextMarker>eyJ2IjoxfQ</NextMarker></EnumerationResults>",
+);
+
+s7_test! {
+    /// S3 request 6: every method, on any origin-form path, with a JSON body
+    /// (`Content-Type: application/json`) or none (`Content-Length: 0` and no type). The
+    /// convenience constructors are exactly those requests, and every method refuses the
+    /// same paths.
+    fn data_port_requests_encode_each_method_with_and_without_a_json_body() {
+        let at = address("127.0.0.1:43210");
+        let text = |request: &RequestSpec| String::from_utf8(request.encode(at).unwrap()).unwrap();
+        let body = json!({"k": [1, "x"]});
+        let methods = [(Method::Get, "GET"), (Method::Head, "HEAD"), (Method::Post, "POST"), (Method::Put, "PUT"), (Method::Delete, "DELETE"), (Method::Patch, "PATCH")];
+        assert_eq!(Method::ALL, methods.map(|(method, _)| method), "every method, once");
+        for (method, token) in methods {
+            assert_eq!(method.as_str(), token);
+            let empty = RequestSpec::new(method, "/v1/a/b?c=d");
+            assert_eq!(empty.method(), method);
+            assert_eq!(text(&empty), format!("{token} /v1/a/b?c=d HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+            let with_body = empty.json(&body);
+            assert_eq!(with_body.method(), method);
+            assert_eq!(
+                text(&with_body),
+                format!("{token} /v1/a/b?c=d HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nConnection: close\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{{\"k\":[1,\"x\"]}}")
+            );
+            for refused in ["", "v1/x", "/a b", "/a\tb", "/a\r\nX-Injected: 1", "/a\u{7f}"] {
+                let error = RequestSpec::new(method, refused).json(&body).encode(at).unwrap_err();
+                assert_eq!(error.kind(), Kind::DataPort, "{token} {refused:?}");
+                assert!(error.message().contains("invalid request path"), "{error}");
+            }
+        }
+        for (convenience, general) in [
+            (RequestSpec::get("/health"), RequestSpec::new(Method::Get, "/health")),
+            (RequestSpec::head("/health"), RequestSpec::new(Method::Head, "/health")),
+            (RequestSpec::delete("/v1/vectors/7"), RequestSpec::new(Method::Delete, "/v1/vectors/7")),
+            (RequestSpec::post_empty("/v1/admin/cloud-backup/run"), RequestSpec::new(Method::Post, "/v1/admin/cloud-backup/run")),
+            (RequestSpec::post_json("/v1/search", &body), RequestSpec::new(Method::Post, "/v1/search").json(&body)),
+            (RequestSpec::put_json("/v1/vectors/7", &body), RequestSpec::new(Method::Put, "/v1/vectors/7").json(&body)),
+        ] {
+            assert_eq!((convenience.method(), text(&convenience)), (general.method(), text(&general)));
+        }
+    }
+}
+
+s7_test! {
+    /// A HEAD response ends at its headers: its observation has an empty body at once, never
+    /// waiting for the body its Content-Length announces (the fake server holds the connection
+    /// open), and any byte after its headers is a protocol error, not a body. Its x-request-id
+    /// advances and is validated like any call's, pending or not, and a GET still reads the
+    /// body the same headers announce.
+    fn head_responses_end_at_their_headers_and_never_wait_for_a_body() {
+        let head = |id: &str, after: &str| format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 15\r\nx-request-id: {id}\r\n\r\n{after}");
+        let (address, release, server) = fake_server(vec![
+            Canned::held(head("4242-1", "")),
+            Canned::held(head("4242-2", "")),
+            Canned::closing(head("4242-3", r#"{"status":"ok"}"#)),
+            Canned::closing(head("4242-9", "")),
+            Canned::held(head("4343-1", r#"{"status":"ok"}"#)),
+        ]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let started = Instant::now();
+        let observed = port.call(&RequestSpec::head("/health"), soon(10)).unwrap();
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert!(elapsed < Duration::from_secs(3), "a HEAD never waits for its announced body: {elapsed:?}");
+        assert_eq!((observed.status, observed.header("content-length"), observed.body.as_slice()), (200, Some("15"), &b""[..]));
+        assert_eq!((observed.counter, observed.request_id.as_str()), (1, "4242-1"));
+        let started = Instant::now();
+        let observed = port.begin_call(&RequestSpec::head("/health"), soon(10)).unwrap().finish(soon(10)).unwrap();
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        assert!(elapsed < Duration::from_secs(3), "a pending HEAD never waits either: {elapsed:?}");
+        assert_eq!((observed.counter, observed.body.len()), (2, 0));
+        let get = port.call(&RequestSpec::get("/health"), soon(10)).unwrap();
+        assert_eq!((get.counter, get.body.as_slice()), (3, &br#"{"status":"ok"}"#[..]));
+        let skipped = port.call(&RequestSpec::head("/health"), soon(10)).unwrap_err();
+        assert_eq!(skipped.kind(), Kind::DataPort);
+        assert!(skipped.message().contains("4242-9") && skipped.message().contains("4242-4"), "{skipped}");
+        assert!(port.next_request_id().is_err(), "a mismatched HEAD refuses the port like any call");
+        let trailing = DataPort::new(address, 4343).unwrap();
+        let refused = trailing.call(&RequestSpec::head("/health"), soon(10)).unwrap_err();
+        release.send(()).unwrap();
+        assert_eq!(refused.kind(), Kind::DataPort);
+        assert!(refused.message().contains("15 bytes after the headers of a HEAD response"), "{refused}");
+        let heads = server.join().unwrap();
+        let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
+        assert_eq!(lines, ["HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1", "GET /health HTTP/1.1", "HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1"]);
+    }
+}
+
+s7_test! {
+    /// S3 request 6 on a plain local legacy writer: each of the six methods, with a JSON body
+    /// or none, gets the exact status and `error.code` its route defines (`src/server.rs`). A
+    /// HEAD answers its GET route's status and announced length with no body, pending too. A
+    /// route without the method answers 405: with the JSON code where the router installs its
+    /// fallback (`/health`), bare with `Allow` elsewhere (the archive trigger). Every call
+    /// takes the next request ID.
+    fn data_port_sends_every_method_with_a_json_body_or_none() {
+        run_case("data-port-methods", |fixture| {
+            let mut writer = fixture.spawn_writer("methods", legacy(fixture, "methods"))?;
+            let mut port = Sequenced { port: writer.wait_listening(soon(30))?, pid: writer.pid(), calls: 0 };
+            let health = port.call(&RequestSpec::get("/health"))?;
+            assert_eq!((health.status, health.body.as_slice()), (200, &br#"{"status":"ok"}"#[..]));
+            for head in [port.call(&RequestSpec::head("/health"))?, port.pending(&RequestSpec::head("/health"))?] {
+                assert_eq!((head.status, head.header("content-length"), head.body.len()), (200, Some("15"), 0), "{head:?}");
+            }
+            // PUT with a JSON body: 204, an ETag and no body.
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/7", &json!({"vector": [1.0, 2.0]})))?;
+            assert_eq!((put.status, put.body.len()), (204, 0), "{put:?}");
+            assert!(put.header("etag").is_some(), "{put:?}");
+            // POST with a JSON body: an exact search.
+            let search = port.call(&RequestSpec::post_json("/v1/search", &json!({"vector": [1.0, 2.0], "k": 1})))?;
+            assert_eq!(search.status, 200, "{search:?}");
+            let hits = search.json()?["hits"].as_array().cloned().unwrap_or_default();
+            assert_eq!(hits.iter().map(|hit| hit["id"].clone()).collect::<Vec<_>>(), [json!("7")], "{search:?}");
+            // PATCH with a JSON body, parsed and then refused: a format-4 file has no metadata updates.
+            let patch = RequestSpec::new(Method::Patch, "/v1/vectors/7/metadata").json(&json!({"metadata": {"color": {"type": "string", "value": "red"}}}));
+            let patched = port.call(&patch)?;
+            assert_eq!((patched.status, error_code(&patched).as_deref()), (409, Some("upgrade_required")), "{patched:?}");
+            // DELETE with no body; then GET's 404, and HEAD's with its announced length and no body.
+            let deleted = port.call(&RequestSpec::delete("/v1/vectors/7"))?;
+            assert_eq!((deleted.status, deleted.json()?), (200, json!({"deleted": true})), "{deleted:?}");
+            let missing = port.call(&RequestSpec::get("/v1/vectors/7"))?;
+            assert_eq!((missing.status, error_code(&missing).as_deref()), (404, Some("not_found")), "{missing:?}");
+            let length = missing.body.len().to_string();
+            let head = port.call(&RequestSpec::head("/v1/vectors/7"))?;
+            assert_eq!((head.status, head.header("content-length"), head.body.len()), (404, Some(length.as_str()), 0), "{head:?}");
+            // POST with no body: the archive trigger, which a writer without cloud backup refuses.
+            let run = port.call(&RequestSpec::post_empty("/v1/admin/cloud-backup/run"))?;
+            assert_eq!((run.status, error_code(&run).as_deref()), (409, Some("admin_directory_disabled")), "{run:?}");
+            // Wrong methods.
+            for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
+                let wrong = port.call(&RequestSpec::new(method, "/health"))?;
+                assert_eq!((wrong.status, error_code(&wrong).as_deref(), wrong.header("allow")), (405, Some("method_not_allowed"), Some("GET,HEAD")), "{wrong:?}");
+            }
+            for method in [Method::Get, Method::Head, Method::Put, Method::Delete, Method::Patch] {
+                let wrong = port.call(&RequestSpec::new(method, "/v1/admin/cloud-backup/run"))?;
+                assert_eq!((wrong.status, wrong.header("allow"), wrong.body.len()), (405, Some("POST"), 0), "{wrong:?}");
+            }
+            assert_eq!(port.port.next_request_id()?, format!("{}-{}", port.pid, port.calls + 1));
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// The List Blobs parser: the five XML entities unescaped in names, the ETag quoted as its
+    /// header carries it, the next page's marker (none when `NextMarker` is empty or missing),
+    /// an empty page, and a refusal, never a partial page, for a malformed or unexpected
+    /// document.
+    fn blob_listing_xml_parses_strictly_with_entities_and_markers() {
+        let query = ListQuery { container: "dd009-c-data", prefix: "s7/x/", marker: Some("m0"), max_results: Some(2) };
+        let parse = |xml: &str, query: &ListQuery| blob::parse_list_page(xml.as_bytes(), query);
+        let expected = ListPage {
+            blobs: vec![
+                BlobItem { name: "s7/x/a.json".into(), etag: "\"0x1FD6BBA4857A220\"".into(), length: 18 },
+                BlobItem { name: "s7/x/b c&d<e>'f\".json".into(), etag: "\"0x1FF662FF4BA2B90\"".into(), length: 0 },
+            ],
+            next_marker: Some("eyJ2IjoxfQ".into()),
+        };
+        assert_eq!(parse(LISTING, &query).unwrap(), expected);
+        for last in ["<NextMarker/>", "<NextMarker></NextMarker>", "<NextMarker />", ""] {
+            let page = parse(&LISTING.replace("<NextMarker>eyJ2IjoxfQ</NextMarker>", last), &query).unwrap();
+            assert_eq!(page, ListPage { next_marker: None, ..expected.clone() }, "{last:?}");
+        }
+        // An empty page, with a byte-order mark and whitespace between the elements.
+        let empty = "\u{feff}<?xml version=\"1.0\"?>\n<EnumerationResults ContainerName=\"dd009-c-data\">\n  <Prefix>s7/none/</Prefix>\n  <Marker/>\n  <MaxResults>5000</MaxResults>\n  <Blobs/>\n  <NextMarker/>\n</EnumerationResults>\n";
+        let none = ListQuery { prefix: "s7/none/", marker: None, max_results: None, ..query };
+        assert_eq!(parse(empty, &none).unwrap(), ListPage { blobs: vec![], next_marker: None });
+        let refused = |xml: &[u8], query: &ListQuery, why: &str| {
+            let error = blob::parse_list_page(xml, query).expect_err(why);
+            assert_eq!(error.kind(), Kind::Protocol, "{why}: {error}");
+            assert!(error.message().contains("malformed or unexpected"), "{why}: {error}");
+            error
+        };
+        for (why, from, to) in [
+            ("a truncated document", "</EnumerationResults>", ""),
+            ("a mismatched end tag", "</Blobs>", "</Blob>"),
+            ("another root", "EnumerationResults", "Enumeration"),
+            ("another container", "ContainerName=\"dd009-c-data\"", "ContainerName=\"dd009-c-coord\""),
+            ("no container", " ContainerName=\"dd009-c-data\"", ""),
+            ("an unknown attribute", "ContainerName=", "Version=\"1\" ContainerName="),
+            ("a repeated attribute", "ContainerName=", "ServiceEndpoint=\"x\" ContainerName="),
+            ("another prefix", "<Prefix>s7/x/</Prefix>", "<Prefix>s7/</Prefix>"),
+            ("another marker", "<Marker>m0</Marker>", "<Marker/>"),
+            ("another page size", "<MaxResults>2</MaxResults>", "<MaxResults>3</MaxResults>"),
+            ("a second blob list", "</Blobs>", "</Blobs><Blobs/>"),
+            ("a delimiter", "<Blobs>", "<Delimiter>/</Delimiter><Blobs>"),
+            ("a blob prefix", "<Blobs>", "<Blobs><BlobPrefix><Name>s7/x/d/</Name></BlobPrefix>"),
+            ("a snapshot", "<Name>s7/x/a.json</Name>", "<Name>s7/x/a.json</Name><Snapshot>2026-12-03T16:57:14Z</Snapshot>"),
+            ("an encoded name", "<Name>s7/x/a.json</Name>", "<Name Encoded=\"true\">s7/x/a.json</Name>"),
+            ("a second name", "<Name>s7/x/a.json</Name>", "<Name>s7/x/a.json</Name><Name>s7/x/c</Name>"),
+            ("no name", "<Name>s7/x/a.json</Name>", ""),
+            ("an empty name", "<Name>s7/x/a.json</Name>", "<Name></Name>"),
+            ("a name outside the prefix", "<Name>s7/x/a.json</Name>", "<Name>s7/y/a.json</Name>"),
+            ("no properties", "<Properties><Etag>0x1FF662FF4BA2B90</Etag><Content-Length>0</Content-Length></Properties>", ""),
+            ("no ETag", "<Etag>0x1FD6BBA4857A220</Etag>", ""),
+            ("an empty ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag/>"),
+            ("a quoted ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag>&quot;0x1FD6BBA4857A220&quot;</Etag>"),
+            ("a second ETag", "<Etag>0x1FD6BBA4857A220</Etag>", "<Etag>0x1FD6BBA4857A220</Etag><Etag>0x1</Etag>"),
+            ("no length", "<Content-Length>18</Content-Length>", ""),
+            ("a negative length", "<Content-Length>18</Content-Length>", "<Content-Length>-18</Content-Length>"),
+            ("a padded length", "<Content-Length>18</Content-Length>", "<Content-Length>018</Content-Length>"),
+            ("a fractional length", "<Content-Length>18</Content-Length>", "<Content-Length>1.8</Content-Length>"),
+            ("a second length", "<Content-Length>18</Content-Length>", "<Content-Length>18</Content-Length><Content-Length>18</Content-Length>"),
+            ("a nested property", "<BlobType>BlockBlob</BlobType>", "<BlobType><Block/></BlobType>"),
+            ("an unknown entity", "&amp;d", "&nbsp;d"),
+            ("a character reference", "&amp;d", "&#38;d"),
+            ("a bare ampersand", "&amp;d", "&d"),
+            ("a comment", "<Blobs>", "<Blobs><!-- x -->"),
+            ("a CDATA section", "<Prefix>s7/x/</Prefix>", "<Prefix><![CDATA[s7/x/]]></Prefix>"),
+            ("a doctype", "<EnumerationResults ", "<!DOCTYPE x><EnumerationResults "),
+            ("a processing instruction", "<Blobs>", "<Blobs><?x y?>"),
+            ("mixed content", "<Blobs>", "<Blobs>text"),
+            ("text in a blob", "<Blob><Name>s7/x/a.json", "<Blob>text<Name>s7/x/a.json"),
+            ("content after the root", "</EnumerationResults>", "</EnumerationResults><x/>"),
+        ] {
+            let count = if from == "EnumerationResults" { 2 } else { 1 };
+            assert_eq!(LISTING.matches(from).count(), count, "{why}: {from}");
+            refused(LISTING.replace(from, to).as_bytes(), &query, why);
+        }
+        let nested = format!("<LeaseStatus>{}{}</LeaseStatus>", "<a>".repeat(20), "</a>".repeat(20));
+        let deep = refused(LISTING.replace("<LeaseStatus>unlocked</LeaseStatus>", &nested).as_bytes(), &query, "a deep nest");
+        assert!(deep.message().contains("deeper than 16"), "{deep}");
+        let mut invalid = LISTING.as_bytes().to_vec();
+        invalid[LISTING.find("a.json").unwrap()] = 0xff;
+        refused(&invalid, &query, "not UTF-8");
+        let start = LISTING.find("<Blobs>").unwrap();
+        let end = LISTING.find("<NextMarker>").unwrap();
+        refused(format!("{}{}", &LISTING[..start], &LISTING[end..]).as_bytes(), &query, "no blob list");
+        let one = ListQuery { max_results: Some(1), ..query };
+        refused(LISTING.replace("<MaxResults>2</MaxResults>", "<MaxResults>1</MaxResults>").as_bytes(), &one, "more blobs than the page size");
+        refused(LISTING.replace("<Marker>m0</Marker>", "<Marker>m1</Marker>").as_bytes(), &query, "another marker echo");
+    }
+}
+
+s7_test! {
+    /// The read-only view against a loopback fake service. A get sends the name percent-encoded
+    /// with `/` kept, SharedKey-signed, and needs a 200 whose body is exactly its
+    /// Content-Length, within the cap, with one strong ETag. A listing follows NextMarker and
+    /// fails whole, never partially, on a failed page, a repeated name or a marker that does not
+    /// advance. A container other than the pair's two is refused before anything is sent. The
+    /// canonicalized resource lowercases and sorts its parameters, one per line.
+    fn blob_reader_refuses_short_bodies_partial_lists_and_stuck_markers() {
+        assert_eq!(
+            blob::canonicalized_resource("/devstoreaccount1/c", &[("restype", "container"), ("comp", "list"), ("Prefix", "s7/x y/"), ("maxresults", "1"), ("marker", "m=1&n")]),
+            "/devstoreaccount1/devstoreaccount1/c\ncomp:list\nmarker:m=1&n\nmaxresults:1\nprefix:s7/x y/\nrestype:container"
+        );
+        assert_eq!(blob::canonicalized_resource("/devstoreaccount1/c/s7/a%20b", &[]), "/devstoreaccount1/devstoreaccount1/c/s7/a%20b");
+        assert_eq!(blob::percent_encode("s7/x/b c&d<e>'f\"+%=?#~.-_\u{e9}", true), "s7/x/b%20c%26d%3Ce%3E%27f%22%2B%25%3D%3F%23~.-_%C3%A9");
+        assert_eq!(blob::percent_encode("s7/x/", false), "s7%2Fx%2F");
+        let pair = ContainerPair::fresh().unwrap();
+        let data = pair.data().to_owned();
+        let page = |marker: Option<&str>, names: &[&str], next: Option<&str>| listing_page(&data, "s7/x/", marker, names, next);
+        let etag = "etag: \"0x8D1\"\r\n";
+        let (address, _release, server) = fake_server(vec![
+            Canned::closing(ok_with(etag, b"hello")),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ncontent-length: 10\r\n\r\nhello".to_vec()),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ncontent-length: 3\r\n\r\nhello".to_vec()),
+            Canned::closing(b"HTTP/1.1 200 OK\r\netag: \"0x8D1\"\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec()),
+            Canned::closing(ok_with("", b"hello")),
+            Canned::closing(ok_with("etag: W/\"0x8D1\"\r\n", b"hello")),
+            Canned::closing(ok_with("etag: \"0x8D1\"\r\netag: \"0x8D2\"\r\n", b"hello")),
+            Canned::closing(b"HTTP/1.1 404 The specified blob does not exist.\r\nx-ms-error-code: BlobNotFound\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Canned::closing(ok_with(etag, b"hello")),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/b"], None)),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n".to_vec()),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/b"], Some("m1"))),
+            Canned::closing(page(None, &["s7/x/a"], Some("m1"))),
+            Canned::closing(page(Some("m1"), &["s7/x/a"], None)),
+        ]);
+        let emulator = gate_with(Some(&format!("http://{address}/devstoreaccount1")), None).0.unwrap();
+        let client = BlobClient::new(&emulator);
+        let reader = BlobReader::new(&client, &pair, soon(60));
+        let name = "s7/x/b c&d.json";
+        assert_eq!(reader.get(&data, name).unwrap(), BlobObject { bytes: b"hello".to_vec(), etag: "\"0x8D1\"".into() });
+        for (why, needle) in [
+            ("a short body", "5 bytes, not its Content-Length 10"),
+            ("a long body", "5 bytes, not its Content-Length 3"),
+            ("a chunked body", "exactly one Content-Length"),
+            ("no ETag", "one strong ETag"),
+            ("a weak ETag", "one strong ETag"),
+            ("two ETags", "one strong ETag"),
+            ("a 404", "answered 404 (BlobNotFound), not 200"),
+        ] {
+            let error = reader.get(&data, name).expect_err(why);
+            assert_eq!(error.kind(), Kind::Containers, "{why}: {error}");
+            assert!(error.message().contains(needle), "{why}: {error}");
+        }
+        let capped = reader.clone().with_max_blob(4).get(&data, name).unwrap_err();
+        assert!(capped.message().contains("exceeds the 4-byte cap"), "{capped}");
+        let paged = reader.clone().with_page_size(NonZeroU32::MIN);
+        let names = |items: Vec<BlobItem>| items.into_iter().map(|item| item.name).collect::<Vec<_>>();
+        assert_eq!(names(paged.list(&data, "s7/x/").unwrap()), ["s7/x/a", "s7/x/b"]);
+        for (why, needle) in [("a failed page", "answered 503, not 200"), ("a stuck marker", "did not advance"), ("a repeated name", "repeats s7/x/a")] {
+            let error = paged.list(&data, "s7/x/").expect_err(why);
+            assert!(error.message().contains(needle), "{why}: {error}");
+        }
+        let journal = client.journal();
+        for foreign in [format!("{data}x"), "dd009-other-coord".into(), pair.id().to_owned(), String::new()] {
+            assert_eq!(reader.list(&foreign, "s7/x/").unwrap_err().kind(), Kind::Fixture, "{foreign:?}");
+            assert_eq!(reader.get(&foreign, name).unwrap_err().kind(), Kind::Fixture, "{foreign:?}");
+        }
+        assert_eq!(client.journal(), journal, "a refused call journals nothing");
+        let heads = server.join().unwrap();
+        let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
+        let get = format!("GET /devstoreaccount1/{data}/s7/x/b%20c%26d.json HTTP/1.1");
+        let first = format!("GET /devstoreaccount1/{data}?restype=container&comp=list&prefix=s7%2Fx%2F&maxresults=1 HTTP/1.1");
+        let next = format!("GET /devstoreaccount1/{data}?restype=container&comp=list&prefix=s7%2Fx%2F&maxresults=1&marker=m1 HTTP/1.1");
+        assert_eq!(lines[..9], vec![get.as_str(); 9][..]);
+        assert_eq!(lines[9..], [&first, &next, &first, &next, &first, &next, &first, &next].map(String::as_str));
+        assert_eq!(journal.len(), heads.len(), "every request is journaled: {journal:?}");
+        for head in &heads {
+            assert!(head.contains("\r\nx-ms-version: 2021-08-06\r\n") && head.contains("\r\nAuthorization: SharedKey devstoreaccount1:"), "{head}");
+        }
+    }
+}
+
+s7_test! {
+    /// S3 request 10 on a bootstrapped fixture. Both containers, listed under the authority's
+    /// prefix whole and one blob per page, give the same complete list, one GET per page. Every
+    /// listed blob reads back with the listed length and ETag, and the authority record's ETag
+    /// is the one `show` printed; a get over its cap fails, never truncating. A prefix with no
+    /// blobs lists empty. A foreign container is refused with nothing journaled, and the view
+    /// only ever sends GET.
+    fn blob_reader_lists_and_gets_only_the_fixtures_own_containers() {
+        run_case("blob-reader", |fixture| {
+            let files = fixture.authority_files("reader")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let pair = fixture.containers().clone();
+            let prefix = "s7/reader/";
+            let start = fixture.blob().journal().len();
+            let mut listings = Vec::new();
+            for container in pair.names() {
+                let whole = fixture.list_blobs(container, prefix)?;
+                assert!(!whole.is_empty() && whole.iter().all(|item| item.name.starts_with(prefix)), "{container}: {whole:?}");
+                let before = fixture.blob().journal().len();
+                let paged = fixture.blobs().with_page_size(NonZeroU32::MIN).list(container, prefix)?;
+                assert_eq!(paged, whole, "{container}: one blob per page lists the same");
+                let pages = fixture.blob().journal()[before..].to_vec();
+                assert_eq!(pages.len(), whole.len(), "{container}: one page per blob: {pages:?}");
+                assert!(pages.iter().all(|line| line.contains("comp=list") && line.contains("maxresults=1")), "{pages:?}");
+                assert!(!pages[0].contains("marker=") && pages[1..].iter().all(|line| line.contains("&marker=")), "{pages:?}");
+                listings.push(whole);
+            }
+            let record = format!("{prefix}authority.json");
+            let listed = listings[1].iter().find(|item| item.name == record).expect("the authority record in the coordination container").clone();
+            assert_eq!(Some(&listed.etag), boot.recovering.etag.as_ref(), "the record's ETag is the one show printed");
+            for (container, listing) in pair.names().into_iter().zip(&listings) {
+                for item in listing {
+                    let object = fixture.get_blob(container, &item.name)?;
+                    assert_eq!((object.bytes.len() as u64, &object.etag), (item.length, &item.etag), "{container}/{}", item.name);
+                }
+            }
+            let length = usize::try_from(listed.length).unwrap();
+            let capped = fixture.blobs().with_max_blob(length - 1).get(pair.coord(), &record).unwrap_err();
+            assert_eq!(capped.kind(), Kind::Containers, "{capped}");
+            assert!(capped.message().contains(&format!("exceeds the {}-byte cap", length - 1)), "{capped}");
+            assert_eq!(fixture.blobs().with_max_blob(length).get(pair.coord(), &record)?.bytes.len(), length);
+            for container in pair.names() {
+                assert_eq!(fixture.list_blobs(container, "s7/reader/none/")?, [], "{container}");
+            }
+            let sent = fixture.blob().journal()[start..].to_vec();
+            assert!(sent.iter().all(|line| line.starts_with("GET /devstoreaccount1/dd009-")), "read-only: {sent:?}");
+            let journal = fixture.blob().journal();
+            for foreign in [format!("{}x", pair.data()), format!("dd009-{}-decoy", pair.id()), "devstoreaccount1".into(), String::new()] {
+                for refused in [fixture.list_blobs(&foreign, prefix).unwrap_err(), fixture.get_blob(&foreign, &record).unwrap_err()] {
+                    assert_eq!(refused.kind(), Kind::Fixture, "{foreign:?}: {refused}");
+                    assert!(refused.message().contains("only its own two containers"), "{refused}");
+                }
+            }
+            assert_eq!(fixture.blob().journal(), journal, "a refused call journals nothing");
+            Ok(())
+        });
+    }
+}
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -3509,6 +4053,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 61);
+        assert_eq!(EXPECTED_TESTS.len(), 67);
     }
 }
