@@ -398,6 +398,44 @@ impl<'a> Run<'a> {
         )
     }
 
+    /// E5 driver review F1: K3 can durably supersede the plan this identity
+    /// recorded and the run stop before E1 records the successor. A replay
+    /// adopts K3's resumed checkpoint only as exactly that one step: K3
+    /// validated and chained it from the checkpoint this identity recorded
+    /// last, under this binding (the recorded receipt names both), this
+    /// owner appended it, and `resume` re-proved every hold. Anything else,
+    /// including any evidence recorded after the old plan, keeps `record`'s
+    /// refusal.
+    fn held_prepared(
+        &mut self,
+        binding: &closure::Binding,
+        held: &closure::ParentHeld,
+        owner: &closure::Owner,
+    ) -> Result<(), PortError> {
+        if self.owned.cancellation_requested() {
+            return Ok(());
+        }
+        let last = self
+            .log
+            .events
+            .iter()
+            .rev()
+            .map(|payload| &payload.event)
+            .find(|event| event.identity() == &self.identity);
+        let adopt = held.superseded().is_some_and(|step| {
+            step.owner() == owner
+                && matches!(last, Some(contract::SuffixEvent::ReaderPlanPrepared { receipt, .. })
+                    if *receipt == checkpoint(binding, step.predecessor()))
+        });
+        if adopt {
+            return self.append(contract::SuffixEvent::ReaderPlanPrepared {
+                identity: self.identity.clone(),
+                receipt: checkpoint(binding, held.checkpoint()),
+            });
+        }
+        self.prepared(binding, held.checkpoint())
+    }
+
     fn route_plan(
         &self,
         landed: &TransferLanded,
@@ -548,7 +586,7 @@ impl<'a> Run<'a> {
         let readers = loop {
             match state {
                 closure::Resumed::Prepared(held) => {
-                    self.prepared(&binding, held.checkpoint())?;
+                    self.held_prepared(&binding, &held, &owner)?;
                     let plan_digest = held
                         .plan_digest()
                         .map_err(|_| changed("reader plan encoding"))?;

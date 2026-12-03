@@ -130,6 +130,7 @@ fn duplicate(held: &ParentHeld) -> ParentHeld {
         receipt: held.receipt.clone(),
         owner: held.owner.clone(),
         checkpoint: held.checkpoint.clone(),
+        superseded: held.superseded.clone(),
     }
 }
 
@@ -237,6 +238,44 @@ fn finish_and_restart_use_the_newest_prepared_and_plan() {
             assert_eq!(restarted.plan_digest(), plan_digest);
         }
     }
+}
+
+/// E5 driver review F1: each Prepared checkpoint names the one step that
+/// installed it (none for the first), the same in the run and on resume:
+/// its immediate predecessor and the owner whose entry appended it, never
+/// the owner that later loads it.
+#[test]
+fn superseded_names_the_one_step_behind_each_prepared_in_run_and_on_resume() {
+    let (env, verified, fake) = tests::fixture();
+    let port = Port::new(fake);
+    let binding = port.inner.plan.borrow().binding.clone();
+    let owner = port.inner.owner.borrow().clone();
+    let resumed = |owner: &Owner| {
+        let Resumed::Prepared(held) =
+            resume(&port, &port, &env.sets, &verified, &binding, owner).unwrap()
+        else {
+            panic!("not Prepared")
+        };
+        held
+    };
+    let mut held = port.start(&env.sets, &verified);
+    assert_eq!(held.superseded(), None);
+    assert_eq!(resumed(&owner).superseded(), None);
+    for _ in 0..2 {
+        let predecessor = held.checkpoint().to_owned();
+        port.advance();
+        held = held.supersede(&port, &port, &env.sets, &verified).unwrap();
+        let step = held.superseded().unwrap();
+        assert_eq!(step.predecessor(), predecessor);
+        assert_eq!(step.owner(), &owner);
+        assert_eq!(resumed(&owner).superseded(), Some(step));
+    }
+    let taker = Owner {
+        owner_digest: "b".repeat(64),
+        fence: owner.fence + 1,
+    };
+    *port.inner.owner.borrow_mut() = taker.clone();
+    assert_eq!(resumed(&taker).superseded(), held.superseded());
 }
 
 fn assert_refusal(
