@@ -396,6 +396,41 @@ impl Lab {
             .set_raw(CONTROL, &serde_json::to_vec(&state).unwrap());
     }
 
+    /// Rewrites the operation's journal raw: new bytes, a new version.
+    fn edit_journal(&self, edit: impl FnOnce(&mut Value)) {
+        let name = self.ops.name(self.op(), "journal.json");
+        let mut journal: Value = serde_json::from_slice(&self.memory.raw(&name).unwrap()).unwrap();
+        edit(&mut journal);
+        self.memory
+            .set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+    }
+
+    /// Rewrites the suffix's last committed event raw (E1 appends only its
+    /// owner's own events), indexed again under its new digest; its new
+    /// payload.
+    fn rewrite_last_event(&self, edit: impl FnOnce(&mut Value)) -> contract::EventPayload {
+        let event = |digest: &str| {
+            self.ops
+                .name(self.op(), &format!("suffix-events/{digest}.json"))
+        };
+        let mut bytes = Vec::new();
+        self.edit_journal(|journal| {
+            let last = journal["suffix"]["events"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            let old = event(last["digest"].as_str().unwrap());
+            let mut payload: Value = serde_json::from_slice(&self.memory.raw(&old).unwrap()).unwrap();
+            edit(&mut payload);
+            bytes = serde_json::to_vec(&payload).unwrap();
+            let digest = sha256_hex(&bytes);
+            self.memory.set_raw(&event(&digest), &bytes);
+            last["digest"] = json!(digest);
+        });
+        contract::EventPayload::decode(&bytes).unwrap()
+    }
+
     /// A manifest the seal would write for `owned`'s `completion` over
     /// `receipt`, edited by `forge`, written where its digest addresses it
     /// and named by a committed `SealPrepared`.
@@ -678,7 +713,8 @@ fn dd009_e6_an_interrupted_end_finishes_with_the_terminal_its_seal_froze() {
 /// route receipt its slot holds, with nothing but `SealPrepared` after it.
 /// Otherwise it refuses before writing anything: no manifest, no
 /// `SealPrepared`, no close, no terminal, and the slot and the guard as
-/// they were.
+/// they were. A next owner that resolved its own completion after an
+/// earlier owner's seals with its own.
 #[test]
 fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
     let refused = |lab: &Lab,
@@ -768,6 +804,48 @@ fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
         "a stale owner",
     );
 
+    // The next owner resolves its own completion after the earlier owner's:
+    // it seals with its own, the last one committed.
+    let lab = Lab::new();
+    let (_, receipt, _) = lab.completed(true);
+    let next = lab.claim("suffix-b");
+    let own = lab.resolve(&next, &lab.completion(&next, &receipt));
+    lab.end(&next, &own, NOW).unwrap();
+    assert!(matches!(lab.slot(), Slot::Released { .. }));
+
+    // The same attempt, claimed again after another owner: the completion
+    // it resolved at its earlier fence is not this owner's.
+    let lab = Lab::new();
+    let (_, _, completion) = lab.completed(true);
+    lab.claim("suffix-b");
+    let again = lab.claim("suffix-a");
+    refused(
+        &lab,
+        &again,
+        &completion,
+        mismatch,
+        "the same attempt at a later fence",
+    );
+
+    // A completion committed under this owner's fence by another attempt,
+    // written raw (E1 appends only the owner's own).
+    let lab = Lab::new();
+    let (owned, _, _) = lab.completed(true);
+    let forged = lab.rewrite_last_event(|payload| {
+        payload["event"]["identity"]["attempt"] = json!("suffix-x");
+        payload["event"]["completion"]["identity"]["attempt"] = json!("suffix-x");
+    });
+    let contract::SuffixEvent::CompletionResolved { completion, .. } = forged.event else {
+        panic!("CompletionResolved")
+    };
+    refused(
+        &lab,
+        &owned,
+        &resolved(&completion),
+        mismatch,
+        "another attempt at this owner's fence",
+    );
+
     // No route published yet.
     let lab = Lab::new();
     let owned = lab.claim("suffix-a");
@@ -794,7 +872,7 @@ fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
     // control state requires). A receipt that does not describe the
     // published route, or one beside a cancellation flag, is never parsed
     // (`valid_slot`).
-    let rows: [StateEdit; 2] = [
+    let rows: [StateEdit; 3] = [
         ("the slot at another L", |state| {
             let generation = state["lifecycle"][0]["generation"].as_u64().unwrap();
             state["lifecycle"][0]["generation"] = json!(generation + 1);
@@ -803,6 +881,11 @@ fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
             let slot = &mut state["lifecycle"][0]["slot"];
             slot["request_digest"] = json!("0".repeat(64));
             slot["receipt"]["request_digest"] = json!("0".repeat(64));
+        }),
+        ("the slot for another operation, with the same request", |state| {
+            let slot = &mut state["lifecycle"][0]["slot"];
+            slot["operation_id"] = json!(NEXT);
+            slot["receipt"]["operation_id"] = json!(NEXT);
         }),
     ];
     for (name, edit) in rows {
@@ -824,22 +907,59 @@ fn dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route() {
 }
 
 /// DD-009 slice E6 (ruling D8): once the suffix closed, the terminal and the
-/// release read their history again, each time. A manifest that does not
-/// bind the closed completion and the route receipt it names, or whose
-/// terminal digest is not its terminal's, refuses `operation_state_invalid`
-/// with no terminal written; a stored terminal other than the frozen bytes
-/// refuses `operation_terminal_conflict`. The slot's release reads the slot
-/// again: at another lifecycle generation, or reserved for another request,
-/// it refuses `actuator_not_owner`. In every case the slot stays held.
+/// release read their history again, each time.
+/// - A manifest that differs in any field it binds (the operation, the
+///   suffix, the completion and its digest, the route receipt), or whose
+///   terminal digest is not its terminal's, refuses `operation_state_invalid`
+///   with no terminal written.
+/// - An open suffix is never sealed, even with a completion digest.
+/// - A stored terminal other than the frozen bytes refuses
+///   `operation_terminal_conflict`.
+/// - The slot's release reads the slot again. At another lifecycle
+///   generation, reserved for another request or another operation, or
+///   already released with another terminal, it refuses
+///   `actuator_not_owner`.
+///
+/// Nothing is written in any of these cases.
 #[test]
 fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
-    let forgeries: [ManifestEdit; 2] = [
+    let forgeries: [ManifestEdit; 11] = [
         ("another route receipt", |manifest| {
             manifest.route_receipt.generation += 1;
             *manifest = manifest.at(NOW).unwrap();
         }),
         ("another terminal digest", |manifest| {
             manifest.terminal_digest = "0".repeat(64)
+        }),
+        ("another schema", |manifest| {
+            manifest.schema = "vlite.tenant-deployment.transfer-completion.v2".into()
+        }),
+        ("another operation", |manifest| {
+            manifest.operation_id = NEXT.into();
+            *manifest = manifest.at(NOW).unwrap();
+        }),
+        ("another tenant", |manifest| {
+            manifest.tenant_id = "f".repeat(32);
+            *manifest = manifest.at(NOW).unwrap();
+        }),
+        ("another request", |manifest| {
+            manifest.request_digest = "0".repeat(64);
+            *manifest = manifest.at(NOW).unwrap();
+        }),
+        ("another lifecycle generation", |manifest| {
+            manifest.lifecycle_generation += 1
+        }),
+        ("another phase two", |manifest| {
+            manifest.phase_two_id = "f".repeat(32)
+        }),
+        ("another transfer receipt", |manifest| {
+            manifest.transfer_receipt = "0".repeat(64)
+        }),
+        ("another completion digest", |manifest| {
+            manifest.completion_digest = "0".repeat(64)
+        }),
+        ("another completion", |manifest| {
+            manifest.completion.admission.digest = "0".repeat(64)
         }),
     ];
     for (name, forge) in forgeries {
@@ -855,6 +975,21 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
         );
         assert_eq!(lab.stores(), before, "{name}: nothing written");
     }
+
+    // After a seal whose close failed, the open suffix's journal is given
+    // the completion's digest raw (E1 sets it only in the close that closes
+    // the suffix): nothing seals the open suffix.
+    let lab = Lab::new();
+    let (owned, _, completion) = lab.completed(true);
+    lab.memory
+        .fault(Op::Put, "journal.json", Fault::Refuse, 1, 1);
+    lab.end(&owned, &completion, NOW).unwrap_err();
+    lab.edit_journal(|journal| {
+        journal["suffix"]["completion_digest"] = json!(completion.digest())
+    });
+    let before = lab.stores();
+    assert_eq!(lab.finish(NOW).unwrap_err().code, "operation_not_terminal");
+    assert_eq!(lab.stores(), before, "an open suffix: nothing written");
 
     let lab = Lab::new();
     let (owned, _, completion) = lab.completed(true);
@@ -892,7 +1027,7 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
     lab.end(&owned, &completion, NOW).unwrap_err();
     assert_eq!(lab.guard().0, State::Released);
     let held = lab.memory.raw(CONTROL).unwrap();
-    let rows: [RefusedEdit; 2] = [
+    let rows: [RefusedEdit; 3] = [
         (
             "the slot at another L",
             |state| {
@@ -910,6 +1045,15 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
             },
             "actuator_not_owner",
         ),
+        (
+            "the slot for another operation, with the same request",
+            |state| {
+                let slot = &mut state["lifecycle"][0]["slot"];
+                slot["operation_id"] = json!(NEXT);
+                slot["receipt"]["operation_id"] = json!(NEXT);
+            },
+            "actuator_not_owner",
+        ),
     ];
     for (name, edit, code) in rows {
         lab.memory.set_raw(CONTROL, &held);
@@ -919,9 +1063,49 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
         assert_eq!(lab.stores(), before, "{name}: nothing written");
         assert!(matches!(lab.slot(), Slot::Reserved { .. }), "{name}");
     }
+    // A slot this operation already released, but with another terminal,
+    // is not this release done.
+    lab.memory.set_raw(CONTROL, &held);
+    lab.edit_control(|state| {
+        let operation = state["lifecycle"][0]["slot"]["operation_id"].clone();
+        state["lifecycle"][0]["slot"] = json!({
+            "state": "released",
+            "operation_id": operation,
+            "terminal_digest": "0".repeat(64),
+        });
+    });
+    let before = lab.stores();
+    assert_eq!(lab.finish(NOW).unwrap_err().code, "actuator_not_owner");
+    assert_eq!(
+        lab.stores(),
+        before,
+        "released with another terminal: nothing written"
+    );
     lab.memory.set_raw(CONTROL, &held);
     lab.finish(NOW).unwrap();
     assert!(matches!(lab.slot(), Slot::Released { .. }));
+}
+
+/// DD-009 slice E6: only a closed suffix that holds its completion's digest
+/// counts as closed (`suffix_closed`), so `work` finishes no other journal.
+/// Not one without a suffix, not an open suffix, and not a closed one
+/// without its completion (written raw: E1 closes the suffix with it).
+#[test]
+fn dd009_e6_only_a_closed_suffix_with_its_completion_counts_as_closed() {
+    let lab = Lab::new();
+    assert!(!lab.ops.suffix_closed(lab.op()).unwrap(), "no suffix");
+    let _ = lab.completed(true);
+    assert!(!lab.ops.suffix_closed(lab.op()).unwrap(), "an open suffix");
+    lab.edit_journal(|journal| journal["closed"] = json!(true));
+    assert!(
+        !lab.ops.suffix_closed(lab.op()).unwrap(),
+        "closed without its completion"
+    );
+
+    let lab = Lab::new();
+    let (owned, _, completion) = lab.completed(true);
+    lab.end(&owned, &completion, NOW).unwrap();
+    assert!(lab.ops.suffix_closed(lab.op()).unwrap());
 }
 
 /// DD-009 slice E6, E0 review A1 and ruling D5: a cancellation requested
