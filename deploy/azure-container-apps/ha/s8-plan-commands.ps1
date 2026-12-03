@@ -4,9 +4,11 @@ DD-009 S8 exact command lists (coordinator decision 21 slice E3).
 
 -Mode Plan prints every command a phase runs, in order, before any Azure call:
 - each ARM request the transport sends (s8-arm-transport.ps1). An Inventory reads six lists, each
-  through its nextLink pages, then three original projections. GetExact is one GET. CreateExact
-  is one PUT, then GETs until the resource is present and settled. DeleteExact is one DELETE, then
-  GETs until it is absent;
+  through its nextLink pages, then seven original projections. GetExact is one GET. CreateExact
+  is one PUT, then validated operation-status GETs when a 201/202 has an operation header (an
+  Azure-AsyncOperation status, or a Location's 202 until 200/204), then GETs until the resource is
+  present and settled. DeleteExact is one DELETE, then the same operation-status GETs, then GETs
+  until it is absent. Postflight also lists all scopes for each principal retained in ledger history;
 - each local command with its exact arguments: the ARM token request, the image build's git and
   az acr commands, and gateway-keygen.
 Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, a
@@ -56,6 +58,17 @@ function Get-VLiteS8GetCommand([string]$Phase, [string]$Step, [string]$Id, [stri
     return (New-VLiteS8ArmCommand $Phase $Step 'GET' (Get-VLiteS8ArmExactPath $Id) $Purpose)
 }
 
+function Get-VLiteS8OperationCommand([string]$Phase, [string]$Step) {
+    $command = New-VLiteS8ArmCommand $Phase $Step 'GET' "/subscriptions/$script:VLiteS8Subscription/<validated-operation-path-and-query>" 'until-operation-terminal'
+    $command.when = '201/202 operation header: Azure-AsyncOperation by status until Succeeded, Failed or Canceled, else Location by 202 until 200/204; validate the ARM HTTPS URL and journal it with its kind before bounded polls; refuse a failure'
+    return $command
+}
+
+function Get-VLiteS8PrincipalCommandPath {
+    return (Get-VLiteS8PrincipalAssignmentsPath '00000000-0000-0000-0000-000000000000').Replace(
+        '00000000-0000-0000-0000-000000000000', '<principal-guid-from-ledger>')
+}
+
 function Get-VLiteS8CreateCommands([string]$Phase, $Plan, $Entry) {
     # Invoke-VLiteS8Create: the exact-absence GET, the PUT, the reads until it settles, the readback.
     # The body is named by its operation and the hash the ledger records for it.
@@ -70,8 +83,10 @@ function Get-VLiteS8CreateCommands([string]$Phase, $Plan, $Entry) {
         $body = [ordered]@{ operationId = $operation; sha256 = (Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $Plan $Entry $null)) }
     }
     $path = Get-VLiteS8ArmExactPath $Entry.id
-    return ,@((New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'absence'),
-        (New-VLiteS8ArmCommand $Phase $operation 'PUT' $path 'create' $body),
+    $put = New-VLiteS8ArmCommand $Phase $operation 'PUT' $path 'create' $body
+    $put.headers = @{ 'If-None-Match' = '*' }
+    return ,@((New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'absence'), $put,
+        (Get-VLiteS8OperationCommand $Phase $operation),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'until-present'),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'readback'))
 }
@@ -106,8 +121,10 @@ function Get-VLiteS8CleanupCommands($Plan, $Entries) {
             $commands += Get-VLiteS8GetCommand 'cleanup' $operation $dependent.id 'dependent-absence'
         }
         $path = Get-VLiteS8ArmExactPath $entry.id
-        $commands += @((New-VLiteS8ArmCommand 'cleanup' $operation 'GET' $path 'readback'),
-            (New-VLiteS8ArmCommand 'cleanup' $operation 'DELETE' $path 'delete'),
+        $delete = New-VLiteS8ArmCommand 'cleanup' $operation 'DELETE' $path 'delete'
+        $delete.headers = @{ 'If-Match' = '<last-ownership-readback-etag-if-returned>' }
+        $commands += @((New-VLiteS8ArmCommand 'cleanup' $operation 'GET' $path 'readback'), $delete,
+            (Get-VLiteS8OperationCommand 'cleanup' $operation),
             (New-VLiteS8ArmCommand 'cleanup' $operation 'GET' $path 'until-absent'),
             (New-VLiteS8ArmCommand 'cleanup' $operation 'GET' $path 'absence'))
     }
@@ -119,6 +136,11 @@ function Get-VLiteS8PostflightCommands($Plan, $Entries) {
     $commands = @(Get-VLiteS8TokenCommand 'postflight')
     $commands += @(foreach ($entry in $Entries) { Get-VLiteS8GetCommand 'postflight' (Get-VLiteS8OperationId $entry) $entry.id 'absence' })
     $commands += @(foreach ($entry in @($Plan.resources) + @($Plan.grants)) { Get-VLiteS8GetCommand 'postflight' 'planned' $entry.id 'absence' })
+    $commands += @(foreach ($entry in $Entries | Where-Object { $_.type -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities' }) {
+        $command = New-VLiteS8ArmCommand 'postflight' 'run-principal' 'GET' (Get-VLiteS8PrincipalCommandPath) 'principal-assignments'
+        $command.principalFrom = $entry.id
+        $command
+    })
     $commands += Get-VLiteS8InventoryCommands 'postflight' 'inventory'
     return ,$commands
 }
@@ -208,6 +230,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
         $label = "$($command.method) $($command.path)$($command.file) $(@($command.arguments) -join ' ')".Trim()
         switch -CaseSensitive ($command.method) {
             'GET' {
+                if ($command.path -ceq "/subscriptions/$script:VLiteS8Subscription/<validated-operation-path-and-query>" -and
+                    $command.purpose -ceq 'until-operation-terminal' -and $command.when -is [string] -and -not $command.Contains('body')) { continue }
+                if ($command.path -ceq (Get-VLiteS8PrincipalCommandPath) -and $command.purpose -ceq 'principal-assignments' -and
+                    $command.principalFrom -cin @($Plan.resources | Where-Object { $_.type -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities' } | ForEach-Object { $_.id }) -and
+                    -not $command.Contains('body')) { continue }
                 if ($command.path -isnot [string] -or $command.Contains('body') -or
                     (-not $owned.ContainsKey($command.path) -and -not $reads.Contains($command.path))) {
                     throw "the command list reads beyond the S8 group and the run's resources: $label"
