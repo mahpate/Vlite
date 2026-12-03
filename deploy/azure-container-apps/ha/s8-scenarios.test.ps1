@@ -188,7 +188,11 @@ try {
     }
     # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
     # then checks the profile, the claim and the base. The gates before the read are w0's own
-    # configuration, which body admission checks.
+    # configuration: the policy, budget and memory-binding gates, which body admission checks, and,
+    # since C2d part 1 (decision 24(d)), the capacity flag and file, its platform check and its ledger
+    # open. Readiness section 8's generator writes that file from phase 2's probe of this binary on
+    # the writers' volume spec, so on a fresh EmptyDir the platform matches and the ledger initializes:
+    # w0's first refusal is still the read's once that wiring lands, and no live row runs before it.
     $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
     Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
         'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'return Err(image::base_missing());')) 'prepare_image no longer reads the authority, then checks the profile, the claim and the base: re-derive S8-03''s refusals'
@@ -196,8 +200,14 @@ try {
     $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
-        'let root = image::validate_root(root)?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
+        'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
+    # C2d part 1: the three closures ending in })?; are, in order, the platform check, the capacity
+    # ledger open and the authority read, so both capacity gates come before the read.
+    Assert (Test-SourceOrder $prepare @('None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'let root = image::validate_root(root)?;', 'capacity.check_platform(&root)', 'let volume = Volume::open(&root, &capacity)',
+        'let observed = self.store.read()')) 'prepare_image no longer checks the capacity file, its platform and its ledger before the authority read: re-derive S8-03''s refusals'
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/authority.rs' 'impl From<AuthorityError> for ApiError {') @('AuthorityError::Missing => (',
         '"writer_authority_missing",', 'AuthorityError::Exists => (')) 'A missing authority record is no longer writer_authority_missing'
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/writer_authority.rs' 'fn describe(') @('let error = ApiError::from(error);',
