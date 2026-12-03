@@ -100,3 +100,145 @@ mutex were then removed; the restored source is tested again above.
 
 No commit or push is made: the peer collection instructions supersede the
 brief's commit request.
+
+## C1'' review fixes (DD-009 C1 fix2)
+
+This section records this revision; the results above are historical C1
+evidence, not new runs. Only the capacity module, its tests and this document
+change. Schema strings and external method signatures are unchanged; the
+unreleased ledger format gains a required lowercase 64-hex `file_sha256`.
+
+The ledger is bound to the exact capacity input that admitted its outstanding
+charges. A different input cannot sample or admit against live charges.
+Once drained, sampling is allowed and the next successful admission rebinds
+in the same durable revision-incrementing write. A stale revision takes
+precedence over the binding refusal in `reserve_atomic`, so an older sample
+cannot cross a rebind (R1(d)); a current-revision request against a live
+foreign binding refuses `Invalid("capacity file mismatch")`. Release and
+outstanding lookup deliberately do not enforce the capacity-file binding.
+
+Metadata reads use `take(limit + 1)` and parse the bounded buffer, never a raw
+file reader. `MAX_LEDGER_BYTES` is 1 MiB: it bounds memory, parsing and durable
+rewrite work while allowing thousands of concurrent outstanding records.
+`MAX_VOLUME_BYTES` is 4 KiB: ample space for the fixed identity record,
+including the test-only canonical path, with a small allocation ceiling.
+Both limits include all whitespace; exactly the limit is accepted.
+Oversized serialized ledger writes refuse `Capacity` before creating even a
+temporary file. A full release removes its record in the same durable write;
+partial byte-only or inode-only remainders stay charged. Removed IDs refuse
+`Missing` on lookup and nonempty release. An empty release refuses
+`Invalid("empty release")` without changing the revision.
+
+### Operational requirements and open items
+
+- **F3 / strict identity:** `(st_dev, st_ino, f_fsid)` is strict, including across
+  remounts and reboots. If it changes, every volume operation fails closed with
+  `Invalid("volume identity")`. Recovery is an operator action: replace the
+  volume, not edit identity metadata or reset the ledger. On ACA the writer
+  image root is the replica's EmptyDir; creating a new replica replaces it.
+  C2's runbook (S2 owner) must record this operator path.
+- **F10 / generator requirement, decision 24(d):** capacity-file overhead H
+  must cover the ledger plus one temporary copy, at most
+  `2 * MAX_LEDGER_BYTES = 2 MiB`, in addition to its other required allowances.
+  This is a requirement on the capacity-file generator, not an automatic
+  adjustment of the supplied budget.
+- **F11 / open C2 (S2) item:** a crashed attempt's outstanding remainder and
+  leftover `ledger.json.*.tmp` files stay charged by design. Temporary files
+  remain in U and are never deleted here. C2 decides their reclamation policy;
+  neither process exit nor record compaction authorizes file reclamation.
+
+### Red-first evidence
+
+The discoverable regression suite was run before implementing the fixes:
+
+```text
+cargo test --locked --features server --lib -- server::writer_authority::image::capacity
+test result: FAILED. 22 passed; 7 failed
+```
+
+The failing test names (all in `capacity::tests`) were:
+
+```text
+capacity_file_binding_refuses_live_charges_and_rebinds_only_when_drained
+empty_release_changes_nothing
+full_release_compacts_but_partial_release_keeps_the_charge
+ledger_and_volume_reads_are_bounded_at_the_exact_limit
+ledger_sum_overflow_is_invalid_not_capacity
+oversized_ledger_write_is_refused_before_any_file_is_written
+walk_cap_accepts_exactly_the_cap_including_root
+```
+
+The walk signature/production constant were first extracted without changing
+the old hardcoded walk behavior; the small-cap test then failed behaviorally.
+The R2 process test, R4 random-ID test and R5 valid-document size/u64 tests
+already passed against the existing correct behaviors; their corresponding
+mutations, rather than an artificial baseline failure, are the negative
+controls. An earlier run exposed accidentally nested tests; those were made
+top-level before the 22/7 red run above. The first green attempt exposed an
+undersized synthetic ledger fixture (5,000 records fit); it now uses 6,000
+valid records and proves the serialized size exceeds the limit before checking
+the refusal.
+
+### Windows validation (this revision)
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --locked --features server --lib --tests -- -D warnings` | Passed |
+| `cargo clippy --locked --features "server ha-fault-barriers" --lib --tests -- -D warnings` | Passed |
+| `cargo test --locked --features server --lib -- server::writer_authority::image::capacity` | Passed: 30 tests, including both two-process budgets |
+| `cargo test --locked --features "server ha-fault-barriers" --lib -- server::writer_authority::image::capacity` | Passed: 30 tests, including both two-process budgets |
+| `cargo test --locked --features server --lib -- server::image_quarantine` | Passed: 36 tests |
+
+Linux-only code **was not compiled or run** on this Windows pool machine:
+there is no Linux C cross toolchain. The coordinator must compile and run
+Linux capacity tests, including `native_walk_errors_are_never_counted_as_zero`,
+`replaced_lock_file_refuses_after_locking`, reincarnation, native filesystem
+and platform checks. LM6 (native `walk` errors replaced by zero usage) is
+Linux-only and **not run here**; the three-entry root with injected cap 2 must
+kill it in `native_walk_errors_are_never_counted_as_zero`. Default builds do
+not include the cap injection table or seam.
+
+### Findings, rulings and mutation results
+
+| Finding | Ruling | Change | Test / evidence | Mutant result |
+| --- | --- | --- | --- | --- |
+| F1 | R1 | Validate/persist capacity-file digest; refuse foreign live charges; durable drained rebind | `capacity_file_binding_refuses_live_charges_and_rebinds_only_when_drained`; `drained_ledger_rebind_invalidates_an_older_sample` | M7 killed |
+| F2 | R2 | Children retry `Changed` once; require exactly Ok/Capacity, then a two-Ok control; retain `assert!(!bypassed)` | `two_real_processes_cannot_oversubscribe_and_exit_stays_charged` | M3 killed by this process test: two successes instead of one |
+| F3 | R8 | Strict identity; operator replaces volume/ACA replica; C2 runbook responsibility | Operational requirement above; existing identity tests | Documentation only |
+| F4 | R3 | Bounded ledger/volume reads, pre-write size refusal, compact fully released charges | `ledger_and_volume_reads_are_bounded_at_the_exact_limit`; `oversized_ledger_write_is_refused_before_any_file_is_written`; `full_release_compacts_but_partial_release_keeps_the_charge` | M8 and M9 killed |
+| F5 | R4 | Retain random ID generation; prove path reuse creates a new ID | `a_new_volume_at_the_same_path_has_a_new_random_id`; Linux additionally checks old handle refusal | M2 killed on Windows |
+| F6 | R5 | Valid capacity JSON padded to exactly 16 KiB and +1; u64 overflow in an otherwise valid document | `load_bounds_and_hashes_the_exact_regular_file`; `parser_rejects_unknown_duplicate_and_oversized_documents` | M1 killed |
+| F7 | R5 | Parameterized walk cap, pinned production 100,000, test/barrier native-path cap injection | `walk_cap_accepts_exactly_the_cap_including_root`; Linux `native_walk_errors_are_never_counted_as_zero` | M4 killed; LM6 not run, coordinator replays on Linux |
+| F8 | R6 | Recheck root identity after acquiring lock, including opening/initialization | Identity/reincarnation tests; Linux post-lock identity code not compiled here | No additional requested Windows mutant |
+| F9 | R6 | Compare locked fd's device/inode with lock pathname after locking | Linux `replaced_lock_file_refuses_after_locking` (not run here) | Linux validation deferred |
+| F10 | R8 | H covers ledger plus one temporary copy (2 MiB maximum); generator obligation under 24(d) | Operational requirement above | Documentation only |
+| F11 | R8 | Crashed remainders and leftover tmp files remain charged; reclamation belongs to C2/S2 | Open item above; existing native retained-temp test | Documentation only |
+| F12-F15 | R7 | Linux no-follow/nonblocking capacity open; read-only metadata reads; invalid ledger sum overflow; reject empty release; unsigned statfs magic; canonical injection keys | `ledger_sum_overflow_is_invalid_not_capacity`; `empty_release_changes_nothing`; `injections_use_canonical_roots_and_latest_values`; parser/platform tests | Windows suite passes; Linux-only branches not compiled here |
+
+Each Windows mutant was applied **alone** to an external source copy, compiled
+and tested with the full 30-test `server` capacity suite, then restored before
+the next mutant. There were no runtime mutation selectors. Each run exited
+101 with an observed failed behavioral assertion (not a compilation failure).
+The checkout's source was never mutated.
+
+| Mutant | Exact change | Observed killing test |
+| --- | --- | --- |
+| M1 | Disable parse size check and make load's read unbounded | `load_bounds_and_hashes_the_exact_regular_file` |
+| M2 | Volume ID = first 32 hex characters of SHA-256(root path) | `a_new_volume_at_the_same_path_has_a_new_random_id` |
+| M3 | `admit` always returns Ok | `two_real_processes_cannot_oversubscribe_and_exit_stays_charged` (2 successes, expected 1); four existing admission tests also failed |
+| M4 | Production walk cap = 100,001 | `walk_cap_accepts_exactly_the_cap_including_root` |
+| M7 | Remove binding checks from sample and reservation | `capacity_file_binding_refuses_live_charges_and_rebinds_only_when_drained` |
+| M8 | Remove fully released record compaction | `full_release_compacts_but_partial_release_keeps_the_charge` |
+| M9 | Remove bounded metadata read and size refusal | `ledger_and_volume_reads_are_bounded_at_the_exact_limit` |
+
+The shared external Cargo target initially reused the last mutant binary when
+switching source roots. That extra attempted restored run failed the M9 test;
+it was not counted as a checkout regression. Package artifacts were then
+explicitly cleared with `cargo clean --package vlite` before rebuilding the
+unmodified checkout. That clean rebuild passed: **30 passed, 0 failed**.
+SHA-256 comparison also confirmed the external source copy was restored
+byte-for-byte to the checkout's capacity module. No commit, push or branch
+change is made; peer collection
+supersedes the brief's commit/message instructions. This document supplies
+the red/green, checks and mutation evidence instead.
