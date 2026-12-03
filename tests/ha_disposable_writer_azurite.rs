@@ -43,10 +43,11 @@ use ha_disposable_writer::http::{RequestCounter, RequestSpec};
 use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
 };
+use ha_disposable_writer::refusals::{self, ROW_REFUSALS, WRITER_IMAGE_BASE_MISSING};
 use ha_disposable_writer::watchdog::Watchdog;
-use ha_disposable_writer::{HarnessError, HarnessResult, Kind};
+use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -55,13 +56,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use vlite::server::WriterAuthority;
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 49] = [
+const EXPECTED_TESTS: [&str; 50] = [
     "announced_attempt_parses_into_an_exact_site",
     "barrier_arming_checks_scope_and_order_before_sending",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
@@ -97,6 +98,7 @@ const EXPECTED_TESTS: [&str; 49] = [
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
+    "row_refusals_match_the_servers_refusal_lines",
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
     "setup_failures_and_panics_retain_evidence_through_the_fixture_guard",
@@ -114,15 +116,6 @@ const EXPECTED_TESTS: [&str; 49] = [
 ];
 
 const CI_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
-
-macro_rules! s7_test {
-    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
-        $(#[$meta])*
-        #[test]
-        #[ignore = "DD-009 S7 harness: Linux, loopback Azurite 3.38.0 in VLITE_AZURITE_BLOB_ENDPOINT; run with --ignored --test-threads=1"]
-        fn $name() $body
-    };
-}
 
 fn soon(seconds: u64) -> Instant {
     Instant::now() + Duration::from_secs(seconds)
@@ -2334,13 +2327,12 @@ s7_test! {
                 // The child can refuse and exit before go's own reply is written.
                 Err(error) => error,
             };
-            assert_eq!(refused.kind(), Kind::Refused, "{refused}");
-            assert_eq!((refused.code(), refused.status()), (Some("writer_image_base_missing"), Some(409)), "{refused}");
+            assert_eq!(refusals::reported(&refused), WRITER_IMAGE_BASE_MISSING.expected(), "{refused}");
             assert_eq!(refused.pid(), Some(writer.pid()));
             let status = writer.exit_status()?.expect("the refusing child was reaped");
             assert_eq!(status.code(), Some(1), "{status:?}");
             let line = writer.refusal().expect("its refusal line");
-            assert!(line.error.starts_with("writer_image_base_missing: "), "{line:?}");
+            assert!(line.error.starts_with(&format!("{}: ", WRITER_IMAGE_BASE_MISSING.code)), "{line:?}");
             // It refused after go and before any attempt: nothing announced, served or allocated.
             let events = writer.journal_events();
             assert!(events.iter().any(|event| event.event == "go_gate" && event.detail == json!({"ok": true})));
@@ -2500,6 +2492,27 @@ s7_test! {
 }
 
 s7_test! {
+    /// Every startup refusal the rows assert is one the server types: the
+    /// line the binary prints for it (`WriterAuthority::refusal_line`)
+    /// carries exactly that code and status, and the strict parser reads it
+    /// back unchanged.
+    fn row_refusals_match_the_servers_refusal_lines() {
+        let mut codes = HashSet::new();
+        for refusal in ROW_REFUSALS {
+            assert!(codes.insert(refusal.code), "{refusal:?} is listed twice");
+            let error = format!("{}: a startup refusal a row asserts", refusal.code);
+            let line = WriterAuthority::refusal_line(&error);
+            assert_eq!(line, json!({"code": refusal.code, "error": error, "status": refusal.status}), "{refusal:?}");
+            let parsed = frames::parse_refusal_line(&line.to_string()).unwrap().expect("a refusal line");
+            assert_eq!(
+                (parsed.code.as_deref(), parsed.status, parsed.error.as_str()),
+                (Some(refusal.code), Some(refusal.status), error.as_str())
+            );
+        }
+    }
+}
+
+s7_test! {
     fn stderr_capture_validates_journal_frames_and_keeps_one_refusal() {
         let run = RunId::new("s7-capture-1").unwrap();
         let journal = |event: &str, run: &str, pid: u32| {
@@ -2627,27 +2640,11 @@ s7_test! {
 
 s7_test! {
     fn registered_tests_match_the_static_expectation() {
-        let list = |ignored: bool| -> Vec<String> {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(["--list", "--format", "terse"]);
-            if ignored {
-                command.arg("--ignored");
-            }
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let mut names: Vec<String> = String::from_utf8(output.stdout)
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_suffix(": test").map(str::to_owned))
-                .collect();
-            names.sort();
-            names
-        };
         let mut expected = EXPECTED_TESTS.to_vec();
         expected.sort_unstable();
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
-        assert_eq!(list(false), EXPECTED_TESTS, "every registered test is expected");
-        assert_eq!(list(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 49);
+        assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
+        assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
+        assert_eq!(EXPECTED_TESTS.len(), 50);
     }
 }
