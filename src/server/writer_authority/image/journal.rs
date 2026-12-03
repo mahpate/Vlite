@@ -567,7 +567,24 @@ fn read_bounded(path: &Path, limit: u64) -> Evidence<Vec<u8>> {
 }
 
 fn bounded(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max
+    !s.is_empty() && s.len() <= max && inert(s)
+}
+
+/// Coordinator ruling 31(c)-C2b: every string the journal persists is
+/// JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`. Its JSON
+/// form is then its own bytes, so B_s items at every field's maximum fit one
+/// summary (J14).
+fn inert(s: &str) -> bool {
+    s.bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+}
+
+/// The ruling's one exception: an ETag is quoted (`"0x8D…"`), so it may hold
+/// `"` and `\`, but nothing else outside printable ASCII. Only a reclaim
+/// line carries one, and a reclaim closes its spool: no summary holds it,
+/// and its line stays bounded by `MAX_LINE_BYTES`.
+fn etag(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 fn hex(s: &str, length: usize) -> bool {
@@ -651,7 +668,7 @@ fn validate_entry(entry: &Entry) -> Evidence<()> {
                 && bounded(&record.superseded_by.set_id, 256)
                 && valid_head(&record.superseded_by.head)
                 && bounded(&record.superseded_by.revision, 256)
-                && bounded(&record.superseded_by.etag, 256)
+                && etag(&record.superseded_by.etag)
         }
     };
     if valid {

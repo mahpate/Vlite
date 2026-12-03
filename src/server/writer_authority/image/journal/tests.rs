@@ -646,6 +646,11 @@ fn the_largest_open_state_fits_one_summary() {
         last_seq: u64::MAX,
         state: state.clone(),
     });
+    // Coordinator ruling 31(c)-C2b pins the worst case: every persisted
+    // string is JSON-inert, so a character costs one byte, and the largest
+    // item is a one-object debt ticket with an advanced head, every string at
+    // its maximum and every integer at u64::MAX (2,206 bytes with its comma).
+    assert_eq!(bytes.len(), 9_036_016);
     assert!(bytes.len() as u64 <= SUMMARY_MAX_BYTES);
     j.inner.lock().unwrap().state = state.clone();
     force_rotation(&j);
@@ -697,6 +702,180 @@ fn a_rotation_cut_after_its_summary_reads_as_that_summary() {
     assert!(summary(&dir, 3).exists());
     assert!(segment(&dir, 3).exists());
     assert_eq!(read(&dir).unwrap(), j.state());
+}
+
+/// Coordinator ruling 31(c)-C2b: every string the journal persists is
+/// JSON-inert printable ASCII. A quote, a backslash, a control character,
+/// DEL or a non-ASCII character in any of them is `Invalid("work entry
+/// invalid")` and writes nothing, and a checksummed line or summary that
+/// carries one is corrupt. Only a reclaim's ETag, which is quoted, admits
+/// `"` and `\`.
+#[test]
+fn persisted_strings_are_json_inert_printable_ascii() {
+    const BAD: [&str; 6] = ["\"", "\\", "\u{1}", "\n", "\u{7f}", "\u{e9}"];
+    let invalid = Unknown::Invalid("work entry invalid");
+    let fields: [(&str, fn(&str) -> Entry); 8] = [
+        ("reservation id", |c: &str| {
+            let mut entry = reserved(1);
+            if let Entry::SpoolReserved { reservation, .. } = &mut entry {
+                reservation.id = format!("r{c}");
+            }
+            entry
+        }),
+        ("settled reservation id", |c: &str| {
+            let mut entry = settled(1, true);
+            if let Entry::SpoolSettled { reservation_id, .. } = &mut entry {
+                *reservation_id = format!("r{c}");
+            }
+            entry
+        }),
+        ("unsettled reason", |c: &str| {
+            let mut entry = settled(1, false);
+            if let Entry::SpoolSettled { outcome, .. } = &mut entry {
+                *outcome = SpoolSettle::Unsettled {
+                    reason: format!("r{c}"),
+                };
+            }
+            entry
+        }),
+        ("set id", |c: &str| {
+            let mut entry = registered(1, 1, false);
+            if let Entry::UploadsRegistered { set_id, .. } = &mut entry {
+                *set_id = format!("s{c}");
+            }
+            entry
+        }),
+        ("object name", |c: &str| {
+            let mut entry = registered(1, 1, false);
+            if let Entry::UploadsRegistered { objects, .. } = &mut entry {
+                objects[0].name = format!("n{c}");
+            }
+            entry
+        }),
+        ("object role", |c: &str| {
+            let mut entry = registered(1, 1, false);
+            if let Entry::UploadsRegistered { objects, .. } = &mut entry {
+                objects[0].role = format!("r{c}");
+            }
+            entry
+        }),
+        ("confirmed name", |c: &str| {
+            let mut entry = upload_settled(1, 0, HeadRecord::Unknown);
+            if let Entry::UploadsSettled { confirmed, .. } = &mut entry {
+                confirmed.push(format!("n{c}"));
+            }
+            entry
+        }),
+        ("head set id", |c: &str| {
+            let mut head = head();
+            head.set_id = format!("s{c}");
+            upload_settled(1, 0, HeadRecord::Advanced { head })
+        }),
+    ];
+    let (_temp, dir, j) = fixture();
+    for (field, entry) in fields {
+        assert_eq!(validate_entry(&entry("x")), Ok(()), "{field}");
+        for c in BAD {
+            assert_no_write(&j, &dir, &entry(c), invalid.clone());
+            assert_eq!(
+                validate_entry(&entry(c)),
+                Err(invalid.clone()),
+                "{field} {c:?}"
+            );
+        }
+    }
+    let reclaims: [(&str, fn(&mut ReclaimRecord, &str)); 6] = [
+        ("set id", |r: &mut ReclaimRecord, c: &str| {
+            r.set_id = format!("s{c}")
+        }),
+        ("head set id", |r: &mut ReclaimRecord, c: &str| {
+            r.head.set_id = format!("s{c}")
+        }),
+        ("superseding set id", |r: &mut ReclaimRecord, c: &str| {
+            r.superseded_by.set_id = format!("s{c}")
+        }),
+        (
+            "superseding head set id",
+            |r: &mut ReclaimRecord, c: &str| r.superseded_by.head.set_id = format!("s{c}"),
+        ),
+        ("superseding revision", |r: &mut ReclaimRecord, c: &str| {
+            r.superseded_by.revision = format!("r{c}")
+        }),
+        ("superseding etag", |r: &mut ReclaimRecord, c: &str| {
+            r.superseded_by.etag = format!("e{c}")
+        }),
+    ];
+    let staging = dir.join("staging");
+    j.append(&reserved(1)).unwrap();
+    j.append(&settled(1, true)).unwrap();
+    for (field, edit) in reclaims {
+        for c in BAD {
+            let mut record = reclaim_record(1);
+            edit(&mut record, c);
+            if field == "superseding etag" && (c == "\"" || c == "\\") {
+                assert_eq!(validate_entry(&Entry::SpoolReclaimed { record }), Ok(()));
+                continue;
+            }
+            let before = files(&dir);
+            let path = staging.join(&record.spool);
+            assert_eq!(
+                j.reclaim(&staging, &path, &record),
+                Err(invalid.clone()),
+                "{field} {c:?}"
+            );
+            assert_eq!(files(&dir), before, "{field} {c:?}");
+        }
+    }
+    // A quoted ETag is admitted, as Azure returns it.
+    let mut record = reclaim_record(1);
+    record.superseded_by.etag = r#""0x8DC5\"q""#.into();
+    j.reclaim(&staging, &staging.join(&record.spool), &record)
+        .unwrap();
+    assert_eq!(read(&dir).unwrap(), j.state());
+
+    // Read side: a checksummed line, or a summary, that carries an escaping
+    // string is corrupt.
+    let (_temp, dir, j) = fixture();
+    j.append(&reserved(1)).unwrap();
+    let mut line = reserved(2);
+    if let Entry::SpoolReserved { reservation, .. } = &mut line {
+        reservation.id = "r\"".into();
+    }
+    OpenOptions::new()
+        .append(true)
+        .open(segment(&dir, 1))
+        .unwrap()
+        .write_all(&encode(&Line {
+            seq: 2,
+            entry: line,
+        }))
+        .unwrap();
+    assert_eq!(read(&dir), Err(Unknown::Invalid("work journal corrupt")));
+    let (_temp, dir, _j) = fixture();
+    let mut state = OpenState::default();
+    state.reserved.insert(
+        spool(1),
+        ReservedSpool {
+            source_bytes: 1,
+            reservation: ReservationRecord {
+                id: "r\u{1}".into(),
+                sample_revision: 1,
+                additional_bytes: 1,
+                inodes: 1,
+            },
+        },
+    );
+    fs::write(
+        summary(&dir, 2),
+        encode(&Summary {
+            schema: SUMMARY_SCHEMA.into(),
+            number: 2,
+            last_seq: 1,
+            state,
+        }),
+    )
+    .unwrap();
+    assert_eq!(read(&dir), Err(Unknown::Invalid("work journal corrupt")));
 }
 
 #[cfg(unix)]
