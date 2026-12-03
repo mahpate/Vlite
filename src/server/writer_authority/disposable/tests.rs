@@ -1024,6 +1024,11 @@ mod flow {
             // restore's release with its first, empty segment.
             format!("{epoch}/a-{nonce}/work"),
             format!("{epoch}/a-{nonce}/work/journal-00000000000000000001.log"),
+            // Slice C2c: the attempt's registration, published out of the
+            // staging directory before the intent.
+            format!("{epoch}/history"),
+            format!("{epoch}/history/{nonce}.json"),
+            format!("{epoch}/history-staging"),
             format!("{epoch}/intents"),
             format!("{epoch}/intents/a-{nonce}.json"),
         ]
@@ -1102,6 +1107,14 @@ mod flow {
         assert_eq!(receipt["attempt"], intent["attempt"]);
         assert_eq!(json_file(&attempt.join("image.json"))["stage"], "claimed");
         assert!(!attempt.join("quarantine.json").exists());
+        // Slice C2c: the one claim was requested in the history first.
+        let roster = history::read(&fixture.epoch_dir()).unwrap();
+        assert_eq!(roster.len(), 1);
+        let request = roster[0].claim.as_ref().expect("the claim was requested");
+        assert_eq!(
+            (request.epoch, &request.revision, &request.etag),
+            (2, &observed.revision, &roster[0].registration.attempt.etag)
+        );
     }
 
     /// Sections 3 and 9 and CR-S5-S2a: what the one observation refuses
@@ -1624,16 +1637,17 @@ mod flow {
     }
 
     /// Opens `fixture`'s image volume, as a first start does, and blocks its
-    /// epoch directory with a regular file, so each start's allocation fails
-    /// after its reservation. Returns the obstruction.
+    /// epoch's `intents` directory with a regular file, so each start's
+    /// allocation fails after its reservation (and, since C2c, after its
+    /// history registration). Returns the obstruction.
     fn obstruct_allocation(fixture: &Fixture) -> PathBuf {
         let root = image::validate_root(&fixture.root).unwrap();
         let capacity = CapacityFile::load(&fixture.capacity).unwrap();
         drop(Volume::open(&root, &capacity).unwrap());
-        let epoch = fixture.epoch_dir();
-        std::fs::create_dir_all(epoch.parent().unwrap()).unwrap();
-        std::fs::write(&epoch, b"layout obstruction").unwrap();
-        epoch
+        let intents = fixture.epoch_dir().join("intents");
+        std::fs::create_dir_all(intents.parent().unwrap()).unwrap();
+        std::fs::write(&intents, b"layout obstruction").unwrap();
+        intents
     }
 
     /// Pool review `852b99d6` F1 (coordinator ruling): a reservation whose
@@ -1933,6 +1947,243 @@ mod flow {
         assert_eq!(fixture.ledger()["reservations"], json!([]));
         assert!(authority.image_paths().is_none());
         assert_eq!(fixture.puts(), 0);
+    }
+
+    /// The charges of `ledger`, each as `(owner, work, id)`.
+    fn charges(ledger: &Value) -> Vec<(String, String, String)> {
+        ledger["reservations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|charge| {
+                let field = |name: &str| charge[name].as_str().unwrap().to_owned();
+                (field("owner"), field("work"), field("id"))
+            })
+            .collect()
+    }
+
+    /// Slice C2c (coordinator amendments 1 to 3): a start registers its
+    /// attempt in its epoch's history after the restore's reservation and
+    /// before its intent. The registration names the start operation, the
+    /// attempt as its intent names it, its directory, S6's context with the
+    /// measurement, the volume's lifetime and the reservation, the replica,
+    /// the process and the binary. A registration that cannot be published
+    /// (one already there, a staging name taken, or one that does not read
+    /// back) refuses before the intent: no intent or attempt directory is
+    /// made, and the reservation is released once (review F1).
+    #[test]
+    fn a_start_registers_its_history_after_its_reservation_and_before_its_intent() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let observed = fixture.record();
+        let epoch = fixture.epoch_dir();
+        image::queue_nonce([0xc2; 16]);
+        let nonce = hex(0xc2);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let roster = history::read(&epoch).unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].claim, None, "no claim request before the claim");
+        let registration = &roster[0].registration;
+        let intent = json_file(&epoch.join(format!("intents/a-{nonce}.json")));
+        assert_eq!(
+            serde_json::to_value(&registration.attempt).unwrap(),
+            intent["attempt"]
+        );
+        assert!(registration.registered_unix_ms <= intent["created_unix_ms"].as_u64().unwrap());
+        assert_eq!(registration.operation_id, format!("start-{nonce}"));
+        assert_eq!(
+            fixture.attempt(&nonce).file_name().unwrap(),
+            registration.child.as_str()
+        );
+        let volume = json_file(
+            &fixture
+                .root
+                .join(image::capacity::CAPACITY_DIR)
+                .join("volume.json"),
+        );
+        assert_eq!(registration.volume, volume["volume"].as_str().unwrap());
+        let reservation = &registration.reservation;
+        assert_eq!(
+            (reservation.additional_bytes, reservation.inodes),
+            (PEAK_BYTES, PEAK_INODES)
+        );
+        let context = &registration.context;
+        assert_eq!(
+            (
+                context.writer_profile.as_str(),
+                &context.incarnation,
+                &context.scope,
+                &context.lineage,
+                context.store_prefix.as_str(),
+            ),
+            (
+                "disposable-v1",
+                &observed.installation_id,
+                &observed.scope_id,
+                &observed.lineage,
+                PREFIX,
+            )
+        );
+        let measurement = context.measurement.as_ref().unwrap();
+        assert_eq!(measurement.measurement_profile_id, "s2-fixture.1");
+        assert_eq!(
+            measurement.capacity_profile_digest,
+            sha_hex(&std::fs::read(&fixture.capacity).unwrap())
+        );
+        assert_eq!(registration.binary_sha256, binary_sha256());
+        assert_eq!(
+            registration.replica,
+            std::env::var("CONTAINER_APP_REPLICA_NAME").ok()
+        );
+        #[cfg(target_os = "linux")]
+        match &registration.process {
+            history::Process::Linux { pid, boot_id, .. } => {
+                assert_eq!(*pid, std::process::id());
+                let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+                assert_eq!(boot_id, boot.trim_end());
+            }
+            other => panic!("{other:?}"),
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(registration.process, history::Process::Unavailable);
+        // Unclaimed, the attempt is quarantined, and E is still free.
+        drop(authority);
+
+        // A failed restore keeps its charge: the registration names it.
+        image::queue_nonce([0xc3; 16]);
+        let staging = fixture.attempt(&hex(0xc3)).join("download");
+        inject::arm(&staging, Phase::DownloadWrite, 1).unwrap();
+        let error = fixture
+            .authority(BUDGET)
+            .prepare_image(&fixture.root)
+            .unwrap_err();
+        refused(&error, "writer_image_space_insufficient");
+        let roster = history::read(&epoch).unwrap();
+        assert_eq!(roster.len(), 2);
+        let kept = &roster[1].registration.reservation;
+        assert_eq!(
+            charges(&fixture.ledger()),
+            [(hex(0xc3), "restore".to_owned(), kept.id.clone())]
+        );
+
+        // A registration that cannot be published refuses before the
+        // intent, and its reservation is released once (review F1); the
+        // failed restore's charge stays.
+        let history = epoch.join(history::HISTORY);
+        let staged = epoch.join(history::STAGING);
+        for (byte, code) in [
+            (0xc4, "writer_image_attempt_exists"),
+            (0xc5, "writer_image_attempt_exists"),
+            (0xc6, "writer_authority_unavailable"),
+        ] {
+            let nonce = hex(byte);
+            let planted = match byte {
+                0xc4 => Some(history.join(format!("{nonce}.json"))),
+                0xc5 => Some(staged.join(format!("{nonce}.json"))),
+                _ => {
+                    history::tamper_next_publication();
+                    None
+                }
+            };
+            if let Some(planted) = &planted {
+                std::fs::write(planted, b"planted").unwrap();
+            }
+            image::queue_nonce([byte; 16]);
+            let error = fixture
+                .authority(BUDGET)
+                .prepare_image(&fixture.root)
+                .unwrap_err();
+            refused(&error, code);
+            assert!(
+                !epoch.join(format!("intents/a-{nonce}.json")).exists(),
+                "{nonce}: no intent"
+            );
+            assert!(!fixture.attempt(&nonce).exists(), "{nonce}: no attempt");
+            if let Some(planted) = &planted {
+                assert_eq!(std::fs::read(planted).unwrap(), b"planted");
+            }
+            assert_eq!(
+                charges(&fixture.ledger()),
+                [(hex(0xc3), "restore".to_owned(), kept.id.clone())],
+                "{nonce}: its reservation is released"
+            );
+        }
+        assert_eq!(fixture.puts(), 0);
+    }
+
+    /// Slice C2c (coordinator amendment 3): the claim request is published
+    /// in the history before the attempt's one claim CAS, which the
+    /// authority's write observes.
+    #[test]
+    fn the_claim_request_is_published_before_the_one_claim_cas() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let observed = fixture.record();
+        let epoch = fixture.epoch_dir();
+        image::queue_nonce([0xc7; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sees = seen.clone();
+        let reads = epoch.clone();
+        fixture.env.meta.hook(Op::Put, AUTHORITY, move || {
+            *sees.lock().unwrap() = Some(history::read(&reads));
+        });
+        enroll(authority).unwrap();
+        assert_eq!(fixture.puts(), 1, "exactly one claim");
+        let at_the_cas = seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the claim CAS ran")
+            .unwrap();
+        let request = at_the_cas[0]
+            .claim
+            .clone()
+            .expect("requested before the CAS");
+        assert_eq!(request.nonce, hex(0xc7));
+        assert_eq!(request.operation_id, format!("start-{}", hex(0xc7)));
+        assert_eq!(
+            (request.epoch, &request.revision, &request.etag),
+            (
+                2,
+                &observed.revision,
+                &at_the_cas[0].registration.attempt.etag
+            )
+        );
+        assert_eq!(history::read(&epoch).unwrap(), at_the_cas);
+    }
+
+    /// Slice C2c (coordinator amendment 3): a claim request that cannot be
+    /// published (one already there, or one that does not read back) sends
+    /// no claim CAS, and the attempt is quarantined at `restored`.
+    #[test]
+    fn a_claim_request_that_cannot_be_published_sends_no_claim() {
+        for (byte, code) in [
+            (0xc8, "writer_image_attempt_exists"),
+            (0xc9, "writer_authority_unavailable"),
+        ] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            image::queue_nonce([byte; 16]);
+            let nonce = hex(byte);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            if byte == 0xc8 {
+                let request = fixture
+                    .epoch_dir()
+                    .join(history::HISTORY)
+                    .join(format!("{nonce}.claim.json"));
+                std::fs::write(request, b"planted").unwrap();
+            } else {
+                history::tamper_next_publication();
+            }
+            let error = enroll(authority).err().unwrap();
+            refused(&error, code);
+            let attempt = fixture.attempt(&nonce);
+            quarantined(&attempt, code, "restored");
+            assert_eq!(fixture.puts(), 0, "{code}: no claim CAS");
+            assert!(fixture.record().writer_id.is_none(), "{code}");
+            assert!(!attempt.join("receipt.json").exists(), "{code}");
+        }
     }
 
     /// A data store whose downloads fail with the text of a full local
