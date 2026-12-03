@@ -11,9 +11,10 @@
 //! only if it passes. A container is deleted only when this fixture proved
 //! it created it (201): an uncertain create is retained and reported as a
 //! possible leak, never deleted. Every diagnostic is redacted.
-//! Authority files and the real operator commands (`authority init` and
-//! `show`) serve the S7b self-tests and later rows; the harness never
-//! fabricates authority JSON.
+//! Authority files and the real operator commands (`authority init`,
+//! `show`, and through `bootstrap` `seed-publish` and `prepare-transfer`)
+//! serve the self-tests and the rows; the harness never fabricates
+//! authority JSON.
 
 use super::blob::{BlobClient, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
@@ -63,7 +64,9 @@ pub enum WriterProfile {
 
 /// One writer authority's files: its target and archive policy, under
 /// `authority-<label>/`, the fixture's emulator key file, and the image root
-/// inside a private `a/` (the writer creates the root itself).
+/// inside a private `a/` (the writer creates the root itself). `lineage` is
+/// `authority init`'s input only: a seed publication's lineage is one of its
+/// outputs (`bootstrap::Bootstrap::lineage`).
 #[derive(Clone, Debug)]
 pub struct AuthorityFiles {
     pub dir: PathBuf,
@@ -91,6 +94,49 @@ impl AuthorityFiles {
             "--shared-key-file".into(),
             self.key.clone().into(),
         ]
+    }
+}
+
+/// The archive policy an authority's writers run under: snapshots and the
+/// continuous archive enabled, at the given intervals, with the disposable
+/// writer's caps. Retention and scheduled drills are always off, so a row
+/// never sees a collection or a drill. The defaults keep every timer a day
+/// away, so a row's archive operations are the ones it triggers, with the
+/// caps of 32 commits and 8 MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyOptions {
+    pub interval_secs: u64,
+    pub archive_interval_secs: u64,
+    pub max_unarchived_commits: u64,
+    pub max_unarchived_bytes: u64,
+}
+
+impl Default for PolicyOptions {
+    fn default() -> Self {
+        Self {
+            interval_secs: 86_400,
+            archive_interval_secs: 86_400,
+            max_unarchived_commits: 32,
+            max_unarchived_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+impl PolicyOptions {
+    /// The policy document for `target`.
+    pub fn policy(&self, target: &Value) -> Value {
+        json!({
+            "target": target,
+            "enabled": true,
+            "interval_secs": self.interval_secs,
+            "retention_enabled": false,
+            "drill_every": 0,
+            "archive": {"enabled": true, "interval_secs": self.archive_interval_secs},
+            "disposable_writer": {
+                "max_unarchived_commits": self.max_unarchived_commits,
+                "max_unarchived_bytes": self.max_unarchived_bytes,
+            },
+        })
     }
 }
 
@@ -694,8 +740,18 @@ impl Fixture {
     /// Writes one authority's target and archive policy for this fixture's
     /// container pair, under `authority-<label>/`, and creates its private
     /// `a/`. Its prefix, scope and installation derive from the label and
-    /// this fixture; its lineage is fresh.
+    /// this fixture; its lineage is fresh. The policy is the default
+    /// [`PolicyOptions`].
     pub fn authority_files(&mut self, label: &str) -> HarnessResult<AuthorityFiles> {
+        self.authority_files_with(label, &PolicyOptions::default())
+    }
+
+    /// [`Self::authority_files`] with an archive policy of `options`.
+    pub fn authority_files_with(
+        &mut self,
+        label: &str,
+        options: &PolicyOptions,
+    ) -> HarnessResult<AuthorityFiles> {
         let valid = (1..=24).contains(&label.len())
             && label
                 .bytes()
@@ -717,17 +773,7 @@ impl Fixture {
             "endpoint": self.emulator.endpoint(),
             "auth": "emulator_shared_key",
         });
-        let policy = json!({
-            "target": target,
-            "enabled": true,
-            "interval_secs": 604_800,
-            "drill_every": 0,
-            "archive": {"enabled": true, "interval_secs": 60},
-            "disposable_writer": {
-                "max_unarchived_commits": 64,
-                "max_unarchived_bytes": 67_108_864,
-            },
-        });
+        let policy = options.policy(&target);
         let files = AuthorityFiles {
             target: dir.join("target.json"),
             policy: dir.join("policy.json"),

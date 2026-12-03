@@ -6,7 +6,10 @@
 //! failure. A child spawned with a capability gets one `control::Control`
 //! over S2d's private channel (D2), and its stderr drain captures the
 //! control journal and any startup refusal into the evidence. `refusals`
-//! names the typed startup refusals the rows assert.
+//! names the typed startup refusals the rows assert. `bootstrap` takes a
+//! fresh authority from a seed publication to R(E) through the binary's own
+//! operator verbs, and `image_root` reads a writer image root without
+//! writing: the server's offline attempt reader and a witness snapshot.
 //!
 //! Each target that loads this layer (`#[path]`, as
 //! `tests/ha_disposable_writer_azurite.rs` does) declares its tests with
@@ -36,6 +39,7 @@ pub(crate) use s7_test;
 pub mod ha_control;
 
 pub mod blob;
+pub mod bootstrap;
 pub mod capability;
 pub mod capture;
 pub mod control;
@@ -44,6 +48,7 @@ pub mod evidence;
 pub mod fixture;
 pub mod frames;
 pub mod http;
+pub mod image_root;
 pub mod process;
 pub mod refusals;
 pub mod watchdog;
