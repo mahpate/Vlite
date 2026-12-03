@@ -57,4 +57,19 @@ pub(in crate::server) struct SuffixPending {
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::server) struct ResolvedSuffixCompletion {
     _resolved: (),
+    digest: String,
+}
+
+impl ResolvedSuffixCompletion {
+    pub(in crate::server) fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn for_test(digest: String) -> Self {
+        Self {
+            _resolved: (),
+            digest,
+        }
+    }
 }
