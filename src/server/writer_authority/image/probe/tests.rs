@@ -105,6 +105,14 @@ fn a_capacity_file_built_from_the_manifest_passes_check_platform() {
         }
     });
     let file = capacity::CapacityFile::parse(&serde_json::to_vec(&input).unwrap()).unwrap();
+    // The probe measures any real directory, but an image root must be
+    // owner-only (decision 11), and a fresh temporary directory follows the
+    // umask (0755 on CI runners).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let root = super::super::validate_root(dir.path()).unwrap();
     assert_eq!(file.check_platform(&root), Ok(()));
 }
