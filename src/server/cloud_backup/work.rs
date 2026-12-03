@@ -51,10 +51,14 @@ pub(in crate::server) trait AttemptWork: Send + Sync {
     /// After that step ends, whatever its outcome.
     fn settle_uploads(&self, ticket: &UploadTicket, settled: &Settlement) -> Evidence<()>;
     /// Decision 31(c): durably journals the intent to reclaim one
-    /// superseded spool, before its unlink. It refuses unless the journal
-    /// holds this attempt's registration of the spool at exactly `path`,
-    /// a `Materialized` settle of exactly `bytes` and no earlier reclaim
-    /// entry. Every error means the spool is retained, and is never retried.
+    /// superseded spool, before its unlink. It refuses unless the spool's
+    /// registration is open in this attempt's journal: at exactly `path`,
+    /// with a `Materialized` settle of exactly `bytes` and no reclaim entry
+    /// since it was registered. The entry closes that registration; a later
+    /// registration of the same name opens it again (C2's open state,
+    /// review 9e5b16c8 F2). A name is not unique for the attempt's life, so
+    /// the caller binds each reclamation to its own file. Every error means
+    /// the spool is retained, and is never retried.
     fn reclaim_spool(&self, reclamation: &Reclamation) -> Evidence<()>;
 }
 
@@ -775,7 +779,9 @@ pub(in crate::server) mod fake {
             }
         }
 
-        /// Mirrors C2's cross-check (S2's amendment 1). A settle the fake
+        /// Mirrors C2's cross-check (S2's amendment 1) over C2's open state
+        /// (review 9e5b16c8 F2): only the name's latest registration can be
+        /// open, and each reclaim closes one registration. A settle the fake
         /// refused still counts as journaled: C2's outcome is then unknown,
         /// so only S3's own rule keeps such a spool.
         fn reclaim_spool(&self, reclamation: &Reclamation) -> Evidence<()> {
@@ -797,12 +803,13 @@ pub(in crate::server) mod fake {
             if let Some(error) = refused {
                 return Err(error);
             }
-            {
+            let registered = {
                 let spools = self.spools.lock().unwrap();
-                let Some((spool, _, settled)) = spools
+                let registrations: Vec<_> = spools
                     .iter()
-                    .find(|(spool, ..)| spool.name == reclamation.spool)
-                else {
+                    .filter(|(spool, ..)| spool.name == reclamation.spool)
+                    .collect();
+                let Some((spool, _, settled)) = registrations.last() else {
                     return Err(Unknown::Invalid("reclaim of an unregistered spool"));
                 };
                 if spool.path != reclamation.path {
@@ -815,13 +822,15 @@ pub(in crate::server) mod fake {
                 {
                     return Err(Unknown::Invalid("reclaim of an unmaterialized spool"));
                 }
-            }
+                registrations.len()
+            };
             let mut reclaims = self.reclaims.lock().unwrap();
-            if reclaims
+            let closed = reclaims
                 .iter()
-                .any(|(earlier, _)| earlier.spool == reclamation.spool)
-            {
-                return Err(Unknown::Invalid("reclaim journaled before"));
+                .filter(|(earlier, _)| earlier.spool == reclamation.spool)
+                .count();
+            if closed >= registered {
+                return Err(Unknown::Invalid("reclaim of a closed registration"));
             }
             reclaims.push((reclamation.clone(), reclamation.path.exists()));
             Ok(())

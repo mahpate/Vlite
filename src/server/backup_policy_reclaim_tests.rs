@@ -4,10 +4,10 @@
 //!   settled as materialized, whose set it published and confirmed.
 //! - Only once a later set of the same attempt is confirmed. The latest
 //!   confirmed spool always stays.
-//! - The port journals the reclamation first. Then the file must still be
-//!   the recorded one, and the fence is rechecked immediately before the
-//!   unlink. Any refusal keeps the spool for the attempt's life and never
-//!   changes the cycle's outcome.
+//! - The port journals the reclamation first. Then the fence is rechecked,
+//!   and the file must still be the recorded one, checked immediately
+//!   before the unlink. Any refusal keeps the spool for the attempt's life
+//!   and never changes the cycle's outcome.
 //!
 //! The port is the test fake, `cloud_backup::work::fake`.
 #[cfg(target_os = "linux")]
@@ -17,7 +17,7 @@ use super::s3_tests::{head, unresolved_head_cas, write};
 use super::*;
 use crate::server::authority::AuthorityStore;
 use crate::server::cloud_backup::fake::{Fault, Op};
-use crate::server::cloud_backup::work::{Reclamation, SpoolOutcome, Superseding};
+use crate::server::cloud_backup::work::{AttemptWork, Reclamation, SpoolOutcome, Superseding};
 use crate::server::image_quarantine::Unknown;
 use crate::server::writer_fence::State as FenceState;
 use std::collections::BTreeSet;
@@ -74,6 +74,20 @@ fn receipt(a: &Attempt) -> Superseding {
 fn snapshot(a: &Attempt, id: u64) -> Value {
     write(&a.env, id).unwrap();
     a.runtime.run_now(&a.h).unwrap()
+}
+
+/// The reclaim outcomes the process-wide log holds for `spool` after the
+/// entry `since`: each one's event, reason and detail, in order.
+fn outcomes(spool: &str, since: u64) -> Vec<Value> {
+    let (entries, ..) = logs::buffer().snapshot();
+    entries
+        .iter()
+        .filter(|entry| entry.seq > since && entry.fields["spool"] == spool)
+        .map(|entry| {
+            let fields = &entry.fields;
+            json!({"event": fields["event"], "reason": fields["reason"], "detail": fields["detail"]})
+        })
+        .collect()
 }
 
 /// Decision 31(c), items 1 and 4: three confirmed snapshots. Each
@@ -282,8 +296,8 @@ fn reclaim_a_journal_refusal_keeps_the_spool_for_good() {
 /// Decision 31(c), item 2 (S2's amendment 1): the fake refuses, as C2 does,
 /// unless its journal holds this attempt's registration of the spool at
 /// exactly the reclaimed path, a `Materialized` settle of exactly its bytes
-/// and no earlier reclaim entry. Each refusal keeps the spool, and the
-/// cycle answers its confirmed set.
+/// and no reclaim entry since that registration. Each refusal keeps the
+/// spool, and the cycle answers its confirmed set.
 #[test]
 fn reclaim_a_cross_check_refusal_keeps_the_spool() {
     type Tamper = Box<dyn Fn(&Attempt)>;
@@ -314,7 +328,7 @@ fn reclaim_a_cross_check_refusal_keeps_the_spool() {
             }),
         ),
         (
-            "an earlier reclaim entry",
+            "a closed registration",
             0x7c,
             Box::new(|a: &Attempt| {
                 let spool = a.port().spools.lock().unwrap()[0].0.clone();
@@ -357,11 +371,60 @@ fn reclaim_a_cross_check_refusal_keeps_the_spool() {
     }
 }
 
-/// Decision 31(c), item 4, step 3: after the journal entry, the file at the
-/// spool's path must be a regular file, opened without following a link,
-/// with the identity read when the spool was copied and exactly its bytes.
-/// Otherwise nothing is unlinked. The journal then holds the intent with
-/// the file present, which S6 reads as retained.
+/// Review 9e5b16c8 F2: the fake keeps C2's open state, as S2's journal
+/// does. A reclamation closes its spool's registration, so a second
+/// reclaim is refused, but a later registration of the same name opens it
+/// again, to be reclaimed once. S3 relies on nothing stronger: names are
+/// not unique for the attempt's life, and its identity check binds each
+/// reclamation to the file it recorded.
+#[test]
+fn reclaim_the_port_journals_once_per_registration() {
+    let a = attempt(0x86, Port::Own);
+    a.runtime.run_now(&a.h).unwrap();
+    snapshot(&a, 100);
+    let port = a.port();
+    let journaled_once = journaled(&a);
+    let [(reclamation, true)] = journaled_once.as_slice() else {
+        panic!("one journaled reclamation expected: {journaled_once:?}");
+    };
+    assert!(
+        port.reclaim_spool(reclamation).is_err(),
+        "its registration is closed"
+    );
+    let spool = port.spools.lock().unwrap()[0].0.clone();
+    assert_eq!(spool.name, reclamation.spool);
+    let reservation = port.reserve_spool(&spool).unwrap();
+    assert!(
+        port.reclaim_spool(reclamation).is_err(),
+        "the open registration is the new one, not yet materialized"
+    );
+    let materialized = SpoolOutcome::Materialized {
+        bytes: reclamation.bytes,
+    };
+    let settled = port.settle_spool(&spool, &reservation, materialized);
+    assert_eq!(settled, Ok(()));
+    assert_eq!(
+        port.reclaim_spool(reclamation),
+        Ok(()),
+        "a new registration opens the name again"
+    );
+    assert_eq!(
+        port.reclaim_spool(reclamation),
+        Err(Unknown::Invalid("reclaim of a closed registration")),
+        "and its reclaim closes it"
+    );
+    assert_eq!(
+        journaled_names(&a),
+        [reclamation.spool.clone(), reclamation.spool.clone()]
+    );
+}
+
+/// Decision 31(c), item 4, step 4: after the fence re-check, immediately
+/// before the unlink, the file at the spool's path must be a regular file,
+/// opened without following a link, with the identity read when the spool
+/// was copied and exactly its bytes. Otherwise nothing is unlinked. The
+/// journal then holds the intent with the file present, which S6 reads as
+/// retained.
 #[test]
 fn reclaim_an_identity_mismatch_keeps_the_file() {
     type Swap = fn(&FilePath);
@@ -427,12 +490,60 @@ fn reclaim_an_identity_mismatch_keeps_the_file() {
     }
 }
 
-/// Decision 31(c), item 4, step 4: the fence is rechecked immediately
-/// before the unlink. Here the authority moves to a prepared transfer
-/// while the port journals the reclamation. The recheck fences the writer,
-/// nothing is unlinked, and the cycle still answers its confirmed set.
+/// Review 9e5b16c8 F1: no remote I/O sits between the identity check and
+/// the unlink. Here the fence's authority read, after the journal entry,
+/// renames the spool aside and writes a sentinel of the same length at its
+/// path. The check then sees another file, so nothing is unlinked: the
+/// sentinel and the moved spool both survive, the fence still serves, the
+/// spool is retained for `identity` and the cycle answers its confirmed set.
 #[test]
-fn reclaim_rechecks_the_fence_immediately_before_the_unlink() {
+fn reclaim_checks_the_identity_after_the_fence_read() {
+    let sentinel = |bytes: u64| vec![b'S'; usize::try_from(bytes).unwrap()];
+    let a = attempt(0x85, Port::Own);
+    a.runtime.run_now(&a.h).unwrap();
+    let meta = a.env.meta.clone();
+    a.port().script.lock().unwrap().on_reclaim = Some(Box::new(move |reclamation| {
+        let (path, bytes) = (reclamation.path.clone(), reclamation.bytes);
+        meta.hook(Op::Get, AUTHORITY, move || {
+            std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            std::fs::write(&path, sentinel(bytes)).unwrap();
+        });
+    }));
+    let (_, _, _, since) = logs::buffer().snapshot();
+    let answer = snapshot(&a, 100);
+    assert_eq!(answer["set_id"], json!(head(&a.store).unwrap().set_id));
+    let journaled = journaled(&a);
+    let [(reclamation, true)] = journaled.as_slice() else {
+        panic!("one journaled reclamation expected: {journaled:?}");
+    };
+    let path = &reclamation.path;
+    assert_eq!(
+        std::fs::read(path)
+            .map(|found| found == sentinel(reclamation.bytes))
+            .map_err(|error| error.kind()),
+        Ok(true),
+        "the sentinel at the spool's path survives"
+    );
+    assert_eq!(
+        std::fs::metadata(path.with_extension("moved"))
+            .map(|moved| moved.len())
+            .map_err(|error| error.kind()),
+        Ok(reclamation.bytes),
+        "the moved spool is untouched"
+    );
+    let retained = json!({"event": "writer_spool_retained", "reason": "identity",
+        "detail": "another file"});
+    assert_eq!(outcomes(&reclamation.spool, since), [retained]);
+    assert_eq!(a.env.service.writer_fence.state(), FenceState::Serving);
+}
+
+/// Decision 31(c), item 4, step 3: the fence is rechecked after the journal
+/// entry, before the identity check and the unlink. Here the authority
+/// moves to a prepared transfer while the port journals the reclamation.
+/// The recheck fences the writer, nothing is unlinked, and the cycle still
+/// answers its confirmed set.
+#[test]
+fn reclaim_rechecks_the_fence_after_the_journal_entry() {
     let a = attempt(0x80, Port::Own);
     a.runtime.run_now(&a.h).unwrap();
     let meta = a.env.meta.clone();

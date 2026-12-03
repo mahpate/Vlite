@@ -186,10 +186,11 @@ managed markers, so never run collection on a managed prefix from one.
 A DD-009 disposable writer's live attempt reclaims only its own superseded
 snapshot spools (decision 31(c)). Once a later snapshot of the same attempt
 is published and its head receipt confirmed, the previous confirmed spool is
-journaled in the attempt's work journal, checked to be the file it copied,
-and unlinked only after the writer's ownership is rechecked. It logs
+journaled in the attempt's work journal. Then the writer's ownership is
+rechecked, and the spool is checked to be the file it copied immediately
+before it is unlinked. It logs
 `writer_spool_reclaimed`. A refusal logs `writer_spool_retained` with the
-reason `journal`, `identity`, `fence` or `unlink`, and keeps that spool for
+reason `journal`, `fence`, `identity` or `unlink`, and keeps that spool for
 the attempt's life. The latest confirmed spool stays, and so does every
 spool whose snapshot failed, stayed unknown or was never confirmed. Nothing
 else is removed, and a dead attempt's files are never touched. Until S6
