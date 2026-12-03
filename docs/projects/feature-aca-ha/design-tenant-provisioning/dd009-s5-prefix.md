@@ -3070,3 +3070,82 @@ The coordinator's review of the seed facade (`review-seed.md`, on the pool's `9d
   - It appeared after this validation began. A dry run (`git merge-tree`) merges it cleanly.
   - Outside docs, it changes none of this branch's files: `writer_authority.rs` and its `bootstrap.rs`, `vlite-server.rs`, `Cargo.toml`, the CI workflow, the qualify scripts and their tests.
   - Its tests run seed-publish once and assert no code that B1-B3 change.
+
+### Slice E5-W: `work` runs the transfer suffix (`5ac51fff`, `1ee9ff92`)
+
+- **Basis.**
+  - The coordinator, after E5 v2 landed (batch 30): "start wiring `work_transfer`'s suffix branch (claim, run, end_suffix; production refuses per D9)".
+  - Ruling D1 C: a post-T resume uses an opaque `TransferLanded`, minted only from a sealed, read-back `TransferPrepared` (a `Reconciling` phase two settles only to G4's exact `Landed`). Any attempt may claim the suffix, with no `ActuatorStopped`, from the predecessor fence it read.
+  - Ruling D5 (a cancellation flag after T allows only settling and Pending), D8 (the terminal, the guard, then the slot: E6's `end_suffix`) and D9 (production stays refusing; a durable Pending with custody held is an honest interim result).
+  - Decision 28: a headless transfer of a never-routed tenant ends at T and never through a suffix.
+- **What it does.**
+  - `transfer.rs`:
+    - `SuffixRunner { ready, run }`: what runs a transfer's suffix for `work`, E5's driver over its ports.
+    - `Unqualified`, the production runner: `ready` and `run` refuse `qualification_missing` (409), the create worker's existing code for "no accepted qualification evidence". There is no production runner over `driver::run_suffix` (D9: no production constructors).
+    - `ends_at_t(objects, intent, landed)`: T moved a record with no head and the tenant is unrouted (the case `claim_suffix` refuses `suffix_headless`).
+    - `resumable(ops, objects, authority, intent, runner)`: only when `runner.ready()`. Stage `Landed` mints from the sealed record (`minted`); stage `Dispatched` settles through E2's `settle_landed`, whose refusals pass through; any other stage is `None`. A transfer that ends at T is never resumed.
+    - `suffix(ops, objects, authority, intent, attempt, runner, now)`, in this order: the authority names the target; T read again (`landed`); `None` for a transfer that ends at T, with nothing claimed; `runner.ready()?`, so production refuses before anything is claimed; `suffix_predecessor` read now; `claim_suffix`; `runner.run`. `Complete` runs `end_suffix` (seal, guard, slot) and reports `Ended`; `Pending` reports its reason and keeps custody, as does a refusal.
+  - `admin.rs`: `work_with` and `work_transfer` take the runner. The command line's `TransferWork` and the generic `work` pass `&transfer::Unqualified`. `work_transfer`'s order:
+    1. a closed suffix: `finish_suffix` (E6, unchanged);
+    2. `finishable`: decision 28's `end` (unchanged);
+    3. `resumable`: if `Some`, no `transfer::work`, and `journal_recorded` is read from the journal;
+    4. otherwise `transfer::work` (steps 1-6, T, the handoff) and `record`, then `finishable` ends a headless transfer as before;
+    5. `suffix`.
+  - The output's `transfer` object gains `suffix_pending` (`null`, or why the suffix this work ran is pending), and the audit event names it when pending.
+- **Behaviour change in production.**
+  - Before: `work` of a transfer with steps after T (T moved a head, or the tenant is routed) returned `outcome: transferred`, `ended: false`, exit 0.
+  - Now: the same effects up to T, the handoff and T's journal step, then `qualification_missing` (exit 1), the message ending "; T landed and is recorded, but the transfer did not end; operation …, attempt …, outcome transferred", audited with the code. A retry by the same attempt writes nothing and refuses the same way. Another attempt is refused `actuator_fence_unproven`, as before: production never resumes, so its path up to T is unchanged and it never settles a dispatched T as another attempt (W-M2 pins this).
+  - Why exit 1: D9 says production refuses, and automation must not treat a transfer that cannot finish as progressing. Where a suffix runs, a Pending one is exit 0 with `suffix_pending`.
+  - Headless never-routed transfers are unchanged: they end at T, and one whose slot was cancelled after T still returns `ended: false` (exit 0).
+- **Tests** (`admin/tests/transfer_verbs.rs`).
+  - Fakes:
+    - `Runner`: `Completes` (what E5's driver does with every port's evidence at hand: the guard handoff, E4's `transfer_route` at T's epoch, then `commit_completion`), `Pending(reason)` or `Refuses(code)`. It counts its runs.
+    - `Driven`: E5's real `driver::run_suffix` over ports whose evidence is all pending.
+    - `Lab::work_by` runs `work_with` with a runner; `Lab::listed()` lists the tenant in the control state so E4 may publish a route for it.
+  - New:
+    - `dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing`: `qualification_missing` after T with T recorded, custody held and no suffix in the journal; the audit event; a retry writes nothing; a fresh attempt is refused `actuator_fence_unproven` with nothing written, also over a T its attempt never sealed.
+    - `dd009_e5w_a_completed_suffix_ends_the_transfer_in_the_same_work`: claim, run, `end_suffix`: `Succeeded`, the guard and then the slot released, `ended: true` in the output and the audit; later work by any attempt, from the command line too, writes nothing and runs no suffix.
+    - `dd009_e5w_a_pending_suffix_keeps_custody_and_any_attempt_resumes_it`: exit 0 with `suffix_pending`, custody held; three resumes (one attempt twice) each re-claim the suffix with the authority and the phase two unchanged; a completing run then ends it.
+    - `dd009_e5w_a_fresh_attempt_resumes_a_landed_t_without_proof`: after the command line's refusal and an `actuator_fence_unproven`, a fresh attempt resumes and ends the transfer with no T. The failover reservation's claims are unreadable during the resume (`1ee9ff92`): a sealed T resumes from its own record.
+    - `dd009_e5w_a_resumer_settles_a_dispatched_t_and_runs_the_suffix`: over `landed_unsealed` (`Reconciling`, guard held), a fresh attempt settles T (sealed `TransferPrepared`), the suffix hands over the guard and the transfer ends, with `journal_recorded: false`; over `dispatched_unlanded`, `transfer_indeterminate` (outcome `unknown`), no run, nothing written.
+    - `dd009_e5w_a_refused_suffix_keeps_custody`: the suffix's code with "T landed and is recorded, but the transfer did not end"; custody held; a later work resumes and ends it.
+    - `dd009_e5w_a_headless_transfer_of_an_unrouted_tenant_never_runs_a_suffix`: it ends at T (`Transferred`); unrecorded, a fresh attempt is refused `actuator_fence_unproven` and the attempt that sent T ends it; the runner never runs. It passes on the scaffold by design: it pins decision 28's exclusion (W-M8, W-M11).
+    - `dd009_e5w_the_driver_keeps_a_pending_suffix_durable`: E5's driver binds T (`LandedBound`) and stops at the handoff; a resume by another attempt binds it again under its own fence, one event per claim (see Residuals).
+  - Updated for the refusal (`unqualified(lab, id, attempt)` asserts it), fourteen tests that ran `work` on a transfer with steps after T: `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch`, `dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix`, `dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage`, `dd009_a_published_seed_is_the_base_of_its_first_transfer`, `dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again`, `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes`, `dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t`, `dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_t`, `dd009_a_work_that_lost_the_claim_before_its_phase_two_existed_reports_unknown`, `dd009_a_transfer_competes_for_the_slot_with_a_reader_change_and_a_retirement`, `dd009_after_the_handoff_one_successor_claims_and_the_old_writer_is_fenced`, `dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable`, `dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer` and `dd009_work_and_cancel_never_write_the_twin`.
+  - **Red.** A scaffold (the trait, `Unqualified` and the runner threaded through unused) compiles; `cargo test --locked --features server --lib -- server::tenant_provisioning::admin::tests::transfer_verbs` then fails 19 and passes 27 (`wiring-red.txt`): seven new tests (all but the headless one) and twelve updated ones, each behaviourally (`Ok` where the refusal is expected, `suffix_pending` null, `ended: false`, or `actuator_fence_unproven` where a resume is expected). The last two updated tests were found by the green run. W-M16 below (the suffix branch removed) fails exactly the 21.
+- **Mutants** (`mutations-wiring.ps1` over `mutate2.ps1`, selector `-- server::tenant_provisioning`, in a side tree at `5ac51fff`; W-M6b at `d039d821`; logs `wiring-mut.txt`, `wiring-mut-m6b.txt`). W-BASE: 804 passed.
+
+  | Mutant | Change | Failing tests |
+  |--------|--------|---------------|
+  | W-M1 | the suffix claims before the runner's readiness | `dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing`, `dd009_e5w_a_fresh_attempt_resumes_a_landed_t_without_proof`, `dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch`, `dd009_a_routed_tenants_transfer_keeps_its_slot_for_the_suffix` |
+  | W-M2 | the resume ignores readiness (production resumes) | 7, including the production test, `dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes` and `dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable` |
+  | W-M3 | a pending suffix reported as ended | the pending test, the driver test |
+  | W-M4 | a completed suffix does not end the transfer | 5 `dd009_e5w_*` |
+  | W-M5 | no resume | 5 `dd009_e5w_*` |
+  | W-M6 | the resume settles a sealed T too (`settle_landed` for every stage) | survived at `5ac51fff`: on a sealed phase two `settle` answers `Landed` after re-reading the reservation claim, so it is stricter, not weaker. Killed as W-M6b at `d039d821` by the fresh-attempt test, whose claims are unreadable (`1ee9ff92`) |
+  | W-M7 | the resume never settles a dispatched T | the resumer test |
+  | W-M8 | the resume ignores decision 28 | the headless test |
+  | W-M9 | the suffix ignores decision 28 | `dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held` |
+  | W-M10 | a headless transfer ends at T even when routed | the routed-tenant test |
+  | W-M11 | no transfer ends at T | the cancelled-headless test, the headless test |
+  | W-M12 | a resumed T reported journaled without reading the journal | the resumer test |
+  | W-M13 | a completed suffix not reported as ended | 5 `dd009_e5w_*` |
+  | W-M14 | the audit omits `suffix_pending` | the pending test |
+  | W-M15 | production is ready (refuses only when run) | 7, as W-M2 |
+  | W-M16 | no suffix branch (the work after T as before) | 21: the 14 updated tests and every new one but the headless test |
+  | W-M17 | the output omits `suffix_pending` | the pending test, the driver test |
+
+- **Docs.**
+  - `HA-ACA.md`: the transfer section (ruling D9: `work` refuses `qualification_missing` once T landed and is recorded; where a suffix runs, the claim, the run and the end, and a Pending exit 0 with `transfer.suffix_pending`), the outcome table, a `qualification_missing` row and the test inventory row.
+  - `tests/admin_tools.test.cjs`: `qualification_missing` is now raised in `transfer.rs`, which the scan reads, so it joins `NOT_FROM_PANEL_ROUTES`, with its comment line. The panel never calls a `work` route.
+- **Residuals and reports.**
+  - **The suffix log grows per claim.** E5's driver matches earlier events per identity, and every `work` claims the suffix again under a new fence, so each run of a Pending suffix appends its events again (one `LandedBound` per claim when it stops at the handoff). E1's bound (`suffix_capacity`, the journal's size limit) stops it, after which the claim refuses. A long-Pending suffix in production would reach it. This belongs to E1 and E5's design; options are to re-claim only from a stale owner, or to keep the identity for the same attempt.
+  - **E5's mutants.** E5's evidence re-ran only D-M7 after the pool hardened the append tail; the other 19 were killed on the code before. This wiring does not change the driver.
+  - **No completion through `work` with E5's driver.** `Driven` shows the driver's durable Pending through `work`. A completion through `work` with the real driver needs route ports that publish through E4; E5's `Fake` is private and fakes publication. The completing path is covered by `Runner::Completes`, which commits the completion E5 resolves.
+  - **A resumed T that its sender never recorded stays unrecorded.** The suffix's claim moves the fence past the sender's, and the suffix state carries T's receipt, so `journal_recorded: false` is the final answer for such a transfer.
+
+### Seed review B3: the arm's removal, held back for WP-B1
+
+- CR-S5-8 (`7528c6a4`, batch 32) makes `resolve_ha_baseline` report an oversized Published record as `cloud_set_corrupt`, which `recovery_error` maps to `seed_publish_receipt_mismatch`. The arm matching the store's "larger than expected" message is then unused.
+- Its removal is written and tested. Without that arm, `review_b3_an_oversized_published_record_is_a_receipt_mismatch` passes through the `cloud_set_corrupt` arm. SB-B3b (that arm removed too) fails it, with `recovery_refuses_another_epoch` and `review_b2_recovery_refuses_a_manifest_naming_another_database`.
+- It is not in this push. WP-B1 (pool plan `41520354`) owns `seed/bootstrap.rs` and `dd009-seed-publish.md` until it lands, so the removal and its sentence in `dd009-seed-publish.md` follow WP-B1. Until then the unused arm stays; B3's behaviour is the same either way.
