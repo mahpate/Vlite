@@ -223,7 +223,39 @@ impl Guards {
                 "the transfer names another target than this lifecycle guard's",
             ));
         }
-        let held = guard(owner.tenant, owner.operation_id, State::Held)?;
+        let (current, version) = self.held_by(owner.tenant, owner.operation_id, after_transfer)?;
+        operations.holds(owner.operation_id, owner.fence)?;
+        match self.read().map_err(Refusal::error)? {
+            Some((now, now_version)) if now == current && now_version == version => Ok(()),
+            _ => Err(conflict(
+                "lifecycle_guard_conflict",
+                "the lifecycle guard changed concurrently; read it and retry",
+            )),
+        }
+    }
+
+    /// DD-009 decision 23(e), slice E (E2): custody of a dispatched T by its
+    /// lifecycle operation, for a resumer that holds no fence of it: the
+    /// guard `Held` (the handoff follows the seal) by exactly `tenant`'s
+    /// operation `operation_id`. It only reads. It admits no transfer,
+    /// handoff or other new step: only sealing a T that landed asks for it.
+    pub(in crate::server) fn check_custody(
+        &self,
+        tenant: &str,
+        operation_id: &str,
+    ) -> Result<(), ApiError> {
+        self.held_by(tenant, operation_id, false).map(drop)
+    }
+
+    /// The guard and its version, held by `tenant`'s operation
+    /// `operation_id`: `Held`, or also `WriteEnabled` when `after_transfer`.
+    fn held_by(
+        &self,
+        tenant: &str,
+        operation_id: &str,
+        after_transfer: bool,
+    ) -> Result<(Guard, String), ApiError> {
+        let held = guard(tenant, operation_id, State::Held)?;
         let (current, version) = self.read().map_err(Refusal::error)?.ok_or_else(not_held)?;
         if current.tenant != held.tenant || current.operation_id != held.operation_id {
             return Err(if current.state == State::Released {
@@ -246,14 +278,7 @@ impl Guards {
             }
             State::Released => return Err(ended()),
         }
-        operations.holds(owner.operation_id, owner.fence)?;
-        match self.read().map_err(Refusal::error)? {
-            Some((now, now_version)) if now == current && now_version == version => Ok(()),
-            _ => Err(conflict(
-                "lifecycle_guard_conflict",
-                "the lifecycle guard changed concurrently; read it and retry",
-            )),
-        }
+        Ok((current, version))
     }
 
     pub(in crate::server) fn current(&self) -> Result<Option<Guard>, ApiError> {

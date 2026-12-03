@@ -2376,3 +2376,158 @@ fn phase_two_history_refuses_what_it_cannot_attribute() {
         assert_eq!(world.count(), 1, "{name}");
     }
 }
+
+/// A newer reservation of the same target (`successor`) supersedes the
+/// world's operation; its barrier retires every version read before it.
+fn supersede(world: &World) {
+    let (newer, adapter) = successor(world);
+    Driver::recording(&world.journal, adapter)
+        .reserve(&newer, "attempt-b")
+        .unwrap();
+}
+
+/// `settle` of the world's operation returns `expected` and writes nothing:
+/// no object, no CAS.
+fn settles_unsealed(world: &World, expected: Result<TransferHistory, Error>, name: &str) {
+    let before = objects(world);
+    let dispatches = world.count();
+    assert_eq!(world.driver().settle(world.id(), OWNER), expected, "{name}");
+    assert_eq!(objects(world), before, "{name}: settle wrote");
+    assert_eq!(world.count(), dispatches, "{name}: settle dispatched");
+}
+
+/// DD-009 decision 23(e), slice E (E2): a resumer's `settle` judges one read
+/// of a dispatched operation's authority by G4 and seals `TransferPrepared`
+/// only on an exact `Landed`: this operation's candidate under a version
+/// its CAS was not conditioned on (here delivered late). Until then nothing
+/// is sealed: the unretired version is `Indeterminate`, a record at E under
+/// a retired version `Lost`, a later record other than the candidate
+/// `Overtaken`, and every refusal of `history` refuses alike. A lost
+/// exclusion proof stops the seal (the seal is `reconcile`'s, settling).
+/// None of these writes, and no settlement issues a CAS or a barrier. The
+/// seal records the observation it read, `reconcile` then reads it, and a
+/// sealed record settles again with nothing written.
+#[test]
+fn dd009_e2_settle_seals_only_an_exact_g4_landed() {
+    let world = World::new();
+    world.at(At::Reconciling);
+    settles_unsealed(&world, Err(Error::Indeterminate), "unretired");
+    assert_eq!(world.status().phase, OperationPhase::Reconciling);
+
+    let world = World::new();
+    world.at(At::Reconciling);
+    let mut other = retained_execution(&world).expected.unwrap().record;
+    other.revision = "f".repeat(32);
+    put_authority(&world, &other);
+    settles_unsealed(&world, Ok(TransferHistory::Lost), "lost");
+
+    let world = World::new();
+    world.at(At::Reconciling);
+    let mut later = retained_execution(&world).candidate.unwrap();
+    later.revision = "f".repeat(32);
+    put_authority(&world, &later);
+    settles_unsealed(&world, Ok(TransferHistory::Overtaken), "overtaken");
+
+    for (name, before_reserve, change, error) in history_refusals() {
+        let world = World::new();
+        before_reserve(&world);
+        world.at(At::Reconciling);
+        let mut driver = world.driver();
+        change(&world, &mut driver.adapter);
+        let before = objects(&world);
+        assert_eq!(driver.settle(world.id(), OWNER), Err(error), "{name}");
+        assert_eq!(objects(&world), before, "{name}: settle wrote");
+        assert_eq!(world.count(), 1, "{name}");
+    }
+
+    let world = World::new();
+    world.at(At::Reconciling);
+    let candidate = retained_execution(&world).candidate.unwrap();
+    put_authority(&world, &candidate);
+    let mut driver = world.driver();
+    driver.adapter.lose_proof_at = Some(1);
+    let before = objects(&world);
+    assert_eq!(
+        driver.settle(world.id(), OWNER),
+        Err(Error::MissingProof),
+        "a lost proof"
+    );
+    assert_eq!(objects(&world), before, "a lost proof: settle wrote");
+
+    let landed = world.adapter().store().read().unwrap();
+    assert_eq!(
+        world.driver().settle(world.id(), OWNER),
+        Ok(TransferHistory::Landed)
+    );
+    let status = world.status();
+    assert_eq!(status.phase, OperationPhase::TransferPrepared);
+    assert!(!status.indeterminate);
+    assert_eq!(
+        status.terminal,
+        Some(TerminalOutcome::TransferPrepared {
+            record: Box::new((&candidate).into()),
+            etag: landed.etag.clone(),
+        })
+    );
+    assert_eq!(world.adapter().store().read().unwrap(), landed, "no write");
+    assert_eq!(world.count(), 1, "settle dispatched");
+    assert_eq!(world.driver().reconcile(world.id(), OWNER), Ok(status));
+    settles_unsealed(&world, Ok(TransferHistory::Landed), "sealed");
+}
+
+/// DD-009 decision 23(e), slice E (E2): `settle` answers only the
+/// operation's own reservation, and only while nothing supersedes its
+/// claim. A newer reservation makes every dispatched or sealed answer
+/// `Stale`, whatever the authority shows (only `history` settles such an
+/// operation), and a foreign owner is refused before anything is read.
+/// An operation that never dispatched settles `NotDispatched`, read-only.
+/// Nothing here writes or dispatches.
+#[test]
+fn dd009_e2_settle_answers_only_the_current_reservation() {
+    let rows = [
+        (At::Reconciling, false, OperationPhase::Reconciling),
+        (At::Reconciling, true, OperationPhase::Reconciling),
+        (At::TransferPrepared, true, OperationPhase::TransferPrepared),
+    ];
+    for (at, landed, phase) in rows {
+        let name = format!("{at:?}, landed: {landed}");
+        let world = World::new();
+        world.at(at);
+        if landed && at == At::Reconciling {
+            put_authority(&world, &retained_execution(&world).candidate.unwrap());
+        }
+        let before = objects(&world);
+        assert_eq!(
+            world.driver().settle(world.id(), "attempt-b"),
+            Err(Error::Ownership),
+            "{name}: foreign"
+        );
+        assert_eq!(objects(&world), before, "{name}: a foreign settle wrote");
+        supersede(&world);
+        settles_unsealed(&world, Err(Error::Stale), &name);
+        assert_eq!(world.status().phase, phase, "{name}");
+    }
+    for at in [
+        At::Reserved,
+        At::ReportReady,
+        At::Acknowledged,
+        At::TransferPending,
+    ] {
+        let world = World::new();
+        world.at(at);
+        settles_unsealed(
+            &world,
+            Ok(TransferHistory::NotDispatched),
+            &format!("{at:?}"),
+        );
+    }
+    let world = World::new();
+    let pending = world.pending();
+    world
+        .driver()
+        .cancel(world.id(), OWNER, pending.operation_generation.0)
+        .unwrap();
+    settles_unsealed(&world, Ok(TransferHistory::NotDispatched), "cancelled");
+    let world = World::new();
+    settles_unsealed(&world, Ok(TransferHistory::NotDispatched), "accepted");
+}

@@ -9,11 +9,17 @@ use std::time::Duration;
 
 use super::*;
 use crate::server::authority::{
-    AuthorityError, AuthorityStore, Claim, HeadRef, Record, WriterProfile,
+    AuthorityError, AuthorityStore, Claim, HeadRef, Phase, Record, WriterProfile,
 };
+use crate::server::cloud_backup::{self, Sets};
 use crate::server::control_state::Edit;
 use crate::server::failover::{self, Profile};
+use crate::server::tenant_provisioning::seed::{
+    Encryption, SeedConfig,
+    bootstrap::{self, Publish, PublishReceipt},
+};
 use crate::server::tenant_provisioning::{
+    TransferLanded,
     guard::{self, Guards, Refusal, State},
     reader_inputs::{self, ReaderClass},
 };
@@ -89,6 +95,18 @@ impl Lab {
         route: Option<Route>,
         headless: bool,
     ) -> Self {
+        Self::build_over(known, route, |target| {
+            served_by(target, AUTHORITY, profile, headless)
+        })
+    }
+
+    /// [`Lab::build`] whose target store is set up by `authority`, which
+    /// returns the claim of the writer it leaves (the old writer).
+    fn build_over(
+        known: bool,
+        route: Option<Route>,
+        authority: impl FnOnce(&Arc<Memory>) -> Claim,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let store = tenants::Store::load(directory.path()).unwrap();
         if known {
@@ -105,7 +123,7 @@ impl Lab {
             .create(snapshot, NOW)
             .unwrap();
         let target = Arc::new(Memory::default());
-        let writer = served_by(&target, AUTHORITY, profile, headless);
+        let writer = authority(&target);
         Self {
             directory,
             control,
@@ -415,6 +433,63 @@ fn edit_json(memory: &Memory, name: &str, edit: impl FnOnce(&mut Value)) {
     let mut value: Value = serde_json::from_slice(&memory.raw(name).unwrap()).unwrap();
     edit(&mut value);
     memory.set_raw(name, &serde_json::to_vec(&value).unwrap());
+}
+
+/// The seed-publish seed ID (`<seed-id>.seed-receipt.json`).
+const SEED_ID: &str = "5eed5eed5eed5eed5eed5eed5eed5eed";
+
+/// A seed for the seed-publish facade (DD-009 decision 23(c)) and what its
+/// publication needs beside the target's coordination store: the staging
+/// directory, the archive's data store and the admitted backup policy.
+struct Seed {
+    staging: tempfile::TempDir,
+    data: Arc<Memory>,
+    config: SeedConfig,
+    policy: cloud_backup::PolicyCapture,
+}
+
+impl Seed {
+    fn new() -> Self {
+        Self {
+            staging: tempfile::tempdir().unwrap(),
+            data: Arc::new(Memory::default()),
+            config: SeedConfig::new(3, Encryption::None, br#"{"mode":"empty"}"#).unwrap(),
+            policy: cloud_backup::fake::policy_capture(),
+        }
+    }
+
+    /// Runs seed-publish against `target`'s authority, archive sets and
+    /// lifecycle guard, all under the target's coordination prefix.
+    fn publish(&self, target: &Arc<Memory>) -> Result<PublishReceipt, ApiError> {
+        let authority = AuthorityStore::new(target.clone(), AUTHORITY.into());
+        let sets = Sets::new(target.clone(), self.data.clone(), false, AUTHORITY.into());
+        let guards = Guards::new(target.clone(), AUTHORITY);
+        bootstrap::seed_publish(&Publish {
+            authority: &authority,
+            sets: &sets,
+            guards: &guards,
+            policy: &self.policy,
+            installation: "installation",
+            scope: "scope",
+            staging: self.staging.path(),
+            seed_id: SEED_ID,
+            config: &self.config,
+        })
+    }
+}
+
+/// The claim of the writer that last claimed `target`'s authority, as its
+/// record names it (`verify_writer` compares the writer and the epoch).
+fn claimant(target: &Arc<Memory>) -> Claim {
+    let record = AuthorityStore::new(target.clone(), AUTHORITY.into())
+        .read()
+        .unwrap()
+        .record;
+    Claim {
+        writer_id: record.writer_id.clone().unwrap(),
+        epoch: record.epoch,
+        revision: record.revision,
+    }
 }
 
 /// The object names of an operation's records in the control store.
@@ -1564,11 +1639,13 @@ fn dd009_a_work_that_lost_the_claim_before_its_phase_two_existed_reports_unknown
 /// `transferred`.
 #[test]
 fn dd009_a_work_reports_blocked_only_when_no_t_can_follow() {
+    let record = Lab::managed().record();
     let landed = || {
         Ok(Stage::Landed {
             epoch: 2,
             receipt: "e".repeat(64),
             headless: false,
+            record: Box::new(record.clone()),
         })
     };
     let rows: [(&str, Result<Stage, ApiError>, bool, &str); 8] = [
@@ -2665,4 +2742,489 @@ fn cli_transfer_verbs_take_the_targets_store_only_where_they_act_on_it() {
     );
     assert!(USAGE.contains("| transfer-report --tenant <id> |"));
     assert!(USAGE.contains("| transfer --tenant <id> --request-file <file> |"));
+}
+
+/// Review ac151bd1 test 6, end to end with the seed-publish facade
+/// (decision 23(c)): seed-publish creates the managed authority from the
+/// seed's lineage and publishes the seed as its E=1 head; the transfer verbs
+/// then move it to E=2 with the seed set as the base. The transfer keeps its
+/// slot (T moved a head, so the steps after T remain) and enables writes for
+/// the successor. The seed publisher is fenced, and a rerun of seed-publish
+/// refuses (`seed_publish_base_present`) with nothing written.
+#[test]
+fn dd009_a_published_seed_is_the_base_of_its_first_transfer() {
+    let seed = Seed::new();
+    let mut published = None;
+    let lab = Lab::build_over(false, None, |target| {
+        published = Some(seed.publish(target).unwrap());
+        claimant(target)
+    });
+    let receipt = published.unwrap();
+    let seeded = lab.record();
+    assert_eq!(
+        (seeded.epoch, seeded.base.as_ref(), seeded.head.as_ref()),
+        (1, None, Some(&receipt.head))
+    );
+    assert_eq!(seeded.writer_id.as_ref(), Some(&receipt.writer_id));
+    assert_eq!(seeded.writer_profile, Some(WriterProfile::DisposableV1));
+    let report = lab.report(SEEDED).unwrap();
+    assert_eq!(report["target"]["lineage"], seeded.lineage.as_str());
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let worked = lab.work(&id, "worker-1").unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    assert_eq!(worked["transfer"]["epoch"], 2);
+    assert_eq!(worked["transfer"]["ended"], false);
+    let landed = lab.record();
+    assert_eq!(landed.epoch, 2);
+    assert_eq!(
+        landed.base.as_ref(),
+        Some(&receipt.head),
+        "the seed is the base"
+    );
+    assert!(landed.head.is_none() && landed.writer_id.is_none());
+    assert_eq!(
+        (&landed.lineage, landed.writer_profile),
+        (&seeded.lineage, Some(WriterProfile::DisposableV1))
+    );
+    assert!(
+        matches!(lab.slot(SEEDED), Some(Slot::Reserved { operation_id, .. }) if operation_id == id),
+        "{:?}",
+        lab.slot(SEEDED)
+    );
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    assert!(matches!(
+        store.verify_writer(&lab.writer),
+        Err(AuthorityError::Fenced { .. })
+    ));
+    let objects = lab.objects();
+    let refused = seed.publish(&lab.target).unwrap_err();
+    assert_eq!(refused.code, "seed_publish_base_present");
+    assert_eq!(lab.objects(), objects, "nothing written");
+}
+
+/// Review ac151bd1 test 6, the headless path: a seed-publish that stopped
+/// after its claim (its first archive upload refused) leaves a claimed
+/// authority with neither head nor base, and a rerun refuses
+/// (`seed_publish_claimed`). The managed transfer clears the claim: it is
+/// headless, so it ends at T (E=2, decision 28) and frees the tenant and the
+/// guard. Seed-publish then publishes at E=2, with the writer ID its claim
+/// generated (ruling R1). A second transfer moves the authority to E=3 with
+/// the seed as the base, and keeps its slot.
+#[test]
+fn dd009_a_stopped_seed_publish_is_cleared_by_a_headless_transfer_and_published_again() {
+    let seed = Seed::new();
+    let lab = Lab::build_over(false, None, |target| {
+        seed.data.fault(Op::Put, "", Fault::Refuse, 0, 1);
+        seed.publish(target).unwrap_err();
+        claimant(target)
+    });
+    let claimed = lab.record();
+    assert_eq!(claimed.epoch, 1);
+    assert!(
+        claimed.writer_id.is_some() && claimed.head.is_none() && claimed.base.is_none(),
+        "{claimed:?}"
+    );
+    let objects = lab.objects();
+    let refused = seed.publish(&lab.target).unwrap_err();
+    assert_eq!(refused.code, "seed_publish_claimed");
+    assert_eq!(lab.objects(), objects, "nothing written");
+
+    let report = lab.report(SEEDED).unwrap();
+    let first = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let worked = lab.work(&first, "worker-1").unwrap();
+    assert_eq!(worked["transfer"]["epoch"], 2, "{worked}");
+    assert_eq!(worked["transfer"]["ended"], true);
+    assert!(matches!(
+        lab.terminal(&first),
+        Some(TerminalOutcome::Transferred { .. })
+    ));
+    assert_eq!(lab.guard(), Some((State::Released, first.clone())));
+    assert!(matches!(
+        AuthorityStore::new(lab.target.clone(), AUTHORITY.into()).verify_writer(&lab.writer),
+        Err(AuthorityError::Fenced { .. })
+    ));
+
+    let receipt = seed.publish(&lab.target).unwrap();
+    assert_eq!((receipt.epoch, receipt.head.epoch), (2, 2));
+    let seeded = lab.record();
+    assert_eq!(
+        (seeded.epoch, seeded.base.as_ref(), seeded.head.as_ref()),
+        (2, None, Some(&receipt.head))
+    );
+    assert_eq!(seeded.writer_id.as_ref(), Some(&receipt.writer_id));
+    assert_ne!(seeded.writer_id, claimed.writer_id, "a fresh claim");
+    assert_eq!(
+        lab.guard(),
+        Some((State::Released, first.clone())),
+        "seed-publish never writes the guard"
+    );
+
+    let report = lab.report(SEEDED).unwrap();
+    assert_eq!(report["target"]["lifecycle_generation"], "2");
+    let second = lab.reserved(&request("transfer-2", SEEDED, &report));
+    let worked = lab.work(&second, "worker-2").unwrap();
+    assert_eq!(worked["transfer"]["epoch"], 3, "{worked}");
+    assert_eq!(worked["transfer"]["ended"], false);
+    let landed = lab.record();
+    assert_eq!(landed.epoch, 3);
+    assert_eq!(
+        landed.base.as_ref(),
+        Some(&receipt.head),
+        "the seed is the base"
+    );
+    assert!(landed.head.is_none() && landed.writer_id.is_none());
+    assert!(
+        matches!(lab.slot(SEEDED), Some(Slot::Reserved { operation_id, .. }) if operation_id == second),
+        "{:?}",
+        lab.slot(SEEDED)
+    );
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, second)));
+}
+
+/// A managed transfer of the seeded tenant whose T landed (E=2) while the
+/// write sealing it was refused: the work of `worker-1` fails, its phase
+/// two stays `Reconciling` (stage `dispatched`), the guard stays `Held`
+/// (no handoff) and the slot stays held. Returns the lab, the operation ID
+/// and its phase-two operation ID.
+fn landed_unsealed() -> (Lab, String, String) {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let control = lab.control.clone();
+    on_phase_two_write(&lab.control, "reconciling", move |_| {
+        control.fault(Op::Put, "failover-operations/", Fault::Refuse, 0, 1)
+    });
+    let error = lab.work(&id, "worker-1").unwrap_err();
+    assert_eq!(error.code, "transfer_indeterminate", "{}", error.message);
+    assert_eq!(lab.record().epoch, 2, "T landed");
+    let status = lab.status(&id);
+    assert_eq!(status["transfer"]["stage"], "dispatched", "{status}");
+    assert_eq!(lab.guard(), Some((State::Held, id.clone())));
+    let phase_two = status["transfer"]["phase_two_operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (lab, id, phase_two)
+}
+
+/// A managed transfer of the seeded tenant whose T was dispatched but did
+/// not land: its compare-and-swap's outcome was unknown and it was not
+/// applied, so the work fails with the phase two `Reconciling` and the
+/// authority unchanged at E=1. Returns the lab and the operation ID.
+fn dispatched_unlanded() -> (Lab, String) {
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let target = lab.target.clone();
+    before_dispatch(&lab.control, move || {
+        target.fault(Op::Put, "authority.json", Fault::Before, 0, 1)
+    });
+    let error = lab.work(&id, "worker-1").unwrap_err();
+    assert_eq!(error.code, "transfer_indeterminate", "{}", error.message);
+    assert_eq!(lab.record().epoch, 1, "T did not land");
+    assert_eq!(lab.status(&id)["transfer"]["stage"], "dispatched");
+    (lab, id)
+}
+
+/// `settle_landed` of transfer `id` over the target's authority.
+fn settle_landed(lab: &Lab, id: &str) -> Result<Option<TransferLanded>, ApiError> {
+    settle_over(lab, id, AUTHORITY)
+}
+
+/// `settle_landed` of transfer `id` over the authority under `prefix`.
+fn settle_over(lab: &Lab, id: &str, prefix: &str) -> Result<Option<TransferLanded>, ApiError> {
+    let deployments = lab.deployments();
+    transfer::settle_landed(
+        &deployments.ops,
+        &deployments.objects,
+        &authority(&lab.target, prefix),
+        &lab.intent(id),
+    )
+}
+
+/// The authority record and its version.
+fn observed(lab: &Lab) -> crate::server::authority::Observed {
+    AuthorityStore::new(lab.target.clone(), AUTHORITY.into())
+        .read()
+        .unwrap()
+}
+
+/// DD-009 decision 23(e), slice E (E2): T landed but the attempt that sent
+/// it ended before sealing it. A later settlement (`settle_landed`, as a
+/// resumer runs it) seals the phase two `TransferPrepared` on G4's exact
+/// `Landed`, reads it back and mints the `TransferLanded`: the operation,
+/// its lifecycle generation and phase-two operation, the epoch T moved to,
+/// the SHA-256 of the sealed bytes, not headless, and T's candidate record
+/// (E=2, the old head frozen as the base, no writer). It claims nothing (the
+/// operation's journal and fence are unchanged), writes no authority (the
+/// same record and version), keeps the guard `Held` and the slot held, and
+/// grants nothing: a fresh attempt's work is still refused, with nothing
+/// written. A second settlement writes nothing. The attempt that sent T
+/// then finishes its work (the handoff and T's journal step) with the same
+/// receipt. The sealed record outlives the authority: once the successor
+/// has claimed E=2 and published a head, a settlement still mints the same
+/// `TransferLanded`, writing nothing.
+#[test]
+fn dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes() {
+    let (lab, id, phase_two) = landed_unsealed();
+    let before = observed(&lab);
+    let fence = format!("{PREFIX}/operations/{id}/fence.json");
+    let kept = (
+        lab.control.raw(&journal_object(&id)),
+        lab.control.raw(&fence),
+        lab.target.raw(&guard_object()),
+        lab.slot(SEEDED),
+    );
+    let minted = settle_landed(&lab, &id).unwrap().expect("T landed");
+    let sealed = lab.control.raw(&phase_two_object(&phase_two)).unwrap();
+    assert_eq!(minted.operation_id(), id);
+    assert_eq!(
+        minted.lifecycle_generation(),
+        failover::api::DecimalU64::from(1)
+    );
+    assert_eq!(minted.phase_two_id(), phase_two);
+    assert_eq!(minted.epoch(), 2);
+    assert_eq!(minted.receipt(), sha256_hex(&sealed));
+    assert!(!minted.headless());
+    assert_eq!(minted.record(), &before.record);
+    assert_eq!(
+        before.record.base,
+        Some(head(10)),
+        "the old head is the base"
+    );
+    assert!(before.record.head.is_none() && before.record.writer_id.is_none());
+    let record: Value = serde_json::from_slice(&sealed).unwrap();
+    assert_eq!(record["status"]["phase"], "transfer_prepared");
+    assert_eq!(lab.status(&id)["transfer"]["stage"], "landed");
+    assert_eq!(observed(&lab), before, "the settlement wrote the authority");
+    assert_eq!(
+        (
+            lab.control.raw(&journal_object(&id)),
+            lab.control.raw(&fence),
+            lab.target.raw(&guard_object()),
+            lab.slot(SEEDED),
+        ),
+        kept,
+        "the settlement claimed, handed over or released"
+    );
+    let objects = lab.objects();
+    let again = settle_landed(&lab, &id).unwrap().unwrap();
+    assert_eq!(again.receipt(), minted.receipt());
+    assert_eq!(lab.objects(), objects, "a second settlement wrote");
+    let error = lab.work(&id, "worker-2").unwrap_err();
+    assert_eq!(error.code, "actuator_fence_unproven");
+    assert_eq!(lab.objects(), objects, "a fresh attempt wrote");
+
+    let worked = lab.work(&id, "worker-1").unwrap();
+    assert_eq!(worked["outcome"], "transferred", "{worked}");
+    assert_eq!(worked["transfer"]["receipt_digest"], minted.receipt());
+    assert_eq!(worked["transfer"]["journal_recorded"], true);
+    assert_eq!(worked["transfer"]["ended"], false);
+    assert_eq!(lab.guard(), Some((State::WriteEnabled, id.clone())));
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    let (successor, claimed) = store.claim(&store.read().unwrap(), 43).unwrap();
+    let mut next = head(20);
+    next.epoch = 2;
+    store.advance_head(&successor, &claimed, next).unwrap();
+    assert!(lab.record().head.is_some(), "the successor serves");
+    let objects = lab.objects();
+    let after = settle_landed(&lab, &id).unwrap().unwrap();
+    assert_eq!(after.receipt(), minted.receipt());
+    assert_eq!(
+        after.record(),
+        minted.record(),
+        "T's record, not the live one"
+    );
+    assert_eq!(
+        lab.objects(),
+        objects,
+        "a settlement after the successor wrote"
+    );
+}
+
+/// DD-009 decision 23(e), slice E (E2): only an exact `Landed` T settles.
+/// Before any phase two exists, and while T was never dispatched (the work
+/// refused the acknowledgement of a report the authority outran), there is
+/// nothing to settle (`None`). A dispatched T whose compare-and-swap did
+/// not land and whose version is not retired may still land:
+/// `transfer_indeterminate`. Once the old writer advanced its head under a
+/// new version at E, T can never land (`Lost`); once another claim moved
+/// the authority to E+1 without T's record, whether T landed cannot be read
+/// from it (`Overtaken`); both refuse `transfer_refused`. None of these
+/// writes anything, and the phase two stays where it was.
+#[test]
+fn dd009_e2_only_an_exact_landed_t_settles() {
+    let unchanged = |lab: &Lab, id: &str, expected: Result<(), &str>, contains: &str| {
+        let objects = lab.objects();
+        let authority = observed(lab);
+        let stage = lab.status(id)["transfer"]["stage"].clone();
+        match (settle_landed(lab, id), expected) {
+            (Ok(None), Ok(())) => {}
+            (Err(error), Err(code)) => {
+                assert_eq!(error.code, code, "{}", error.message);
+                assert!(error.message.contains(contains), "{}", error.message);
+            }
+            (other, _) => panic!("{contains}: {other:?}"),
+        }
+        assert_eq!(lab.objects(), objects, "{contains}: wrote");
+        assert_eq!(observed(lab), authority, "{contains}: wrote the authority");
+        assert_eq!(lab.status(id)["transfer"]["stage"], stage, "{contains}");
+    };
+
+    let lab = Lab::managed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    assert_eq!(lab.status(&id)["transfer"]["stage"], "absent");
+    unchanged(&lab, &id, Ok(()), "absent");
+
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    store
+        .advance_head(&lab.writer, &store.read().unwrap(), head(11))
+        .unwrap();
+    let error = lab.work(&id, "worker-1").unwrap_err();
+    assert_eq!(error.code, "transfer_acknowledgement_mismatch");
+    assert_eq!(lab.status(&id)["transfer"]["stage"], "not_dispatched");
+    unchanged(&lab, &id, Ok(()), "not dispatched");
+
+    let (lab, id) = dispatched_unlanded();
+    unchanged(
+        &lab,
+        &id,
+        Err("transfer_indeterminate"),
+        "outcome is unknown",
+    );
+
+    let (lab, id) = dispatched_unlanded();
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    store
+        .advance_head(&lab.writer, &store.read().unwrap(), head(11))
+        .unwrap();
+    unchanged(
+        &lab,
+        &id,
+        Err("transfer_refused"),
+        "T did not land and never can",
+    );
+
+    let (lab, id) = dispatched_unlanded();
+    let store = AuthorityStore::new(lab.target.clone(), AUTHORITY.into());
+    let current = store.read().unwrap();
+    let mut foreign = current.record.clone();
+    foreign.epoch += 1;
+    foreign.base = foreign.head.take().or(foreign.base);
+    foreign.writer_id = None;
+    foreign.claimed_unix_ms = None;
+    foreign.phase = Phase::Recovering;
+    foreign.revision = "d".repeat(32);
+    store.transfer_exact(&current, &foreign).unwrap();
+    assert_eq!(lab.record(), foreign, "another operation's T");
+    unchanged(
+        &lab,
+        &id,
+        Err("transfer_refused"),
+        "moved past the transfer's epoch",
+    );
+}
+
+/// DD-009 decision 23(e), slice E (E2): a settlement proves what it seals.
+/// Each row starts from a T that landed unsealed, changes one thing, and the
+/// settlement refuses with nothing written (the phase two stays
+/// `Reconciling`): the guard released, or held by another operation; the
+/// tenant's slot held by another operation; the reservation claim removed,
+/// or superseded by a newer claim of the target; the authority of another
+/// prefix (refused before anything is read). A requested cancellation does
+/// not stop a settlement (FR-006). A sealed record changed after the seal
+/// no longer reads back, so nothing is minted from it.
+#[test]
+fn dd009_e2_a_settlement_refuses_what_it_cannot_prove() {
+    fn claim(lab: &Lab) -> String {
+        lab.control
+            .names()
+            .into_iter()
+            .find(|name| name.contains("failover-reservations/"))
+            .unwrap()
+    }
+    type Edit = fn(&Lab, &str) -> &'static str;
+    let rows: [(&str, Edit, &str); 6] = [
+        (
+            "guard released",
+            |lab, _| {
+                edit_json(&lab.target, &guard_object(), |guard| {
+                    guard["state"] = json!("released")
+                });
+                AUTHORITY
+            },
+            "operation_terminal",
+        ),
+        (
+            "guard held by another operation",
+            |lab, _| {
+                edit_json(&lab.target, &guard_object(), |guard| {
+                    guard["operation_id"] = json!("f".repeat(32))
+                });
+                AUTHORITY
+            },
+            "lifecycle_guard_held",
+        ),
+        (
+            "slot held by another operation",
+            |lab, _| {
+                edit_json(&lab.control, CONTROL, |state| {
+                    state["lifecycle"][0]["slot"]["operation_id"] = json!("f".repeat(32))
+                });
+                AUTHORITY
+            },
+            "lifecycle_slot_foreign",
+        ),
+        (
+            "claim removed",
+            |lab, _| {
+                lab.control.remove(&claim(lab));
+                AUTHORITY
+            },
+            "transfer_refused",
+        ),
+        (
+            "claim superseded",
+            |lab, _| {
+                let name = claim(lab);
+                let newer = name.replace(&format!("{:020}.json", 2), &format!("{:020}.json", 3));
+                assert_ne!(newer, name);
+                lab.control.set_raw(&newer, b"{}");
+                AUTHORITY
+            },
+            "transfer_refused",
+        ),
+        (
+            "another prefix",
+            |_, _| "other/",
+            "lifecycle_target_mismatch",
+        ),
+    ];
+    for (name, edit, code) in rows {
+        let (lab, id, _) = landed_unsealed();
+        let prefix = edit(&lab, &id);
+        let objects = lab.objects();
+        let authority = observed(&lab);
+        let error = settle_over(&lab, &id, prefix).unwrap_err();
+        assert_eq!(error.code, code, "{name}: {}", error.message);
+        assert_eq!(lab.objects(), objects, "{name}: wrote");
+        assert_eq!(observed(&lab), authority, "{name}: wrote the authority");
+        assert_eq!(lab.status(&id)["transfer"]["stage"], "dispatched", "{name}");
+    }
+
+    let (lab, id, phase_two) = landed_unsealed();
+    edit_json(&lab.control, CONTROL, |state| {
+        state["lifecycle"][0]["slot"]["cancellation_requested"] = json!(true)
+    });
+    let minted = settle_landed(&lab, &id).unwrap().expect("settled");
+    assert_eq!(minted.epoch(), 2);
+    edit_json(&lab.control, &phase_two_object(&phase_two), |record| {
+        record["status"]["operation_generation"] = json!("99")
+    });
+    let objects = lab.objects();
+    let error = settle_landed(&lab, &id).unwrap_err();
+    assert_eq!(error.code, "transfer_refused", "{}", error.message);
+    assert_eq!(lab.objects(), objects, "a changed seal: wrote");
 }

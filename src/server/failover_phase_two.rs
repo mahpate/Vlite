@@ -18,9 +18,12 @@
 //! production only by the lifecycle module: by the decision-23 entry point
 //! (`lifecycle::transfer`), which `tenant-deployment work` runs for a
 //! lifecycle transfer (the lifecycle wrapper over the production adapter,
-//! on the production slot port `ControlSlots`, CR-S5-L1), and by
-//! `lifecycle::stage`, which only reads a transfer's journal. A legacy
-//! target still refuses at step 4 there.
+//! on the production slot port `ControlSlots`, CR-S5-L1), by
+//! `lifecycle::stage`, which only reads a transfer's journal, and by
+//! `lifecycle::resume::settle` (decision 23(e), slice E), which settles a
+//! dispatched T for a resumer and seals only G4's exact `Landed`, over an
+//! adapter that reads the authority and checks custody and nothing else.
+//! A legacy target still refuses at step 4 there.
 //! There is no production actuator, host or ARM permission source, and the
 //! manual and automatic failover shortcuts are unchanged.
 //! Production guards, routes and qualification gates are unchanged.
@@ -1033,6 +1036,14 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         if observed.etag.is_empty() || observed.etag == expected.etag {
             return Err(Error::Indeterminate);
         }
+        self.seal_landed(&current, observed)
+    }
+
+    /// Seals `current`, a dispatched (`Reconciling`) record whose T
+    /// `observed` shows landed (the exact candidate under a retired
+    /// version), `TransferPrepared` with that observation.
+    fn seal_landed(&mut self, current: &Retained, observed: Snapshot) -> Result<Status, Error> {
+        let execution = current.record.execution.as_ref().ok_or(Error::Invalid)?;
         // A matching CAS settles the authority write, not the exclusion of
         // the old writer. Do not seal a new terminal record without both.
         // Sealing only settles a T that landed, so a requested cancellation
@@ -1047,7 +1058,55 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         });
         let execution = next.execution.as_mut().ok_or(Error::Invalid)?;
         execution.terminal_digest = Some(seal(&next.intent, &next.status, execution)?);
-        Ok(self.persist(&current, next)?.record.status)
+        Ok(self.persist(current, next)?.record.status)
+    }
+
+    /// DD-009 decision 23(e), slice E (E2): settles a dispatched T for a
+    /// resumer that holds no fence of the operation (its attempt ended
+    /// after the dispatch). Like [`Self::history`] it reads the authority
+    /// once and judges that read by G4 ([`verdict`]). Only an exact
+    /// `Landed` is sealed `TransferPrepared`, through the seal `reconcile`
+    /// uses, so the step-4 safety is checked again (settling); `Lost`,
+    /// `Overtaken` and a version not yet retired (`Indeterminate`) are
+    /// returned unsealed. Every answer but `NotDispatched` first re-reads
+    /// the reservation claim (F2), a sealed record's too, so a superseded
+    /// operation is `Stale` and only `history` settles it. It never
+    /// reserves, reports, acknowledges, prepares, dispatches or retires a
+    /// version: the adapter's CAS and barrier are never called.
+    fn settle(&mut self, id: &str, owner: &str) -> Result<TransferHistory, Error> {
+        let current = self.load(id)?;
+        let Some(execution) = current.record.execution.as_ref() else {
+            return unreserved(&current.record);
+        };
+        if execution.reservation.owner != owner {
+            return Err(Error::Ownership);
+        }
+        match current.record.status.phase {
+            OperationPhase::TransferPrepared => {
+                self.check_claim(&execution.reservation)?;
+                return Ok(TransferHistory::Landed);
+            }
+            OperationPhase::Reconciling => {}
+            OperationPhase::Reserved
+            | OperationPhase::ReportReady
+            | OperationPhase::Acknowledged
+            | OperationPhase::TransferPending
+            | OperationPhase::Cancelled => return Ok(TransferHistory::NotDispatched),
+            _ => return Err(Error::Invalid),
+        }
+        self.check_claim(&execution.reservation)?;
+        let expected = execution.expected.as_ref().ok_or(Error::Invalid)?;
+        let candidate = execution.candidate.as_ref().ok_or(Error::Invalid)?;
+        let observed = self
+            .adapter
+            .authority(&current.record.intent.intent.target)?;
+        match verdict(expected, candidate, &observed)? {
+            TransferHistory::Landed => {
+                self.seal_landed(&current, observed)?;
+                Ok(TransferHistory::Landed)
+            }
+            other => Ok(other),
+        }
     }
 
     /// DD-009 S5 G4: settles an operation's T as history. It checks no
@@ -1059,15 +1118,7 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     fn history(&mut self, id: &str) -> Result<TransferHistory, Error> {
         let current = self.load(id)?;
         let Some(execution) = current.record.execution.as_ref() else {
-            // Never reserved, so never dispatched: the accepted record, or
-            // the one `cancel_accepted` writes (review CR-S5-3). Exactly
-            // those two; any other execution-less record is not history.
-            let (status, intent) = (&current.record.status, &current.record.intent);
-            return if *status == initial_status(intent) || *status == cancelled_status(intent) {
-                Ok(TransferHistory::NotDispatched)
-            } else {
-                Err(Error::Invalid)
-            };
+            return unreserved(&current.record);
         };
         match current.record.status.phase {
             OperationPhase::TransferPrepared => return Ok(TransferHistory::Landed),
@@ -1084,32 +1135,61 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         let observed = self
             .adapter
             .authority(&current.record.intent.intent.target)?;
-        let (now, before) = (&observed.record, &expected.record);
-        if now.installation_id != before.installation_id
-            || now.scope_id != before.scope_id
-            || now.lineage != before.lineage
-        {
-            return Err(Error::Binding);
-        }
-        if observed.etag.is_empty() {
-            return Err(Error::Invalid);
-        }
-        if observed.etag == expected.etag {
-            // Not retired: a CAS in flight on this version could still land.
-            return Err(if observed == *expected {
-                Error::Indeterminate
-            } else {
-                Error::Invalid
-            });
-        }
-        if now == candidate {
-            return Ok(TransferHistory::Landed);
-        }
-        match now.epoch.cmp(&before.epoch) {
-            std::cmp::Ordering::Equal => Ok(TransferHistory::Lost),
-            std::cmp::Ordering::Greater => Ok(TransferHistory::Overtaken),
-            std::cmp::Ordering::Less => Err(Error::Invalid),
-        }
+        verdict(expected, candidate, &observed)
+    }
+}
+
+/// DD-009 S5 G4: the history of an operation without an execution. It was
+/// never reserved, so it never dispatched: the accepted record, or the one
+/// `cancel_accepted` writes (review CR-S5-3). Exactly those two; any other
+/// execution-less record is not history.
+fn unreserved(record: &OperationRecord) -> Result<TransferHistory, Error> {
+    let (status, intent) = (&record.status, &record.intent);
+    if *status == initial_status(intent) || *status == cancelled_status(intent) {
+        Ok(TransferHistory::NotDispatched)
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+/// DD-009 S5 G4: what one read `observed` of a dispatched operation's
+/// authority says of its T, the CAS from `expected` to `candidate`. The
+/// same installation, scope and lineage are required (else `Binding`) and a
+/// version (else `Invalid`). While `expected`'s version is not retired, a
+/// CAS in flight on it could still land: `Indeterminate` if the record is
+/// still `expected`'s, else `Invalid`. Under a retired version: `Landed`
+/// only for exactly `candidate`; otherwise `Lost` at E, `Overtaken` past
+/// it, and `Invalid` below it.
+fn verdict(
+    expected: &Snapshot,
+    candidate: &Record,
+    observed: &Snapshot,
+) -> Result<TransferHistory, Error> {
+    let (now, before) = (&observed.record, &expected.record);
+    if now.installation_id != before.installation_id
+        || now.scope_id != before.scope_id
+        || now.lineage != before.lineage
+    {
+        return Err(Error::Binding);
+    }
+    if observed.etag.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if observed.etag == expected.etag {
+        // Not retired: a CAS in flight on this version could still land.
+        return Err(if observed == expected {
+            Error::Indeterminate
+        } else {
+            Error::Invalid
+        });
+    }
+    if now == candidate {
+        return Ok(TransferHistory::Landed);
+    }
+    match now.epoch.cmp(&before.epoch) {
+        std::cmp::Ordering::Equal => Ok(TransferHistory::Lost),
+        std::cmp::Ordering::Greater => Ok(TransferHistory::Overtaken),
+        std::cmp::Ordering::Less => Err(Error::Invalid),
     }
 }
 
