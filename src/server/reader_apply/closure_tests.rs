@@ -335,6 +335,29 @@ fn fixture() -> (
     (env, verified, fake)
 }
 
+fn fixture_with_old_closures(
+    count: u64,
+) -> (
+    crate::server::cloud_recovery::tests::Env,
+    VerifiedEnrollment,
+    Fake,
+) {
+    let (env, verified, fake) = fixture();
+    assert!(count >= 1);
+    for n in 1..count {
+        let mut closure = fake.plan.borrow().inventory.current[0].clone();
+        closure.head.sequence += n;
+        closure.head.chain_sha256 = format!("{n:064x}");
+        fake.plan
+            .borrow_mut()
+            .inventory
+            .current
+            .push(closure.clone());
+        fake.closures.borrow_mut().push(closure);
+    }
+    (env, verified, fake)
+}
+
 impl ClosureIndex for Fake {
     fn owner(&self, binding: &Binding) -> Result<Owner> {
         if binding != &self.plan.borrow().binding {

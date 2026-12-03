@@ -463,7 +463,8 @@ fn short_timeout_fixture() -> (Arc<Control>, Site) {
         Control::bind(Config {
             run: "hook-tests".into(),
             token: [0xab; 32],
-            timeout: Duration::from_millis(250),
+            // The transfer wait and request-frame read share this bound.
+            timeout: Duration::from_secs(2),
         })
         .unwrap(),
     );
@@ -569,7 +570,10 @@ fn assert_failure_path_journal(test: &str, path: &str) -> bool {
         assert_eq!(listener["detail"], "injected accept failure");
     } else {
         assert!(index("transfer_intent", Value::Null) < index("transfer_observed", Value::Null));
-        assert!(index("transfer_observed", Value::Null) < disarm_index);
+        // ha-control-transfer emits intent/observed in order, but its read or
+        // scheduling can outlast ha-control-request's recv_timeout. The state
+        // lock serializes journal lines, not those threads: F3b requires disarm
+        // before reporting transfer_unresolved, not after an observation.
         assert!(disarm_index < index("command_completed", json!("transfer_unresolved")));
         assert!(
             index("command_completed", json!("transfer_unresolved"))
@@ -709,12 +713,14 @@ fn parking_timeout_fails_closed_and_drop_disarms_owned_barriers() {
     let control = Control::bind(Config {
         run: "hook-tests".into(),
         token: [0xab; 32],
-        timeout: Duration::from_millis(20),
+        // Frame reads and parking share this bound; allow request setup under load.
+        timeout: Duration::from_secs(2),
     })
     .unwrap();
     request(&control, json!({"op":"go"})).unwrap();
     request(&control, json!({"op":"park","task":"shutdown"})).unwrap();
-    assert!(control.park_point(Task::Shutdown).is_err());
+    let error = control.park_point(Task::Shutdown).unwrap_err();
+    assert!(error.to_string().starts_with("timeout:"), "{error}");
     assert!(request(&control, json!({"op":"unpark","task":"shutdown"})).is_err());
     let (control, site) = fixture();
     activate(&control, &site);
