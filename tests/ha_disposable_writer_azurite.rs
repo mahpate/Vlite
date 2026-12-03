@@ -2719,7 +2719,8 @@ s7_test! {
             ("not JSON", b"{\"schema\": \n".to_vec()),
             ("an array", b"[]\n".to_vec()),
         ];
-        let edits: Vec<(&str, fn(&mut Value))> = vec![
+        type Edit = (&'static str, fn(&mut Value));
+        let edits: Vec<Edit> = vec![
             ("an unknown top-level field", |v| v["extra"] = json!(1)),
             ("no volume", |v| { v.as_object_mut().unwrap().remove("volume"); }),
             ("another schema", |v| v["schema"] = json!("vlite.writer-image-measurement/2")),
@@ -2871,7 +2872,8 @@ s7_test! {
         capacity::check_probe(&measurement, capacity::Measured::Parent, &platform).unwrap();
         let wrong = capacity::check_probe(&measurement, capacity::Measured::Root, &platform).unwrap_err();
         assert!(wrong.message().contains("measured the Parent, not the Root"), "{wrong}");
-        let drifts: [(&str, fn(&mut capacity::Platform)); 4] = [
+        type Drift = (&'static str, fn(&mut capacity::Platform));
+        let drifts: [Drift; 4] = [
             ("os", |p| p.os = "linux".into()),
             ("architecture", |p| p.architecture = "x86_64".into()),
             ("filesystem", |p| p.filesystem = "ext4".into()),
