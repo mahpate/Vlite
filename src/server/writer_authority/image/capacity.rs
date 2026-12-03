@@ -145,24 +145,12 @@ impl CapacityFile {
 
     fn check_platform_path(&self, root: &Path) -> Evidence<()> {
         let mismatch = Unknown::Invalid("capacity platform drift");
-        if self.platform.os != std::env::consts::OS
-            || self.platform.architecture != std::env::consts::ARCH
-            || self.platform.filesystem != filesystem(root).map_err(|_| mismatch.clone())?
+        let observed = observe_platform(root)?;
+        if self.platform.os != observed.os
+            || self.platform.architecture != observed.architecture
+            || self.platform.filesystem != observed.filesystem
+            || self.platform.binary_sha256 != observed.binary_sha256
         {
-            return Err(mismatch);
-        }
-        let path = std::env::current_exe().map_err(|_| mismatch.clone())?;
-        let mut file = File::open(path).map_err(|_| mismatch.clone())?;
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).map_err(|_| mismatch.clone())?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-        }
-        if format!("{:x}", hash.finalize()) != self.platform.binary_sha256 {
             return Err(mismatch);
         }
         Ok(())
@@ -193,6 +181,28 @@ impl CapacityFile {
             inodes: e.additional_peak_inodes,
         })
     }
+}
+
+pub(in crate::server) fn observe_platform(root: &Path) -> Evidence<Platform> {
+    let mismatch = Unknown::Invalid("capacity platform drift");
+    let filesystem = filesystem(root).map_err(|_| mismatch.clone())?;
+    let path = std::env::current_exe().map_err(|_| mismatch.clone())?;
+    let mut file = File::open(path).map_err(|_| mismatch.clone())?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| mismatch.clone())?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(Platform {
+        os: std::env::consts::OS.into(),
+        architecture: std::env::consts::ARCH.into(),
+        filesystem,
+        binary_sha256: format!("{:x}", hash.finalize()),
+    })
 }
 
 fn invalid(reason: &str) -> String {

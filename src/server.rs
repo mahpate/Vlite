@@ -109,6 +109,7 @@ pub use tenant_provisioning::{
     TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command,
 };
 pub use writer_authority::{WriterAuthority, authority_command};
+pub use writer_authority::image::probe::command as writer_image_probe;
 
 #[doc(hidden)]
 pub use writer_authority::image::reader::{
