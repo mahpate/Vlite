@@ -14,6 +14,10 @@ Native Linux P3, P8, C1 and the Linux PM3/PM7 kills need coordinator replay.
 The prescribed insertion order also conflicts with rustfmt, as detailed below.
 No Linux result or all-eight-mutants-killed result is claimed.
 
+**Update (S2, 2026-12-03):** the Linux replay at the end of this record
+completes acceptance: native P3, P8, C1 and P5's 0500 case pass, and PM3 and
+PM7 are killed.
+
 Base: `bc1d1a8d2de045a15cc76ae62bcb624b73bf4018`.
 Tools: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`,
 `cargo 1.99.1 (5f94df478 2026-08-27)`.
@@ -162,3 +166,47 @@ Windows fault-barrier root-validation path. The full library suite retained
 its 10 ignored tests. The broader workspace/all-target/all-feature Clippy
 matrix from the general split preamble was not run; the two feature-specific
 Clippy commands explicitly requested for this task were run instead.
+
+## Replay on the S2 branch and native Linux results (S2, 2026-12-03)
+
+**Merge.** `27fb9ac4` (pool `a1efaac4`, plus the coordinator's commit that
+applies rustfmt's order to the two frozen declarations) is merged into
+`mahpate-ha-s2-disposable-image` as `4ae24efc`. That order resolves the
+frozen-order conflict above.
+
+**A batch CI failure, then the fix.** On native Linux (ubuntu-latest stable,
+ubuntu-arm and the docker job), P3 failed: `validate_root` refused the
+fixture's 0755 temporary directory (`writer_image_root_unverified: … has mode
+755; group and other must have no access`). The refusal was correct and the
+fixture was wrong; a Windows peer cannot see mode bits. `a1bc334f` sets the
+root to 0700 on Unix before `validate_root` (test only).
+
+**Linux runs** (WSL Ubuntu 24.04, rustc 1.99.1, kernel
+6.18.58.1-microsoft-standard-WSL2, as root: euid 0, umask 0022):
+
+- Tree `2ee10cbb` (this slice with the P3 fix, plus C2b and its ruling):
+  - `cargo test --locked --features server --lib -- server::writer_authority::image`:
+    78 passed, 1 failed. With `server ha-fault-barriers`: 78 passed, 1 failed.
+    All eight probe tests pass in both builds, among them native P3, P8 and
+    P5 with its 0500 case. The failure is C2b's J12, fixed in `37f4b3d2`
+    (C2b evidence).
+  - `cargo test --locked --features server --test server_cli -- writer_image_probe`:
+    3 passed (C1, C2 and C3; C1 runs natively for the first time). With
+    `server ha-fault-barriers`: 3 passed.
+- Tree `d44d6c32` (the push): the image module passes 79 of 79 in both
+  builds, as root and again as an unprivileged user (uid 65534, no
+  capabilities). Only that user run shows that P5's 0500 case needs no write
+  access: root ignores directory permission bits. The commands are listed
+  with the C2b evidence's checks.
+
+**Mutants** (Linux, single edits in copies outside the checkout,
+`cargo test --locked --features server --lib -- server::writer_authority::image::probe`,
+base `2ee10cbb`):
+
+| Mutant | Single edit | Observed result |
+|---|---|---|
+| PM3 | `.f_bavail` replaced by `.f_bfree` in `probe.rs` | Killed by P8 `the_volume_is_statvfs_of_the_measured_directory`: 7 passed, 1 failed (`available_bytes` 678,708,187,136, outside the independent `f_bavail` window) |
+| PM7 | `std::env::consts::OS` replaced by `FAMILY` in `capacity.rs` | Killed by P2 `the_platform_is_the_running_binary_os_architecture_and_filesystem`: 7 passed, 1 failed (the manifest says `unix`; the test expects `linux`) |
+
+All eight named mutants are now killed: PM1, PM2, PM4, PM5, PM6 and PM8 on
+the peer, PM3 and PM7 here.

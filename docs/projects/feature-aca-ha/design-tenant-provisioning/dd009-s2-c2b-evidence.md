@@ -25,6 +25,10 @@ J14 exercises maximum-length non-escaping strings and passes; it does not prove
 the stronger, impossible universal guarantee. Resolving this requires a normative
 change to the permitted strings, summary size, or format, outside this slice.
 
+**Update (S2, 2026-12-03):** coordinator ruling 31(c)-C2b makes that normative
+change: persisted strings are JSON-inert printable ASCII, so the guarantee now
+holds by construction. See the end of this record.
+
 ## Environment and artifacts
 
 - Windows, `x86_64-pc-windows-msvc`.
@@ -133,3 +137,97 @@ against the actual Rust serializer and validator: **1 passed, 0 failed,
 and the write-nothing oversized-summary refusal, rather than asserting the
 frozen bound holds. Its source and output are `escape_probe.rs` and
 `summary-escape-rust.log`; it was never added to the checkout.
+
+## Ruling 31(c)-C2b and the Linux replay (S2, 2026-12-03)
+
+**Merge.** `b8fdcbfa` is merged into `mahpate-ha-s2-disposable-image` as
+`2401801c`.
+
+**The ruling** (coordinator, after this run): every string the journal
+persists is JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`.
+`2ee10cbb` implements it:
+
+- `inert()` is required by `bounded()`, so it covers every bounded field: a
+  reservation ID, an `Unsettled` reason, a set ID, an object's name and role,
+  a confirmed name, a head's set ID and a revision.
+- It is checked on append (`validate_entry`, `Invalid("work entry invalid")`,
+  nothing written) and on read. A checksummed line goes through
+  `validate_entry`, and a summary's state through `validate_state`; a
+  violation either way is `Invalid("work journal corrupt")`.
+- **The one exception is a reclaim's `etag`.** Azure ETags are quoted
+  (`"0x8D…"`), so an `etag` is printable ASCII of 1 to 256 bytes, with `"`
+  and `\` admitted. Only a `spool_reclaimed` line carries one. A reclaim
+  closes its spool, so no summary ever holds an ETag, and the line stays far
+  below `MAX_LINE_BYTES`. The exception is for the coordinator's
+  confirmation.
+- No persisted field carries arbitrary text, so no field had to be capped or
+  kept out of the summary.
+
+**The bounds now hold by construction.** Both size refusals stay as
+fail-closed guards that no valid state reaches.
+
+- Summary: an item costs at most 2,206 bytes: a one-object debt ticket with
+  an advanced head, every field at its maximum. At B_s items, J14 pins the
+  worst-case summary at exactly 9,036,016 bytes, under the 16,777,216-byte
+  `SUMMARY_MAX_BYTES`, and a rotation at that state succeeds. The figure was
+  computed independently from the field maxima and the compact JSON form,
+  then pinned.
+- Line: the largest valid line is 39,367 bytes, under the 65,536-byte
+  `MAX_LINE_BYTES`. It is an `uploads_registered` of 32 objects with every
+  field at its maximum and sequence `u64::MAX`. J12 pins it. The other kinds
+  peak at 33,665 bytes (`uploads_settled`), 2,747 (`spool_reclaimed`, its
+  ETag fully escaped), 760 (`spool_settled`) and 611 (`spool_reserved`).
+
+**J12 under the ruling (a Linux finding).** J12's "too large" case built
+object names of U+0001, which JSON escapes six-fold. Under the ruling such a
+name is invalid, so the append now refuses earlier, with
+`Invalid("work entry invalid")`, and the first Linux run of `2ee10cbb` failed
+J12. `37f4b3d2` updates J12 (test only): the escaping name refuses as invalid
+and writes nothing, the maximal entry is valid, and its line is pinned at
+39,367 bytes.
+
+**A lint finding.** All-features clippy refused J17's two function-pointer
+table types (`clippy::type_complexity`). `d44d6c32` names them (test only).
+
+**Red first** (Linux, the new tests against the pre-ruling `journal.rs` of
+`b8fdcbfa`, `cargo test --locked --features server --lib -- server::writer_authority::image::journal`):
+16 passed, 1 failed. The failure is J17
+`persisted_strings_are_json_inert_printable_ascii`.
+
+**J16 on Unix.** `the_journal_is_owner_only` passes natively on Linux, both as
+root and as an unprivileged user (below).
+
+**Mutants** (Linux, single edits in copies outside the checkout, the same
+command and selector, base `2ee10cbb`):
+
+| Mutant | Single edit | Observed result |
+|---|---|---|
+| JM19 | `bounded()` without `inert(s)` | Killed by J17: 16 passed, 1 failed |
+| JM20 | `etag()` held to `inert(s)`, so a quoted ETag refuses | Killed by J17: 15 passed, 2 failed. The other failure is J12, which also fails on unmutated `2ee10cbb` (above), so it is not counted. |
+
+All 20 named mutants are killed: JM1 to JM18 on the peer, JM19 and JM20 here.
+
+**Checks on the pushed tree `d44d6c32`** (C2a and C2b together; WSL Ubuntu
+24.04, rustc 1.99.1, as root unless stated):
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`:
+  exit 0. Its first run, on `37f4b3d2`, refused J17's table types (above).
+- `cargo test --locked --features server --lib -- server::writer_authority::image`:
+  79 passed, 0 failed. With `server ha-fault-barriers`: 79 passed, 0 failed.
+- The same two test binaries rerun as an unprivileged user, uid and gid 65534
+  with no capabilities (`setpriv --reuid=65534 --regid=65534 --clear-groups
+  --inh-caps=-all --bounding-set=-all`; `CapPrm` and `CapEff` 0): 79 passed,
+  0 failed, each. Root ignores directory permission bits, so only this run
+  shows that the probe measures a 0500 directory without write access (P5),
+  and that the owner checks hold for a non-root owner (P3, J16).
+- `cargo test --locked --features server --lib --no-fail-fast` on
+  `37f4b3d2`: 3523 passed, 0 failed, 10 ignored. `d44d6c32` changes only
+  J17's types.
+- `cargo test --locked --features server --test server_cli -- writer_image_probe`
+  on `2ee10cbb`: 3 passed; with `server ha-fault-barriers`: 3 passed. Since
+  then only `#[cfg(test)]` code has changed, so the binary is the same.
+- `python tests/api_reference.py`: OK, 952 public API items, unchanged.
+- `python tests/graph_build_boundary.py`: OK, 10 tests, in a clean detached
+  worktree of `d44d6c32`. The lane's `git archive` extraction has no `.git`,
+  so its `git grep` test cannot run there.
