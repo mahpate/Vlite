@@ -536,6 +536,26 @@
 
      The other rows are mine. They follow decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer.
 
+## 7. Retired configuration records (slice F, D3 ruling 4)
+
+- **Ruling.** Retire each hash-only `configurations` record that a document fully supersedes, so each fact has one source. Bind a record to its document only if it carries information the documents don't.
+- **Before.** s8-inputs version 4 required `configurations.writer`, `archiveAuthority` and `trustGateway`. Validation checked only that each file's SHA-256 matched: nothing read them, and nothing tied them to what the apps run.
+- **Decision.** All three are retired and none is bound, because each is superseded in full:
+
+| Record | Superseded by | Why nothing is left to bind |
+|---|---|---|
+| `writer` | `bodies.w0` and `bodies.w1`; `documents.archive-target`, `backend-trust` and `control-target`; `configurations.budget` | The bodies hold each writer's exact command line, which body admission checks per role. Every file a writer reads under `/run/vlite` is one of those documents, the archive policy (`configurations.budget`) or the public key bundle generated in-run. The disposable profile itself comes from the authority marker, not a file (decision 20(h)). |
+| `archiveAuthority` | `documents.archive-target`; `identity` | The target names the run account, the data and coordination containers, the prefix and managed identity. `identity` holds the installation, scope, lineage and writer profile that seed-publish records. |
+| `trustGateway` | `documents.gateway-config` and `documents.backend-trust`; gateway-keygen | The two documents hold the gateway's and the writers' trust settings. The signing key and public bundle are generated in-run (D3 ruling 2), so no input file can hold them. |
+
+- **Effect.** s8-inputs is now version 5, and a version-4 manifest refuses as an unknown version. A manifest that still has one of the three refuses with its reason, `configurations.<name> is retired (D3 ruling 4)`, as `configurations.reader` does under decision 26.
+- **Kept.** `lifecycleFault` and `capacity` stay hash-only, because no document covers them. The writer-image capacity file of decision 24(d) is to replace `capacity`; its generator is part of the driver design. `budget` and `localImageHelp` are read and checked.
+- **Evidence** (pwsh 7.6 and Windows PowerShell 5.1, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set):
+  - green: `qualify-disposable-writer.test.ps1`, 2148 checks on both shells;
+  - red first: the new test against E4 `83a1dcf6`, made soft so every failure counts, fails 284 of 2046 checks, with 9 blocks throwing, on both shells. Every fixture is version 5, which E4 refuses, before any retired-record case runs;
+  - mutants: 11 against the harness, all killed except the control (F00). One mutant leaves each record unretired, one still requires version 4, one accepts version 4 or 5, one matches the retired names in any case, one never checks the retired map, one reopens `configurations` to any name, one stops requiring `capacity`, and one still requires `writer`;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+
 ## Not done
 
 - No Azure call (not even a read), no CI dispatch, and no code or PRD change.
