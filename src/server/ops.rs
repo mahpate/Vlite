@@ -937,23 +937,75 @@ pub(super) fn snapshot(
     db: &mut Database,
     directory: &FilePath,
 ) -> Result<(String, tempfile::NamedTempFile), ApiError> {
-    db.ensure_healthy()?;
-    // Periodic durability: a backup never holds commits the primary could lose.
-    db.sync()?;
+    prepare_snapshot(db)?;
     let name = admin::name("backup-");
     let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
+    copy_database(db, staged.as_file_mut())?.map_err(internal)?;
+    Ok((name, staged))
+}
+
+/// The health check and the durability sync a snapshot copy starts with:
+/// a backup never holds commits the primary could lose.
+pub(super) fn prepare_snapshot(db: &mut Database) -> Result<(), ApiError> {
+    db.ensure_healthy()?;
+    db.sync()?;
+    Ok(())
+}
+
+/// Copies the whole database into `out` from its first byte and syncs
+/// `out`. The database's file position is restored first, whatever the
+/// copy's own outcome, which is returned inside.
+fn copy_database(
+    db: &mut Database,
+    out: &mut std::fs::File,
+) -> Result<std::io::Result<u64>, ApiError> {
     let position = db.file.0.stream_position().map_err(internal)?;
-    let copied = (|| -> std::io::Result<()> {
+    let copied = (|| -> std::io::Result<u64> {
         db.file.0.seek(SeekFrom::Start(0))?;
-        std::io::copy(&mut db.file.0, staged.as_file_mut())?;
-        staged.as_file().sync_all()
+        let copied = std::io::copy(&mut db.file.0, out)?;
+        out.sync_all()?;
+        Ok(copied)
     })();
     db.file
         .0
         .seek(SeekFrom::Start(position))
         .map_err(internal)?;
-    copied.map_err(internal)?;
-    Ok((name, staged))
+    Ok(copied)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test fault: the next retained snapshot copy fails with this error
+    /// kind, after its file is created.
+    pub(super) static SPOOL_FAULT: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// DD-009 S6 slice B2: copies the database, after [`prepare_snapshot`] and
+/// under the owner lock, into a new owner-only file at `path` that nothing
+/// removes (decision 24(j)). A name that exists refuses, and a failed copy
+/// leaves whatever it wrote. A full volume is 507
+/// `writer_image_space_insufficient`. Returns the bytes copied.
+pub(super) fn copy_retained(db: &mut Database, path: &FilePath) -> Result<u64, ApiError> {
+    let failed = |action: &str, error: std::io::Error| {
+        let message = format!("cannot {action} the snapshot spool: {error}");
+        if super::writer_authority::image::is_full(&error) {
+            super::writer_authority::image::space_error(message)
+        } else {
+            internal(message)
+        }
+    };
+    let mut file =
+        super::cloud_backup::create_private_file(path).map_err(|error| failed("create", error))?;
+    #[cfg(test)]
+    if let Some(kind) = SPOOL_FAULT.with(std::cell::Cell::take) {
+        return Err(failed("copy", kind.into()));
+    }
+    let copied = copy_database(db, &mut file)?.map_err(|error| failed("copy", error))?;
+    if let Some(directory) = path.parent() {
+        admin::sync_directory(directory)?;
+    }
+    Ok(copied)
 }
 
 /// Verifies the staged copy, publishes it without clobbering and writes its
