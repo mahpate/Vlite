@@ -572,6 +572,10 @@ impl Sets {
         Ok(())
     }
 
+    /// Appends one checkpoint to an HA archive. A `Sets` with an attempt's
+    /// port registers its segment, bundle and index uploads before its first
+    /// write and settles them after it ends, whatever its outcome (DD-009 S6
+    /// slice B2).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::server) fn append_checkpoint_ha(
@@ -583,6 +587,30 @@ impl Sets {
         authorize: Authorize<'_>,
         authority: &AuthorityStore,
         claim: &Claim,
+    ) -> Result<HaCheckpoint, HaArchiveError> {
+        let mut step = work::Step::new(self.work.clone());
+        let appended = self.append_checkpoint_ha_step(
+            archive, segment, bundle, now, authorize, authority, claim, &mut step,
+        );
+        step.settle(match &appended {
+            Ok(_) => work::Ended::Advanced,
+            Err(HaArchiveError::Authority(AuthorityError::Unresolved)) => work::Ended::Unresolved,
+            Err(_) => work::Ended::Failed,
+        });
+        appended
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_checkpoint_ha_step(
+        &self,
+        archive: &HaArchive,
+        segment: &LogSegment,
+        bundle: &dyn Fn(&str) -> Result<Vec<u8>, ApiError>,
+        now: u64,
+        authorize: Authorize<'_>,
+        authority: &AuthorityStore,
+        claim: &Claim,
+        step: &mut work::Step,
     ) -> Result<HaCheckpoint, HaArchiveError> {
         let observed = authority.verify_writer(claim)?;
         Self::check_archive_authority(archive, &observed)?;
@@ -697,10 +725,26 @@ impl Sets {
             chain_sha256: checkpoint.checkpoint.chain_sha256.clone(),
         };
         next.check(id, &archive.manifest, &head)?;
+        // DD-009 S6 slice B2: every data-store object this step can create,
+        // registered before its first write.
+        step.register(|| work::UploadBatch {
+            set_id: id.clone(),
+            kind: work::UploadKind::Checkpoint,
+            objects: [&segment_upload, &bundle_upload, &index_upload]
+                .into_iter()
+                .map(|upload| work::UploadEntry {
+                    name: self.object_key(id, &upload.sha256),
+                    role: upload.role,
+                    sha256: upload.sha256.clone(),
+                    bytes: upload.bytes,
+                })
+                .collect(),
+        })?;
         authorize()?;
-        self.upload(id, &segment_upload)?;
-        self.upload(id, &bundle_upload)?;
-        self.upload(id, &index_upload)?;
+        for upload in [&segment_upload, &bundle_upload, &index_upload] {
+            self.upload(id, upload)?;
+            step.confirm(self.object_key(id, &upload.sha256));
+        }
         // DD-009 D-S8-1: the payload is uploaded and the head has not moved.
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         crate::server::writer_fence::barrier_site::reach(
@@ -716,6 +760,7 @@ impl Sets {
         );
         // Never retry with a successor ETag. AuthorityStore reconciles Unknown
         // only against its exact intended bytes, retaining typed CAS failures.
+        step.head_cas(&head);
         authority.advance_head(claim, &observed, head)?;
         Ok(checkpoint)
     }
@@ -943,6 +988,7 @@ impl Sets {
             &index.header_sha256,
             index.baseline_sequence,
             &index.checkpoints,
+            work::Space::Legacy,
         )
     }
 
@@ -953,6 +999,17 @@ impl Sets {
         target: ArchiveTarget,
         dir: &FilePath,
         head: &HeadRef,
+    ) -> Result<Replayed, ApiError> {
+        self.replay_archive_ha_in(fetched, target, dir, head, work::Space::Legacy)
+    }
+
+    fn replay_archive_ha_in(
+        &self,
+        fetched: &Fetched,
+        target: ArchiveTarget,
+        dir: &FilePath,
+        head: &HeadRef,
+        space: work::Space<'_>,
     ) -> Result<Replayed, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
         archive.check_fetched(fetched)?;
@@ -974,6 +1031,7 @@ impl Sets {
             &index.header_sha256,
             index.baseline_sequence,
             &checkpoints,
+            space,
         )
     }
 
@@ -985,8 +1043,20 @@ impl Sets {
         dir: &FilePath,
         head: &HeadRef,
     ) -> Result<Option<Replayed>, ApiError> {
+        self.restore_ha_head_in(fetched, dir, head, work::Space::Legacy)
+    }
+
+    /// [`Sets::restore_ha_head`], and a permitted restore's replay with its
+    /// strict space check (S6 slice B2).
+    pub(super) fn restore_ha_head_in(
+        &self,
+        fetched: &Fetched,
+        dir: &FilePath,
+        head: &HeadRef,
+        space: work::Space<'_>,
+    ) -> Result<Option<Replayed>, ApiError> {
         if head.index_sha256.is_some() {
-            self.replay_archive_ha(fetched, ArchiveTarget::Latest, dir, head)
+            self.replay_archive_ha_in(fetched, ArchiveTarget::Latest, dir, head, space)
                 .map(Some)
         } else {
             self.open_archive_ha_at(head)?.check_fetched(fetched)?;
@@ -994,6 +1064,7 @@ impl Sets {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replay_checkpoints(
         &self,
         fetched: &Fetched,
@@ -1002,6 +1073,7 @@ impl Sets {
         header_sha256: &str,
         baseline_sequence: u64,
         checkpoints: &[Checkpoint],
+        space: work::Space<'_>,
     ) -> Result<Replayed, ApiError> {
         let id = &fetched.record.set_id;
         let manifest = &fetched.manifest;
@@ -1024,10 +1096,7 @@ impl Sets {
         };
         let path = &checkpoints[..=position];
         let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
-        check_restore_space(
-            free_bytes(dir),
-            restore_space_needed(fetched.verification.bytes.saturating_add(needed), 0),
-        )?;
+        space.before_replay(fetched.verification.bytes, needed, dir)?;
         let mut follower = ReplicaFollower::open(&fetched.database, None)
             .map_err(|e| corrupt(format!("the baseline cannot be replayed: {e}")))?;
         if follower.applied_sequence() != baseline_sequence

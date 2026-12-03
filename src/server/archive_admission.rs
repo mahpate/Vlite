@@ -247,6 +247,11 @@ impl Admission {
         }
     }
 
+    /// The attempt this admission belongs to.
+    pub(crate) fn identity(&self) -> &AttemptIdentity {
+        &self.identity
+    }
+
     pub(crate) fn budget(&self) -> Budget {
         self.budget
     }
