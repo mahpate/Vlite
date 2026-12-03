@@ -18,7 +18,7 @@
 //! kill at once, so such a child stays owned and is reported.
 
 use super::capability::Capability;
-use super::capture::Capture;
+use super::capture::{Capture, LogEvent, LogMiss};
 use super::control::{Control, Ledger};
 use super::evidence::SecretSet;
 use super::frames::{
@@ -341,6 +341,16 @@ impl Termination {
     }
 }
 
+fn signal_name(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGTERM => "TERM",
+        libc::SIGKILL => "KILL",
+        libc::SIGSTOP => "STOP",
+        libc::SIGCONT => "CONT",
+        _ => "other",
+    }
+}
+
 pub fn exit_text(status: &ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("exit code {code}"),
@@ -482,6 +492,8 @@ pub struct ChildCell {
     changed: Condvar,
     /// How the first stop that settled ended, whoever asked for it.
     stopped: Mutex<Option<Termination>>,
+    /// Every signal delivered to the child, in order.
+    signals: Mutex<Vec<libc::c_int>>,
     /// An exit watcher reaps the child. Without one, every wait reaps inline.
     watched: AtomicBool,
     /// Self-test only: the next KILL is not delivered.
@@ -516,6 +528,7 @@ impl ChildCell {
             state: Mutex::new(ChildState::Running(child)),
             changed: Condvar::new(),
             stopped: Mutex::new(None),
+            signals: Mutex::default(),
             watched: AtomicBool::new(false),
             lose_kill: AtomicBool::new(lose_kill),
         }
@@ -575,6 +588,10 @@ impl ChildCell {
         // SAFETY: every reap takes the state lock, which the caller holds, so
         // the child is unreaped and its PID cannot have been reused.
         if unsafe { libc::kill(self.pid as libc::pid_t, signal) } == 0 {
+            self.signals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(signal);
             Ok(true)
         } else {
             Err(HarnessError::io(
@@ -743,6 +760,17 @@ impl ChildCell {
     /// How the first settled stop ended; `None` until one settled.
     pub fn stopped(&self) -> Option<Termination> {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every signal delivered to the child, in order, by name: whether a
+    /// stop was a KILL at once or a TERM first.
+    pub fn signals(&self) -> Vec<&'static str> {
+        self.signals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|&signal| signal_name(signal))
+            .collect()
     }
 
     fn settled(&self, deadline: Instant) -> HarnessResult<Termination> {
@@ -1173,6 +1201,83 @@ impl WriterHandle {
             .ok_or_else(|| self.journal_missing("the awaited event"))
     }
 
+    /// The first server log event named `name` whose fields satisfy
+    /// `predicate`, in stderr order, waiting until `deadline`.
+    pub fn wait_event(
+        &self,
+        deadline: Instant,
+        name: &str,
+        predicate: impl FnMut(&Value) -> bool,
+    ) -> HarnessResult<LogEvent> {
+        self.wait_event_from(0, deadline, name, predicate)
+    }
+
+    /// As [`Self::wait_event`], among the events kept from `cursor` (an
+    /// [`Self::event_cursor`]) on.
+    pub fn wait_event_from(
+        &self,
+        cursor: usize,
+        deadline: Instant,
+        name: &str,
+        predicate: impl FnMut(&Value) -> bool,
+    ) -> HarnessResult<LogEvent> {
+        self.capture
+            .wait_log_event(cursor, name, deadline, predicate)
+            .map_err(|miss| {
+                let (events, missed) = self.capture.log_events();
+                let why = match miss {
+                    LogMiss::Deadline => "before the deadline",
+                    LogMiss::Closed => "before its stderr closed",
+                    LogMiss::Incomplete => "that it kept, and its event log missed some",
+                };
+                HarnessError::new(
+                    Kind::Protocol,
+                    format!(
+                        "{} logged no matching {name} event from event {cursor} {why} ({} \
+                         events kept, {missed} missed)",
+                        self.cell.describe(),
+                        events.len()
+                    ),
+                )
+                .with_pid(self.cell.pid())
+            })
+    }
+
+    /// How many server log events are kept so far: a cursor for
+    /// [`Self::wait_event_from`], to wait only for later ones.
+    pub fn event_cursor(&self) -> usize {
+        self.capture.log_events().0.len()
+    }
+
+    /// Every server log event of the child, once it has exited and its
+    /// output drains have finished: the complete list, for absence and
+    /// count checks. Refused while the child runs, before its drains finish,
+    /// and when its event log missed any.
+    pub fn events_after_exit(&self) -> HarnessResult<Vec<LogEvent>> {
+        let refused = |why: String| {
+            HarnessError::new(
+                Kind::Protocol,
+                format!(
+                    "the complete event log of {} is not available: {why}",
+                    self.cell.describe()
+                ),
+            )
+            .with_pid(self.cell.pid())
+        };
+        match self.cell.exited()? {
+            Some(_) => {}
+            None => return Err(refused("it still runs".into())),
+        }
+        if !self.drains.wait(Instant::now() + DRAIN_GRACE) || !self.capture.closed() {
+            return Err(refused("its output drains did not finish".into()));
+        }
+        let (events, missed) = self.capture.log_events();
+        if missed > 0 {
+            return Err(refused(format!("{missed} events were missed")));
+        }
+        Ok(events)
+    }
+
     fn journal_missing(&self, what: &str) -> HarnessError {
         let events = self.capture.events();
         let names: Vec<&str> = events.iter().map(|event| event.event.as_str()).collect();
@@ -1247,6 +1352,7 @@ impl WriterHandle {
         });
         json!({
             "stopped": self.cell.stopped().map(|termination| termination.how()),
+            "signals": self.cell.signals(),
             "exit": exit,
             "refusal": self.capture.refusal().map(|refusal| refusal.to_json()),
             "violations": self.capture.violations(),
@@ -1500,6 +1606,38 @@ impl WriterProcess {
         mut predicate: impl FnMut(&Frame) -> bool,
     ) -> Option<Frame> {
         self.ring.wait_for(deadline, &mut predicate)
+    }
+
+    /// See [`WriterHandle::wait_event`].
+    pub fn wait_event(
+        &self,
+        deadline: Instant,
+        name: &str,
+        predicate: impl FnMut(&Value) -> bool,
+    ) -> HarnessResult<LogEvent> {
+        self.handle().wait_event(deadline, name, predicate)
+    }
+
+    /// See [`WriterHandle::wait_event_from`].
+    pub fn wait_event_from(
+        &self,
+        cursor: usize,
+        deadline: Instant,
+        name: &str,
+        predicate: impl FnMut(&Value) -> bool,
+    ) -> HarnessResult<LogEvent> {
+        self.handle()
+            .wait_event_from(cursor, deadline, name, predicate)
+    }
+
+    /// See [`WriterHandle::event_cursor`].
+    pub fn event_cursor(&self) -> usize {
+        self.handle().event_cursor()
+    }
+
+    /// See [`WriterHandle::events_after_exit`].
+    pub fn events_after_exit(&self) -> HarnessResult<Vec<LogEvent>> {
+        self.handle().events_after_exit()
     }
 
     /// The stdout and stderr logs.

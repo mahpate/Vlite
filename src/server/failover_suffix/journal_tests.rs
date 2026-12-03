@@ -198,6 +198,37 @@ impl Lab {
         }
     }
 
+    /// Indexes `count` events raw, the way the capacity test does: each one
+    /// the same pending classification, its payload stored under its digest.
+    fn indexed(&self, owned: &SuffixOwned, count: usize) -> Vec<contract::EventRef> {
+        let mut references: Vec<contract::EventRef> = Vec::new();
+        for sequence in 1..=count as u64 {
+            let payload = contract::EventPayload {
+                schema: contract::EVENT_SCHEMA.into(),
+                reference: contract::EventPosition {
+                    sequence,
+                    parent: references.last().map(|reference| reference.digest.clone()),
+                },
+                event: self.pending(owned),
+            };
+            let bytes = payload.encode().unwrap();
+            let reference = contract::EventRef {
+                sequence,
+                parent: payload.reference.parent,
+                digest: sha256_hex(&bytes),
+            };
+            self.memory.set_raw(
+                &self
+                    .ops()
+                    .suffix_event_name(owned.operation_id(), &reference.digest),
+                &bytes,
+            );
+            references.push(reference);
+        }
+        self.edit_journal(|journal| journal["suffix"]["events"] = json!(references));
+        references
+    }
+
     fn completion(&self, owned: &SuffixOwned) -> contract::SuffixCompletion {
         let contract::SuffixEvent::PendingClassification { pending, .. } = self.pending(owned)
         else {
@@ -783,3 +814,241 @@ fn uncertain_prefix_action_prevents_suffix_close() {
     );
     assert_eq!(lab.raw(), before);
 }
+
+/// E1 review F2: a suffix holds at most 256 events, a literal bound pinned
+/// on its own. With 255 indexed, a 256th is appended. With 256, a distinct
+/// 257th refuses `suffix_capacity` and writes nothing. A journal that
+/// indexes 257 does not read.
+#[test]
+fn review_f2_a_suffix_holds_at_most_256_events() {
+    let lab = Lab::new();
+    let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+    lab.indexed(&owned, 255);
+    let landed = contract::SuffixEvent::LandedBound {
+        identity: lab.identity(&owned),
+        receipt: lab.receipt(),
+    };
+    assert_eq!(
+        lab.ops()
+            .append_suffix_event(&owned, &landed)
+            .unwrap()
+            .sequence,
+        256
+    );
+    let before = lab.raw();
+    let names = lab.memory.names();
+    let handoff = contract::SuffixEvent::HandoffConfirmed {
+        identity: lab.identity(&owned),
+        receipt: lab.receipt(),
+    };
+    assert_eq!(
+        lab.ops()
+            .append_suffix_event(&owned, &handoff)
+            .unwrap_err()
+            .code,
+        "suffix_capacity"
+    );
+    assert_eq!(lab.raw(), before);
+    assert_eq!(lab.memory.names(), names);
+
+    let lab = Lab::new();
+    let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+    lab.indexed(&owned, 257);
+    assert!(lab.ops().read_suffix_events(owned.operation_id()).is_err());
+}
+
+/// E1 review F3: E0's suffix state, byte for byte. The golden (193 bytes,
+/// with no newline) keeps its four fields' order and omits both optional
+/// fields while they are unset. Once set, each optional field has its exact
+/// encoding after them.
+#[test]
+fn review_f3_legacy_suffix_state_round_trips_byte_exact() {
+    let legacy = concat!(
+        r#"{"schema":"vlite.tenant-deployment.transfer-suffix.v1","phase_two_id":"phase-two","#,
+        r#""lifecycle_generation":1,"transfer_receipt":"#,
+        r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+    );
+    assert_eq!(legacy.len(), 193);
+    assert_eq!(
+        sha256_hex(legacy.as_bytes()),
+        "bfab26636c55620d63373a8b95a5c5764e53242951e8f5b34e55aa7fb5c3138e"
+    );
+    let open = &legacy[..legacy.len() - 1];
+    let events = format!(
+        r#""events":[{{"sequence":1,"digest":"{}","parent":null}}]"#,
+        "b".repeat(64)
+    );
+    let closed = format!(r#""completion_digest":"{}""#, "c".repeat(64));
+    for golden in [
+        legacy.to_owned(),
+        format!("{open},{events}}}"),
+        format!("{open},{closed}}}"),
+        format!("{open},{events},{closed}}}"),
+    ] {
+        let state: SuffixState = serde_json::from_slice(golden.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&state).unwrap(),
+            golden.as_bytes(),
+            "{golden}"
+        );
+    }
+}
+
+/// E1 review F4: only the exact generation the claim produced settles an
+/// ambiguous claim. Once the owner appended an event, the journal's
+/// generation moved on, and a retry of the original claim with its
+/// predecessor refuses `actuator_fence_stale` and writes nothing.
+#[test]
+fn review_f4_an_ambiguous_claim_retry_needs_the_exact_resulting_generation() {
+    let lab = Lab::new();
+    let predecessor = lab.predecessor();
+    let owned = lab.claim("resume", &predecessor).unwrap();
+    lab.ops()
+        .append_suffix_event(&owned, &lab.pending(&owned))
+        .unwrap();
+    let before = lab.raw();
+    assert_eq!(
+        lab.claim("resume", &predecessor).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(lab.raw(), before);
+}
+
+/// E1 review F5 (ruling D5): the grant carries the cancellation found by its
+/// final read of the slot. A cancellation requested during the claim's
+/// journal write, after the claim's earlier reads found none, is captured,
+/// and the grant cannot act.
+#[test]
+fn review_f5_a_claim_captures_cancellation_at_its_final_read() {
+    let lab = Lab::new();
+    let predecessor = lab.predecessor();
+    let memory = lab.memory.clone();
+    let operation = lab.intent.operation_id.clone();
+    lab.memory.hook(Op::Put, "journal.json", move || {
+        Objects::new(memory, CONTROL)
+            .update(NOW, |snapshot| {
+                snapshot.request_cancel(TENANT, &operation, NOW)
+            })
+            .unwrap();
+    });
+    let owned = lab.claim("resume", &predecessor).unwrap();
+    assert!(owned.cancellation_requested());
+    assert_eq!(
+        lab.ops().suffix_holds(&owned).unwrap_err().code,
+        "operation_cancelled"
+    );
+    let acting = contract::SuffixEvent::ReaderPlanPrepared {
+        identity: lab.identity(&owned),
+        receipt: lab.receipt(),
+    };
+    assert_eq!(
+        lab.ops()
+            .append_suffix_event(&owned, &acting)
+            .unwrap_err()
+            .code,
+        "operation_cancelled"
+    );
+}
+
+/// E1 review F5 (ruling D5): under a cancellation the grant captured, all
+/// nine settling events append, `RouteObserved` included. The four acting
+/// ones refuse (`cancelled_suffix_settles_but_never_acts`).
+#[test]
+fn review_f5_a_cancelled_owner_appends_all_nine_settling_events() {
+    let lab = Lab::new();
+    lab.objects
+        .update(NOW, |snapshot| {
+            snapshot.request_cancel(TENANT, &lab.intent.operation_id, NOW)
+        })
+        .unwrap();
+    let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+    assert!(owned.cancellation_requested());
+    let identity = lab.identity(&owned);
+    let completion = lab.completion(&owned);
+    let settling = [
+        contract::SuffixEvent::LandedBound {
+            identity: identity.clone(),
+            receipt: lab.receipt(),
+        },
+        contract::SuffixEvent::HandoffConfirmed {
+            identity: identity.clone(),
+            receipt: lab.receipt(),
+        },
+        contract::SuffixEvent::ClaimObserved {
+            identity: identity.clone(),
+            startup: contract::StartupBinding {
+                first_head: None,
+                ..completion.startup.clone()
+            },
+        },
+        contract::SuffixEvent::FirstHeadObserved {
+            identity: identity.clone(),
+            startup: completion.startup.clone(),
+        },
+        contract::SuffixEvent::AdmissionConfirmed {
+            identity: identity.clone(),
+            receipt: lab.receipt(),
+        },
+        contract::SuffixEvent::RouteObserved {
+            identity: identity.clone(),
+            route: completion.route.clone(),
+        },
+        contract::SuffixEvent::ReaderClosed {
+            identity: identity.clone(),
+            receipt: lab.receipt(),
+        },
+        contract::SuffixEvent::RoundClosed {
+            identity: identity.clone(),
+            round: completion.rounds[0].clone(),
+        },
+        lab.pending(&owned),
+    ];
+    for (index, event) in settling.iter().enumerate() {
+        assert!(event.settling(), "{index}: {event:?}");
+        let reference = lab.ops().append_suffix_event(&owned, event).unwrap();
+        assert_eq!(reference.sequence, index as u64 + 1, "{index}: {event:?}");
+    }
+}
+
+/// E1 review F6: the close reads its journal back and refuses unless it
+/// holds exactly the completion's digest. Its write lands, then the read
+/// after it finds another digest, none, or bytes that do not parse.
+#[test]
+fn review_f6_close_refuses_a_readback_without_its_exact_completion_digest() {
+    for variant in ["another digest", "no digest", "unreadable"] {
+        let lab = Lab::new();
+        let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+        let name = lab.ops().name(&lab.intent.operation_id, "journal.json");
+        let memory = lab.memory.clone();
+        lab.memory.hook(Op::Put, "journal.json", move || {
+            let store = memory.clone();
+            memory.hook(Op::Get, "journal.json", move || {
+                let mut journal: Value =
+                    serde_json::from_slice(&store.raw(&name).unwrap()).unwrap();
+                let state = journal["suffix"].as_object_mut().unwrap();
+                let bytes = match variant {
+                    "another digest" => {
+                        state.insert("completion_digest".into(), json!("f".repeat(64)));
+                        serde_json::to_vec(&journal).unwrap()
+                    }
+                    "no digest" => {
+                        state.remove("completion_digest");
+                        serde_json::to_vec(&journal).unwrap()
+                    }
+                    _ => b"{".to_vec(),
+                };
+                store.set_raw(&name, &bytes);
+            });
+        });
+        let error = lab
+            .ops()
+            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .unwrap_err();
+        if variant != "unreadable" {
+            assert_eq!(error.code, "operation_indeterminate", "{variant}");
+        }
+    }
+}
+
+#[path = "e1_review_tests.rs"]
+mod e1_review;

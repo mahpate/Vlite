@@ -427,6 +427,10 @@ pub(super) struct Runtime {
     /// Set by [`Runtime::open_attempt`]: every file of this runtime is the
     /// attempt's work, so its state writes never unlink (24(j)).
     retain: bool,
+    /// DD-009 decision 31(c): the attempt's latest confirmed spool, which
+    /// the next confirmed snapshot supersedes and reclaims. Only a runtime
+    /// with a port records one.
+    spools: reclaim::Spools,
 }
 
 /// Finalizes a job whose cycle panicked; a normal return finalizes itself.
@@ -452,22 +456,28 @@ struct Spooling {
         Arc<dyn cloud::work::AttemptWork>,
         super::image_quarantine::Reservation,
     )>,
-    copied: Result<u64, ApiError>,
+    copied: Result<ops::Retained, ApiError>,
 }
 
 /// A snapshot's staged copy.
 enum Staged {
     /// A legacy snapshot's temporary file, removed when dropped.
     Temp(tempfile::NamedTempFile),
-    /// A disposable writer's retained spool, which nothing removes (24(j)).
+    /// A disposable writer's retained spool. Only the live attempt removes
+    /// it, once a later confirmed snapshot supersedes it (decision 31(c)).
     Spool(PathBuf),
 }
 
 impl Copied {
-    fn settle(self) -> Result<Staged, ApiError> {
+    /// The staged copy and, for a disposable writer's spool that the port
+    /// settled as materialized, the spool to record once its set is
+    /// confirmed (decision 31(c)).
+    fn settle(self) -> Result<(Staged, Option<reclaim::Settled>), ApiError> {
         match self {
-            Self::Temp(temp) => Ok(Staged::Temp(temp)),
-            Self::Spool(spooling) => spooling.settle().map(Staged::Spool),
+            Self::Temp(temp) => Ok((Staged::Temp(temp), None)),
+            Self::Spool(spooling) => spooling
+                .settle()
+                .map(|(path, settled)| (Staged::Spool(path), settled)),
         }
     }
 }
@@ -477,35 +487,54 @@ impl Spooling {
     /// lock: materialized only when the spool holds exactly the database's
     /// bytes, otherwise unsettled, which keeps the reservation charged. A
     /// failed settle is only logged; an unwind before it settles nothing.
-    /// Returns the spool's path, or the copy's error.
-    fn settle(self) -> Result<PathBuf, ApiError> {
+    /// Returns the spool's path and, only when the port settled it as
+    /// materialized and its identity was read, the spool to record once
+    /// its set is confirmed (decision 31(c)). Or the copy's error.
+    fn settle(self) -> Result<(PathBuf, Option<reclaim::Settled>), ApiError> {
         let Self {
             spool,
             charge,
             copied,
         } = self;
-        let copied = copied.and_then(|bytes| {
-            if bytes == spool.source_bytes {
-                Ok(bytes)
+        let copied = copied.and_then(|retained| {
+            if retained.bytes == spool.source_bytes {
+                Ok(retained)
             } else {
                 Err(internal(format!(
-                    "the snapshot spool {} holds {bytes} bytes, not the database's {}",
-                    spool.name, spool.source_bytes
+                    "the snapshot spool {} holds {} bytes, not the database's {}",
+                    spool.name, retained.bytes, spool.source_bytes
                 )))
             }
         });
+        let mut settled = None;
         if let Some((work, reservation)) = charge {
             let outcome = match &copied {
-                Ok(bytes) => cloud::work::SpoolOutcome::Materialized { bytes: *bytes },
+                Ok(retained) => cloud::work::SpoolOutcome::Materialized {
+                    bytes: retained.bytes,
+                },
                 Err(_) => cloud::work::SpoolOutcome::Unsettled {
                     reason: "spool_copy_failed",
                 },
             };
-            if let Err(error) = work.settle_spool(&spool, &reservation, outcome) {
-                cloud::work::unsettled("spool", &spool.name, &error);
+            match work.settle_spool(&spool, &reservation, outcome) {
+                Ok(()) => {
+                    if let Ok(ops::Retained {
+                        bytes,
+                        identity: Some(identity),
+                    }) = &copied
+                    {
+                        settled = Some(reclaim::Settled::new(
+                            work,
+                            spool.clone(),
+                            *bytes,
+                            *identity,
+                        ));
+                    }
+                }
+                Err(error) => cloud::work::unsettled("spool", &spool.name, &error),
             }
         }
-        copied.map(|_| spool.path)
+        copied.map(|_| (spool.path, settled))
     }
 }
 
@@ -1272,6 +1301,7 @@ impl Runtime {
             poll_error: Mutex::default(),
             work: None,
             retain,
+            spools: reclaim::Spools::default(),
         })
     }
 
@@ -2388,7 +2418,7 @@ impl Runtime {
             };
             (copied, memory, cut)
         };
-        let staged = staged.settle()?;
+        let (staged, spooled) = staged.settle()?;
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
         drop(admin);
@@ -2453,6 +2483,8 @@ impl Runtime {
             // DD-009 S3 (e): the head names this set now. Until its receipt
             // is applied, the archived position is not the one the authority
             // names, so a receipt that cannot be applied leaves it unknown.
+            // Decision 31(c) keeps the receipt for the spool it supersedes.
+            let receipt = cloud::work::Superseding::of(&set_id, &committed);
             let confirmed: Result<cloud::Record, ApiError> = (|| {
                 let (_, record, _) = sets
                     .resolve_ha_baseline(store)
@@ -2489,6 +2521,13 @@ impl Runtime {
                     .writer_fence
                     .mark_archive_unknown("receipt_unapplied")
             })?;
+            // DD-009 decision 31(c): a confirmed snapshot supersedes the
+            // attempt's latest confirmed spool, which is reclaimed, and this
+            // cycle's spool takes its place. It never changes the answer.
+            if let (Some(_), Some(receipt)) = (&cut, receipt) {
+                self.spools
+                    .confirmed(&handle.writer_fence, receipt, spooled);
+            }
             return Ok((sets, record, settled));
         }
         let publication = sets.publish(&manifest, &uploads, now, &authorize)?;
@@ -3078,6 +3117,14 @@ mod legacy_tests;
 #[cfg(test)]
 #[path = "backup_policy_b2_tests.rs"]
 mod b2_tests;
+
+/// DD-009 decision 31(c): the live attempt reclaims its superseded spools.
+#[path = "backup_policy_reclaim.rs"]
+pub(super) mod reclaim;
+
+#[cfg(test)]
+#[path = "backup_policy_reclaim_tests.rs"]
+mod reclaim_tests;
 
 #[cfg(test)]
 mod tests {

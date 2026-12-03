@@ -3,8 +3,11 @@
 //! (`dd009-s3-admission.md`, "B2 ↔ C port"; decision 24(d), (e) and (j)).
 //!
 //! - Local work: each snapshot's spool, a copy of the database in the
-//!   attempt's `backup-state/staging`, is reserved before it exists, settled
-//!   after the copy, and retained for the attempt's whole life.
+//!   attempt's `backup-state/staging`, is reserved before it exists and
+//!   settled after the copy. It is retained until a later confirmed
+//!   snapshot of the same attempt supersedes it. The runtime then journals
+//!   its reclamation here before it unlinks the file (decision 31(c),
+//!   `backup_policy::reclaim`).
 //! - Shared work: each HA baseline or checkpoint registers every data-store
 //!   object it can create before its first store write, and settles after
 //!   it ends, whatever its outcome.
@@ -47,6 +50,12 @@ pub(in crate::server) trait AttemptWork: Send + Sync {
     fn register_uploads(&self, batch: &UploadBatch) -> Evidence<UploadTicket>;
     /// After that step ends, whatever its outcome.
     fn settle_uploads(&self, ticket: &UploadTicket, settled: &Settlement) -> Evidence<()>;
+    /// Decision 31(c): durably journals the intent to reclaim one
+    /// superseded spool, before its unlink. It refuses unless the journal
+    /// holds this attempt's registration of the spool at exactly `path`,
+    /// a `Materialized` settle of exactly `bytes` and no earlier reclaim
+    /// entry. Every error means the spool is retained, and is never retried.
+    fn reclaim_spool(&self, reclamation: &Reclamation) -> Evidence<()>;
 }
 
 /// One snapshot's spool: local work of the attempt.
@@ -138,6 +147,53 @@ pub(in crate::server) struct Settlement {
     /// Objects whose exact bytes were read back.
     pub confirmed: Vec<String>,
     pub head: HeadOutcome,
+}
+
+/// Decision 31(c): one superseded spool's reclamation, journaled before
+/// its unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Reclamation {
+    /// The spool's work id, `snapshot-{32 hex}.vlite`.
+    pub spool: String,
+    /// `{backup-state}/staging/{spool}`.
+    pub path: PathBuf,
+    /// Its `Materialized` length.
+    pub bytes: u64,
+    /// The set it materialized.
+    pub set_id: String,
+    /// That set's confirmed head, from its own receipt.
+    pub head: HeadRef,
+    pub superseded_by: Superseding,
+}
+
+/// A confirmed set and its receipt (`admission::SnapshotReceipt`): the
+/// observation its head CAS returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Superseding {
+    pub set_id: String,
+    /// `observed.record.head`.
+    pub head: HeadRef,
+    /// `observed.record.revision`.
+    pub revision: String,
+    /// `observed.etag`.
+    pub etag: String,
+}
+
+impl Superseding {
+    /// `set_id`'s receipt, from the observation its head CAS returned:
+    /// `None` unless that head names `set_id`.
+    pub(in crate::server) fn of(
+        set_id: &str,
+        observed: &crate::server::authority::Observed,
+    ) -> Option<Self> {
+        let head = observed.record.head.clone()?;
+        (head.set_id == set_id).then(|| Self {
+            set_id: set_id.to_owned(),
+            head,
+            revision: observed.record.revision.clone(),
+            etag: observed.etag.clone(),
+        })
+    }
 }
 
 /// A fresh work id: 16 random bytes in lowercase hex.
@@ -542,11 +598,16 @@ pub(in crate::server) mod fake {
         pub register: Option<Unknown>,
         pub settle_spool: Option<Unknown>,
         pub settle_uploads: Option<Unknown>,
+        /// Refuses the next `reclaim_spool`, after its hook ran.
+        pub reclaim: Option<Unknown>,
         /// Panics in this method, after recording the call.
         pub panic_in: Option<&'static str>,
         /// Runs in `reserve_spool`, before it answers.
         #[allow(clippy::type_complexity)]
         pub on_reserve: Option<Box<dyn FnOnce(&Spool) + Send>>,
+        /// Runs in `reclaim_spool`, before it answers.
+        #[allow(clippy::type_complexity)]
+        pub on_reclaim: Option<Box<dyn FnOnce(&Reclamation) + Send>>,
     }
 
     pub(in crate::server) struct Fake {
@@ -558,6 +619,9 @@ pub(in crate::server) mod fake {
         pub spools: Mutex<Vec<(Spool, Reservation, Option<SpoolOutcome>)>>,
         /// Every batch registered, its ticket and its settlement.
         pub batches: Mutex<Vec<(UploadBatch, UploadTicket, Option<Settlement>)>>,
+        /// Every reclamation journaled, in order, and whether its spool
+        /// file was still present when it was journaled.
+        pub reclaims: Mutex<Vec<(Reclamation, bool)>>,
     }
 
     impl Fake {
@@ -569,6 +633,7 @@ pub(in crate::server) mod fake {
                 next: std::sync::atomic::AtomicU64::new(1),
                 spools: Mutex::default(),
                 batches: Mutex::default(),
+                reclaims: Mutex::default(),
             }
         }
 
@@ -708,6 +773,58 @@ pub(in crate::server) mod fake {
                 Some(error) => Err(error),
                 None => Ok(()),
             }
+        }
+
+        /// Mirrors C2's cross-check (S2's amendment 1). A settle the fake
+        /// refused still counts as journaled: C2's outcome is then unknown,
+        /// so only S3's own rule keeps such a spool.
+        fn reclaim_spool(&self, reclamation: &Reclamation) -> Evidence<()> {
+            self.events.push(format!(
+                "reclaim_spool {} {} {} by {}",
+                reclamation.spool,
+                reclamation.bytes,
+                reclamation.set_id,
+                reclamation.superseded_by.set_id
+            ));
+            self.panic_in("reclaim_spool");
+            let (refused, hook) = {
+                let mut script = self.script.lock().unwrap();
+                (script.reclaim.take(), script.on_reclaim.take())
+            };
+            if let Some(hook) = hook {
+                hook(reclamation);
+            }
+            if let Some(error) = refused {
+                return Err(error);
+            }
+            {
+                let spools = self.spools.lock().unwrap();
+                let Some((spool, _, settled)) = spools
+                    .iter()
+                    .find(|(spool, ..)| spool.name == reclamation.spool)
+                else {
+                    return Err(Unknown::Invalid("reclaim of an unregistered spool"));
+                };
+                if spool.path != reclamation.path {
+                    return Err(Unknown::Invalid("reclaim of another path"));
+                }
+                if *settled
+                    != Some(SpoolOutcome::Materialized {
+                        bytes: reclamation.bytes,
+                    })
+                {
+                    return Err(Unknown::Invalid("reclaim of an unmaterialized spool"));
+                }
+            }
+            let mut reclaims = self.reclaims.lock().unwrap();
+            if reclaims
+                .iter()
+                .any(|(earlier, _)| earlier.spool == reclamation.spool)
+            {
+                return Err(Unknown::Invalid("reclaim journaled before"));
+            }
+            reclaims.push((reclamation.clone(), reclamation.path.exists()));
+            Ok(())
         }
     }
 }
