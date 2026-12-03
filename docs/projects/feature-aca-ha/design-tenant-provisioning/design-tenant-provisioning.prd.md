@@ -3140,16 +3140,35 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - Both: no HTTP, no head, and R_A retained.
   - CR-S3-8, the S3 admission-evidence producer (design `302a6ef0`), goes to the pool.
   - Gates stay NOT PASSED.
-- **Decision 32 (2026-12-02, readers on seeded tenants; source: the CI child; pool `b641e9d6`, report `6ad17c23:reports/b641e9d6dbc04a0f8cbbc73591d934b7/fb0a8f1859234ae0a94b59d7e9776358.md`):**
-  - Readers on seeded tenants are absent from this delivery. `rd` stays refused and uncreated. S8-09-set-readers stays the `archive_target_unbound` refusal row. There is no reader-bytes CLI or driver step.
-  - Production readers also stop at `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven`, `create_primitive_unproven` and `projection_freshness_unproven`, all NOT PASSED gates.
-  - S8 readiness section 2 says "absent by decision 32; boundary CR-HA-R1" (owned by the CI child).
-  - Live transfer rows run the no-reader path, and slice E supplies its closure:
-    - K3 `NoReadersRequired` over the empty inventories;
-    - steps 6-8 run in order;
-    - S6 gets `ReaderRequirement::NoReadersRequired(digest)`.
-    - A desired count of 0 is never evidence ([S5 prefix plan](dd009-s5-prefix.md), line 2492).
-  - K1b no longer blocks any row. K2b stays with S8-09-set-readers.
+- **Decision 32 (2026-12-02, readers on seeded disposable-v1 tenants; source: pool design report b641e9d6, result `6ad17c23`, `reports/b641e9d6dbc04a0f8cbbc73591d934b7/fb0a8f1859234ae0a94b59d7e9776358.md`; raised by the CI child):**
+  - Finding: a 23(c) seeded install never runs a create, so no archive-target binding, deployment link, writer inventory or reader approval provenance exists. `worker/readers.rs:281` → `archive_target::for_reader` refuses `archive_target_unbound`, and `generate_dd009` has no production caller. Even with a binding, production readers stop at:
+    - `reader_enrollment_unproven` (`Evidence::none`);
+    - `pin_scope_unproven` and `fleet_observation_unavailable`;
+    - `reader_secret_source_unproven`;
+    - `create_primitive_unproven` and `update_fence_unproven` (OD-002);
+    - `qualification_missing`, `quota_unproven` and `budget_unapproved` (OD-006);
+    - and the real binary's `projection_freshness_unproven`, since GatewayTrust has no clock proof (OD-005).
+    - All of these are NOT PASSED gates.
+  - (a) Delivery scope: readers on seeded disposable-v1 tenants are **absent** in this delivery, per 26 Q7 ("strict or absent").
+    - S8 keeps rd refused; S8-09-set-readers stays the `archive_target_unbound` refusal row (ruling B).
+    - S8's live transfers run the no-reader path. Slice E must complete the no-reader K3 closure with authentic empty inventories: never desired==0, never a fictional SetReaders child, and Pending when the inventories can't be produced.
+    - `rd` also stays uncreated, and there is no reader-bytes CLI or driver step.
+    - S8 readiness section 2 says "absent by decision 32; boundary CR-HA-R1" (owned by the CI child).
+    - Slice E's no-reader closure:
+      - K3 `NoReadersRequired` over the empty inventories;
+      - steps 6-8 run in order;
+      - S6 gets `ReaderRequirement::NoReadersRequired(digest)`.
+      - A desired count of 0 is never evidence ([S5 prefix plan](dd009-s5-prefix.md), line 2492).
+    - K1b no longer blocks any row. K2b stays with S8-09-set-readers.
+  - (b) Adopted design for the binding repair, recorded as boundary item CR-HA-R1 and not implemented in this delivery: **Option B**, a CLI-only seeded-origin producer.
+    - A versioned seed binding origin, plus create-only archive-target and deployment-link records under a seed schema.
+    - A dual-origin verifier that covers reader resolution and approval, with an origin-bound approval.
+    - No fake Create, no control-state, authority or ARM writes, and the proposed code `archive_target_origin_unproven`.
+    - Option A (a new reserve-CAS commitment) is not chosen: it widens write authority.
+  - (c) Rejected: Option C, a read-only generation CLI with operator-managed readers. Slice E can't close such readers safely after T, and a manually launched reader fails its clock gate today.
+  - (d) Stale PRD text, corrected in the final docs pass:
+    - the "Still blocked" list: `approve-readers` exists, `readers::refuse` no longer exists, and Create-backed writer apps are resolved;
+    - the binding section's consumer list: the reader consumer is `for_reader`.
   - F2e is on ci-green `94899a1b`, merged with HA as `070f35c8`. It is not yet on HA `8d2c7cd5`.
   - Ruled 2026-12-03 (previously open):
     - F2f drops `rd`'s footprint: the identity, its 4 grants, `bodies.rd` and its rule, and `rd`'s secrets. Identities go 5→4 and grants 19→14. `rd`'s 4 grants take the count to 15; the fifth removed grant is `drv`'s Contributor on `s8-reader-control`, which the next item makes conditional.
