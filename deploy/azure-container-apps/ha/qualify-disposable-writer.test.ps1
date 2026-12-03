@@ -109,12 +109,22 @@ try {
         disposable_writer = @{ max_unarchived_commits = 8; max_unarchived_bytes = 1024 } }
     $readerConfig = @{ target_file = '/run/vlite/archive-target.json'; follower_dir = '/data'; capacity_bytes = 1073741824
         staleness_bound_ms = 60000; poll_interval_ms = 1000; isolated_pins = $true }
-    $receipt = @{ schema = 'vlite.s8-image-receipt/1'; runId = $runId; candidateSha = $sha; registryId = $registryId
+    # Phase 1 (slice E): its own manifest and plan; the receipt binds that plan, its registry create
+    # and the baseline it captured (a placeholder hash here; the postflight and phase-1 tests bind
+    # a real baseline file).
+    $imageInputs = @{ schema = 's8-image-inputs'; version = 1; createdAt = [DateTimeOffset]::UtcNow.ToString('o'); runId = $runId
+        candidateSha = $sha; harnessSha = $sha
+        infrastructure = @{ subscriptionId = $subscription; resourceGroup = 'vlite-ha-test-20261126'; originals = $originals
+            managedGroupId = $managed; environmentId = $environmentId } }
+    $phase1Plan = New-VLiteS8ImagePlan $imageInputs
+    $receipt = @{ schema = 'vlite.s8-image-receipt/2'; runId = $runId; candidateSha = $sha; registryId = $registryId
         loginServer = $login; repository = 'vlite-s8'; tag = $sha; digest = $digest; platform = 'linux/amd64'
         dockerfile = 'Dockerfile'; target = 'api'; buildArgs = @(); buildRunId = 'ca1'
-        builtAt = [DateTimeOffset]::UtcNow.AddMinutes(-30).ToString('o'); phase1PlanSha256 = ('c' * 64)
-        registryOperationId = 'image-registry'; registryBodySha256 = ('d' * 64)
-        registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = '2026-12-03T09:00:00Z' } }
+        builtAt = [DateTimeOffset]::UtcNow.AddMinutes(-30).ToString('o'); phase1PlanSha256 = $phase1Plan.planSha256
+        registryOperationId = 'create-registry'
+        registryBodySha256 = (Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null))
+        registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
+        baselineSha256 = ('d' * 64) }
     $manifest = @{
         schema = 's8-inputs'; version = 4; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
@@ -177,11 +187,17 @@ try {
     $null = New-Item -ItemType Directory (Join-Path $scratch $toolRelative)
     $toolRecord = Write-Record "$toolRelative/vlite-server.exe" 'offline fixture: keygen runs through a fake runner'
     $toolTarget = Join-Path ([IO.Path]::GetTempPath()) "vlite-s8-build-$runId-$('0' * 32)\target"
-    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/1'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
+    # Ruling (b): the receipt names the effective CARGO_HOME and each cargo config file it read.
+    $toolCargoHome = Join-Path ([IO.Path]::GetTempPath()) 'vlite-s8-fixture-home\.cargo'
+    $toolHomeConfig = (Get-VLiteS8CargoConfigPaths (Join-Path (Split-Path -Parent $toolTarget) 'worktree') $toolCargoHome)[-1]
+    $toolBuild = [ordered]@{ schema = 'vlite.s8-tool-build/3'; runId = $runId; candidateSha = $sha; worktreeHead = $sha
         command = @('cargo', 'build', '--locked', '--release', '--features', 'server', '--bin', 'vlite-server', '--target-dir', $toolTarget)
         targetDir = $toolTarget; rustc = 'rustc 1.99.1 (58cf8f9c3 2026-10-13)'; cargo = 'cargo 1.99.1 (5f94df478 2026-08-27)'
-        environmentCleared = @(); binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
+        environmentCleared = @(); cargoHome = $toolCargoHome
+        cargoConfig = @([ordered]@{ path = $toolHomeConfig; bytes = 321; sha256 = ('c' * 64); roots = @('registries', 'source'); inCandidate = $false })
+        binary = 'vlite-server.exe'; binarySha256 = $toolRecord.sha256
         binaryBytes = ([IO.File]::ReadAllBytes((Join-Path $scratch "$toolRelative/vlite-server.exe"))).Length
+        binaryToolchain = [ordered]@{ format = 'none' }
         startedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-40).ToString('o'); endedAtUtc = [DateTimeOffset]::UtcNow.AddMinutes(-35).ToString('o') }
     $manifest.tools = @{ vliteServer = $toolRecord; vliteServerBuild = (Write-JsonRecord "$toolRelative/build.json" $toolBuild)
         vliteServerCandidateSha = $sha }
@@ -322,8 +338,12 @@ try {
         @('receipt with an extra tag', { param($m) Set-Receipt $m { param($r) $r.registryTags.extra = 'x' } }, 'measurement tags'),
         @('receipt for another owner', { param($m) Set-Receipt $m { param($r) $r.registryTags.vliteMeasurementOwner = 'someone' } }, 'measurement tags'),
         @('receipt with an unknown field', { param($m) Set-Receipt $m { param($r) $r.features = 'ha-fault-barriers' } }, 'unknown image receipt field'),
-        @('receipt schema', { param($m) Set-Receipt $m { param($r) $r.schema = 'vlite.s8-image-receipt/2' } }, 'image receipt schema'),
+        @('receipt schema 1', { param($m) Set-Receipt $m { param($r) $r.schema = 'vlite.s8-image-receipt/1' } }, 'image receipt schema'),
         @('receipt without a plan binding', { param($m) Set-Receipt $m { param($r) $r.phase1PlanSha256 = 'x' } }, 'phase1PlanSha256'),
+        # Slice E: phase 2 admits only the baseline phase 1 captured, by the receipt's hash.
+        @('receipt without a baseline', { param($m) Set-Receipt $m { param($r) $r.Remove('baselineSha256') } }, 'image receipt missing baselineSha256'),
+        @('receipt with a malformed baseline hash', { param($m) Set-Receipt $m { param($r) $r.baselineSha256 = 'D' * 64 } }, 'baselineSha256 must be lowercase SHA-256'),
+        @('receipt from another registry operation', { param($m) Set-Receipt $m { param($r) $r.registryOperationId = 'image-registry' } }, 'not the phase-1 registry create'),
         # Body admission: run apps stay inside the plan and the rulings.
         @('missing gateway body', { param($m) $m.bodies.Remove('gw') }, 'bodies\.gw'),
         @('body in the test environment', { param($m) Set-Body $m 'w1' { param($b) $b.properties.managedEnvironmentId = $originals[2].id } }, 'qual environment'),
@@ -444,8 +464,9 @@ try {
         @(foreach ($role in 'w0', 'w1', 'rd', 'gw') { $appId[$role] }) + @($jobId)
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
     Assert ($plan.environmentId -ceq $environmentId -and $plan.managedGroupId -ceq $managed) 'Plan does not reuse the frozen environment and ME_ group'
-    Assert ($plan.imports[$registryId].planSha256 -ceq ('c' * 64) -and $plan.imports[$registryId].operationId -ceq 'image-registry' -and
-        $plan.imports[$registryId].bodySha256 -ceq ('d' * 64)) 'Registry is not bound to its phase-1 creation'
+    Assert ($plan.imports[$registryId].planSha256 -ceq $phase1Plan.planSha256 -and $plan.imports[$registryId].operationId -ceq 'create-registry' -and
+        $plan.imports[$registryId].bodySha256 -ceq $receipt.registryBodySha256) 'Registry is not bound to its phase-1 creation'
+    Assert ($plan.baseline.planSha256 -ceq $phase1Plan.planSha256 -and $plan.baseline.sha256 -ceq ('d' * 64)) 'The plan does not bind the phase-1 baseline'
     $builtIn = @{ '7f951dda-4ed3-4680-a7ca-43fe172d538d' = 'AcrPull'; 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = 'Contributor'
         '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = 'Reader' }
     Assert ($plan.grants.Count -eq 19) 'Grant matrix size changed'
@@ -749,47 +770,74 @@ try {
     Assert (@($script:DependentCalls | Where-Object { $_.action -ceq 'DeleteExact' -and $_.id -ceq $containerId }).Count -eq 0) 'Deleted parent container while dependent grant remained present'
 
     # Postflight mode: read-only over the ARM transport (the fake ARM here), after the input
-    # window, with ledger and baseline files bound to the plan.
+    # window, with the ledger bound to the plan and the baseline phase 1 captured, which the
+    # image receipt binds by hash (slice E).
     $postPlan = New-VLiteS8Plan $manifest $scratch
     $fakeArm = New-VLiteS8FakeArm
     $postOwned = @(foreach ($entry in @($postPlan.resources) + @($postPlan.grants)) { $entry.id })
     $armTransport = New-VLiteS8ArmTransport -Send $fakeArm.Send -OwnedIds $postOwned -RunTokens @($runId) `
         -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 5
     $postBaseline = Join-Path $scratch 'post-baseline.json'
-    $null = Save-VLiteS8Baseline $postBaseline $postPlan (Read-VLiteS8Baseline $postPlan $armTransport)
+    $postBaselineSha = Save-VLiteS8Baseline $postBaseline $phase1Plan (Read-VLiteS8Baseline $phase1Plan $armTransport)
+    $bound = Copy-Doc $manifest
+    Set-Receipt $bound { param($r) $r.baselineSha256 = $postBaselineSha }
+    $postPlan = New-VLiteS8Plan $bound $scratch
     $postLedger = Join-Path $scratch 'post-ledger.jsonl'
     [IO.File]::WriteAllText($postLedger, '', $utf8)
-    $clean = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    $clean = Invoke-VLiteS8Qualification Postflight $bound $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
     Assert ($clean.status -ceq 'S8_POSTFLIGHT_CLEAN') "Clean postflight refused: $($clean.reasons -join '; ')"
     Assert ($clean.azureCalls -eq $postOwned.Count + 1) "Postflight should read one inventory and GET each planned ID once, made $($clean.azureCalls) calls"
     $postLines = @(Format-VLiteS8Result $clean)
     Assert (($postLines -join "`n") -ceq ("S8_POSTFLIGHT_CLEAN`nqualification=INCOMPLETE`nazureCalls=$($clean.azureCalls)`nreasons=[]`n" +
         'postflight={"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}')) "Postflight output wrong: $($postLines -join ' | ')"
-    $old = Copy-Doc $manifest
+    $old = Copy-Doc $bound
     $old.createdAt = [DateTimeOffset]::UtcNow.AddDays(-2).ToString('o')
     Assert (-not (Test-VLiteS8Inputs $old $scratch $local).Valid) 'A two-day-old manifest passed input validation'
     $oldPlan = New-VLiteS8Plan $old $scratch
-    $oldBaseline = Join-Path $scratch 'post-baseline-old.json'
-    $null = Save-VLiteS8Baseline $oldBaseline $oldPlan (Read-VLiteS8Baseline $oldPlan $armTransport)
-    $late = Invoke-VLiteS8Qualification Postflight $old $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $oldBaseline
+    $late = Invoke-VLiteS8Qualification Postflight $old $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
     Assert ($late.status -ceq 'S8_POSTFLIGHT_CLEAN') "Postflight applied the input window: $($late.reasons -join '; ')"
+    # Phase 2 never admits a baseline of its own, an edited one or another phase 1's.
+    $ownBaseline = Join-Path $scratch 'post-baseline-own.json'
+    $null = Save-VLiteS8Baseline $ownBaseline $oldPlan (Read-VLiteS8Baseline $oldPlan $armTransport)
+    $editedBaseline = Join-Path $scratch 'post-baseline-edited.json'
+    [IO.File]::WriteAllText($editedBaseline, [IO.File]::ReadAllText($postBaseline).Replace('"capturedAtUtc":"', '"capturedAtUtc":"1'), $utf8)
+    $otherInputs = Copy-Doc $imageInputs
+    $otherInputs.createdAt = [DateTimeOffset]::UtcNow.AddSeconds(-1).ToString('o')
+    $otherPhase1 = New-VLiteS8ImagePlan $otherInputs
+    $otherBaseline = Join-Path $scratch 'post-baseline-other.json'
+    $null = Save-VLiteS8Baseline $otherBaseline $otherPhase1 (Read-VLiteS8Baseline $otherPhase1 $armTransport)
+    $otherBound = Copy-Doc $bound
+    Set-Receipt $otherBound { param($r) $r.baselineSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($otherBaseline))) }
+    $foreignInputs = Copy-Doc $imageInputs
+    $foreignInputs.runId = 'aaaaaaaaaaaa'
+    $foreignPhase1 = New-VLiteS8ImagePlan $foreignInputs
+    $foreignBaseline = Join-Path $scratch 'post-baseline-foreign.json'
+    $null = Save-VLiteS8Baseline $foreignBaseline $foreignPhase1 (Read-VLiteS8Baseline $foreignPhase1 $armTransport)
     foreach ($case in @(
-        @(@{ BaselinePath = $postBaseline }, 'missing required input: ledger'),
-        @(@{ LedgerPath = $postLedger }, 'missing required input: baseline'),
-        @(@{ LedgerPath = $postLedger; BaselinePath = $oldBaseline }, 'baseline file is bound to another plan'),
-        @(@{ LedgerPath = (Join-Path $scratch 'absent.jsonl'); BaselinePath = $postBaseline }, 'missing ledger file')
+        @($bound, @{ BaselinePath = $postBaseline }, 'missing required input: ledger'),
+        @($bound, @{ LedgerPath = $postLedger }, 'missing required input: baseline'),
+        @($bound, @{ LedgerPath = $postLedger; BaselinePath = $ownBaseline }, 'baseline file is not the phase-1 baseline the image receipt binds'),
+        @($bound, @{ LedgerPath = $postLedger; BaselinePath = $editedBaseline }, 'baseline file is not the phase-1 baseline the image receipt binds'),
+        @($bound, @{ LedgerPath = $postLedger; BaselinePath = $otherBaseline }, 'baseline file is not the phase-1 baseline the image receipt binds'),
+        @($otherBound, @{ LedgerPath = $postLedger; BaselinePath = $otherBaseline }, 'baseline file is not the phase-1 baseline the image receipt binds'),
+        @($bound, @{ LedgerPath = $postLedger; BaselinePath = $foreignBaseline }, 'baseline file is bound to another plan'),
+        @($bound, @{ LedgerPath = (Join-Path $scratch 'absent.jsonl'); BaselinePath = $postBaseline }, 'missing ledger file')
     )) {
-        $parameters = $case[0]
-        $refused = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport @parameters
-        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Postflight did not refuse before Azure: $($case[1])"
+        $parameters = $case[1]
+        $refused = Invoke-VLiteS8Qualification Postflight $case[0] $scratch $local $armTransport @parameters
+        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[2] -and $refused.azureCalls -eq 0) "Postflight did not refuse before Azure: $($case[2])"
     }
+    # The phase-1 plan itself reads its own baseline (cleanup after a failed phase 1).
+    Assert ((ConvertTo-VLiteS8Canonical (Read-VLiteS8BaselineFile $postBaseline $phase1Plan)) -ceq
+        (ConvertTo-VLiteS8Canonical (Read-VLiteS8Baseline $phase1Plan $armTransport))) 'The phase-1 plan does not read its own baseline'
+    Refuses { Read-VLiteS8BaselineFile $otherBaseline $phase1Plan } 'baseline file is bound to another plan'
     $pendingLedger = Join-Path $scratch 'post-pending.jsonl'
     $pendingIntents = [Collections.Generic.List[object]]::new()
     $null = Add-VLiteS8LedgerIntent $postPlan $pendingIntents $appId.w0 'post-op-1' ('f' * 64) $armTransport (New-VLiteS8LedgerWriter $pendingLedger)
-    $pending = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $pendingLedger -BaselinePath $postBaseline
+    $pending = Invoke-VLiteS8Qualification Postflight $bound $scratch $local $armTransport -LedgerPath $pendingLedger -BaselinePath $postBaseline
     Assert ($pending.status -ceq 'S8_REFUSED' -and ($pending.reasons -join '; ') -match 'cleanup ledger not confirmed absent') 'An unresolved ledger passed postflight'
     Add-VLiteS8FakeArmItem $fakeArm $appId.gw 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-gw"; location = 'westus2'; tags = @{}; properties = @{} }
-    $leftover = Invoke-VLiteS8Qualification Postflight $manifest $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
+    $leftover = Invoke-VLiteS8Qualification Postflight $bound $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
     Assert ($leftover.status -ceq 'S8_REFUSED' -and ($leftover.reasons -join '; ') -match 'not absent' -and $leftover.azureCalls -gt 0) 'A leftover run app passed postflight'
     Assert (@($fakeArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'Postflight wrote to ARM'
 
@@ -1061,11 +1109,12 @@ try {
         Refuses { Invoke-VLiteS8Transport Transport $gateRecord @{ action = 'CreateExact'; id = $case[1] } $d2Plan $caseIntent } $case[3]
     }
     Assert ($gateCalls.Count -eq 0) 'A refused create reached the transport'
-    # Slice D2 derives bodies for identities, storage and grants only, and binds a principal to grants only.
+    # Slice D2 derives bodies for identities, storage and grants only (the registry's only in phase 1),
+    # and binds a principal to grants only.
     foreach ($case in @(
         @($appId.w0, $null, 'no slice-D2 body'),
         @($jobId, $null, 'no slice-D2 body'),
-        @($registryId, $null, 'no slice-D2 body'),
+        @($registryId, $null, 'imported from phase 1'),
         @($identityId.w0, (New-VLiteS8FakeArmGuid 'principal|body'), 'only a grant body binds a principal'),
         @($grantZero.id, $null, 'grant body needs the assignee principal'),
         @($grantZero.id, 'not-a-guid', 'grant body needs the assignee principal')
@@ -1522,7 +1571,12 @@ try {
     }
     Test-ToolBuildMutation 'an unknown receipt field' { param($b) $b.rustflags = '-C opt-level=0' } 'must hold exactly'
     Test-ToolBuildMutation 'a missing receipt field' { param($b) $b.Remove('cargo') } 'must hold exactly'
+    Test-ToolBuildMutation 'receipt schema 1' { param($b) $b.schema = 'vlite.s8-tool-build/1' } 'unknown tool build receipt schema'
+    Test-ToolBuildMutation 'receipt schema 2 (no binaryToolchain)' { param($b) $b.schema = 'vlite.s8-tool-build/2'; $b.Remove('binaryToolchain') } 'must hold exactly'
     Test-ToolBuildMutation 'receipt schema 2' { param($b) $b.schema = 'vlite.s8-tool-build/2' } 'unknown tool build receipt schema'
+    # Ruling (b), C toolchain: the receipt's toolchain is the one the pinned binary carries.
+    Test-ToolBuildMutation 'a toolchain the pinned binary does not carry' { param($b) $b.binaryToolchain = [ordered]@{ format = 'pe'; linker = '14.51'; tools = @() } } 'binaryToolchain is not the toolchain the pinned binary carries'
+    Test-ToolBuildMutation 'a toolchain as text' { param($b) $b.binaryToolchain = 'none' } 'binaryToolchain is not the toolchain the pinned binary carries'
     Test-ToolBuildMutation 'another run' { param($b) $b.runId = 'aaaaaaaaaaaa' } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'another candidate' { param($b) $b.candidateSha = 'e' * 40 } "not this run's build of candidateSha"
     Test-ToolBuildMutation 'a worktree at another commit' { param($b) $b.worktreeHead = 'e' * 40 } "not this run's build of candidateSha"
@@ -1547,12 +1601,116 @@ try {
     Test-ToolBuildMutation 'a start without an offset' { param($b) $b.startedAtUtc = '2026-12-02T10:00:00' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
     Test-ToolBuildMutation 'an end that is not a time' { param($b) $b.endedAtUtc = 'soon' } 'startedAtUtc and endedAtUtc must be offset-bearing times'
     Test-ToolBuildMutation 'cleared names as one string' { param($b) $b.environmentCleared = 'RUSTFLAGS' } 'must name only cleared build variables'
-    Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_PROFILE_RELEASE_LTO', 'RUSTC_WRAPPER') } '' -Admit
+    Test-ToolBuildMutation 'cleared build variables' { param($b) $b.environmentCleared = @('CARGO_INCREMENTAL', 'CARGO_PROFILE_RELEASE_LTO', 'RUSTC', 'RUSTC_WRAPPER') } '' -Admit
+    # Ruling (b), C toolchain: cc's variables in every form it reads (a target may hold - . and lower
+    # case), the option-injecting ones, and RUSTDOC; discovery variables are never recorded as cleared.
+    Test-ToolBuildMutation 'cleared C toolchain variables' { param($b) $b.environmentCleared = @('CC', 'CC_X86_64-PC-WINDOWS-MSVC', 'CC_x86_64-pc-windows-msvc',
+        'CFLAGS_THUMBV8M.MAIN-NONE-EABI', 'HOST_AR', 'TARGET_CXXFLAGS', 'CRATE_CC_NO_DEFAULTS', 'RUSTDOC', '_LINK_') } '' -Admit
+    foreach ($kept in 'INCLUDE', 'LIB', 'LIBPATH', 'PATH', 'VCINSTALLDIR', 'CCACHE_DIR', 'CC_', 'CC=cl.exe', 'CC_x86 64') {
+        Test-ToolBuildMutation "$kept recorded as cleared" { param($b) $b.environmentCleared = @($kept) } 'must name only cleared build variables'
+    }
+    foreach ($kept in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR') {
+        Test-ToolBuildMutation "kept $kept recorded as cleared" { param($b) $b.environmentCleared = @($kept) } 'must name only cleared build variables'
+    }
+    # Ruling (b): the effective CARGO_HOME and the config files cargo read, in its order.
+    $toolWorktree = Join-Path (Split-Path -Parent $toolTarget) 'worktree'
+    $toolPaths = Get-VLiteS8CargoConfigPaths $toolWorktree $toolCargoHome
+    $toolInside = [ordered]@{ path = $toolPaths[1]; bytes = 9; sha256 = ('d' * 64); roots = @('build'); inCandidate = $true }
+    $toolAncestor = [ordered]@{ path = $toolPaths[3]; bytes = 9; sha256 = ('e' * 64); roots = @('net'); inCandidate = $false }
+    Test-ToolBuildMutation 'no cargoHome' { param($b) $b.Remove('cargoHome') } 'must hold exactly'
+    Test-ToolBuildMutation 'no cargoConfig' { param($b) $b.Remove('cargoConfig') } 'must hold exactly'
+    Test-ToolBuildMutation 'a relative cargoHome' { param($b) $b.cargoHome = '.cargo' } 'cargoHome must be the absolute effective CARGO_HOME'
+    Test-ToolBuildMutation 'cargoConfig as one object' { param($b) $b.cargoConfig = $b.cargoConfig[0] } 'cargoConfig must be a list'
+    Test-ToolBuildMutation 'a config entry with its contents' { param($b) $b.cargoConfig[0].text = '[source]' } 'entries must hold exactly path, bytes, sha256, roots and inCandidate'
+    Test-ToolBuildMutation 'a config cargo does not read' { param($b) $b.cargoConfig[0].path = Join-Path $toolCargoHome 'credentials.toml' } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'configs out of cargo''s order' { param($b) $b.cargoConfig = @($b.cargoConfig[0], $toolAncestor) } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'a config read twice' { param($b) $b.cargoConfig = @($b.cargoConfig[0], $b.cargoConfig[0]) } "not one of this build's cargo config paths, in order"
+    Test-ToolBuildMutation 'a negative config size' { param($b) $b.cargoConfig[0].bytes = -1 } 'bytes must be a size'
+    Test-ToolBuildMutation 'a config hash in upper case' { param($b) $b.cargoConfig[0].sha256 = 'C' * 64 } 'cargoConfig sha256 must be lowercase SHA-256'
+    Test-ToolBuildMutation 'a home config marked inside the candidate' { param($b) $b.cargoConfig[0].inCandidate = $true } 'inCandidate must say'
+    Test-ToolBuildMutation 'a candidate config marked outside' { param($b) $b.cargoConfig = @(& { $e = Copy-Doc $toolInside; $e.inCandidate = $false; $e }) } 'inCandidate must say'
+    Test-ToolBuildMutation 'unsorted roots' { param($b) $b.cargoConfig[0].roots = @('source', 'registries') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a root named twice' { param($b) $b.cargoConfig[0].roots = @('source', 'source') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a quoted root' { param($b) $b.cargoConfig[0].roots = @('"source"') } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'roots as one string' { param($b) $b.cargoConfig[0].roots = 'source' } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'an unclassified config outside the candidate' { param($b) $b.cargoConfig[0].roots = $null } 'sorted, distinct root names'
+    Test-ToolBuildMutation 'a home config setting build' { param($b) $b.cargoConfig[0].roots = @('build', 'source') } 'sets a refused root'
+    Test-ToolBuildMutation 'a candidate config setting build' { param($b) $b.cargoConfig = @($toolInside, $toolAncestor, $b.cargoConfig[0]) } '' -Admit
+    Test-ToolBuildMutation 'an unclassified candidate config' { param($b) $b.cargoConfig = @(& { $e = Copy-Doc $toolInside; $e.roots = $null; $e }) } '' -Admit
+    Test-ToolBuildMutation 'no cargo config at all' { param($b) $b.cargoConfig = @() } '' -Admit
     Test-ToolBuildMutation 'a Linux build' {
         param($b, $m)
         $b.binary = 'vlite-server'
         $m.tools.vliteServer = Write-Record "$toolRelative/vlite-server" 'offline fixture: keygen runs through a fake runner'
     } '' -Admit
+    # Ruling (b), C toolchain: the receipt records the compilers and linker the binary carries, read
+    # from the binary alone: a PE's Rich header (key-XORed product/build/count words between "DanS"
+    # and "Rich") and linker version, an ELF's .comment strings, or none.
+    function New-TestPe([object[]]$Tools = @(), [switch]$NoRich, [switch]$NoDans, [switch]$BadPadding) {
+        $bytes = [byte[]]::new(0x200)
+        $bytes[0] = 0x4D; $bytes[1] = 0x5A
+        [BitConverter]::GetBytes([int]0x100).CopyTo($bytes, 0x3C)
+        $key = [uint32]0x1234ABCD
+        if (-not $NoRich) {
+            $words = [Collections.Generic.List[uint32]]::new()
+            $words.Add($(if ($NoDans) { [uint32]0 } else { [uint32](0x536E6144 -bxor $key) }))
+            $words.Add($key); $words.Add($key); $words.Add($(if ($BadPadding) { [uint32]($key -bxor 1) } else { $key }))
+            foreach ($tool in $Tools) {
+                $words.Add([uint32]((([long]$tool[0] -shl 16) -bor $tool[1]) -bxor $key)); $words.Add([uint32]($tool[2] -bxor $key))
+            }
+            $words.Add([uint32]0x68636952); $words.Add($key)
+            for ($index = 0; $index -lt $words.Count; $index++) { [BitConverter]::GetBytes($words[$index]).CopyTo($bytes, 0x80 + 4 * $index) }
+        }
+        [BitConverter]::GetBytes([uint32]0x00004550).CopyTo($bytes, 0x100)
+        [BitConverter]::GetBytes([uint16]0x20B).CopyTo($bytes, 0x118)
+        $bytes[0x11A] = 14; $bytes[0x11B] = 51
+        return ,$bytes
+    }
+    function New-TestElf([string[]]$Comments, [string]$Name = '.comment', [long]$Table = 0x300) {
+        # The names at 0x40, the comment at 0x60 (room for 0x2A0 bytes), the section table at 0x300.
+        $names = [Text.Encoding]::ASCII.GetBytes("`0.shstrtab`0$Name`0")
+        $comment = [Text.Encoding]::ASCII.GetBytes((@($Comments | ForEach-Object { "$_`0" }) -join ''))
+        $bytes = [byte[]]::new(0x400)
+        $bytes[0] = 0x7F; $bytes[1] = 0x45; $bytes[2] = 0x4C; $bytes[3] = 0x46; $bytes[4] = 2; $bytes[5] = 1; $bytes[6] = 1
+        $names.CopyTo($bytes, 0x40)
+        $comment.CopyTo($bytes, 0x60)
+        [BitConverter]::GetBytes($Table).CopyTo($bytes, 0x28)
+        [BitConverter]::GetBytes([uint16]0x40).CopyTo($bytes, 0x3A)
+        [BitConverter]::GetBytes([uint16]3).CopyTo($bytes, 0x3C)
+        [BitConverter]::GetBytes([uint16]1).CopyTo($bytes, 0x3E)
+        foreach ($section in @(@(1, 1, 0x40, $names.Length), @(2, 11, 0x60, $comment.Length))) {
+            $at = 0x300 + 0x40 * $section[0]
+            [BitConverter]::GetBytes([uint32]$section[1]).CopyTo($bytes, $at)
+            [BitConverter]::GetBytes([long]$section[2]).CopyTo($bytes, $at + 0x18)
+            [BitConverter]::GetBytes([long]$section[3]).CopyTo($bytes, $at + 0x20)
+        }
+        return ,$bytes
+    }
+    $e1Pe = New-TestPe @(@(260, 36263, 12), @(258, 36263, 1), @(0, 0, 298))
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe)) -ceq '{"format":"pe","linker":"14.51","tools":[{"build":36263,"count":12,"product":260},{"build":36263,"count":1,"product":258},{"build":0,"count":298,"product":0}]}') "A Rich header was misread: $(ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe))"
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain (New-TestPe -NoRich))) -ceq '{"format":"pe","linker":"14.51","tools":[]}') 'A PE without a Rich header does not record its linker alone'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestPe @(, @(260, 1, 1)) -NoDans) } 'Rich header is malformed'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestPe @(, @(260, 1, 1)) -BadPadding) } 'Rich header is malformed'
+    $e1BadPe = New-TestPe; [BitConverter]::GetBytes([int]0x1FC).CopyTo($e1BadPe, 0x3C)
+    Refuses { Get-VLiteS8BinaryToolchain $e1BadPe } 'not a well-formed PE32\+ file'
+    $e1NoSignature = New-TestPe; $e1NoSignature[0x100] = 0
+    Refuses { Get-VLiteS8BinaryToolchain $e1NoSignature } 'not a well-formed PE32\+ file'
+    $e1Pe32 = New-TestPe; [BitConverter]::GetBytes([uint16]0x10B).CopyTo($e1Pe32, 0x118)
+    Refuses { Get-VLiteS8BinaryToolchain $e1Pe32 } 'not a well-formed PE32\+ file'
+    # Cut short after a valid signature and PE32+ magic, before the linker version: only the bounds
+    # check refuses it, since PowerShell reads a byte past the end as $null.
+    $e1ShortPe = New-TestPe; [Array]::Resize([ref]$e1ShortPe, 0x11A)
+    Refuses { Get-VLiteS8BinaryToolchain $e1ShortPe } 'not a well-formed PE32\+ file'
+    $e1Elf = New-TestElf @('GCC: (GNU) 13.2.0', 'rustc version 1.99.1 (58cf8f9c3 2026-10-13)', 'GCC: (GNU) 13.2.0')
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Elf)) -ceq '{"comments":["GCC: (GNU) 13.2.0","rustc version 1.99.1 (58cf8f9c3 2026-10-13)"],"format":"elf"}') "An ELF .comment was misread: $(ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Elf))"
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain (New-TestElf @('GCC: (GNU) 13.2.0') '.comments'))) -ceq '{"comments":[],"format":"elf"}') 'An ELF without .comment does not record no comments'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @('GCC: (GNU) 13.2.0') -Table 0x3F0) } 'ELF headers are malformed'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @("GCC:`t13.2.0")) } '\.comment holds an unexpected string'
+    Refuses { Get-VLiteS8BinaryToolchain (New-TestElf @('x' * 257)) } '\.comment holds an unexpected string'
+    Assert ((Get-VLiteS8BinaryToolchain (New-TestElf @('x' * 256))).comments[0].Length -eq 256) 'A 256-character .comment string was refused'
+    $e1BigEndian = New-TestElf @('GCC: (GNU) 13.2.0'); $e1BigEndian[5] = 2
+    Refuses { Get-VLiteS8BinaryToolchain $e1BigEndian } 'not a 64-bit little-endian ELF file'
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain ([byte[]](1..64)))) -ceq '{"format":"none"}') 'A binary that is neither PE nor ELF does not record none'
     # The build itself, through a fake runner that does what git and cargo do.
     $toolOut = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-out-' + [guid]::NewGuid().ToString('N'))
     $toolBuildRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-tool-build-' + [guid]::NewGuid().ToString('N'))
@@ -1575,7 +1733,7 @@ try {
             }
         }
         $ok = @{ ExitCode = 0; Stdout = ''; Stderr = '' }
-        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[5]); return $ok }
+        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]); return $ok }
         if ($line -clike 'git -C * rev-parse HEAD') { return @{ ExitCode = 0; Stdout = "$sha`n"; Stderr = '' } }
         if ($line -clike 'git -C * status --porcelain --untracked-files=all') { return $ok }
         if ($line -clike 'git -C * worktree remove --force *') { [IO.Directory]::Delete($Arguments[5], $true); return $ok }
@@ -1590,39 +1748,62 @@ try {
         }
         throw "unexpected build command: $line"
     }
+    # Ruling (b): builds read cargo config files only through this fake (path pattern -> bytes), so the
+    # suite never depends on the machine's own .cargo files.
+    $script:E1Configs = [ordered]@{}
+    $script:E1Probe = { param([string]$Path) foreach ($pattern in @($script:E1Configs.Keys)) { if ($Path -clike $pattern) { return , $script:E1Configs[$pattern] } } }
     function Invoke-E1([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
         $script:E1Change = $Change
         $script:E1Calls.Clear()
-        $arguments = @{ RunId = $runId; CandidateSha = $sha; OutputRoot = $toolOut; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e1Runner }
+        $arguments = @{ RunId = $runId; CandidateSha = $sha; OutputRoot = $toolOut; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e1Runner
+            ConfigProbe = $script:E1Probe }
         foreach ($key in @($Parameters.Keys)) { $arguments[$key] = $Parameters[$key] }
         Invoke-VLiteS8ToolBuild @arguments
     }
-    $savedRustFlags = $env:RUSTFLAGS
-    $savedLto = $env:CARGO_PROFILE_RELEASE_LTO
-    $savedJobs = $env:CARGO_BUILD_JOBS
-    $savedNear = $env:CARGO_BUILDX_E1
-    $env:RUSTFLAGS = 'e1-sentinel-rustflags'
-    $env:CARGO_PROFILE_RELEASE_LTO = 'e1-sentinel-lto'
+    # Ruling (b): every CARGO_* but the home, network, HTTP, registry and terminal ones is cleared,
+    # and so are RUSTC, RUSTC_BOOTSTRAP and RUSTDOC; names that only look alike are left alone. The C
+    # toolchain ruling adds cc's variables in every form cc reads and the option-injecting ones of
+    # cl.exe, link.exe and clang; compiler and linker discovery (INCLUDE, LIB, LIBPATH, VCINSTALLDIR)
+    # is kept.
+    $e1Cleared = @('RUSTFLAGS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_BUILD_JOBS', 'CARGO_BUILDX_E1', 'CARGO_INCREMENTAL', 'RUSTC', 'RUSTC_BOOTSTRAP', 'RUSTDOC',
+        'CC', 'CXX', 'AR', 'RANLIB', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'ASMFLAGS', 'ARFLAGS', 'RANLIBFLAGS', 'CXXSTDLIB', 'NVCC',
+        'HOST_CC', 'TARGET_CFLAGS', 'CFLAGS_X86_64_PC_WINDOWS_MSVC', 'CXXSTDLIB_STATIC', 'CC_FORCE_DISABLE',
+        'CRATE_CC_NO_DEFAULTS', 'CROSS_COMPILE', 'CL', '_CL_', 'LINK', '_LINK_', 'CCC_OVERRIDE_OPTIONS')
+    $e1Kept = @('CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_E1_INDEX', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR', 'CARGOX_E1', 'RUSTX_E1',
+        'INCLUDE', 'LIB', 'LIBPATH', 'VCINSTALLDIR', 'EXTERNAL_INCLUDE', 'CCACHE_DIR', 'ARCH', 'CLASSPATH', 'LINKER_E1', 'HOST_PATH_E1', 'CFLAGSX_E1', 'TARGET_CCX_E1')
+    # Per-target names as cc spells them: the target as written (lower case, - and .) or with _.
+    $e1Targets = @('CC_x86_64-pc-windows-msvc', 'CFLAGS_thumbv8m.main-none-eabi')
+    $e1Home = Join-Path $toolOut 'e1-cargo-home'
+    $e1SavedEnvironment = @{}
+    foreach ($name in $e1Cleared + $e1Kept + $e1Targets) { $e1SavedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in $e1Cleared + $e1Kept + $e1Targets) { [Environment]::SetEnvironmentVariable($name, "e1-sentinel-$name") }
+    $env:CARGO_HOME = $e1Home
+    $env:CARGO_BUILD_JOBS = $null
     $env:cargo_build_jobs = 'e1-sentinel-jobs'
-    $env:CARGO_BUILDX_E1 = 'e1-sentinel-near'
     try {
         $expectedCleared = Get-VLiteS8BuildClearedEnvironment
+        $expectedHome = Get-VLiteS8CargoHome ([Environment]::GetEnvironmentVariables()) 'Q:\unused'
         $toolsBlock = Invoke-E1
     } finally {
-        $env:RUSTFLAGS = $savedRustFlags; $env:CARGO_PROFILE_RELEASE_LTO = $savedLto
-        $env:CARGO_BUILD_JOBS = $savedJobs; $env:CARGO_BUILDX_E1 = $savedNear
+        foreach ($name in @($e1SavedEnvironment.Keys)) {
+            if ($null -eq $e1SavedEnvironment[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
+            else { [Environment]::SetEnvironmentVariable($name, $e1SavedEnvironment[$name]) }
+        }
     }
-    Assert ($expectedCleared -ccontains 'RUSTFLAGS' -and $expectedCleared -ccontains 'CARGO_PROFILE_RELEASE_LTO' -and
-        $expectedCleared -cnotcontains 'CARGO_BUILDX_E1') "The build would not clear exactly RUSTFLAGS and CARGO_PROFILE_*: $($expectedCleared -join ',')"
+    Assert (@($e1Cleared | Where-Object { $expectedCleared -cnotcontains $_ }).Count -eq 0 -and @($e1Kept | Where-Object { $expectedCleared -ccontains $_ }).Count -eq 0) "The build would not clear exactly the ruling-(b) variables: $($expectedCleared -join ',')"
+    $e1TargetNames = @($e1Targets | ForEach-Object { if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $_.ToUpperInvariant() } else { $_ } })
+    Assert (@($e1TargetNames | Where-Object { $expectedCleared -cnotcontains $_ }).Count -eq 0) "The build would not clear cc's per-target names: $($expectedCleared -join ',')"
+    Assert ($expectedHome -ceq $e1Home) "CARGO_HOME was not the variable's value: $expectedHome"
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         Assert ($expectedCleared -ccontains 'CARGO_BUILD_JOBS') 'A lower-case Windows name (cargo reads it) was not cleared'
     }
-    $e1Worktree = $script:E1Calls[0].arguments[5]
+    $e1Worktree = $script:E1Calls[0].arguments[-2]
     $e1BuildDir = [IO.Path]::GetDirectoryName($e1Worktree)
     $e1Target = Join-Path $e1BuildDir 'target'
     Assert ((Split-Path -Leaf $e1Worktree) -ceq 'worktree' -and [IO.Path]::GetDirectoryName($e1BuildDir) -ceq $toolBuildRoot -and
         (Split-Path -Leaf $e1BuildDir) -cmatch "\Avlite-s8-build-$runId-[0-9a-f]{32}\z") 'The build did not use a fresh run-owned directory in the build root'
-    $e1Expected = @("git -C $repoRoot worktree add --detach $e1Worktree $sha", "git -C $e1Worktree rev-parse HEAD",
+    # Slice E: the checkout is byte-exact (no CRLF conversion of candidateSha's committed bytes).
+    $e1Expected = @("git -C $repoRoot -c core.autocrlf=false -c core.eol=lf worktree add --detach $e1Worktree $sha", "git -C $e1Worktree rev-parse HEAD",
         "git -C $e1Worktree status --porcelain --untracked-files=all", 'rustc -V', 'cargo -V',
         "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target",
         "git -C $repoRoot worktree remove --force $e1Worktree", "git -C $repoRoot worktree prune")
@@ -1643,14 +1824,32 @@ try {
         vliteServer = [ordered]@{ path = "vlite-server-build-$sha/$e1BinaryName"; sha256 = $e1Sha }
         vliteServerBuild = [ordered]@{ path = "vlite-server-build-$sha/build.json"; sha256 = (Get-VLiteS8Sha256 $e1ReceiptBytes) }
         vliteServerCandidateSha = $sha }))) "The tools block differs: $(ConvertTo-VLiteS8Canonical $toolsBlock)"
-    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/1' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
+    Assert ($e1Receipt.schema -ceq 'vlite.s8-tool-build/3' -and $e1Receipt.runId -ceq $runId -and $e1Receipt.candidateSha -ceq $sha -and
         $e1Receipt.worktreeHead -ceq $sha -and ($e1Receipt.command -join ' ') -ceq "cargo build --locked --release --features server --bin vlite-server --target-dir $e1Target" -and
         $e1Receipt.targetDir -ceq $e1Target -and $e1Receipt.rustc -ceq 'rustc 1.99.1 (58cf8f9c3 2026-10-13)' -and
         $e1Receipt.cargo -ceq 'cargo 1.99.1 (5f94df478 2026-08-27)' -and (@($e1Receipt.environmentCleared) -join ',') -ceq ($expectedCleared -join ',') -and
-        $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64) "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
+        $e1Receipt.cargoHome -ceq $expectedHome -and $e1Receipt.cargoConfig -is [array] -and $e1Receipt.cargoConfig.Count -eq 0 -and
+        $e1Receipt.binary -ceq $e1BinaryName -and $e1Receipt.binarySha256 -ceq $e1Sha -and $e1Receipt.binaryBytes -eq 64 -and
+        (ConvertTo-VLiteS8Canonical $e1Receipt.binaryToolchain) -ceq '{"format":"none"}') "The build receipt differs: $($utf8.GetString($e1ReceiptBytes))"
     Assert (-not $utf8.GetString($e1ReceiptBytes).Contains('e1-sentinel')) 'The receipt carries a cleared value'
-    Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock }
+    Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } $script:E1Binary
+    Refuses { Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } } 'needs the pinned tools\.vliteServer bytes'
+    Refuses { Assert-VLiteS8ToolBuild $e1Receipt @{ runId = $runId; candidateSha = $sha; tools = $toolsBlock } $e1Pe } 'needs the pinned tools\.vliteServer bytes'
     [IO.Directory]::Delete($e1OutDir, $true)
+    # Ruling (b), C toolchain: a PE build records the compilers and linker its Rich header names, and
+    # admission reads them again from the pinned binary. A malformed header refuses the build.
+    $e1SavedBinary = $script:E1Binary
+    $script:E1Binary = $e1Pe
+    try { $e1PeTools = Invoke-E1 } finally { $script:E1Binary = $e1SavedBinary }
+    $e1PeReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ((ConvertTo-VLiteS8Canonical $e1PeReceipt.binaryToolchain) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $e1Pe))) "The receipt does not record the binary's toolchain: $(ConvertTo-VLiteS8Canonical $e1PeReceipt.binaryToolchain)"
+    Assert-VLiteS8ToolBuild $e1PeReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1PeTools } $e1Pe
+    $e1PeReceipt.binaryToolchain.tools[0].build = 36262
+    Refuses { Assert-VLiteS8ToolBuild $e1PeReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1PeTools } $e1Pe } 'binaryToolchain is not the toolchain the pinned binary carries'
+    [IO.Directory]::Delete($e1OutDir, $true)
+    $script:E1Binary = $e1BadPe
+    try { Refuses { Invoke-E1 } 'not a well-formed PE32\+ file' } finally { $script:E1Binary = $e1SavedBinary }
+    Assert (-not [IO.Directory]::Exists($e1OutDir) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A build with a malformed binary left output behind'
     # The default runner deletes the variables for the child process only (an empty variable is
     # still set, and cargo reads it), restores the parent's exactly (one that was absent stays
     # absent), and runs the child in the working directory (proven by a relative write: TEMP may
@@ -1659,18 +1858,27 @@ try {
     $probeFile = Join-Path $toolOut 'e1-cwd-probe.txt'
     $e1AbsentName = 'CARGO_PROFILE_E1_ABSENT'
     Assert ($null -eq [Environment]::GetEnvironmentVariable($e1AbsentName)) "$e1AbsentName is set before the runner probe"
+    # A cc per-target name (lower case, - and .) is deleted too, by the name the build records.
+    $e1TargetName = 'CFLAGS_thumbv8m.main-none-eabi'
+    $e1TargetUnset = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $e1TargetName.ToUpperInvariant() } else { $e1TargetName }
     $env:RUSTFLAGS = 'e1-sentinel-probe'
+    [Environment]::SetEnvironmentVariable($e1TargetName, 'e1-sentinel-cc')
     try {
         $probe = & $script:VLiteS8BuildRunner $shell @('-NoProfile', '-NonInteractive', '-Command',
-            ("`$state = foreach (`$n in 'RUSTFLAGS', '$e1AbsentName') { if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -eq `$n }).Count) { 'set' } else { 'absent' } }; " +
+            ("`$state = foreach (`$n in 'RUSTFLAGS', '$e1AbsentName', '$e1TargetName') { if (@([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -eq `$n }).Count) { 'set' } else { 'absent' } }; " +
             "[IO.File]::WriteAllText([IO.Path]::GetFullPath('e1-cwd-probe.txt'), (`$state -join ',') + '|'); " +
-            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName)
+            "[Console]::Out.WriteLine('probe-out'); [Console]::Error.WriteLine('probe-error'); exit 3")) $toolOut @('RUSTFLAGS', $e1AbsentName, $e1TargetUnset)
         $restored = $env:RUSTFLAGS
+        $restoredTarget = [Environment]::GetEnvironmentVariable($e1TargetName)
         $absentAfter = [Environment]::GetEnvironmentVariable($e1AbsentName)
-    } finally { $env:RUSTFLAGS = $savedRustFlags }
+    } finally {
+        $env:RUSTFLAGS = $e1SavedEnvironment['RUSTFLAGS']
+        if ($null -eq $e1SavedEnvironment[$e1TargetName]) { [Environment]::SetEnvironmentVariable($e1TargetName, [NullString]::Value) }
+        else { [Environment]::SetEnvironmentVariable($e1TargetName, $e1SavedEnvironment[$e1TargetName]) }
+    }
     $probeState = if ([IO.File]::Exists($probeFile)) { [IO.File]::ReadAllText($probeFile) } else { '<no probe file>' }
     Assert ($probe.ExitCode -eq 3 -and $probe.Stdout.Trim() -ceq 'probe-out' -and $probe.Stderr -match 'probe-error' -and $restored -ceq 'e1-sentinel-probe' -and
-        $probeState -ceq 'absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
+        $restoredTarget -ceq 'e1-sentinel-cc' -and $probeState -ceq 'absent,absent,absent|' -and $null -eq $absentAfter) "The default runner did not delete the child's variables only: child saw '$probeState', parent $e1AbsentName afterwards $(if ($null -eq $absentAfter) { 'absent' } else { "set to '$absentAfter'" }), $(ConvertTo-VLiteS8Canonical $probe)"
     [IO.File]::Delete($probeFile)
     # Every refusal: which commands ran, and what is left. A refused build keeps no output of its
     # own, never removes a directory it did not create, and keeps the first refusal's reason.
@@ -1691,6 +1899,8 @@ try {
     $e1PruneFailed = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' }
     $e1BuildFailed = @{ ExitCode = 101; Stdout = ''; Stderr = "   Compiling vlite v0.7.9`nerror[E0425]: cannot find value`nerror: could not compile vlite" }
     $e1NotRemoved = 'the build directory or its worktree was not removed; the run refuses'
+    $e1AncestorBuild = { param([string]$Path) if ($Path -ceq (Join-Path $toolBuildRoot '.cargo\config.toml')) { , $utf8.GetBytes("[build]`nrustflags = [`"-Copt-level=0`"]`n") } }
+    $e1BuildDirTriple = { param([string]$Path) if ($Path -clike '*\vlite-s8-build-*\.cargo\config') { , $utf8.GetBytes("[alias]`nb = `"`"`"build`"`"`"`n") } }
     foreach ($case in @(
         # name, runner changes, parameters, refusal, commands that ran, what is left
         @('malformed runId', @{}, @{ RunId = 'ABCDEF123456' }, 'runId must be 12 lowercase hex characters', 'none', ''),
@@ -1703,6 +1913,8 @@ try {
         @('worktree add failure', @{ 'git -C * worktree add *' = @{ ExitCode = 128; Stdout = ''; Stderr = "fatal: invalid reference: $sha" } }, @{}, '\Agit worktree add failed \(exit 128\); the run refuses: fatal: invalid reference', 'unadded', ''),
         @('worktree at another commit', @{ 'git -C * rev-parse HEAD' = @{ ExitCode = 0; Stdout = ('e' * 40); Stderr = '' } }, @{}, "is at e{40}, not candidateSha", 'added', ''),
         @('dirty worktree', @{ 'git -C * status *' = @{ ExitCode = 0; Stdout = ' M Cargo.lock'; Stderr = '' } }, @{}, 'candidate worktree is not clean', 'added', ''),
+        @('a cargo config in an ancestor setting build', @{}, @{ ConfigProbe = $e1AncestorBuild }, '\Acargo config .*\\\.cargo\\config\.toml sets build; the build refuses \(decision 21 ruling b\)\z', 'added', ''),
+        @('an unclassified cargo config in the build directory', @{}, @{ ConfigProbe = $e1BuildDirTriple }, '\Acargo config .*\\vlite-s8-build-[^\\]+\\\.cargo\\config has a multi-line string; the build refuses', 'added', ''),
         @('missing rustc', @{ 'rustc -V' = @{ ExitCode = 1; Stdout = ''; Stderr = 'rustc: not found' } }, @{}, 'rustc -V failed \(exit 1\); the run refuses: rustc: not found', 'added', ''),
         @('unidentified rustc', @{ 'rustc -V' = @{ ExitCode = 0; Stdout = 'rustup: no default toolchain'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
         @('unidentified cargo', @{ 'cargo -V' = @{ ExitCode = 0; Stdout = 'cargo-nightly'; Stderr = '' } }, @{}, 'did not identify itself', 'added', ''),
@@ -1741,6 +1953,33 @@ try {
         Assert ($outputLeft -eq ($case[5] -ceq 'output')) "Tool build ($($case[0])) output left: $outputLeft"
         if ($outputLeft) { [IO.Directory]::Delete($e1OutputDir, $true) }
     }
+    # Ruling (b): a refused config stops the build before any toolchain command. A config inside the
+    # candidate worktree is candidateSha (recorded, even one setting build), and the Intune-managed
+    # CARGO_HOME shape (crates-io replaced by a feed, plus that registry) is admitted.
+    Refuses { Invoke-E1 @{} @{ ConfigProbe = $e1AncestorBuild } } 'sets build'
+    Assert (@($script:E1Calls | Where-Object { $_.file -cin @('rustc', 'cargo') }).Count -eq 0) 'A refused cargo config still ran the toolchain'
+    $e1RealHome = Get-VLiteS8CargoHome ([Environment]::GetEnvironmentVariables()) 'Q:\unused'
+    $e1Intune = $utf8.GetBytes(("[source]`r`n[source.feed_proxy]`r`nregistry = `"sparse+https://example.invalid/feed/Cargo/index/`"`r`n" +
+        "[source.crates-io]`r`nreplace-with = `"feed_proxy`"`r`n[registries]`r`n[registries.feed_proxy]`r`n" +
+        "index = `"sparse+https://example.invalid/feed/Cargo/index/`"`r`ncredential-provider = [`"cargo:token`"]`r`n"))
+    $e1Inside = $utf8.GetBytes("[build]`nrustflags = [`"-Dwarnings`"]`n")
+    $script:E1Configs = [ordered]@{ '*\worktree\.cargo\config.toml' = $e1Inside; (Join-Path $e1RealHome 'config.toml') = $e1Intune }
+    try { $e1ConfigTools = Invoke-E1 } finally { $script:E1Configs = [ordered]@{} }
+    $e1ConfigWorktree = $script:E1Calls[0].arguments[-2]
+    $e1ConfigReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ((ConvertTo-VLiteS8Canonical $e1ConfigReceipt.cargoConfig) -ceq (ConvertTo-VLiteS8Canonical @(
+        [ordered]@{ path = (Join-Path $e1ConfigWorktree '.cargo\config.toml'); bytes = $e1Inside.Length; sha256 = (Get-VLiteS8Sha256 $e1Inside); roots = @('build'); inCandidate = $true },
+        [ordered]@{ path = (Join-Path $e1RealHome 'config.toml'); bytes = $e1Intune.Length; sha256 = (Get-VLiteS8Sha256 $e1Intune); roots = @('registries', 'source'); inCandidate = $false }))) "The receipt's cargo config records differ: $(ConvertTo-VLiteS8Canonical $e1ConfigReceipt.cargoConfig)"
+    Assert ($e1ConfigReceipt.cargoHome -ceq $e1RealHome -and -not $utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))).Contains('example.invalid')) 'The receipt carries a config value or another CARGO_HOME'
+    Assert-VLiteS8ToolBuild $e1ConfigReceipt @{ runId = $runId; candidateSha = $sha; tools = $e1ConfigTools } $script:E1Binary
+    [IO.Directory]::Delete($e1OutDir, $true)
+    # A relative CARGO_HOME is cargo's: relative to the build's working directory, the worktree.
+    $e1SavedHome = [Environment]::GetEnvironmentVariable('CARGO_HOME')
+    $env:CARGO_HOME = 'e1-relative-home'
+    try { $null = Invoke-E1 } finally { if ($null -eq $e1SavedHome) { Remove-Item -LiteralPath Env:CARGO_HOME } else { $env:CARGO_HOME = $e1SavedHome } }
+    $e1RelativeReceipt = ConvertFrom-VLiteS8Json ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $e1OutDir 'build.json'))))
+    Assert ($e1RelativeReceipt.cargoHome -ceq (Join-Path $script:E1Calls[0].arguments[-2] 'e1-relative-home')) "A relative CARGO_HOME was not resolved against the worktree: $($e1RelativeReceipt.cargoHome)"
+    [IO.Directory]::Delete($e1OutDir, $true)
     # Tool mode: offline, from the manifest's runId and candidateSha, into the manifest directory.
     # With no build variable set (as on the operator machine), the receipt records [] and is admitted.
     # CI's workflow env sets CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG (cleared names); a
@@ -1758,7 +1997,7 @@ try {
             [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
         }
         $e1Left = Get-VLiteS8BuildClearedEnvironment
-        $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+        $toolMode = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe { param($Path) $null }
     } finally {
         foreach ($name in @($e1Saved.Keys)) {
             if ($null -eq $e1Saved[$name]) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
@@ -1770,16 +2009,647 @@ try {
     Assert ($toolMode.status -ceq 'S8_TOOL_BUILT' -and $toolMode.azureCalls -eq 0 -and @($toolMode.reasons).Count -eq 0) "Tool mode refused: $($toolMode.reasons -join '; ')"
     Assert ((@(Format-VLiteS8Result $toolMode) -join "`n") -ceq ("S8_TOOL_BUILT`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[]`ntools=" +
         (ConvertTo-VLiteS8Canonical $toolMode.tools))) 'Tool mode output differs'
-    Assert ($script:E1Calls[0].line -ceq "git -C $($script:VLiteS8Repo) worktree add --detach $($script:E1Calls[0].arguments[5]) $sha" -and
-        $script:E1Calls[0].arguments[5].StartsWith("$toolBuildRoot\", [StringComparison]::Ordinal)) 'Tool mode did not build from the harness checkout in its build root'
+    Assert ($script:E1Calls[0].line -ceq "git -C $($script:VLiteS8Repo) -c core.autocrlf=false -c core.eol=lf worktree add --detach $($script:E1Calls[0].arguments[-2]) $sha" -and
+        $script:E1Calls[0].arguments[-2].StartsWith("$toolBuildRoot\", [StringComparison]::Ordinal)) 'Tool mode did not build from the harness checkout in its build root'
     $toolReceipt = Read-VLiteS8RecordJson $toolOut $toolMode.tools.vliteServerBuild 'tools.vliteServerBuild'
     Assert ($toolReceipt.environmentCleared -is [array] -and $toolReceipt.environmentCleared.Count -eq 0) "No cleared variable was not recorded as []: recorded [$(@($toolReceipt.environmentCleared) -join ',')]"
-    Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools }
+    Assert-VLiteS8ToolBuild $toolReceipt @{ runId = $runId; candidateSha = $sha; tools = $toolMode.tools } ([IO.File]::ReadAllBytes((Join-Path $toolOut $toolMode.tools.vliteServer.path)))
     [IO.Directory]::Delete((Join-Path $toolOut "vlite-server-build-$sha"), $true)
     foreach ($case in @(@(@(1, 2), 'must be a JSON object'), @(@{ runId = $runId }, 'candidateSha must be a full lowercase Git SHA'))) {
-        $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot
+        $refused = Invoke-VLiteS8Qualification Tool $case[0] $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe { param($Path) $null }
         Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $case[1] -and $refused.azureCalls -eq 0) "Tool mode did not refuse: $($case[1])"
     }
+    $toolConfigRefused = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot -ConfigProbe $e1AncestorBuild
+    Assert ($toolConfigRefused.status -ceq 'S8_REFUSED' -and ($toolConfigRefused.reasons -join '; ') -match 'sets build; the build refuses' -and
+        -not [IO.Directory]::Exists((Join-Path $toolOut "vlite-server-build-$sha"))) "Tool mode did not pass its config probe to the build: $($toolConfigRefused.reasons -join '; ')"
+    # Without a probe, Tool mode reads cargo's real config files: here one in an ancestor of the worktree.
+    $e1RealConfig = Join-Path $toolBuildRoot '.cargo\config.toml'
+    $null = New-Item -ItemType Directory (Split-Path -Parent $e1RealConfig)
+    [IO.File]::WriteAllText($e1RealConfig, "[build]`njobs = 1`n")
+    try { $toolRealRefused = Invoke-VLiteS8Qualification Tool (Copy-Doc $manifest) $toolOut $null -BuildRunner $e1Runner -BuildRoot $toolBuildRoot }
+    finally { Remove-Item -LiteralPath (Split-Path -Parent $e1RealConfig) -Recurse -Force }
+    Assert ($toolRealRefused.status -ceq 'S8_REFUSED' -and ($toolRealRefused.reasons -join '; ') -match ([regex]::Escape("cargo config $e1RealConfig sets build; the build refuses"))) "Tool mode did not read the real cargo config: $($toolRealRefused.reasons -join '; ')"
+
+    # Decision 21 ruling (b) of 2026-12-02: cargo's config files and environment. Discovery is
+    # cargo's (the working directory, every ancestor to the root, then CARGO_HOME), and the line
+    # scanner refuses anything it cannot classify.
+    foreach ($name in 'CARGO_INCREMENTAL', 'CARGO_BUILD_JOBS', 'CARGO_PROFILE_RELEASE_LTO', 'CARGO_TARGET_DIR', 'CARGO_ENCODED_RUSTFLAGS',
+        'CARGO_UNSTABLE_BUILD_STD', 'CARGO_HOMEX', 'RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTC_BOOTSTRAP', 'RUSTDOC') {
+        Assert (Test-VLiteS8BuildClearedName $name) "$name is not cleared"
+    }
+    foreach ($name in 'CARGO_HOME', 'CARGO_NET_RETRY', 'CARGO_HTTP_TIMEOUT', 'CARGO_REGISTRIES_FEED_TOKEN', 'CARGO_REGISTRY_TOKEN', 'CARGO_TERM_COLOR',
+        'CARGO', 'CARGOX', 'RUSTUP_TOOLCHAIN', 'RUSTDOCX', 'PATH', 'cargo_incremental', 'CARGO_INCREMENTAL=0') {
+        Assert (-not (Test-VLiteS8BuildClearedName $name)) "$name is cleared"
+    }
+    $cfgWorktree = 'Q:\b\s8\wt'
+    $cfgHome = 'C:\vlite-s8-home\.cargo'
+    $cfgPaths = Get-VLiteS8CargoConfigPaths $cfgWorktree $cfgHome
+    Assert (($cfgPaths -join '|') -ceq (@('Q:\b\s8\wt\.cargo\config', 'Q:\b\s8\wt\.cargo\config.toml', 'Q:\b\s8\.cargo\config', 'Q:\b\s8\.cargo\config.toml',
+        'Q:\b\.cargo\config', 'Q:\b\.cargo\config.toml', 'Q:\.cargo\config', 'Q:\.cargo\config.toml', "$cfgHome\config", "$cfgHome\config.toml") -join '|')) "Cargo config discovery differs: $($cfgPaths -join ' | ')"
+    Assert ((Get-VLiteS8CargoConfigPaths $cfgWorktree 'Q:\B\.CARGO').Count -eq 8) 'A CARGO_HOME that is an ancestor''s .cargo was listed twice'
+    foreach ($case in @(
+        @(@{ CARGO_HOME = 'D:\ch'; USERPROFILE = 'C:\Users\u' }, 'D:\ch'),
+        @(@{ cargo_home = 'D:\ch' }, 'D:\ch'),
+        @(@{ CARGO_HOME = 'rel\ch'; USERPROFILE = 'C:\Users\u' }, 'Q:\b\s8\wt\rel\ch'),
+        @(@{ USERPROFILE = 'C:\Users\u' }, 'C:\Users\u\.cargo'),
+        @(@{ CARGO_HOME = ''; USERPROFILE = 'C:\Users\u' }, 'C:\Users\u\.cargo')
+    )) {
+        $got = Get-VLiteS8CargoHome $case[0] $cfgWorktree
+        Assert ($got -ceq $case[1]) "CARGO_HOME from $(ConvertTo-VLiteS8Canonical $case[0]) is $got, not $($case[1])"
+    }
+    foreach ($environment in @(@{}, @{ USERPROFILE = 'relative' }, @{ HOME = 'C:\Users\u' })) {
+        Refuses { Get-VLiteS8CargoHome $environment $cfgWorktree } 'there is no CARGO_HOME and no absolute USERPROFILE'
+    }
+    function Get-TestRoots([string]$Text) { (Get-VLiteS8CargoConfigRoots ($utf8.GetBytes($Text))) -join ',' }
+    $cfgIntune = $utf8.GetString($e1Intune)
+    foreach ($case in @(
+        @($cfgIntune, 'registries,source'),
+        @((([string][char]0xfeff) + $cfgIntune), 'registries,source'),
+        @('', ''),
+        @("# only a comment`n`n   `n", ''),
+        @("net.retry = 3`nterm = { verbose = false } # inline`n[http]`ntimeout = 30`n", 'http,net,term'),
+        @("[alias]`nb = [`n  `"build`", # a comment`n  `"--release`",`n]`n[cache]`nauto-clean-frequency = `"never`"`n", 'alias,cache'),
+        @("[registries]`n`"my-feed`" = { index = `"sparse+https://example.invalid/index/`" }`n", 'registries'),
+        @("[source.crates-io]`nreplace-with = `"a#b`" # a comment, not the value`n", 'source'),
+        @("[ source . 'crates-io' ]`nreplace-with = 'feed'`n", 'source'),
+        @("[source]`nescaped = `"a\`"]`" # an escaped quote`n", 'source'),
+        @(("credential-alias.feed = `"cargo:token`"`ncargo-new.vcs = `"none`"`n[install]`nroot = `"C:\\x`"`n[doc]`nbrowser = `"x`"`n" +
+            "[future-incompat-report]`nfrequency = `"never`"`n[registry]`ndefault = `"feed`"`n"), 'cargo-new,credential-alias,doc,future-incompat-report,install,registry')
+    )) {
+        $got = Get-TestRoots $case[0]
+        Assert ($got -ceq $case[1]) "Cargo config roots of $(ConvertTo-Json -Compress -InputObject $case[0]) are '$got', not '$($case[1])'"
+    }
+    function Get-TestRecords([hashtable]$Files) {
+        Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param([string]$Path) if ($Files.ContainsKey($Path)) { , $utf8.GetBytes($Files[$Path]) } }
+    }
+    $cfgAncestor = 'Q:\b\.cargo\config.toml'
+    foreach ($case in @(
+        @('build', "[build]`nrustflags = [`"-Copt-level=0`"]`n"),
+        @('target', "[target.x86_64-pc-windows-msvc]`nlinker = `"lld-link`"`n"),
+        @('profile', "profile = { release = { lto = false } }`n"),
+        @('env', "[env]`nRUST_LOG = `"trace`"`n"),
+        @('patch', "[patch.crates-io]`nserde = { path = `"../serde`" }`n"),
+        @('paths', "paths = [`"../serde`"]`n"),
+        @('unstable', "unstable.build-std = [`"std`"]`n"),
+        @('host', "[host]`nlinker = `"lld`"`n"),
+        @('include', "include = [`"other.toml`"]`n"),
+        @('gc', "[gc.auto]`nfrequency = `"never`"`n"),
+        @('Build', "[Build]`njobs = 1`n"),
+        @('build', "[source.crates-io]`nreplace-with = `"feed`"`n[[build]]`n")
+    )) {
+        Refuses { Get-TestRecords @{ $cfgAncestor = $case[1] } } ('\Acargo config ' + [regex]::Escape($cfgAncestor) + " sets $($case[0]); the build refuses \(decision 21 ruling b\)\z")
+    }
+    # Outside the candidate every root the ruling allows is admitted (the list is the ruling's, not
+    # read back from the harness).
+    $cfgAllowedRoots = @('alias', 'cache', 'cargo-new', 'credential-alias', 'doc', 'future-incompat-report', 'http', 'install', 'net',
+        'registries', 'registry', 'source', 'term')
+    $cfgAllowedRecords = Get-TestRecords @{ $cfgAncestor = ((@($cfgAllowedRoots | ForEach-Object { "$_.e1 = 1" }) -join "`n") + "`n") }
+    Assert ($cfgAllowedRecords.Count -eq 1 -and (@($cfgAllowedRecords[0].roots) -join ',') -ceq ($cfgAllowedRoots -join ',') -and
+        $cfgAllowedRecords[0].inCandidate -eq $false) "The allowed roots were not all admitted outside the candidate: $(ConvertTo-VLiteS8Canonical $cfgAllowedRecords)"
+    foreach ($case in @(
+        @("alias.b = `"`"`"build`"`"`"`n", 'has a multi-line string'),
+        @("alias.b = '''build'''`n", 'has a multi-line string'),
+        @("[`"build`"]`njobs = 1`n", 'line 1 has a quoted root key'),
+        @("`"build`".jobs = 1`n", 'line 1 has a quoted root key'),
+        @("'build' = { jobs = 1 }`n", 'line 1 has a quoted root key'),
+        @("[source]`nbuild`n", 'line 2 is neither a table header nor a key/value'),
+        @("= 1`n", 'line 1 is neither a table header nor a key/value'),
+        @("[build] jobs = 1`n", 'line 1 is neither a table header nor a key/value'),
+        @("[source]]`n", 'line 1 is neither a table header nor a key/value'),
+        @("[[source]`n", 'line 1 is neither a table header nor a key/value'),
+        @("net.retry = `"3`n", 'line 1 has an unterminated string'),
+        @("net.retry = ]`n", 'line 1 closes a bracket it did not open'),
+        @("alias.b = [`n`"build`"`n", 'has an unterminated value'),
+        @("[source]`rreplace-with = `"x`"`n", 'has a bare carriage return')
+    )) {
+        Refuses { Get-TestRecords @{ $cfgAncestor = $case[0] } } ('\Acargo config ' + [regex]::Escape($cfgAncestor) + ' ' + $case[1] + '; the build refuses \(decision 21 ruling b\)\z')
+    }
+    Refuses { Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param($Path) if ($Path -ceq $cfgAncestor) { , [byte[]](0x5b, 0xff, 0x5d) } } } 'is not UTF-8'
+    Refuses { Get-VLiteS8CargoConfigRecords $cfgPaths $cfgWorktree { param($Path) if ($Path -ceq $cfgAncestor) { '[build]' } } } 'could not be read; the build refuses'
+    # Inside the candidate worktree a config is recorded whatever it sets, even unclassified.
+    $cfgTriple = "alias.b = `"`"`"x`"`"`"`n"
+    $cfgBuild = "[build]`nrustflags = [`"-Dwarnings`"]`n"
+    $cfgRecords = Get-TestRecords @{ 'Q:\b\s8\wt\.cargo\config' = $cfgTriple; 'Q:\b\s8\wt\.cargo\config.toml' = $cfgBuild; "$cfgHome\config.toml" = $cfgIntune }
+    $cfgRecord = { param([string]$Path, [string]$Text, $Roots, [bool]$Inside) [ordered]@{ path = $Path; bytes = $utf8.GetBytes($Text).Length
+        sha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($Text)); roots = $Roots; inCandidate = $Inside } }
+    Assert ((ConvertTo-VLiteS8Canonical $cfgRecords) -ceq (ConvertTo-VLiteS8Canonical @((& $cfgRecord 'Q:\b\s8\wt\.cargo\config' $cfgTriple $null $true),
+        (& $cfgRecord 'Q:\b\s8\wt\.cargo\config.toml' $cfgBuild @('build') $true), (& $cfgRecord "$cfgHome\config.toml" $cfgIntune @('registries', 'source') $false)))) "Cargo config records differ: $(ConvertTo-VLiteS8Canonical $cfgRecords)"
+    Assert ((Get-TestRecords @{}).Count -eq 0) 'Records were made up without a config file'
+    # The default probe reads exactly a file's bytes, and nothing for a directory or a missing file.
+    $cfgProbeDir = Join-Path $toolOut 'cfg-probe'
+    $null = New-Item -ItemType Directory (Join-Path $cfgProbeDir 'config.toml')
+    [IO.File]::WriteAllBytes((Join-Path $cfgProbeDir 'config'), [byte[]](1, 2, 3))
+    $cfgRead = & $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'config')
+    Assert ($cfgRead -is [byte[]] -and ($cfgRead -join ',') -ceq '1,2,3') 'The default probe did not return the file''s bytes'
+    Assert ($null -eq (& $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'config.toml')) -and
+        $null -eq (& $script:VLiteS8CargoConfigProbe (Join-Path $cfgProbeDir 'missing'))) 'The default probe read a directory or a missing file'
+    Remove-Item -LiteralPath $cfgProbeDir -Recurse -Force
+
+    # Slice E2 (decision 20(d), D3 rulings): image phase 1 under its own manifest and plan. It takes
+    # the run's one baseline, creates the ACR through the ledgered path, builds the production target
+    # with az acr build from a byte-exact worktree, and writes the receipt that phase 2 binds.
+    $e2Valid = Test-VLiteS8ImageInputs $imageInputs $local
+    Assert $e2Valid.Valid "Phase-1 inputs refused: $($e2Valid.Reasons -join '; ')"
+    foreach ($case in @(
+        @('a deployment manifest field', { param($i) $i.image = @{} }, 's8-image-inputs must hold exactly'),
+        @('a missing field', { param($i) $i.Remove('harnessSha') }, 's8-image-inputs must hold exactly'),
+        @('another schema', { param($i) $i.schema = 's8-inputs' }, 'version 1 required'),
+        @('version 2', { param($i) $i.version = 2 }, 'version 1 required'),
+        @('a version string', { param($i) $i.version = '1' }, 'version 1 required'),
+        @('a stale manifest', { param($i) $i.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o') }, 'stale/future'),
+        @('a future manifest', { param($i) $i.createdAt = [DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o') }, 'stale/future'),
+        @('a time without an offset', { param($i) $i.createdAt = '2026-12-02T10:00:00' }, 'offset-bearing'),
+        @('a symbolic candidate', { param($i) $i.candidateSha = 'HEAD' }, 'candidateSha must be a full lowercase Git SHA'),
+        @('an upper-case harness SHA', { param($i) $i.harnessSha = $sha.ToUpperInvariant() }, 'harnessSha must be a full lowercase Git SHA'),
+        @('a harness that is not an ancestor', { param($i) $i.harnessSha = 'e' * 40 }, 'git merge-base failed'),
+        @('a malformed runId', { param($i) $i.runId = 'ABCDEF123456' }, 'runId must be 12 lowercase hex characters'),
+        @('a numeric runId', { param($i) $i.runId = 123456789012 }, 'runId must be 12 lowercase hex characters'),
+        @('another subscription', { param($i) $i.infrastructure.subscriptionId = '00000000-0000-0000-0000-000000000000' }, 'subscription/RG mismatch'),
+        @('another group', { param($i) $i.infrastructure.resourceGroup = 'vlite-ha-other' }, 'subscription/RG mismatch'),
+        @('another environment', { param($i) $i.infrastructure.environmentId = $originals[2].id }, 'reused qual environment'),
+        @('an extra infrastructure field', { param($i) $i.infrastructure.location = 'eastus' }, 'infrastructure must hold exactly'),
+        @('six originals', { param($i) $i.infrastructure.originals = @($i.infrastructure.originals | Select-Object -First 6) }, 'seven decision-20\(e\) originals'),
+        @('another ME_ group', { param($i) $i.infrastructure.managedGroupId = $managed + 'x' }, 'managed ME_ group')
+    )) {
+        $copy = Copy-Doc $imageInputs
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8ImageInputs $copy $local
+        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -match $case[2]) "Phase-1 inputs ($($case[0])) admitted or refused for the wrong reason: $($result.Reasons -join '; ')"
+    }
+    foreach ($state in @(@{ head = $sha; dirty = $true }, @{ head = ('e' * 40); dirty = $false }, @{ head = $sha; dirty = 'no' }, @{ head = $sha })) {
+        $result = Test-VLiteS8ImageInputs $imageInputs $state
+        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -match 'dirty/unverified campaign checkout|does not match local HEAD') "Phase-1 inputs admitted from checkout $(ConvertTo-VLiteS8Canonical $state)"
+    }
+    # The harness must precede the candidate, in that order. A child commit object of HEAD (written
+    # with commit-tree, never referenced, so a shallow CI checkout works too) plays a later candidate.
+    $e2Child = (& git -C $repoRoot -c user.name=s8 -c user.email=s8@example.invalid commit-tree --no-gpg-sign "$sha^{tree}" -p $sha -m 's8 ancestor probe').Trim()
+    Assert ($e2Child -cmatch '\A[0-9a-f]{40}\z') "commit-tree wrote no child commit: $e2Child"
+    $e2Later = Copy-Doc $imageInputs
+    $e2Later.candidateSha = $e2Child
+    $result = Test-VLiteS8ImageInputs $e2Later @{ head = $e2Child; dirty = $false }
+    Assert $result.Valid "A harness strictly before the candidate was refused: $($result.Reasons -join '; ')"
+    $e2Later.candidateSha = $sha
+    $e2Later.harnessSha = $e2Child
+    $result = Test-VLiteS8ImageInputs $e2Later $local
+    Assert (-not $result.Valid -and ($result.Reasons -join '; ') -match 'git merge-base failed') "A harness after the candidate was admitted: $($result.Reasons -join '; ')"
+    Assert ($phase1Plan.phase -ceq 'image' -and (@($phase1Plan.resources | ForEach-Object { $_.id }) -join ',') -ceq $registryId -and
+        @($phase1Plan.grants).Count -eq 0 -and $phase1Plan.imports.Count -eq 0) 'The phase-1 plan owns more than the run ACR'
+    Assert ($phase1Plan.planSha256 -ceq (Get-VLiteS8Sha256 ($utf8.GetBytes((ConvertTo-VLiteS8Canonical $imageInputs))))) 'The phase-1 plan hash is not the hash of its manifest'
+    Assert ($phase1Plan.expires -ceq ([DateTimeOffset]::Parse($imageInputs.createdAt, [Globalization.CultureInfo]::InvariantCulture).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ'))) 'The phase-1 plan does not expire one day after its manifest'
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null)) -ceq
+        ('{"location":"westus2","properties":{"adminUserEnabled":false},"sku":{"name":"Basic"},"tags":{"vliteMeasurement":"' + $runId +
+        '","vliteMeasurementExpires":"' + $phase1Plan.expires + '","vliteMeasurementOwner":"ha-harness"}}')) 'The registry body is not Basic without an admin user'
+    Assert ((Get-VLiteS8OperationId $phase1Plan.resources[0]) -ceq 'create-registry') 'The registry create has another operation ID'
+    Refuses { Invoke-VLiteS8Transport Transport { throw 'no request may leave' } @{ action = 'CreateExact'; id = $registryId } (New-VLiteS8Plan $manifest $scratch) @{} } 'the registry is imported from phase 1; phase 2 never creates it'
+    # The build, through a fake runner that does what git and az do.
+    $script:E2Calls = [Collections.Generic.List[object]]::new()
+    $script:E2Change = @{}
+    $script:E2Digest = "sha256:$('a' * 64)"
+    $script:E2Run = { @{ runId = 'ca7'; status = 'Succeeded'; outputImages = @(@{ registry = $login; repository = 'vlite-s8'; tag = $sha; digest = $script:E2Digest }) } }
+    $e2Runner = {
+        param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
+        $line = "$File $($Arguments -join ' ')"
+        $script:E2Calls.Add(@{ file = $File; arguments = @($Arguments); directory = $WorkingDirectory; unset = @($Unset); line = $line })
+        foreach ($pattern in @($script:E2Change.Keys)) {
+            if ($line -clike $pattern) {
+                $change = $script:E2Change[$pattern]
+                if ($change -is [scriptblock]) { return (& $change $Arguments) }
+                return $change
+            }
+        }
+        $ok = @{ ExitCode = 0; Stdout = ''; Stderr = '' }
+        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]); return $ok }
+        if ($line -clike 'git -C * rev-parse HEAD') { return @{ ExitCode = 0; Stdout = "$sha`n"; Stderr = '' } }
+        if ($line -clike 'git -C * status --porcelain --untracked-files=all') { return $ok }
+        if ($line -clike 'git -C * worktree remove --force *') { [IO.Directory]::Delete($Arguments[-1], $true); return $ok }
+        if ($line -clike 'git -C * worktree prune') { return $ok }
+        if ($line -clike 'az acr build *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject (& $script:E2Run) -Depth 5); Stderr = 'WARNING: Queued a build with ID: ca7' } }
+        if ($line -clike 'az acr repository show *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject @{ name = $sha; digest = $script:E2Digest }); Stderr = '' } }
+        throw "unexpected command: $line"
+    }
+    function Invoke-E2Build([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
+        $script:E2Change = $Change
+        $script:E2Calls.Clear()
+        $arguments = @{ Plan = $phase1Plan; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner }
+        foreach ($key in @($Parameters.Keys)) { $arguments[$key] = $Parameters[$key] }
+        Invoke-VLiteS8ImageBuild @arguments
+    }
+    $e2Build = Invoke-E2Build
+    $e2Worktree = $script:E2Calls[0].arguments[-2]
+    $e2Acr = "vhas8${runId}acr"
+    $e2Expected = @("git -C $repoRoot -c core.autocrlf=false -c core.eol=lf worktree add --detach $e2Worktree $sha",
+        "git -C $e2Worktree rev-parse HEAD", "git -C $e2Worktree status --porcelain --untracked-files=all",
+        "az acr build --registry $e2Acr --resource-group vlite-ha-test-20261126 --subscription $subscription --image vlite-s8:$sha --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json $e2Worktree",
+        "az acr repository show --name $e2Acr --image vlite-s8:$sha --subscription $subscription --output json",
+        "git -C $repoRoot worktree remove --force $e2Worktree", "git -C $repoRoot worktree prune")
+    Assert ((@($script:E2Calls | ForEach-Object { $_.line }) -join "`n") -ceq ($e2Expected -join "`n")) "Image build commands differ:`n$(@($script:E2Calls | ForEach-Object { $_.line }) -join "`n")"
+    Assert ($script:E2Calls[3].directory -ceq $e2Worktree -and @($script:E2Calls | Where-Object { @($_.unset).Count }).Count -eq 0) 'The image build ran outside its worktree or cleared variables'
+    Assert ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($e2Worktree)) -ceq $toolBuildRoot -and
+        (Split-Path -Leaf ([IO.Path]::GetDirectoryName($e2Worktree))) -cmatch "\Avlite-s8-build-$runId-[0-9a-f]{32}\z") 'The image build did not use a fresh run-owned directory'
+    Assert ((@($e2Build.Keys) -join ',') -ceq 'buildRunId,digest,builtAt' -and $e2Build.buildRunId -ceq 'ca7' -and $e2Build.digest -ceq $script:E2Digest -and
+        $null -ne (ConvertTo-VLiteS8InputTime $e2Build.builtAt)) "The build facts differ: $(ConvertTo-VLiteS8Canonical $e2Build)"
+    Assert (@(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'The image build left its build directory'
+    $e2Images = { param($Images) $run = & $script:E2Run; $run.outputImages = $Images; ConvertTo-Json -InputObject $run -Depth 5 }
+    $e2Image = @{ registry = $login; repository = 'vlite-s8'; tag = $sha; digest = "sha256:$('a' * 64)" }
+    $e2With = { param([string]$Field, $Value) $image = Copy-Doc $e2Image; $image[$Field] = $Value; return ,@($image) }
+    $e2Output = { param([string]$Text) @{ ExitCode = 0; Stdout = $Text; Stderr = '' } }
+    $e2RemoveFails = { param($Path) if ((Split-Path -Leaf $Path) -clike 'vlite-s8-build-*') { throw 'access denied' }; [IO.Directory]::Delete($Path, $true) }
+    $e2RemoveSilent = { param($Path) if ((Split-Path -Leaf $Path) -clike 'vlite-s8-build-*') { return }; [IO.Directory]::Delete($Path, $true) }
+    $e2NotRemoved = 'the build directory or its worktree was not removed; the run refuses'
+    foreach ($case in @(
+        # name, runner changes, parameters, refusal, commands that ran, build directory left
+        @('build root in the checkout', @{}, @{ BuildRoot = (Join-Path $repoRoot 'target') }, 'must be outside the checkout', 'none', 0),
+        @('worktree add failure', @{ 'git -C * worktree add *' = @{ ExitCode = 128; Stdout = ''; Stderr = 'fatal: invalid reference' } }, @{}, '\Agit worktree add failed \(exit 128\)', 'unadded', 0),
+        @('worktree at another commit', @{ 'git -C * rev-parse HEAD' = (& $e2Output ('e' * 40)) }, @{}, 'is at e{40}, not candidateSha', 'added', 0),
+        @('dirty worktree', @{ 'git -C * status *' = (& $e2Output '?? stray.txt') }, @{}, 'candidate worktree is not clean', 'added', 0),
+        @('failed build', @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = "ERROR: The run with ID 'ca7' finished with unsuccessful status 'Failed'" } }, @{}, "\Aaz acr build failed \(exit 1\); the run refuses: ERROR: The run with ID 'ca7' finished", 'added', 0),
+        @('failed run status', @{ 'az acr build *' = (& $e2Output ((& $e2Images @($e2Image)).Replace('"Succeeded"', '"Failed"'))) }, @{}, 'did not succeed \(run ca7, status Failed\)', 'added', 0),
+        @('run without an ID', @{ 'az acr build *' = (& $e2Output ((& $e2Images @($e2Image)).Replace('"ca7"', '"c a7"'))) }, @{}, 'az acr build did not succeed', 'added', 0),
+        @('build output that is not JSON', @{ 'az acr build *' = (& $e2Output 'Queued a build with ID: ca7') }, @{}, 'az acr build returned no JSON object', 'added', 0),
+        @('build output that is a list', @{ 'az acr build *' = (& $e2Output '[]') }, @{}, 'az acr build returned no JSON object', 'added', 0),
+        @('failed show', @{ 'az acr repository show *' = @{ ExitCode = 3; Stdout = ''; Stderr = 'ERROR: manifest unknown' } }, @{}, 'az acr repository show failed \(exit 3\)', 'added', 0),
+        @('no digest', @{ 'az acr repository show *' = (& $e2Output '{"name":"x"}') }, @{}, 'returned no image digest', 'added', 0),
+        @('an upper-case digest', @{ 'az acr repository show *' = (& $e2Output ('{"digest":"sha256:' + ('A' * 64) + '"}')) }, @{}, 'returned no image digest', 'added', 0),
+        @('no output images', @{ 'az acr build *' = (& $e2Output '{"runId":"ca7","status":"Succeeded"}') }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('one output image as an object', @{ 'az acr build *' = (& $e2Output (& $e2Images $e2Image)) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('two output images', @{ 'az acr build *' = (& $e2Output (& $e2Images @($e2Image, $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('an output entry that is not an image', @{ 'az acr build *' = (& $e2Output (& $e2Images @('junk', $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output digest', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'digest' "sha256:$('b' * 64)"))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output tag', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'tag' 'latest'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output repository', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'repository' 'gateway-measure'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output registry', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'registry' 'vlitemeast26.azurecr.io'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('worktree not removed', @{ 'git -C * worktree remove *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: cannot remove' } }, @{}, "\A$e2NotRemoved`: git worktree remove failed \(exit 1\)", 'added', 0),
+        @('build directory not removed', @{}, @{ Remove = $e2RemoveFails }, "\A$e2NotRemoved`: access denied\z", 'added', 1),
+        @('build directory silently kept', @{}, @{ Remove = $e2RemoveSilent }, "\A$e2NotRemoved`: it still exists\z", 'added', 1),
+        @('failed build, then the prune', @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: quota' }; 'git -C * worktree prune' = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' } }, @{},
+            "\Aaz acr build failed \(exit 1\); the run refuses: ERROR: quota; $e2NotRemoved`: git worktree prune failed", 'added', 0)
+    )) {
+        Refuses { Invoke-E2Build $case[1] $case[2] } $case[3]
+        $lines = @($script:E2Calls | ForEach-Object { $_.line })
+        switch ($case[4]) {
+            'none' { Assert ($lines.Count -eq 0) "Image build ($($case[0])) ran a command: $($lines -join ' | ')" }
+            'unadded' { Assert ($lines.Count -eq 2 -and $lines[1] -clike 'git -C * worktree prune') "Image build ($($case[0])) cleanup differs: $($lines -join ' | ')" }
+            'added' {
+                Assert ($lines.Count -ge 4 -and $lines[-2] -clike 'git -C * worktree remove --force *' -and $lines[-1] -clike 'git -C * worktree prune') "Image build ($($case[0])) did not remove its worktree: $($lines -join ' | ')"
+            }
+        }
+        $left = @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count
+        Assert ($left -eq $case[5]) "Image build ($($case[0])) left $left build directories"
+        if ($left) { Get-ChildItem -LiteralPath $toolBuildRoot -Force | Remove-Item -Recurse -Force }
+    }
+    # Phase 1 end to end over the fake ARM, then phase 2 from its receipt: the bound baseline, the
+    # start check, the import, cleanup by exact ID and postflight to 7/0/1/0.
+    $e2Arm = New-VLiteS8FakeArm
+    $e2Transport = New-VLiteS8ArmTransport -Send $e2Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $e2Paths = @{ LedgerPath = (Join-Path $scratch 'e2-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e2-receipt.json') }
+    $script:E2Change = @{}
+    $script:E2Calls.Clear()
+    $e2 = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2Transport @e2Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
+    $e2ReceiptBytes = [IO.File]::ReadAllBytes($e2Paths.ReceiptPath)
+    $e2BodySha = Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null)
+    Assert ($utf8.GetString($e2ReceiptBytes) -ceq ((ConvertTo-VLiteS8Canonical $e2.receipt) + "`n") -and $e2.receiptSha256 -ceq (Get-VLiteS8Sha256 $e2ReceiptBytes)) 'The receipt file is not the canonical receipt'
+    $e2Receipt = ConvertFrom-VLiteS8Json ($utf8.GetString($e2ReceiptBytes))
+    $e2Expect = [ordered]@{ schema = 'vlite.s8-image-receipt/2'; runId = $runId; candidateSha = $sha; registryId = $registryId; loginServer = $login
+        repository = 'vlite-s8'; tag = $sha; digest = $script:E2Digest; platform = 'linux/amd64'; dockerfile = 'Dockerfile'; target = 'api'
+        buildArgs = @(); buildRunId = 'ca7'; builtAt = $e2Receipt.builtAt; phase1PlanSha256 = $phase1Plan.planSha256
+        registryOperationId = 'create-registry'; registryBodySha256 = $e2BodySha
+        registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
+        baselineSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2Paths.BaselinePath))) }
+    Assert ((ConvertTo-VLiteS8Canonical $e2Receipt) -ceq (ConvertTo-VLiteS8Canonical $e2Expect)) "The receipt differs: $($utf8.GetString($e2ReceiptBytes))"
+    Assert ($e2.baselineSha256 -ceq $e2Expect.baselineSha256 -and $e2.reference -ceq "$login/vlite-s8@$($script:E2Digest)") 'Phase 1 returned another baseline hash or image reference'
+    Assert ((ConvertTo-VLiteS8Canonical (Read-VLiteS8BaselineFile $e2Paths.BaselinePath $phase1Plan)) -ceq
+        (ConvertTo-VLiteS8Canonical (Read-VLiteS8Baseline $postPlan (New-VLiteS8ArmTransport -Send (New-VLiteS8FakeArm).Send -OwnedIds $postOwned -RunTokens @($runId))))) 'The phase-1 baseline is not the decision-20(e) baseline'
+    $e2History = @(foreach ($line in [IO.File]::ReadAllLines($e2Paths.LedgerPath)) { (ConvertFrom-VLiteS8Json $line).result })
+    Assert (($e2History -join ',') -ceq 'Planned,Dispatched,Confirmed' -and $e2.ledger.Count -eq 1 -and $e2.ledger[0].resourceId -ceq $registryId) "The phase-1 ledger is not one registry create: $($e2History -join ',')"
+    $e2Writes = @($e2Arm.Requests | Where-Object { $_.method -cne 'GET' })
+    Assert ($e2Writes.Count -eq 1 -and $e2Writes[0].method -ceq 'PUT' -and $e2Writes[0].path -clike "$registryId`?api-version=2023-07-01") 'Phase 1 wrote anything but the one registry PUT'
+    $e2Put = ConvertFrom-VLiteS8Json $e2Writes[0].body
+    Assert ($e2Put.sku.name -ceq 'Basic' -and $e2Put.properties.adminUserEnabled -eq $false -and $e2Put.tags.vliteMeasurementOperation -ceq 'create-registry' -and
+        $e2Put.tags.vliteMeasurementPlan -ceq $phase1Plan.planSha256 -and $e2Put.tags.vliteMeasurementBody -ceq $e2BodySha) 'The registry PUT is not the marked phase-1 body'
+    $e2FirstWrite = [array]::IndexOf(@($e2Arm.Requests), $e2Writes[0])
+    Assert (@($e2Arm.Requests | Select-Object -First $e2FirstWrite | Where-Object { $_.path -clike '*/resources?*' }).Count -ge 1) 'The baseline was not read before the registry create'
+    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 2) 'Phase 1 ran another az command'
+    $e2Manifest = Copy-Doc $manifest
+    $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
+    $e2Manifest.image.reference = $e2.reference
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        Set-Body $e2Manifest $role { param($b) foreach ($container in @($b.properties.template.containers)) { $container.image = $e2.reference } }
+    }
+    $e2Admitted = Test-VLiteS8Inputs $e2Manifest $scratch $local
+    Assert $e2Admitted.Valid "Phase 2 refused the phase-1 receipt: $($e2Admitted.Reasons -join '; ')"
+    $e2Plan = New-VLiteS8Plan $e2Manifest $scratch
+    Assert ($e2Plan.baseline.planSha256 -ceq $phase1Plan.planSha256 -and $e2Plan.baseline.sha256 -ceq $e2.baselineSha256 -and
+        $e2Plan.imports[$registryId].planSha256 -ceq $phase1Plan.planSha256) 'Phase 2 does not bind the phase-1 plan and baseline'
+    $e2Baseline = Start-VLiteS8PhaseTwo $e2Plan $e2Paths.BaselinePath $e2Transport
+    $e2Ledger = [Collections.Generic.List[object]]::new()
+    $e2LedgerTwo = Join-Path $scratch 'e2-ledger-phase2.jsonl'
+    $e2Persist = New-VLiteS8LedgerWriter $e2LedgerTwo
+    $null = Import-VLiteS8Registry $e2Plan $e2Ledger $e2Transport $e2Persist
+    $e2Cleanup = Copy-Doc $cleanup
+    $e2Cleanup.planSha256 = $e2Plan.planSha256
+    Remove-VLiteS8Run $e2Plan $e2Ledger $e2Baseline $e2Transport $e2Cleanup $e2Persist
+    $e2Post = Invoke-VLiteS8Qualification Postflight $e2Manifest $scratch $local $e2Transport -LedgerPath $e2LedgerTwo -BaselinePath $e2Paths.BaselinePath
+    Assert ($e2Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e2Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 1 then 2 did not clean up to 7/0/1/0: $($e2Post.reasons -join '; ')"
+    # Phase 2 starts only from the bound baseline plus exactly the run ACR.
+    function New-E2Start {
+        $arm = New-VLiteS8FakeArm
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        $tags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
+        Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = $e2Acr; location = 'westus2'; tags = $tags; properties = @{} }
+        return @{ Arm = $arm; Transport = $transport }
+    }
+    $e2Start = New-E2Start
+    $null = Assert-VLiteS8PhaseTwoStart $e2Plan $e2Baseline $e2Start.Transport
+    $e2Original = $originals[3].id
+    foreach ($case in @(
+        @('no run ACR', { param($a) $null = $a.Items.Remove($registryId) }, 'phase 2 needs the run ACR from phase 1'),
+        @('an untagged ACR', { param($a) $a.Items[$registryId].doc.tags = @{} }, 'phase 2 needs the run ACR from phase 1'),
+        @('another run''s ACR', { param($a) $a.Items[$registryId].doc.tags.vliteMeasurement = 'aaaaaaaaaaaa' }, 'phase 2 needs the run ACR from phase 1'),
+        @('an extra resource', { param($a) Add-VLiteS8FakeArmItem $a "$rg/providers/Microsoft.Storage/storageAccounts/stray" 'Microsoft.Storage/storageAccounts' @{ name = 'stray'; location = 'westus2'; tags = @{}; properties = @{} } }, 'differs from the phase-1 baseline'),
+        @('a missing original', { param($a) $null = $a.Items.Remove($e2Original) }, 'differs from the phase-1 baseline'),
+        @('a retagged original', { param($a) $a.Items[$e2Original].doc.tags.owner = 'someone' }, 'differs from the phase-1 baseline'),
+        @('a new ME_ group', { param($a) $a.Groups.Add(@{ id = "/subscriptions/$subscription/resourceGroups/ME_extra"; name = 'ME_extra'; location = 'westus2'; tags = @{} }) }, 'differs from the phase-1 baseline'),
+        @('a group grant', { param($a) Add-VLiteS8FakeArmItem $a "$rg/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555" 'Microsoft.Authorization/roleAssignments' @{ name = '55555555-5555-4555-8555-555555555555'; tags = @{}; properties = @{ scope = $rg; principalId = '66666666-6666-4666-8666-666666666666'; roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7" } } }, 'differs from the phase-1 baseline'),
+        @('an environment route', { param($a) $a.Routes.Add(@{ id = "$environmentId/httpRouteConfigs/stray"; name = 'stray'; properties = @{} }) }, 'differs from the phase-1 baseline'),
+        @('a changed original app', { param($a) $a.Items[$originals[0].id].doc.properties.latestRevisionName = 'vlite-ha-test-20261126--r8' }, 'differs from the phase-1 baseline')
+    )) {
+        $start = New-E2Start
+        & $case[1] $start.Arm | Out-Null
+        Refuses { Assert-VLiteS8PhaseTwoStart $e2Plan $e2Baseline $start.Transport } $case[2]
+        Assert (@($start.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) "The phase-2 start check wrote to ARM ($($case[0]))"
+    }
+    foreach ($inventory in @(@{ complete = $false; resources = @(); groups = @() }, @{ complete = 'true'; resources = @(); groups = @() }, 'not an inventory')) {
+        Refuses { Assert-VLiteS8PhaseTwoStart $e2Plan $e2Baseline { param($Request) $inventory } } 'incomplete/truncated inventory at the phase-2 start'
+    }
+    $start = New-E2Start
+    $null = $start.Arm.Items.Remove($registryId)
+    Refuses { Start-VLiteS8PhaseTwo $e2Plan $e2Paths.BaselinePath $start.Transport } 'phase 2 needs the run ACR from phase 1'
+    # A failed phase 1 leaves its ACR to exact-ID cleanup under the phase-1 plan, ledger and baseline.
+    $e2FailArm = New-VLiteS8FakeArm
+    $e2FailTransport = New-VLiteS8ArmTransport -Send $e2FailArm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $e2FailPaths = @{ LedgerPath = (Join-Path $scratch 'e2-fail-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-fail-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e2-fail-receipt.json') }
+    $script:E2Change = @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: build failed' } }
+    Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2FailTransport @e2FailPaths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } 'az acr build failed \(exit 1\)'
+    Assert (-not (Test-Path -LiteralPath $e2FailPaths.ReceiptPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A failed phase 1 left a receipt or its build directory'
+    $e2FailLedger = Read-VLiteS8Ledger $e2FailPaths.LedgerPath $phase1Plan
+    Assert ($e2FailLedger.Count -eq 1 -and $e2FailLedger[0].result -ceq 'Confirmed' -and $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not ledger its ACR'
+    $e2FailBaseline = Read-VLiteS8BaselineFile $e2FailPaths.BaselinePath $phase1Plan
+    $e2FailCleanup = Copy-Doc $cleanup
+    $e2FailCleanup.planSha256 = $phase1Plan.planSha256
+    Remove-VLiteS8Run $phase1Plan $e2FailLedger $e2FailBaseline $e2FailTransport $e2FailCleanup (New-VLiteS8LedgerWriter $e2FailPaths.LedgerPath)
+    Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $phase1Plan $e2FailBaseline $e2FailLedger $e2FailTransport)) -ceq
+        '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}' -and -not $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not clean up to 7/0/1/0'
+    Assert ((@($e2FailArm.Requests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) }) -join ',') -ceq $registryId) 'Phase-1 cleanup deleted anything but its ACR by exact ID'
+    # Phase 1 refuses before any Azure call: an existing output, an output in the checkout, bad inputs.
+    foreach ($case in @(
+        @('an existing ledger', @{ LedgerPath = $e2Paths.LedgerPath }, 'the ledger file already exists; phase 1 never replaces one'),
+        @('an existing baseline', @{ BaselinePath = $e2Paths.BaselinePath }, 'the baseline file already exists'),
+        @('an existing receipt', @{ ReceiptPath = $e2Paths.ReceiptPath }, 'the image receipt file already exists'),
+        @('a receipt in the checkout', @{ ReceiptPath = (Join-Path $repoRoot 'receipt.json') }, 'image receipt must be outside the checkout'),
+        @('stale inputs', @{ Inputs = (& { $i = Copy-Doc $imageInputs; $i.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $i }) }, 'stale/future'),
+        @('a dirty checkout', @{ LocalState = @{ head = $sha; dirty = $true } }, 'dirty/unverified campaign checkout')
+    )) {
+        $arm = New-VLiteS8FakeArm
+        $parameters = @{ Inputs = $imageInputs; LocalState = $local; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner
+            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
+            LedgerPath = (Join-Path $scratch 'e2-new-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-new-baseline.json')
+            ReceiptPath = (Join-Path $scratch 'e2-new-receipt.json') }
+        foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
+        $script:E2Calls.Clear()
+        Refuses { Invoke-VLiteS8ImagePhase @parameters } $case[2]
+        Assert ($arm.Requests.Count -eq 0 -and $script:E2Calls.Count -eq 0) "Phase 1 ($($case[0])) made a call before refusing"
+        foreach ($path in 'e2-new-ledger.jsonl', 'e2-new-baseline.json', 'e2-new-receipt.json') { Assert (-not (Test-Path -LiteralPath (Join-Path $scratch $path))) "Phase 1 ($($case[0])) wrote $path" }
+    }
+    # Slice E3: phase 2 wired from its start check, and the exact command lists -Mode Plan prints,
+    # compared with what the fake ARM and the fake runners record. A list is read through its
+    # nextLink pages, and consecutive identical reads compare as one: polling repeats a read until
+    # the resource settles, so the readback after it reads the same path.
+    function ConvertTo-E3Lines($Requests) {
+        $lines = [Collections.Generic.List[string]]::new()
+        foreach ($request in @($Requests)) {
+            if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
+            $line = "$($request.method) $($request.path)"
+            if ($request.method -ceq 'GET' -and $lines.Count -and $lines[$lines.Count - 1] -ceq $line) { continue }
+            $lines.Add($line)
+        }
+        return ,$lines.ToArray()
+    }
+    $e3Arm = New-VLiteS8FakeArm
+    $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $e3Paths = @{ LedgerPath = (Join-Path $scratch 'e3-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e3-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e3-receipt.json') }
+    $script:E2Change = @{}
+    $script:E2Calls.Clear()
+    $e3One = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e3Transport @e3Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
+    $e3OneRequests = @($e3Arm.Requests)
+    $e3OneCalls = @($script:E2Calls | ForEach-Object { $_ })
+    # Phase 1's list: the S8 token, the baseline, the ACR create, then the image build's commands.
+    $e3ImagePlan = Invoke-VLiteS8Qualification Plan $imageInputs $scratch $local { throw 'Plan must not call Azure' }
+    Assert ($e3ImagePlan.status -ceq 'S8_PLAN' -and $e3ImagePlan.azureCalls -eq 0 -and $e3ImagePlan.plan.phase -ceq 'image' -and
+        $e3ImagePlan.plan.planSha256 -ceq $phase1Plan.planSha256) "Plan refused the phase-1 manifest: $($e3ImagePlan.reasons -join '; ')"
+    $e3ImageCommands = @($e3ImagePlan.commands)
+    $e3Token = @('account', 'get-access-token', '--subscription', $subscription, '--resource', 'https://management.azure.com/', '--query',
+        'accessToken', '--output', 'tsv', '--only-show-errors')
+    Assert ($e3ImageCommands[0].method -ceq 'RUN' -and $e3ImageCommands[0].file -ceq 'az' -and $e3ImageCommands[0].purpose -ceq 'arm-token' -and
+        (@($e3ImageCommands[0].arguments) -join ' ') -ceq ($e3Token -join ' ')) 'Phase 1 does not begin with the S8 subscription''s ARM token'
+    $e3Limits = (New-VLiteS8ArmSender).Module.SessionState.PSVariable.GetValue('limits')
+    Assert ((@($e3Limits.TokenArguments) -join ' ') -ceq ($e3Token -join ' ')) 'The live sender asks for another token than the planned one'
+    Assert (((ConvertTo-E3Lines $e3OneRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3ImageCommands) -join "`n")) "Phase 1's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3OneRequests) -join "`n")"
+    $e3Worktree = $e3OneCalls[0].arguments[-2]
+    $e3Local = @(foreach ($command in @($e3ImageCommands | Where-Object { $_.method -ceq 'RUN' -and $_.purpose -cne 'arm-token' })) {
+        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree) }) -join ' ')
+    })
+    Assert ((@($e3OneCalls | ForEach-Object { $_.line }) -join "`n") -ceq ($e3Local -join "`n")) "Phase 1's local commands differ from its command list:`n$($e3Local -join "`n")"
+    $e3ImagePut = @($e3ImageCommands | Where-Object { $_.method -ceq 'PUT' })
+    Assert ($e3ImagePut.Count -eq 1 -and $e3ImagePut[0].body.operationId -ceq $e3One.receipt.registryOperationId -and
+        $e3ImagePut[0].body.sha256 -ceq $e3One.receipt.registryBodySha256) 'Phase 1''s planned registry body is not the one its receipt records'
+    # Each create is exactly: the absence read, the PUT, the reads until it settles, the readback.
+    $e3IdPath = "$($identityId.w0)?api-version=2023-01-31"
+    $e3Create = Get-VLiteS8CreateCommands 'run' $e2Plan (Get-VLiteS8OwnedEntry $e2Plan $identityId.w0)
+    Assert ((@($e3Create | ForEach-Object { "$($_.step) $($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
+        (@("create-id-w0 GET $e3IdPath absence", "create-id-w0 PUT $e3IdPath create", "create-id-w0 GET $e3IdPath until-present",
+            "create-id-w0 GET $e3IdPath readback") -join "`n")) 'A planned create is not absence, PUT, reads until settled, readback'
+    $e3Inventory = Get-VLiteS8InventoryCommands 'run' 'start'
+    $e3Inventory = @($e3Inventory | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" })
+    Assert (($e3Inventory -join "`n") -ceq (@("GET $rg/resources?api-version=2021-04-01 list", "GET /subscriptions/$subscription/resourcegroups?api-version=2021-04-01 list",
+        "GET $rg/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01 list", "GET $environmentId/httpRouteConfigs?api-version=2026-07-01 list",
+        "GET $environmentId/storages?api-version=2024-03-01 list", "GET $environmentId/daprComponents?api-version=2024-03-01 list",
+        "GET $($originals[1].id)?api-version=2024-03-01 projection", "GET $($originals[2].id)?api-version=2024-03-01 projection",
+        "GET $($originals[0].id)?api-version=2024-03-01 projection") -join "`n")) "The planned inventory differs:`n$($e3Inventory -join "`n")"
+    # Phase 2 from the receipt: Plan lists it before anything runs, then it runs and is cleaned up.
+    $e3Manifest = Copy-Doc $manifest
+    $e3Manifest.image.receipt = @{ path = 'e3-receipt.json'; sha256 = $e3One.receiptSha256 }
+    $e3Manifest.image.reference = $e3One.reference
+    foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') {
+        Set-Body $e3Manifest $role { param($b) foreach ($container in @($b.properties.template.containers)) { $container.image = $e3One.reference } }
+    }
+    $e3TwoPlan = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+    Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
+    $e3TwoCommands = @($e3TwoPlan.commands)
+    $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
+    Assert ($e3Printed.Count -eq 7 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+        $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
+        $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios)))) 'Plan does not print the plan, its command list, then the scenario table'
+    $e3LedgerTwo = Join-Path $scratch 'e3-ledger-phase2.jsonl'
+    $script:D3Change = @{}
+    $script:D3Calls.Clear()
+    $e3KeygenAt = @{}
+    $e3Keygen = { param([string]$Tool, [string[]]$Arguments) $e3KeygenAt.requests = $e3Arm.Requests.Count; & $d3Runner $Tool $Arguments }
+    $e3Two = Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen
+    Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
+    Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
+    $e3Apps = @($appId.w0, $appId.w1, $appId.gw, $jobId)
+    $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
+    Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
+        (@($e3Two.ledger | Select-Object -Last 4 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, w1, gw, drv)'
+    Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,w1,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+    $e3Cleanup = Copy-Doc $cleanup
+    $e3Cleanup.planSha256 = $e3Two.plan.planSha256
+    Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
+    $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath
+    Assert ($e3Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e3Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 did not clean up to 7/0/1/0: $($e3Post.reasons -join '; ')"
+    $e3TwoRequests = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
+    Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3TwoCommands) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
+    # Cleanup deletes dependents before parents and, within a rank, in ledger order, on both editions.
+    $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
+    $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.w1, $appId.gw) +
+        @(foreach ($role in 'w0', 'w1', 'rd', 'gw', 'drv') { $identityId[$role] }) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-reader-control') { $containerIds[$container] }) + @($registryId, $accountId)
+    Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "Cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
+    $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
+    $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
+    Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
+        (@("GET $e3GrantPath readback", "DELETE $e3GrantPath delete", "GET $e3GrantPath until-absent", "GET $e3GrantPath absence") -join "`n")) 'A planned delete is not readback, DELETE, reads until gone, absence'
+    # Each planned body is the ledger's: hash and operation, a grant's principal from its identity's
+    # readback, an app's secret names (the values exist only in its PUT).
+    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
+        $id = $command.path.Substring(0, $command.path.IndexOf('?'))
+        $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
+        Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
+        if ($op.resourceType -ceq 'Microsoft.Authorization/roleAssignments') {
+            $assignee = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $command.body.principalFrom })[0]
+            Assert ($op.principalId -ceq $assignee.principalId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId -and
+                $null -eq $command.body.sha256) "The planned grant $id is not bound to its assignee's readback principal"
+        } else {
+            Assert ($command.body.sha256 -ceq $op.desiredBodySha256) "The planned body hash of $id is not the ledger's"
+        }
+        if ($op.resourceType -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+            $sent = ConvertFrom-VLiteS8Json (@($e3TwoRequests | Where-Object { $_.method -ceq 'PUT' -and $_.path -ceq $command.path })[0].body)
+            $secrets = @($sent.properties.configuration.secrets)
+            Assert ((@($secrets | ForEach-Object { $_.name }) -join ',') -ceq (@($command.body.injectedSecrets) -join ',') -and
+                @($secrets | Where-Object { [string]::IsNullOrEmpty([string]$_.value) }).Count -eq 0) "The planned secret names of $id differ from its PUT"
+        }
+    }
+    $e3KeygenPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'keygen' })
+    $e3KeygenRan = $script:D3Calls[0]
+    Assert ($e3KeygenPlanned.Count -eq 1 -and [array]::IndexOf($e3TwoCommands, $e3KeygenPlanned[0]) -eq 1 -and $e3KeygenPlanned[0].file -ceq $e3KeygenRan.tool -and
+        (@($e3KeygenPlanned[0].arguments | ForEach-Object { $_.Replace('<keygen-dir>', $e3KeygenRan.directory) }) -join '|') -ceq (@($e3KeygenRan.arguments) -join '|')) 'The planned keygen is not the one that ran, right after the token'
+    Assert ((@($e3TwoCommands | Where-Object { $_.purpose -ceq 'arm-token' } | ForEach-Object { $_.phase }) -join ',') -ceq 'run,postflight') 'Phase 2 does not take the S8 token for the run and for postflight'
+    # The scope check: writes only to exact run-owned IDs, reads only within the S8 boundary, az
+    # only on the S8 subscription and run ACR, the pinned tool only for keygen.
+    Assert-VLiteS8CommandScope $e3Two.plan $e3TwoCommands
+    Assert-VLiteS8CommandScope $phase1Plan $e3ImageCommands
+    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }
+    foreach ($case in @(
+        @($e3Two.plan, 'a PUT to the original app', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$($originals[0].id)?api-version=2024-03-01" 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a PUT to the imported ACR', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$registryId`?api-version=2023-07-01" 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a PUT without a body', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' $e3IdPath 'create' $null), 'writes beyond'),
+        @($e3Two.plan, 'a PUT under another API version', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$($identityId.w0)?api-version=2018-11-30" 'create' $e3Body), 'writes beyond'),
+        @($phase1Plan, 'a phase-1 PUT beyond its ACR', (New-VLiteS8ArmCommand 'image' 'x' 'PUT' $e3IdPath 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'a DELETE of the reused environment', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' "$environmentId`?api-version=2024-03-01" 'delete'), 'deletes beyond'),
+        @($e3Two.plan, 'a DELETE of an original', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' "$($originals[5].id)?api-version=2024-03-01" 'delete'), 'deletes beyond'),
+        @($e3Two.plan, 'a DELETE with a body', (New-VLiteS8ArmCommand 'cleanup' 'x' 'DELETE' $e3IdPath 'delete' $e3Body), 'deletes beyond'),
+        @($e3Two.plan, 'a GET of another group', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "/subscriptions/$subscription/resourceGroups/rg-unrelated/resources?api-version=2021-04-01" 'list'), 'reads beyond'),
+        @($e3Two.plan, 'a GET of another subscription', (New-VLiteS8ArmCommand 'run' 'x' 'GET' '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups?api-version=2021-04-01' 'list'), 'reads beyond'),
+        @($e3Two.plan, 'a GET of an original network', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[5].id)?api-version=2024-03-01" 'projection'), 'reads beyond'),
+        @($e3Two.plan, 'a GET with a body', (New-VLiteS8ArmCommand 'run' 'x' 'GET' $e3IdPath 'absence' $e3Body), 'reads beyond'),
+        @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), 'unknown method'),
+        @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az in another group', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'rg-unrelated', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az showing another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'repository', 'show', '--name', 'vlitemeast26', '--subscription', $subscription) 'acr-show'), 'runs az beyond'),
+        @($e3Two.plan, 'az deleting the group', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('group', 'delete', '--name', 'vlite-ha-test-20261126', '--subscription', $subscription) 'x'), 'runs az beyond'),
+        @($e3Two.plan, 'a token for another subscription', (New-VLiteS8LocalCommand 'run' 'token' 'az' @('account', 'get-access-token', '--subscription', '00000000-0000-0000-0000-000000000000', '--resource', 'https://management.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'arm-token'), 'runs az beyond'),
+        @($e3Two.plan, 'git without a checkout', (New-VLiteS8LocalCommand 'run' 'x' 'git' @('push', 'origin', 'HEAD') 'x'), 'runs git outside a checkout'),
+        @($phase1Plan, 'git pushing from the checkout', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', 'push', 'origin', 'HEAD') 'x'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'git configured to run a program', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<worktree>', '-c', 'core.fsmonitor=calc', 'status', '--porcelain', '--untracked-files=all') 'checkout'), 'runs git beyond the image checkout'),
+        @($e3Two.plan, 'a checkout in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'git' @('-C', '<worktree>', 'rev-parse', 'HEAD') 'checkout'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'a checkout with other settings', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', '-c', 'core.fsmonitor=calc', '-c', 'core.eol=lf', 'worktree', 'add', '--detach', '<worktree>', $phase1Plan.image.candidateSha) 'checkout'), 'runs git beyond the image checkout'),
+        @($phase1Plan, 'a worktree move', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', 'worktree', 'move', '<worktree>', '<repository>') 'cleanup'), 'runs git beyond the image checkout'),
+        @($e3Two.plan, 'an image build in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('acr', 'build', '--registry', $e3Two.plan.image.registryId.Substring($e3Two.plan.image.registryId.LastIndexOf('/') + 1), '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($e3Two.plan, 'a PUT to a case variant of an owned ID', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' ($e3IdPath.Substring(0, $e3IdPath.IndexOf('?')).ToUpperInvariant() + $e3IdPath.Substring($e3IdPath.IndexOf('?'))) 'create' $e3Body), 'writes beyond'),
+        @($e3Two.plan, 'another program', (New-VLiteS8LocalCommand 'run' 'x' 'curl' @('https://management.azure.com/') 'x'), 'unknown program'),
+        @($phase1Plan, 'the tool in phase 1', (New-VLiteS8LocalCommand 'image' 'x' $e3Two.plan.tools.vliteServer.path @('gateway-keygen') 'keygen'), 'unknown program'),
+        @($e3Two.plan, 'the tool beyond keygen', (New-VLiteS8LocalCommand 'run' 'x' $e3Two.plan.tools.vliteServer.path @('authority', 'init') 'x'), 'more than keygen')
+    )) {
+        $e3Base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3TwoCommands }
+        Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
+    }
+    Refuses { Assert-VLiteS8CommandScope $e3Two.plan (@($e3TwoCommands) + @('GET /')) } 'must be commands'
+    # Plan lists nothing when its list fails the scope check, for both manifest kinds.
+    $e3Scope = ${function:Assert-VLiteS8CommandScope}
+    try {
+        ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands) throw "scope probe: $(@($Commands).Count) commands" }
+        foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
+            $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
+            Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
+                -not $e3Refused.Contains('scenarios') -and
+                ($e3Refused.reasons -join ';') -cmatch '^scope probe: [1-9][0-9]* commands$') "Plan ($($e3Probe.schema)) listed commands that failed its scope check: $($e3Refused.reasons -join '; ')"
+        }
+    } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
+    # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
+    # failed keygen; without the run ACR it stops at the start check, having only read.
+    foreach ($case in @(
+        @('stale inputs', @{ Inputs = (& { $m = Copy-Doc $e3Manifest; $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $m }) }, @{}, 'createdAt stale/future', 0),
+        @('an existing ledger', @{ LedgerPath = $e3LedgerTwo }, @{}, 'the ledger file already exists; phase 2 never replaces one', 0),
+        @('no baseline', @{ BaselinePath = (Join-Path $scratch 'e3-missing-baseline.json') }, @{}, 'missing baseline file', 0),
+        @('a failed keygen', @{}, @{ exit = 2 }, 'gateway-keygen failed \(exit 2\)', 1),
+        @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1)
+    )) {
+        $arm = New-VLiteS8FakeArm
+        $ledgerPath = Join-Path $scratch ('e3-refused-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $parameters = @{ Inputs = $e3Manifest; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
+            PrivateRoot = $d3Private; KeygenRunner = $d3Runner
+            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10) }
+        foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
+        $script:D3Change = $case[2]
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo @parameters } $case[3]
+        Assert ($script:D3Calls.Count -eq $case[4] -and @($arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+            ($case[0] -ceq 'no run ACR' -or $arm.Requests.Count -eq 0) -and -not (Test-Path -LiteralPath $ledgerPath)) "Phase 2 ($($case[0])) called Azure, wrote or ledgered before refusing"
+        Assert (@(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($($case[0])) left keygen files"
+    }
+    $script:D3Change = @{}
+    # Slice E4: Plan prints the scenario table after the command list, for phase 2 only, with this
+    # run's exact fault actions. s8-scenarios.test.ps1 tests the table itself.
+    $e4Table = @($e3TwoPlan.scenarios)
+    Assert ((ConvertTo-VLiteS8Canonical $e4Table) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8ScenarioTable $e3TwoPlan.plan))) 'Plan printed another table than the plan''s'
+    Assert (-not $e3ImagePlan.Contains('scenarios') -and @(Format-VLiteS8Result $e3ImagePlan).Count -eq 6) 'Phase 1''s plan prints a scenario table'
+    $e4Fault = "$($appId.w0)/revisions/<revision>"
+    Assert ((@(@($e4Table | Where-Object { $_.id -ceq 'S8-01' })[0].actions | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq (@(
+        "POST $e4Fault/restart?api-version=2024-03-01", "POST $e4Fault/restart?api-version=2024-03-01", "POST $e4Fault/restart?api-version=2024-03-01",
+        "POST $e4Fault/deactivate?api-version=2024-03-01", "POST $e4Fault/activate?api-version=2024-03-01") -join "`n")) 'Plan''s S8-01 faults are not restart x3, then deactivate and activate, on this run''s w0'
+    # Plan refuses, printing nothing, when its table breaks an invariant or a fault leaves the run.
+    $e4Scenarios = ${function:Get-VLiteS8Scenarios}
+    $e4Actions = ${function:Get-VLiteS8FaultActions}
+    try {
+        ${function:Get-VLiteS8Scenarios} = { $all = & $e4Scenarios; ,@($all | Where-Object { $_.id -cne 'S8-13' }) }
+        $e4Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('plan') -and -not $e4Refused.Contains('commands') -and
+            -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'no row for S8-13') "Plan printed a table without S8-13: $($e4Refused.reasons -join '; ')"
+        ${function:Get-VLiteS8Scenarios} = $e4Scenarios
+        ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
+        $e4Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'reaches beyond w0, w1 and gw') "Plan printed a fault on the driver job: $($e4Refused.reasons -join '; ')"
+    } finally {
+        ${function:Get-VLiteS8Scenarios} = $e4Scenarios
+        ${function:Get-VLiteS8FaultActions} = $e4Actions
+    }
+    Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
+    Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

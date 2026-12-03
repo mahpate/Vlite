@@ -178,6 +178,10 @@ class OpenApiTests(unittest.TestCase):
         forbidden = paths[acting]["post"]["responses"]["403"]["description"]
         for named in ("insecure_transport", "issue-credentials", "replace-credentials"):
             self.assertIn(named, forbidden)
+        # DD-009 decision 23(a): a transfer is cancelled only from the command
+        # line, so the action's 409 names the refusal of its cancel here.
+        self.assertIn("transfer_cli_only",
+                      paths[acting]["post"]["responses"]["409"]["description"])
         # The action enum is exactly the verbs the handler parses.
         verbs = set(re.findall(r'Self::\w+ => "([a-z-]+)"',
                                (ROOT / "src" / "server" / "tenant_provisioning" / "admin.rs")

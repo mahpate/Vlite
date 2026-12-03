@@ -26,6 +26,7 @@
 // `vlite-server control-state publish|update`.
 use super::authority::WriterProfile;
 use super::cloud_backup::{Cond, ObjectStore, StoreError};
+use super::failover::api::DecimalU64;
 use super::*;
 use serde::Serialize;
 use std::io::Read as _;
@@ -1218,7 +1219,15 @@ impl Snapshot {
     /// later write keeps the mark (`keep_writer_profiles`), so it is fixed
     /// for the tenant's life. Marking again with the same profile changes
     /// nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
+    ///
+    /// DD-009 decision 23 addendum: the transfer verb's reserve also marks,
+    /// for a seeded install no create ever reserved. `operation_id` must
+    /// then hold the slot for an uncancelled transfer, and the verb calls
+    /// this only in that reservation's compare-and-swap, after the same
+    /// invocation's single authority observation showed the
+    /// `disposable-v1` marker and the transfer's exact target. A tenant
+    /// already marked with `profile` keeps its bytes; one marked
+    /// otherwise refuses.
     pub(super) fn mark_writer_profile(
         &self,
         tenant: &str,
@@ -1226,18 +1235,23 @@ impl Snapshot {
         profile: WriterProfile,
     ) -> Result<Self, ApiError> {
         let index = self.slot_index(tenant, operation_id)?;
-        if !matches!(
-            self.lifecycle[index].slot,
+        let marks = match &self.lifecycle[index].slot {
             Slot::Reserved {
                 kind: OperationKind::Create,
                 cancellation_requested: false,
                 ..
-            }
-        ) || self.record_for(tenant).is_some()
-        {
+            } => self.record_for(tenant).is_none(),
+            Slot::Reserved {
+                kind: OperationKind::Transfer,
+                cancellation_requested: false,
+                ..
+            } => true,
+            _ => false,
+        };
+        if !marks {
             return Err(lifecycle_error(
                 "lifecycle_transition_unavailable",
-                "only an uncancelled create of an unrouted tenant marks its writer profile",
+                "only an uncancelled create of an unrouted tenant, or an uncancelled transfer, marks its writer profile",
             ));
         }
         match self.writer_profile(tenant) {
@@ -1777,9 +1791,17 @@ impl Snapshot {
     /// ITEM-010: releasing a cancelled operation revokes any candidate it
     /// published that is still live (a state written before cancellation
     /// revoked them), so the released slot leaves none behind.
+    /// DD-009 decision 28(a): a `Transferred` outcome releases only an
+    /// uncancelled transfer's slot of an unrouted tenant that holds no
+    /// receipt, and only with `landed`, the caller's own read of T for this
+    /// release (`TransferLanded`, which only that read makes): the same
+    /// operation, the slot's lifecycle generation, and the transfer receipt
+    /// the terminal sealed. Anything else refuses
+    /// `operation_terminal_conflict`.
     pub(super) fn release_lifecycle(
         &self,
         sealed: &tenant_provisioning::Sealed,
+        landed: Option<&tenant_provisioning::TransferLanded>,
         now: u64,
     ) -> Result<Self, ApiError> {
         let index = self.slot_index(sealed.tenant_id(), sealed.operation_id())?;
@@ -1804,6 +1826,18 @@ impl Snapshot {
                     && !*cancellation_requested
                     && receipt.is_none()
                     && self.record_for(sealed.tenant_id()).is_none()
+            }
+            tenant_provisioning::TerminalOutcome::Transferred { transfer_receipt } => {
+                *kind == OperationKind::Transfer
+                    && !*cancellation_requested
+                    && receipt.is_none()
+                    && self.record_for(sealed.tenant_id()).is_none()
+                    && landed.is_some_and(|landed| {
+                        landed.operation_id() == sealed.operation_id()
+                            && landed.lifecycle_generation()
+                                == DecimalU64::from(self.lifecycle[index].generation)
+                            && landed.receipt() == transfer_receipt
+                    })
             }
         };
         if !matches {

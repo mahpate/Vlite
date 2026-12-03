@@ -35,6 +35,9 @@ use crate::{CreateOptions, Database, EncryptionKey, FormatVersion, MAX_DIMENSION
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
+pub(super) mod bootstrap;
+#[cfg(test)]
+mod bootstrap_tests;
 pub(super) mod custody;
 pub(super) mod filerest;
 

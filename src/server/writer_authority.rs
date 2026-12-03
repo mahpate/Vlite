@@ -210,6 +210,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
         | "writer_image_base_missing"
+        | "writer_image_attempt_exists"
         | "writer_archive_state_not_fresh"
         | "lifecycle_reserved"
         | "lifecycle_write_disabled"
@@ -437,6 +438,7 @@ fn restore_base(
     capacity: u64,
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
+        image::note_local_write(&error);
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
     };
     let pin = sets
@@ -663,7 +665,8 @@ async fn recheck(
 
 /// S7 hook item 4, test and fault-barrier builds only: an active control's
 /// monitor park point. Parking only delays the next recheck; a control
-/// failure stops the monitor with its error.
+/// failure fences the writer and ends the monitor with its error
+/// (`fence_on_control_failure`).
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 fn monitor_park() -> Result<(), String> {
     match barrier::control::active() {
@@ -677,6 +680,38 @@ fn monitor_park() -> Result<(), String> {
 #[cfg(not(any(test, feature = "ha-fault-barriers")))]
 fn monitor_park() -> Result<(), String> {
     Ok(())
+}
+
+/// Decision 5 (S2d ruling): a failed monitor park point must not leave the
+/// writer serving unrechecked. It fences the writer through the same
+/// terminal path as a detected loss (writes answer 503
+/// `writer_authority_unavailable` and the stop is signalled), then journals
+/// `ha_control_failed`; only then does the monitor end.
+fn fence_on_control_failure(fence: &WriterFence, error: &str) {
+    // Already fenced, draining or stopped: the writer serves nothing more.
+    let _ = fence.transition(State::Fenced);
+    let writer_prefix: String = fence
+        .authority()
+        .map(|(_, claim)| {
+            claim
+                .writer_id
+                .chars()
+                .filter(char::is_ascii_hexdigit)
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    super::log_stderr(
+        "error",
+        "authority",
+        json!({
+            "event": "ha_control_failed",
+            "task": "monitor",
+            "writer_prefix": writer_prefix,
+            "error": error,
+        })
+        .to_string(),
+    );
 }
 
 /// The authority monitor: every `interval` until `stop`, `park`, then one
@@ -705,7 +740,10 @@ async fn recheck_parked(
         let fence = fence.clone();
         let park = park.clone();
         tokio::task::spawn_blocking(move || {
-            park()?;
+            if let Err(error) = park() {
+                fence_on_control_failure(&fence, &error);
+                return Err(error);
+            }
             if matches!(fence.state(), State::Serving | State::AuthorityUnavailable) {
                 let before = fence.state();
                 if let Err(error) = fence.verify_before_commit()
@@ -1419,13 +1457,18 @@ mod tests {
 
     /// S7 hook item 4: every recheck first passes the monitor's park point,
     /// on the blocking pool, so a parked monitor delays the authority check
-    /// itself. A failed park point ends the recheck with its error, which
-    /// the binary takes as its stop path.
+    /// itself. A failed park point must not leave the writer unrechecked
+    /// (decision 5, S2d ruling). It fences the writer through the detected-
+    /// loss path (writes 503 `writer_authority_unavailable`, stop signalled),
+    /// then journals `ha_control_failed`, and only then ends the monitor
+    /// with its error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_monitor_park_point_precedes_each_recheck_and_its_failure_stops_it() {
+    async fn the_monitor_park_point_precedes_each_recheck_and_its_failure_fences_the_writer() {
+        use crate::server::logs;
         use std::sync::{Mutex, mpsc};
         let (memory, store) = setup();
         let fence = claim(store, Some(LINEAGE)).unwrap();
+        let since = logs::buffer().snapshot().3;
         let (entered_tx, entered) = mpsc::channel();
         let (release, released) = mpsc::channel::<Result<(), String>>();
         let released = Mutex::new(released);
@@ -1471,6 +1514,45 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(error.starts_with("ha_control_failed: timeout"), "{error}");
-        assert_eq!(fence.state(), State::Serving);
+        assert_eq!(fence.state(), State::Fenced);
+        assert_eq!(fence.exit_code(), Some(1), "the detected-loss stop path");
+        let refused = fence.admit_mutation().unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "writer_authority_unavailable"
+            )
+        );
+        let prefix: String = fence
+            .authority()
+            .unwrap()
+            .1
+            .writer_id
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(8)
+            .collect();
+        let logged: Vec<_> = logs::buffer()
+            .snapshot()
+            .0
+            .into_iter()
+            .filter(|entry| entry.seq > since && entry.fields["writer_prefix"] == prefix.as_str())
+            .collect();
+        let only = |event: &str| {
+            let lines: Vec<_> = logged
+                .iter()
+                .filter(|entry| entry.fields["event"] == event)
+                .collect();
+            assert_eq!(lines.len(), 1, "one {event} line of this writer");
+            lines[0]
+        };
+        let journaled = only("ha_control_failed");
+        assert_eq!(journaled.fields["task"], "monitor");
+        assert_eq!(journaled.fields["error"], error.as_str());
+        assert!(
+            only("writer_fenced").seq < journaled.seq,
+            "fenced before the journal line"
+        );
     }
 }

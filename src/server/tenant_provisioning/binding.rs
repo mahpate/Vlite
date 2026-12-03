@@ -62,7 +62,7 @@ impl Binding {
     }
 }
 
-fn target_mismatch() -> ApiError {
+pub(super) fn target_mismatch() -> ApiError {
     conflict(
         "lifecycle_target_mismatch",
         "the operation's reservation binds another target or lifecycle generation",
@@ -78,8 +78,7 @@ impl Operations {
     /// returns the recorded binding; a binding of another target or
     /// generation is refused (`lifecycle_target_mismatch`). Nothing is
     /// written when any check fails. The decision-23 transfer verb is its
-    /// first production caller.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// production caller.
     pub(in crate::server) fn bind_target(
         &self,
         objects: &Objects,

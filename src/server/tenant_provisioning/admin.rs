@@ -14,9 +14,10 @@
 //! command line. Requests are read from files, never from arguments.
 //!
 //! The legacy `POST /v1/admin/tenants` is unchanged (OD-001).
+use super::transfer;
 use super::*;
 use crate::server::admin::Role;
-use crate::server::failover::operations::phase_two::lifecycle::ControlSlots;
+use crate::server::failover::operations::phase_two::lifecycle::{ControlSlots, Stage};
 use crate::server::{audit, cloud_recovery, credentials, tenants, users};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -62,9 +63,8 @@ impl Deployments {
 
     /// DD-009 CR-S5-L1: the production lifecycle slot port over exactly
     /// these objects: the control state and the operation records this
-    /// surface reserves slots in and binds targets to. The decision-23
-    /// transfer verbs are its first production caller.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// surface reserves slots in and binds targets to. `work` on a
+    /// transfer (decision 23(a)) runs the lifecycle entry point over it.
     pub(in crate::server) fn slots(&self) -> ControlSlots<'_> {
         ControlSlots::new(&self.objects, &self.ops)
     }
@@ -504,6 +504,77 @@ struct Standing {
     activated: bool,
     withdrawn: bool,
     release_pending: bool,
+    /// The tenant has a published route.
+    routed: bool,
+    /// DD-009 decision 23(a): a transfer's own standing; `None` for every
+    /// other kind.
+    transfer: Option<TransferStanding>,
+}
+
+/// DD-009 decision 23(a): where a transfer stands beyond its slot, for its
+/// next step: its binding, its claim and its phase two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferStanding {
+    /// Its target is not bound to its reservation yet.
+    Unbound,
+    /// Bound, and no work attempt has claimed it.
+    Ready,
+    /// A work attempt claimed it, and its phase two shows no dispatch.
+    Claimed,
+    /// T was dispatched and its outcome is not settled.
+    Dispatched,
+    /// T landed, is sealed, and the operation journal records it; T moved
+    /// a record with a head, so the transfer keeps its slot for its suffix
+    /// (decision 23(f)).
+    Landed,
+    /// As `Landed`, but T was headless (the record it moved had no head):
+    /// for an unrouted tenant, `work` ends the transfer (decision 28).
+    LandedHeadless,
+    /// T landed and is sealed, but the attempt that sent it ended before
+    /// recording it in the operation journal (DD-009 decision 28).
+    Unrecorded,
+    /// Its records could not be read.
+    Unknown,
+}
+
+impl TransferStanding {
+    const ALL: [Self; 8] = [
+        Self::Unbound,
+        Self::Ready,
+        Self::Claimed,
+        Self::Dispatched,
+        Self::Landed,
+        Self::LandedHeadless,
+        Self::Unrecorded,
+        Self::Unknown,
+    ];
+
+    /// `intent`'s standing when it is a transfer, read from its binding,
+    /// its journal's claim and its phase two. An unreadable record is
+    /// `Unknown`, never a guess.
+    fn of(ops: &Operations, intent: &Intent, journal: &Journal) -> Option<Self> {
+        if intent.kind() != Kind::Transfer {
+            return None;
+        }
+        let read = || -> Result<Self, ApiError> {
+            Ok(match transfer::stage(ops, intent)? {
+                Stage::Landed {
+                    receipt, headless, ..
+                } => match (transfer::journaled(intent, journal, &receipt)?, headless) {
+                    (false, _) => Self::Unrecorded,
+                    (true, true) => Self::LandedHeadless,
+                    (true, false) => Self::Landed,
+                },
+                Stage::Dispatched => Self::Dispatched,
+                Stage::Absent | Stage::NotDispatched if journal.attempt.is_some() => Self::Claimed,
+                Stage::Absent | Stage::NotDispatched => match ops.binding(&intent.operation_id)? {
+                    Some(_) => Self::Ready,
+                    None => Self::Unbound,
+                },
+            })
+        };
+        Some(read().unwrap_or(Self::Unknown))
+    }
 }
 
 /// The phase and the next step `render` shows: the terminal outcome first,
@@ -521,10 +592,35 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
             "retired",
             "none: the route is removed, the apps are stopped and all data is retained",
         ),
+        // DD-009 decision 28: a headless transfer that ended at T.
+        Some(TerminalOutcome::Transferred { .. }) if s.reserved => (
+            "succeeded",
+            "T landed and the transfer is sealed, but its reservation is not released yet: run tenant-deployment work --operation <operation_id> --authority-target-file <file> again to release it (T is not sent again)",
+        ),
+        Some(TerminalOutcome::Transferred { .. }) => (
+            "succeeded",
+            "none: the operation ended; the writer authority moved to its next epoch and the successor writer may claim it",
+        ),
         None if s.activated => (
             "activated",
             "retire the tenant to undo; delivery and release handlers are not available yet",
         ),
+        None if s.cancelling
+            && matches!(
+                s.transfer,
+                Some(
+                    TransferStanding::Dispatched
+                        | TransferStanding::Landed
+                        | TransferStanding::LandedHeadless
+                        | TransferStanding::Unrecorded
+                )
+            ) =>
+        {
+            (
+                "cancelling",
+                "T was dispatched before the cancellation took effect, so this transfer cannot be cancelled (nothing goes back past T); it stays reserved until its transfer is settled",
+            )
+        }
         None if s.cancelling => (
             "cancelling",
             "cancel again to seal and release the reservation",
@@ -533,6 +629,47 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
             "cancelling",
             "cancel again to seal the withdrawal; nothing is reserved",
         ),
+        None if s.reserved && s.transfer == Some(TransferStanding::Unbound) => (
+            "reserved",
+            "the target is not bound to the reservation yet: submit the same transfer request again, or cancel the transfer to release the reservation",
+        ),
+        None if s.reserved && s.transfer == Some(TransferStanding::Ready) => (
+            "reserved",
+            "run tenant-deployment work --operation <operation_id> --authority-target-file <file> to transfer the authority (T), or cancel the transfer to release the reservation",
+        ),
+        None if s.reserved && s.transfer == Some(TransferStanding::Claimed) => (
+            "reserved",
+            "a work attempt claimed this transfer and only it may continue (OD-002); if it ended before T was dispatched, cancel the transfer and submit a new one from a fresh transfer-report",
+        ),
+        None if s.reserved && s.transfer == Some(TransferStanding::Dispatched) => (
+            "reserved",
+            "T was dispatched and its outcome is not settled: do not cancel; the transfer stays reserved until it is settled",
+        ),
+        None if s.reserved && s.transfer == Some(TransferStanding::LandedHeadless) && !s.routed => {
+            (
+                "reserved",
+                "T landed: run tenant-deployment work --operation <operation_id> --authority-target-file <file> again to end the transfer (seal it and release the reservation); T is not sent again",
+            )
+        }
+        None if s.reserved
+            && matches!(
+                s.transfer,
+                Some(TransferStanding::Landed | TransferStanding::LandedHeadless)
+            ) =>
+        {
+            (
+                "reserved",
+                "T landed: the authority is at the next epoch and the successor writer may claim once writes are enabled; the transfer stays reserved until its remaining steps complete",
+            )
+        }
+        None if s.reserved && s.transfer == Some(TransferStanding::Unrecorded) => (
+            "reserved",
+            "T landed, but the work attempt that sent it ended before recording it in this operation's journal, so no work attempt can end the transfer yet: it stays reserved; do not cancel it",
+        ),
+        None if s.reserved && s.transfer == Some(TransferStanding::Unknown) => (
+            "reserved",
+            "the transfer's records could not be read; read its status again before acting",
+        ),
         None if s.reserved && s.pins_sets => (
             "reserved",
             "reader fleets are blocked until reader pin scope is proven (ITEM-008); cancel to release the reservation",
@@ -540,6 +677,10 @@ fn shown(outcome: Option<&TerminalOutcome>, standing: Standing) -> (&'static str
         None if s.reserved => (
             "reserved",
             "cloud execution is blocked (OD-002); cancel to release the reservation",
+        ),
+        None if s.transfer.is_some() => (
+            "accepted",
+            "nothing is reserved: submit the same transfer request again to reserve the tenant, or cancel the transfer to withdraw it",
         ),
         None if !s.create && s.pins_sets => (
             "accepted",
@@ -564,6 +705,7 @@ fn render(
     journal: &Journal,
     terminal: Option<&Terminal>,
     delivery: Option<&Delivery>,
+    transfer: Option<TransferStanding>,
 ) -> Value {
     let slot = holds(snapshot, intent);
     let (reserved, cancelling, activated) = match slot {
@@ -587,6 +729,8 @@ fn render(
             activated,
             withdrawn,
             release_pending,
+            routed: snapshot.record_for(&intent.tenant_id).is_some(),
+            transfer,
         },
     );
     let tokens = tokens(intent, snapshot, journal, terminal);
@@ -637,6 +781,7 @@ fn view(deployments: &Deployments, intent: &Intent) -> Result<Value, ApiError> {
     let journal = deployments.ops.journal(&intent.operation_id)?;
     let terminal = deployments.ops.terminal(&intent.operation_id)?;
     let delivery = deployments.ops.delivery(&intent.operation_id)?;
+    let transfer = TransferStanding::of(&deployments.ops, intent, &journal);
     let (snapshot, _) = deployments.objects.read()?;
     Ok(render(
         intent,
@@ -644,11 +789,28 @@ fn view(deployments: &Deployments, intent: &Intent) -> Result<Value, ApiError> {
         &journal,
         terminal.as_ref(),
         delivery.as_ref(),
+        transfer,
     ))
 }
 
 fn status(deployments: &Deployments, operation_id: &str) -> Result<Value, ApiError> {
     view(deployments, &load(deployments, operation_id)?)
+}
+
+/// The CLI status: [`status`] and, for a transfer, its phase two
+/// (`transfer::view`) or why that could not be read. The HTTPS status is
+/// [`status`] alone.
+fn cli_status(deployments: &Deployments, operation_id: &str) -> Result<Value, ApiError> {
+    let intent = load(deployments, operation_id)?;
+    let mut status = json!({"operation": view(deployments, &intent)?});
+    match transfer::view(&deployments.ops, &intent) {
+        Ok(Some(transfer)) => status["transfer"] = transfer,
+        Ok(None) => {}
+        Err(error) => {
+            status["transfer"] = json!({"error": {"code": error.code, "message": error.message}})
+        }
+    }
+    Ok(status)
 }
 
 /// ITEM-023: one page of [`status`] views, ascending by operation ID after
@@ -666,18 +828,20 @@ fn list(
         let journal = deployments.ops.journal(id)?;
         let terminal = deployments.ops.terminal(id)?;
         let delivery = deployments.ops.delivery(id)?;
-        records.push((intent, journal, terminal, delivery));
+        let transfer = TransferStanding::of(&deployments.ops, &intent, &journal);
+        records.push((intent, journal, terminal, delivery, transfer));
     }
     let (snapshot, _) = deployments.objects.read()?;
     let operations: Vec<Value> = records
         .iter()
-        .map(|(intent, journal, terminal, delivery)| {
+        .map(|(intent, journal, terminal, delivery, transfer)| {
             render(
                 intent,
                 &snapshot,
                 journal,
                 terminal.as_ref(),
                 delivery.as_ref(),
+                *transfer,
             )
         })
         .collect();
@@ -732,8 +896,13 @@ fn available(
                 "retirement_required",
                 "the operation already activated its route; retire the tenant instead",
             )),
-            // EPIC-005: withdrawn in the same CAS as its reservation.
-            None if matches!(payload, Payload::SetReaders { .. } | Payload::Retire { .. }) => {
+            // EPIC-005: withdrawn in the same CAS as its reservation; a
+            // transfer (DD-009 decision 23(a)) as well.
+            None if matches!(
+                payload,
+                Payload::SetReaders { .. } | Payload::Retire { .. } | Payload::Transfer { .. }
+            ) =>
+            {
                 Ok(())
             }
             None if matches!(payload, Payload::Create { .. }) => Err(unavailable_transition(
@@ -847,6 +1016,10 @@ fn delivery_ready(
 /// One generation-bound action (ITEM-004). `private` is set only by the
 /// authenticated REST response (DD-002): only there may an action mint a
 /// token, which is returned beside the stored result, never inside it.
+/// `authority` is the target's coordination store, which only the command
+/// line connects: a transfer is cancelled only with it (DD-009 decision
+/// 23(a), `transfer_cli_only` before anything is persisted).
+#[allow(clippy::too_many_arguments)]
 fn act(
     deployments: &Deployments,
     actor: &str,
@@ -854,6 +1027,7 @@ fn act(
     verb: &str,
     request: ActionRequest,
     private: bool,
+    authority: Option<&transfer::Authority>,
     now: u64,
 ) -> Result<(Value, Option<String>), ApiError> {
     let verb = Verb::parse(verb).ok_or_else(|| {
@@ -881,6 +1055,16 @@ fn act(
         ));
     }
     let intent = load(deployments, operation_id)?;
+    // DD-009 decision 23(a): a transfer is cancelled only from the command
+    // line, over exactly its target's coordination store.
+    let transfer_authority = match (verb, &intent.payload) {
+        (Verb::Cancel, Payload::Transfer { target, .. }) => {
+            let authority = authority.ok_or_else(transfer::cli_only)?;
+            authority.names(target)?;
+            Some(authority)
+        }
+        _ => None,
+    };
     let canonical = serde_json::to_vec(&request).map_err(|_| state_invalid())?;
     let mut digested = verb.name().as_bytes().to_vec();
     digested.push(0);
@@ -928,6 +1112,11 @@ fn act(
                 holds(&snapshot, &intent),
             )?;
             delivery_ready(deployments, &intent, verb, &request, now)?;
+            // DD-009 decision 23(a): no cancel of a transfer whose T may
+            // have been dispatched is persisted.
+            if transfer_authority.is_some() && terminal.is_none() {
+                transfer::check_cancellable(&deployments.ops, &intent)?;
+            }
             let record = ActionRecord {
                 schema: SCHEMA.to_owned(),
                 operation_id: operation_id.to_owned(),
@@ -955,6 +1144,16 @@ fn act(
     let mut delivery = None;
     match verb {
         Verb::Resume => {}
+        Verb::Cancel if transfer_authority.is_some() => {
+            let authority = transfer_authority.ok_or_else(state_invalid)?;
+            transfer::cancel(
+                &deployments.ops,
+                &deployments.objects,
+                authority,
+                &intent,
+                now,
+            )?;
+        }
         Verb::Cancel => {
             match deployments.ops.terminal(operation_id)? {
                 Some(Terminal {
@@ -1340,6 +1539,7 @@ pub(super) async fn operation_action(
                 &action,
                 input,
                 secure,
+                None,
                 now(),
             )
         })
@@ -1355,7 +1555,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1403,6 +1603,33 @@ pub(super) enum Command {
         /// The managed identity for ARM tokens: the target's client ID.
         client_id: Option<String>,
     },
+    /// DD-009 decision 23(a): the loss report of the target's authority
+    /// ([`transfer::report`]); read-only, unaudited.
+    TransferReport {
+        tenant: String,
+        authority: transfer::Authority,
+    },
+    /// DD-009 decision 23(a): a transfer request, checked against the
+    /// target's authority before it is accepted, then reserved and bound.
+    Transfer {
+        tenant: String,
+        request: Vec<u8>,
+        authority: transfer::Authority,
+    },
+    /// DD-009 decision 23(a): `work --operation <id>` of a transfer, over
+    /// its target's coordination store ([`work_transfer`]).
+    TransferWork {
+        operation: String,
+        attempt: String,
+        authority: transfer::Authority,
+    },
+    /// DD-009 decision 23(a): `cancel` of a transfer, over its target's
+    /// coordination store ([`transfer::cancel`]).
+    TransferCancel {
+        operation: String,
+        request: Vec<u8>,
+        authority: transfer::Authority,
+    },
 }
 
 const CLI_ACTOR: &str = "cli:tenant-deployment";
@@ -1414,13 +1641,41 @@ const CLI_ACTOR: &str = "cli:tenant-deployment";
 /// fails, no operation is attempted. Idle when nothing can be claimed; an
 /// attempt that did not provision is an error whose message names the
 /// operation, the attempt and the outcome (`blocked`, `failed` or
-/// `unknown`).
+/// `unknown`). DD-009 decision 23(a): a transfer is refused here
+/// (`transfer_cli_only`): its work needs its target's coordination store
+/// ([`work_with`]).
 pub(super) fn work(
     deployments: &Deployments,
     log: Option<&audit::Log>,
     proofs: &super::worker::Proofs,
     adapter: &super::worker::Adapter<'_>,
     operation: Option<&str>,
+    attempt: &str,
+    now: u64,
+) -> Result<Value, ApiError> {
+    work_with(
+        deployments,
+        log,
+        proofs,
+        adapter,
+        operation,
+        None,
+        attempt,
+        now,
+    )
+}
+
+/// [`work`], where `authority` is the coordination store of the target of
+/// the transfer `operation` (DD-009 decision 23(a)): the work of a transfer
+/// needs it and runs [`work_transfer`], and it serves nothing else.
+#[allow(clippy::too_many_arguments)]
+fn work_with(
+    deployments: &Deployments,
+    log: Option<&audit::Log>,
+    proofs: &super::worker::Proofs,
+    adapter: &super::worker::Adapter<'_>,
+    operation: Option<&str>,
+    authority: Option<&transfer::Authority>,
     attempt: &str,
     now: u64,
 ) -> Result<Value, ApiError> {
@@ -1460,6 +1715,34 @@ pub(super) fn work(
             first(&recovered)
         );
         return Err(error);
+    }
+    // DD-009 decision 23(a): a transfer works only over its target's
+    // coordination store, and that store serves only a transfer.
+    let decorate = |mut error: ApiError| {
+        error.message = format!("{}{}", error.message, first(&recovered));
+        error
+    };
+    if let Some(id) = operation {
+        let intent = deployments.ops.load(id).map_err(decorate)?.intent;
+        match (intent.kind() == Kind::Transfer, authority) {
+            (true, Some(authority)) => {
+                return work_transfer(
+                    deployments,
+                    log,
+                    &intent,
+                    authority,
+                    attempt,
+                    &recovered,
+                    now,
+                )
+                .map_err(decorate);
+            }
+            (true, None) => return Err(decorate(transfer::cli_only())),
+            (false, Some(_)) => return Err(decorate(not_a_transfer())),
+            (false, None) => {}
+        }
+    } else if authority.is_some() {
+        return Err(decorate(not_a_transfer()));
     }
     let Some(done) = super::worker::work(
         &deployments.objects,
@@ -1515,6 +1798,167 @@ pub(super) fn work(
     }
 }
 
+fn not_a_transfer() -> ApiError {
+    invalid("--authority-target-file applies only to the work of one transfer (--operation)")
+}
+
+/// What one `work` of a transfer left behind once T landed: its phase-two
+/// operation, T's epoch and receipt, whether the operation journal records
+/// T, and whether the transfer ended (DD-009 decision 28).
+struct LandedT {
+    phase_two_id: String,
+    epoch: u64,
+    receipt: String,
+    journaled: bool,
+    ended: bool,
+}
+
+/// The outcome a transfer's `work` reports when T did not land in it, from
+/// its phase-two `stage` read after the attempt stopped (review 69104bc4
+/// F2). `blocked` needs a read showing no dispatch and, read after it,
+/// proof that no T can follow ([`transfer::no_t_follows`]): a pre-dispatch
+/// sample alone proves nothing while the claimant may still act. Anything
+/// dispatched, unreadable or unproven is `unknown`.
+fn outcome_of(stage: Result<Stage, ApiError>, no_t_follows: impl FnOnce() -> bool) -> &'static str {
+    match stage {
+        Ok(Stage::Landed { .. }) => "transferred",
+        Ok(Stage::Absent | Stage::NotDispatched) => {
+            if no_t_follows() {
+                "blocked"
+            } else {
+                "unknown"
+            }
+        }
+        Ok(Stage::Dispatched) | Err(_) => "unknown",
+    }
+}
+
+/// DD-009 decision 23(a): `work` on a transfer. One invocation runs the
+/// lifecycle entry point as actuator `attempt` ([`transfer::work`]: steps
+/// 1-6 to T, then the guard handoff), then journals T with its receipt
+/// ([`transfer::record`]). Decision 28: a headless transfer (T moved a
+/// record with no head) of a never-routed tenant then ends
+/// ([`transfer::end`]: seals `Transferred`, releases the guard, then the
+/// slot); any other transfer keeps its slot for the suffix (slice E). A
+/// headless transfer whose T landed and is journaled but whose end was
+/// interrupted is ended first, by any attempt, with no claim and no T
+/// ([`transfer::finishable`]). T stands whatever fails after it; anything
+/// left undone keeps the slot held and refuses. The outcome names where T
+/// stands after the attempt, read from the transfer's phase two, and is
+/// audited ([`outcome_of`]): `transferred` (T landed and is sealed),
+/// `blocked` (T was not dispatched and none can follow) or `unknown`
+/// (dispatched and unsettled, unreadable, or not dispatched while another
+/// attempt may still dispatch it). A refusal names the operation, the
+/// attempt and that outcome.
+fn work_transfer(
+    deployments: &Deployments,
+    log: Option<&audit::Log>,
+    intent: &Intent,
+    authority: &transfer::Authority,
+    attempt: &str,
+    recovered: &[Value],
+    now: u64,
+) -> Result<Value, ApiError> {
+    let id = &intent.operation_id;
+    let (ops, objects) = (&deployments.ops, &deployments.objects);
+    let mut landed: Option<LandedT> = None;
+    let mut steps = || -> Result<(), ApiError> {
+        match transfer::finishable(ops, objects, intent)? {
+            Some(found) => {
+                landed = Some(LandedT {
+                    phase_two_id: found.phase_two_id().to_owned(),
+                    epoch: found.epoch(),
+                    receipt: found.receipt().to_owned(),
+                    journaled: true,
+                    ended: false,
+                });
+            }
+            None => {
+                let done = transfer::work(deployments.slots(), ops, authority, intent, attempt)?;
+                let t = landed.insert(LandedT {
+                    phase_two_id: done.phase_two_id.clone(),
+                    epoch: done.epoch,
+                    receipt: done.receipt.clone(),
+                    journaled: false,
+                    ended: false,
+                });
+                transfer::record(ops, intent, &done)?;
+                t.journaled = true;
+                if transfer::finishable(ops, objects, intent)?.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        transfer::end(ops, objects, authority, intent, now)?;
+        if let Some(t) = landed.as_mut() {
+            t.ended = true;
+        }
+        Ok(())
+    };
+    let result = steps();
+    let outcome = match &landed {
+        Some(_) => "transferred",
+        None => outcome_of(transfer::stage(ops, intent), || {
+            transfer::no_t_follows(ops, intent, attempt)
+        }),
+    };
+    let mut event = json!({
+        "event": "tenant_deployment_attempt",
+        "actor": CLI_ACTOR,
+        "operation_id": id,
+        "attempt": attempt,
+        "outcome": outcome,
+    });
+    if let Some(t) = &landed {
+        event["epoch"] = json!(t.epoch);
+        event["receipt_digest"] = json!(t.receipt);
+        event["journal_recorded"] = json!(t.journaled);
+        event["ended"] = json!(t.ended);
+    }
+    if let Err(error) = &result {
+        event["code"] = json!(error.code);
+    }
+    let recorded = audit_event(log, event);
+    match (result, landed) {
+        (Ok(()), Some(t)) => Ok(json!({
+            "outcome": outcome,
+            "operation_id": id,
+            "attempt": attempt,
+            "audit_recorded": recorded,
+            "transfer": {
+                "phase_two_operation_id": t.phase_two_id,
+                "epoch": t.epoch,
+                "receipt_digest": t.receipt,
+                "journal_recorded": t.journaled,
+                "ended": t.ended,
+            },
+            // A failed readback must not mask the recorded outcome.
+            "operation": view(deployments, intent).ok(),
+            "releases_recovered": recovered,
+        })),
+        (Ok(()), None) => Err(state_invalid()),
+        (Err(mut error), landed) => {
+            let unrecorded = if recorded {
+                ""
+            } else {
+                "; the audit event was not recorded"
+            };
+            let after = match landed {
+                Some(t) if !t.journaled => {
+                    "; T landed but is not recorded in this operation's journal, so the transfer stays reserved"
+                }
+                Some(_) => "; T landed and is recorded, but the transfer did not end",
+                None => "",
+            };
+            error.message = format!(
+                "{}{after}; operation {id}, attempt {attempt}, outcome {outcome}{unrecorded}",
+                error.message
+            );
+            Err(error)
+        }
+    }
+}
+
 /// Runs one command against open stores (blocking); the CLI's testable core.
 pub(super) fn run(
     deployments: &Deployments,
@@ -1554,7 +1998,54 @@ pub(super) fn run(
             }
             Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))
         }
-        Command::Status { operation } => Ok(json!({"operation": status(deployments, &operation)?})),
+        Command::Status { operation } => cli_status(deployments, &operation),
+        Command::TransferReport { tenant, authority } => {
+            transfer::report(&deployments.objects, &authority, &tenant)
+        }
+        Command::Transfer {
+            tenant,
+            request,
+            authority,
+        } => {
+            let submission: Submission = parse(&request)?;
+            let payload = &submission.request;
+            if payload.kind() != Kind::Transfer || payload.tenant_id() != Some(tenant.as_str()) {
+                return Err(invalid(
+                    "the request kind or tenant does not match the route",
+                ));
+            }
+            payload.validate()?;
+            let Payload::Transfer { target, .. } = payload else {
+                return Err(state_invalid());
+            };
+            // DD-009 decision 23 addendum: the marker and the exact target,
+            // from one read of the authority, before anything is written.
+            let marked = transfer::check(&authority, &tenant, target)?;
+            let accepted = accept(
+                deployments,
+                CLI_ACTOR,
+                Kind::Transfer,
+                Some(&tenant),
+                submission,
+                now,
+            )?;
+            if !accepted.duplicate {
+                audit_event(log, accepted_event(CLI_ACTOR, &accepted));
+            }
+            let intent = &accepted.intent;
+            transfer::reserve(&deployments.ops, &deployments.objects, intent, &marked, now)
+                .and_then(|()| {
+                    transfer::bind(&deployments.ops, &deployments.objects, &authority, intent)
+                })
+                .map_err(|mut error| {
+                    error.message = format!(
+                        "{}; transfer operation {} was accepted: read its status",
+                        error.message, intent.operation_id
+                    );
+                    error
+                })?;
+            Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))
+        }
         Command::ArchiveTarget { deployment } => Ok(json!({
             "archive_target": super::archive_target::writer_secret_with_custody(
                 &deployments.ops, &deployment, || deployments.custody()
@@ -1592,9 +2083,28 @@ pub(super) fn run(
                 &verb,
                 parse(&request)?,
                 false,
+                None,
                 now,
             )?;
             audit_event(log, action_event(CLI_ACTOR, &operation, &verb));
+            Ok(result)
+        }
+        Command::TransferCancel {
+            operation,
+            request,
+            authority,
+        } => {
+            let (result, _) = act(
+                deployments,
+                CLI_ACTOR,
+                &operation,
+                "cancel",
+                parse(&request)?,
+                false,
+                Some(&authority),
+                now,
+            )?;
+            audit_event(log, action_event(CLI_ACTOR, &operation, "cancel"));
             Ok(result)
         }
         Command::Work {
@@ -1609,6 +2119,21 @@ pub(super) fn run(
             &super::worker::Proofs::default(),
             &super::worker::production_arm(client_id),
             operation.as_deref(),
+            &attempt,
+            now,
+        ),
+        // A transfer's work needs no proof and builds no ARM adapter.
+        Command::TransferWork {
+            operation,
+            attempt,
+            authority,
+        } => work_with(
+            deployments,
+            log,
+            &super::worker::Proofs::default(),
+            &super::worker::production_arm(None),
+            Some(&operation),
+            Some(&authority),
             &attempt,
             now,
         ),
@@ -1635,10 +2160,14 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         "readers" => Some(Kind::SetReaders),
         "migrate" => Some(Kind::Migrate),
         "retire" => Some(Kind::Retire),
-        "status" | "archive-target" | "approve-readers" | "work" => None,
+        "status" | "archive-target" | "approve-readers" | "work" | "transfer-report"
+        | "transfer" => None,
         other if Verb::parse(other).is_some() => None,
         _ => return Err(usage("the verb is not recognized")),
     };
+    // DD-009 decision 23(a): the target's coordination store, for the
+    // transfer verbs and a transfer's work and cancel.
+    const AUTHORITY: [&str; 2] = ["--authority-target-file", "--authority-shared-key-file"];
     let mut allowed = vec![
         "--target-file",
         "--object",
@@ -1651,10 +2180,40 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         None if verb == "status" => allowed.push("--operation"),
         None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "approve-readers" => allowed.push("--request-file"),
-        None if verb == "work" => allowed.extend(["--operation", "--aca-job"]),
+        None if verb == "work" => {
+            allowed.extend(["--operation", "--aca-job"].iter().chain(&AUTHORITY))
+        }
+        None if verb == "transfer-report" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
+        None if verb == "transfer" => {
+            allowed.extend(["--tenant", "--request-file"].iter().chain(&AUTHORITY))
+        }
+        None if verb == "cancel" => {
+            allowed.extend(["--operation", "--request-file"].iter().chain(&AUTHORITY))
+        }
         None => allowed.extend(["--operation", "--request-file"]),
     }
     let mut values = flags(rest, &allowed, USAGE)?;
+    let authority_files = match (
+        values.remove(AUTHORITY[0]).map(PathBuf::from),
+        values.remove(AUTHORITY[1]).map(PathBuf::from),
+    ) {
+        (Some(target), key) => Some((target, key)),
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(usage(
+                "--authority-shared-key-file needs --authority-target-file",
+            ));
+        }
+    };
+    if verb == "work" && authority_files.is_some() && !values.contains_key("--operation") {
+        return Err(usage(
+            "--authority-target-file applies only to the work of one transfer (--operation)",
+        ));
+    }
+    // Connects to the target's coordination store (no request is sent).
+    let connect = |(target, key): (PathBuf, Option<PathBuf>)| {
+        transfer::Authority::connect(&target, key.as_deref())
+    };
     // OD-002: the worker's own ACA Job, rendered from the validated
     // deployment config; checked before any file, lock or store is touched.
     let aca_job = values
@@ -1698,20 +2257,52 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         None if verb == "approve-readers" => Command::ApproveReaders {
             request: read_request(&PathBuf::from(required("--request-file")?))?,
         },
-        None if verb == "work" => Command::Work {
-            operation: values
-                .remove("--operation")
-                .map(|value| utf8("--operation", value))
-                .transpose()?,
-            attempt: super::worker::attempt_id(aca_job)
-                .map_err(|error| format!("{}: {}", error.code, error.message))?,
-            client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
-                .map_err(|error| error.to_string())?,
+        None if verb == "transfer-report" => Command::TransferReport {
+            tenant: utf8("--tenant", required("--tenant")?)?,
+            authority: connect(
+                authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
+            )?,
         },
-        None => Command::Act {
-            operation: utf8("--operation", required("--operation")?)?,
+        None if verb == "transfer" => Command::Transfer {
+            tenant: utf8("--tenant", required("--tenant")?)?,
             request: read_request(&PathBuf::from(required("--request-file")?))?,
-            verb,
+            authority: connect(
+                authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
+            )?,
+        },
+        None if verb == "work" => {
+            let attempt = super::worker::attempt_id(aca_job)
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            match authority_files {
+                // Checked above: a transfer's work names its operation.
+                Some(files) => Command::TransferWork {
+                    operation: utf8("--operation", required("--operation")?)?,
+                    attempt,
+                    authority: connect(files)?,
+                },
+                None => Command::Work {
+                    operation: values
+                        .remove("--operation")
+                        .map(|value| utf8("--operation", value))
+                        .transpose()?,
+                    attempt,
+                    client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
+                        .map_err(|error| error.to_string())?,
+                },
+            }
+        }
+        // Only `cancel` admits the authority flags.
+        None => match authority_files {
+            Some(files) => Command::TransferCancel {
+                operation: utf8("--operation", required("--operation")?)?,
+                request: read_request(&PathBuf::from(required("--request-file")?))?,
+                authority: connect(files)?,
+            },
+            None => Command::Act {
+                operation: utf8("--operation", required("--operation")?)?,
+                request: read_request(&PathBuf::from(required("--request-file")?))?,
+                verb,
+            },
         },
     };
     let source = control_state::Source {
@@ -1766,6 +2357,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
 mod tests {
     use super::*;
     mod custody;
+    mod transfer_verbs;
     use crate::server::cloud_backup::fake::{Fault, Memory, Op};
     use crate::server::control_state::Route;
     use crate::server::{BearerToken, credentials};
@@ -2392,7 +2984,7 @@ mod tests {
     /// enum. `shown` is enumerated over every input: no terminal outcome
     /// and one of each (`listed` is exhaustive, so a new outcome does not
     /// compile until it is listed here), with every combination of the
-    /// standing's seven flags.
+    /// standing's eight flags, for no transfer and each transfer standing.
     #[test]
     fn the_served_operation_phases_are_exactly_those_rendered() {
         let receipt = crate::server::control_state::Receipt {
@@ -2409,27 +3001,38 @@ mod tests {
             Some(TerminalOutcome::Succeeded { receipt }),
             Some(TerminalOutcome::Cancelled),
             Some(TerminalOutcome::Retired),
+            Some(TerminalOutcome::Transferred {
+                transfer_receipt: "e".repeat(64),
+            }),
         ];
         let listed = |outcome: &TerminalOutcome| match outcome {
             TerminalOutcome::Succeeded { .. }
             | TerminalOutcome::Cancelled
-            | TerminalOutcome::Retired => {}
+            | TerminalOutcome::Retired
+            | TerminalOutcome::Transferred { .. } => {}
         };
         outcomes.iter().flatten().for_each(listed);
+        let transfers = std::iter::once(None).chain(TransferStanding::ALL.map(Some));
         let mut rendered = std::collections::BTreeSet::new();
-        for outcome in &outcomes {
-            for bits in 0..1u8 << 7 {
-                let flag = |n: u8| bits & (1 << n) != 0;
-                let standing = Standing {
-                    create: flag(0),
-                    pins_sets: flag(1),
-                    reserved: flag(2),
-                    cancelling: flag(3),
-                    activated: flag(4),
-                    withdrawn: flag(5),
-                    release_pending: flag(6),
-                };
-                rendered.insert(shown(outcome.as_ref(), standing).0);
+        for transfer in transfers {
+            for outcome in &outcomes {
+                for bits in 0..1u8 << 7 {
+                    for routed in [false, true] {
+                        let flag = |n: u8| bits & (1 << n) != 0;
+                        let standing = Standing {
+                            create: flag(0),
+                            pins_sets: flag(1),
+                            reserved: flag(2),
+                            cancelling: flag(3),
+                            activated: flag(4),
+                            withdrawn: flag(5),
+                            release_pending: flag(6),
+                            routed,
+                            transfer,
+                        };
+                        rendered.insert(shown(outcome.as_ref(), standing).0);
+                    }
+                }
             }
         }
         let openapi: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
