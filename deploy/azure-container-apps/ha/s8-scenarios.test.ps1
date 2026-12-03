@@ -92,6 +92,41 @@ try {
         "$($entry.id) $($entry.disposition) transfer=$($entry.transfer) uses=$(@($entry.uses) -join ', ') requires=$(@($entry.requires) -join ', ') codes=$(@($entry.codes) -join '+')"
     })
     Assert (($mirror -join "`n") -ceq ($expected -join "`n")) "dd009-s8-readiness.md section 6 no longer mirrors the table:`n$($mirror -join "`n")"
+    # Slice F2: section 1 mirrors the plan. Each planned resource's exact ID under ROOT/providers/
+    # (R for the run ID), whether it is tagged and its cleanup rank, in creation order; and each
+    # identity's grants: AcrPull on the registry, then the containers per Blob role.
+    $subsection = ''
+    $resourceRows = [Collections.Generic.List[string]]::new()
+    $grantRows = [Collections.Generic.List[string]]::new()
+    $containerNames = { param($Cell) @([regex]::Matches($Cell, '`([a-z0-9-]+)`') | ForEach-Object { $_.Groups[1].Value }) -join '+' }
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $design 'dd009-s8-readiness.md'))) {
+        if ($line -cmatch '^#{2,3} ') { $subsection = $line; continue }
+        if ($line -cnotmatch '^\| [^-]') { continue }
+        $cells = @($line.Split('|') | ForEach-Object { $_.Trim() })
+        if ($subsection -ceq '### The planned temporaries' -and $cells[2] -cmatch '\A`([^`]+)`\z') {
+            $resourceRows.Add("$($Matches[1]) tagged=$($cells[3]) rank=$($cells[4])")
+        } elseif ($subsection -ceq '### Grants' -and $cells[1] -cin $script:VLiteS8IdentityRoles) {
+            $grantRows.Add("$($cells[1]) acr=$($cells[2]) contributor=$(& $containerNames $cells[3]) reader=$(& $containerNames $cells[4])")
+        }
+    }
+    $providers = "$group/providers/"
+    $expectedResources = @(foreach ($entry in (Get-VLiteS8PlanResources $runId)) {
+        $tagged = if ($entry.type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') { 'no' } else { 'yes' }
+        "$($entry.id.Substring($providers.Length).Replace($runId, 'R')) tagged=$tagged rank=$(Get-VLiteS8CleanupRank $entry.id)"
+    })
+    Assert (($resourceRows -join "`n") -ceq ($expectedResources -join "`n")) "dd009-s8-readiness.md section 1 no longer mirrors the planned resources:`n$($resourceRows -join "`n")"
+    $planGrants = Get-VLiteS8PlanGrants $runId
+    $expectedGrants = @(foreach ($identityRole in $script:VLiteS8IdentityRoles) {
+        $mine = @($planGrants | Where-Object { $_.assigneeRole -ceq $identityRole })
+        $acr = if (@($mine | Where-Object { $_.roleName -ceq 'AcrPull' }).Count) { 'yes' } else { '' }
+        $scoped = foreach ($roleName in 'Storage Blob Data Contributor', 'Storage Blob Data Reader') {
+            @(foreach ($container in $script:VLiteS8Containers) {
+                if (@($mine | Where-Object { $_.roleName -ceq $roleName -and $_.scope.EndsWith("/containers/$container", [StringComparison]::Ordinal) }).Count) { $container }
+            }) -join '+'
+        }
+        "$identityRole acr=$acr contributor=$($scoped[0]) reader=$($scoped[1])"
+    })
+    Assert (($grantRows -join "`n") -ceq ($expectedGrants -join "`n")) "dd009-s8-readiness.md section 1 no longer mirrors the grants:`n$($grantRows -join "`n")"
     # Decision 23(c) and 23.5(d): S8-03 is a seeded install with a bootstrap transfer; its
     # interruption points are the crash table's; a true fresh install stays a refusal, covered
     # offline because the plan has one tenant. The two live refusals on the seeded path.

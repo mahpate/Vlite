@@ -1,379 +1,287 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** This is the offline readiness report that coordinator decision 19 asked for, made under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). No Azure call was made (not even a read), no CI was dispatched, and no code changed.
-- **Inspected tree.** HA `mahpate-vlite-ha-continue` at `6aabf3fa8ffbf2a6ad9e71207af133241a9bb5ac`. Line numbers refer to that commit unless marked otherwise.
-- **Protocol.** The S8 protocol is the pool report `94d8a25a:reports/dc400879937541a8a88bfce144083391/196991b7946a4608a816ec21d926151a.md`, written at base `6e03488d`. It exists only on `copilot/peer/devboxpool/dd-009-s8-live-qualification-protocol-de-196991b7946a4608a816ec21d926151a-a1`, not on HA. `P§n` cites its sections. D-S8-1 and D-S8-2 are at design PRD 2705-2715.
-- **What exists today.** The landed harness (`0fd17bf3`, `b7bd0b76`) is an offline core: ValidateInputs and Plan, an exact-ID ledger, cleanup and postflight, all exercised against fake transports.
-  - `-Mode Run` always refuses (`qualify-disposable-writer.ps1:686`).
-  - There is no Azure transport (`:683`) and no create dispatcher (`:500`).
-  - The server code the campaign would exercise is not on HA: S2, S3 slices (c) and (d), the S7 hook wiring and two-process test, the S6 wiring, CR-S5-1 and CR-S5-S2b.
-- **How to read section 1.** It lists the sequence the campaign will run once those land. Steps the harness already enforces cite their code. Every Azure command is the proposed mapping onto existing CLI calls, mostly the ones `measure-gateway.ps1` already uses; none of them is executed by the harness today.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
+- **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
+  - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
+  - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-scenarios.ps1` (the scenario table) and `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks).
+- **History.** Decision 19 asked for this report at HA `6aabf3fa` (commit `69ad042a`), and decision 20 ruled on its gaps G1-G13. Sections 1-4 held that snapshot until slice F2 rewrote them against the implemented harness; the snapshot stays in Git history at `69ad042a`. Section 3 records how each gap was resolved.
+- **Protocol.** `dd009-s8-protocol.md` is the imported pool report, amended by decision 20 and then by decisions 21-27 with rulings A and B. Where they conflict, the later amendment governs.
 
-## 1. The live sequence
+## 1. The harness and the live sequence
+
+### Modes
+
+`qualify-disposable-writer.ps1 -Mode <mode> -Manifest <file>` reads a manifest outside the checkout. Postflight also takes `-Ledger` and `-Baseline`, both outside the checkout. Every mode prints its status, `qualification=INCOMPLETE`, `azureCalls=<count>` and `reasons=[...]`; a refusal exits 1.
+
+| Mode | Manifest | Azure calls | Prints |
+|---|---|---|---|
+| `ValidateInputs` | `s8-inputs` version 5 | none | `S8_INPUTS_VALID`, or `S8_REFUSED` with every reason |
+| `Plan` | `s8-image-inputs` version 1 | none | `S8_PLAN`: phase 1's plan and `commands=`, its exact command list |
+| `Plan` | `s8-inputs` version 5 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
+| `Tool` | any, with `runId` and `candidateSha` | none | `S8_TOOL_BUILT` and `tools=`: the harness's own `vlite-server` build of `candidateSha` (section 5) |
+| `Image` | any | none | always `S8_REFUSED` until the go |
+| `Run` | `s8-inputs` version 5 | none | `S8_REFUSED` until the go, after the same validation |
+| `Postflight` | `s8-inputs` version 5 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
+
+- Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to the scenario steps (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM and fake runners.
+- Postflight runs after the input window, so it re-derives the plan without the freshness and checkout checks. Its transport admits only Inventory and GetExact (`New-VLiteS8ReadOnlyTransport`).
+- The printed command lists are exact: each ARM request the transport sends and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, a grant's principal and the secret values. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group and the run.
 
 ### Boundary, names and tags
 
-- **Scope.**
-  - Subscription `82506e98-9fdb-41f5-ab67-031005041a26` and resource group `vlite-ha-test-20261126` are hard-coded (`qualify-disposable-writer.ps1:41-43`).
-  - The plan refuses any other pair (`:273-276`). Every transport request is pinned to that pair and needs an exact resource ID (`:377-386`).
-- **Az calls.** Every `az` call carries `--subscription 82506e98-9fdb-41f5-ab67-031005041a26`, which is how `measure-gateway.ps1:345-348` builds its steps. The CLI default subscription is never used. Below, `<SUB>` stands for that value.
-- **Shorthand.**
-  - `ROOT` is `/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126`.
-  - `R` is the `runId` from `s8-inputs.json`: exactly 12 lowercase hex characters (`:172`).
-  - The region is `westus2`, the region of the reused environment (design PRD 2996).
-- **Tags.**
-  - Every taggable temporary carries `vliteMeasurement=R`, `vliteMeasurementOwner=ha-harness` and `vliteMeasurementExpires=<createdAt + 1 day, yyyy-MM-ddTHH:mm:ssZ>` (`:352`, `:494-497`). The taggable temporaries are the apps, the job, the identities, the storage account and the registry.
-  - Role assignments and blob containers have no tags. The ledger binds them by exact ID and parent.
+- **Scope.** Subscription `82506e98-9fdb-41f5-ab67-031005041a26` and resource group `vlite-ha-test-20261126` are constants. Each manifest repeats them, and every request the transport sends is under that subscription. The token request names the subscription, so the CLI default is never used. Below, `ROOT` is `/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126`.
+- **Baseline** (decisions 20(e) and 20(i)). The seven originals by exact ID, type and name, the one managed group `ME_vlite-ha-qual-env-20261128_vlite-ha-test-20261126_westus2` and the reused environment `vlite-ha-qual-env-20261128` are constants too. Each manifest repeats them, and any difference refuses.
+- **Run names.** `R` is the manifest's `runId`, 12 lowercase hex characters. Every run resource and grant is derived from it (`Get-VLiteS8RunIds`), so a manifest can neither list nor widen them. The region is `westus2`.
+- **Tags.** Every taggable temporary (the registry, identities, account, apps and job) carries `vliteMeasurement=R`, `vliteMeasurementOwner=ha-harness` and `vliteMeasurementExpires` (the manifest's `createdAt` plus one day). The harness adds them, and an app or job body that carries one refuses (G8).
+- **Readback markers.** Each create also records its ledger operation, plan hash and body hash on the resource: as three more tags (`vliteMeasurementOperation`, `vliteMeasurementPlan` and `vliteMeasurementBody`), as metadata on a blob container, or as the description `vlite-s8 operation=<op> plan=<sha256> body=<sha256>` on a role assignment. A readback with other markers is foreign (`Resolve-VLiteS8Operation`).
 
 ### The planned temporaries
 
-`New-VLiteS8Plan` accepts only these IDs (`:287-301`). Any other ID refuses the plan (`:303-320`).
+`New-VLiteS8Plan` derives these from `R`, in creation order (`Get-VLiteS8PlanResources`). `Assert-VLiteS8PlanShape` refuses a duplicate, an original or an ID outside `ROOT`. Cleanup deletes lower ranks first (`Get-VLiteS8CleanupRank`).
 
-| Ref | Resource | Exact ID | Tagged | Cleanup rank |
-|---|---|---|---|---|
-| app ×4 | Container apps for w0, w1, rd, gw | `ROOT/providers/Microsoft.App/containerApps/vha-s8-R-w0` (also `-w1`, `-rd`, `-gw`) | yes | 2 |
-| job | Driver job | `ROOT/providers/Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
-| uami ×5 | User-assigned identities | `ROOT/providers/Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-w0` (also `-id-w1`, `-id-rd`, `-id-gw`, `-id-drv`) | yes | 3 |
-| sa | Storage account | `ROOT/providers/Microsoft.Storage/storageAccounts/vhas8R` | yes | 6 (last) |
-| ct ×5 | Blob containers | `ROOT/providers/Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-data` (also `s8-authority`, `s8-pins`, `s8-control`, `s8-reader-control`) | no | 4 |
-| acr | Registry, only with `infrastructure.registryApproval` | `ROOT/providers/Microsoft.ContainerRegistry/registries/vhas8Racr` | yes | 5 |
-| ra | Role assignments | `<a ct or acr ID>/providers/Microsoft.Authorization/roleAssignments/<GUID fixed in s8-inputs>` | no | 0 (first) |
-
-- **Grant rules** (`:321-338`).
-  - A grant's scope must be one planned container or the planned registry.
-  - Its principal must be a GUID.
-  - Its role definition must be `/subscriptions/<SUB>/providers/Microsoft.Authorization/roleDefinitions/<GUID>`.
-  - Each grant needs a `conditionSha256`.
-- **Limits.**
-  - At most 12 top-level resources are created, or 11 without the registry.
-  - Nothing else is created: no environment, Log Analytics workspace, VNet, NSG, file share or environment storage binding.
-  - A plan entry that names an original refuses (`:312`).
-- **Cleanup ranks.** The ranks follow the order in `Remove-VLiteS8Run` (`:600-608`).
-
-### Ledger rule for every create (steps 2-6)
-
-1. The ID must be plan-owned and not an original (`Get-VLiteS8OwnedEntry`, `:457-462`). A container or grant also needs its parent already `Confirmed` in the ledger (`:471-479`).
-2. GetExact must report `Absent` and settled (`:480-483`). Proposed command: `az resource show --ids <ID> --subscription <SUB>`. For a grant, use `az rest --method get --uri "https://management.azure.com<assignment ID>?api-version=2022-04-01"`.
-3. The intent is flushed to a durable ledger outside the checkout before dispatch (`:498`); without a flush callback the call throws (`:466`). The intent carries `result=Planned`, the expected tags and the desired body's SHA-256.
-4. The create is dispatched once and never retried, because `az containerapp create` is not create-only (design PRD 3049).
-5. `Resolve-VLiteS8Operation` (`:505-536`) checks the readback's operation ID, plan hash, body hash and tags (`:519-523`).
-   - If they match, the entry becomes `Confirmed`.
-   - Anything else becomes `Unknown`. An `Unknown` entry is never cleaned up, because a GET 404 cannot exclude a delayed create.
-
-### Steps
-
-**Step 0. Offline admission (zero Azure calls).**
-- Commands (present today):
-  - `git rev-parse --verify HEAD` and `git status --porcelain --untracked-files=all`, run by `Get-VLiteS8LocalState` (`:79-82`). The checkout must be clean and at `candidateSha`.
-  - `pwsh -NoProfile -File deploy/azure-container-apps/ha/qualify-disposable-writer.ps1 -Mode ValidateInputs -Manifest <outside the checkout>/s8-inputs.json`. The result is `S8_INPUTS_VALID`, or else exit 1 with `S8_REFUSED`, `qualification=INCOMPLETE`, `azureCalls=0` and the reasons (`:682-720`).
-  - The same command with `-Mode Plan` prints `S8_PLAN` and the canonical plan with its `planSha256`.
-  - Offline, with no Azure call: run image I and capture `vlite-server --help` for `configurations.localImageHelp`.
-- Creates: nothing.
-- Evidence:
-  - `input/`: the frozen `s8-inputs.json`, approvals and the originals allowlist;
-  - the Plan output;
-  - `provenance/`: image provenance, the collector hash and the help text.
-- Cleanup: none.
-
-**Step 1. Read-only baseline** (`Read-VLiteS8Baseline`, `:399-455`).
-- Proposed commands (the Inventory transport is NOT PRESENT):
-  - `az account show --subscription <SUB>` for context only; no token is retained.
-  - `az resource list --resource-group vlite-ha-test-20261126 --subscription <SUB>`.
-  - `az containerapp env show --ids <each original managedEnvironments ID> --query properties.infrastructureResourceGroup --subscription <SUB>`, then `az group show --name <that group> --subscription <SUB>`. This scopes the `ME_` check to this group's environments (gap G9).
-  - `az role assignment list --all --subscription <SUB>`. Keep scopes at or under `ROOT`, and list inherited scopes separately (G9).
-  - `az rest --method get --uri "https://management.azure.com<environment ID>/httpRouteConfigs?api-version=2026-07-01"`, the existing collector's call (`route-inventory-collection.ps1:133`).
-- What must hold. Otherwise the result is `S8_REFUSED` and nothing is created.
-  - **Seven originals**, matched exactly by ID, type and name (`Assert-VLiteS8Originals`, `:84-107`):
-    - by type: one `Microsoft.App/containerApps`, two `Microsoft.App/managedEnvironments`, two `Microsoft.Network/networkSecurityGroups`, one `Microsoft.Network/virtualNetworks` and one `Microsoft.OperationalInsights/workspaces`;
-    - the repository records only two of the names: VNet `vlitehaqualvnet1128`, and environment `vlite-ha-qual-env-20261128`, which is the one `environmentId` the plan may reuse (design PRD 2996; `:250-253`);
-    - the other five names, and the baseline `ME_` group's name, must come from the reviewed allowlist in `s8-inputs.json` (G13).
-  - No resource or group carries a `vliteMeasurement` tag (`:417-421`).
-  - Exactly one `ME_` group exists, and it equals `infrastructure.managedGroupId` (`:424-428`).
-  - No role assignment is scoped at or under `ROOT` (`:442`). Above `ROOT`, only subscription or root scopes are accepted (`:445`).
-  - There are no environment HTTP routes and no shared references, and the safety projection is not empty (`:448-452`).
-- Creates: nothing.
-- Evidence: `baseline/`, holding the complete inventories, request IDs, API versions, and the detached snapshot that cleanup compares against.
-- Cleanup: none.
-
-**Step 2. Image.**
-- Option A, which the protocol prefers (P§4): an already approved `repository@sha256:<64 hex>` image for `linux/amd64`, with provenance. Nothing is created.
-- Option B, only with `registryApproval`. Proposed commands, following `measure-gateway.ps1:357-374`:
-  - `az acr check-name --name vhas8Racr --subscription <SUB>`
-  - `az acr create --name vhas8Racr --resource-group vlite-ha-test-20261126 --sku Basic --admin-enabled false --tags <the three tags> --subscription <SUB>`
-  - `az acr run --registry vhas8Racr --timeout 7200 --no-logs --file <S8 task file, NOT PRESENT> --set revision=<C> <checkout> --subscription <SUB>`
-  - `az acr repository show --name vhas8Racr --image <repository>:<C> --subscription <SUB>`, which returns the digest `sha256:<64 hex>`. The digest is checked as at `measure-gateway.ps1:1099-1100`.
-- The image must be built with `--features server,ha-fault-barriers` (D-S8-1). No Dockerfile target or ACR task does that today, and Option B conflicts with offline admission (G7).
-- Creates: `acr` (Option B only).
-- Evidence: the digest, the ACR run ID and the build-context SHA-256 (`image.buildContextSha256`).
-- Cleanup: rank 5, `az resource delete --ids ROOT/providers/Microsoft.ContainerRegistry/registries/vhas8Racr --subscription <SUB>`.
-
-**Step 3. Identities.**
-- Command, for each role `w0`, `w1`, `rd`, `gw`, `drv`: `az identity create --name vha-s8-R-id-<role> --resource-group vlite-ha-test-20261126 --location westus2 --tags <the three tags> --subscription <SUB>`. This follows the pattern of `measure-gateway.ps1:375-377`.
-- Creates: `uami` ×5.
-- Evidence: each principal ID and client ID, recorded in the ledger.
-- Cleanup: rank 3.
-
-**Step 4. Storage.**
-- Commands:
-  - `az storage account check-name --name vhas8R --subscription <SUB>`
-  - `az storage account create --name vhas8R --resource-group vlite-ha-test-20261126 --location westus2 --sku Standard_ZRS --kind StorageV2 --allow-shared-key-access false --allow-blob-public-access false --min-tls-version TLS1_2 --https-only true --tags <the three tags> --subscription <SUB>`. This is `measure-gateway.ps1:382-385` with zone-redundant storage from P§4.
-  - For each of `s8-data`, `s8-authority`, `s8-pins`, `s8-control` and `s8-reader-control`: `az storage container-rm create --storage-account vhas8R --resource-group vlite-ha-test-20261126 --name <container> --subscription <SUB>`. This is an ARM call that needs no account key (`measure-gateway.ps1:386-388`).
-- Creates: `sa`, and `ct` ×5.
-- Cleanup: the containers at rank 4, the account at rank 6.
-
-**Step 5. Grants.**
-- Command: `az role assignment create --name <GUID> --assignee-object-id <principal> --assignee-principal-type ServicePrincipal --role <roleDefinitionId> --scope <container or registry ID> [--condition <expr> --condition-version 2.0] --subscription <SUB>`. This is `measure-gateway.ps1:378-381` plus the fixed name and the condition.
-- Proposed rights (P§4):
-
-  | Identity | Role | Scope |
-  |---|---|---|
-  | w0, w1 | Storage Blob Data Contributor | `s8-data`, `s8-authority` |
-  | rd | Storage Blob Data Reader | `s8-data`, `s8-authority`, `s8-reader-control` |
-  | rd | An existing approved conditioned pin-write role (none is approved, and the plan cannot create role definitions) | `s8-pins` only |
-  | gw | Storage Blob Data Reader | `s8-control` |
-  | drv | Only what its reviewed procedure needs | the control and fixture scopes |
-  | each app identity | AcrPull | `vhas8Racr`, with Option B only |
-
-- Creates: one `ra` per grant.
-- Cleanup: rank 0, `az role assignment delete --ids <assignment ID> --subscription <SUB>`.
-
-**Step 6. Apps and the driver job.**
-- Render the bodies with the landed templates:
-  - `New-VLiteHaWriterTemplate` (`templates.ps1:678`), once for w0 and once for w1, with:
-    - `WriterProfile='disposable-v1'` and `WriterImageRoot='/data/writer-images'`;
-    - `AuthorityTarget` and `ArchiveTarget` naming `vhas8R` and its containers, with managed-identity auth;
-    - `WriterMaxUnarchivedCommits` and `WriterMaxUnarchivedBytes` from the inputs.
-  - `New-VLiteHaReaderTemplate` (`:689`) and `New-VLiteHaGatewayTemplate` (`:667`).
-  - The job manifest has no renderer (NOT PRESENT).
-- What the writer template renders:
-  - Arguments: `--writer-profile disposable-v1 --writer-image-root /data/writer-images --serve-mode writer --bind 0.0.0.0:8080 --allow-remote --gateway-trust-file /run/vlite/trust.json --durability full --authority-target-file /run/vlite/archive-target.json --archive-policy-file /run/vlite/archive-policy.json` (`:511-517`).
-  - Volumes: the Secret projection at `/run/vlite`, and the `vlite-data` EmptyDir at `/data` (`:582-587`).
-  - Scaling and ingress: one replica minimum and maximum, internal ingress.
-  - Environment: the original `vlite-ha-qual-env-20261128`, reused unchanged.
-- Commands:
-  - `az containerapp create --name vha-s8-R-<w0|w1|rd|gw> --resource-group vlite-ha-test-20261126 --yaml <rendered body plus the three measurement tags> --subscription <SUB>`
-  - `az containerapp job create --name vha-s8-R-drv --resource-group vlite-ha-test-20261126 --yaml <driver manifest> --subscription <SUB>`
-- Creates: `app` ×4 and `job`.
-- Evidence, for S8-01 and S8-02:
-  - app, revision, replica and container identity;
-  - the allowlisted projections of template, mounts and environment-variable names;
-  - image digest equality.
-- Cleanup: the job at rank 1, the apps at rank 2.
-
-**Step 7. Scenarios S8-01 to S8-14** (P§5).
-- `-Mode Run` refuses today with `scenario driver not implemented (needs S2-S7 barrier interface)` (`:686`, `:715`).
-- Barrier control:
-  - The commands are the S7 hook core's `go`, `wait-attempt`, `arm`, `continue`, `wait-arrival`, `release`, `disarm`, `archive-trigger`, `prepare-transfer`, `park` and `unpark`, on its eleven barrier names (`dd009-s7-hook-core.md`).
-  - How the driver reaches them on ACA is open (G5).
-- Driver job:
-  - `az containerapp job start --name vha-s8-R-drv ...` once per staged operation. A start with an ambiguous outcome is never replayed.
-  - `az containerapp job execution show`.
-  - Logs through `az containerapp job logs show` and the Log Analytics query pattern (`measure-gateway.ps1:349-356`).
-- Creates: nothing outside the plan. The only new objects are blobs inside the run containers.
-- Evidence:
-  - `trials/<case>/<n>/`: the barrier journal; authority records before and after; content and acknowledgement journals; attempt witnesses; disk, memory and time samples; loss reports.
-  - Budget samples for `Test-VLiteS8Budget`.
-  - The seven gate envelopes, each with `observation.s8Binding` and `rawEvidence`, for `Test-VLiteS8Evidence` (`s8-disposable-writer-evidence.ps1:130-246`).
-  - `raw-manifest.sha256`, `manifest.sha256` and `summary.json`.
-  - The best result the validator can return is `qualification='INCOMPLETE'` (`:245`).
-
-**Step 8. Export and cleanup preconditions** (`Remove-VLiteS8Run`, `:540-598`).
-- The controller must supply trusted observations bound to `planSha256`: `evidenceExported`, `processesStopped`, `handlesClosed`, `pinsSettled`, `operationsSettled` and `evidenceManifestSha256` (`:540-546`).
-- Every ledger entry must be `Confirmed` or `Absent`. None may be `Dispatched` or `Unknown` (`:547-554`).
-- A fresh inventory must match the baseline:
-  - the originals, by ID, type and name, with no measurement tag;
-  - the safety projection;
-  - the one `ME_` group;
-  - no routes and no shared references.
-- Any foreign resource or grant stops the cleanup and is left untouched.
-
-**Step 9. Exact-ID cleanup** (`:599-655`).
-- Order: role assignments, then the job, apps, identities, containers, registry, and finally the storage account.
-- For each entry:
-  1. Every dependent must be confirmed `Absent` by GetExact.
-  2. The readback must resolve to `Confirmed`.
-  3. Persist `cleanupState=Dispatched`.
-  4. DeleteExact.
-  5. GetExact must report `Absent`.
-  6. Persist `result=Absent`, `cleanupState=Confirmed` and the receipt hash.
-  - Any failure persists `Unknown` and stops the cleanup.
-- Proposed commands:
-  - `az role assignment delete --ids <assignment ID> --subscription <SUB>`;
-  - `az resource delete --ids <exact ID> --subscription <SUB>` for the job, apps, identities, containers, registry and account;
-  - GetExact as in the ledger rule.
-- Never: delete by tag or query, delete the group, or touch an original or the `ME_` group.
-
-**Step 10. Postflight** (`Test-VLiteS8Postflight`, `:657-680`), run from an independent read-only session.
-- Every ledger entry is `Absent` with `cleanupState=Confirmed`, and GetExact reports every planned resource and grant `Absent`.
-- `Read-VLiteS8Baseline` runs again, and the safety projection must be byte-equal to the baseline. It checks:
-  - `az resource list --resource-group vlite-ha-test-20261126 --subscription <SUB>` returns exactly the frozen originals: **7 resources**;
-  - no resource or group is tagged `vliteMeasurement`: **0 tagged**;
-  - the environments' infrastructure groups are exactly the frozen baseline group: **1 `ME_` group**;
-  - `az role assignment list --all --subscription <SUB>`, with scopes compared case-insensitively, shows none at or under `ROOT`: **0 role assignments**;
-  - no environment HTTP routes and no shared references.
-- Expected end state: `7 resources / 0 tagged / 1 ME_ group / 0 role assignments`.
-
-## 2. What each step needs that is not on HA
-
-| Step | Not on HA `6aabf3fa` | Interface it relies on | Suggested owner |
+| Resource | Exact ID under `ROOT/providers/` | Tagged | Cleanup rank |
 |---|---|---|---|
-| 0 (S1) | `s8-inputs` mappings for the S1 artifacts `property` and `interleavings`, with tests and failing-first records (`:194-239`). | The design PRD's frozen identity and ordering contract. | Coordinator (input mapping only). |
-| 0 (S2) | Everything. `git grep` at `6aabf3fa` finds none of the following in `src/` or `tests/`: `--writer-profile`, `--writer-image-root`, `VLITE_WRITER_PROFILE`, `PreparedImage`, the attempt root and witnesses, `writer_image_*`. | `dd009-s2-interface.md` sections 1 and 4-10. | S2 session `0abc5f6b` (decision 15). |
-| 0 (S3) | Slice (c), the engine meter: `src/lib.rs:946-972` holds only the `CommitRefusal` type, and nothing installs a meter. Slice (d), the runtime's cut and `SnapshotReceipt`: `cut_snapshot` and `confirm_snapshot` (`writer_fence.rs:240-268`) are called only from tests, so a real disposable writer would never open its latch. Slices (f) and (g). CR-S3-1 startup wiring. | `dd009-s3-admission.md` (a)-(g), D-S8-2. | S3 child `c53ed173` for (c)-(g); S2 session for CR-S3-1. |
-| 0 (S4) | The strict reader is landed (`reader_apply/strict.rs:37`, `reader_apply/follower.rs:45`), but the template's `reader.json` cannot carry `enrollment_target` (G11). CR-S4-1 and CR-S4-2 are paused. | `EnrollmentTarget`, schema `vlite.reader-enrollment/1` (`strict.rs:64`). | S4 owner with the template owner. |
-| 0 (S5) | Steps 7-10. CR-S5-1 (`NoManagedTargets` is still in production). CR-S5-S2b, `authority init --writer-profile disposable-v1`, has no reference anywhere at `6aabf3fa`. CR-S5-L1 to L5. | `dd009-s5-prefix.md`; design PRD decisions 4, 6 and 13. | S5 child `228c76b3`; the paused CRs need reassignment. |
-| 0 (S6) | Every handoff (H-S2 to H-S8, H-Integrator). The module has no production caller. | `dd009-s6-quarantine.md`, "Change requests". | Integrator. |
-| 0 (S7) | The five wiring snippets: `src/` contains no `start_ha_control`, `park_ha_shutdown` or `poll_ha_archive`, and no non-test `announce_attempt` call site. The two-process test `tests/ha_disposable_writer_azurite.rs`. An image built with `ha-fault-barriers`. The template part is landed (171 refusals, section 4). | `dd009-s7-hook-core.md`, D-S8-1. | S2 session for the wiring (decision 15); S7 pool owner for the two-process test. |
-| 0 (test hook) | A reviewed seam for `testHook {isolated: true, productionMutation: false, mintsStoppedProof: false}` (`:244`). The hook core is the candidate. | The hook core's "Transfer safety boundary". | Coordinator review. |
-| 1 | The Inventory transport (`:3`, `:683`) and its scope rules (G9). | The harness transport contract (`:25-31`). | S8 harness owner. |
-| 2 | A build target or ACR task with `ha-fault-barriers`, and a digest path compatible with offline admission (G7). | D-S8-1; the `image.*` inputs (`:177-182`). | Build owner, plus a coordinator decision. |
-| 3-6 | A create dispatcher, plus durable flush and persist callbacks (`:500`); the measurement-tag merge (G8); the driver job manifest. `deploy.ps1` stays production-only: it still refuses disposable input at `Required HA input: ShareName` (`dd009-s7-template.md`). | The ledger schema (`:484-497`). | S8 harness owner. |
-| 7 | The scenario driver and collector (`s8-disposable-writer-driver.ps1`, P§8); the control path into ACA (G5); attempt witnesses on ACA (G6); fresh install (G4). | The S7 control protocol; S2 section 7. | S8 driver owner, after S2 and S7. |
-| 8-10 | Implemented, but only against fakes. Needs the real transport and a CLI entry: there is no `-Mode Postflight` (`:36`). | `Remove-VLiteS8Run`, `Test-VLiteS8Postflight`. | S8 harness owner. |
+| Registry (phase 1) | `Microsoft.ContainerRegistry/registries/vhas8Racr` | yes | 5 |
+| Identity of w0 | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-w0` | yes | 3 |
+| Identity of w1 | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-w1` | yes | 3 |
+| Identity of rd | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-rd` | yes | 3 |
+| Identity of gw | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-gw` | yes | 3 |
+| Identity of drv | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-drv` | yes | 3 |
+| Storage account | `Microsoft.Storage/storageAccounts/vhas8R` | yes | 6 |
+| Data container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-data` | no | 4 |
+| Coordination container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-authority` | no | 4 |
+| Control container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-control` | no | 4 |
+| Reader control container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-reader-control` | no | 4 |
+| Writer app w0 | `Microsoft.App/containerApps/vha-s8-R-w0` | yes | 2 |
+| Writer app w1 | `Microsoft.App/containerApps/vha-s8-R-w1` | yes | 2 |
+| Reader app rd (refused, section 2) | `Microsoft.App/containerApps/vha-s8-R-rd` | yes | 2 |
+| Gateway app gw | `Microsoft.App/containerApps/vha-s8-R-gw` | yes | 2 |
+| Driver job drv | `Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
 
-## 3. Gaps and contradictions with the frozen interfaces
+- **Counts.** 16 resources, plus 19 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee, so a retried run derives the same exact IDs.
+- **Nothing else.** No environment, workspace, network, file share or environment storage binding is created, and the reused environment is never written.
+- **Phases.** Phase 1's plan owns only the registry. Phase 2 imports it by its receipt and creates the rest, except the reader app.
+- **Bodies.** The registry is Basic with no admin user. The account is StorageV2 `Standard_ZRS`, HTTPS only, TLS 1.2, with shared-key and public blob access disabled. The containers have no public access. The apps and the job are the admitted bodies described under Inputs.
+- The suite `s8-scenarios.test.ps1` checks that this table and the next equal the plan.
 
-**G1. A zero budget is refused (contradiction).**
-- The other components accept zero:
-  - D-S8-2 approves an explicit zero budget (design PRD 2715);
-  - S3 (a) accepts `(0,0)`;
-  - the S7 template renders zero.
-- The harness rejects it twice:
-  - `Test-VLiteS8Inputs` requires every `limits` value to be positive (`qualify-disposable-writer.ps1:258-266`).
-  - `Test-VLiteS8Budget` refuses `Bc` or `Bb` of zero or less (`s8-disposable-writer-evidence.ps1:263`). It also demands at least one sample where both reservations are positive (`:270`), which a zero budget never produces.
-- The names differ across layers: `limits.commitBudget` and `byteBudget` in the harness, `WriterMaxUnarchivedCommits` and `Bytes` in the template, and `disposable_writer.max_unarchived_commits` and `bytes` in the policy. Nothing checks that the limits equal the rendered `archive-policy.json`.
-- Owner: S8 harness owner. Allow zero for the two budget limits, and add a zero-budget trial rule: every write refused with `writer_unarchived_budget_exceeded`, and `U = R = 0` throughout. Bind `limits` to the policy bytes recorded in `configurations.budget`.
+### Grants
 
-**G2. The S2 flags are not required.**
-- `Test-VLiteS8Inputs` checks only the five pre-S2 flags (`:185-187`).
-- S2 section 1 adds `--writer-profile` and `--writer-image-root` and freezes their help text, which S7 matches exactly.
-- Effect: an image without S2 passes the flag gate.
-- Owner: S8 harness owner. Require both flags and the exact help line.
+Built-in roles only, with no conditions, each at the exact registry or container scope (decisions 20(f), 25(b) and 26 Q9). `Assert-VLiteS8PlanShape` refuses any other role or scope.
 
-**G3. Profile identity.**
-- The harness requires an S2 artifact named `profileDescriptor` (`:197`) and binds `identity.profileSha256` to a `configurations.profile` file (`:193`).
-- The interfaces put the profile elsewhere:
-  - S2 section 2 (`profile.json`) is OPEN and outside S2 (decision 16c, design PRD 2751-2754);
-  - per the coordinator, the profile will be written by `authority init --writer-profile disposable-v1` (CR-S5-S2b, not on HA).
-- Effect: S2 cannot supply `profileDescriptor`, so ValidateInputs cannot pass as written.
-- Owner: the S5 and S2 owners for CR-S5-S2b. The S8 harness owner then re-points `profileDescriptor` and `identity.profileSha256` at the profile in the authority record, or at the CR-S5-1 record if that is chosen.
+| Identity | AcrPull on the registry | Storage Blob Data Contributor | Storage Blob Data Reader |
+|---|---|---|---|
+| w0 | yes | `s8-data`, `s8-authority` | `s8-control` |
+| w1 | yes | `s8-data`, `s8-authority` | `s8-control` |
+| rd | yes | `s8-authority` | `s8-data`, `s8-reader-control` |
+| gw | yes | | `s8-control` |
+| drv | yes | `s8-data`, `s8-authority`, `s8-control`, `s8-reader-control` | |
 
-**G4. Fresh install.**
-- S2 sections 3 and 11 provide no fresh-install path: a disposable writer with no base refuses with `writer_image_base_missing`.
-- The template refuses `InitializeTenant` (`templates.ps1:242`).
-- The protocol's S8-03 needs one approved first install.
-- Effect: S8-03 cannot pass, and every other case needs a base published some other way.
-- Owner: a coordinator decision, then S2 and S5. The recorded owner leaning is to publish the verified seed as an E=1 HA set, then `prepare_transfer` it to E=2.
+- **The reader** writes the coordination container because the product keeps its pins there (`{prefix}reader-pins/`). Decision 26 Q9 records that it could also write other coordination objects, which fails closed. There is no pins container.
+- **The driver** gets only container-scope data roles, for the containers the decision-23 verbs and seed-publish write (25(b)). It has no ARM right.
 
-**G5. Barrier control on ACA.**
-- How the hook core works:
-  - it listens on `127.0.0.1:0` and announces `CONTROL_READY <port>` only on stdout;
-  - it needs a `VLITE_HA_CONTROL` capability file that is regular, single-link, owned by the effective UID and exactly mode 0600;
-  - it exits if `go` doesn't arrive within 30 seconds;
-  - on non-Unix platforms it fails closed.
-- Why the plan can't reach it:
-  - the plan's driver is a separate ACA job (`vha-s8-R-drv`) in another replica, so it can neither reach the writer's loopback nor read the writer's stdout;
-  - the writer template sets no `VLITE_HA_CONTROL` (`templates.ps1:474-620`), so the hooks stay disabled.
-- Effect: no barrier, archive trigger or transfer can be driven live, so S8-04 to S8-10 and S8-13 cannot run.
-- Owner: the S7 hook-core owner with the S8 driver owner, plus a coordinator decision on the relay. One option is an in-replica supervisor: it is the parent process of `vlite-server` in the same container, creates the capability file, reads `CONTROL_READY`, and relays an authenticated channel to the driver.
+### Inputs (`s8-inputs` version 5)
 
-**G6. Attempt witnesses on ACA.**
-- Per S2 section 7 and decision 16b, `receipt.json`, `quarantine.json` and `image.json` are read through an offline typed reader, with no network route. On ACA they sit in the replica's EmptyDir under `/data/writer-images/<fp>/e-<E>/a-<nonce>/`.
-- Every envelope's `s8Binding` must carry `replicaId`, `attemptId`, `E` and `head` (`s8-disposable-writer-evidence.ps1:219-221`).
-- Available read paths:
-  - ACA exec is the only proven live path, and it was shown once, on a disposable BusyBox app (design PRD 3119);
-  - the S7 stderr journal carries the announced site (tenant, nonce, E) but not the receipt.
-- Owner: a coordinator decision (an exec-based collector, or journal-only identity plus an offline copy after the run), then the S8 collector owner.
+`Test-VLiteS8Inputs` checks every field before any Azure call and returns every reason it finds. Each record maps a `path` and its `sha256`, relative to the manifest's directory.
 
-**G7. Image path.**
-- ValidateInputs needs `image.reference` as a `linux/amd64` digest with a provenance record before any Azure call (`:177-182`; P§3). But a digest built in the run registry can't be in those inputs:
-  - the only registry the plan can own is `vhas8Racr` (`:299-301`);
-  - its create needs a fresh absence observation (`:480-483`);
-  - so the registry can't exist, or hold an image, before the inputs are validated.
-- An existing registry outside the group would need an AcrPull grant outside the plan. Grants may target only run containers or the run registry (`:325-330`).
-- No Dockerfile target or ACR task builds `ha-fault-barriers`:
-  - the `build` target's feature list (`Dockerfile:63`) omits it;
-  - `gateway-build.yaml` builds only `gateway-measure`;
-  - D-S8-1 says the feature never ships in a release or published image.
-- Owner: a coordinator decision, plus the build owner for a test-only Dockerfile target. One possible design is a two-phase campaign:
-  1. An approved preparation step creates `vhas8Racr` and builds the test image from C.
-  2. The inputs are then frozen with that digest, and the ledger records the registry as a preexisting run-owned resource. This needs a harness change.
+- **Freshness and checkout.** `createdAt` is at most one hour old and five minutes ahead. The checkout is clean and at `candidateSha`, and `harnessSha` and each slice SHA are its ancestors.
+- **Slices S1-S7.** Each slice gives a SHA, artifact mappings, exact tests and a failing-first record.
+  - Each artifact is hashed from its exact Git blob, at both the slice SHA and `candidateSha`.
+  - The mappings must cover the required logical artifacts:
+    - S1: `property`, `interleavings`;
+    - S2: `preparedImage`, `privateRoot`, `bootstrapReceipt`, `cli`, `witnessLog`;
+    - S3: `archiveAuthorization`, `dataAdmission`, `budgetAccounting`;
+    - S4: `readerEnrollment`, `routing`;
+    - S5: `lifecycleHold`, `operationReconciliation`, `regressions`, `profileMarker`, `managedTransfer`;
+    - S6: `quarantine`;
+    - S7: `twoProcess`, `template`, `integration`, `barrierMatrix`.
+  - Each test needs expected = passed, with 0 ignored. Every artifact needs at least one test.
+- **Image.** `image.reference` is a `repository@sha256:<64 hex>` digest for `linux/amd64`, equal to the phase-1 receipt's (`Test-VLiteS8ImageReceipt`).
+- **Help and flags** (G2). `configurations.localImageHelp`, the image's own help output, contains the frozen S2 help line. Every flag in `flags` appears in it, and the list includes `--writer-profile` and `--writer-image-root`.
+- **Identity** (20(h)). `installationId`, `scopeId`, a 16-hex `lineage` and `writerProfile: disposable-v1`, as seed-publish records them.
+- **Limits** (G1, 20(g)).
+  - `commitBudget` and `byteBudget` are nonnegative (zero is valid). Each equals the archive policy's `disposable_writer` block (`configurations.budget`), which must also set `drill_every: 0` and `retention_enabled: false` (12b).
+  - `reserveBytes`, `maxReplicas`, `costUsd`, `activeSeconds` and `cleanupSeconds` must be positive. Nothing enforces the last three yet: that is the driver's.
+- **Configurations.** Exactly `lifecycleFault`, `capacity`, `budget` and `localImageHelp`. `configurations.reader` (decision 26) and `writer`, `archiveAuthority` and `trustGateway` (section 7) are retired, and each refuses with its reason.
+- **Bodies** (`Assert-VLiteS8Body`). One redacted body per role (w0, w1, rd, gw, drv), carrying secret names only.
+  - Each body is in the reused environment and `westus2`, uses only its own run identity and pulls only the phase-1 digest. It sets no registry (the harness binds the run ACR) and carries no measurement tag.
+  - No file share (volumes are Secret or EmptyDir), no public ingress, no `VLITE_HA_CONTROL` (barriers are S7-only, 20(b)) and no secret read from an environment variable.
+  - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`).
+  - w0 and w1 run `--writer-profile disposable-v1 --serve-mode writer`, with `--writer-image-root` under `/data` (ruling A). rd runs `--serve-mode reader` with `--reader-apply-file`. gw runs `gateway`.
+  - The driver job is one manual execution: parallelism 1, completions 1, retries 0 and no ingress. Writers and the reader have at most one replica. gw has at most `limits.maxReplicas`, which must equal `documents.gateway-config`'s `max_replicas`.
+- **Documents** (decision 25). `archive-target`, `backend-trust`, `control-target` and `gateway-config`, projected as secrets. The targets must name the run account and its containers.
+- **Tools** (D3 ruling 1). `tools.vliteServer` is the harness's own build of `candidateSha` (Tool mode), pinned by SHA-256. Its build receipt, `tools.vliteServerBuild`, is checked again against the binary (section 5).
+- **Retention and approvals.** The evidence location, duration, ACL and reviewer, and the approvals record by hash.
+- Validation checks artifacts and hashes, not whether an approval or a test report is true.
 
-**G8. The rendered apps lack the measurement tags.**
-- The ledger expects the three `vliteMeasurement*` tags on the apps, job, identities, account and registry (`:494-497`). `Resolve-VLiteS8Operation` refuses a readback without them (`:519-523`).
-- `New-VLiteHaAppTemplate` emits only `vliteHaDeployment`, `vliteHaRole`, `vliteHaProduction` and `vliteHaStorage` (`templates.ps1:603-608`).
-- Effect: every app would resolve as foreign.
-- Owner: S8 harness owner. Merge the three tags into the rendered body before hashing `desiredBodySha256`. No template change is needed.
+### Phase 1: the image
 
-**G9. Inventory scope is undefined.**
-- `Read-VLiteS8Baseline` refuses any assignment scope above the group other than the subscription or `/` (`:444-446`), and refuses a second `ME_*` group (`:424-428`).
-- Both are likely to trip in this tenant:
-  - inherited management-group assignments are probable;
-  - a subscription-wide `az group list` would also return unrelated `ME_` groups.
-- The transport contract (`:25-27`) doesn't say which assignments or groups an Inventory returns.
-- Owner: S8 harness owner.
-  - Assignments: those at or under `ROOT`, plus a separate inherited list in which management-group scopes are allowed.
-  - Groups: `vlite-ha-test-20261126` plus each original environment's `infrastructureResourceGroup`.
+Phase 1 (`Invoke-VLiteS8ImagePhase`, `s8-image.ps1`) runs from its own manifest, `s8-image-inputs` version 1 (`runId`, `candidateSha`, `harnessSha`, `createdAt` and `infrastructure`), before the deployment manifest exists. Its plan owns only the run ACR.
 
-**G10. Live transport, creates and CLI.**
-- "No live transport exists" (`:3`), and the default transport throws (`:683`).
-- There is no create dispatcher (`:500`). The intent always records `requestMethod='PUT'` (`:490`).
-- The modes are ValidateInputs, Plan and Run only (`:36`), while P§8 also proposes `Postflight`.
-- Owner: S8 harness owner.
+1. **Token.** `az account get-access-token --subscription <S8 subscription> --resource https://management.azure.com/`.
+2. **Baseline.** One Inventory (below), saved to the external baseline file (`vlite.s8-baseline/1`). It is written once and never replaced, and phase 2 never takes its own.
+3. **The ACR.** Created through the ledgered create path (below): Basic, with no admin user.
+4. **The build.**
+   - `git worktree add --detach <worktree> <candidateSha>`, with HEAD verified and the tree clean.
+   - `az acr build --registry vhas8Racr --image vlite-s8:<candidateSha> --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json <worktree>`. It uses the production target with default build arguments, so the image's build stage runs its tests (decision 20(b)).
+   - `az acr repository show` reads the digest. The run must have pushed exactly that image, and nothing else.
+   - The worktree is then removed.
+5. **Receipt** `vlite.s8-image-receipt/2`. It records:
+   - the run ID, candidate, registry ID, login server, repository, tag, digest and platform;
+   - the Dockerfile and target, `buildArgs: []`, the build's run ID and time;
+   - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256.
 
-**G11. The strict reader and reader pins can't be rendered.**
-- S4 strict enrollment needs `enrollment_target`: `EnrollmentTarget` (`reader_apply/strict.rs:37`, schema at `:64`), read through `follower.rs:45`.
-- `New-VLiteHaReaderApplyConfig` can't express it. It emits only `target_file`, `follower_dir`, `capacity_bytes` (capped at 1 GiB, `templates.ps1:175`), `staleness_bound_ms`, `poll_interval_ms` and `isolated_pins` (`:189-196`).
-- Pin writes need an approved conditioned role. `New-VLiteHaReaderStorageGrants` (`:733`) proposes a role definition, which the plan, limited to the resource group, cannot create.
-- Effect: S8-09 cannot run from the templates.
-- Owner: the S4 owner (CR-S4-1) and the template owner, plus a coordinator decision on an existing approved pin role.
+### Phase 2: the deployment
 
-**G12. Capacity input.**
-- S2 section 11 leaves the name of the measured-capacity input OPEN.
-- The harness requires `limits.reserveBytes` and `configurations.capacity` (`:190`, `:258`), but neither the template nor S2 consumes them, and S6 capacity admission is unwired.
-- Effect: S8-11 has no enforcement to measure.
-- Owner: the S2 owner for the name, and the integrator for the S6 capacity wiring.
+Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
 
-**G13. The seven originals and the `ME_` group are not recorded.**
-- The repository records only VNet `vlitehaqualvnet1128` and environment `vlite-ha-qual-env-20261128` (design PRD 2996).
-- `ME_vlite-meas-t26-env_vlite-ha-test-20261126_westus2` (`measure-gateway.test.ps1:543`) is a fixture for a group the gateway run would own, not the baseline group.
-- Owner: the coordinator. One reviewed read-only inventory under the delegation would freeze the allowlist. It needs Azure reads, so it was out of scope here.
+1. **Validate** every input (above) and derive the plan. The plan imports the registry from the receipt.
+2. **Keygen** (D3 ruling 2).
+   - `<tools.vliteServer> gateway-keygen --kid <gateway-config active_kid> --generation 1 --signing-key-out <keygen-dir>/signing-key --public-bundle-out <keygen-dir>/public-keys.json`.
+   - It runs in a fresh private directory outside the repository, input and evidence trees, ACL'd to the current user. Both files are read into memory, then deleted with the directory. Any failure refuses, with no retry.
+   - The seed lives only in memory and in the gw PUT body.
+3. **Start check** (`Assert-VLiteS8PhaseTwoStart`). A complete Inventory must equal the phase-1 baseline plus exactly the run ACR, tagged with this run. There must be no role assignment, route or shared reference.
+4. **Import** (`Import-VLiteS8Registry`). The ACR must read back `Succeeded`, with the receipt's operation, plan and body markers and its tags. It is ledgered as `IMPORT`.
+5. **Creates** (`Invoke-VLiteS8Provision`), in plan order: the five identities, the account, the four containers, then the 19 grants. A grant binds the principal that its identity's readback recorded.
+6. **Apps and the job** (`Invoke-VLiteS8ProvisionApps`), in the order w0, w1, gw, drv, once every create above is `Confirmed`.
+   - Each body is the admitted body plus the run tags and the run ACR, pulled with the role's own identity. The ledger hashes that body, and only the PUT adds the secret values.
+   - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
+   - The reader app refuses (section 2).
 
-**Consistent, no gap:**
-- the mounts: the `/data` EmptyDir, the root `/data/writer-images` beneath it, and secrets at `/run/vlite`;
-- the writer arguments against S2 section 1: no positional path, no `--create-if-missing`, `--durability full`, no `--grpc-bind`;
-- the drill and retention rules (decision 12b) in both the policy and the template;
-- the policy's `disposable_writer.max_unarchived_*` fields;
-- the receipt and quarantine file names in S2 section 4 and the S6 H-S2 handoff;
-- the subscription and resource-group pinning.
+A complete phase 2 ledgers 34 operations: the import and 33 creates. For each create, `-Mode Plan` prints the absence GET, the PUT (named by its operation and body hash, with the injected secret names), the GETs until it settles and the readback.
 
-## 4. Offline suites at HA `6aabf3fa`
+### Inventory (decision 20(e))
 
-- **Commands.** These mirror `ci.yml:564-574`: `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, run from the root of a fresh detached worktree at `6aabf3fa`.
-- **Shells.**
-  - pwsh 7.6.10 ran every suite.
-  - Windows PowerShell 5.1.26100.9711 ran only the two S8 suites, as the `ha-powershell` job does (`ci.yml:567-569`). `disposable-writer-template.test.ps1` and `test.ps1` require 7.2.
-- **Isolation.** All suites use fake or recording transports, and none contacts Azure.
+`Get-VLiteS8ArmInventory` reads six lists, following each `nextLink` to its end (at most 50 pages, 16 MiB per response):
+- the group's resources;
+- the subscription's resource groups, from which it keeps the target group and every `ME_` group;
+- the role assignments at or under the group. Inherited management-group and subscription grants are dropped as out of scope;
+- the reused environment's HTTP route configs, storages and Dapr components. A storage or component that names a run resource is a shared reference.
 
-| Suite | Script under test | Shell | Exit | Exact count | Seconds |
-|---|---|---|---|---|---:|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` | pwsh | 0 | 155 checks passed | 14.4 |
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` | powershell.exe 5.1 | 0 | 155 checks passed | 15.4 |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | pwsh | 0 | 42 checks passed | 4.6 |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | powershell.exe 5.1 | 0 | 42 checks passed | 15.7 |
-| `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, via `deploy.ps1` | pwsh | 0 | 171 refusals; zero Azure dispatches | 23.1 |
-| `test.ps1` | `templates.ps1` and `deploy.ps1` (legacy branch, recording mock) | pwsh | 0 | no printed count; 205,441 `Assert` and 242 `Assert-Throws` calls | 36.5 |
-| `measure-gateway.test.ps1` | `measure-gateway.ps1`, including the ACR build path | pwsh | 0 | no printed count; 13,334 `Assert` and 53 `Assert-Throws` calls | 44.5 |
+Then it reads both original environments and the original app. With the reused environment's storages and Dapr components, they form the safety projection that cleanup and postflight compare.
 
-- **How the two suites without a printed count were counted.** Each was run a second time, unmodified, under `Set-PSBreakpoint -Command Assert, Assert-Throws -Action { <count> }`.
-  - The counts are calls to each suite's own helpers; no production script defines either name.
-  - `Assert` calls include those made inside other helpers.
-  - Both counted runs printed their normal pass line.
-- **Earlier records.** The counts match the coordinator's decision-5 record (155 + 42 checks) and the follow-up in `dd009-s7-template.md` (171 refusals).
+`Assert-VLiteS8Inventory` requires:
+- exactly the seven originals;
+- no `vliteMeasurement` tag on any resource or group;
+- exactly the one `ME_` group;
+- no role assignment at or under `ROOT`;
+- no routes and no shared references.
+
+### Ledger
+
+Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-VLiteS8LedgerWriter`). Each transition is one canonical JSON record, appended and flushed to disk before the harness acts on it. The latest record of each operation is its state (`Read-VLiteS8Ledger`).
+
+- **Fields.** The report's ledger fields (its section 4). `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
+- **A create** (`Add-VLiteS8LedgerIntent`, `Invoke-VLiteS8Create`):
+  1. The ID must be plan-owned. A container's account and a grant's scope must already be `Confirmed`, and so must a grant's identity, with its principal.
+  2. An exact GET must report it absent and settled. The hash of that observation is recorded.
+  3. `Planned` is flushed, with the expected tags and the desired body's SHA-256, and then `Dispatched`, with the API version.
+  4. One PUT, then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
+  5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once.
+  - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`.
+- **Fixed fields.** An operation's sequence, resource, body hash and absence hash never change after its first record. Its principal, client and API version are set once.
+- **Torn records.** A crash can tear only the last append, whose action never ran. The reader refuses a torn ledger, and a person reconciles it.
+
+### Scenario steps
+
+`-Mode Plan` prints the scenario table (section 6) after phase 2's command list, which covers the creates, cleanup and postflight. The scenario driver isn't implemented, and Run refuses before it (section 2). Its offline-tested parts:
+- the fault actions and their scope (`Get-VLiteS8FaultActions`, `Assert-VLiteS8FaultActionScope`);
+- the witness-log parser (`ConvertFrom-VLiteS8WitnessLog`, decision 25(c)) and the `authority show` check (`Test-VLiteS8AuthorityShow`);
+- the evidence validator (`Test-VLiteS8Evidence`) and the budget-trial check (`Test-VLiteS8Budget`).
+
+### Cleanup and postflight
+
+`Remove-VLiteS8Run` deletes only what the ledger owns, by exact ID.
+
+- **Preconditions.** Trusted controller observations bound to `planSha256`: the evidence exported (with its manifest's SHA-256), the processes stopped, handles closed, pins settled and operations settled. They are never a `WriterFenceProof` or `ActuatorStopped`. Every ledger record must be `Confirmed` or `Absent`, with no cleanup `Dispatched` or `Unknown`.
+- **Inventory check.** A fresh Inventory must still show:
+  - the originals, unchanged and untagged;
+  - the same safety projection and the one `ME_` group;
+  - no routes or shared references, and nothing foreign.
+  - A foreign resource or grant stops cleanup and is left untouched.
+- **Order.** By rank, then ledger sequence: grants, the job, apps, identities, containers, the registry, and the account last. Before each delete, every dependent must read absent: its children and grants, every grant, and, for an identity, the registry or the account, the apps and the job.
+- **Each delete.**
+  1. The readback must resolve to `Confirmed`.
+  2. Persist `cleanupState=Dispatched`.
+  3. One DELETE, then GETs until it is absent, then an absence check.
+  4. Persist `Absent`, with the hash of the absence receipt.
+  - Any failure persists `Unknown` and stops.
+- **Never:** delete by tag or query, delete the group, or touch an original, the reused environment or the `ME_` group.
+
+`-Mode Postflight` (`Test-VLiteS8Postflight`) only reads:
+- every ledgered resource is `Absent` with cleanup `Confirmed`, and an exact GET confirms it;
+- every planned resource and grant reads absent, ledgered or not, including the never-created reader app;
+- a fresh Inventory passes the baseline rules, and its safety projection equals the baseline's byte for byte;
+- it prints the four counts. The expected end state is `7 resources / 0 tagged / 1 ME_ group / 0 role assignments` (20(e)).
+
+## 2. What the live run still waits for
+
+`-Mode Run` and `-Mode Image` refuse until the coordinator's go. The coordinator gives it only when the product side is ready for the campaign: S2d, S3 B1 and the hooks, the S5 decision-23 core, S6 slices C-E, K1b and K2b. Beyond the go:
+
+| Prerequisite | What waits for it | How the harness holds it |
+|---|---|---|
+| S5 slice E (23(e)) | Every driver execution, so every transfer and every row that uses the driver | Those rows require it, and `Assert-VLiteS8Scenarios` refuses a driver row that doesn't |
+| K1b and K2b (decision 26 addendum 2) | The reader app and S8-09; K2b also S8-09-set-readers | Those rows require them, and `Invoke-VLiteS8ProvisionApps` and `Get-VLiteS8AppHashedBody` refuse rd |
+| A producer of the reader's `generate_dd009` document (open, below) | The reader app | The rd refusal |
+| S6 slice C, wired by S2's slice C2 (24(d)) | Every disposable writer start, so w0 and w1 | Not yet encoded: `configurations.capacity` stays hash-only. Section 8 designs the generator |
+| The capacity secret in `templates.ps1` | The writers' secret sets, which are exactly `templates.ps1`'s generation-1 sets (D3 ruling 1) | Section 8 |
+| An approved capacity measurement manifest | The capacity file's budget and envelope (24(d)) | Section 8 |
+| The S8 driver steps (23(f): the CI child), after S5 slice E | Every live and refusal row | Run refuses before any scenario step |
+| S7's scenario rows (decision 29) | The offline rows that cite them | Section 6 names each row's S7 cases |
+
+- **The reader app.** K1b and K2b are on HA (batches 16 and 18b), but lifting rd's refusal is more than a flag.
+  - Its `reader.json` is the exact `generate_dd009` output for a `VerifiedEnrollment`, derived from the run's own authenticated `claim.json` and `first-head.json`. So rd can only be created after a writer's claim, which makes it a driver step.
+  - No product entry point produces that output. `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and on HA `700a5a96` nothing outside their tests calls them. `set_readers` takes a submitted reader profile and, for a managed tenant, checks it against the authenticated derivation, but for the seeded tenant it refuses first, at `archive_target_unbound` (ruling B).
+  - S8-09 therefore needs a product CR (for example a read-only CLI that runs `enrollment::verify` and prints `generate_dd009`'s bytes), or a coordinator ruling. This is open.
+- **The capacity flag.** It is not in `src` at HA `700a5a96`. S6 slice C1's parser is on `mahpate-ha-c1-capacity` (`bd1b126f`); section 8 follows it.
+- **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
+
+## 3. Gaps G1-G13: how each was resolved
+
+| Gap | Ruling | How the harness implements it | Still open |
+|---|---|---|---|
+| G1 zero budget | 20(g) | `Test-VLiteS8Inputs` accepts nonnegative budgets equal to the archive policy's. `Test-VLiteS8Budget` accepts an explicit zero: every write refused with `writer_unarchived_budget_exceeded`, and no unarchived or reserved frame | |
+| G2 S2 flags | | Inputs require the frozen help line and all seven flags | |
+| G3 profile identity | 20(h), 23(c) | `identity.writerProfile` is `disposable-v1`. S5 maps `profileMarker` and `managedTransfer`. There is no profile file | |
+| G4 fresh install | 20(a), amended by 23(c) | S8-03 is the seeded install: seed-publish, then the bootstrap transfer. The fresh install is an offline refusal row | Not live-qualified (E4 ruling 1) |
+| G5 barrier control | 20(b) | Production image only. Bodies with `VLITE_HA_CONTROL` refuse. Platform faults are revision actions | Barrier cases are S7's |
+| G6 attempt witnesses | 20(c), 25(c) | `ConvertFrom-VLiteS8WitnessEvent` admits exactly 25(c)'s fields | Live collection is the driver's |
+| G7 image path | 20(d) | Phase 1 and its receipt; the phase-1 baseline is bound into phase 2 | Image refuses until the go |
+| G8 run tags | | The harness adds the run tags to each body before hashing it | |
+| G9 inventory scope | 20(e) | Assignments at or under the group, with inherited ones dropped; the target group and the `ME_` groups | |
+| G10 transport, creates, CLI | 21 | `s8-arm-transport.ps1`, the ledgered creates, the apps and job, Tool, Image and Postflight modes, and the exact command lists | Run refuses until the go |
+| G11 reader | 20(f), amended by 26 (Q7, Q9) | No reader input. rd gets built-in Contributor on `s8-authority`, and there is no pins container | The rd app (section 2) |
+| G12 capacity input | 24(d) | `configurations.capacity` stays hash-only | The generator (section 8) |
+| G13 originals | 20(e) | Constants that each manifest repeats | |
+
+Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the scenario table's findings and rulings (6), the retired records (7) and the capacity file (8).
+
+## 4. Offline suites
+
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the four S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+
+| Suite | Under test | pwsh | Windows PowerShell 5.1 |
+|---|---|---|---|
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2152 checks | 2152 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 559 checks | 559 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 263 checks | 263 checks |
+| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 168 checks | 168 checks |
+| `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
+| `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
+| `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
+
+- The longest suite is `qualify-disposable-writer.test.ps1`: locally about 4.5 minutes on pwsh and 7 on Windows PowerShell 5.1.
+- **Evidence for F2**, under the same conditions:
+  - green: `s8-scenarios.test.ps1` passes 559 checks on both shells. Two are new: section 1's resource and grant tables must equal the plan;
+  - red first: the final suite, with its assertions made non-fatal, run against E4c `710f133f`. On both shells it evaluated 559 checks, and exactly those two failed, because sections 1-4 there were still the decision-19 snapshot;
+  - mutants: 19, run one at a time in a scratch worktree, with each file restored byte for byte and re-hashed after its run. All are killed except the two comment-only controls, F00 and H00:
+    - 12 edits to the two tables: a dropped resource row, two ranks, the tagged column, an `s8-pins` container, two names, a dropped and an extra grant, a missing AcrPull, a dropped grants row and a Reader grant shown as Contributor;
+    - 5 edits to the plan in `qualify-disposable-writer.ps1`: two ranks swapped, two grants' roles changed, an `s8-pins` container added and the job dropped;
+  - a fresh worktree of the F2 commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
-- **Ruling.** Coordinator ruling (b) on the E1 residual (2026-12-02): the harness's own `vlite-server` build (`s8-build.ps1`, run by `-Mode Tool`) fails closed on cargo configuration and environment that the pinned command doesn't set. A second coordinator ruling (2026-12-02) extends it to the C toolchain. This section describes the code in the two commits that add them (`3e41592e` and the C toolchain commit). Sections 1-4 stay the decision-19 snapshot until slice F.
+- **Ruling.** Coordinator ruling (b) on the E1 residual (2026-12-02): the harness's own `vlite-server` build (`s8-build.ps1`, run by `-Mode Tool`) fails closed on cargo configuration and environment that the pinned command doesn't set. A second coordinator ruling (2026-12-02) extends it to the C toolchain. This section describes the code in the two commits that add them (`3e41592e` and the C toolchain commit).
 - **Config discovery.** `Get-VLiteS8CargoConfigPaths` lists cargo's own set, in cargo's order:
   - `.cargo\config` and `.cargo\config.toml` in the build's working directory (the candidate worktree) and in every ancestor up to the root;
   - then `config` and `config.toml` in the effective `CARGO_HOME`.
@@ -578,17 +486,72 @@
 | `trustGateway` | `documents.gateway-config` and `documents.backend-trust`; gateway-keygen | The two documents hold the gateway's and the writers' trust settings. The signing key and public bundle are generated in-run (D3 ruling 2), so no input file can hold them. |
 
 - **Effect.** s8-inputs is now version 5, and a version-4 manifest refuses as an unknown version. A manifest that still has one of the three refuses with its reason, `configurations.<name> is retired (D3 ruling 4)`, as `configurations.reader` does under decision 26.
-- **Kept.** `lifecycleFault` and `capacity` stay hash-only, because no document covers them. The writer-image capacity file of decision 24(d) is to replace `capacity`; its generator is part of the driver design. `budget` and `localImageHelp` are read and checked.
+- **Kept.** `lifecycleFault` and `capacity` stay hash-only, because no document covers them. The writer-image capacity file of decision 24(d) is to replace `capacity`; section 8 designs its generator. `budget` and `localImageHelp` are read and checked.
 - **Evidence** (pwsh 7.6 and Windows PowerShell 5.1, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set):
   - green: `qualify-disposable-writer.test.ps1`, 2148 checks on both shells;
   - red first: the new test against E4 `83a1dcf6`, made soft so every failure counts, fails 284 of 2046 checks, with 9 blocks throwing, on both shells. Every fixture is version 5, which E4 refuses, before any retired-record case runs;
   - mutants: 11 against the harness, all killed except the control (F00). One mutant leaves each record unretired, one still requires version 4, one accepts version 4 or 5, one matches the retired names in any case, one never checks the retired map, one reopens `configurations` to any name, one stops requiring `capacity`, and one still requires `writer`;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 
+## 8. The writer-image capacity file (decision 24(d), design only)
+
+- **Why.** Once S2's slice C2 wires S6 slice C into startup, every disposable-v1 writer start requires `--writer-image-capacity-file <json>` (schema `vlite.writer-image-capacity/1`, the shape in `dd009-s6-wiring.md` section 4.3), and startup refuses any drift from it. The coordinator asked for its generator to be designed into the driver now and implemented later (2026-12-02). Nothing in this section is implemented: `configurations.capacity` stays hash-only until then.
+- **The parser it must satisfy.** S6 slice C1 parses the file in `src/server/writer_authority/image/capacity.rs` (`c9fd5b6e` and `bd1b126f` on `mahpate-ha-c1-capacity`, not on HA at `700a5a96`). The generator must produce exactly what that parser admits:
+  - strict JSON, with no unknown or missing field, at most 16 KiB;
+  - `schema` `vlite.writer-image-capacity/1` and `writer_profile` `disposable-v1`;
+  - a `measurement_profile_id` of 1-128 characters from `A-Za-z0-9._-`;
+  - `measurement_sha256` and `platform.binary_sha256` of 64 lowercase hex;
+  - every number a u64, `budget_bytes` and `restore_envelope.additional_peak_inodes` above zero, and `max_restored_bytes` at least `max_database_bytes`.
+  - The file's own SHA-256 becomes the S6 capacity-profile digest.
+  - If C2 changes any of this, the generator follows C2's code, not this list.
+- **What startup compares** (`check_platform`). Any difference refuses with "capacity platform drift":
+  - `platform.os` with Rust's `std::env::consts::OS`, so `linux`;
+  - `platform.architecture` with `std::env::consts::ARCH`, so `x86_64` for `linux/amd64`, not `amd64`;
+  - `platform.filesystem` with the image root's statfs name, in the product's spelling: `ext4`, `xfs`, `tmpfs`, `overlay` or `btrfs`, and otherwise `0x` and the magic number in hex;
+  - `platform.binary_sha256` with the SHA-256 of its own executable.
+
+| Field | Source | When |
+|---|---|---|
+| `schema`, `writer_profile` | Constants | |
+| `platform.binary_sha256` | An ACR run on the run ACR against the phase-1 digest, which hashes `/usr/local/bin/vlite-server` inside the image | Phase 1, after the build; recorded in the image receipt |
+| `platform.os`, `platform.architecture` | The receipt's platform, `linux/amd64`, mapped by a fixed table to `linux` and `x86_64`. Any other platform refuses | Phase 1 |
+| `platform.filesystem` | The approved measurement manifest's measured value for the writers' `/data` volume, an `EmptyDir` in the reused environment | Input |
+| `measurement_profile_id`, `measurement_sha256` | The approved measurement manifest's ID and its own SHA-256 | Input |
+| `budget_bytes`, `overhead_bytes`, `free_reserve_bytes`, `restore_envelope` | Copied from the approved measurement manifest, never computed or defaulted | Input |
+
+- **The binary hash**, a new phase-1 step after `az acr repository show`:
+  1. `az acr run --registry vhas8Racr --subscription <S8 subscription> --platform linux/amd64 --timeout 600 --no-logs --output json --file <task> /dev/null`.
+     - `<task>` is a one-step ACR task that the harness writes in a private temporary directory: a `cmd` step on `vhas8Racr.azurecr.io/vlite-s8@<digest>`, with `entryPoint: sh`.
+     - Its one argument prints one marker line: `VLITE_S8_BINARY_SHA256=` followed by the `sha256sum` of `/usr/local/bin/vlite-server`. The script assembles the marker at run time, so the literal marker never appears in the task text.
+  2. `az acr task logs --registry vhas8Racr --run-id <run ID> --subscription <S8 subscription>`.
+  - The `api` target is based on `debian:bookworm-slim`, so `sh` and `sha256sum` are present. The step runs the production image unchanged (20(b)) and creates no resource.
+  - The run must have succeeded, and its log must hold exactly one marker line with 64 lowercase hex characters. Anything else refuses.
+  - The image receipt (then version 3) records the run ID, the hash and the task file's SHA-256. `-Mode Plan` prints both commands, and `Assert-VLiteS8CommandScope` admits them for the run ACR only.
+- **The filesystem.** No phase-1 step can observe it, because ACR task agents are not ACA replicas, and no exec is approved (E4 ruling 5).
+  - So it comes from the measurement manifest, which measured the same kind of volume.
+  - The writers' own startup check is the live verification: a writer that serves has passed it. A drift refuses the start, and the run records that as INCOMPLETE and never edits the file.
+  - An option for the coordinator: a read-only product probe (a CR to S6 slice C) that prints the four values `check_platform` observes, run as a driver execution after slice E. It would observe the filesystem directly, without exec.
+- **The measurement manifest.** A new input record that replaces `configurations.capacity`.
+  - It holds `measurement_profile_id`, the measured platform (`os`, `architecture`, `filesystem` and the `binary_sha256` it measured), and the budget, overhead, free reserve and restore envelope. It is pinned by hash and listed in `approvals`.
+  - No fixture or test value is admitted (24(d): no defaults and no fixture profiles). For example, C1's test profile `measured-profile` refuses.
+  - The generator refuses a manifest whose measured binary, OS or architecture differs from phase 1's, so a new candidate needs a new measurement. That is my recommendation; the coordinator rules on it (open question 1).
+  - Who produces the manifest, by which measurement and on which apps, is outside this harness and not yet designed or assigned (open question 2).
+- **Where it runs.** Offline, in `New-VLiteS8Plan`, from the image receipt and the manifest. So ValidateInputs refuses a bad manifest before any Azure call, and `-Mode Plan` prints the file's SHA-256 and its bytes, which are not secret.
+- **How the writers get it.**
+  - It is projected like the archive policy, as the secret `templates.ps1` names for it (proposed: `writer-image-capacity-g1`, at `/run/vlite/writer-image-capacity.json`).
+  - Body admission requires `--writer-image-capacity-file` with that path in w0's and w1's arguments, and refuses it for rd, gw and drv.
+  - The writers' secret allowlist gains the name only when `templates.ps1`'s generation-1 set does (D3 ruling 1).
+- **Evidence.** The file's SHA-256 and bytes, the manifest's SHA-256 and approval, the ACR run's ID and marker line, and each writer start's outcome: serving, or the drift refusal.
+- **Tests when it is implemented**, red first, then mutants:
+  - the generated bytes equal a golden file, and each of C1's rules refuses offline;
+  - zero, two, malformed, upper-case or short marker lines refuse, and so does a failed run;
+  - the platform table maps only `linux/amd64`;
+  - a manifest refuses when it is unapproved, carries a fixture value, has another binary or platform, or has a missing or extra field;
+  - a writer body without the flag, with another path or without the secret refuses, and so does an rd, gw or drv body with it;
+  - a drift guard checks that the field list and rules equal C2's parser, the way E4b guards the product's source order.
+
 ## Not done
 
-- No Azure call (not even a read), no CI dispatch, and no code or PRD change.
-- No live inventory was taken. These remain unverified until the step-1 read-only baseline runs:
-  - the exact names of five of the seven originals;
-  - the baseline `ME_` group;
-  - current quota, permissions and prices.
+- No slice made an Azure call (not even a read), dispatched CI or changed a PRD.
+- No live inventory was taken. The originals and the `ME_` group are decision 20(e)'s, from the coordinator's read-only baseline at 2026-12-02T09:14:46Z, and phase 1 reads them again before its first create. Current quota, permissions and prices are unverified.
+- The scenario driver, the reader app and the capacity-file generator are not implemented (sections 2 and 8).
