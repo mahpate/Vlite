@@ -1725,6 +1725,17 @@ impl Runtime {
       - with `server ha-fault-barriers`: 152 passed, 0 failed, 1 ignored. These include the three `flow::gate` tests (`an_attempt_occupied_at_the_continue_gate_is_refused_and_kept`, `a_download_write_injection_armed_at_the_continue_gate_is_consumed` and `a_replay_write_injection_armed_at_the_continue_gate_is_consumed`), S2's C1 tests (`only_a_typed_local_full_write_is_space_insufficient`, `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient`, `storage_full_on_a_download_or_replay_write_quarantines_at_intent` and `the_replay_barrier_is_reached_once_per_archived_checkpoint`), B2's 17 tests and (f)'s golden;
       - with `server`: 150 passed, 0 failed, 1 ignored, again with B2's 17 tests and the golden.
 
+## S7 rows: A01, A02 and B04-B09 (coordinator row split, 2026-12-02)
+
+- **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)". It is STATIC: no row code exists yet, because every row needs the E=1 to E=2 bootstrap (S2's `authority prepare-transfer` adapter, then S7a's helper). It gives each row's steps, exact oracles and watched effects, 37 mutants with the step each must fail, 14 requests to S7a, and three points for a ruling.
+- **B04 needs a re-freeze.** The scenario table expects B04's A to bind after the transfer and fail its first archive. A disposable start installs its archive policy, which checks ownership, inside `configure_then_bind`, before the listener binds. So a transfer during the pre-bind park refuses the start: 503 `writer_authority_unavailable`, with no listener. The design pins that, and adds a post-bind test at `@2`, where the table's outcome does occur.
+- **Base:** S7a `0865fd44`, merged as `5a4bf2a2`, cleanly. Windows validation of the merge:
+  - `cargo fmt --check` passes, and so does clippy 1.100 with `-D warnings`. Both `cargo check` builds finish with no warning.
+  - Full lib: 3365 passed, 0 failed, 10 ignored with `server`; 3403 passed, 0 failed, 10 ignored with `server ha-fault-barriers`. B2 17 of 17, and (f)'s golden passes.
+  - `graph_surface_parity`: 7 passed, 0 failed. `api_reference.py`: 952 items. `admin_route_coverage.py`: 69 method/actions across 58 paths. `graph_build_boundary.py`, `ci_workflows.py` and `node tests/admin_tools.test.cjs` pass.
+  - The section added to `dd009-s7-harness.md` keeps its row IDs: `s8-scenarios.test.ps1` passes its 565 checks on pwsh and on Windows PowerShell 5.1.
+  - Not run here: S7a's target, which is Unix-only. The merged `tests/` tree is exactly S7a's: S3 has changed no file under `tests/` since HA `700a5a96`, the merge base.
+
 
 ## Change requests
 
