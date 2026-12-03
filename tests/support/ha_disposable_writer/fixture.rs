@@ -1336,11 +1336,21 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a non-string panic".into())
 }
 
-/// Runs `body` in a fresh fixture: success finishes it, an error or a panic
-/// fails it (retaining evidence) and fails the test. What it prints is
-/// redacted.
+/// Runs `body` in a fresh fixture with the default options
+/// ([`run_case_with`]).
 pub fn run_case(case: &str, body: impl FnOnce(&mut Fixture) -> HarnessResult<()>) {
-    let mut fixture = Fixture::with_options(case, FixtureOptions::default())
+    run_case_with(case, FixtureOptions::default(), body);
+}
+
+/// Runs `body` in a fresh fixture made with `options`: success finishes it,
+/// an error or a panic fails it (retaining evidence) and fails the test.
+/// What it prints is redacted.
+pub fn run_case_with(
+    case: &str,
+    options: FixtureOptions,
+    body: impl FnOnce(&mut Fixture) -> HarnessResult<()>,
+) {
+    let mut fixture = Fixture::with_options(case, options)
         .unwrap_or_else(|error| panic!("S7 case {case}: the fixture refused: {error}"));
     match panic::catch_unwind(AssertUnwindSafe(|| body(&mut fixture))) {
         Ok(Ok(())) => {

@@ -40,7 +40,7 @@ use ha_disposable_writer::control::{
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
 use ha_disposable_writer::fixture::{
-    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case,
+    self, ArtifactDir, Fixture, FixtureOptions, Roster, WriterProfile, run_case, run_case_with,
 };
 use ha_disposable_writer::frames::{
     self, Announcements, AttemptExpectation, Frame, FrameReader, JournalEvent, Ring, StdoutEvent,
@@ -74,7 +74,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 72] = [
+const EXPECTED_TESTS: [&str; 73] = [
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -86,6 +86,7 @@ const EXPECTED_TESTS: [&str; 72] = [
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
     "capacity_documents_hold_the_servers_rules_and_the_31b_bounds",
+    "capacity_file_is_generated_from_the_probe_of_the_exact_binary",
     "capacity_probe_measurements_parse_strictly",
     "capacity_probe_must_agree_with_the_harness_own_observations",
     "cleanup_never_lists_or_deletes_unrelated_containers",
@@ -2918,6 +2919,77 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// The capacity file from the real probe (C2a) of the exact binary the writers launch. The
+    /// probe measures the absent root's parent and creates nothing. The file is owner-only,
+    /// beside the authority's files, exactly its document, and its platform is the harness's own
+    /// observation. A label whose file exists is refused before the probe runs. A budget below
+    /// decision 31(b)'s bound, and a file inside the image root, are refused and write nothing.
+    /// Once the root exists, the probe measures the root itself.
+    fn capacity_file_is_generated_from_the_probe_of_the_exact_binary() {
+        // Every probe hashes the whole debug binary, which an unoptimized SHA-256 takes seconds
+        // to do, so this case gets four times the default budget.
+        let budget = FixtureOptions { budget: Duration::from_secs(240), ..FixtureOptions::default() };
+        run_case_with("capacity-file", budget, |fixture| {
+            let files = fixture.authority_files("cap")?;
+            let parent = files.image_root.parent().unwrap().to_path_buf();
+            assert!(!files.image_root.exists(), "the writer creates its image root itself");
+            let before = image_root::tree(&parent)?;
+            let options = capacity::CapacityOptions::default();
+            let file = fixture.capacity_file("cap", &files, &options)?;
+            // The probe measured the root's parent and wrote nothing.
+            assert!(!files.image_root.exists(), "the probe never creates the root");
+            assert_eq!(image_root::tree(&parent)?, before);
+            assert_eq!(file.measurement.volume.measured, capacity::Measured::Parent);
+            // The file is owner-only, beside the authority's files, outside the image root, and
+            // exactly its document, with its digest.
+            assert_eq!(file.path, files.dir.join("capacity-cap.json"));
+            assert!(!file.path.starts_with(&files.image_root));
+            assert_eq!(std::fs::symlink_metadata(&file.path).unwrap().permissions().mode() & 0o777, 0o600);
+            let bytes = std::fs::read(&file.path).unwrap();
+            assert_eq!(sha256_of(&bytes), file.sha256);
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), file.document);
+            assert_eq!(file.document, capacity::document(&file.measurement, &options)?);
+            // Its platform is the running binary's, by the test's own observation: coreutils
+            // hashes the binary, independently of the harness and of the probe.
+            let hashed = std::process::Command::new("/usr/bin/sha256sum").arg(WriterSpec::program()).output().unwrap();
+            assert!(hashed.status.success(), "{hashed:?}");
+            let binary = String::from_utf8(hashed.stdout).unwrap().split_whitespace().next().unwrap().to_owned();
+            assert_eq!(file.document["platform"], json!({
+                "os": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "filesystem": capacity::filesystem_name(&parent)?,
+                "binary_sha256": binary,
+            }));
+            // A file is created new: the same label again is refused before the probe runs.
+            let again = fixture.capacity_file("cap", &files, &options).unwrap_err();
+            assert_eq!(again.kind(), Kind::Fixture, "{again}");
+            assert!(again.message().contains("capacity-cap.json already exists"), "{again}");
+            assert_eq!(std::fs::read(&file.path).unwrap(), bytes);
+            // A budget below decision 31(b)'s bound fails loudly and writes nothing.
+            let least = capacity::least_budget(&options).unwrap();
+            let short = capacity::CapacityOptions { budget_bytes: least - 1, ..options };
+            let refused = fixture.capacity_file("short", &files, &short).unwrap_err();
+            assert!(refused.message().contains("decision 31(b)'s bound"), "{refused}");
+            assert!(!files.dir.join("capacity-short.json").exists());
+            // A capacity file inside the image root is refused before the probe runs, and is
+            // written nowhere.
+            let inside = fixture::AuthorityFiles { image_root: files.dir.clone(), ..files.clone() };
+            let refused = fixture.capacity_file("inside", &inside, &options).unwrap_err();
+            assert!(refused.message().contains("inside the image root"), "{refused}");
+            assert!(!fixture.root().join("logs/probe-inside.stdout.log").exists(), "no probe ran");
+            assert!(!files.dir.join("capacity-inside.json").exists());
+            // Once the root exists, the probe measures the root itself.
+            std::fs::create_dir(&files.image_root).unwrap();
+            std::fs::set_permissions(&files.image_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let rooted = fixture.capacity_file("root", &files, &options)?;
+            assert_eq!(rooted.measurement.volume.measured, capacity::Measured::Root);
+            assert_eq!(rooted.measurement.platform, file.measurement.platform);
+            Ok(())
+        });
+    }
+}
+
 // The rows' bootstrap and observations: a seed publication taken to R(E)
 // through the binary's own verbs, and the server's structured log events.
 
@@ -4626,6 +4698,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 72);
+        assert_eq!(EXPECTED_TESTS.len(), 73);
     }
 }

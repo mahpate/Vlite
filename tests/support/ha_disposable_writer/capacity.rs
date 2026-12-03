@@ -405,8 +405,9 @@ impl Fixture {
     /// launches, checks the probe against the harness's own observations,
     /// and writes the capacity file for `options` as
     /// `authority-<label>/capacity-<label>.json`: owner-only, created new,
-    /// outside the image root. A label whose file exists is refused before
-    /// the probe runs. The probe must leave an absent root absent.
+    /// outside the image root. A file that would be inside the image root,
+    /// or whose label's file exists, is refused before the probe runs. The
+    /// probe must leave an absent root absent.
     pub fn capacity_file(
         &mut self,
         label: &str,
@@ -424,10 +425,13 @@ impl Fixture {
             ));
         }
         let path = files.dir.join(format!("capacity-{label}.json"));
+        let root = &files.image_root;
+        if path.starts_with(root) {
+            return Err(refused("the capacity file would be inside the image root"));
+        }
         if present(&path)? {
             return Err(refused(&format!("{} already exists", path.display())));
         }
-        let root = &files.image_root;
         let root_existed = present(root)?;
         let args: Vec<OsString> = vec![
             "writer-image-probe".into(),
@@ -456,9 +460,6 @@ impl Fixture {
         check_probe(&measurement, expected, &observed)?;
         let document = document(&measurement, options)?;
         let bytes = encode(&document)?;
-        if path.starts_with(root) {
-            return Err(refused("the capacity file would be inside the image root"));
-        }
         write_private(&path, &bytes)?;
         Ok(CapacityFile {
             path,
