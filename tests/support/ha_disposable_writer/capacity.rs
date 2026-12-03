@@ -10,8 +10,11 @@
 //! is skipped or defaulted around a failed check. It is written private and
 //! outside the image root. It holds no secret.
 //!
-//! Until S2's slice C2d makes the flag mandatory, a writer takes the file
-//! only when a row asks for it (`WriterSpec::capacity_file`).
+//! S2's slice C2d makes the flag mandatory for every disposable-v1 start, so
+//! each one the fixture spawns takes its image root's generated file
+//! (`Fixture::generated_capacity`: once per root, then reused), unless the
+//! row gives the start its own (`WriterSpec::capacity_file`,
+//! `CapacityFile::apply`).
 
 use super::fixture::{AuthorityFiles, Fixture};
 use super::process::WriterSpec;
@@ -405,8 +408,9 @@ impl Fixture {
     /// launches, checks the probe against the harness's own observations,
     /// and writes the capacity file for `options` as
     /// `authority-<label>/capacity-<label>.json`: owner-only, created new,
-    /// outside the image root. A label whose file exists is refused before
-    /// the probe runs. The probe must leave an absent root absent.
+    /// outside the image root. A file that would be inside the image root,
+    /// or whose label's file exists, is refused before the probe runs. The
+    /// probe must leave an absent root absent.
     pub fn capacity_file(
         &mut self,
         label: &str,
@@ -423,24 +427,42 @@ impl Fixture {
                 format!("capacity label {label:?} is not 1-24 of [a-z0-9-]"),
             ));
         }
-        let path = files.dir.join(format!("capacity-{label}.json"));
-        if present(&path)? {
+        self.write_capacity(
+            &format!("probe-{label}"),
+            &files.dir.join(format!("capacity-{label}.json")),
+            &files.image_root,
+            options,
+        )
+    }
+
+    /// [`Self::capacity_file`]'s probe, checks and write: `root` probed by
+    /// the operator `probe`, and the file written at `path`.
+    pub(super) fn write_capacity(
+        &mut self,
+        probe: &str,
+        path: &Path,
+        root: &Path,
+        options: &CapacityOptions,
+    ) -> HarnessResult<CapacityFile> {
+        if path.starts_with(root) {
+            return Err(refused("the capacity file would be inside the image root"));
+        }
+        if present(path)? {
             return Err(refused(&format!("{} already exists", path.display())));
         }
-        let root = &files.image_root;
         let root_existed = present(root)?;
         let args: Vec<OsString> = vec![
             "writer-image-probe".into(),
             "--writer-image-root".into(),
-            root.clone().into(),
+            root.into(),
         ];
-        let stdout = self.operator_bytes(&format!("probe-{label}"), &args)?;
+        let stdout = self.operator_bytes(probe, &args)?;
         let measurement = Measurement::parse(&stdout)?;
         if !root_existed && present(root)? {
             return Err(refused("the probe created the image root"));
         }
         let (expected, directory) = if root_existed {
-            (Measured::Root, root.clone())
+            (Measured::Root, root.to_path_buf())
         } else {
             let parent = root
                 .parent()
@@ -456,12 +478,9 @@ impl Fixture {
         check_probe(&measurement, expected, &observed)?;
         let document = document(&measurement, options)?;
         let bytes = encode(&document)?;
-        if path.starts_with(root) {
-            return Err(refused("the capacity file would be inside the image root"));
-        }
-        write_private(&path, &bytes)?;
+        write_private(path, &bytes)?;
         Ok(CapacityFile {
-            path,
+            path: path.to_path_buf(),
             sha256: sha256_hex(&bytes),
             measurement,
             document,
