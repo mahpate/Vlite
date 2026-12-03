@@ -22,17 +22,17 @@ and no role gets a bearer or admin token (README "Private material").
 
 $script:VLiteS8SecretGeneration = 1
 # Decision 25 ruling 1: exactly templates.ps1's generation-1 set per role (sorted ordinally).
+# F2e ruling 1: the absent reader's set, and its reader.json projection, are dropped (decision 32).
 $script:VLiteS8SecretNames = @{
     w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
     w1 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
-    rd = @('archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'reader-config-g1', 'verify-g1')
     gw = @('control-target-g1', 'gateway-config-g1', 'gw-seed-g1', 'verify-g1')
     drv = @('archive-target-g1', 'control-target-g1')
 }
 # templates.ps1 projection file names, all under /run/vlite.
 $script:VLiteS8SecretFiles = @{ 'archive-policy-g1' = 'archive-policy.json'; 'archive-target-g1' = 'archive-target.json'
     'backend-trust-g1' = 'trust.json'; 'control-target-g1' = 'control-target.json'; 'gateway-config-g1' = 'gateway.json'
-    'gw-seed-g1' = 'signing-key'; 'reader-config-g1' = 'reader.json'; 'verify-g1' = 'public-keys.json' }
+    'gw-seed-g1' = 'signing-key'; 'verify-g1' = 'public-keys.json' }
 $script:VLiteS8SecretMount = '/run/vlite'
 $script:VLiteS8DocumentNames = @('archive-target', 'backend-trust', 'control-target', 'gateway-config')
 $script:VLiteS8SecretHarness = 'vlite-s8-secrets/1'

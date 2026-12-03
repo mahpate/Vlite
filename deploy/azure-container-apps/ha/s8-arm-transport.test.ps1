@@ -182,7 +182,7 @@ try {
     $arm.PutDelay = 50
     $script:Sleeps.Clear()
     $slow = New-TestTransport $arm 3
-    Refuses { & $slow @{ action = 'CreateExact'; id = $ids.apps.rd; body = $body } } 'Present state not settled before the deadline'
+    Refuses { & $slow @{ action = 'CreateExact'; id = $ids.apps.gw; body = $body } } 'Present state not settled before the deadline'
     Assert ($script:Sleeps.Count -eq 3) "Deadline polling slept $($script:Sleeps.Count) times, expected 3"
     $arm.PutDelay = 2
     $script:Sleeps.Clear()
