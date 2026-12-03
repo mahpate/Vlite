@@ -1815,7 +1815,19 @@ impl Runtime {
     pub(super) fn polls_ha_archive(&self) -> bool {
         self.site.is_some() && self.trigger().is_some()
     }
+}
 
+impl Runtime {
+    pub(super) fn poll_admission_record(&self, handle: &Handle) {
+        if !self.stopping.load(Ordering::SeqCst) {
+            handle
+                .writer_fence
+                .retry_admission_record(Instant::now(), true);
+        }
+    }
+}
+
+impl Runtime {
     /// DD-009 S7 hook item 5 (decision 22(d)), polled by the ops worker on
     /// every wake, outside its lock and the database lock.
     ///
