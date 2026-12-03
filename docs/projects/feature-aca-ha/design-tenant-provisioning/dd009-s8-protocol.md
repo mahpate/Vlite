@@ -1,4 +1,4 @@
-# DD-009 S8 live campaign protocol (imported report, amended by decision 20)
+# DD-009 S8 live campaign protocol (imported report, amended by decisions 20-27)
 
 ## Amendment: coordinator decision 20 (2026-12-02)
 
@@ -28,6 +28,43 @@ The coordinator issued decision 20 under the user's delegation, ruling on the ga
   Precise live pauses belong to S7 (decisions 20(b) and 23(f)). No barrier feature, relay or supervisor goes into a deployed image. The live rows keep only the platform faults in (b). (f)'s legacy-reader exception is superseded by Q7: after CR-S4-1, readers on `disposable-v1` tenants are strict or absent, and the reader backstop refuses a legacy-configured reader on a marked authority.
 
 How the harness implements these rulings, and what is still missing, is recorded in `dd009-s8-readiness.md`.
+
+## Amendment: coordinator decisions 21-27 and rulings A and B (2026-12-02)
+
+The coordinator issued these after decision 20, under the user's delegation. They amend the imported report and, where stated, decision 20's amendment above; where they conflict with either, they govern. The report text itself is unchanged. `dd009-s8-readiness.md` records how the harness implements them and what is still missing.
+
+- **Section 8's "Proposed command interface; NOT PRESENT or executed today" is superseded** (decision 21).
+  - Decision 21 assigned the offline-testable harness to the HA CI green session, and the live run needs a separate coordinator go.
+  - The interface exists: `deploy/azure-container-apps/ha/qualify-disposable-writer.ps1 -Mode ValidateInputs|Plan|Tool|Image|Run|Postflight -Manifest <external manifest>`, plus `-Ledger` and `-Baseline` for Postflight.
+  - ValidateInputs, Plan and Tool make no Azure call, and Postflight only reads. Image and Run refuse until the go.
+  - The proposed `CARGO_TARGET_DIR`, `TMP` and `AZURE_CONFIG_DIR` lines are not part of it. Tool builds into its own run-owned target directory, and every token request names the S8 subscription.
+- **Section 3, preconditions.**
+  - The inputs are `s8-inputs` version 5. The S1-S7 slice mappings, the frozen S2 help line and flags, and the hash-pinned records are checked before any Azure call.
+  - The writers' capacity input is `--writer-image-capacity-file` (decision 24(d), schema `vlite.writer-image-capacity/1`). Its budgets come from an approved measurement manifest, never fixture numbers, and startup refuses drift in its platform fields.
+  - A disposable-v1 writer refuses a memory-bindings file, and so does a strict reader (decision 27 and its addendum 1). S8's tenant is not a memory tenant.
+- **Section 4, the resource plan** (decisions 20(d), 25(b) and 26 Q9).
+  - 16 run resources (the ACR, five identities, one account, four containers, four apps and the driver job) and 19 built-in role assignments. The ACR is created in phase 1 and imported into phase 2 by its receipt.
+  - There is no `s8-pins` container. The reader's one write grant is Storage Blob Data Contributor on the coordination container `s8-authority`, where the product keeps reader pins. Decision 26 Q9 records that it could also write other coordination objects, which fails closed.
+  - The driver gets container-scope data roles and no ARM right.
+- **Section 4, secrets** (decision 25(a)). Secret values are per run, generated in memory at PUT time, and never persisted, logged, hashed or put on a command line; evidence holds only the names, count and generator. The one exception is `gateway-keygen`'s output, which sits briefly in a private directory and is deleted once read.
+- **Section 4, the ledger.** As the report proposes, without `Quarantined`. An `Unknown` create is never replayed, and cleanup refuses it.
+- **Section 5, S8-03** (decision 23(c), amending 20(a)).
+  - No legacy writer publishes the base. `authority seed-publish` (one-shot and non-serving) creates the marked record from the seed's lineage and publishes the E=1 head.
+  - A bootstrap transfer (`tenant-deployment transfer`, then `work`) moves it to E=2, and a disposable-v1 writer restores and claims.
+  - A true fresh install stays an offline refusal row (`writer_image_base_missing`), not live-qualified (E4 ruling 1).
+- **Section 5, the writers** (ruling A). w0 and w1 are both disposable-v1 writers on the one seeded tenant, because no legacy writer runs on a marked record. The driver keeps the writer not in use at 0 replicas (deactivate, then activate), so exactly one writer contends for each claim after a transfer.
+- **Section 5, transfers** (decision 23(f)). Until S5 slice E, a tenant's slot stays held after a transfer with a head.
+  - So the cases that need a second transfer (S8-05, S8-06 case A, the live S8-08 and S8-12) run live only after slice E. Every driver execution waits for slice E too (D3 rulings 3 and 4).
+  - S8-06 case B, the S8-08 residual and S8-10 run in S7 (decisions 22 and 29).
+- **Section 5, platform faults** (20(b), as slice E4 applies it). ARM has no replica delete, and the EmptyDir volume lives with its replica. So replica deletion and EmptyDir loss are revision restarts, and scale 0↔1 is deactivate, then activate, of the same revision. A fault targets w0, w1 or gw of this run, never the driver job.
+- **Section 5, readers** (decision 26, amending 20(f)).
+  - A reader on a disposable-v1 tenant is strict enrollment v2, or absent. No legacy reader runs.
+  - The reader app is the harness's, with a run-owned exact ID, and runs the exact `generate_dd009` output, hashed in the ledger. It waits for K1b and K2b, and for a product entry point that produces that output (open; `dd009-s8-readiness.md` section 2).
+  - `set_readers` is driven live only to its first gate, `archive_target_unbound` (ruling B), and claims no live K2 actuator qualification. `create_primitive_unproven` and OD-006 stay NOT PASSED.
+- **Section 5, S8-02** (E4 ruling 5). The in-container obligations (the markers and the open descriptors) are INCOMPLETE, because no exec, relay or supervisor is approved.
+- **Section 5, S8-14** (decision 24(h), E4 ruling 6). The live part is w0's refused collection and an unchanged archive. The classification stays with S6's tests.
+- **Section 6, witnesses** (decision 25(c)). `writer_image_receipt` and `writer_image_quarantined` carry exactly `AttemptRecord` minus its target, plus the fields 25(c) lists, and unknown fields are refused. `authority show` prints `writer_profile` (25(d)).
+- **What S8 still cannot claim.** Every gate stays NOT PASSED, and section 9 is unchanged. The scenario table (`dd009-s8-readiness.md` section 6) says how each matrix case is qualified live, refused, covered offline or left INCOMPLETE.
 
 ## Imported report
 
