@@ -3137,3 +3137,128 @@ mod prepare_transfer {
         assert!(log[at + 1..].iter().all(|line| line == get), "{log:?}");
     }
 }
+mod writer_image_probe {
+    use serde_json::Value;
+    use std::{
+        ffi::OsString,
+        path::Path,
+        process::{Command, Output},
+    };
+
+    const USAGE: &str = "usage: vlite-server writer-image-probe --writer-image-root <dir>";
+
+    fn run(args: &[OsString], root: &Path, garbage: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        command
+            .arg("writer-image-probe")
+            .args(args)
+            .current_dir(root);
+        if garbage {
+            for name in [
+                "VLITE_WRITER_PROFILE",
+                "VLITE_WRITER_IMAGE_ROOT",
+                "VLITE_SERVE_MODE",
+                "VLITE_ADMIN_DIR",
+                "VLITE_AUTH_TOKEN_FILE",
+                "VLITE_PROVIDERS_FILE",
+                "VLITE_HA_CONTROL",
+                "VLITE_ENCRYPTION_KEY",
+                "VLITE_AUTH_TOKEN",
+            ] {
+                command.env(name, "secret-garbage-must-not-be-echoed");
+            }
+        }
+        command.output().unwrap()
+    }
+
+    fn error(output: &Output) -> String {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        value["error"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_binary_prints_one_manifest_line_with_its_own_sha256() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(
+            &["--writer-image-root".into(), dir.path().as_os_str().into()],
+            dir.path(),
+            true,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let manifest: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text, format!("{manifest}\n"));
+        assert_eq!(manifest["schema"], "vlite.writer-image-measurement/1");
+        assert_eq!(manifest["platform"]["os"], std::env::consts::OS);
+        assert_eq!(manifest["platform"]["architecture"], std::env::consts::ARCH);
+        let bytes = std::fs::read(env!("CARGO_BIN_EXE_vlite-server")).unwrap();
+        assert_eq!(
+            manifest["platform"]["binary_sha256"],
+            format!("{:x}", Sha256::digest(bytes))
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_binary_refuses_its_arguments_and_reads_no_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            vec![],
+            vec!["--writer-image-root"],
+            vec!["--unknown", "secret-value"],
+            vec![
+                "--writer-image-root",
+                ".",
+                "--writer-image-root",
+                "secret-value",
+            ],
+            vec!["--writer-image-root", ".", "secret-value"],
+        ] {
+            let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            let clean = run(&args, dir.path(), false);
+            let dirty = run(&args, dir.path(), true);
+            let message = error(&clean);
+            assert!(message.starts_with("invalid_arguments: "), "{message}");
+            assert!(message.ends_with(USAGE), "{message}");
+            assert!(!message.contains("secret-value"), "{message}");
+            assert_eq!(clean.status.code(), dirty.status.code());
+            assert_eq!(clean.stdout, dirty.stdout);
+            assert_eq!(clean.stderr, dirty.stderr);
+        }
+        let args = ["--writer-image-root".into(), dir.path().as_os_str().into()];
+        let clean = run(&args, dir.path(), false);
+        let dirty = run(&args, dir.path(), true);
+        assert_eq!(clean.status.code(), dirty.status.code());
+        #[cfg(target_os = "linux")]
+        {
+            assert!(clean.status.success(), "{clean:?}");
+            let clean: Value = serde_json::from_slice(&clean.stdout).unwrap();
+            let dirty: Value = serde_json::from_slice(&dirty.stdout).unwrap();
+            assert_eq!(clean["platform"], dirty["platform"]);
+            assert_eq!(clean["schema"], dirty["schema"]);
+            assert_eq!(clean["volume"]["measured"], dirty["volume"]["measured"]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(error(&clean).starts_with("writer_image_measurement_unavailable: "));
+            assert_eq!(clean.stderr, dirty.stderr);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_probe_is_in_release_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(&[], dir.path(), true);
+        let message = error(&output);
+        assert!(message.starts_with("invalid_arguments: "), "{message}");
+        assert!(message.ends_with(USAGE), "{message}");
+    }
+}

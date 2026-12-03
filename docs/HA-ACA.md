@@ -302,6 +302,35 @@ vlite-server authority seed-publish --target-file C:\private\authority-target.js
   seed head the base a disposable writer restores. Never clear or replace the
   writer directly.
 
+## Measure a disposable writer's image volume (DD-009, read-only)
+
+Run `vlite-server writer-image-probe --writer-image-root <dir>` as a run-owned
+job with the writer's binary, image and volume specification. It reads no
+environment variables, authority record or capacity file. The required flag
+is accepted exactly once; there are no other flags or environment fallbacks.
+The directory is never created: an existing root must be a real directory,
+not a symlink; otherwise exactly its immediate parent must already be a real,
+non-symlink directory. The probe creates, writes, locks and renames nothing.
+
+Success prints one compact JSON line with schema
+`vlite.writer-image-measurement/1`, `platform` (OS, architecture, filesystem,
+and lowercase SHA-256 of the running executable), and `volume` (`measured`,
+`total_bytes`, `available_bytes`, `total_inodes`, `available_inodes`).
+`measured` is `root` or `parent`. Linux uses the measured directory's
+`fstatvfs`: byte counts use `f_frsize`, and availability uses unprivileged
+`f_bavail` and `f_favail`, not privileged free space. Zero block size, zero
+total inodes, overflow or any unobservable value is refused, never replaced
+with zero. Other platforms refuse with `writer_image_measurement_unavailable`
+(`Linux statvfs required`).
+
+The S8 generator copies `platform` into its capacity document and must refuse
+a binary, OS or architecture mismatch with phase 1. This measurement is not a
+capacity budget, writer admission, or qualification result. Errors print
+`{"error":"<code>: <message>"}` on stderr and exit 1: `invalid_arguments`
+(400 if mapped), `writer_image_root_unverified` (409), or
+`writer_image_measurement_unavailable` (503). Success exits 0.
+A database named `writer-image-probe` needs a `./` path prefix.
+
 ## Planned or unplanned writer failover
 
 **When:** preparing a manual handoff after maintenance or writer loss in an
@@ -1339,12 +1368,17 @@ Together with `authority_prefix` it names exactly one authority.
    journal. A headless transfer of a never-routed tenant then ends in the
    same `work`: it is sealed `succeeded`, this operation's custody of the
    guard ends and the reservation is released, so the tenant may be reserved
-   again. Each attempt appends a `tenant_deployment_attempt` audit event.
+   again. Any other transfer stays reserved until its suffix (steps 7-10)
+   seals it `succeeded` with its successor's route receipt; the suffix does
+   not run in production yet (DD-009 slice E, ruling D9). Once it did, a
+   `work` by any attempt finishes the transfer with no claim and no T: it
+   releases this operation's guard, then the reservation. Each attempt
+   appends a `tenant_deployment_attempt` audit event.
    Outcomes:
 
    | Outcome | Exit | Meaning | What to do |
    |---------|------|---------|------------|
-   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, writes are enabled and the operation journal records T. `transfer.ended: true` means the transfer ended (headless, never-routed tenant); otherwise it stays reserved. | The successor writer may claim the new epoch. A transfer that stays reserved waits for the steps after T; do not cancel it (refused). |
+   | `transferred` | 0 | T landed: the authority is at `transfer.epoch` with `transfer.receipt_digest`, writes are enabled and the operation journal records T. `transfer.ended: true` means the transfer ended (headless, never-routed tenant, or sealed by its suffix); otherwise it stays reserved. | The successor writer may claim the new epoch. A transfer that stays reserved waits for the steps after T; do not cancel it (refused). |
    | `transferred` | 1 | T landed, but this attempt failed after it (enabling writes, recording T in the operation journal, or ending the transfer), or a later attempt was refused (`actuator_fence_unproven`, or `operation_terminal` once the transfer ended). T never runs twice. | Do not cancel. If the message says T "is recorded, but the transfer did not end", run `work` again: it finishes the end with no claim and no T. Otherwise read `status` and escalate. |
    | `blocked` | 1 | T was not dispatched and none can follow: this attempt claimed the transfer and its own check refused, or the operation is sealed cancelled. | Resolve the code. If the transfer is still reserved, cancel it and submit a new one from a fresh report. |
    | `unknown` | 1 | T was dispatched and its outcome is not settled, the transfer's records could not be read, or another attempt claimed the transfer (`actuator_fence_unproven`) and may still send T. T may have landed, or may yet land. | Do not rerun. Read `status`. If the claiming attempt ended before T was dispatched, cancel the transfer (the cancel refuses once T was dispatched) and submit a new one from a fresh report; otherwise escalate. |
@@ -1382,19 +1416,65 @@ Together with `authority_prefix` it names exactly one authority.
 | `lifecycle_cancellation_requested` | 409 | Cancellation was requested, so the transfer takes no new step and binds no target. | Finish the cancel. |
 | `lifecycle_guard_held` | 409 | Another operation holds the target's lifecycle guard, so the transfer cannot bind it. | Wait for that operation to end. |
 | `lifecycle_transfer_write_enabled` | 409 | Writes are already enabled on the target, so no transfer is admitted: T never runs twice. | Read `status`. |
-| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change or seal applies, and no step up to T runs again. The suffix is not available yet (DD-009 slice E), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
+| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change, seal (or replay of the suffix's terminal record) or cancellation applies, and no step up to T runs again. The suffix does not run in production yet (DD-009 slice E, ruling D9), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
+| `suffix_completion_mismatch` | 409 | The transfer suffix's completion is not the one its log committed last under its current owner, or it does not name the route receipt the reservation holds, so the transfer was not sealed. Nothing was written. | Read `status`. The suffix resolves its completion again on its next run; never edit the operation journal; escalate if this repeats. |
+| `operation_cancelled` | 409 | A cancellation was requested after T (it raced the suffix's claim), so the transfer is neither sealed nor cancelled and its reservation stays held: nothing goes back past T (DD-009 ruling D5). Nothing was written. | Read `status`. Do not edit the control state or rerun the cancel; escalate: recovering it forward needs a separate decision. |
 
 Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
+`src/server/tenant_provisioning/suffix_seal.rs`,
 `src/server/failover_lifecycle.rs` and
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
 
+#### ACA old-volume closure limitation (Decision 33)
+
+**Gate `aca-old-volume-closure`: NOT PASSED.** Decision 33 limits this
+DD-009 delivery on Container Apps to **at most one completed failover per
+tenant**. A landed transfer publishes the successor route and the successor
+serves, but that handoff is not suffix completion. While any old registered
+volume is inaccessible, its round stays retained `Unknown` and the suffix
+stays `Pending`, with custody held (guard, slot and reservation). Completion
+requires at least one volume round; an empty roster cannot bypass it.
+This is the post-T delivery boundary, not a qualification of the T-only
+commands above.
+
+For a seeded tenant, the bootstrap transfer lands and the successor serves,
+but the bootstrap suffix stays `Pending`: **no further transfer after
+bootstrap** is available in this delivery. The operator sees:
+
+- The next `tenant-deployment transfer` refused with 409 `lifecycle_reserved`:
+  `another operation or migration holds the tenant`. The transfer reserves
+  through `src/server/tenant_provisioning/transfer.rs:293-298`; the held-slot
+  refusal is in `src/server/control_state.rs:1326-1335` (409 status at
+  lines 239-240).
+- A restart of the claimed epoch refused with
+  `writer_authority_claimed: explicit failover is required before another writer starts`
+  (`src/server/writer_authority/disposable.rs:125-129`). Restarting does not
+  release the held slot or make another transfer possible.
+
+No current exec-free source can close an old EmptyDir the successor cannot
+read. ARM revision/replica GET/LIST, Activity Log or system-log messages,
+replica absence, desired readers zero, a higher epoch and elapsed lease or
+termination bounds never prove closure or `PlatformDisposed`. Keep the
+custody and unknown work; do not clear records or delete retained data to
+unblock the tenant. A silence timer may only trigger an irreversible local
+stop, never custody release or a refund of unknown work.
+
+**CR-HA-R3 is deferred, not implemented in this delivery:**
+`SelfClosedRetained/v1` would provide graceful-only, retained-only
+cooperative closure by a live, fenced old writer. It would allow planned
+transfers to complete, not crash completion. `PlatformDisposed` remains
+unavailable without a supported exact-lifetime platform source. See
+Decision 33 in the
+[tenant-provisioning PRD](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md)
+for the evidence and required closure conditions; no safety gate is relaxed.
+
 ### Publish a seed to a managed target (DD-009 decision 23(c))
 
-**Not a command yet.** The logic of `vlite-server authority seed-publish` is in
-`src/server/tenant_provisioning/seed/bootstrap.rs`; the command-line wrapper
-comes with the writer's authority verbs (S2). It bootstraps a seeded
-install's managed authority, once:
+`vlite-server authority seed-publish` (its usage is in
+[Publish a disposable writer's seed](#publish-a-disposable-writers-seed-dd-009-offline))
+runs the logic in `src/server/tenant_provisioning/seed/bootstrap.rs`. It
+bootstraps a seeded install's managed authority, once:
 
 1. It runs the offline seed in a staging directory, or verifies an existing
    one.
@@ -1409,15 +1489,17 @@ install's managed authority, once:
 It takes no writer ID and no lineage: both are outputs. It never binds a
 listener or serves, and it writes no control state, guard, route or
 operation journal. A rerun after the head was published rebuilds a missing
-receipt without claiming. The seed then reaches its first writer through an
-ordinary transfer (above), which moves the authority to the next epoch with
-the seed as its base.
+receipt without claiming, only for the seed's own unextended head. A receipt
+records that publication; it is not permission to publish or serve, and a
+later transfer makes it historical. The seed then reaches its first writer
+through an ordinary transfer (above), which moves the authority to the next
+epoch with the seed as its base.
 
 | Code | HTTP | Meaning | What to do |
 |------|------|---------|------------|
-| `seed_publish_claimed` | 409 | A writer holds the seed authority and no seed head was committed: a seed-publish stopped after its claim. | Keep the artifacts. Clear the claim with a transfer (above): it is headless, so it ends at T. Then run seed-publish again; it publishes at the next epoch. Never clear or replace the writer directly. |
-| `seed_publish_base_present` | 409 | The authority has a recovery base, or a head while it is not serving, so it is not an empty bootstrap target. | Keep it. Move it with the transfer verbs or restore it; seed-publish never replaces a base. |
-| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the receipt does not describe this seed publication. | Keep every artifact and investigate. Do not claim, replace the receipt or pick another listed set. |
+| `seed_publish_claimed` | 409 | A writer holds the seed authority with no recovery base and no seed head: a seed-publish stopped after its claim. | Keep the artifacts. Clear the claim with a transfer (above): it is headless, so it ends at T. Then run seed-publish again; it publishes at the next epoch. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | 409 | The authority has a recovery base (whether or not a successor writer claimed it), or a head while it is not serving, so it is not an empty bootstrap target. | Keep it. Move it with the transfer verbs or restore it; seed-publish never replaces a base. A successor that claimed a base is not a stopped seed publication: do not transfer it to clear a claim. |
+| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the receipt does not describe this seed publication: another database than the seed's, a head past the seed's baseline, or a Published record or manifest that is malformed or beyond its size bound. | Keep every artifact and investigate. Do not claim, replace the receipt or pick another listed set. |
 | `authority_identity_mismatch` | 409 | The authority's installation, scope, lineage or marker differs from the seed and target given. | Check the target and staging inputs. Never reset the authority to make them match. |
 | `lifecycle_write_disabled` | 409 | An operation holds the target's lifecycle guard (a transfer before its handoff). Nothing was claimed. | Wait for that operation, then run seed-publish again. |
 | `seed_artifact_unverified` | 409 | A seed artifact in the staging directory is missing, partial or does not match its receipt. | Keep it, and seed again under a fresh staging directory or seed ID, which gives a new lineage; a partial seed is never overwritten. |
@@ -1612,9 +1694,9 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_memory_bindings_unsupported` | 409 | A `--writer-profile disposable-v1` start configures a memory-bindings file (`--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`). DD-009 v1 tenants are not memory tenants. The refusal comes before the image root is created or the authority is read; nothing is created or claimed. | Remove the flag and the variable from the disposable writer's configuration, then start it again. Keep memory bindings on legacy writers. Do not switch the target's writer profile to work around the refusal. |
 | `writer_archive_state_not_fresh` | 409 | A `--writer-profile disposable-v1` start found its attempt's private `backup-state` directory not empty: retained backup state such as a staging download, `state.json` or an installation ID. A disposable writer's archive runtime never clears or reuses retained state, so the start stops after its claim and before any listener binds, and the files are kept. A fresh attempt directory cannot normally hold anything. | Preserve the attempt directory under the writer image root and investigate what wrote into it; do not delete the files to retry. The attempt is claimed, so the next start refuses `writer_authority_claimed` until the guarded failover procedure moves the authority. |
 | `writer_image_attempt_exists` | 409 | A `--writer-profile disposable-v1` start found its new attempt's intent or directory already present under the writer image root when it allocated it. Attempt nonces are 128-bit random, so something else created that path. The start stops before any restore or claim; the existing files are kept and never used. | Preserve the writer image root and investigate what created the path; do not delete or reuse it. Nothing was claimed, so a new start draws a new nonce. |
-| `seed_publish_claimed` | 409 | `authority seed-publish` found a writer holding the seed authority with no committed seed head. | Preserve the staging artifacts. Use the managed headless transfer to clear the claim at T, then rerun `authority seed-publish` at E+1. Never clear or replace the writer directly. |
-| `seed_publish_base_present` | 409 | `authority seed-publish` found an authority with a recovery base or a head, or one that is not an empty bootstrap target. | Preserve it. Use the ordinary restore or transfer path, not seed publication. |
-| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the staged publication receipt does not describe this seed's publication. | Preserve all artifacts and investigate the identity or receipt mismatch. Do not claim, replace the receipt or choose a newer listed set. |
+| `seed_publish_claimed` | 409 | `authority seed-publish` found a writer holding the seed authority with no recovery base and no committed seed head. | Preserve the staging artifacts. Use the managed headless transfer to clear the claim at T, then rerun `authority seed-publish` at E+1. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | 409 | `authority seed-publish` found an authority with a recovery base (whether or not a successor writer claimed it) or a head, or one that is not an empty bootstrap target. | Preserve it. Use the ordinary restore or transfer path, not seed publication. A successor that claimed a base is not a stopped seed publication: do not transfer it to clear a claim. |
+| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the staged publication receipt does not describe this seed's publication: another database than the seed's, a head past the seed's baseline, or a Published record or manifest that is malformed or beyond its size bound. | Preserve all artifacts and investigate the identity or receipt mismatch. Do not claim, replace the receipt or choose a newer listed set. |
 | `authority_identity_mismatch` | 409 | The authority's installation ID, scope ID, lineage or writer profile differs from what `authority seed-publish` was given or seeded. | Verify the target and the staging inputs. Never reset the authority to make them match. |
 | `reader_apply_invalid` | 409 | Strict enrollment identity/head fields are invalid, or the archive-target file is unreadable, oversized, invalid, digest-mismatched or bound to another authority prefix. | Correct the strict enrollment and exact target bytes against the trusted configuration before restarting. Do not disable strict enrollment to bypass validation. |
 | `reader_memory_bindings_unsupported` | 409 | A reader with a strict `vlite.reader-enrollment/2` target configures a memory-bindings file through `--memory-bindings-file` or `VLITE_MEMORY_BINDINGS_FILE`. Configuration validation refuses before binding a listener, reading authority, or changing reader pins or slots. | Remove both the flag and variable before restarting the strict reader. Legacy readers and writers are unchanged; do not remove strict enrollment to bypass the refusal. |

@@ -384,11 +384,13 @@ pub(super) struct Journal {
     /// state (`suffix_journal::SuffixState`). The suffix's own claim sets it
     /// and nothing clears it: from then on the operation is owned in
     /// suffix-only mode, so the generic claim, every generic journal
-    /// mutation (fenced or by attempt), [`Operations::holds`] and the
-    /// generic seal refuse it (`operation_suffix_only`), and only the
-    /// suffix's own methods change it. Absent on every other journal, whose
-    /// bytes it leaves unchanged. A binary that predates it refuses a
-    /// journal that has it (an unknown field), which fails closed.
+    /// mutation (fenced or by attempt), [`Operations::holds`], the generic
+    /// seal (with its terminal replay) and a generic cancellation refuse it
+    /// (`operation_suffix_only`; a cancellation that raced the claim is
+    /// ruling D5's residual, see `request_cancel`), and only the suffix's
+    /// own methods change it. Absent on every other journal, whose bytes
+    /// it leaves unchanged. A binary that predates it refuses a journal
+    /// that has it (an unknown field), which fails closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) suffix: Option<suffix_journal::SuffixState>,
 }
@@ -1483,6 +1485,17 @@ impl Operations {
 
     /// Seals the terminal record once from the published lifecycle slot.
     fn seal(&self, intent: &Intent, snapshot: &Snapshot, now: u64) -> Result<Sealed, ApiError> {
+        // DD-009 slice E (E0 review A2): a transfer its suffix owns is
+        // sealed, and its terminal replayed, by the suffix alone
+        // (`suffix_seal`), so its release runs D8's guard step. The generic
+        // seal refuses it first: before replaying a stored terminal and
+        // before deriving an outcome, whatever the slot, the route or the
+        // suffix's own state (closed or not). A journal that cannot be read
+        // refuses with its read error. Other kinds keep their order, and the
+        // closing compare-and-swap below checks again.
+        if intent.kind() == Kind::Transfer && self.journal(&intent.operation_id)?.suffix.is_some() {
+            return Err(suffix_only());
+        }
         let sealed = |(terminal, digest): (Terminal, String)| {
             if terminal.tenant_id != intent.tenant_id
                 || terminal.request_digest != intent.request_digest
@@ -1783,6 +1796,20 @@ pub(super) fn request_cancel(
     let (endpoint, dispatched) = match intent.kind() {
         Kind::SetReaders => {
             aca::reader_cancel_facts(&ops.journal(&intent.operation_id)?, &intent.payload)
+        }
+        // DD-009 slice E (E0 review A1): a transfer its suffix owns (T
+        // landed) refuses cancellation, and nothing is written. This read
+        // precedes the CAS, so it cannot exclude a suffix claimed between
+        // the two: that flag is ruling D5's accepted residual. Only
+        // settling and Pending follow it, the slot stays held, the flag is
+        // never cleared, and the transfer is never sealed `Cancelled`
+        // (decision 23(a)'s seal reads its phase two; E6's seal and E4's
+        // route refuse a flagged slot).
+        Kind::Transfer => {
+            if ops.journal(&intent.operation_id)?.suffix.is_some() {
+                return Err(suffix_only());
+            }
+            (None, false)
         }
         _ => (None, false),
     };
@@ -2911,6 +2938,9 @@ mod seed;
 // helpers instead of keeping a second owner store (ruling D1).
 #[path = "failover_suffix/journal.rs"]
 mod suffix_journal;
+// DD-009 slice E, E6: the seal and the release of a transfer whose suffix
+// completed.
+mod suffix_seal;
 mod transfer;
 mod worker;
 
@@ -2918,7 +2948,10 @@ pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use suffix_journal::SuffixOwned;
 pub(in crate::server) use transfer::TransferLanded;
+#[cfg(test)]
+pub(in crate::server) mod landed_fixture;
 
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
 /// over the private seed types (S2 owns its parsing and policy admission).
