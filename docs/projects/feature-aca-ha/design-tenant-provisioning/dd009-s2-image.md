@@ -982,3 +982,11 @@ Pending in the lanes: M3 (the readback equality skipped), M7 (no ETag in `show`)
 - `python tests/api_reference.py`: OK, 952 public API items, unchanged.
 - `python tests/graph_build_boundary.py`: OK, 10 tests.
 - HA moved to `43222806` during this work (batch 27: C1′ and C1″, B2 `ab4af157`, the D7 control-test deflake, E3′, S8 F1 and the S5, E1, S7a and CI child merges). It is merged at the start of C2, not into this push.
+
+## Slice C2: the split (coordinator ruling, 2026-12-02)
+
+C2 is split so the pool builds two pieces in parallel with S2's core. [dd009-s2-c2-split.md](dd009-s2-c2-split.md) freezes the pool's two slices on this branch after HA `43222806`:
+- C2a: `vlite-server writer-image-probe`, the read-only measurement probe;
+- C2b: the segmented work journal.
+
+S2 keeps C2c (the register-before-work history) and C2d (the capacity and work wiring, and the integration).
