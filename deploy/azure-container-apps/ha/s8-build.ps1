@@ -46,9 +46,10 @@ $script:VLiteS8BuildClearedNames = @('RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTC_WRAPPER
 # and NVCC, which cc 1.9.0 reads the same way.
 $script:VLiteS8BuildCcBases = @('CC', 'CXX', 'AR', 'RANLIB', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'ASMFLAGS', 'ARFLAGS',
     'RANLIBFLAGS', 'CXXSTDLIB', 'NVCC')
-# Single names: cc's CRATE_CC_NO_DEFAULTS and CROSS_COMPILE (a tool-name prefix), and the variables
-# that add options to every cl.exe (CL, _CL_), link.exe (LINK, _LINK_; rustc links through it too)
-# and clang (CCC_OVERRIDE_OPTIONS) run.
+# Single names: cc's CRATE_CC_NO_DEFAULTS and CROSS_COMPILE (the prefix cc discovers its tools by,
+# as in <prefix>gcc: tool discovery, not just options), and the variables that add options to
+# every cl.exe (CL, _CL_), link.exe (LINK, _LINK_; rustc links through it too) and clang
+# (CCC_OVERRIDE_OPTIONS) run.
 $script:VLiteS8BuildCcNames = @('CRATE_CC_NO_DEFAULTS', 'CROSS_COMPILE', 'CL', '_CL_', 'LINK', '_LINK_', 'CCC_OVERRIDE_OPTIONS')
 
 function Get-VLiteS8BuildClearedEnvironment {

@@ -38,6 +38,7 @@ use super::super::{
     writer_fence::attempt::AttemptNonce,
 };
 
+pub(in crate::server) mod capacity;
 mod root;
 #[cfg(test)]
 mod tests;

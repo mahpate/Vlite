@@ -1367,11 +1367,50 @@ Together with `authority_prefix` it names exactly one authority.
 | `lifecycle_cancellation_requested` | 409 | Cancellation was requested, so the transfer takes no new step and binds no target. | Finish the cancel. |
 | `lifecycle_guard_held` | 409 | Another operation holds the target's lifecycle guard, so the transfer cannot bind it. | Wait for that operation to end. |
 | `lifecycle_transfer_write_enabled` | 409 | Writes are already enabled on the target, so no transfer is admitted: T never runs twice. | Read `status`. |
+| `operation_suffix_only` | 409 | T landed and the transfer's suffix (steps 7-10) owns the operation, so no generic claim, journal change or seal applies, and no step up to T runs again. The suffix is not available yet (DD-009 slice E), so nothing sets this today. Nothing was written. | Read `status`. Never edit the operation journal; escalate. |
 
 Statuses and meanings come from `src/server/tenant_provisioning/transfer.rs`,
 `src/server/failover_lifecycle.rs` and
 `src/server/tenant_provisioning/binding.rs`, with the
 [S5 record](projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md).
+
+### Publish a seed to a managed target (DD-009 decision 23(c))
+
+**Not a command yet.** The logic of `vlite-server authority seed-publish` is in
+`src/server/tenant_provisioning/seed/bootstrap.rs`; the command-line wrapper
+comes with the writer's authority verbs (S2). It bootstraps a seeded
+install's managed authority, once:
+
+1. It runs the offline seed in a staging directory, or verifies an existing
+   one.
+2. If no authority record exists, it creates one from the seed's lineage with
+   the `disposable-v1` marker.
+3. It checks the target's lifecycle guard and claims the authority once.
+4. It publishes the seed as the first HA baseline (the head).
+5. It writes the create-only receipt `<seed-id>.seed-publish-receipt.json`:
+   the seed receipt's digest, the `writer_id` its claim generated, the epoch
+   and the head.
+
+It takes no writer ID and no lineage: both are outputs. It never binds a
+listener or serves, and it writes no control state, guard, route or
+operation journal. A rerun after the head was published rebuilds a missing
+receipt without claiming. The seed then reaches its first writer through an
+ordinary transfer (above), which moves the authority to the next epoch with
+the seed as its base.
+
+| Code | HTTP | Meaning | What to do |
+|------|------|---------|------------|
+| `seed_publish_claimed` | 409 | A writer holds the seed authority and no seed head was committed: a seed-publish stopped after its claim. | Keep the artifacts. Clear the claim with a transfer (above): it is headless, so it ends at T. Then run seed-publish again; it publishes at the next epoch. Never clear or replace the writer directly. |
+| `seed_publish_base_present` | 409 | The authority has a recovery base, or a head while it is not serving, so it is not an empty bootstrap target. | Keep it. Move it with the transfer verbs or restore it; seed-publish never replaces a base. |
+| `seed_publish_receipt_mismatch` | 409 | The head, its manifest or the receipt does not describe this seed publication. | Keep every artifact and investigate. Do not claim, replace the receipt or pick another listed set. |
+| `authority_identity_mismatch` | 409 | The authority's installation, scope, lineage or marker differs from the seed and target given. | Check the target and staging inputs. Never reset the authority to make them match. |
+| `lifecycle_write_disabled` | 409 | An operation holds the target's lifecycle guard (a transfer before its handoff). Nothing was claimed. | Wait for that operation, then run seed-publish again. |
+| `seed_artifact_unverified` | 409 | A seed artifact in the staging directory is missing, partial or does not match its receipt. | Keep it, and seed again under a fresh staging directory or seed ID, which gives a new lineage; a partial seed is never overwritten. |
+| `seed_configuration_unsupported` | 422 | The seed is encrypted. Nothing was written. | Publish an unencrypted seed. |
+
+Statuses and meanings come from
+`src/server/tenant_provisioning/seed/bootstrap.rs`, with the
+[seed-publish record](projects/feature-aca-ha/design-tenant-provisioning/dd009-seed-publish.md).
 
 ## Recover control-state availability or publish a refresh
 
@@ -1549,6 +1588,8 @@ blocked dispatch. Writer archive admission applies to disposable writers only.
 | `writer_archive_not_ready` | 503 | This writer attempt's first archive baseline is not confirmed; data admission stays closed. | Restore archive access and wait for this attempt's confirmed baseline. An ownership recheck alone cannot open admission. |
 | `writer_unarchived_budget_exceeded` | 503 | The configured unarchived commit or byte cap refuses new writes. | Let the archive catch up. Zero caps intentionally admit no writes; do not change or remove the attempt's fixed budget to bypass the refusal. |
 | `writer_archive_position_unknown` | 503 | The verified archive position is unknown or a cut/receipt cannot establish it; new writes stay refused. | Investigate the archive publication or receipt failure and obtain a new confirmed baseline cut after the unknown mark. Neither cached status nor an ownership recheck clears it. |
+| `writer_attempt_work_unavailable` | 503 | A disposable writer's attempt work port (S6 slice C's capacity ledger and work journal on the writer image volume) did not admit a snapshot spool or one archive step's uploads. The ledger changed under its bounded retry, a commit was ambiguous, or exclusivity or durability is unproven. It is also the answer when the runtime's port accounts for another attempt. It refuses before the spool file exists and before the step's first store write. An ambiguous reservation or registration stays charged. It cannot occur before slice C installs the port. | Let the archive retry; new writes stay limited by the unarchived budget meanwhile. If it persists, inspect the attempt's ledger and work journal under the writer image root. Never delete retained spools or ledger or journal records to clear it. |
+| `writer_image_space_insufficient` | 507 | Two meanings. **At a `--writer-profile disposable-v1` start:** the exact base's restore plan needs more free space than the image root has, or the free space cannot be measured. This refusal comes before the intent, so nothing is registered. Alternatively, the volume filled during the restore's download or replay, and the attempt is quarantined at stage `intent`. **On a running disposable writer:** the attempt's ledger has no reservable space for a snapshot spool or for an archive step's uploads, or a spool's copy filled the volume. The snapshot is not taken, a partial spool stays, and writes stay limited by the unarchived budget. A permitted restore whose strict space check fails answers it too. | Grow or free the writer image volume without deleting any attempt's retained work, then start again or let the archive retry. Never remove retained spools or downloads to make room. |
 | `cloud_backup_collection_disabled` | 409 | Collection is refused because the archive is quarantine-only: this server is a DD-009 disposable writer, the target's writer authority names a writer profile, or the target holds managed writer history (`writer-attempts/`) beside a missing or unmarked authority record. It is refused before the catalog is read, and nothing changes. | Leave the target's staging sets, pending deletions and late uploads in place; collection of a managed archive is not provided. Never delete or re-create the authority record or `writer-attempts/` objects to get past the refusal. |
 | `cloud_backup_drill_disabled` | 409 | A DD-009 disposable writer never drills a backup set: the download would land on its image volume, outside its reserved space. | Drill the set from another server. |
 | `cloud_backup_restore_disabled` | 409 | A DD-009 disposable writer never restores a backup set, for the same reason. | Restore offline from another server ([Restore an archive checkpoint offline](#restore-an-archive-checkpoint-offline)). |

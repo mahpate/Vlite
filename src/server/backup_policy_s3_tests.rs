@@ -150,7 +150,7 @@ fn disposable_policy_needs_drill_every_zero() {
     writer_policy(dir.path(), None, json!({"drill_every": 24})).unwrap();
 }
 
-const INSTALLATION_ID: &str = "0123456789abcdef";
+pub(super) const INSTALLATION_ID: &str = "0123456789abcdef";
 
 /// A file-backed runtime whose service is a serving DD-009 disposable
 /// writer with `budget`, claimed on the runtime's target and started as S2
@@ -164,7 +164,7 @@ pub(super) fn setup_disposable(budget: Budget) -> (Env, AuthorityStore) {
 /// `setup_disposable` for the startup attempt `[nonce; 16]`: tests that arm
 /// a barrier or read the process-wide log use their own attempt. The target's
 /// authority record is created `disposable-v1`, as for every managed target.
-fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
+pub(super) fn setup_disposable_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore) {
     let mut env = setup();
     env.runtime.seed_installation(INSTALLATION_ID).unwrap();
     let store = AuthorityStore::new(env.meta.clone(), "vlite/prod/".into());
@@ -337,7 +337,7 @@ fn configured_as(budget: Budget, nonce: u8) -> (Env, AuthorityStore, Handle) {
     (env, store, h)
 }
 
-fn head(store: &AuthorityStore) -> Option<HeadRef> {
+pub(super) fn head(store: &AuthorityStore) -> Option<HeadRef> {
     store.read().unwrap().record.head
 }
 
@@ -352,7 +352,7 @@ fn sequence(env: &Env) -> u64 {
 }
 
 /// One record written straight to the engine, through its meter.
-fn write(env: &Env, id: u64) -> crate::Result<()> {
+pub(super) fn write(env: &Env, id: u64) -> crate::Result<()> {
     let mut owner = env.service.database.write().unwrap();
     owner
         .as_mut()
@@ -1858,7 +1858,7 @@ fn unknown_reasons(nonce: u8) -> Vec<String> {
 /// manifest exists, the record's Staging-to-Published write and the read
 /// that would resolve it both have unknown outcomes, so the publication
 /// fails before it ever tries its head CAS.
-fn unconfirmed_set_record(env: &Env) {
+pub(super) fn unconfirmed_set_record(env: &Env) {
     let meta = env.meta.clone();
     env.data.hook(Op::Put, "/manifest.json", move || {
         meta.fault(Op::Put, "/record.json", Fault::Before, 0, 1);
@@ -1869,7 +1869,7 @@ fn unconfirmed_set_record(env: &Env) {
 /// Lands the next head CAS, then makes its readback unreadable: the CAS
 /// outcome cannot be resolved (`writer_authority_unresolved`), though the
 /// store holds the new head.
-fn unresolved_head_cas(env: &Env) {
+pub(super) fn unresolved_head_cas(env: &Env) {
     let meta = env.meta.clone();
     env.meta.hook(Op::Put, AUTHORITY, move || {
         meta.fault(Op::Get, AUTHORITY, Fault::Before, 0, 1);

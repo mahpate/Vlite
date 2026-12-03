@@ -33,11 +33,14 @@
 //! (`transfer_cli_only`).
 use super::*;
 use crate::server::{
-    authority::{AuthorityStore, Observed, WriterProfile},
+    authority::{AuthorityStore, Observed, Record, WriterProfile},
     backup_policy, cloud_backup, cloud_recovery,
     failover::{
         self, Profile,
-        operations::phase_two::lifecycle::{self, ControlSlots, Stage, TransferRun, Transferred},
+        operations::phase_two::lifecycle::{
+            self, ControlSlots, Stage, TransferRun, Transferred,
+            resume::{self, Settle},
+        },
     },
 };
 use guard::Guards;
@@ -432,11 +435,12 @@ pub(super) fn view(ops: &Operations, intent: &Intent) -> Result<Option<Value>, A
 }
 
 /// DD-009 decision 28: T of a transfer, landed and sealed, as one read of
-/// its phase two found it ([`landed`]): the lifecycle operation, the
-/// lifecycle generation its target binds, its phase-two operation, the
-/// epoch T moved to, the transfer receipt (the SHA-256 of the exact sealed
-/// `TransferPrepared` bytes) and whether T was headless (the record it
-/// moved had no head, decision 23(c)). Only that read makes one, and it is
+/// its phase two found it ([`landed`], or [`settle_landed`] after settling
+/// it): the lifecycle operation, the lifecycle generation its target binds,
+/// its phase-two operation, the epoch T moved to, the transfer receipt (the
+/// SHA-256 of the exact sealed `TransferPrepared` bytes), whether T was
+/// headless (the record it moved had no head, decision 23(c)), and T's
+/// candidate record. Only that read makes one ([`minted`]), and it is
 /// neither stored nor deserialized, so the seal and the release each act
 /// on a read of their own.
 #[derive(Debug)]
@@ -447,6 +451,7 @@ pub(in crate::server) struct TransferLanded {
     epoch: u64,
     receipt: String,
     headless: bool,
+    record: Record,
 }
 
 impl TransferLanded {
@@ -462,20 +467,51 @@ impl TransferLanded {
         &self.receipt
     }
 
-    pub(super) fn phase_two_id(&self) -> &str {
+    pub(in crate::server) fn phase_two_id(&self) -> &str {
         &self.phase_two_id
     }
 
-    pub(super) fn epoch(&self) -> u64 {
+    pub(in crate::server) fn epoch(&self) -> u64 {
         self.epoch
     }
 
     /// T moved a record with no head: a headless transfer, which ends at T
     /// when its tenant is unrouted (decision 23(c)). A transfer with a
     /// head keeps its slot until its suffix completes (decision 23(f)).
-    pub(super) fn headless(&self) -> bool {
+    pub(in crate::server) fn headless(&self) -> bool {
         self.headless
     }
+
+    /// T's candidate record: E+1, its base frozen, no writer. Step 7 binds
+    /// to this record, never to T's version, which a barrier may retire.
+    pub(in crate::server) fn record(&self) -> &Record {
+        &self.record
+    }
+}
+
+/// The one constructor of [`TransferLanded`]: `Some` for a phase two read
+/// back sealed (`Stage::Landed`, which only the read of the sealed record
+/// makes), `None` for any other stage.
+fn minted(intent: &Intent, stage: Stage) -> Result<Option<TransferLanded>, ApiError> {
+    let (target, _) = transfer_of(intent)?;
+    let Stage::Landed {
+        epoch,
+        receipt,
+        headless,
+        record,
+    } = stage
+    else {
+        return Ok(None);
+    };
+    Ok(Some(TransferLanded {
+        operation_id: intent.operation_id.clone(),
+        lifecycle_generation: target.lifecycle_generation,
+        phase_two_id: lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?,
+        epoch,
+        receipt,
+        headless,
+        record: *record,
+    }))
 }
 
 /// DD-009 decision 28: reads the transfer `intent`'s phase two now
@@ -487,23 +523,42 @@ pub(super) fn landed(
     ops: &Operations,
     intent: &Intent,
 ) -> Result<Option<TransferLanded>, ApiError> {
+    minted(intent, stage(ops, intent)?)
+}
+
+/// DD-009 decision 23(e), slice E (E2): [`landed`] for a resumer, which
+/// settles a dispatched T first, so a T whose attempt ended before sealing
+/// it still yields its `TransferLanded`. The phase two is settled read-only
+/// over the target's authority `authority` (`failover_lifecycle::resume`):
+/// sealed `TransferPrepared` only on G4's exact `Landed`, with the
+/// reservation claim, the tenant's slot and the guard (by this operation,
+/// with no fence) checked, then read back. `None` while no phase-two
+/// operation exists or T was never dispatched. A dispatched T that is not
+/// settled yet refuses `transfer_indeterminate`; one that did not land, or
+/// that the authority moved past, refuses `transfer_refused`; neither is
+/// sealed. It never reserves, reports, acknowledges, prepares, dispatches,
+/// retires a version or issues T, and grants nothing: the suffix claims
+/// with the `TransferLanded` it returns (E1).
+pub(super) fn settle_landed(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+) -> Result<Option<TransferLanded>, ApiError> {
     let (target, _) = transfer_of(intent)?;
-    let Stage::Landed {
-        epoch,
-        receipt,
-        headless,
-    } = stage(ops, intent)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(TransferLanded {
+    authority.names(target)?;
+    let (store, prefix) = journal(ops);
+    let stage = resume::settle(Settle {
+        slots: ControlSlots::new(objects, ops),
+        journal: (store, prefix),
+        authority: authority.store.clone(),
+        store_id: authority.store_id.clone(),
+        tenant: intent.tenant_id.clone(),
+        principal: intent.principal.clone(),
         operation_id: intent.operation_id.clone(),
-        lifecycle_generation: target.lifecycle_generation,
-        phase_two_id: lifecycle::phase_two_id(&intent.principal, &intent.operation_id, target)?,
-        epoch,
-        receipt,
-        headless,
-    }))
+        target: target.clone(),
+    })?;
+    minted(intent, stage)
 }
 
 /// Whether `journal`, the transfer `intent`'s operation journal, records

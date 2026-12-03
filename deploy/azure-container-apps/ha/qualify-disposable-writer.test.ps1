@@ -68,7 +68,7 @@ try {
             '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
             '--archive-policy-file', '/run/vlite/archive-policy.json')
         $arguments = switch ($Role) {
-            'w0' { @('/data/vectors.vlite') + $writer }
+            'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
             'w1' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
             'rd' { @('/data/reader-a/database.vlite', '--serve-mode', 'reader', '--reader-apply-file', '/run/vlite/reader.json') }
             'gw' { @('gateway', '--config', '/run/vlite/gateway.json') }
@@ -126,7 +126,7 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64) }
     $manifest = @{
-        schema = 's8-inputs'; version = 4; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 5; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-JsonRecord 'receipt.json' $receipt) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
@@ -162,7 +162,7 @@ try {
             record = @{ path = 'record.txt'; sha256 = $hash } })
             failingFirst = @{ path = 'record.txt'; sha256 = $hash } }
     }
-    foreach ($name in 'writer', 'archiveAuthority', 'trustGateway', 'lifecycleFault', 'capacity') {
+    foreach ($name in 'lifecycleFault', 'capacity') {
         $manifest.configurations[$name] = @{ path = 'record.txt'; sha256 = $hash }
     }
     $manifest.configurations.budget = Write-JsonRecord 'archive-policy.json' $policy
@@ -277,7 +277,7 @@ try {
         @('placeholder collector hash', { param($m) $m.collector.sha256 = 'TODO' }, 'placeholder'),
         @('placeholder tenant', { param($m) $m.identity.tenantId = '<tenant>' }, 'placeholder'),
         @('changed collector bytes', { param($m) $m.collector.sha256 = 'c' * 64 }, 'collector hash mismatch'),
-        @('changed configuration bytes', { param($m) $m.configurations.writer.sha256 = 'c' * 64 }, 'configurations\.writer hash mismatch'),
+        @('changed configuration bytes', { param($m) $m.configurations.lifecycleFault.sha256 = 'c' * 64 }, 'configurations\.lifecycleFault hash mismatch'),
         @('artifact from another commit', { param($m) $m.slices.S2.artifacts[0].sha = 'd' * 40 }, 'source SHA mismatch'),
         @('ignored test', { param($m) $m.slices.S3.tests[0].ignored = 1 }, 'count mismatch'),
         @('S2 artifacts trimmed', { param($m) $m.slices.S2.artifacts = @($m.slices.S2.artifacts[0]) }, 'S2 (test refers to unknown|missing logical)'),
@@ -326,6 +326,11 @@ try {
         @('legacy reader config', { param($m) $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $readerConfig }, 'configurations\.reader is retired \(decision 26\)'),
         @('strict reader config', { param($m) $copy = Copy-Doc $readerConfig; $copy.enrollment_target = @{ prefix = 'x' }; $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $copy }, 'configurations\.reader is retired \(decision 26\)'),
         @('reader config by reference only', { param($m) $m.configurations.reader = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.reader is retired \(decision 26\)'),
+        # D3 ruling 4 (slice F): the hash-only records that the bodies, documents and identity supersede.
+        @('retired writer record', { param($m) $m.configurations.writer = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.writer is retired \(D3 ruling 4\): bodies\.w0 and w1 carry the writers'' command lines'),
+        @('retired archive authority record', { param($m) $m.configurations.archiveAuthority = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.archiveAuthority is retired \(D3 ruling 4\): documents\.archive-target and identity'),
+        @('retired gateway trust record', { param($m) $m.configurations.trustGateway = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.trustGateway is retired \(D3 ruling 4\): documents\.gateway-config and backend-trust'),
+        @('a retired record in another case', { param($m) $m.configurations.TrustGateway = @{ path = 'record.txt'; sha256 = $hash } }, 'unknown input field: configurations\.TrustGateway'),
         # Decisions 20(b) and (d): the phase-1 receipt of the production build.
         @('image not the receipt digest', { param($m) $m.image.reference = "$login/vlite-s8@sha256:$('e' * 64)" }, 'receipt digest'),
         @('image outside the run ACR', { param($m) $m.image.reference = "example.invalid/vlite@sha256:$('b' * 64)" }, 'receipt digest'),
@@ -377,8 +382,9 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 4 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 4 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 5 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 5 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 5 required'),
         @('missing documents', { param($m) $m.Remove('documents') }, 'missing required input: s8-inputs\.documents'),
         @('missing document', { param($m) $m.documents.Remove('backend-trust') }, 'missing required input: documents\.backend-trust'),
         @('unknown document', { param($m) $m.documents['admin-token'] = $m.documents['backend-trust'] }, 'unknown input field: documents\.admin-token'),
@@ -422,7 +428,10 @@ try {
         @('build receipt outside the build outputs', { param($m) $m.tools.vliteServerBuild = Write-JsonRecord (New-Name 'build') $toolBuild }, 'harness build outputs'),
         @('tool outside the build outputs', { param($m) $m.tools.vliteServer = Write-Record (New-Name 'vlite-server') 'offline fixture: keygen runs through a fake runner' }, 'harness build outputs'),
         @('body on another workload profile', { param($m) Set-Body $m 'rd' { param($b) $b.properties.workloadProfileName = 'D4' } }, 'Consumption'),
-        @('seed writer with the disposable profile', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + @($a[1..($a.Count - 1)]) } }, 'legacy'),
+        # Ruling A: w0 is a disposable-v1 writer too, so its legacy body of decision 20(a) refuses.
+        @('legacy seed writer', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('/data/vectors.vlite') + @($a[4..($a.Count - 1)]) } }, 'bodies\.w0 must run --writer-profile disposable-v1 .*ruling A'),
+        @('w0 with the legacy profile', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[1] = 'legacy' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
+        @('w0 root outside /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = '/tmp/writer-images' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
         @('reader outside reader mode', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'reader'),
         @('gateway outside gateway mode', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'gateway'),
         @('reader with two replicas', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
