@@ -10622,3 +10622,101 @@ mod epic_008 {
         }
     }
 }
+
+/// DD-009 slice E0, review A3: a journal with no suffix keeps its exact
+/// pre-E0 bytes, field order included, not only its keys. The real writer's
+/// claimed journal, without a step and with one, is byte for byte its pre-E0
+/// golden. A journal from before the fence (no attempt, fence 0) and a
+/// closed one decode and re-encode to their exact bytes. A frozen copy of
+/// the pre-E0 struct reads each golden, and refuses a journal with a suffix.
+#[test]
+fn dd009_e0_review_a3_a_journal_without_a_suffix_keeps_its_exact_bytes() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreE0 {
+        schema: String,
+        operation_id: String,
+        generation: u64,
+        #[serde(default)]
+        attempt: Option<String>,
+        #[serde(default)]
+        fence: u64,
+        steps: Vec<Value>,
+        closed: bool,
+    }
+    let w = world();
+    let id = accepted_id(&w);
+    let name = format!("{PREFIX}/operations/{id}/journal.json");
+    let head = format!(r#"{{"schema":"vlite.tenant-operation/1","operation_id":"{id}","#);
+    let owner = w.ops.claim(&id, "worker-a", None).unwrap();
+    let claimed = format!(
+        r#"{head}"generation":1,"attempt":"worker-a","fence":1,"steps":[],"closed":false}}"#
+    );
+    assert_eq!(w.memory.raw(&name).unwrap(), claimed.as_bytes());
+    w.ops
+        .record_fenced(&id, &owner, &action("create_app", false))
+        .unwrap();
+    let step = concat!(
+        r#"{"sequence":1,"attempt":"worker-a","action":{"resource":"#,
+        r#""/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/writer","#,
+        r#""operation":"create_app","#,
+        r#""request_digest":"89e835f3c782a2946a703107aa890a9b89650eb891fe8ce29da46094b71e6ed7","#,
+        r#""destructive":false},"outcome":{"state":"uncertain"}}"#
+    );
+    let stepped = format!(
+        r#"{head}"generation":2,"attempt":"worker-a","fence":1,"steps":[{step}],"closed":false}}"#
+    );
+    assert_eq!(w.memory.raw(&name).unwrap(), stepped.as_bytes());
+    let unfenced = format!(r#"{head}"generation":3,"steps":[],"closed":false}}"#);
+    let closed = format!(
+        r#"{head}"generation":4,"attempt":"worker-a","fence":2,"steps":[{step}],"closed":true}}"#
+    );
+    for golden in [&claimed, &stepped, &unfenced, &closed] {
+        let journal: Journal = serde_json::from_slice(golden.as_bytes()).unwrap();
+        assert!(journal.suffix.is_none());
+        assert_eq!(
+            serde_json::to_vec(&journal).unwrap(),
+            golden.as_bytes(),
+            "{golden}"
+        );
+        let legacy: PreE0 = serde_json::from_slice(golden.as_bytes()).unwrap();
+        assert_eq!(
+            (
+                legacy.schema,
+                legacy.operation_id,
+                legacy.generation,
+                legacy.attempt,
+                legacy.fence,
+                legacy.steps.len(),
+                legacy.closed
+            ),
+            (
+                journal.schema,
+                journal.operation_id,
+                journal.generation,
+                journal.attempt,
+                journal.fence,
+                journal.steps.len(),
+                journal.closed
+            ),
+            "{golden}"
+        );
+    }
+    // A binary from before E0 refuses a journal with a suffix: it fails
+    // closed.
+    let mut suffixed: Value = serde_json::from_str(&stepped).unwrap();
+    suffixed["suffix"] = json!({
+        "schema": "vlite.tenant-deployment.transfer-suffix.v1",
+        "phase_two_id": "phase-two",
+        "lifecycle_generation": 1,
+        "transfer_receipt": "a".repeat(64),
+    });
+    let suffixed = serde_json::to_vec(&suffixed).unwrap();
+    assert!(
+        serde_json::from_slice::<Journal>(&suffixed)
+            .unwrap()
+            .suffix
+            .is_some()
+    );
+    assert!(serde_json::from_slice::<PreE0>(&suffixed).is_err());
+}
