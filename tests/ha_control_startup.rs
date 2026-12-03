@@ -179,6 +179,36 @@ fn the_control_channel_gates_the_startup_and_parks_the_shutdown() {
     assert!(wait_exit(&mut server).success());
 }
 
+/// Item 4 and review F3: a parked shutdown that is never unparked fails at
+/// the control's deadline (30 s). The failure still stops the listeners,
+/// and the server exits nonzero within a bounded time of the signal.
+#[test]
+fn a_failed_shutdown_park_still_stops_the_server_in_bounded_time() {
+    const RUN: &str = "s2d-control-park-fails";
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = spawn(dir.path(), &control_file(dir.path(), RUN, 0o600));
+    let control = client(&server, RUN);
+    control.go().unwrap();
+    let listening = server.stdout.recv_timeout(LINE).unwrap();
+    assert!(listening.starts_with("LISTENING http://"), "{listening}");
+    control.park("shutdown").unwrap();
+    let signalled = std::time::Instant::now();
+    let pid = server.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_stderr(&server, &["park_point_entered", r#""task":"shutdown""#]);
+    wait_stderr(&server, &["park_point_completed", r#""ok":false"#]);
+    let status = wait_exit(&mut server);
+    assert!(!status.success(), "a failed park exits nonzero: {status:?}");
+    let elapsed = signalled.elapsed();
+    assert!(elapsed < Duration::from_secs(45), "bounded: {elapsed:?}");
+}
+
 /// Item 2: without `go` the control gate expires; the startup fails
 /// before any listener binds or the database is created.
 #[test]

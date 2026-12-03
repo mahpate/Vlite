@@ -36,21 +36,35 @@
 //!   its receipt (FR-006: exact outcomes are reconciled). The slot holder,
 //!   the fence and the guard are required either way.
 //!
-//! Like the phase-two driver, [`Managed`] has no production constructor.
-//! [`ControlSlots`] is the production slot port (CR-S5-L1) and
-//! [`AuthorityAdapter`] the production inner adapter (decision 23).
+//! - Decision 23(a), the production entry point ([`transfer`]):
+//!   `tenant-deployment work` on a lifecycle transfer runs step 1, then
+//!   steps 2-6 over [`Managed`] wrapping the production [`AuthorityAdapter`]
+//!   on the production slot port [`ControlSlots`] (CR-S5-L1), then the
+//!   handoff. It is the only production constructor of [`Managed`]. The
+//!   only other production phase-two driver is [`stage`]'s, over an adapter
+//!   that reads and writes nothing: it reads a transfer's journal for its
+//!   cancel and its status.
 
 use std::sync::Arc;
 
-use super::{Driver, Error, OfflineAdapter, Reservation, Safety, Snapshot};
+use axum::http::StatusCode;
+use sha2::{Digest, Sha256};
+
+use super::super::{
+    MAX_RECORD_BYTES, OperationError, OperationJournal, decode_record, validate_record,
+};
+use super::{Driver, Error, OfflineAdapter, Reservation, Safety, Snapshot, TransferHistory};
 use crate::server::{
     ApiError,
     authority::{AuthorityError, AuthorityStore, Record},
-    cloud_backup::ObjectStore,
+    cloud_backup::{ObjectStore, StoreError, Target},
     control_state::{self, Objects},
-    failover::api::{OperationIntent, TargetBinding, TerminalOutcome},
+    failover::api::{
+        Acknowledgement, Intent, Mode, OperationIntent, OperationPhase, Status, TargetBinding,
+        TerminalOutcome,
+    },
     tenant_provisioning::{
-        ActuatorStopped, Fence, Operations,
+        ActuatorStopped, Fence, Operations, TransferAcknowledgement,
         guard::{Guards, OwnerTransfer},
     },
 };
@@ -383,7 +397,6 @@ pub(in crate::server) struct AuthorityAdapter {
 }
 
 impl AuthorityAdapter {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::server) fn new(
         objects: Arc<dyn ObjectStore>,
         store_id: &str,
@@ -566,4 +579,483 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
             .map_err(lifecycle)?;
         Ok(receipt)
     }
+}
+
+// ------------------------------------------- decision 23: the entry point
+
+/// DD-009 decision 23(a): the identity of a target's coordination store as
+/// a transfer binds it (`TargetBinding.authority_store_id`). Every transfer
+/// verb derives it here from the `--authority-target-file` it connects
+/// with: the blob endpoint in canonical URL form (lower-case scheme and
+/// host, no default port, no trailing slash; the account's
+/// `https://{account}.blob.core.windows.net` when the target names none),
+/// then `/` and the coordination container. With `authority_prefix` it
+/// names exactly one authority record.
+///
+/// Review 69104bc4 F3: the connector sends every request under the
+/// endpoint as written (`{endpoint}/{container}/{blob}`, parsed per
+/// request), so the ID must name the location those requests reach. An
+/// endpoint whose text, once joined, reaches another path than its
+/// canonical form (a final backslash or space, which parsing the endpoint
+/// alone drops) is refused rather than given another location's ID.
+pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
+    let endpoint = target.endpoint_url()?;
+    let url = reqwest::Url::parse(&endpoint)
+        .map_err(|_| "the authority endpoint must be an absolute URL".to_owned())?;
+    let container = target
+        .coordination_container
+        .as_deref()
+        .unwrap_or(&target.container);
+    let canonical = url.as_str().trim_end_matches('/');
+    let id = format!("{canonical}/{container}");
+    let joined = |base: &str| reqwest::Url::parse(&format!("{base}/")).map(String::from);
+    if joined(&format!("{endpoint}/{container}")) != joined(&id) {
+        return Err(format!(
+            "the authority endpoint does not name one path: write it as {canonical}"
+        ));
+    }
+    if id.len() > 512 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("the authority store's endpoint is too long to bind".to_owned());
+    }
+    Ok(id)
+}
+
+/// The phase-two intent of lifecycle transfer `operation_id` on `target`.
+/// It names no diagnostics (the report is the authority observation's
+/// alone), and its mode is a record only: the old writer is fenced by
+/// E+1, never asked to stop.
+fn transfer_intent(operation_id: &str, target: &TargetBinding) -> Intent {
+    Intent {
+        target: target.clone(),
+        reason: format!("tenant-deployment transfer {operation_id}"),
+        mode: Mode::Unplanned,
+        diagnostics: None,
+    }
+}
+
+/// The ID of lifecycle transfer `operation_id`'s one phase-two operation:
+/// the phase-two journal's own ID for the lifecycle operation's
+/// `principal`, keyed by the lifecycle operation.
+pub(in crate::server) fn phase_two_id(
+    principal: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+) -> Result<String, ApiError> {
+    OperationIntent::accept(
+        principal,
+        operation_id,
+        &transfer_intent(operation_id, target),
+        None,
+    )
+    .map(|operation| operation.operation_id)
+    .map_err(|_| refused("its phase-two intent is invalid"))
+}
+
+/// DD-009 decision 23(a): one `tenant-deployment work` invocation of a
+/// lifecycle transfer, for [`transfer`]. The lifecycle operation
+/// `operation_id`, accepted under `principal`, holds `tenant`'s slot and
+/// bound `target`; `attempt` is this invocation's actuator attempt.
+pub(in crate::server) struct TransferRun<'a> {
+    /// The production slot port (`Deployments::slots`).
+    pub(in crate::server) slots: ControlSlots<'a>,
+    /// The lifecycle operation records: the journal step 1 claims.
+    pub(in crate::server) operations: Operations,
+    /// The phase-two journal's store and prefix.
+    pub(in crate::server) journal: (Arc<dyn ObjectStore>, String),
+    /// The target's coordination store (its authority record and guard)
+    /// and its identity ([`store_id`]).
+    pub(in crate::server) authority: Arc<dyn ObjectStore>,
+    pub(in crate::server) store_id: String,
+    pub(in crate::server) tenant: String,
+    pub(in crate::server) operation_id: String,
+    pub(in crate::server) principal: String,
+    pub(in crate::server) attempt: String,
+    pub(in crate::server) target: TargetBinding,
+    /// What the operator acknowledged in the transfer request.
+    pub(in crate::server) acknowledgement: TransferAcknowledgement,
+}
+
+/// What [`transfer`] did: T sealed, read back, and the guard handed over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Transferred {
+    /// The phase-two operation, sealed `TransferPrepared`.
+    pub(in crate::server) phase_two_id: String,
+    /// The transfer receipt: the SHA-256 of the sealed phase-two record's
+    /// exact bytes.
+    pub(in crate::server) receipt: String,
+    /// The authority epoch T moved to (E+1).
+    pub(in crate::server) epoch: u64,
+    /// The actuator fence step 1 claimed.
+    pub(in crate::server) fence: Fence,
+}
+
+/// The phase-two transitions from `Accepted` to `TransferPrepared`.
+const TRANSITIONS: usize = 7;
+
+/// DD-009 decision 23(a): the production entry point of a managed
+/// transfer, which `tenant-deployment work` runs for a lifecycle transfer.
+/// Step 1 ([`own`]) claims the lifecycle operation for `run.attempt` (a
+/// fresh attempt never takes over another's: `actuator_fence_unproven`,
+/// OD-002) and holds the target's guard. Only then is the operation's one
+/// phase-two operation accepted, and steps 2-6 drive it from wherever its
+/// journal stands, over [`Managed`] wrapping the production
+/// [`AuthorityAdapter`]: reserve (with the barrier), the report from one
+/// observation, the request's acknowledgement (its report ID, epoch and
+/// revision must be that report's; the controller binds the journal
+/// generations and the principal), prepare, dispatch and the reconcile
+/// seal. It ends with the guard handoff ([`Driver::hand_over`]) and the
+/// sealed record read back. Nothing here releases the slot, the
+/// reservation or custody of the guard, and a retry never re-runs T.
+pub(in crate::server) fn transfer(run: TransferRun<'_>) -> Result<Transferred, ApiError> {
+    let TransferRun {
+        slots,
+        operations,
+        journal: (store, prefix),
+        authority,
+        store_id,
+        tenant,
+        operation_id,
+        principal,
+        attempt,
+        target,
+        acknowledgement,
+    } = run;
+    let journal = OperationJournal::new(store, prefix).map_err(|error| refusal(error.into()))?;
+    let owner = Owner {
+        tenant,
+        operation_id: operation_id.clone(),
+        attempt,
+        target: target.clone(),
+    };
+    let owned = own(&slots, &operations, authority.clone(), owner, None).map_err(refusal)?;
+    let fence = owned.fence().clone();
+    let accepted = journal
+        .accept(
+            &principal,
+            &operation_id,
+            &transfer_intent(&operation_id, &target),
+        )
+        .map_err(|error| refusal(error.into()))?;
+    let id = accepted.intent.operation_id.clone();
+    let managed = Managed {
+        inner: AuthorityAdapter::new(authority.clone(), &store_id, &target.authority_prefix),
+        slots,
+        operations,
+        guards: Guards::new(authority, &target.authority_prefix),
+        owned,
+    };
+    let mut driver = Driver {
+        journal: &journal,
+        adapter: managed,
+    };
+    let owner = operation_id.as_str();
+    let mut status = accepted.status.clone();
+    // Each transition advances the phase or refuses.
+    for _ in 0..TRANSITIONS {
+        let generation = status.operation_generation.0;
+        status = match status.phase {
+            OperationPhase::Accepted => driver.reserve(&accepted, owner),
+            OperationPhase::Reserved => driver.publish_report(&id, owner, generation),
+            OperationPhase::ReportReady => {
+                let ack = acknowledged(&principal, &acknowledgement, &status);
+                driver.acknowledge(&id, owner, ack)
+            }
+            OperationPhase::Acknowledged => driver.prepare(&id, owner, generation),
+            OperationPhase::TransferPending => driver.dispatch(&id, owner, generation),
+            OperationPhase::Reconciling => driver.reconcile(&id, owner),
+            OperationPhase::TransferPrepared => break,
+            _ => Err(Error::Invalid),
+        }
+        .map_err(refusal)?;
+    }
+    let receipt = driver.hand_over(&id).map_err(refusal)?;
+    let (_, digest, _) = sealed(&journal, &id).map_err(refusal)?;
+    Ok(Transferred {
+        phase_two_id: id,
+        receipt: digest,
+        epoch: receipt.record().epoch,
+        fence,
+    })
+}
+
+/// The request's acknowledgement of the report `status` holds: the
+/// operator's report ID, epoch and revision, bound by the controller to
+/// the lifecycle operation's principal and this journal's generations.
+fn acknowledged(
+    principal: &str,
+    ack: &TransferAcknowledgement,
+    status: &Status,
+) -> Acknowledgement {
+    Acknowledgement {
+        actor: principal.to_owned(),
+        report_id: ack.report_id.clone(),
+        expected_epoch: ack.expected_epoch,
+        expected_revision: ack.expected_revision.clone(),
+        report_generation: status.report_generation,
+        operation_generation: status.operation_generation,
+        lifecycle_generation: status.lifecycle_generation,
+    }
+}
+
+/// Phase-two operation `id`'s sealed `TransferPrepared` record, read back:
+/// T's epoch, the SHA-256 of the record's exact bytes (decision 28's
+/// transfer receipt), and whether T was headless: the record it moved, the
+/// one its compare-and-swap was conditioned on, had no head (decision
+/// 23(c)). Any other record is `Invalid`.
+fn sealed(journal: &OperationJournal, id: &str) -> Result<(u64, String, bool), Error> {
+    let name = journal.object_name(id)?;
+    let blob = journal
+        .store
+        .get(&name, MAX_RECORD_BYTES)
+        .map_err(|error| match error {
+            StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
+            _ => Error::Journal(OperationError::Unavailable),
+        })?;
+    let record = decode_record(&blob.bytes)?;
+    validate_record(&record, id)?;
+    let (epoch, headless) = match (&record.status.terminal, &record.execution) {
+        (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) => (
+            execution.candidate.as_ref().ok_or(Error::Invalid)?.epoch,
+            execution
+                .expected
+                .as_ref()
+                .ok_or(Error::Invalid)?
+                .record
+                .head
+                .is_none(),
+        ),
+        _ => return Err(Error::Invalid),
+    };
+    Ok((
+        epoch,
+        format!("{:x}", Sha256::digest(&blob.bytes)),
+        headless,
+    ))
+}
+
+/// DD-009 decision 23(a): where a lifecycle transfer's phase two stands,
+/// read from its journal alone ([`stage`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) enum Stage {
+    /// No phase-two operation exists: no `work` accepted one.
+    Absent,
+    /// Its phase-two operation never dispatched T.
+    NotDispatched,
+    /// T was dispatched (`Reconciling`) and its outcome is not settled.
+    Dispatched,
+    /// T landed and is sealed: the epoch it moved to, the transfer receipt
+    /// (the SHA-256 of the sealed record's exact bytes), and whether T was
+    /// headless (the record it moved had no head: decision 23(c)).
+    Landed {
+        epoch: u64,
+        receipt: String,
+        headless: bool,
+    },
+}
+
+impl Stage {
+    /// T may have been issued, so nothing may seal the operation
+    /// cancelled (decision 13: nothing goes back past T).
+    pub(in crate::server) fn dispatched(&self) -> bool {
+        matches!(self, Self::Dispatched | Self::Landed { .. })
+    }
+
+    pub(in crate::server) fn name(&self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::NotDispatched => "not_dispatched",
+            Self::Dispatched => "dispatched",
+            Self::Landed { .. } => "landed",
+        }
+    }
+}
+
+/// Reads nothing: [`stage`] settles a transfer's history from its journal
+/// alone, so a dispatched T stays unsettled (`Indeterminate`) instead of
+/// being guessed from an authority it never reads.
+struct Unread;
+
+impl OfflineAdapter for Unread {
+    fn reservation(&mut self, _: &OperationIntent, _: &str) -> Result<Reservation, Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn safety(&mut self, _: &Reservation) -> Result<Safety, Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn authority(&mut self, _: &TargetBinding) -> Result<Snapshot, Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn check_guard(&mut self, _: &TargetBinding, _: bool) -> Result<(), Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn check_owner(&mut self, _: &Reservation, _: bool) -> Result<(), Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn retire_authority(&mut self, _: &TargetBinding) -> Result<(), Error> {
+        Err(Error::Indeterminate)
+    }
+
+    fn compare_exchange(
+        &mut self,
+        _: &TargetBinding,
+        _: &Snapshot,
+        _: &Record,
+    ) -> Result<(), Error> {
+        Err(Error::Indeterminate)
+    }
+}
+
+/// DD-009 decision 23(a): lifecycle transfer `operation_id`'s phase two
+/// (accepted under `principal`, on `target`), read-only from the journal
+/// at `prefix` in `store` through `history` (G4). It reads no authority
+/// and writes nothing. A transfer's cancel and its seal read it: only
+/// [`Stage::Absent`] and [`Stage::NotDispatched`] may seal `Cancelled`.
+pub(in crate::server) fn stage(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    principal: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+) -> Result<Stage, ApiError> {
+    let journal = OperationJournal::new(store, prefix).map_err(|error| refusal(error.into()))?;
+    let id = phase_two_id(principal, operation_id, target)?;
+    let Some(current) = journal.status(&id).map_err(|error| refusal(error.into()))? else {
+        return Ok(Stage::Absent);
+    };
+    let mut reader = Driver {
+        journal: &journal,
+        adapter: Unread,
+    };
+    match reader.history(&id) {
+        Ok(TransferHistory::NotDispatched) => Ok(Stage::NotDispatched),
+        Ok(TransferHistory::Landed) => {
+            let (epoch, receipt, headless) = sealed(&journal, &id).map_err(refusal)?;
+            Ok(Stage::Landed {
+                epoch,
+                receipt,
+                headless,
+            })
+        }
+        // `Unread` answers no authority read, which only the history of a
+        // dispatched (`Reconciling`) operation makes.
+        Err(Error::Indeterminate) if current.status.phase == OperationPhase::Reconciling => {
+            Ok(Stage::Dispatched)
+        }
+        Ok(TransferHistory::Lost | TransferHistory::Overtaken) | Err(_) => {
+            Err(refusal(Error::Indeterminate))
+        }
+    }
+}
+
+/// DD-009 decision 23(a): lifecycle transfer `operation_id`'s phase two for
+/// the CLI status: its operation ID, its [`Stage`] (with T's epoch and the
+/// transfer receipt once it landed) and the status its journal holds
+/// (phase, report, acknowledgement and terminal outcome). Read-only.
+pub(in crate::server) fn view(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    principal: &str,
+    operation_id: &str,
+    target: &TargetBinding,
+) -> Result<serde_json::Value, ApiError> {
+    let journal =
+        OperationJournal::new(store.clone(), prefix).map_err(|error| refusal(error.into()))?;
+    let id = phase_two_id(principal, operation_id, target)?;
+    let status = journal
+        .status(&id)
+        .map_err(|error| refusal(error.into()))?
+        .map(|accepted| accepted.status);
+    let stage = stage(store, prefix, principal, operation_id, target)?;
+    let (epoch, receipt) = match &stage {
+        Stage::Landed { epoch, receipt, .. } => (Some(*epoch), Some(receipt.clone())),
+        _ => (None, None),
+    };
+    Ok(serde_json::json!({
+        "phase_two_operation_id": id,
+        "stage": stage.name(),
+        "epoch": epoch,
+        "receipt_digest": receipt,
+        "status": status,
+    }))
+}
+
+/// DD-009 decision 23(a): a phase-two refusal as the transfer verbs report
+/// it. The lifecycle owner's own codes pass through.
+fn refusal(error: Error) -> ApiError {
+    match error {
+        Error::Lifecycle(code) => lifecycle_refusal(code),
+        Error::Acknowledgement | Error::Stale => ApiError::new(
+            StatusCode::CONFLICT,
+            "transfer_acknowledgement_mismatch",
+            "the acknowledged loss report does not describe the authority record now (it changed after transfer-report, or the request quotes another report), so T was not sent; read the operation's status, and if T was not dispatched, cancel the transfer and submit a new one from a fresh transfer-report",
+        ),
+        Error::Indeterminate
+        | Error::Journal(OperationError::Indeterminate | OperationError::Unavailable) => {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transfer_indeterminate",
+                "a transfer step's outcome is unknown or its store is unavailable; read the operation's status before anything else, because T may have been dispatched",
+            )
+        }
+        Error::MissingProof => refused(
+            "a record it needs is missing: the authority record, or this transfer's reservation claim",
+        ),
+        Error::Binding => {
+            refused("the authority, its reservation claim or the request names another target")
+        }
+        Error::Ownership => refused("its phase-two operation is owned by another operation"),
+        Error::Generation => refused("its phase-two operation moved to another generation"),
+        Error::Conflict | Error::Journal(OperationError::Conflict) => {
+            refused("the authority record or its phase-two journal changed concurrently")
+        }
+        Error::Invalid | Error::Journal(OperationError::Invalid | OperationError::Corrupt) => {
+            refused("its phase-two journal or the authority record is invalid")
+        }
+    }
+}
+
+fn refused(reason: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "transfer_refused",
+        format!(
+            "the transfer was refused: {reason}; read the operation's status before anything else"
+        ),
+    )
+}
+
+/// A lifecycle owner check's code with an operator's message.
+fn lifecycle_refusal(code: &'static str) -> ApiError {
+    let message = match code {
+        "lifecycle_slot_unavailable" => {
+            "the tenant's lifecycle slot could not be read; retry once the control state is reachable"
+        }
+        "lifecycle_slot_not_held" => "the operation does not hold the tenant's lifecycle slot",
+        "lifecycle_slot_foreign" => "another operation holds the tenant's lifecycle slot",
+        "lifecycle_target_mismatch" => {
+            "the operation's reservation binds another target or lifecycle generation"
+        }
+        "lifecycle_cancellation_requested" => {
+            "cancellation was requested, so the transfer takes no new step"
+        }
+        "actuator_fence_unproven" => {
+            "another work attempt claimed this transfer and only it may continue (OD-002); if T was not dispatched, cancel the transfer and submit a new one"
+        }
+        "actuator_fence_stale" => "another work attempt took this transfer over",
+        "lifecycle_transfer_write_enabled" => {
+            "writes are enabled on the target, so no transfer is admitted"
+        }
+        _ => "the transfer's lifecycle owner check refused it; read the operation's status",
+    };
+    let status = if code.ends_with("_unavailable") || code.ends_with("_indeterminate") {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::CONFLICT
+    };
+    ApiError::new(status, code, message)
 }

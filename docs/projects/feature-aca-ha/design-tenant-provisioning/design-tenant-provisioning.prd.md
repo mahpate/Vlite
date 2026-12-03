@@ -2800,8 +2800,8 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (f) R02: a start that reads an already-claimed record refuses `writer_authority_claimed` before allocation, leaving no intent, attempt or quarantine. Owner: S2c.
   - (g) S7 implementation is assigned after S2d, S3 (d) and the S6 wiring land. It is a new `tests/ha_disposable_writer_azurite.rs` target with individually named ignored tests, plus the report's section 5 CI changes (job 60 min, run step 45 min, feature only for the new target). Amended by decision 29 below (S7 split): the S7a support layer and CI lane start now, and the scenario rows stay gated here.
   - (h) `after-claim-before-first-head` has two ordered placements with one site identity (scope, nonce, E):
-    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it before `go`, so their `@1` is this occurrence and no listener exists.
-    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head.
+    1. S2d pre-bind: in startup, after the claim receipt and the `claim.json` publication (decision 26 I-1), before the data listener binds. B04, R01 and R02 arm it after `wait-attempt` and before `continue` (the go gate refuses every other op before `go`, and the site exists only after `go`), so their `@1` is this occurrence and no listener exists. (Wording corrected 2026-12-02 from "arm it before `go`"; S2d review N2.)
+    2. S3 (d) post-bind worker: the first statement of `Runtime::initial_base` while the baseline is unconfirmed, before the run slot (`cf82a265`). A01 arms it after bind, so its `@1`-since-arm is this occurrence, and a POST run can then publish the first head. Amended by the decision 22 addendum (i) below: an arm after bind can miss this occurrence, so A01 pre-arms `@2` before `continue`, with no worker gate.
     Occurrence counting stays "since arm". The enum is unchanged and the eleven sites stay frozen.
 - **Decision 23 (2026-12-02, production managed transfer and seeded install; source: [S5 "Decision 23 design note"](https://github.com/mahpate/Vlite/blob/32b5a959f8b1f103d6046dfdf6146b1bef966b8e/docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s5-prefix.md#L1288) at `32b5a959` on `mahpate-ha-s5-prefix`; cited, not copied):**
   - (a) Approved: `OperationKind::Transfer` on `tenant-deployment`.
@@ -3001,6 +3001,20 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - The real control handshake waits for S2d (D2).
   - Reason: the support layer and CI lane don't depend on S2d, S3 (d) or S6. Starting them now takes them off the end of the critical path, and no gate changes.
   - The S7 child owns the S7a section of the S7 harness design. Gates remain NOT PASSED.
+- **Decision 22 addendum (2026-12-02; sources: the S2d review, pool `4230861c`, report on `4255d0a9`, findings F3, F6, N1 and N2; the S7/S8 gap audit, pool `c4c34fb9`, report on `2bc99d57`, gaps G6, G7, G9, G12 and G13):**
+  - (i) A01 pre-arms `after-claim-before-first-head` occurrence `@2` before `continue`. The pre-bind occurrence passes as `@1`, and the post-bind worker occurrence parks as `@2`. There is no worker gate. This is S2's interface section 11 ruling (a), at `795e5558`, and it amends 22(h) item 2. Reason (F6, G7): the first-head worker is spawned once the listener is bound and reaches its placement at once, so an arm after `LISTENING` could miss it and the first head would be published unpaused.
+  - (ii) N01: the disposable start announces its attempt before allocating it. No caller-supplied nonce. The order is:
+    1. observation and early refusals;
+    2. the capacity plan;
+    3. derive the nonce and paths, with no filesystem effect;
+    4. register the injection in memory;
+    5. announce, and wait for `continue`;
+    6. allocate create-new; a collision refuses with a typed error and keeps the existing bytes;
+    7. restore.
+    Reason (G6): the S2d start allocated the attempt before announcing it.
+  - (iii) A control failure (a park timeout) disarms the run's owned barriers, as `Drop` does. Barriers only delay and never grant, so every released effect still passes its own authority checks. The run stays failed. Reason (F3): a park timeout left the barriers armed.
+  - (iv) `during-restore-replay` is reached once per verified archived checkpoint, before its batch applies (G9). Injection occurrences (22(b)) count writes within their phase.
+  - Status: (ii) and (iii) are being implemented (S2 and the pool). The S7 harness design's site placement contract and the B11 row follow (iv). Gates remain NOT PASSED.
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.

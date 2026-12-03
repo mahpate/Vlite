@@ -1299,6 +1299,7 @@ async function tenantDeploymentTests() {
   assert.equal(deploymentView(op(A, { kind: "retire", phase: "retired" })).headline, "Retire tenant: Retired: route removed, data kept");
   assert.equal(deploymentView(op(A, { kind: "set_readers", phase: "accepted" })).headline, "Change reader replicas: Recorded, nothing reserved yet");
   assert.equal(deploymentView(op(A, { kind: "migrate", phase: "cancelling" })).headline, "Move tenant: Cancelling, not finished");
+  assert.equal(deploymentView(op(A, { kind: "transfer", phase: "reserved" })).headline, "Transfer writer (command line only): Reserved, waiting for cloud execution");
   assert.equal(deploymentView(op(A, { kind: "teleport", phase: "constructor" })).headline, "Unrecognized (teleport): Unrecognized (constructor)");
   assert.equal(deploymentView(op(A, { observed: { journal_steps: 3, uncertain_steps: 1 } })).facts[5][1], "3 (1 not confirmed)");
   assert.deepEqual(plain(deploymentView(null).facts.map(([, value]) => value)), ["--", "--", "--", "--", "--", "--"]);
@@ -1307,6 +1308,9 @@ async function tenantDeploymentTests() {
   assert.equal(deploymentRequest("set_readers", { fleet: { state: "present", min_replicas: 1, max_replicas: 3, read_routing: "readers" } }), "1 to 3 reader replicas; reads go to the readers");
   assert.equal(deploymentRequest("set_readers", { fleet: { state: "present", min_replicas: 0, max_replicas: 2, read_routing: "writer_only" } }), "0 to 2 reader replicas; reads go to the writer only");
   assert.match(deploymentRequest("retire", {}), /all data is kept/);
+  assert.equal(deploymentRequest("transfer", { target: { target_id: "t-2" }, acknowledgement: { report_id: "r-9" } }),
+    "Hand the writer over to managed target t-2, accepting loss report r-9; runs only from the command line");
+  assert.equal(deploymentRequest("transfer", { target: { target_id: 7 } }), "Hand the writer over to managed target --, accepting loss report --; runs only from the command line");
   assert.equal(deploymentRequest("set_readers", null), "--");
   assert.equal(deploymentRequest("set_readers", { fleet: { state: "present", min_replicas: -1, max_replicas: 2.5, read_routing: "sideways" } }),
     "? to ? reader replicas; reads go to Unrecognized (sideways)");
@@ -1631,12 +1635,14 @@ async function tenantDeploymentWriteTests() {
   assert.match(confirmText, /releases it\. For a create, the tenant record stays\.\nThis only records the cancellation on this server\. Cloud execution is switched off \(OD-002\), so nothing is deployed/);
   assert.doesNotMatch(confirmText, /same request key/);
   assert.match(deploymentCancelConfirm(op(A, { kind: "set_readers", phase: "accepted" }), true), /Change reader replicas[\s\S]*withdraws it for good[\s\S]*same request key/);
+  assert.match(deploymentCancelConfirm(op(A, { kind: "transfer", phase: "reserved" }), false), /^Cancel operation a{32}\?\nIt is: Transfer writer \(command line only\) for tenant c{32}/);
 
   // Retry rules: an unknown outcome keeps the key; a definite answer discards it.
   for (const error of [new Error("network down"), fail(408, "timeout"), fail(429, "rate_limited"), fail(500, "internal_error"), fail(503, "operation_store_unavailable"),
     fail(409, "lifecycle_conflict"), fail(422, "invalid_input")]) assert.equal(deploymentRetryable(error), true, error.message);
   for (const error of [fail(400, "operation_request_invalid"), fail(409, "operation_request_conflict"), fail(409, "operation_generation_stale"),
-    fail(404, "operation_not_found"), fail(404, "route_missing"), fail(401, "admin_auth_required"), fail(403, "read_only"), fail(409, "transition_unavailable")])
+    fail(404, "operation_not_found"), fail(404, "route_missing"), fail(401, "admin_auth_required"),     fail(403, "read_only"), fail(409, "transition_unavailable"),
+        fail(409, "transfer_cli_only")])
     assert.equal(deploymentRetryable(error), false, error.message);
   assert.match(deploymentExplain(Object.assign(fail(503, "operation_store_unavailable"), { deployRetry: true })),
     /^HTTP 503: operation_store_unavailable: x\nThe operation store could not be read or written right now\. Try again shortly\.\nThe server may already have recorded this/);
@@ -1654,16 +1660,22 @@ async function tenantDeploymentWriteTests() {
   const sourceOf = (path) => { const text = fs.readFileSync(path, "utf8"); const cut = text.search(/#\[cfg\(test\)\]\s*mod tests/); return cut < 0 ? text : text.slice(0, cut); };
   const raising = /(?:ApiError::new\(\s*StatusCode::[A-Z_]+,\s*|\bconflict\(\s*|lifecycle_error\(\s*|\bunavailable\(\s*)"([a-z][a-z0-9_]*)"/g;
   const raised = new Set();
-  for (const path of ["src/server/tenant_provisioning.rs", "src/server/tenant_provisioning/admin.rs", "src/server/control_state.rs"])
+  // DD-009 decision 23(a): the transfer verbs run through admin.rs too, so their own codes are scanned as well.
+  for (const path of ["src/server/tenant_provisioning.rs", "src/server/tenant_provisioning/admin.rs", "src/server/control_state.rs",
+    "src/server/tenant_provisioning/transfer.rs", "src/server/tenant_provisioning/binding.rs", "src/server/failover_lifecycle.rs"])
     for (const match of sourceOf(path).matchAll(raising)) raised.add(match[1]);
   // Raised only by the cloud worker, actuators, migration and rollback, or control-state setup: never by the routes this panel calls.
   // (Credential delivery codes are raised by the delivery actions, which this panel now calls, so they need hints.)
   // actuator_fence_stale needs a fenced caller presenting its claim epoch; the panel's reads and actions never present one.
   // lifecycle_managed_tenant (DD-009 CR-S5-L5) refuses legacy control edits and the legacy admin tenant deletion, never a deployment route.
+  // The transfer and lifecycle codes (DD-009 decision 23(a)) come only from the command line's transfer verbs: no route accepts a
+  // transfer. The cancel route refuses one with transfer_cli_only before anything is recorded, so that code is explained.
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
-    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_managed_tenant", "migration_source_released",
+    "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_cancellation_requested", "lifecycle_guard_held",
+    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released",
     "projection_freshness_unproven", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch",
-    "tenant_migration_ack_required"]);
+    "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_refused",
+    "transfer_target_not_managed"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
   assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
     "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS (tenant-deployments.js)");
@@ -1682,6 +1694,8 @@ async function tenantDeploymentWriteTests() {
   assert.doesNotMatch(DEPLOY_HINTS.invalid_input, /^The request is recorded/);
   assert.match(DEPLOY_HINTS.invalid_input, /may already have recorded[\s\S]*fails the same way/);
   assert.match(DEPLOY_HINTS.tenant_id_conflict, /stays recorded \(Load operations lists it\)/);
+  // transfer.rs cli_only(): the cancel route refuses a transfer before recording anything; the hint names the CLI verbs.
+  assert.match(DEPLOY_HINTS.transfer_cli_only, /only from the command line[\s\S]*coordination store[\s\S]*Nothing was recorded[\s\S]*tenant-deployment work or cancel[\s\S]*--operation[\s\S]*--authority-target-file/);
   assert.match(DEPLOY_HINTS.tenants_commit_indeterminate, /refresh the Tenants list[\s\S]*same request key/);
   for (const code of ["readers_in_progress", "retirement_in_progress", "withdrawal_capacity"]) assert.match(DEPLOY_HINTS[code], /cancel may stay recorded/, code);
 
@@ -1829,21 +1843,18 @@ async function tenantDeploymentWriteTests() {
     assert.ok(body, `enum ${name} not found`);
     return [...body.replace(/\/\/.*$/gm, "").replace(/#\[[^\]]*\]/g, "").matchAll(/^\s*([A-Z][A-Za-z]*)\s*(?:[,{(]|$)/gm)].map((m) => camel(m[1]));
   };
-  // DD-009 decision 23(a) addendum: `transfer` is CLI-only (`tenant-deployment transfer-report|transfer|work`) and the
-  // panel has no label for it yet. The final UI task adds a plain label to DEPLOY_KINDS, removes it here and recaptures
-  // the tours. Any other kind the panel does not label still fails below, and so does a kind listed in both.
-  const CLI_ONLY_KINDS = new Set(["transfer"]);
-  for (const kind of CLI_ONLY_KINDS) assert.ok(!Object.hasOwn(DEPLOY_KINDS, kind), `${kind} is labelled in DEPLOY_KINDS and listed in CLI_ONLY_KINDS`);
-  assert.deepEqual([...Object.keys(DEPLOY_KINDS), ...CLI_ONLY_KINDS].sort(), variants(sourceOf("src/server/control_state.rs"), "OperationKind").sort());
+  assert.deepEqual(Object.keys(DEPLOY_KINDS).sort(), variants(sourceOf("src/server/control_state.rs"), "OperationKind").sort());
   const terminal = variants(sourceOf("src/server/tenant_provisioning.rs"), "TerminalOutcome").sort();
-  assert.deepEqual(terminal, ["cancelled", "retired", "succeeded"]);
-  for (const phase of terminal) assert.equal(deploymentTerminal({ phase, observed: {} }), true, phase);
+  // DD-009 decision 28(b): `transferred` is a terminal outcome, not a phase: admin.rs renders it as "succeeded".
+  assert.deepEqual(terminal, ["cancelled", "retired", "succeeded", "transferred"]);
+  const terminalPhases = terminal.filter((outcome) => outcome !== "transferred");
+  for (const phase of terminalPhases) assert.equal(deploymentTerminal({ phase, observed: {} }), true, phase);
   const admin = sourceOf("src/server/tenant_provisioning/admin.rs");
   const render = admin.match(/\nfn shown\([\s\S]*?\n\}/)?.[0];
   assert.ok(render, "the phase match in admin.rs shown() was not found");
   const rendered = [...new Set([...render.matchAll(/=>\s*\(\s*"([a-z_]+)"/g)].map((m) => m[1]))].sort();
   assert.deepEqual(Object.keys(DEPLOY_PHASES).sort(), rendered, "DEPLOY_PHASES must list exactly the phases admin.rs renders");
-  assert.deepEqual(Object.keys(DEPLOY_PHASES).filter((phase) => deploymentTerminal({ phase, observed: {} })).sort(), terminal);
+  assert.deepEqual(Object.keys(DEPLOY_PHASES).filter((phase) => deploymentTerminal({ phase, observed: {} })).sort(), terminalPhases);
 
   // ---- Wiring against a fake backend ----
   reset(); timers.length = 0;

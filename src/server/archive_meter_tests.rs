@@ -415,3 +415,40 @@ async fn disposable_group_and_queued_writes_cannot_oversubscribe() {
         );
     }
 }
+
+/// DD-009 S3 (f), coordinator condition 2: no other writer gets the engine
+/// meter. A legacy writer authority and a disabled fence both refuse to
+/// install one, and the database then commits unmetered. A disposable
+/// fence's meter still installs on that database afterwards, so the refused
+/// calls installed nothing.
+#[test]
+fn install_meter_refuses_every_other_fence_and_installs_nothing() {
+    let memory = Arc::new(Memory::default());
+    let store = AuthorityStore::new(memory.clone(), "test/".into());
+    let prepared = store
+        .create("installation", "scope", "0123456789abcdef")
+        .unwrap();
+    let (claim, _) = store.claim(&prepared, 1).unwrap();
+    let legacy = WriterFence::new(store, claim);
+    legacy.transition(State::Recovering).unwrap();
+    legacy.transition(State::Serving).unwrap();
+    let mut db = base();
+    for fence in [legacy, WriterFence::disabled()] {
+        assert_eq!(
+            fence.install_meter(&mut db).unwrap_err(),
+            super::admission::NOT_DISPOSABLE
+        );
+    }
+    put(&mut db, 1).unwrap();
+    assert_eq!(db.sequence, 3);
+    let budget = Budget {
+        commits: 1,
+        bytes: 1 << 20,
+    };
+    let (_, _, disposable) = disposable_fence(&Arc::new(Memory::default()), budget, 9);
+    disposable.install_meter(&mut db).unwrap();
+    assert_eq!(
+        commit_refusal(&put(&mut db, 2).unwrap_err()),
+        Some(CommitRefusal::ArchiveNotReady)
+    );
+}

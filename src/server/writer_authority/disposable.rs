@@ -92,10 +92,13 @@ impl WriterAuthority {
     /// (creating it if absent), reads the authority once and refuses a
     /// record this writer cannot claim, plans the exact-base restore from
     /// metadata and refuses it unless the measured free space at the root
-    /// covers it, and only then registers a fresh attempt (intent, then
-    /// directory) and restores the exact base into it. Returns the restore
-    /// report. One shot: a second call, or one after
-    /// [`Self::prepare_database`], is refused.
+    /// covers it. Only then does it draw the attempt's nonce, register its
+    /// restore with the injection seam and announce it (test and
+    /// fault-barrier builds; review G6), allocate the fresh attempt (intent,
+    /// then directory; an existing one is `writer_image_attempt_exists`) and
+    /// restore the exact base into it. Returns the restore report. One
+    /// shot: a second call, or one after [`Self::prepare_database`], is
+    /// refused.
     #[doc(hidden)]
     pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
         if self.prepared.is_some() || self.image.is_some() {
@@ -131,40 +134,49 @@ impl WriterAuthority {
         if record.phase != Phase::Recovering || base.epoch >= record.epoch {
             return Err(mismatch("the base must precede the recovering epoch"));
         }
-        let nonce = image::new_nonce()?;
         // Decision 24: capacity admission precedes the attempt, from the
         // exact base's metadata (no pin, no payload) and the same
         // observation, measured at the validated root. Until S6's
         // reservation lands this is the fail-closed free-space check.
         let plan = self.sets.restore_plan(&base).map_err(restore_error)?;
         image::check_space(root.path(), plan.needed())?;
-        let mut attempt = Attempt::allocate(
-            &root,
-            AttemptRecord {
-                installation_id: record.installation_id.clone(),
-                scope_id: record.scope_id.clone(),
-                lineage: record.lineage.clone(),
-                target: self.target.clone(),
-                epoch: record.epoch,
-                nonce: nonce.hex(),
-                revision: record.revision.clone(),
-                etag: observed.etag.clone(),
-                base: BaseRef {
-                    set_id: base.set_id.clone(),
-                    epoch: base.epoch,
-                    sequence: base.sequence,
-                    manifest_sha256: base.manifest_sha256.clone(),
-                },
+        // Review G6: the nonce and the attempt's paths, with no filesystem
+        // effect. The restore's injection registration (its staging path
+        // only) and the S7 announcement come before the allocation, so a
+        // harness at the continue gate can arm the restore or occupy the
+        // attempt; a registration ends with the restore or the start.
+        let nonce = image::new_nonce()?;
+        let planned = AttemptRecord {
+            installation_id: record.installation_id.clone(),
+            scope_id: record.scope_id.clone(),
+            lineage: record.lineage.clone(),
+            target: self.target.clone(),
+            epoch: record.epoch,
+            nonce: nonce.hex(),
+            revision: record.revision.clone(),
+            etag: observed.etag.clone(),
+            base: BaseRef {
+                set_id: base.set_id.clone(),
+                epoch: base.epoch,
+                sequence: base.sequence,
+                manifest_sha256: base.manifest_sha256.clone(),
             },
-            now(),
-        )?;
+        };
         let site = Site {
             tenant: record.scope_id.clone(),
             attempt: nonce.hex(),
             epoch: record.epoch,
             request: None,
         };
-        match self.restore_image(&mut attempt, &observed, &base, &site) {
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        let injectable =
+            Injectable::open(&site.attempt, &image::planned_download(&root, &planned))?;
+        announce(&site, &self.store)?;
+        let mut attempt = Attempt::allocate(&root, planned, now())?;
+        let restored = self.restore_image(&mut attempt, &observed, &base, &site);
+        #[cfg(any(test, feature = "ha-fault-barriers"))]
+        drop(injectable);
+        match restored {
             Ok((lineage, report)) => {
                 self.image = Some(PreparedImage {
                     attempt,
@@ -181,12 +193,12 @@ impl WriterAuthority {
         }
     }
 
-    /// Section 9 step 6 inside the registered attempt: the S7 announcement,
-    /// then the verified restore installed as the attempt's database. Each
-    /// archived checkpoint it replays reaches `during-restore-replay` at
-    /// the attempt's site (decision 22(d), S2d ruling). A full volume on
-    /// the way is `writer_image_space_insufficient` (decisions 16a and 22).
-    /// Returns the restored lineage and the report.
+    /// Section 9 step 6 inside the allocated attempt, after its S7
+    /// announcement: the verified restore installed as the attempt's
+    /// database. Each archived checkpoint it replays reaches
+    /// `during-restore-replay` at the attempt's site (decision 22(d), S2d
+    /// ruling). A full volume on the way is `writer_image_space_insufficient`
+    /// (decisions 16a and 22). Returns the restored lineage and the report.
     fn restore_image(
         &self,
         attempt: &mut Attempt,
@@ -195,14 +207,12 @@ impl WriterAuthority {
         site: &Site,
     ) -> Result<(u64, Value), String> {
         let download = attempt.download();
-        #[cfg(any(test, feature = "ha-fault-barriers"))]
-        let injectable = Injectable::open(&site.attempt, &download)?;
-        announce(site, &self.store)?;
         create_private_subdir(&download)
             .map_err(|error| image::io_refusal("create the restore staging directory", error))?;
         let restored = {
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             let _replay = super::super::writer_fence::barrier_site::enter(Some(site.clone()));
+            let watch = image::LocalFull::watch();
             restore_base(
                 &self.sets,
                 &observed.record,
@@ -211,10 +221,9 @@ impl WriterAuthority {
                 "writer image restore",
                 MAX_DATABASE_BYTES,
             )
+            .map_err(|error| image::full_volume(&watch, error))
         };
-        #[cfg(any(test, feature = "ha-fault-barriers"))]
-        drop(injectable);
-        let (staged, lineage) = restored.map_err(image::full_volume)?;
+        let (staged, lineage) = restored?;
         let installed = attempt.database();
         rename_no_replace(&staged, &installed)
             .map_err(|error| image::io_refusal("install the restored database", error))?;
@@ -248,7 +257,8 @@ impl WriterAuthority {
 
 /// S7 hook item 3, test and fault-barrier builds only: announce this
 /// attempt to the control channel and attach the writer's own authority
-/// store, before the restore and every startup barrier.
+/// store, before the attempt is allocated (review G6), the restore and every
+/// startup barrier.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 fn announce(site: &Site, store: &AuthorityStore) -> Result<(), String> {
     let failed = |error: barrier::control::Error| format!("ha_control_failed: {error}");
@@ -269,9 +279,10 @@ fn announce(_site: &Site, _store: &AuthorityStore) -> Result<(), String> {
 
 /// S2d `inject-storage-full` (decision 22(b)), test and fault-barrier
 /// builds only: an attempt's restore accepts injections under its staging
-/// directory from before its announcement, whose continue gate is where the
-/// harness arms one, until this guard drops as the restore ends. An unspent
-/// injection ends with it, and a later one is late.
+/// path from before its announcement, whose continue gate is where the
+/// harness arms one, and so before the attempt is allocated (review G6),
+/// until this guard drops as the restore ends or the start stops first. An
+/// unspent injection ends with it, and a later one is late.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 struct Injectable<'a>(&'a str);
 

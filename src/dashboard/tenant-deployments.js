@@ -44,7 +44,10 @@
   // Nothing here deploys anything: the server only records intents while cloud execution is blocked (OD-002).
   const DEPLOY_OPERATIONS = "/v1/admin/tenant-deployment-operations";
   const DEPLOY_PAGE = 20;
-  const DEPLOY_KINDS = { create: "Create tenant", set_readers: "Change reader replicas", migrate: "Move tenant", retire: "Retire tenant" };
+  const DEPLOY_KINDS = {
+    create: "Create tenant", set_readers: "Change reader replicas", migrate: "Move tenant", retire: "Retire tenant",
+    transfer: "Transfer writer (command line only)",
+  };
   const DEPLOY_PHASES = {
     accepted: "Recorded, nothing reserved yet",
     reserved: "Reserved, waiting for cloud execution",
@@ -119,6 +122,7 @@
     lifecycle_transition_unavailable: "The tenant's current routing does not allow this change. Nothing changed.",
     route_epoch_regression: "The server refused this change because it would lower the authority epoch of the tenant's published route or take writer authority away from it. This is not expected from this panel. Nothing was published by this attempt. Select Check status first, then send the request again only if it is still needed; if it happens again, check the server log.",
     retirement_receipt_mismatch: "The receipt does not match the tenant's current route. Copy the receipt from the tenant's latest finished operation (Check status shows it), then submit a new retirement.",
+    transfer_cli_only: "Writer transfers run only from the command line: their work and cancel act on the target's coordination store, which this server does not connect to. Nothing was recorded. Run vlite-server tenant-deployment work or cancel with --operation set to this operation's ID and --authority-target-file naming that store.",
     control_state_missing: "The control-state object named in --tenant-deployments-file does not exist yet. Initialize it first (see the HA guide).",
     control_state_unavailable: "The control-state store could not be reached. Try again shortly.",
     control_state_indeterminate: "The control-state store did not give a definite answer. Try again shortly.",
@@ -171,6 +175,12 @@
     }
     if (kind === "retire") return "Remove the route and stop the apps; all data is kept";
     if (kind === "migrate") return "Move the tenant to another writer";
+    if (kind === "transfer") {
+      const text = (value) => typeof value === "string" && value !== "" ? value : "--";
+      const target = object(d.target) ? d.target : {};
+      const ack = object(d.acknowledgement) ? d.acknowledgement : {};
+      return `Hand the writer over to managed target ${text(target.target_id)}, accepting loss report ${text(ack.report_id)}; runs only from the command line`;
+    }
     return "--";
   }
   function deploymentView(op) {
@@ -614,6 +624,7 @@
     "tenant_id_conflict", "tenant_deployment_action_unknown", "operation_not_found", "action_request_conflict",
     "operation_generation_stale", "retirement_required", "operation_terminal", "transition_unavailable",
     "irreversible_ack_required", "pin_scope_unproven", "readers_in_progress", "retirement_in_progress", "withdrawal_capacity",
+    "transfer_cli_only",
   ]);
   function deploymentRetryable(error) {
     const status = error?.status;

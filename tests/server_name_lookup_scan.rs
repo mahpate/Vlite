@@ -481,25 +481,46 @@ fn without_test_items(text: &str) -> String {
     String::from_utf8(out).expect("blanking keeps UTF-8")
 }
 
-/// An out-of-line module (`mod x;`) declared at the top level of a file.
+/// An out-of-line module (`mod x;`) a file declares, at its top level or
+/// inside inline modules (`mod a { mod x; }`).
 #[derive(Debug, PartialEq, Eq)]
 struct ModuleDecl {
     name: String,
-    /// Declared under `#[cfg(test)]`.
+    /// Declared under `#[cfg(test)]`, or inside an inline module that is (at
+    /// any depth).
     test: bool,
-    /// The `#[path = "..."]` of the declaration, relative to the directory of
-    /// the declaring file.
+    /// The `#[path = "..."]` of the declaration: relative to the directory of
+    /// the declaring file at its top level, and to the inline module's
+    /// directory inside one.
     path: Option<String>,
+    /// The inline modules the declaration is nested in, outermost first.
+    inline: Vec<String>,
 }
 
-/// The modules `source` declares. `blanked` is `blank(source)`: it keeps every
-/// offset, so the text of a `#[path]` string is read from `source`.
+/// The modules `source` declares, at its top level and inside its inline
+/// modules (not inside functions or other items). `blanked` is
+/// `blank(source)`: it keeps every offset, so the text of a `#[path]` string
+/// is read from `source`.
 fn module_declarations(source: &str, blanked: &str) -> Vec<ModuleDecl> {
-    let bytes = blanked.as_bytes();
     let mut out = Vec::new();
+    declarations_in(source, blanked, 0..blanked.len(), &[], false, &mut out);
+    out
+}
+
+/// The module declarations of the items in `range` of `blanked`, which lie
+/// inside the inline modules `inline` (`test`: one of them is test-only).
+fn declarations_in(
+    source: &str,
+    blanked: &str,
+    range: std::ops::Range<usize>,
+    inline: &[String],
+    test: bool,
+    out: &mut Vec<ModuleDecl>,
+) {
+    let bytes = blanked.as_bytes();
     let mut attributes: Vec<(String, usize, usize)> = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
+    let mut at = range.start;
+    while at < range.end {
         if bytes[at].is_ascii_whitespace() {
             at += 1;
         } else if bytes[at] == b'#' {
@@ -530,38 +551,75 @@ fn module_declarations(source: &str, blanked: &str) -> Vec<ModuleDecl> {
             }
             at = close + 1;
         } else {
-            let end = item_end(bytes, at);
+            let end = item_end(bytes, at).min(range.end);
             let item = blanked[at..end].trim_end();
-            let words: Vec<&str> = item.split_whitespace().take(3).collect();
-            let name = match words.as_slice() {
-                ["mod", name, ..] if item.ends_with(';') => {
-                    Some(name.trim_end_matches(';').to_owned())
-                }
-                ["pub" | "pub(super)" | "pub(crate)", "mod", name, ..] if item.ends_with(';') => {
-                    Some(name.trim_end_matches(';').to_owned())
-                }
-                _ => None,
-            };
-            if let Some(name) = name {
-                let test = attributes
+            let test = test
+                || attributes
                     .iter()
                     .any(|(compact, ..)| requires_test(compact));
-                let path = attributes
-                    .iter()
-                    .find(|(compact, ..)| compact.starts_with("path="))
-                    .and_then(|(_, from, to)| {
-                        let literal = &source[*from..*to];
-                        let first = literal.find('"')?;
-                        let last = literal.rfind('"')?;
-                        (last > first).then(|| literal[first + 1..last].to_owned())
+            match module_item(item) {
+                Some((name, None)) => {
+                    let path = attributes
+                        .iter()
+                        .find(|(compact, ..)| compact.starts_with("path="))
+                        .and_then(|(_, from, to)| {
+                            let literal = &source[*from..*to];
+                            let first = literal.find('"')?;
+                            let last = literal.rfind('"')?;
+                            (last > first).then(|| literal[first + 1..last].to_owned())
+                        });
+                    out.push(ModuleDecl {
+                        name,
+                        test,
+                        path,
+                        inline: inline.to_vec(),
                     });
-                out.push(ModuleDecl { name, test, path });
+                }
+                Some((name, Some(brace))) => {
+                    let open = at + brace;
+                    let close = matching_brace(bytes, open);
+                    let mut nested = inline.to_vec();
+                    nested.push(name);
+                    declarations_in(source, blanked, open + 1..close, &nested, test, out);
+                }
+                None => {}
             }
             attributes.clear();
             at = end;
         }
     }
-    out
+}
+
+/// The module an item declares, with any visibility: `mod name;` (`None`),
+/// or `mod name { .. }` with the offset of its `{` in `item`.
+fn module_item(item: &str) -> Option<(String, Option<usize>)> {
+    let mut rest = item;
+    if let Some(after) = rest.strip_prefix("pub") {
+        let trimmed = after.trim_start();
+        rest = match trimmed.strip_prefix('(') {
+            Some(scope) => scope.split_once(')')?.1,
+            None if after.starts_with(char::is_whitespace) => trimmed,
+            None => return None,
+        };
+    }
+    let after = rest.trim_start().strip_prefix("mod")?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = after.trim_start();
+    let length = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    let (name, tail) = after.split_at(length);
+    if name.is_empty() {
+        return None;
+    }
+    let tail = tail.trim_start();
+    match tail.as_bytes().first() {
+        Some(b';') => Some((name.to_owned(), None)),
+        Some(b'{') => Some((name.to_owned(), Some(item.len() - tail.len()))),
+        _ => None,
+    }
 }
 
 fn parse_modules(source: &str) -> Vec<ModuleDecl> {
@@ -708,12 +766,18 @@ fn server_files(root: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The module file(s) `mod name;` of `parent` can denote.
-fn module_files(parent: &str, name: &str) -> [String; 2] {
-    let directory = match parent.strip_suffix("/mod.rs") {
+/// The directory a file's out-of-line modules resolve in: `a/b` for `a/b.rs`,
+/// `a` for `a/mod.rs`.
+fn module_directory(parent: &str) -> String {
+    match parent.strip_suffix("/mod.rs") {
         Some(directory) => directory.to_owned(),
         None => parent.strip_suffix(".rs").unwrap().to_owned(),
-    };
+    }
+}
+
+/// The module file(s) `mod name;` of `parent` can denote.
+fn module_files(parent: &str, name: &str) -> [String; 2] {
+    let directory = module_directory(parent);
     [
         format!("{directory}/{name}.rs"),
         format!("{directory}/{name}/mod.rs"),
@@ -735,22 +799,42 @@ fn join_relative(directory: &str, relative: &str) -> String {
     parts.join("/")
 }
 
-/// The files a declaration of `parent` can denote: its `#[path]` (relative to
-/// the directory of the declaring file) or the usual module file names.
+/// The files a declaration of `parent` can denote (Rust's module path rules).
+/// At the top level, its `#[path]` is relative to the directory of the
+/// declaring file, else it names the usual module files. Inside inline
+/// modules (`mod a { mod b { mod x; } }`), both resolve in the module
+/// directory followed by the inline modules' names (`.../a/b`), a `#[path]`
+/// included.
 fn module_candidates(parent: &str, declaration: &ModuleDecl) -> Vec<String> {
+    let inline = || {
+        declaration
+            .inline
+            .iter()
+            .fold(module_directory(parent), |directory, module| {
+                format!("{directory}/{module}")
+            })
+    };
     match &declaration.path {
-        Some(path) => {
+        Some(path) if declaration.inline.is_empty() => {
             let directory = parent
                 .rsplit_once('/')
                 .map_or("", |(directory, _)| directory);
             vec![join_relative(directory, path)]
         }
-        None => module_files(parent, &declaration.name).to_vec(),
+        Some(path) => vec![join_relative(&inline(), path)],
+        None => {
+            let directory = inline();
+            vec![
+                format!("{directory}/{}.rs", declaration.name),
+                format!("{directory}/{}/mod.rs", declaration.name),
+            ]
+        }
     }
 }
 
-/// The files only test code includes: modules declared under `#[cfg(test)]`,
-/// and every module such a file declares in turn.
+/// The files only test code includes: modules declared under `#[cfg(test)]`
+/// or inside an inline module that is, and every module such a file declares
+/// in turn.
 fn test_only_files(sources: &BTreeMap<String, String>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut queue = Vec::new();
@@ -1079,9 +1163,10 @@ mod graph_json;
 mod inline { mod hidden; }
 fn not_a_module() { mod local; }
 "#;
-    let declared: Vec<_> = parse_modules(source)
-        .into_iter()
-        .map(|module| (module.name, module.test, module.path))
+    let modules = parse_modules(source);
+    let declared: Vec<_> = modules
+        .iter()
+        .map(|module| (module.name.clone(), module.test, module.path.clone()))
         .collect();
     assert_eq!(
         declared,
@@ -1104,8 +1189,14 @@ fn not_a_module() { mod local; }
                 false,
                 Some("../bin/tool_support/graph_json.rs".to_owned())
             ),
+            ("hidden".to_owned(), true, None),
         ]
     );
+    let nested: Vec<_> = modules
+        .iter()
+        .map(|module| module.inline.join("::"))
+        .collect();
+    assert_eq!(nested, ["", "", "", "", "", "", "inline"]);
     assert_eq!(
         module_files("src/server/memory.rs", "pins_recall"),
         [
@@ -1215,6 +1306,64 @@ fn files_only_test_code_includes_are_found_through_paths_and_nesting() {
             "src/server/tests/extra.rs",
             "src/server/tests/first.rs",
             "src/server/tests/first/deep.rs",
+        ]
+    );
+}
+
+#[test]
+fn files_declared_inside_inline_test_modules_are_test_only() {
+    let sources: BTreeMap<String, String> = [
+        // `#[cfg(test)] mod tests { mod x; }`: x is test-only, and so is
+        // every module x declares in turn.
+        (
+            "src/server/admin.rs",
+            "fn serve() {}\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {}\n    mod x;\n}\n",
+        ),
+        ("src/server/admin/tests/x.rs", "mod leaf;\n"),
+        ("src/server/admin/tests/x/leaf.rs", ""),
+        // `mod inner { mod y; }`: y is still scanned.
+        ("src/server/host.rs", "pub(crate) mod inner {\n    mod y;\n}\n"),
+        ("src/server/host/inner/y.rs", ""),
+        // Depth: `#[cfg(test)] mod a { mod b { mod z; } }`: z is test-only.
+        (
+            "src/server/deep.rs",
+            "#[cfg(test)]\nmod a {\n    pub(in crate::server) mod b {\n        mod z;\n    }\n}\n",
+        ),
+        ("src/server/deep/a/b/z.rs", ""),
+        // A #[path] inside an inline cfg(test) module is relative to that
+        // inline module's directory.
+        (
+            "src/server/pathed.rs",
+            "#[cfg(test)]\nmod t {\n    #[path = \"../shared.rs\"]\n    mod p;\n}\n",
+        ),
+        ("src/server/pathed/shared.rs", ""),
+        ("src/server/shared.rs", ""),
+        // A mod-rs file: cfg(all(test, ..)) makes the inline module test-only,
+        // cfg(any(test, ..)) does not.
+        (
+            "src/server/kv/mod.rs",
+            "#[cfg(all(test, feature = \"grpc\"))]\nmod t {\n    mod w;\n}\n#[cfg(any(test, feature = \"grpc\"))]\nmod e {\n    mod v;\n}\n",
+        ),
+        ("src/server/kv/t/w.rs", ""),
+        ("src/server/kv/e/v.rs", ""),
+        // A module declared in a function body is not descended into.
+        (
+            "src/server/body.rs",
+            "#[cfg(test)]\nfn f() {\n    #[path = \"q.rs\"]\n    mod q;\n}\n",
+        ),
+        ("src/server/q.rs", ""),
+    ]
+    .into_iter()
+    .map(|(file, source)| (file.to_owned(), source.to_owned()))
+    .collect();
+    assert_eq!(
+        test_only_files(&sources).into_iter().collect::<Vec<_>>(),
+        [
+            "src/server/admin/tests/x.rs",
+            "src/server/admin/tests/x/leaf.rs",
+            "src/server/deep/a/b/z.rs",
+            "src/server/kv/t/w.rs",
+            "src/server/pathed/shared.rs",
         ]
     );
 }

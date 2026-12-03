@@ -3857,6 +3857,7 @@ fn anchor_of(
             (anchor, terminal, Some(planned_route))
         }
         TerminalOutcome::Retired => return Err(mismatch()),
+        TerminalOutcome::Transferred { .. } => return Err(mismatch()),
     };
     let TerminalOutcome::Succeeded { receipt } = terminal.outcome else {
         return Err(mismatch());
@@ -4144,5 +4145,9 @@ pub(super) fn terminal_ready(
                 )),
             }
         }
+        // DD-009 decision 28: a transfer takes no cloud step. Its evidence
+        // is its sealed phase two, which the seal reads before this and the
+        // release reads again.
+        TerminalOutcome::Transferred { .. } => Ok(()),
     }
 }

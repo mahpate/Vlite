@@ -368,7 +368,7 @@ fn attempt_registers_its_intent_before_creating_its_directory() {
         .err()
         .expect("a foreign directory is never adopted");
     assert!(
-        error.starts_with("writer_authority_unavailable: "),
+        error.starts_with("writer_image_attempt_exists: the attempt's directory already exists"),
         "{error}"
     );
     let intent: Intent = read(
@@ -488,7 +488,7 @@ fn every_allocation_is_a_new_attempt_and_never_reuses_one() {
     // The same nonce again is refused and changes nothing.
     let error = Attempt::allocate(&root, record([1; 16]), 3).err().unwrap();
     assert!(
-        error.starts_with("writer_authority_unavailable: "),
+        error.starts_with("writer_image_attempt_exists: the attempt's intent already exists"),
         "{error}"
     );
     assert_eq!(files(root.path()), after);

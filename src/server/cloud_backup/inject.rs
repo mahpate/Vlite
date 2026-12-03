@@ -35,12 +35,14 @@ struct Armed {
     consumed: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// One attempt's registered restore: its staging directory, and whether
-/// the restore has ended.
+/// One attempt's registered restore: its staging directory, whether the
+/// restore has ended, and the phases armed by nonce (review F4: each once
+/// until the restore ends, so a spent injection is never re-armed).
 struct Registered {
     attempt: String,
     dir: PathBuf,
     closed: bool,
+    armed: Vec<Phase>,
 }
 
 // Lock order: `REGISTERED`, then `ARMED`.
@@ -111,6 +113,7 @@ pub(in crate::server) fn register(attempt: &str, dir: &Path) -> Result<(), Strin
         attempt: attempt.to_owned(),
         dir: dir.to_path_buf(),
         closed: false,
+        armed: Vec::new(),
     });
     Ok(())
 }
@@ -136,8 +139,8 @@ pub(in crate::server) fn close(attempt: &str) -> usize {
 /// restore, under its registered staging directory, once; `consumed`
 /// reports the failed write. Refuses an unregistered attempt
 /// (`storage_full_mismatch`), an ended restore (`storage_full_late`), a
-/// phase already armed (`storage_full_conflict`) and occurrence 0
-/// (`storage_full_invalid`).
+/// phase already armed for this attempt, even one whose injection was spent
+/// (`storage_full_conflict`), and occurrence 0 (`storage_full_invalid`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::server) fn arm_attempt(
     attempt: &str,
@@ -145,9 +148,9 @@ pub(in crate::server) fn arm_attempt(
     occurrence: u64,
     consumed: Box<dyn FnOnce() + Send>,
 ) -> Result<(), String> {
-    let registered = registered();
+    let mut registered = registered();
     let entry = registered
-        .iter()
+        .iter_mut()
         .find(|entry| entry.attempt == attempt)
         .ok_or_else(|| {
             "storage_full_mismatch: no restore of this attempt is registered".to_owned()
@@ -155,7 +158,12 @@ pub(in crate::server) fn arm_attempt(
     if entry.closed {
         return Err("storage_full_late: this attempt's restore has ended".into());
     }
-    arm_with(&mut armed(), &entry.dir, phase, occurrence, Some(consumed))
+    if entry.armed.contains(&phase) {
+        return Err("storage_full_conflict: this attempt's write was already armed".into());
+    }
+    arm_with(&mut armed(), &entry.dir, phase, occurrence, Some(consumed))?;
+    entry.armed.push(phase);
+    Ok(())
 }
 
 /// Counts one `phase` write at `path`, and fails the armed occurrence with
@@ -243,8 +251,9 @@ mod tests {
     /// S2d `inject-storage-full` (decision 22(b)): an attempt's injection is
     /// armed by its nonce only while its registered restore is open, under
     /// that restore's staging directory. It fails one write of its phase
-    /// there, and its consumption is reported once. The restore's end closes
-    /// the attempt: an unspent injection is removed, and a later one is late.
+    /// there, and its consumption is reported once; that phase is never
+    /// armed again for the attempt (review F4). The restore's end closes the
+    /// attempt: an unspent injection is removed, and a later one is late.
     #[test]
     fn an_attempt_injection_is_armed_only_while_its_restore_is_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -285,6 +294,11 @@ mod tests {
         consumption.try_recv().expect("the consumption is reported");
         write(&inside, Phase::DownloadWrite).unwrap();
         assert!(consumption.try_recv().is_err(), "once");
+        refused(
+            arm_attempt(&attempt, Phase::DownloadWrite, 1, noop()),
+            "storage_full_conflict",
+        );
+        write(&inside, Phase::DownloadWrite).unwrap();
         arm_attempt(&attempt, Phase::ReplayWrite, 1, noop()).unwrap();
         assert_eq!(
             close(&attempt),
