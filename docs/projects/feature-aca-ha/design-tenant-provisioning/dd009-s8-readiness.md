@@ -407,7 +407,7 @@
     - the ruling's bases `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `ASMFLAGS` and `ARFLAGS`, plus `RANLIBFLAGS`, `CXXSTDLIB` and `NVCC`, which `cc` 1.9.0 also reads with target prefixes;
     - each base plain, as `HOST_<base>` and `TARGET_<base>`, and as `<base>_<target>`, with the target as written or with its `-` and `.` as `_` (`cc`'s `target_envs`). The `<base>_` form also covers `cc`'s own switches, such as `CC_FORCE_DISABLE` and `CC_ENABLE_DEBUG_OUTPUT`. Only these forms may hold lower case, `-` and `.`; on Windows, names are upper-cased like the others;
     - `CRATE_CC_NO_DEFAULTS`, from the ruling;
-    - additions for coordinator review: `CROSS_COMPILE` (`cc`'s tool-name prefix), `CL` and `_CL_` (options added to every cl.exe run), `LINK` and `_LINK_` (options added to every link.exe run, including rustc's final link), and `CCC_OVERRIDE_OPTIONS` (clang's command-line override).
+    - additions the coordinator confirmed: `CROSS_COMPILE`, the prefix `cc` discovers its tools by (it runs `<prefix>gcc`, `<prefix>ar` and so on), so it is tool discovery, not just options; `CL` and `_CL_` (options added to every cl.exe run); `LINK` and `_LINK_` (options added to every link.exe run, including rustc's final link); and `CCC_OVERRIDE_OPTIONS` (clang's command-line override).
   - Kept, as the ruling accepts: compiler and linker discovery, which is `PATH`, the Visual Studio variables, `INCLUDE`, `LIB`, `LIBPATH` and `EXTERNAL_INCLUDE`. On a Linux driver, gcc's and clang's search variables (`CPATH`, `C_INCLUDE_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX`) are the same kind. All of them are the same trust class as `rustc` from `PATH`: identified, not pinned.
   - Recorded: `binaryToolchain`, the compilers and linker the binary itself carries. It is read from the bytes alone, with nothing run and nothing built again:
     - a PE from MSVC's link.exe has a Rich header, which lists `product`, `build` and `count` for each tool build that produced linked objects. The record keeps all of them plus the linker version. The C runtime's objects appear with Microsoft's builds, and ring's C appears as product 260 (cl.exe's C compiler) with the local build;
@@ -442,10 +442,12 @@
 - **What it is.** `s8-scenarios.ps1` says how the campaign qualifies each case of the protocol matrix (S8-01 to S8-14) under the coordinator's rulings. `-Mode Plan` prints it after phase 2's command list as `scenarios=`, with each row's status in this harness version. Phase 1's Plan prints none. If the table breaks an invariant, Plan refuses and prints nothing. `s8-scenarios.test.ps1` tests the table, and CI runs it on pwsh and Windows PowerShell 5.1; `qualify-disposable-writer.test.ps1` tests the Plan wiring.
 - **Dispositions.**
   - `live`: S8 runs it after the go, once each prerequisite in `requires` has landed.
-  - `refusal`: live too, and it passes only on an exact fail-closed refusal. That is its `codes`, or with `recordCode`, the code the product's first gate returns, which the run records.
+  - `refusal`: live too, and it passes only on one exact fail-closed refusal, its one code in `codes`. Each code is derived from the product's source order, which the suite drift-guards (E4 rulings 2 and 4, rulings A and B). A case's refusal rows are listed in the order the run observes them. E4's `recordCode`, a code the run would only record, is gone (E4b).
   - `offline`: no live S8 step. `coveredBy` names the suite and its scenarios, or the gap where it has none.
   - `incomplete`: S8 can't evidence it inside the approved boundary, so the run reports it INCOMPLETE.
   - `not-passed`: a product gate the campaign reports NOT PASSED. No S8 result claims it.
+- **Transfers.** `transfer` names the tenant transfer a row runs at or after: none, the bootstrap transfer (E=1 to E=2, S8-03) or the second.
+- **Writers** (ruling A). w0 and w1 are both disposable-v1 writers on the one seeded tenant. Decision 23 retired 20(a)'s legacy seed writer: seed-publish creates the marked record, and no legacy writer runs on one, so body admission refuses a legacy w0. The driver keeps the writer not in use at 0 replicas, with the same deactivate and activate actions as scale 0↔1, so exactly one writer contends for each claim after a transfer. w0 claims at the bootstrap transfer, and w1 is activated for the second. S8-06A and the live S8-08 run with both processes alive.
 - **Rulings, checked from each row's fields** (`Assert-VLiteS8Scenarios`), not row by row:
   - a second transfer of the tenant waits for S5 slice E (`dd009-s5-prefix.md` 23.5(d));
   - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer runs on the driver;
@@ -466,14 +468,14 @@
 | campaign-od-006 | not-passed | | | `qualification_missing`, `quota_unproven`, `budget_unapproved` |
 | S8-01 | live, bootstrap transfer | w0, w1, gw, drv | S5 slice E | All four faults on w0 |
 | S8-02 | live | w0, w1, gw | | ARM projections; capacity file (24(d)) |
-| S8-02-isolation | incomplete | | | Needs an in-container read |
+| S8-02-isolation | incomplete | | | Needs an in-container read; no exec (E4 ruling 5) |
 | S8-03 | live, bootstrap transfer | w0, drv | S5 slice E | The seeded install (23(c)) |
-| S8-03-authority-missing | refusal | w0 | | `writer_authority_missing` |
-| S8-03-seed-claimed | refusal | w0, drv | S5 slice E | `writer_authority_claimed` |
-| S8-03-fresh-install | offline | | | `writer_image_base_missing`; S2 fresh-install test; needs a second tenant |
+| S8-03-authority-missing | refusal | w0 | | `writer_authority_missing`, first |
+| S8-03-seed-claimed | refusal | w0, drv | S5 slice E | `writer_authority_claimed`, second |
+| S8-03-fresh-install | offline | | | `writer_image_base_missing`; S2 fresh-install test; not live-qualified (no second tenant) |
 | S8-03-interruptions | offline | | | S5 decision-23 crash table |
 | S8-04 | live, bootstrap transfer | w0, drv | S5 slice E | The latch until the first E=2 head |
-| S8-04-faults | offline | | | S7 B04, B05, A01; gap: no Applied or Unresolved fault cases |
+| S8-04-faults | offline | | | S7 B04, B05, A01; gap on S7's backlog: no Applied or Unresolved fault cases |
 | S8-05 | live, second transfer | w0, w1, drv | S5 slice E | Revision restart of w0 |
 | S8-05-interruptions | offline | | | S7 B11, C01 |
 | S8-06A | live, second transfer | w0, w1, drv | S5 slice E | |
@@ -482,8 +484,8 @@
 | S8-08 | live, second transfer | w0, w1, gw, drv | S5 slice E | |
 | S8-08-residual | offline | | | S7 B02, B07 |
 | S8-09 | live, second transfer | rd, w0, w1, drv | S5 slice E, K1b, K2b | |
-| S8-09-set-readers | refusal, code recorded | drv | S5 slice E, K2b | The first gate's code |
-| S8-10 | offline | | | S7; gap: no response-suppression scenario |
+| S8-09-set-readers | refusal, bootstrap transfer | drv | S5 slice E, K2b | `archive_target_unbound`, after S8-03's bootstrap transfer |
+| S8-10 | offline | | | S7; gap on S7's backlog: no response-suppression scenario |
 | S8-11 | live, second transfer | w0, w1, drv | S5 slice E | |
 | S8-11-disk-full | offline | | | S7 F01, F02 |
 | S8-12 | live, second transfer | w0, w1, drv | S5 slice E | |
@@ -496,7 +498,10 @@
   - the table's cases to equal the protocol matrix's rows;
   - its S7 and S6 scenario names to equal S7's matrix and S6's failing-first table;
   - every code it names to be a whole word in `src`;
-  - the table above to mirror each row's disposition, transfer, recorded code, apps and prerequisites.
+  - the table above to mirror each row's disposition, transfer, apps, prerequisites and codes (each code in backticks in the last cell);
+  - the product's source order, from which each refusal row is derived (E4b). Each anchor must sit on exactly one line of its function, so a reorder, a rename or a duplicate fails the guard:
+    - S8-03 (ruling A): `prepare_image` reads the authority, maps a refused read through `describe` (code first), then checks the profile, the claim (`writer_authority_claimed`) and the base (`image::base_missing`), in that order. `AuthorityError::Missing` is `writer_authority_missing`, and `base_missing` is `writer_image_base_missing`.
+    - S8-09-set-readers (ruling B): `tenant-deployment work` runs the release sweep, which reads the published control state, before `worker::work` selects. `select` loads a named operation of any kind, but picks only creates without one. `worker::work` runs a reader change through `readers::run`. `startable` reads the published control state, and its only codes are `profile_unsupported`, `operation_not_provisionable` and `actuator_fence_unproven`. `run` calls `archive_target::for_reader` on the line after `startable`, before `reader_inputs::dispatch` and `aca::preflight`. `for_reader` reads the tenant's binding first, `binding()` refuses an unbound tenant first, `unbound()` is `archive_target_unbound`, and only a create's own target is ever bound (`bind` and `expected`).
 - **Evidence** (pwsh 7.6 and Windows PowerShell 5.1, with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set):
   - green: `s8-scenarios.test.ps1` passes 565 checks and `qualify-disposable-writer.test.ps1` 2138, on both shells;
   - red first: the final suites, with their assertions made non-fatal, run against C `af9381e5`, the same on both shells:
@@ -508,33 +513,43 @@
     - The scratch checkout holds this change, so the mirror guard reads this section;
   - the mirror guard: five edits to the table above each fail it (an app, a transfer, the recorded code, a prerequisite, a dropped row);
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
-- **Findings for the coordinator.**
-  1. **A true fresh install can't run live in this plan.**
+- **Evidence for E4b** (the rulings below), under the same conditions:
+  - green: `s8-scenarios.test.ps1` passes 551 checks and `qualify-disposable-writer.test.ps1` 2152, on both shells. The table suite has 14 fewer checks than E4's: each printed row has one field fewer (30 checks), and the order, premise and drift-guard checks are new;
+  - red first: the final suites, with their assertions made non-fatal, run against F1 `7b7024ce`, the same on both shells:
+    - `s8-scenarios.test.ps1` evaluated 580 checks and 34 failed: the pinned table, each printed row's field list (30), the retired `recordCode` field, the fresh install's not-live-qualified gap and the set_readers row. The order and drift-guard checks pass on F1, because E4's order was already right and E4b changes no product source; the repository mutants below are their red;
+    - `qualify-disposable-writer.test.ps1` evaluated 2050 checks: 192 failed and 9 threw, because F1 refuses the disposable w0 fixture as the legacy seed writer;
+  - mutants: 42, each run on pwsh. All are killed except the three comment-only controls (B00, B15 and R00):
+    - 15 of `s8-scenarios.ps1`, against its suite: the set_readers code, transfer, premise and `--operation`; S8-03's codes swapped, its rows reordered and its refusals on other apps; the not-live-qualified gap; and the refusal, offline and live rules that replaced `recordCode`;
+    - 5 of `qualify-disposable-writer.ps1`, against its suite: w0 unchecked, w0 legacy again, w0 checked for the profile only, and the refusal without its ruling;
+    - 22 repository mutants, run one at a time in a scratch worktree, each file restored byte for byte and re-hashed after its run: 18 product-source edits, at least one per drift guard (each reorder, a gate inserted between `startable` and `for_reader`, another code, another first read, another kind), and 3 edits to the table above (a dropped code, another code, a dropped transfer), which the mirror catches;
+  - a fresh worktree of the E4b commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Findings and rulings.** The coordinator ruled on each E4 finding (2026-12-02), and E4b implements the rulings.
+  1. **A true fresh install isn't live-qualified** (E4 ruling 1).
      - w0 and w1 share one authority target, so the run has one tenant, and that tenant is the seeded one.
      - `authority init --writer-profile disposable-v1` there would create the record with the inputs' lineage, and seed-publish would then refuse it (`authority_identity_mismatch`).
-     - The row is offline, covered by S2's fresh-install case (`writer_authority/disposable/tests.rs`). Running it live needs a second tenant, so a separate writer configuration, which the 17-resource plan doesn't have.
-  2. **On the seeded path, w0's live refusals are not `writer_image_base_missing`.**
+     - The row stays offline, covered by S2's fresh-install case (`writer_authority/disposable/tests.rs`), and is recorded as not live-qualified. No second tenant is provisioned for it.
+  2. **On the seeded path, w0 refuses `writer_authority_missing`, then `writer_authority_claimed`** (E4 ruling 2 and ruling A).
+     - E4's rows used w0 as a disposable writer, but body admission still required decision 20(a)'s legacy seed writer. As admitted, w0 could never serve: its archive policy has the `disposable_writer` block, and a legacy start refuses it (`invalid_arguments: archive_policy_invalid`, `archive_admission.rs` `bind`) before reading the authority. Ruling A makes w0 a second disposable-v1 writer, with w1's body rule and the same secrets.
      - Before seed-publish no record exists, so w0 refuses `writer_authority_missing`. That row needs no driver, so it can run right after the go.
-     - After seed-publish the seed-publisher holds the claim. The claimed check comes before the base check (`writer_authority/disposable.rs`, `prepare_image`), so w0 refuses `writer_authority_claimed`.
-  3. **S8-10 has no S7 scenario.** 23.5(d) assigns it to S7, but S7's matrix has no response-suppression case: `dd009-s7-harness.md` section 2 defers its Applied and Unresolved fault cases. The row records that gap, and S8-04-faults records the same gap for a suppressed head response.
-  4. **set_readers' first gate depends on the live state.**
-     - In `tenant_provisioning/worker/readers.rs` (`run`), the gates before any dispatch come in this order:
-       - `startable`;
-       - `reader_inputs::dispatch`, for example `reader_enrollment_required`;
-       - `aca::preflight`: `qualification_missing`, `quota_unproven`, `quota_exceeded`, then `budget_unapproved`;
-       - the pin scope and the fleet observation;
-       - `create_primitive_unproven`, which comes later.
-     - With no qualification evidence, the first gate is likely `qualification_missing`, not `create_primitive_unproven`.
-     - The row records whatever code the run observes. It requires Blocked, with nothing recorded, reserved or dispatched.
-  5. **S8-02's in-container obligations are INCOMPLETE.** The marker test and the open-descriptor observation need an in-container read. Decisions 20(b) and 20(c) approve no exec, relay or supervisor.
-  6. **S8-14 has no live classification.** S6 has no production adapter or live path (`dd009-s6-wiring.md`), so its dry-run classification stays with S6's tests. The live part is w0's refused collection and an unchanged archive.
-  7. **OD-006** is the tenant-provisioning PRD's: profile, quota and budget sources and qualification. The feature PRD's OD-006 (gateway replicas) is unrelated.
-  8. **Judgment calls.** The coordinator ruled on:
+     - After seed-publish the seed-publisher holds the claim. The claimed check comes before the base check (`writer_authority/disposable.rs`, `prepare_image`), so w0 refuses `writer_authority_claimed`, not `writer_image_base_missing`. The coordinator asked S2 to confirm that claim-before-base is intended, and the drift guard flags any change.
+  3. **S8-10 has no S7 scenario** (E4 ruling 3). 23.5(d) assigns it to S7, but S7's matrix has no response-suppression case: `dd009-s7-harness.md` section 2 defers its Applied and Unresolved fault cases. S8-10 and S8-04-faults record the gap, and the coordinator added both to S7's row backlog.
+  4. **set_readers' first gate is `archive_target_unbound`** (ruling B; E4 ruling 4 asked for the exact code, derived from the code order, instead of a likely one).
+     - `readers::run` calls, in order: `startable`, `archive_target::for_reader`, `reader_inputs::dispatch`, the scope check, `aca::preflight`, then the pin scope.
+     - S8's tenant is seeded, and 23(c) rules out `tenant-deployment create`, so no create bound an archive target to it. `for_reader`'s `binding()` refuses `archive_target_unbound` before dispatch and preflight.
+     - That holds with a published control state. Without one, `tenant-deployment work` refuses `control_state_missing` in its release sweep, before it selects the operation. The decision-23 transfer needs one too (`bind_target` step 1), so the row runs after S8-03's bootstrap transfer.
+     - The row names its operation (`work --operation`), because plain `work` selects only creates.
+     - If slice E ever binds an archive target to a seeded tenant, the row is re-derived.
+     - Preflight (`qualification_missing` first) is unreachable live, so campaign-od-006 stays NOT PASSED.
+  5. **Observed product behaviour**, recorded at the coordinator's request. With no control state published, `tenant-deployment readers --request-file` persists the intent, then reports `control_state_missing` from `view()`, and a retry with the same idempotency key is a duplicate. It is not on the live path; the coordinator routed the fix decision to S5.
+  6. **S8-02's in-container obligations are INCOMPLETE** (E4 ruling 5). The marker test and the open-descriptor observation need an in-container read, and no exec is approved. If it matters later, the proposal would be a non-interactive, read-only observation through the server's own endpoints or logs.
+  7. **S8-14 has no live classification** (E4 ruling 6: a recorded gap). S6 has no production adapter or live path (`dd009-s6-wiring.md`), so its dry-run classification stays with S6's tests. The live part is w0's refused collection and an unchanged archive.
+  8. **OD-006** is the tenant-provisioning PRD's: profile, quota and budget sources and qualification. The feature PRD's OD-006 (gateway replicas) is unrelated.
+  9. **Judgment calls.** The coordinator ruled on:
      - S8-03, S8-05, S8-06, S8-08, S8-10 and S8-12;
      - the reader rows, set_readers and the driver;
      - the NOT PASSED gates.
 
-     The other rows are mine. They follow decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer.
+     The other rows are mine, and the coordinator accepted them as following decision 20(b)'s split (barriers and fault injection to S7, platform faults live): S8-01, S8-02, S8-04, S8-07, S8-11, S8-13, S8-14, and S8-09's second transfer.
 
 ## 7. Retired configuration records (slice F, D3 ruling 4)
 

@@ -11,9 +11,9 @@ function Refuses([scriptblock]$Action, [string]$Pattern) {
     Assert ($message -match $Pattern) "Expected $Pattern, got '$message'"
 }
 # Slice E4 (decision 21): the scenario table -Mode Plan prints after the command list. Every
-# protocol case has a row; the coordinator's rulings hold; each code is the product's; faults reach
-# only w0, w1 and gw of this run; no row runs before the go. qualify-disposable-writer.test.ps1
-# tests the Plan wiring.
+# protocol case has a row; the coordinator's rulings hold; each code is the product's, and each
+# refusal's code is drift-guarded against the product's source order; faults reach only w0, w1 and
+# gw of this run; no row runs before the go. qualify-disposable-writer.test.ps1 tests the Plan wiring.
 $faultActions = ${function:Get-VLiteS8FaultActions}
 try {
     $repoRoot = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
@@ -32,44 +32,44 @@ try {
     $projection = @(foreach ($entry in $rows) {
         $faults = @($entry.faults | ForEach-Object { "$($_.fault)@$($_.target)" }) -join '+'
         $covered = if ($null -ne $entry.coveredBy) { "$($entry.coveredBy.suite):$(@($entry.coveredBy.scenarios) -join '+')" } else { '' }
-        "$($entry.id) $($entry.disposition) uses=$(@($entry.uses) -join '+') requires=$(@($entry.requires) -join '+') transfer=$($entry.transfer) faults=$faults codes=$(@($entry.codes) -join '+') record=$($entry.recordCode) covered=$covered"
+        "$($entry.id) $($entry.disposition) uses=$(@($entry.uses) -join '+') requires=$(@($entry.requires) -join '+') transfer=$($entry.transfer) faults=$faults codes=$(@($entry.codes) -join '+') covered=$covered"
     })
-    $offline = 'uses= requires= transfer=none faults= codes= record=False'
+    $offline = 'uses= requires= transfer=none faults= codes='
     Assert (($projection -join "`n") -ceq (@(
-        'campaign-driver live uses=drv requires=S5 slice E transfer=none faults= codes= record=False covered=',
-        'campaign-create-primitive not-passed uses= requires= transfer=none faults= codes=create_primitive_unproven record=False covered=',
-        'campaign-od-006 not-passed uses= requires= transfer=none faults= codes=qualification_missing+quota_unproven+budget_unapproved record=False covered=',
-        'S8-01 live uses=w0+w1+gw+drv requires=S5 slice E transfer=bootstrap faults=revision-restart@w0+replica-deletion@w0+emptydir-loss@w0+scale-zero-one@w0 codes= record=False covered=',
-        'S8-02 live uses=w0+w1+gw requires= transfer=none faults= codes= record=False covered=',
+        'campaign-driver live uses=drv requires=S5 slice E transfer=none faults= codes= covered=',
+        'campaign-create-primitive not-passed uses= requires= transfer=none faults= codes=create_primitive_unproven covered=',
+        'campaign-od-006 not-passed uses= requires= transfer=none faults= codes=qualification_missing+quota_unproven+budget_unapproved covered=',
+        'S8-01 live uses=w0+w1+gw+drv requires=S5 slice E transfer=bootstrap faults=revision-restart@w0+replica-deletion@w0+emptydir-loss@w0+scale-zero-one@w0 codes= covered=',
+        'S8-02 live uses=w0+w1+gw requires= transfer=none faults= codes= covered=',
         "S8-02-isolation incomplete $offline covered=",
-        'S8-03 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= record=False covered=',
-        'S8-03-authority-missing refusal uses=w0 requires= transfer=none faults= codes=writer_authority_missing record=False covered=',
-        'S8-03-seed-claimed refusal uses=w0+drv requires=S5 slice E transfer=none faults= codes=writer_authority_claimed record=False covered=',
-        'S8-03-fresh-install offline uses= requires= transfer=none faults= codes=writer_image_base_missing record=False covered=S2:disposable-fresh-install',
+        'S8-03 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
+        'S8-03-authority-missing refusal uses=w0 requires= transfer=none faults= codes=writer_authority_missing covered=',
+        'S8-03-seed-claimed refusal uses=w0+drv requires=S5 slice E transfer=none faults= codes=writer_authority_claimed covered=',
+        'S8-03-fresh-install offline uses= requires= transfer=none faults= codes=writer_image_base_missing covered=S2:disposable-fresh-install',
         "S8-03-interruptions offline $offline covered=S5:decision-23-crash-table",
-        'S8-04 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= record=False covered=',
+        'S8-04 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
         "S8-04-faults offline $offline covered=S7:B04+B05+A01",
-        'S8-05 live uses=w0+w1+drv requires=S5 slice E transfer=second faults=revision-restart@w0 codes= record=False covered=',
+        'S8-05 live uses=w0+w1+drv requires=S5 slice E transfer=second faults=revision-restart@w0 codes= covered=',
         "S8-05-interruptions offline $offline covered=S7:B11+C01",
-        'S8-06A live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= record=False covered=',
+        'S8-06A live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
         "S8-06B offline $offline covered=S7:B01+B03",
         "S8-07 offline $offline covered=S7:B06+B08+B09+B10",
-        'S8-08 live uses=w0+w1+gw+drv requires=S5 slice E transfer=second faults= codes= record=False covered=',
+        'S8-08 live uses=w0+w1+gw+drv requires=S5 slice E transfer=second faults= codes= covered=',
         "S8-08-residual offline $offline covered=S7:B02+B07",
-        'S8-09 live uses=rd+w0+w1+drv requires=S5 slice E+K1b+K2b transfer=second faults= codes= record=False covered=',
-        'S8-09-set-readers refusal uses=drv requires=S5 slice E+K2b transfer=none faults= codes= record=True covered=',
+        'S8-09 live uses=rd+w0+w1+drv requires=S5 slice E+K1b+K2b transfer=second faults= codes= covered=',
+        'S8-09-set-readers refusal uses=drv requires=S5 slice E+K2b transfer=bootstrap faults= codes=archive_target_unbound covered=',
         "S8-10 offline $offline covered=S7:",
-        'S8-11 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= record=False covered=',
+        'S8-11 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
         "S8-11-disk-full offline $offline covered=S7:F01+F02",
-        'S8-12 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= record=False covered=',
+        'S8-12 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
         "S8-13 offline $offline covered=S7:A01+A02",
-        'S8-14 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= record=False covered=',
+        'S8-14 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
         "S8-14-classification offline $offline covered=S6:T3+T4+T5+T8+T10",
         "S8-14-races offline $offline covered=S5:transfer-hold-races"
     ) -join "`n")) "The scenario table changed:`n$($projection -join "`n")"
     # Drift guards: the cases are the protocol matrix's; each suite's scenarios are its own
-    # document's; dd009-s8-readiness.md section 6 mirrors each row's disposition, transfer, apps and
-    # what it waits for beyond the go.
+    # document's; dd009-s8-readiness.md section 6 mirrors each row's disposition, transfer, apps,
+    # what it waits for beyond the go, and its codes (each in backticks in the last cell).
     $design = Join-Path $repoRoot 'docs/projects/feature-aca-ha/design-tenant-provisioning'
     $protocol = @([IO.File]::ReadAllLines((Join-Path $design 'dd009-s8-protocol.md')) | ForEach-Object { if ($_ -cmatch '^\| (S8-\d\d) ') { $Matches[1] } })
     Assert (($protocol -join ',') -ceq (@($script:VLiteS8ScenarioCases | Where-Object { $_ -cne 'campaign' }) -join ',')) "The scenario cases are not the protocol matrix's: $($protocol -join ',')"
@@ -84,11 +84,12 @@ try {
             $cells = @($line.Split('|') | ForEach-Object { $_.Trim() })
             $kind = @($cells[2] -csplit ', ')
             $transfer = if ($kind.Count -gt 1 -and $kind[1] -cmatch '\A(bootstrap|second) transfer\z') { $Matches[1] } else { 'none' }
-            "$($cells[1]) $($kind[0]) transfer=$transfer record=$($kind -ccontains 'code recorded') uses=$($cells[3]) requires=$($cells[4])"
+            $codes = @([regex]::Matches($cells[5], '`([a-z][a-z0-9_]*)`') | ForEach-Object { $_.Groups[1].Value }) -join '+'
+            "$($cells[1]) $($kind[0]) transfer=$transfer uses=$($cells[3]) requires=$($cells[4]) codes=$codes"
         }
     })
     $expected = @(foreach ($entry in $rows) {
-        "$($entry.id) $($entry.disposition) transfer=$($entry.transfer) record=$($entry.recordCode) uses=$(@($entry.uses) -join ', ') requires=$(@($entry.requires) -join ', ')"
+        "$($entry.id) $($entry.disposition) transfer=$($entry.transfer) uses=$(@($entry.uses) -join ', ') requires=$(@($entry.requires) -join ', ') codes=$(@($entry.codes) -join '+')"
     })
     Assert (($mirror -join "`n") -ceq ($expected -join "`n")) "dd009-s8-readiness.md section 6 no longer mirrors the table:`n$($mirror -join "`n")"
     # Decision 23(c) and 23.5(d): S8-03 is a seeded install with a bootstrap transfer; its
@@ -102,6 +103,90 @@ try {
     Assert ($row['S8-03-authority-missing'].disposition -ceq 'refusal' -and (@($row['S8-03-authority-missing'].codes) -join ',') -ceq 'writer_authority_missing' -and
         @($row['S8-03-authority-missing'].requires).Count -eq 0 -and (@($row['S8-03-authority-missing'].uses) -join ',') -ceq 'w0') 'w0''s start before any record is not a refusal that needs no driver'
     Assert ((@($row['S8-03-seed-claimed'].codes) -join ',') -ceq 'writer_authority_claimed') 'w0''s start after seed-publish is not writer_authority_claimed'
+    # Ruling A and E4 ruling 2: S8-03's refusals, in the order the run observes them, are w0's
+    # writer_authority_missing before seed-publish, then writer_authority_claimed until T. The fresh
+    # install is recorded as not live-qualified (E4 ruling 1).
+    $s803 = @($rows | Where-Object { $_.case -ceq 'S8-03' -and $_.disposition -ceq 'refusal' } | ForEach-Object { "$($_.id)=$(@($_.codes) -join '+')@$(@($_.uses) -join '+')" })
+    Assert (($s803 -join ',') -ceq 'S8-03-authority-missing=writer_authority_missing@w0,S8-03-seed-claimed=writer_authority_claimed@w0+drv') "S8-03's refusals are not w0's writer_authority_missing, then writer_authority_claimed: $($s803 -join ',')"
+    Assert ($row['S8-03-fresh-install'].coveredBy.gap -cmatch '\ANot live-qualified \(E4 ruling 1\)') 'The fresh install is not recorded as not live-qualified'
+    # Drift guards on the product's source order, which the refusal rows are derived from.
+    function Get-RustFunction([string]$Path, [string]$Signature) {
+        # The trimmed lines of the one function whose first line starts with $Signature, through the
+        # closing brace at its indentation.
+        $lines = [IO.File]::ReadAllLines((Join-Path $repoRoot $Path))
+        $starts = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith($Signature, [StringComparison]::Ordinal)) { $i } })
+        if ($starts.Count -ne 1) { throw "$Path has $($starts.Count) functions starting '$Signature'" }
+        $close = $Signature.Substring(0, $Signature.Length - $Signature.TrimStart().Length) + '}'
+        for ($j = $starts[0] + 1; $j -lt $lines.Count; $j++) {
+            if ($lines[$j] -ceq $close) { return ,@($lines[$starts[0]..$j] | ForEach-Object { $_.Trim() }) }
+        }
+        throw "$Path '$Signature' does not close"
+    }
+    function Get-SourceLines([string[]]$Body, [string[]]$Anchors) {
+        # Each anchor's line in the body, or -1 unless exactly one line holds it.
+        $at = @(foreach ($anchor in $Anchors) {
+            $hits = @(for ($i = 0; $i -lt $Body.Count; $i++) { if ($Body[$i].Contains($anchor)) { $i } })
+            if ($hits.Count -eq 1) { $hits[0] } else { -1 }
+        })
+        return ,$at
+    }
+    function Test-SourceOrder([string[]]$Body, [string[]]$Anchors) {
+        $at = Get-SourceLines $Body $Anchors
+        for ($i = 0; $i -lt $at.Count; $i++) { if ($at[$i] -lt 0 -or ($i -gt 0 -and $at[$i] -le $at[$i - 1])) { return $false } }
+        return $true
+    }
+    function Get-SourceCodes([string[]]$Body) {
+        # The snake_case string literals in a body: the codes it raises.
+        return ,@($Body | ForEach-Object { [regex]::Matches($_, '"([a-z][a-z0-9]*(?:_[a-z0-9]+)+)"') } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    }
+    function Get-FirstFallible([string[]]$Body) {
+        # The body's first statement that can return early with ?, comments aside.
+        return @($Body | Select-Object -Skip 1 | Where-Object { -not $_.StartsWith('//') -and $_.Contains('?') })[0]
+    }
+    # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
+    # then checks the profile, the claim and the base. The gates before the read are w0's own
+    # configuration, which body admission checks.
+    $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
+    Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
+        'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'return Err(image::base_missing());')) 'prepare_image no longer reads the authority, then checks the profile, the claim and the base: re-derive S8-03''s refusals'
+    Assert (Test-SourceOrder (Get-RustFunction 'src/server/authority.rs' 'impl From<AuthorityError> for ApiError {') @('AuthorityError::Missing => (',
+        '"writer_authority_missing",', 'AuthorityError::Exists => (')) 'A missing authority record is no longer writer_authority_missing'
+    Assert (Test-SourceOrder (Get-RustFunction 'src/server/writer_authority.rs' 'fn describe(') @('let error = ApiError::from(error);',
+        'format!("{}: {}", error.code, error.message)')) 'A refused authority read no longer starts with its code'
+    Assert (((Get-SourceCodes (Get-RustFunction 'src/server/writer_authority/image.rs' 'pub(in crate::server) fn base_missing(')) -join ',') -ceq 'writer_image_base_missing') 'A missing base is no longer writer_image_base_missing'
+    # Ruling B: set_readers' first gate for the seeded tenant, from the code order.
+    # (1) work sweeps cancelled releases, reading the published control state, before it selects;
+    # it loads a named operation of any kind but selects only creates without one, so the row
+    # names --operation; a selected reader change runs readers::run.
+    Assert (Test-SourceOrder (Get-RustFunction 'src/server/tenant_provisioning/admin.rs' 'pub(super) fn work(') @('super::worker::release_cancelled(',
+        'super::worker::work(')) 'tenant-deployment work no longer sweeps before it selects: re-derive S8-09-set-readers'
+    Assert ((Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'pub(super) fn release_cancelled(') -ccontains 'let (snapshot, _) = objects.read()?;') 'The release sweep no longer reads the published control state'
+    $select = Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'fn select('
+    Assert ($select -ccontains 'return ops.load(id).map(Some);' -and
+        $select -ccontains 'if loaded.intent.kind() == Kind::Create && provisionable(&snapshot, &loaded.intent) {') 'work no longer loads a named operation of any kind, or selects only creates without one'
+    Assert (Test-SourceOrder (Get-RustFunction 'src/server/tenant_provisioning/worker.rs' 'pub(super) fn work(') @('let Some(loaded) = select(objects, ops, operation)? else {',
+        'Kind::SetReaders => (', 'readers::run(')) 'work no longer runs a selected reader change through readers::run'
+    # (2) startable reads the published control state and passes a fresh present-fleet change: its
+    # own codes need an ended, withdrawn, cancelled or foreign-claimed operation, or a removal.
+    $startable = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'fn startable('
+    Assert ($startable -ccontains 'let (snapshot, _) = objects.read().map_err(blocked)?;') 'startable no longer reads the published control state'
+    Assert (((Get-SourceCodes $startable) -join ',') -ceq 'actuator_fence_unproven,operation_not_provisionable,profile_unsupported') "startable's gates changed: $((Get-SourceCodes $startable) -join ',')"
+    # (3) run checks the tenant's archive binding right after startable, before reader_inputs::dispatch
+    # and aca::preflight.
+    $runAnchors = @('= startable(objects, ops, loaded, attempt)?;', 'let reader = archive_target::for_reader(ops, intent).map_err(blocked)?;',
+        'reader_inputs::dispatch(', 'aca::preflight(')
+    $runBody = Get-RustFunction 'src/server/tenant_provisioning/worker/readers.rs' 'pub(super) fn run('
+    $runLines = Get-SourceLines $runBody $runAnchors
+    Assert ((Test-SourceOrder $runBody $runAnchors) -and $runLines[1] -eq $runLines[0] + 1) 'readers::run no longer checks the archive binding right after startable, before dispatch and preflight: re-derive S8-09-set-readers'
+    # (4) for_reader first reads the tenant's create-time binding, and binding() refuses
+    # archive_target_unbound when none exists. Only a create binds one (bind and expected()).
+    $archiveTarget = 'src/server/tenant_provisioning/archive_target.rs'
+    Assert ((Get-FirstFallible (Get-RustFunction $archiveTarget 'pub(super) fn for_reader(')) -ceq 'let binding = binding(ops, &intent.tenant_id)?;') 'for_reader no longer reads the tenant''s binding first'
+    Assert ((Get-FirstFallible (Get-RustFunction $archiveTarget 'fn binding(')) -ceq 'let generation = newest(ops, tenant)?.ok_or_else(unbound)?;') 'binding() no longer refuses an unbound tenant first'
+    Assert (((Get-SourceCodes (Get-RustFunction $archiveTarget 'fn unbound(')) -join ',') -ceq 'archive_target_unbound') 'An unbound tenant is no longer archive_target_unbound'
+    $expectedFn = Get-RustFunction $archiveTarget 'fn expected('
+    Assert ($expectedFn -ccontains 'let Payload::Create {' -and $expectedFn -ccontains 'archive_target: Some(target),' -and
+        (Get-RustFunction $archiveTarget 'pub(super) fn bind(') -ccontains 'let Some((target, bytes)) = expected(intent) else {') 'Something other than a create''s own target can now bind one: re-derive S8-09-set-readers'
     # 25(f) and 23.5(d): the tenant's second transfer waits for slice E; S7 covers case B, the
     # acknowledgement residual and unknown outcomes (S8-10 with its gap: S7 names no case yet).
     foreach ($id in 'S8-05', 'S8-06A', 'S8-08', 'S8-12') {
@@ -111,12 +196,15 @@ try {
         Assert ($row[$id].disposition -ceq 'offline' -and $row[$id].coveredBy.suite -ceq 'S7') "$id is not covered by S7"
     }
     Assert (@($row['S8-10'].coveredBy.scenarios).Count -eq 0 -and $row['S8-10'].coveredBy.gap -cmatch 'no response-suppression scenario') 'S8-10 does not record that S7 names no case for it'
-    # Decision 26 and the D3 rulings: the reader waits for K1b and K2b; set_readers is driven to its
-    # first gate and its code recorded; the driver job is created only; the NOT PASSED gates.
+    # Decision 26, the D3 rulings and ruling B: the reader waits for K1b and K2b; set_readers is
+    # driven to its first gate, archive_target_unbound, after the bootstrap transfer; the driver job
+    # is created only; the NOT PASSED gates.
     Assert ((@($rows | Where-Object { @($_.uses) -ccontains 'rd' } | ForEach-Object { $_.id }) -join ',') -ceq 'S8-09') 'Another row uses the reader app'
     $readers = $row['S8-09-set-readers']
-    Assert ($readers.disposition -ceq 'refusal' -and $readers.recordCode -and @($readers.codes).Count -eq 0 -and (@($readers.uses) -join ',') -ceq 'drv' -and
-        $readers.note -cmatch 'claims no live K2 actuator qualification') 'set_readers is not driven only to its first gate with its code recorded'
+    Assert ($readers.disposition -ceq 'refusal' -and (@($readers.codes) -join ',') -ceq 'archive_target_unbound' -and (@($readers.uses) -join ',') -ceq 'drv' -and
+        $readers.transfer -ceq 'bootstrap' -and $readers.note -cmatch 'work --operation' -and
+        $readers.note -cmatch 'Re-derive this row if slice E ever binds an archive target to a seeded tenant' -and
+        $readers.note -cmatch 'claims no live K2 actuator qualification') 'set_readers is not driven to its first gate, archive_target_unbound, after the bootstrap transfer'
     Assert ($row['campaign-driver'].disposition -ceq 'live' -and (@($row['campaign-driver'].uses) -join ',') -ceq 'drv' -and
         (@($row['campaign-driver'].requires) -join ',') -ceq 'S5 slice E' -and @($row['campaign-driver'].faults).Count -eq 0) 'The driver job''s executions do not wait for S5 slice E'
     Assert (@($rows | Where-Object { @($_.uses) -ccontains 'drv' -and @($_.requires) -cnotcontains 'S5 slice E' }).Count -eq 0) 'A row runs the driver before S5 slice E'
@@ -133,7 +221,7 @@ try {
     Assert ((@($table | ForEach-Object { $_.id }) -join ',') -ceq (@($rows | ForEach-Object { $_.id }) -join ',')) 'The printed table is not the scenario table'
     for ($index = 0; $index -lt $table.Count; $index++) {
         $entry = $table[$index]
-        Assert ((@($entry.Keys) -join ',') -ceq 'id,case,title,disposition,uses,requires,transfer,faults,codes,recordCode,coveredBy,note,actions,status,waitsFor') "$($entry.id) has other fields"
+        Assert ((@($entry.Keys) -join ',') -ceq 'id,case,title,disposition,uses,requires,transfer,faults,codes,coveredBy,note,actions,status,waitsFor') "$($entry.id) has other fields"
         foreach ($field in $script:VLiteS8ScenarioFields) {
             Assert ((ConvertTo-VLiteS8Canonical $entry[$field]) -ceq (ConvertTo-VLiteS8Canonical $rows[$index][$field])) "$($entry.id) prints another $field"
         }
@@ -233,19 +321,17 @@ try {
         @('a code that is not the product''s form', { param($r, $b) $b['campaign-od-006'].codes = @('Quota-Unproven') }, 'distinct product codes'),
         @('a repeated code', { param($r, $b) $b['campaign-od-006'].codes = @('quota_unproven', 'quota_unproven') }, 'distinct product codes'),
         @('codes that are not a list', { param($r, $b) $b['campaign-od-006'].codes = 'quota_unproven' }, 'distinct product codes'),
-        @('recordCode that is not a boolean', { param($r, $b) $b['S8-09-set-readers'].recordCode = 'yes' }, 'recordCode must be a boolean'),
+        @('the retired recordCode field', { param($r, $b) $b['S8-09-set-readers'].recordCode = $true }, 'exactly the fields'),
         @('a live row with no app', { param($r, $b) $b['S8-02'].uses = @() }, 'runs live on its apps'),
         @('a live row with a covering suite', { param($r, $b) $b['S8-02'].coveredBy = (New-VLiteS8Coverage 'S7' 'B01') }, 'runs live on its apps'),
         @('a live row with a code', { param($r, $b) $b['S8-02'].codes = @('writer_fenced') }, 'is live, not a refusal'),
-        @('a live row that records a code', { param($r, $b) $b['S8-02'].recordCode = $true }, 'is live, not a refusal'),
         @('a refusal with no code', { param($r, $b) $b['S8-03-authority-missing'].codes = @() }, 'passes only on its exact code'),
-        @('a refusal with a code it also records', { param($r, $b) $b['S8-09-set-readers'].codes = @('quota_unproven') }, 'passes only on its exact code'),
+        @('a refusal with two codes', { param($r, $b) $b['S8-09-set-readers'].codes = @('archive_target_unbound', 'quota_unproven') }, 'passes only on its exact code'),
         @('a refusal with a fault', { param($r, $b) $b['S8-03-authority-missing'].faults = @((New-VLiteS8Fault 'revision-restart' 'w0')) }, 'passes only on its exact code'),
         @('an offline row with an app', { param($r, $b) $b['S8-06B'].uses = @('w0') }, 'has no live step'),
         @('an offline row with a prerequisite', { param($r, $b) $b['S8-06B'].requires = @('K1b') }, 'has no live step'),
         @('an offline row with a transfer', { param($r, $b) $b['S8-06B'].transfer = 'bootstrap' }, 'transfers without the driver'),
         @('an offline row with a fault', { param($r, $b) $b['S8-06B'].faults = @((New-VLiteS8Fault 'revision-restart' 'w0')) }, 'faults an app it does not use'),
-        @('an offline row that records a code', { param($r, $b) $b['S8-06B'].recordCode = $true }, 'has no live step'),
         @('an offline row with no suite', { param($r, $b) $b['S8-07'].coveredBy = $null }, 'needs the suite'),
         @('an unknown suite', { param($r, $b) $b['S8-07'].coveredBy.suite = 'S9' }, 'needs the suite'),
         @('a suite in another case', { param($r, $b) $b['S8-07'].coveredBy.suite = 's7' }, 'needs the suite'),

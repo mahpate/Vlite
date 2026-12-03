@@ -29,6 +29,10 @@ harness's own tool build (D3 ruling 1) and slice F's retired configuration recor
   build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
   its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
   never takes its own baseline, and starts only from that one plus exactly the run ACR.
+- (a, decision 23, ruling A) w0 and w1 are both disposable-v1 writers on the one seeded tenant:
+  seed-publish creates the marked record and no legacy writer runs on one, so body admission
+  refuses a legacy w0. The driver keeps the writer not in use at 0 replicas (deactivate, then
+  activate, as for scale 0<->1), so exactly one writer contends for each claim after a transfer.
 - (h) The writer profile comes from the authority marker: identity carries the
   installationId/scopeId/lineage/writerProfile for `authority init --writer-profile`,
   and S5 maps profileMarker and managedTransfer. There is no profile file.
@@ -474,17 +478,14 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     Assert-VLiteS8SecretProjection $Role $secretNames $volumes $container $label
     $arguments = @($container.args)
     switch ($Role) {
-        'w0' {
-            if (-not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $arguments -ccontains 'disposable-v1') {
-                throw "$label is the legacy seed writer (decision 20a): writer mode without the disposable-v1 profile"
-            }
-        }
-        'w1' {
+        # Ruling A: both writers are disposable-v1. Decision 23 retired the legacy seed writer of
+        # 20(a): seed-publish creates the marked record, and no legacy writer runs on one.
+        { $_ -ceq 'w0' -or $_ -ceq 'w1' } {
             $root = [array]::IndexOf($arguments, '--writer-image-root')
             if (-not (Test-VLiteS8ArgPair $arguments '--writer-profile' 'disposable-v1') -or
                 -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $root -lt 0 -or $root + 1 -ge $arguments.Count -or
                 $arguments[$root + 1] -cnotmatch '\A/data/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z') {
-                throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data"
+                throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data (ruling A: no legacy writer runs on a marked record)"
             }
         }
         'rd' {

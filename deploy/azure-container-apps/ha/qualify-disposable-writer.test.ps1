@@ -68,7 +68,7 @@ try {
             '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
             '--archive-policy-file', '/run/vlite/archive-policy.json')
         $arguments = switch ($Role) {
-            'w0' { @('/data/vectors.vlite') + $writer }
+            'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
             'w1' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
             'rd' { @('/data/reader-a/database.vlite', '--serve-mode', 'reader', '--reader-apply-file', '/run/vlite/reader.json') }
             'gw' { @('gateway', '--config', '/run/vlite/gateway.json') }
@@ -428,7 +428,10 @@ try {
         @('build receipt outside the build outputs', { param($m) $m.tools.vliteServerBuild = Write-JsonRecord (New-Name 'build') $toolBuild }, 'harness build outputs'),
         @('tool outside the build outputs', { param($m) $m.tools.vliteServer = Write-Record (New-Name 'vlite-server') 'offline fixture: keygen runs through a fake runner' }, 'harness build outputs'),
         @('body on another workload profile', { param($m) Set-Body $m 'rd' { param($b) $b.properties.workloadProfileName = 'D4' } }, 'Consumption'),
-        @('seed writer with the disposable profile', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + @($a[1..($a.Count - 1)]) } }, 'legacy'),
+        # Ruling A: w0 is a disposable-v1 writer too, so its legacy body of decision 20(a) refuses.
+        @('legacy seed writer', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @('/data/vectors.vlite') + @($a[4..($a.Count - 1)]) } }, 'bodies\.w0 must run --writer-profile disposable-v1 .*ruling A'),
+        @('w0 with the legacy profile', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[1] = 'legacy' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
+        @('w0 root outside /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = '/tmp/writer-images' } }, 'bodies\.w0 must run --writer-profile disposable-v1'),
         @('reader outside reader mode', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'reader'),
         @('gateway outside gateway mode', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'gateway'),
         @('reader with two replicas', { param($m) Set-Body $m 'rd' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
