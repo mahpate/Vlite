@@ -134,7 +134,7 @@ pub(in crate::server) struct VolumeMeasurement {
 This is the durable journal behind C's `AttemptWork`: B2's port, plus S3's decision 31(c) `reclaim_spool`.
 - One journal belongs to one attempt. C2d creates it at `<attempt>/work/` before the attempt's first work, and never reopens it: no resume.
 - The module takes the directory as an argument, so this slice does not depend on the attempt layout.
-- S6's inventory reads a dead attempt's journal with `read`.
+- S6 reads a dead attempt's outstanding work with `read`. Its open state is not an inventory of the attempt's retained files (pool review `9e5b16c8`). An unsettled spool leaves it at its settlement, and a reclaimed one when the reclamation is journaled, before the unlink, so either file may remain. S6 lists the files under the attempt itself.
 
 **Exclusive write scope:**
 - new `src/server/writer_authority/image/journal.rs`;

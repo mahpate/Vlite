@@ -473,10 +473,14 @@ pub(super) fn configured_service(
         })?;
         // S3's `open_attempt` CR: a disposable writer's runtime opens on its
         // attempt's own backup-state, which it creates, only while that is
-        // fresh. Retained state there refuses the start and is kept.
+        // fresh. Retained state there refuses the start and is kept. Slice
+        // C2d: the attempt's work port is installed before the runtime is
+        // shared, so every spool and upload it accounts for is the
+        // attempt's.
         let runtime = match &service.writer_attempt {
-            Some(attempt) => {
-                super::backup_policy::Runtime::open_attempt(directory.clone(), attempt)?
+            Some(work) => {
+                super::backup_policy::Runtime::open_attempt(directory.clone(), work.attempt())?
+                    .with_attempt_work(work.clone())
             }
             None => {
                 if !directory.try_exists()? {

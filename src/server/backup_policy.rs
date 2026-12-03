@@ -448,14 +448,14 @@ enum Copied {
     Spool(Spooling),
 }
 
-/// A disposable writer's spool and its copy's outcome, before its
-/// reservation settles.
+/// A disposable writer's spool, its reservation and its copy's outcome,
+/// before the reservation settles.
 struct Spooling {
     spool: cloud::work::Spool,
-    charge: Option<(
+    charge: (
         Arc<dyn cloud::work::AttemptWork>,
         super::image_quarantine::Reservation,
-    )>,
+    ),
     copied: Result<ops::Retained, ApiError>,
 }
 
@@ -507,32 +507,31 @@ impl Spooling {
             }
         });
         let mut settled = None;
-        if let Some((work, reservation)) = charge {
-            let outcome = match &copied {
-                Ok(retained) => cloud::work::SpoolOutcome::Materialized {
-                    bytes: retained.bytes,
-                },
-                Err(_) => cloud::work::SpoolOutcome::Unsettled {
-                    reason: "spool_copy_failed",
-                },
-            };
-            match work.settle_spool(&spool, &reservation, outcome) {
-                Ok(()) => {
-                    if let Ok(ops::Retained {
-                        bytes,
-                        identity: Some(identity),
-                    }) = &copied
-                    {
-                        settled = Some(reclaim::Settled::new(
-                            work,
-                            spool.clone(),
-                            *bytes,
-                            *identity,
-                        ));
-                    }
+        let (work, reservation) = charge;
+        let outcome = match &copied {
+            Ok(retained) => cloud::work::SpoolOutcome::Materialized {
+                bytes: retained.bytes,
+            },
+            Err(_) => cloud::work::SpoolOutcome::Unsettled {
+                reason: "spool_copy_failed",
+            },
+        };
+        match work.settle_spool(&spool, &reservation, outcome) {
+            Ok(()) => {
+                if let Ok(ops::Retained {
+                    bytes,
+                    identity: Some(identity),
+                }) = &copied
+                {
+                    settled = Some(reclaim::Settled::new(
+                        work,
+                        spool.clone(),
+                        *bytes,
+                        *identity,
+                    ));
                 }
-                Err(error) => cloud::work::unsettled("spool", &spool.name, &error),
             }
+            Err(error) => cloud::work::unsettled("spool", &spool.name, &error),
         }
         copied.map(|_| (spool.path, settled))
     }
@@ -1355,15 +1354,21 @@ impl Runtime {
     }
 
     /// DD-009 S6 slice B2: the attempt work port, for a disposable writer's
-    /// fence only. A port that accounts for another attempt refuses 503
-    /// `writer_attempt_work_unavailable`; `None` is the interim until C, and
-    /// every other runtime.
+    /// fence only; `None` for every other runtime. A disposable runtime
+    /// without a port (port-mandatory since C's CR-S3-7), or with a port
+    /// that accounts for another attempt, refuses 503
+    /// `writer_attempt_work_unavailable` before any archive effect.
     fn attempt_work(
         &self,
         handle: &Handle,
     ) -> Result<Option<Arc<dyn cloud::work::AttemptWork>>, ApiError> {
-        let (Some(work), Some(attempt)) = (&self.work, handle.writer_fence.attempt()) else {
+        let Some(attempt) = handle.writer_fence.attempt() else {
             return Ok(None);
+        };
+        let Some(work) = &self.work else {
+            return Err(cloud::work::unavailable(
+                "the disposable writer's archive runtime has no attempt work port",
+            ));
         };
         if *work.attempt() != attempt {
             return Err(cloud::work::unavailable(
@@ -1384,28 +1389,27 @@ impl Runtime {
     /// DD-009 S6 slice B2, under the database lock and after the cut: a
     /// disposable writer's snapshot spool (port section, item 1). The
     /// database is checked and synced, then its length is the spool's. Its
-    /// peak is reserved and must bind before the file exists; then it is
-    /// created (create-new, owner-only) and copied. It settles outside the
-    /// lock ([`Spooling::settle`]). Without a port (until C) it is retained
-    /// but not charged.
+    /// peak is reserved through the attempt's port and must bind before the
+    /// file exists; then it is created (create-new, owner-only) and copied.
+    /// It settles outside the lock ([`Spooling::settle`]). Without a port it
+    /// refuses, as `attach` already did.
     fn spool(&self, handle: &Handle, db: &mut Database) -> Result<Spooling, ApiError> {
         ops::prepare_snapshot(db)?;
         let bytes = db.file.0.metadata().map_err(internal)?.len();
         let spool = cloud::work::Spool::new(&self.staging(), bytes)?;
-        let charge = match self.attempt_work(handle)? {
-            Some(work) => {
-                let reservation = work
-                    .reserve_spool(&spool)
-                    .map_err(|error| cloud::work::refusal(&error, "the snapshot spool"))?;
-                spool.check(&reservation)?;
-                Some((work, reservation))
-            }
-            None => None,
+        let Some(work) = self.attempt_work(handle)? else {
+            return Err(cloud::work::unavailable(
+                "a snapshot spool needs the attempt work port",
+            ));
         };
+        let reservation = work
+            .reserve_spool(&spool)
+            .map_err(|error| cloud::work::refusal(&error, "the snapshot spool"))?;
+        spool.check(&reservation)?;
         let copied = ops::copy_retained(db, &spool.path);
         Ok(Spooling {
             spool,
-            charge,
+            charge: (work, reservation),
             copied,
         })
     }

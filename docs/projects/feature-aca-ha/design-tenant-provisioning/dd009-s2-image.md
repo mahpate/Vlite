@@ -1146,3 +1146,191 @@ WSL Ubuntu 24.04, stable 1.99.1, as root (euid 0, umask 0022), on the committed 
 - `python tests/graph_build_boundary.py`, in a clean detached worktree of `b6afbd85`: 10 tests OK.
 
 Windows, in the same detached worktree, with `--features "server ha-fault-barriers" --lib` and the same four selectors: 430 passed, 0 failed, 2 ignored.
+
+## C2d, part 2: the attempt's work port
+
+The binary now installs the claimed attempt's work port on its archive runtime. With S3's flip (`dc0b9a5e`, merged here as `abf20db2`), a disposable runtime without its port refuses every archive step with 503 `writer_attempt_work_unavailable` at `attach`, before any effect. So every spool and upload of a disposable writer goes through this port.
+
+**The port** (`src/server/writer_authority/disposable/work.rs`, `DisposableWork`). It is B2's `AttemptWork` over the image volume's capacity ledger (C1) and the attempt's own work journal (C2b) at `<attempt>/work/`. Each call makes its durable record before it answers, fails closed and is never retried:
+
+| Call | What it records | Charges |
+|---|---|---|
+| `reserve_spool` | Only a spool at `{backup-state}/staging/{name}`, the attempt's own staging; another path refuses `Invalid("spool path")`. The peak (the spool's bytes and 1 inode) is reserved under owner = the nonce and work = the spool's name, re-sampling only on `Changed` (agent decision 8). `SpoolReserved` is then journaled. | A journal refusal leaves the reservation charged. |
+| `settle_spool` | `SpoolSettled` with its outcome. | `Materialized`: then the whole reservation is released, once (ruling 1 on the C1″ review); the walk counts the file in U. `Unsettled`: the charge stays. |
+| `register_uploads` | A fresh ticket and every object the step can create (`UploadsRegistered`), before the step's first store write. | none |
+| `settle_uploads` | `UploadsSettled` with the confirmed objects and the head as `Advanced`, `NotAdvanced` or `Unknown`. Every object not confirmed under an advanced head stays as debt (ruling 2). | none |
+| `reclaim_spool` | Decision 31(c): C2b's `WorkJournal::reclaim` cross-checks the name, the path (`{staging}/{name}`) and an open `Materialized` of exactly the bytes, then journals `SpoolReclaimed`. Once per registration (pool review `9e5b16c8` F2). | none: the reservation was released at `Materialized` |
+
+**The startup.** After the restore's release and before the claim, `WorkJournal::create(<attempt>/work)` creates the journal: create-new, never reopened. A refusal quarantines the attempt at `restored`:
+- `Capacity`: 507 `writer_image_space_insufficient`;
+- `Changed` (a `work/` already there): 409 `writer_image_attempt_exists`, never opened or used;
+- otherwise: 503 `writer_attempt_work_unavailable`.
+
+The journal comes after the release, so a journal refusal never leaves the restore's charge on the ledger (PW7). At the claim, `claim_steps` builds the port with the fence's identity, and `Service::with_writer_attempt` holds it.
+
+**The binary** (`admin::configured_service`, agreed with S3, option B). `Runtime::open_attempt(directory, work.attempt())?.with_attempt_work(work)` runs before `control.cloud.set`, so the runtime is never shared without its port. `directory` is the attempt's backup-state (`image_paths`), and the port's staging is that directory's `staging`, the runtime's `STAGING`. The first-head and reclamation tests prove that the two agree (PW12).
+
+**The journal is outstanding work, not a file inventory** (pool review `9e5b16c8`). `journal::read` returns the open state. An unsettled spool leaves it at its settlement, and a reclaimed one when the reclamation is journaled, before the unlink, so either file may remain on the volume. S6's reconciliation lists the files under the attempt itself and reads the journal for the registrations and the upload debt. The C2 split doc's C2b section and `read`'s doc comment now say so.
+
+**The merge of S3's flip** (`abf20db2`). Only `docs/HA-ACA.md` conflicted. The `writer_attempt_work_unavailable` row keeps part 2's text and takes S3's three edits:
+- a runtime without a port refuses every archive step, and the data latch stays closed;
+- "a runtime without its attempt's port (a startup defect)" is among the causes that never clear;
+- "It cannot occur before slice C installs the port" is gone.
+
+S3's 31(c) paragraph merged as written. The 7 flow tests S3 listed as failing on its branch alone (their runtimes had no port) pass here, because part 2's `archive_runtime` helper installs the port.
+
+**Tests:**
+- `a_claimed_attempt_accounts_its_work_on_its_volume_and_journal` (unit, through the claimed port):
+  - charges and records for each call;
+  - the staging refusal;
+  - the three head records;
+  - the reclaim cross-checks (bytes, path, an unsettled spool, once) and a reclaim that changes no charge.
+- `a_planted_work_directory_quarantines_the_restored_attempt`: a `work/` planted during the restore gives `writer_image_attempt_exists` at `restored`. The planted directory is kept, and the restore's charge was already released.
+- `the_first_head_worker_runs_beside_the_served_router`: the first baseline's spool and upload step go through the port (journal kinds `spool_reserved`, `spool_settled:materialized`, `uploads_registered`, `uploads_settled:advanced`), and the ledger is empty after.
+- `a_later_confirmed_snapshot_reclaims_the_superseded_spool`: a second confirmed snapshot reclaims the first spool through the journal (`spool_reclaimed` after its uploads settle). The file is gone, the latest spool stays, and the ledger holds no charge.
+- The Azurite bootstrap (`tests/authority_bootstrap_azurite.rs`, the real binary):
+  - the disposable writer reads the fixture's shared key file, so its first baseline reaches Azurite;
+  - the test waits for the first head at epoch 2 (`show`, up to 60 s), then requires an empty ledger and the four journal kinds;
+  - LR6b waits for the first head before its final ledger check.
+
+### Mutants (C2d part 2, Linux)
+
+Single-edit mutants on `6fda11c6` (WSL Ubuntu 24.04, stable 1.99.1), each in a fresh copy outside the checkout. PW2 to PW12 ran with `--features "server ha-fault-barriers" --lib -- server::writer_authority::disposable`, and PW1 on Azurite with `--test authority_bootstrap_azurite -- --ignored --test-threads=1`. All 13 are killed.
+
+| ID | Mutation | Killed by |
+|---|---|---|
+| PW1 | the binary's runtime gets no port (`.with_attempt_work(work.clone())` removed in admin.rs) | `prepare_transfer_from_one_show_bootstraps_a_disposable_writer_at_e2`: journal kinds `[]`. Its "test … FAILED" line was split by the writer's log line, so the runner first reported no failed test; the failure section names it. |
+| PW2 | a materialized spool releases nothing | `flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal`, `flow::a_later_confirmed_snapshot_reclaims_the_superseded_spool`, `flow::the_first_head_worker_runs_beside_the_served_router` |
+| PW3 | an unsettled spool releases its charge | `flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal` |
+| PW4 | a spool's reservation is not journaled | the same three as PW2 |
+| PW5 | an upload step is not journaled | the same three as PW2 |
+| PW6 | an advanced head is journaled as not advanced | `flow::a_later_confirmed_snapshot_reclaims_the_superseded_spool`, `flow::the_first_head_worker_runs_beside_the_served_router` |
+| PW6b | a head not advanced is journaled as unknown | `flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal` |
+| PW7 | the work journal is created before the restore's release | `flow::a_planted_work_directory_quarantines_the_restored_attempt` |
+| PW8 | a planted `work/` is 503, not `writer_image_attempt_exists` | the same |
+| PW9 | a reclamation answers Ok without a journal entry | `flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal`, `flow::a_later_confirmed_snapshot_reclaims_the_superseded_spool` |
+| PW10 | every reclamation is refused | the same two |
+| PW11 | a spool outside the attempt's staging is reserved | `flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal` |
+| PW12 | the port's staging is the backup-state itself | 9 flow tests: the accounting and reclamation tests, the first-head worker, the pre-bind claim barrier, the two request-barrier write tests and the three transfer outcome tests |
+
+### Pool review `852b99d6` of part 1: F1 and F2
+
+The review (`a75cd023:reports/852b99d63ce14b00aa2608d0da0d6e2a/fa8c9ae9c341407ea342212cf798dae1.md`) ran on Windows only. Every finding fails closed, so part 1 landed as it was. The coordinator ruled that both are fixed with part 2, test-first (`0a78f5ce`).
+
+**F1 (Medium): an allocation failure leaked a whole restore peak.** A start that durably reserved the restore's peak and then failed `Attempt::allocate` returned without settling. Two such starts left two charges, and the corrected restart then refused 507. Under the ruling:
+- When the process itself sees the allocation fail synchronously, before any restore work could start, it releases that exact reservation once (`release_unused`) and refuses with the allocation's own code. "Before any restore work" means no download directory, no permit, and nothing else in flight for the nonce.
+- A release whose answer is lost is never retried. The refusal keeps the allocation's code and appends "; the restore's reservation was released once, without a confirmed answer (…): the ledger holds what that release left".
+- Metadata the allocation created (an intent, an attempt directory) stays and is measured in U.
+- Crashes and ambiguous outcomes keep decision 24(j)'s conservative rule: the charge stays, and recovery is a new volume. That covers a lost reserve answer, a crash between the reserve and the allocation, and a crash or failure during the restore. The runbook now says that a start leaves no lasting charge only in the synchronous case.
+
+Red on `abf20db2` (Windows, `ha-fault-barriers`) with the two tests added: `0 passed; 2 failed`.
+- `review_allocation_failure_does_not_leak_unused_restore_reservations` is the review's regression test, asserting the fix: an obstructed layout, a volume with room for two peaks, and nonces 0x71, 0x72 and then 0x74. After the first failed start, the ledger still held 0x71's restore charge (revision 2).
+- `a_failed_allocations_release_is_never_retried` (0x75, the lost-answer seam): the refusal had no release suffix (`writer_authority_unavailable: cannot create the writer image layout: … exists and is not a directory`).
+
+Green on `0a78f5ce`:
+- both tests pass, with `a_release_whose_answer_is_lost_is_never_retried` and `a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it` (4/4);
+- the `server::writer_authority`, `server::backup_policy` and `server::cloud_backup` selectors pass 398/0/2 on Windows.
+
+**F2 (Low): runbook wording**, in `docs/HA-ACA.md`:
+- `writer_attempt_work_unavailable` no longer says that a failed release keeps the charge. A reservation is released at most once and never retried. An uncertain release leaves whatever its one durable operation produced, so the charge may already be gone, and a restored attempt whose release is uncertain is never served.
+- `writer_image_space_insufficient` states the narrowed property. For a ledger filled by crashed or failed starts, the operator starts on a new, empty writer image volume.
+- `writer_image_root_unverified`: a root refusal, or a volume refusal when the ledger is opened, comes before the authority read. A ledger found unproven at the reservation or the release comes after it.
+- `writer_image_attempt_exists`: a start that finds an existing path at the allocation releases its reservation once.
+
+`a_release_whose_answer_is_lost_is_never_retried` is unchanged.
+
+**The permit constructor (hardening, not a finding).** `RestorePermit::new` (`src/server/cloud_backup/work.rs:344-363`) is S3's file: every commit to it is S3's. It is routed through the coordinator, not edited here. Startup's checked `CapacityFile::restore_peak` still refuses an overflowing plan before any nonce or reservation.
+
+### Mutants (review F1, Linux)
+
+On `0a78f5ce` (WSL Ubuntu 24.04, stable 1.99.1), with `--features "server ha-fault-barriers" --lib -- server::writer_authority::disposable`, each in a fresh copy outside the checkout. All 3 are killed:
+
+| ID | Mutation | Killed by |
+|---|---|---|
+| F1a | a failed restore releases its reservation too ("release on any error") | `flow::a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it`, `flow::a_restored_base_of_another_scope_is_refused_and_quarantined`, `flow::a_short_volume_at_the_download_quarantines_the_attempt_before_any_payload` |
+| F1b | a release whose answer is lost is retried (`.or_else(…release_restore…)`) | `flow::a_failed_allocations_release_is_never_retried` |
+| F1c | a failed allocation releases nothing | `flow::a_failed_allocations_release_is_never_retried`, `flow::review_allocation_failure_does_not_leak_unused_restore_reservations` |
+
+## Validation (C2d part 2)
+
+**Final head `e850a098`.** It holds part 2 (`6fda11c6`), S3's flip (`dc0b9a5e`, merged as `abf20db2`), review F1/F2 (`0a78f5ce`) and S7a's harness pairing (`a3b40378`, merged as `e850a098`). The lane ran on WSL Ubuntu 24.04 with stable 1.99.1, as root (euid 0, umask 0022), on the committed tree extracted and touched:
+- `cargo fmt --all -- --check`: 0.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3700 passed, 1 failed, 10 ignored. The one failure is the known-flaky gateway_mode test `server::gateway_mode::tests::reader_response_head_timeout_falls_back_to_writer`:
+  - its reader upstream had recorded no request when the fallback was checked;
+  - it ran at a load average of about 17 on 16 cores, beside three mutant builds;
+  - nothing here touches it;
+  - rerun alone on the same tree and build, 5 times on Linux and 5 times on Windows: every run passed;
+  - on `0a78f5ce` the same command passed 3701/0/10.
+- `--features "server ha-fault-barriers" --lib -- server::writer_authority server::image_quarantine server::cloud_backup server::backup_policy`: 451 passed, 0 failed, 2 ignored.
+- `--test server_writer_authority_cli`: 7 passed. `--test server_cli`: 36 passed, and 38 with barriers.
+- `authority_bootstrap_azurite` (barriers, a private Azurite 3.38.0, `--ignored --test-threads=1`), three runs: 2 passed each.
+- `ha_disposable_writer_azurite` (S7a's harness at `a3b40378`, barriers, `--ignored --test-threads=1`): 74 passed, 0 failed. Part 1's four capacity-file couplings now pass, with part 2's port under S3's flip.
+- PW1 on this head (admin.rs without `.with_attempt_work`, on Azurite): killed by `prepare_transfer_from_one_show_bootstraps_a_disposable_writer_at_e2` and `two_starts_at_the_capacity_boundary_reserve_the_restore_once`.
+- `python tests/api_reference.py`: OK, 952 items.
+- `python tests/graph_build_boundary.py`, in a clean detached worktree of `e850a098`: 10 tests OK.
+
+**Earlier heads:**
+- `6fda11c6` (part 2 alone, Linux):
+  - fmt 0 and clippy 0;
+  - lib 3697/0/10, barrier selectors 447/0/2;
+  - CLIs 7, 36 and 38;
+  - Azurite bootstrap 2/0 in each of 3 runs;
+  - S7a's harness at HA `ee1d9ac7`: 63 passed, 4 failed. The 4 failures are the expected capacity-file couplings.
+  - api_reference: 952.
+- `abf20db2` (with the flip):
+  - Linux: fmt 0, clippy 0, lib 3699/0/10;
+  - Windows (`server::writer_authority`, `server::backup_policy`, `server::cloud_backup` with barriers): 396/0/2;
+  - graph_build_boundary: 10 OK.
+- `0a78f5ce` (F1/F2):
+  - Linux lib 3701/0/10, barrier selectors 451/0/2, the authority CLI 7;
+  - Windows selectors 398/0/2;
+  - F1a-F1c killed.
+
+**Agent decisions, for confirmation:**
+- 12. The port refuses a spool outside its attempt's staging (`Invalid("spool path")`, 503). The runtime always spools there, and the check makes a reclamation's path the one its registration implies.
+- 13. The work journal is created after the restore's release and before the claim. A journal refusal then quarantines a restored attempt with no restore charge left. A `work/` already there is `writer_image_attempt_exists`, like any other occupied path of a fresh attempt.
+- 14. The port names the runtime's spool directory, `staging`, itself, because `backup_policy`'s `STAGING` is S3's private constant. The first-head and reclamation tests keep the two in step (PW12).
+- 15. The F1 refusal keeps the allocation's own code, its cause, and states an uncertain release in its message, rather than switching to `writer_attempt_work_unavailable`.
+
+## C2c: the frozen reader interface (decision 34)
+
+V (S6's production round adapters) codes against this interface. C2c itself lands after part 2. The module is `src/server/writer_authority/image/history.rs` (`image::history`, `pub(in crate::server)`).
+
+```text
+<root>/<fp>/e-<E:020>/history/<nonce>.json         the registration, before the intent
+<root>/<fp>/e-<E:020>/history/<nonce>.claim.json   the claim request, before the claim CAS
+<root>/<fp>/e-<E:020>/history-staging/             unpublished writes; never read
+```
+
+- `fn read(epoch: &Path) -> Evidence<Vec<Registered>>`:
+  - `epoch` is `<root>/<fp>/e-<E:020>`, where `fp` is `image::fingerprint(installation_id, scope_id, lineage)`.
+  - It returns the epoch's registered attempts in nonce order, each with its claim request when it reached its claim CAS. It writes nothing.
+  - `Err(Unknown::Missing("attempt history"))`: there is no `history/`.
+  - `Err(Unknown::Unreadable("attempt history"))`: the directory, or an entry in it, cannot be read whole (a partial scan).
+  - `Err(Unknown::Invalid(..))`, for any of:
+    - an epoch directory not named `e-<20 digits>`;
+    - an entry other than a regular file named `<nonce>.json` or `<nonce>.claim.json` (lowercase, nonzero 32-hex), or one reached through a link;
+    - a record that is malformed, over `MAX_RECORD_BYTES` (64 KiB), or not this module's exact encoding;
+    - a record of another nonce, epoch or lineage than its name and directory;
+    - a claim request without its registration, or one that differs from it.
+  - `Ok(vec![])` only for an empty `history/`.
+- `struct Registered { registration: Registration, claim: Option<ClaimRequest> }`.
+- `struct Registration` (schema `vlite.writer-image-history/1`, `deny_unknown_fields`):
+  - `schema`;
+  - `operation_id`: `start-<nonce>`;
+  - `attempt: AttemptRecord`: the intent's (expected base, observed revision and ETag, E and the nonce);
+  - `child`: `a-<nonce>`;
+  - `context: image_quarantine::Context`: S6's, with `measurement`, and bound to the attempt;
+  - `volume`: C1's 32-hex lifetime ID;
+  - `reservation: journal::ReservationRecord`: `id`, `sample_revision`, `additional_bytes` and `inodes`, the restore's;
+  - `replica: Option<String>`;
+  - `process: Process`;
+  - `binary_sha256`;
+  - `registered_unix_ms`.
+- `struct ClaimRequest` (schema `vlite.writer-image-claim-request/1`, `deny_unknown_fields`): `schema`, `operation_id`, `nonce`, `epoch`, `revision`, `etag` and `requested_unix_ms`.
+- `enum Process`:
+  - `Linux { pid: u32, start_ticks: u64, boot_id: String }`: the start time is in clock ticks after boot, from `/proc/self/stat` field 22, and the boot ID is the kernel's lowercase UUID;
+  - `Unavailable`: off Linux. S6 treats it as Unknown for liveness.
+- Constants: `HISTORY` (`history`), `STAGING` (`history-staging`), `MAX_RECORD_BYTES`, `REGISTRATION_SCHEMA` and `CLAIM_REQUEST_SCHEMA`.
+- Retention: no record is ever rewritten or deleted on its own. The records leave with their epoch directory, under S6's terminal release.

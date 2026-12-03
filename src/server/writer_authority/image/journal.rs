@@ -385,6 +385,10 @@ impl WorkJournal {
     }
 }
 
+/// The open state of the journal at `dir`, read without writing anything:
+/// the attempt's outstanding work, not an inventory of its files. An
+/// unsettled spool leaves it at its settlement, and a reclaimed one when the
+/// reclamation is journaled, before the unlink, so either file may remain.
 pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState> {
     let files = listing(dir, true)?;
     let mut summaries: Vec<_> = files.iter().filter(|(summary, _, _)| *summary).collect();
