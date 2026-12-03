@@ -1526,6 +1526,64 @@ fn a_claim_whose_mark_write_failed_is_repaired_by_its_retry() {
     assert_eq!(stored["fence"], 1);
 }
 
+/// Review R1, the read order: a claim writes the journal and then raises
+/// the mark, so a read takes the mark first and the journal after it. A
+/// claim that lands between a reader's two reads, before either one, is
+/// then never taken for a restored journal: the reader sees the claim's
+/// journal, and a competing claimant is refused as superseded
+/// (`actuator_fence_unproven`). Read the other way round, a journal read
+/// before the claim looked older than the mark raised after it, and both
+/// were refused `operation_journal_rolled_back`.
+#[test]
+fn a_claim_between_a_readers_two_reads_is_never_a_rollback() {
+    let mut seen = Vec::new();
+    for between in ["fence.json", "journal.json"] {
+        for reader in ["journal", "claim"] {
+            let w = world();
+            let id = accepted_id(&w);
+            let racer = Operations::new(w.memory.clone(), PREFIX);
+            let racing_id = id.clone();
+            w.memory.hook(Op::Get, between, move || {
+                racer.claim(&racing_id, "worker-b", None).unwrap();
+            });
+            let outcome = match reader {
+                "journal" => w
+                    .ops
+                    .journal(&id)
+                    .map(|journal| format!("{:?} at {}", journal.attempt, journal.fence)),
+                _ => w
+                    .ops
+                    .claim(&id, "worker-a", None)
+                    .map(|fence| format!("claimed at {}", fence.epoch)),
+            };
+            seen.push((
+                format!("{reader}, the claim before its {between} read"),
+                outcome.unwrap_or_else(|error| error.code.to_string()),
+            ));
+            assert_eq!(
+                w.ops.journal(&id).unwrap().attempt.as_deref(),
+                Some("worker-b")
+            );
+        }
+    }
+    let expected = |between: &str| {
+        [
+            (
+                format!("journal, the claim before its {between} read"),
+                "Some(\"worker-b\") at 1".to_owned(),
+            ),
+            (
+                format!("claim, the claim before its {between} read"),
+                "actuator_fence_unproven".to_owned(),
+            ),
+        ]
+    };
+    assert_eq!(
+        seen,
+        [expected("fence.json"), expected("journal.json")].concat()
+    );
+}
+
 #[test]
 fn concurrent_first_claims_have_one_owner() {
     let w = world();

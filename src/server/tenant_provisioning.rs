@@ -1083,12 +1083,16 @@ impl Operations {
 
     /// The journal, refused if it is older than the fence high-water mark
     /// (review R1). `epoch` is a fenced caller's generation: below the mark
-    /// it is refused `actuator_fence_stale` first.
+    /// it is refused `actuator_fence_stale` first. The mark is read first: a
+    /// claim raises it only after its journal write, so a journal read after
+    /// it is never below it unless the journal was restored. (Read after the
+    /// journal, a claim landing between the two reads looked like one.)
     fn read_journal_at(
         &self,
         operation_id: &str,
         epoch: Option<u64>,
     ) -> Result<(Journal, Option<String>), ApiError> {
+        let (mark, _) = self.read_mark(operation_id)?;
         let (journal, etag) = match self.get(&self.name(operation_id, "journal.json"))? {
             Some((bytes, etag)) => {
                 let journal: Journal = Self::parse(&bytes)?;
@@ -1111,7 +1115,6 @@ impl Operations {
                 None,
             ),
         };
-        let (mark, _) = self.read_mark(operation_id)?;
         current(&journal, mark, epoch)?;
         Ok((journal, etag))
     }
