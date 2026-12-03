@@ -195,6 +195,22 @@ fn changed(subject: &str) -> PortError {
     pending("Changed", subject)
 }
 
+/// Startup evidence counts only at the epoch T moved to. T writes its
+/// successor at E+1 with no writer (`AuthorityStore::transfer_exact`), the
+/// successor's one claim takes that record's epoch unchanged
+/// (`AuthorityStore::claim`), and every `TransferLanded` carries the epoch
+/// of T's sealed candidate (`failover_lifecycle::sealed`). Evidence at any
+/// other epoch, even one above every floor E4 checks, is never acted on.
+/// `completion` needs no second check: it requires the events recorded
+/// after this one.
+fn at_t(landed: &TransferLanded, startup: &contract::StartupBinding) -> Result<(), PortError> {
+    if startup.epoch == landed.epoch() {
+        Ok(())
+    } else {
+        Err(changed("startup evidence is not at T's epoch"))
+    }
+}
+
 fn hash(value: &impl serde::Serialize) -> Result<String, PortError> {
     serde_json::to_vec(value)
         .map(|bytes| cloud::sha_hex(&bytes))
@@ -491,6 +507,7 @@ impl<'a> Run<'a> {
             )?;
         }
         let claim = ports.startup().claim(landed)?;
+        at_t(landed, &claim)?;
         self.record(
             contract::SuffixEvent::ClaimObserved {
                 identity: self.identity.clone(),
@@ -499,6 +516,7 @@ impl<'a> Run<'a> {
             None,
         )?;
         let startup = ports.admission().first_head(landed, &claim)?;
+        at_t(landed, &startup)?;
         self.record(
             contract::SuffixEvent::FirstHeadObserved {
                 identity: self.identity.clone(),

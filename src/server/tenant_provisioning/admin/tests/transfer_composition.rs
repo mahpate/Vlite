@@ -40,6 +40,8 @@ struct Composed<'a> {
     lab: &'a Lab,
     readers: bool,
     classify: Cell<Classify>,
+    /// The epoch the first head names in place of the claim's, if set.
+    head_epoch: Cell<Option<u64>>,
     env: Env,
     verified: VerifiedEnrollment,
     enrollment: Vec<u8>,
@@ -189,6 +191,7 @@ impl<'a> Composed<'a> {
             lab,
             readers,
             classify: Cell::new(classify),
+            head_epoch: Cell::new(None),
             env,
             verified,
             enrollment,
@@ -438,6 +441,7 @@ impl driver::AdmissionPort for Composed<'_> {
         startup: &contract::StartupBinding,
     ) -> Result<contract::StartupBinding, driver::PortError> {
         Ok(contract::StartupBinding {
+            epoch: self.head_epoch.get().unwrap_or(startup.epoch),
             first_head: Some(receipt("first-head")),
             ..startup.clone()
         })
@@ -932,4 +936,108 @@ fn dd009_compose_an_empty_roster_never_completes() {
         }
         assert!(composed.kinds.borrow().is_empty(), "no volume was assessed");
     }
+}
+
+/// A target whose old writer serves it at E=2, for a listed tenant never
+/// routed: its transfer's T lands at 3.
+fn served_at_two() -> Lab {
+    Lab::build_over(true, None, |target| {
+        let store = AuthorityStore::new(target.clone(), AUTHORITY.into());
+        let created = store
+            .create_profiled(
+                "installation",
+                "scope",
+                LINEAGE,
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        let (first, claimed) = store.claim(&created, 42).unwrap();
+        let served = store.advance_head(&first, &claimed, head(10)).unwrap();
+        let prepared = store
+            .prepare_transfer(&served, served.record.epoch, &served.record.revision)
+            .unwrap();
+        let (claim, claimed) = store.claim(&prepared, 43).unwrap();
+        store
+            .advance_head(
+                &claim,
+                &claimed,
+                HeadRef {
+                    epoch: 2,
+                    ..head(11)
+                },
+            )
+            .unwrap();
+        claim
+    })
+}
+
+/// The suffix of the transfer `id` stopped pending with only `logged` in
+/// its log: K3 began nothing, no route was published and nothing is
+/// sealed.
+fn never_acted(lab: &Lab, composed: &Composed<'_>, id: &str, worked: &Value, logged: &[&str]) {
+    assert_eq!(
+        (
+            &worked["transfer"]["ended"],
+            &worked["transfer"]["suffix_pending"]
+        ),
+        (&json!(false), &json!("suffix evidence pending")),
+        "{worked}"
+    );
+    assert_eq!(kinds(lab, id), logged);
+    assert!(composed.entries.borrow().is_empty(), "K3 began nothing");
+    assert!(composed.held().is_empty(), "K3 holds nothing");
+    assert!(
+        matches!(
+            lab.slot(SEEDED),
+            Some(Slot::Reserved { operation_id, receipt: None, .. }) if operation_id == id
+        ),
+        "no route: {:?}",
+        lab.slot(SEEDED)
+    );
+    assert_eq!(lab.snapshot().record_for(SEEDED), None);
+    assert_eq!(lab.terminal(id), None);
+}
+
+/// DD-009 slice E: startup evidence is acted on only at the epoch T moved
+/// to, which the successor's one claim takes (`authority.rs` `claim`). The
+/// old writer served E=2 here, so T lands at 3, while the successor's
+/// claim, K3's binding and the route all name 2: above every floor of this
+/// never-routed tenant, so E4 would publish it and E6 would seal it. The
+/// driver stops pending before it records the claim, so the work exits 0
+/// with the suffix pending, having handed over the guard (T's own effect)
+/// and done nothing else.
+#[test]
+fn dd009_compose_a_startup_claim_not_at_ts_epoch_is_never_acted_on() {
+    let lab = served_at_two();
+    let id = reserved(&lab);
+    let composed = Composed::new(&lab, &id, true, Classify::Commits);
+    let worked = lab.work_by(&id, "worker-1", &composed).unwrap();
+    assert_eq!(lab.record().epoch, 3, "T landed at 3");
+    assert_eq!(composed.binding.epoch, 2);
+    never_acted(
+        &lab,
+        &composed,
+        &id,
+        &worked,
+        &["LandedBound", "HandoffConfirmed"],
+    );
+}
+
+/// DD-009 slice E: the same for the first head. The successor claimed at
+/// T's epoch, but its first head names another; the driver stops pending
+/// before it records the first head.
+#[test]
+fn dd009_compose_a_first_head_not_at_ts_epoch_is_never_acted_on() {
+    let lab = Lab::listed();
+    let id = reserved(&lab);
+    let composed = Composed::new(&lab, &id, true, Classify::Commits);
+    composed.head_epoch.set(Some(3));
+    let worked = lab.work_by(&id, "worker-1", &composed).unwrap();
+    never_acted(
+        &lab,
+        &composed,
+        &id,
+        &worked,
+        &["LandedBound", "HandoffConfirmed", "ClaimObserved"],
+    );
 }
