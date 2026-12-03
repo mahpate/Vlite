@@ -42,6 +42,9 @@ const WELL_KNOWN_KEY: &str =
 const TOKEN: &str = "gateway_e2e_0123456789_ABCDEFGHIJKLMNOPQRSTUVWX";
 const S_CTL_MS: u64 = 2_000;
 const PROPAGATION_MS: u64 = 1_500;
+/// Bound for every process to report a published generation (`observe`):
+/// each polls every 200 ms, so this only absorbs a slow CI host.
+const OBSERVE: Duration = Duration::from_secs(60);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -735,6 +738,34 @@ fn ready_generation(process: &Proc) -> Option<u64> {
     (reply.status == 200).then(|| reply.body["generation"].as_u64().unwrap())
 }
 
+/// Waits until each named process answers `/ready` with `generation`, or
+/// fails naming the first one that did not and its last answer. Each
+/// process polls the control state on its own, so right after a publish
+/// some may still decide from the previous generation: a gateway routes and
+/// authorizes from its own snapshot and stamps that generation on its
+/// envelopes, which a backend that already polled the new one refuses as
+/// 401 `envelope_stale` (the documented propagation window). So a call is
+/// made only once every process that serves it has observed the publish.
+#[track_caller]
+fn observe(generation: u64, within: Duration, processes: &[(&str, &Proc)]) {
+    let deadline = Instant::now() + within;
+    for (name, process) in processes {
+        loop {
+            let reply = process.call("GET", "/ready", "", &[]);
+            if reply.status == 200 && reply.body["generation"].as_u64() == Some(generation) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name} did not observe control-state generation {generation} within {within:?}; last /ready: {} {}",
+                reply.status,
+                reply.body
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
 fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
@@ -984,13 +1015,12 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     );
     let generation = routed["generation"].as_u64().unwrap();
     assert_eq!(generation, 2);
-    for process in [&backend_a, &backend_b] {
-        eventually(
-            "backend at the routed generation",
-            Duration::from_secs(10),
-            || ready_generation(process) == Some(generation),
-        );
-    }
+    // The gateways started below read it before they serve.
+    observe(
+        generation,
+        OBSERVE,
+        &[("backend_a", &backend_a), ("backend_b", &backend_b)],
+    );
 
     let config_for = |name: &str, control: &Value| {
         let path = root.join(name);
@@ -1178,32 +1208,53 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
             .as_u64()
             .map(|generation| generation + 1)
     );
+    // Within the bound each replica has polled the revocation and refuses
+    // the credential itself. Before that, a replica still forwards it, and
+    // a backend that has polled the revocation answers 401 envelope_stale
+    // too, so the status is checked only once the replica observed it.
+    observe(
+        repeated["generation"].as_u64().unwrap(),
+        Duration::from_millis(S_CTL_MS * 3),
+        &[("g1", &g1), ("g2", &g2)],
+    );
     for gateway in [&g1, &g2] {
-        eventually("revocation", Duration::from_millis(S_CTL_MS * 3), || {
-            gateway.call("GET", "/v1/collections", "", as_t2).status == 401
-        });
+        let reply = gateway.call("GET", "/v1/collections", "", as_t2);
+        assert_eq!(reply.status, 401, "{reply:?}");
     }
     let suspended = control_state(
         &paths,
         "update",
         &["--suspend-tenant".as_ref(), t3.as_ref()],
     );
+    let after = suspended["generation"].as_u64().unwrap();
+    observe(
+        after,
+        Duration::from_millis(S_CTL_MS * 3),
+        &[("g1", &g1), ("g2", &g2)],
+    );
     for gateway in [&g1, &g2] {
-        eventually("suspension", Duration::from_millis(S_CTL_MS * 3), || {
-            gateway.call("GET", "/v1/collections", "", as_t3).code() == Some("tenant_suspended")
-        });
+        let reply = gateway.call("GET", "/v1/collections", "", as_t3);
+        assert_eq!(reply.code(), Some("tenant_suspended"), "{reply:?}");
     }
     // The backends advance their own minimum A from the poll, not only from
     // envelopes they happen to see (backend B got no request since then).
-    let after = suspended["generation"].as_u64().unwrap();
     eventually("backend minimum", Duration::from_secs(10), || {
         let reply = backend_b.call("GET", "/ready", "", &[]);
         reply.status == 200 && reply.body["minimum_generation"].as_u64() == Some(after)
     });
-    control_state(&paths, "update", &["--resume-tenant".as_ref(), t3.as_ref()]);
-    eventually("resume", Duration::from_millis(S_CTL_MS * 3), || {
-        g1.call("GET", "/v1/collections", "", as_t3).status == 200
-    });
+    // The replica and the tenant's backend each admit it again from their
+    // own snapshot.
+    let resumed =
+        control_state(&paths, "update", &["--resume-tenant".as_ref(), t3.as_ref()])["generation"]
+            .as_u64()
+            .unwrap();
+    observe(
+        resumed,
+        Duration::from_millis(S_CTL_MS * 3),
+        &[("g1", &g1), ("backend_b", &backend_b)],
+    );
+    let reply = g1.call("GET", "/v1/collections", "", as_t3);
+    assert_eq!(reply.status, 200, "{reply:?}");
 
     // A backend connection lost after the write was sent is reported as an
     // unknown outcome, never replayed; the write is applied exactly once.
@@ -1216,9 +1267,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("relay route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(relayed)
-    });
+    observe(relayed, OBSERVE, &[("g1", &g1), ("backend_a", &backend_a)]);
     let reply = g1.call(
         "PUT",
         "/v1/collections/docs/vectors/3",
@@ -1240,9 +1289,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("restored route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(restored)
-    });
+    observe(restored, OBSERVE, &[("g1", &g1), ("backend_a", &backend_a)]);
     let written = g1.call("GET", "/v1/collections/docs/vectors/3", "", as_t1);
     assert_eq!(written.status, 200, "{written:?}");
 
@@ -1263,9 +1310,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("closed-port route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(refused_route)
-    });
+    observe(refused_route, OBSERVE, &[("g1", &g1)]);
     let refused = g1.call(
         "PUT",
         "/v1/collections/docs/vectors/4",
@@ -1300,9 +1345,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("restored route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(restored)
-    });
+    observe(restored, OBSERVE, &[("g1", &g1), ("backend_a", &backend_a)]);
     let unapplied = g1.call("GET", "/v1/collections/docs/vectors/4", "", as_t1);
     assert_eq!(unapplied.status, 404, "{unapplied:?}");
 
@@ -1321,9 +1364,16 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("held route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(held_route) && ready_generation(&g2) == Some(held_route)
-    });
+    observe(
+        held_route,
+        OBSERVE,
+        &[
+            ("g1", &g1),
+            ("g2", &g2),
+            ("backend_a", &backend_a),
+            ("backend_b", &backend_b),
+        ],
+    );
     // Both replicas are at the latest generation (T3 resumed).
     let t3_listing = g2.call("GET", "/v1/collections", "", as_t3);
     assert_eq!(t3_listing.status, 200, "{t3_listing:?}");
@@ -1411,9 +1461,11 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("direct route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(direct) && ready_generation(&g2) == Some(direct)
-    });
+    observe(
+        direct,
+        OBSERVE,
+        &[("g1", &g1), ("g2", &g2), ("backend_a", &backend_a)],
+    );
 
     // Step 4.4, as a store partition of one live replica (not a process
     // pause): a third gateway reads the control state through a proxy that
@@ -1451,12 +1503,16 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
+    // The other replicas refuse it themselves once they have polled it (as
+    // for the first revocation, a status taken earlier proves nothing).
+    observe(
+        revoked_rate,
+        Duration::from_millis(S_CTL_MS * 3),
+        &[("g1", &g1), ("g2", &g2)],
+    );
     for gateway in [&g1, &g2] {
-        eventually(
-            "revocation elsewhere",
-            Duration::from_millis(S_CTL_MS * 3),
-            || gateway.call("GET", "/v1/collections", "", as_rate).status == 401,
-        );
+        let reply = gateway.call("GET", "/v1/collections", "", as_rate);
+        assert_eq!(reply.status, 401, "{reply:?}");
     }
     eventually(
         "partitioned replica stale",
@@ -1486,9 +1542,11 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         std::thread::sleep(Duration::from_millis(100));
     }
     partition.heal();
-    eventually("partition healed", Duration::from_secs(10), || {
-        ready_generation(&g3) == Some(revoked_rate)
-    });
+    observe(
+        revoked_rate,
+        OBSERVE,
+        &[("g3", &g3), ("backend_a", &backend_a)],
+    );
     assert_eq!(g3.call("GET", "/v1/collections", "", as_rate).status, 401);
     assert_eq!(g3.call("GET", vector_path, "", as_t1).status, 200);
     drop((g3, partition));
@@ -1556,7 +1614,9 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         directory[2]["epoch"] = json!(epoch);
         directory
     };
-    let reader_route = |gateway: &Proc, binding_generation: u64, epoch: u64| {
+    // Publishes the reader route and waits for `serving`, the processes the
+    // next reads reach.
+    let reader_route = |binding_generation: u64, epoch: u64, serving: &[(&str, &Proc)]| {
         write_directory(&routes_file, &reader_directory(binding_generation, epoch));
         let generation = control_state(
             &paths,
@@ -1565,9 +1625,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         )["generation"]
             .as_u64()
             .unwrap();
-        eventually("reader route", Duration::from_secs(10), || {
-            ready_generation(gateway) == Some(generation)
-        });
+        observe(generation, OBSERVE, serving);
         generation
     };
     let count = |gateway: &mut Proc, name: &str, code: &str| {
@@ -1631,7 +1689,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     };
     // The reader reports binding generation 0 (it has no memory bindings)
     // and the authority's epoch 1.
-    reader_route(&g1, 0, 1);
+    reader_route(0, 1, &[("g1", &g1), ("reader", &reader)]);
     let archived_base = reader_serves(&mut g1);
 
     // A stale reader: cut off from the store past its staleness bound, it
@@ -1654,10 +1712,14 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     reader_serves(&mut g1);
 
     // A binding generation the reader does not report.
-    reader_route(&g1, 1, 1);
+    reader_route(
+        1,
+        1,
+        &[("g1", &g1), ("reader", &reader), ("backend_b", &backend_b)],
+    );
     falls_back(&mut g1, "reader_ineligible");
     // Back to the generation the reader reports: it serves again.
-    reader_route(&g1, 0, 1);
+    reader_route(0, 1, &[("g1", &g1), ("reader", &reader)]);
     reader_serves(&mut g1);
 
     // Writer-only routing, still at epoch 1: every epoch-1 route is
@@ -1671,9 +1733,11 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("writer-only route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(writer_only) && ready_generation(&g2) == Some(writer_only)
-    });
+    observe(
+        writer_only,
+        OBSERVE,
+        &[("g1", &g1), ("g2", &g2), ("backend_b", &backend_b)],
+    );
 
     // Writer failover behind the gateway (recovery, offline): the route is
     // fenced at epoch 2 first, so the still-running epoch-1 writer's
@@ -1704,7 +1768,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         assert!(ok, "failover {verb}: {value} {stderr}");
         value
     };
-    let publish_dedicated = |writer: String, epoch: u64, processes: &[&Proc]| {
+    let publish_dedicated = |writer: String, epoch: u64, processes: &[(&str, &Proc)]| {
         dedicated_writer.replace((writer, epoch));
         write_directory(&routes_file, &routes(&a_url));
         let generation = control_state(
@@ -1714,11 +1778,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         )["generation"]
             .as_u64()
             .unwrap();
-        eventually("dedicated route", Duration::from_secs(10), || {
-            processes
-                .iter()
-                .all(|process| ready_generation(process) == Some(generation))
-        });
+        observe(generation, OBSERVE, processes);
     };
     let epoch_one = g1.call("GET", "/v1/collections", "", as_t3);
     assert_eq!(
@@ -1730,7 +1790,11 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     // (a directory edit before the failover). The reader is ineligible and
     // the writer's answer is refused as deposed, so the read fails closed
     // instead of serving either.
-    let fenced_generation = reader_route(&g1, 0, 2);
+    let fenced_generation = reader_route(
+        0,
+        2,
+        &[("g1", &g1), ("reader", &reader), ("backend_b", &backend_b)],
+    );
     let before = (
         count(&mut g1, fallback, "reader_ineligible"),
         count(&mut g1, upstream_failed, "backend_epoch_stale"),
@@ -1773,7 +1837,11 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         "{still:?}"
     );
     // The writer-only fence: the epoch-1 writer alone is refused as deposed.
-    publish_dedicated(format!("http://{}", backend_b.address), 2, &[&g1]);
+    publish_dedicated(
+        format!("http://{}", backend_b.address),
+        2,
+        &[("g1", &g1), ("backend_b", &backend_b)],
+    );
     assert_eq!(
         ready_generation(&g1),
         Some(fenced_generation + 1),
@@ -1850,7 +1918,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     publish_dedicated(
         format!("http://{}", replacement.address),
         2,
-        &[&g1, &replacement],
+        &[("g1", &g1), ("replacement", &replacement)],
     );
     let restored = g1.call("GET", "/v1/collections", "", as_t3);
     assert_eq!(
@@ -1875,7 +1943,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     );
     // A killed reader (stopped at the fence): nothing reaches it, so each
     // read is sent once more, to the writer, now the epoch-2 replacement.
-    reader_route(&g1, 0, 2);
+    reader_route(0, 2, &[("g1", &g1), ("replacement", &replacement)]);
     let before = count(&mut g1, upstream_failed, "backend_unavailable");
     falls_back(&mut g1, "backend_unavailable");
     assert_eq!(
@@ -1884,10 +1952,18 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
         "{:?}",
         g1.seen
     );
+    // The next read goes through g2 to backend A: g2 must have polled this
+    // generation too, or its envelope, minted from the previous one, is
+    // refused as 401 envelope_stale by a backend A that already polled it.
     publish_dedicated(
         format!("http://{}", replacement.address),
         2,
-        &[&g1, &replacement],
+        &[
+            ("g1", &g1),
+            ("replacement", &replacement),
+            ("g2", &g2),
+            ("backend_a", &backend_a),
+        ],
     );
     drop(reader_partition);
     let backend_b = replacement;
@@ -1910,9 +1986,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("slow route", Duration::from_secs(10), || {
-        ready_generation(&g2) == Some(slowed)
-    });
+    observe(slowed, OBSERVE, &[("g2", &g2), ("backend_a", &backend_a)]);
     let drained_writes = ["5", "6", "7"];
     let mut in_flight = Vec::new();
     for id in drained_writes {
@@ -1979,9 +2053,7 @@ fn gateway_and_trusted_backends_serve_isolate_and_fail_closed() {
     )["generation"]
         .as_u64()
         .unwrap();
-    eventually("restored route", Duration::from_secs(10), || {
-        ready_generation(&g1) == Some(restored)
-    });
+    observe(restored, OBSERVE, &[("g1", &g1), ("backend_a", &backend_a)]);
     for id in drained_writes {
         let applied = g1.call(
             "GET",

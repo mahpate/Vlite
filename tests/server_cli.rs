@@ -2244,6 +2244,60 @@ fn tenant_deployment_routes_are_opt_in_and_refused_before_creating_a_database() 
     assert!(String::from_utf8_lossy(&output.stderr).contains("admin_dir_busy"));
 }
 
+/// DD-009 decision 23(a), condition 1: the transfer verbs connect the
+/// target's coordination store only through the files they are given
+/// (`connect_explicit`). An emulator target without
+/// --authority-shared-key-file is refused although
+/// VLITE_CLOUD_BACKUP_SHARED_KEY_FILE names a key; given explicitly, the
+/// same key connects and the command goes on to its admin directory check.
+/// The target's port is closed: no request is sent either way.
+#[test]
+fn tenant_deployment_transfer_verbs_take_no_ambient_shared_key() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target.json");
+    std::fs::write(
+        &target,
+        json!({"account":"devstoreaccount1","container":"data","coordination_container":"coord",
+            "prefix":"p/","endpoint":"http://127.0.0.1:9/devstoreaccount1",
+            "auth":"emulator_shared_key"})
+        .to_string(),
+    )
+    .unwrap();
+    let key = directory.path().join("key");
+    std::fs::write(&key, "c2VjcmV0LWtleS1ub3QtZWNob2Vk").unwrap();
+    let transfer_report = |explicit: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vlite-server"));
+        command
+            .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &key)
+            .args(["tenant-deployment", "transfer-report", "--tenant"])
+            .arg("0123456789abcdef0123456789abcdef")
+            .arg("--authority-target-file")
+            .arg(&target);
+        if explicit {
+            command.arg("--authority-shared-key-file").arg(&key);
+        }
+        let output = command
+            .arg("--target-file")
+            .arg(&target)
+            .args(["--object", "control/state.json", "--admin-dir"])
+            .arg(directory.path().join("missing-admin"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let ambient = transfer_report(false);
+    assert!(
+        ambient.contains("emulator_shared_key needs a shared key file"),
+        "{ambient}"
+    );
+    let explicit = transfer_report(true);
+    assert!(
+        explicit.contains("--admin-dir must be an existing admin directory"),
+        "{explicit}"
+    );
+}
+
 /// CR-S3-3 (DD-009 S2 section 1): a disposable-v1 writer requires
 /// --archive-policy-file and refuses VLITE_ADMIN_DIR, selected by the flag or
 /// by VLITE_WRITER_PROFILE, before anything is created or contacted.

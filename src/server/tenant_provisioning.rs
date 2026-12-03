@@ -506,6 +506,17 @@ pub(super) enum TerminalOutcome {
     /// EPIC-004 ITEM-011: a `retire` operation removed the route and
     /// stopped the tenant's apps. Data is always retained.
     Retired,
+    /// DD-009 decision 28: a headless transfer (T moved a record with no
+    /// head) of a never-routed tenant ended once T landed.
+    /// `transfer_receipt` is the SHA-256 of the exact sealed
+    /// `TransferPrepared` bytes of its phase two, read fresh when the
+    /// outcome is sealed and read again when the slot is released. Older
+    /// binaries refuse this record (an unknown variant), which fails
+    /// closed: every control-state reader must be upgraded before any
+    /// managed lifecycle record exists.
+    Transferred {
+        transfer_receipt: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,6 +682,7 @@ fn step_conflict() -> ApiError {
 }
 
 /// Durable operation records under `{prefix}/`.
+#[derive(Clone)]
 pub(super) struct Operations {
     store: Arc<dyn ObjectStore>,
     prefix: String,
@@ -1482,6 +1494,21 @@ impl Operations {
                 {
                     TerminalOutcome::Retired
                 }
+                // DD-009 decision 28: a headless transfer (T moved a record
+                // with no head) of an unrouted tenant ends once T landed,
+                // read from its phase two now (`transfer::landed`). A
+                // routed tenant's transfer, or one with a head, keeps its
+                // slot for the suffix (slice E, decision 23(f)).
+                None if *kind == Kind::Transfer
+                    && snapshot.record_for(&intent.tenant_id).is_none() =>
+                {
+                    match transfer::landed(self, intent)? {
+                        Some(landed) if landed.headless() => TerminalOutcome::Transferred {
+                            transfer_receipt: landed.receipt().to_owned(),
+                        },
+                        _ => return Err(not_terminal()),
+                    }
+                }
                 None => return Err(not_terminal()),
             },
             // EPIC-005: withdrawn before it ever reserved; it never acted.
@@ -1490,6 +1517,13 @@ impl Operations {
             }
             _ => return Err(not_terminal()),
         };
+        // DD-009 decision 23(a): a transfer seals `Cancelled` only while
+        // its phase two never dispatched T, read after its cancellation was
+        // requested (or its withdrawal recorded), so no dispatch can follow
+        // the read: nothing goes back past T (decision 13).
+        if outcome == TerminalOutcome::Cancelled {
+            transfer::check_cancellable(self, intent)?;
+        }
         // Close the journal by CAS so no action can be recorded (and so
         // dispatched) between this check and the terminal write.
         self.update_journal(&intent.operation_id, |journal| {
@@ -1535,6 +1569,9 @@ impl Operations {
 
     /// Seals the terminal record, then releases the lifecycle slot. A
     /// withdrawn operation (EPIC-005) holds none: the slot stays as it is.
+    /// DD-009 decision 28: a `Transferred` release reads T again on every
+    /// compare-and-swap attempt ([`transfer::landed`]), never from the
+    /// seal, and the slot must match it (`release_lifecycle`).
     pub(super) fn release(
         &self,
         objects: &Objects,
@@ -1555,7 +1592,13 @@ impl Operations {
             objects,
             now,
             |snapshot| released(snapshot, &sealed),
-            |current| current.release_lifecycle(&sealed, now),
+            |current| {
+                let landed = match sealed.outcome() {
+                    TerminalOutcome::Transferred { .. } => transfer::landed(self, intent)?,
+                    _ => None,
+                };
+                current.release_lifecycle(&sealed, landed.as_ref(), now)
+            },
         )?;
         Ok(sealed)
     }
@@ -1687,14 +1730,19 @@ fn reserve_with(
 /// [`reserve_after`] by the control-state CAS: exactly one of them wins.
 /// EPIC-005: a reader change or retirement that holds no slot is withdrawn
 /// in that same CAS (it can then never reserve); if its reservation wins,
-/// the retried CAS cancels it through that reservation instead.
+/// the retried CAS cancels it through that reservation instead. DD-009
+/// decision 23(a): so is a transfer, which reserves only when its verb
+/// submits it.
 pub(super) fn request_cancel(
     ops: &Operations,
     objects: &Objects,
     intent: &Intent,
     now: u64,
 ) -> Result<(), ApiError> {
-    let withdrawable = matches!(intent.kind(), Kind::SetReaders | Kind::Retire);
+    let withdrawable = matches!(
+        intent.kind(),
+        Kind::SetReaders | Kind::Retire | Kind::Transfer
+    );
     // ITEM-013: read before the CAS; the journal only grows, and the
     // update step is recorded before it is sent, after the withdrawal.
     let (endpoint, dispatched) = match intent.kind() {
@@ -2822,12 +2870,14 @@ pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+mod transfer;
 mod worker;
 
 pub(super) use admin::{Deployments, refuse_managed_tenant};
 pub use admin::{TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command};
 #[cfg(test)]
 pub(in crate::server) use binding::Binding;
+pub(in crate::server) use transfer::TransferLanded;
 
 /// design-tenant-provisioning ITEM-004: the managed tenant-deployment routes.
 pub(super) fn routes() -> Router<Service> {

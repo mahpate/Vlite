@@ -27,6 +27,7 @@
 //! cover the archive with the baseline it depends on.
 use super::*;
 use crate::server::authority::{AuthorityError, AuthorityStore, Claim, HeadRef, Observed, Phase};
+use crate::server::writer_authority::image::note_engine_write;
 use crate::{LogSegment, ReplicaFollower};
 
 pub(in crate::server) const ARCHIVE_SCHEMA: &str = "vlite.cloud-backup-archive/1";
@@ -1028,8 +1029,10 @@ impl Sets {
             free_bytes(dir),
             restore_space_needed(fetched.verification.bytes.saturating_add(needed), 0),
         )?;
-        let mut follower = ReplicaFollower::open(&fetched.database, None)
-            .map_err(|e| corrupt(format!("the baseline cannot be replayed: {e}")))?;
+        let mut follower = ReplicaFollower::open(&fetched.database, None).map_err(|e| {
+            note_engine_write(&e);
+            corrupt(format!("the baseline cannot be replayed: {e}"))
+        })?;
         if follower.applied_sequence() != baseline_sequence
             || follower.db().lineage().map(lineage_hex) != manifest.source_lineage
         {
@@ -1273,7 +1276,10 @@ impl Sets {
                     .is_some_and(|b| b.frames.len() >= REPLAY_BATCH)
             {
                 let ready = batch.take().expect("a batch is open");
+                // Review F5: a replay write's failure is reported, still
+                // typed, to a watching restore.
                 let extend = |e: crate::Error| {
+                    note_engine_write(&e);
                     corrupt(format!(
                         "the archived segments do not extend the baseline: {e}"
                     ))
@@ -1318,10 +1324,10 @@ fn seal(
     if follower.applied_sequence() != sequence {
         return Err(corrupt("the replay did not reach the checkpoint"));
     }
-    follower
-        .promote()
-        .close()
-        .map_err(|e| corrupt(format!("the replayed database cannot be closed: {e}")))?;
+    follower.promote().close().map_err(|e| {
+        note_engine_write(&e);
+        corrupt(format!("the replayed database cannot be closed: {e}"))
+    })?;
     let verification = maintenance::verify(database)
         .map_err(|e| corrupt(format!("the replayed database failed verification: {e}")))?;
     let detail = maintenance::inspect_detail(database)

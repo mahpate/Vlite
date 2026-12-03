@@ -5054,6 +5054,57 @@ mod epic_004 {
             assert!(w.snapshot().lifecycle(OTHER).is_none());
         }
 
+        /// DD-009 decision 28 (`aca` arm 1): a slot a transfer released
+        /// anchors no later change. The activated tenant's slot is
+        /// rewritten raw as released by a sealed `Transferred` operation: a
+        /// reader change of the tenant refuses (`readers_unanchored`)
+        /// before any cloud call, as after a retirement.
+        #[test]
+        fn dd009_a_slot_a_transfer_released_anchors_nothing() {
+            let w = world();
+            let arm = MockArm::default();
+            activated(&w, &arm);
+            let operation_id = "e".repeat(32);
+            let terminal = Terminal {
+                schema: SCHEMA.to_owned(),
+                operation_id: operation_id.clone(),
+                tenant_id: T.to_owned(),
+                request_digest: "f".repeat(64),
+                outcome: TerminalOutcome::Transferred {
+                    transfer_receipt: "a".repeat(64),
+                },
+                sealed_unix_ms: NOW,
+            };
+            let bytes = serde_json::to_vec(&terminal).unwrap();
+            w.memory.set_raw(
+                &format!("{PREFIX}/operations/{operation_id}/terminal.json"),
+                &bytes,
+            );
+            let mut state: Value = serde_json::from_slice(&w.memory.raw(CONTROL).unwrap()).unwrap();
+            for entry in state["lifecycle"].as_array_mut().unwrap() {
+                if entry["tenant"] == T {
+                    entry["slot"] = json!({
+                        "state": "released",
+                        "operation_id": operation_id,
+                        "terminal_digest": sha(&bytes),
+                    });
+                }
+            }
+            w.memory
+                .set_raw(CONTROL, &serde_json::to_vec(&state).unwrap());
+            let intent = readers(&w, "readers-after-transfer", present(1, 2));
+            let calls = arm.calls().len();
+            let refused = driver(&w, &arm, &intent)
+                .reserve_readers(&w.objects, Some(ENDPOINT), NOW)
+                .unwrap_err();
+            assert_eq!(refused.code, "readers_unanchored");
+            assert_eq!(arm.calls().len(), calls, "no cloud call");
+            assert!(matches!(
+                w.snapshot().lifecycle(T).map(|e| &e.slot),
+                Some(Slot::Released { operation_id: held, .. }) if *held == operation_id
+            ));
+        }
+
         /// ITEM-011 withdrawn cleanup, reader variant: a reader change whose
         /// plan check was never settled, withdrawn by a cancel, cannot redo
         /// the check once the tenant is retired (unanchored). Cleanup

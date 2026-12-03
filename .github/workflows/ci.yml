@@ -543,12 +543,12 @@ jobs:
         run: helm template vectors deploy/helm/vlite --set auth.token=abcdefghijklmnopqrstuvwxyz012345 --set tls.existingSecret=vlite-tls
 
   # The offline suites of the HA deployment scripts: every deploy/azure-container-apps/ha/*.test.ps1 plus
-  # ha/test.ps1 under pwsh, and the three S8 suites (the disposable-writer harness, its evidence module and
-  # its ARM transport) under Windows PowerShell 5.1 as well, which they also support. They mock Azure, ACR
-  # and Docker and need only git, so nothing is built and Azure is never reached. Each suite runs in its own
-  # process even after another one fails; the step prints a per-suite table and fails at the end. No suite
-  # is excluded: all of them run offline. archive-authority.test-helper.ps1 and s8-arm-fake.test-helper.ps1
-  # are helpers, not suites, and the .py files there are not run here.
+  # ha/test.ps1 under pwsh, and the four S8 suites (the disposable-writer harness, its evidence module, its
+  # ARM transport and its scenario table) under Windows PowerShell 5.1 as well, which they also support. They
+  # mock Azure, ACR and Docker and need only git, so nothing is built and Azure is never reached. Each suite
+  # runs in its own process even after another one fails; the step prints a per-suite table and fails at the
+  # end. No suite is excluded: all of them run offline. archive-authority.test-helper.ps1 and
+  # s8-arm-fake.test-helper.ps1 are helpers, not suites, and the .py files there are not run here.
   ha-powershell:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -565,7 +565,8 @@ jobs:
           $suites = @(Get-ChildItem -LiteralPath $ha -File | Where-Object Name -CLike '*.test.ps1' | Sort-Object Name | ForEach-Object FullName)
           if (-not $suites) { throw "No *.test.ps1 suite found in $ha" }
           $runs = @(foreach ($suite in $suites + (Join-Path $ha 'test.ps1')) { [pscustomobject]@{ Shell = 'pwsh'; Suite = $suite } })
-          $runs += foreach ($name in 'qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1', 's8-arm-transport.test.ps1') {
+          $runs += foreach ($name in 'qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1', 's8-arm-transport.test.ps1',
+            's8-scenarios.test.ps1') {
             [pscustomobject]@{ Shell = 'powershell.exe'; Suite = Join-Path $ha $name }
           }
           $results = foreach ($run in $runs) {
