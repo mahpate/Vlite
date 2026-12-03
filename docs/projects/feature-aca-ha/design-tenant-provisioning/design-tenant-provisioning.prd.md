@@ -3046,7 +3046,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - A2: the pre-replay check tests the plan's remaining peak, not the legacy formula.
   - Both disposable space checks refuse unmeasurable free space; the legacy `check_restore_space` admits `None`. Equality tests and mutants are required.
   - Gates stay NOT PASSED.
-- **Seed-publish (2026-12-02; pool `1efae4ba`, result `9d105054`; amends the seed-publish step of 23(c), S5's 23.3(b)):**
+- **Seed-publish (2026-12-02; pool `1efae4ba`, result `9d105054`; amends the seed-publish step of 23(c)):**
   - R1: there is no writer-ID input. `AuthorityStore::claim` is unchanged, and the receipt records the `writer_id` it generates.
   - R2: the baseline is built exactly as `backup_policy.rs:2189-2243` builds it. An encrypted seed refuses. A rerun after success makes no claim.
   - Codes: `seed_publish_claimed`, `seed_publish_base_present` and `seed_publish_receipt_mismatch` (in `docs/HA-ACA.md`).
@@ -3057,9 +3057,40 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Clear the cc-rs families: `CC`, `CXX`, `AR`, `RANLIB`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `ASMFLAGS` and `ARFLAGS`, with their `HOST_`, `TARGET_` and per-target forms, and `CRATE_CC_NO_DEFAULTS`. Record them by name, never by value.
   - Compiler and linker discovery is in the same trust class as rustc from PATH. The remainder is a residual in section 5 of the [S8 readiness plan](dd009-s8-readiness.md).
   - Gates stay NOT PASSED.
+- **Coordinator rulings (2026-12-02, 16:00-17:20 PST):**
+  - Name scan: `tests/server_name_lookup_scan.rs` must treat an out-of-line module declared inside an inline `cfg(test)` module as test-only. This implements the scan's documented contract; it is not an `ALLOWED` entry. S5 is fixing it.
+  - S2d review decisions, confirmed:
+    - G6 does no existence check before the intent. On a collision the intent stays inert.
+    - Its code is `writer_image_attempt_exists` (409; its row is in `docs/HA-ACA.md`).
+    - F4 records phases at arm time.
+    - The F5 `LocalFull` watch is per thread. Every attempt write must run on the watch thread; otherwise a missed classification falls back to a refusal.
+  - Seed-publish (extends the seed-publish ruling above):
+    - A visibility-only exception in S3's `backup_policy.rs`: `Admitted`, its fields `policy` and `revision`, and `capture` become `pub(super)`.
+    - Admission order: `--archive-policy-file` (required), then `read_writer_policy`, then `check_writer_target`, then a `disposable_writer` budget, which DisposableV1 requires (otherwise `invalid_arguments: archive_policy_invalid`). All of it runs before any effect.
+  - Landing protocol: HA fast-forwards on CI green on the exact SHA plus local functional verification. Spot-mutant replays run afterwards on the final tree, and survivors become follow-up tests.
+  - S8 tool build, more follow-ups to ruling (b) (extends the follow-ups above):
+    - The build also deletes `RANLIBFLAGS`, `CXXSTDLIB`, `NVCC`, `CROSS_COMPILE` (a cc-rs tool-discovery prefix), `CL`, `_CL_`, `LINK`, `_LINK_` and `CCC_OVERRIDE_OPTIONS`.
+    - Receipt `vlite.s8-tool-build/3` records `binaryToolchain`, read from the binary itself.
+  - S8 scenario table (E4):
+    - Fresh install is offline only and not live-qualified.
+    - The live seeded order is `writer_authority_missing`, then `writer_authority_claimed` (`prepare_image`: read, profile, claimed, base). `writer_image_base_missing` is offline only.
+    - S8-10 (Applied/Unresolved) and the S8-04 faults have no S7 scenario. These are recorded gaps, routed to the S7 rows.
+    - The live first gate of `set_readers` is `archive_target_unbound`, because a seeded tenant has no create-time archive binding (23(c)). Preflight is unreachable live, and OD-006 stays NOT PASSED.
+    - No exec into containers is approved, so the in-container part of S8-02 is INCOMPLETE.
+    - S6 has no live classification path (a recorded gap).
+    - Unruled rows follow 20(b).
+  - S8 `w0` becomes a disposable-v1 writer: `w1`'s body rule, the same secret set, and no new resources or grants. This applies decision 23's amendment of 20(a), so the legacy seed role is retired from S8. The driver keeps the writer that is not in use at 0 replicas, and admission refuses a legacy `w0` body.
+  - Gates stay NOT PASSED.
 - **Decision 31 (2026-12-02, retained snapshot spools; amends 24(j)):** S3's text is in the [S3 admission plan](dd009-s3-admission.md), "Decision 31 amends 24(j)".
   - (b) The S8 capacity-file generator budgets the retained spools: C ≥ U₀ + E + (S+1)·L + H + J. E is the restore envelope (not the epoch), H ≥ 2 MiB, and S is declared per scenario.
-    - J covers the append-only C2 journal. B_e (4096 entries or 1 MiB per segment) and B_s (4096 open items, otherwise a 503) are C2 constants, from S2 `bc1d1a8d`.
+    - J covers the append-only C2 journal, in bytes: J = n·ℓ + r·σ, where
+      - n = ⌈T/snap⌉·5 + ⌈T/ckpt⌉·2 + (manual runs + retries)·5 journal entries over the attempt's planned life T (5 per snapshot and 2 per checkpoint, per S3's 31(c) sizing);
+      - ℓ is the declared maximum encoded journal line in bytes (≤ `MAX_LINE_BYTES` = 64 KiB);
+      - r = max(⌈n/4096⌉, ⌈n·ℓ / 1 MiB⌉) rotations;
+      - σ is the declared maximum summary size in bytes (≤ `SUMMARY_MAX_BYTES` = 16 MiB).
+    - 4096 entries or 1 MiB per segment, and 4096 open items (otherwise a 503), remain C2 constants (S2 `bc1d1a8d`; implemented in pool C2b `b8fdcbfa`).
+    - C2b ruling (coordinator, 2026-12-03): every string field the work journal persists is JSON-inert printable ASCII (0x20-0x7E except `"` and `\`), validated on entry and on decode. Reason: with escaping, a valid state at 4096 items produced a 41.8 MB summary, over 16 MiB. The rule makes the summary bound hold by construction.
+    - The S8 generator declares ℓ and σ from C2's codec bounds.
     - The CI child and S3 add J to the S8 readiness plan, the generator, `docs/HA-ACA.md` and the S3 plan.
   - (c) S3 owns it. It comes before delivery, after C2 and B2's production wiring. The live attempt reclaims its own superseded spools:
     - only the live attempt, with its fence re-checked immediately before the unlink;
@@ -3089,7 +3120,10 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
     - A desired count of 0 is never evidence ([S5 prefix plan](dd009-s5-prefix.md), line 2492).
   - K1b no longer blocks any row. K2b stays with S8-09-set-readers.
   - F2e is on ci-green `94899a1b`, merged with HA as `070f35c8`. It is not yet on HA `8d2c7cd5`.
-  - Open: the `rd` footprint F2f (identities 5 to 4, containers 4 to 3, grants 19 to 14), and the S8-09-set-readers premise with the CR-HA-R1 binder outside `bind()`.
+  - Ruled 2026-12-03 (previously open):
+    - F2f drops `rd`'s footprint: the identity, its 4 grants, `bodies.rd` and its rule, and `rd`'s secrets. Identities go 5→4 and grants 19→14. `rd`'s 4 grants take the count to 15; the fifth removed grant is `drv`'s Contributor on `s8-reader-control`, which the next item makes conditional.
+    - `s8-reader-control` and `drv`'s Contributor on it are dropped only after file:line evidence that live `set_readers` refuses at `for_reader`, before `reader_inputs::dispatch`, and that no S8 row touches them. Otherwise those two stay, and containers stay at 4.
+    - S8-09-set-readers keeps its premise unchanged. CR-HA-R1 entry requirement: any binder goes through `bind()` or extends the bind drift guard to cover itself, with a test.
   - S5 keeps the no-reader path complete in E5's ports and E6's tests.
   - Gates stay NOT PASSED.
 - **Decision 32(b) (2026-12-02, the no-readers authority):**
@@ -3156,6 +3190,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - `writer_image_capacity_invalid` (409; lands with C2; not yet in `docs/HA-ACA.md`): the capacity file is invalid for this volume or binary. See the slice C split.
   - `writer_image_space_insufficient` (507; B2 and C2): its `docs/HA-ACA.md` row cites the decision 31(b) budget. The J term is not yet in that row; the CI child and S3 add it. See decision 31.
   - `writer_attempt_work_unavailable` (503): its `docs/HA-ACA.md` row exists. A port-less disposable runtime starts answering it only with CR-S3-7. See "B2 ↔ C port".
+  - `writer_image_attempt_exists` (409; S2d G6): its `docs/HA-ACA.md` row exists. See the coordinator rulings of 2026-12-02, 16:00-17:20 PST.
 - **Historical status at `6005c9df`, before CR-S5-1** (CI run 46822694236 green). HA carries S1, the S3 (a) and (b) slices, the S4 strict reader, the S5 prefix G1-G5 and its coordinator for steps 1-6, the S6 core and G9. There is no S2 code yet; the S2 session is implementing it. The S7 harness and template are in the pool, and the S8 live campaign is pending. The HA-delivered milestone is not reached: S2-S7 are not complete and integrated, S8 has not run, and CR-S5-1 is open, so `NoManagedTargets` is still in production.
 - **Unchanged.** No new dependencies or services, no gate relaxation, no production activation, release or tag, no existing-tenant migration and no encrypted reader-apply. GATE-002..005 and GATE-007 remain NOT PASSED, GATE-006 remains excluded, and actuator takeover still fails closed with `actuator_fence_unproven`.
 
