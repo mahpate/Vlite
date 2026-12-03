@@ -3497,6 +3497,48 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Follow-ups: the ABSENT producer, CR-S3-8, and the CI child's capacity measurement campaign with S2's probe `vlite-server writer-image-probe --writer-image-root <dir>` (C2a).
   - Wall-clock estimate to HA delivery: 50-75 hours, plus 15-25 hours if decision 33's disposal evidence is built.
     - *Reconciled by 33(a) and (c) (2026-12-03):* the 15-25 hours was option C's estimate, and option C stays not taken. No disposal evidence is built in this delivery, so that addition does not apply. CR-HA-R3's 100-160 h is deferred and is not part of the 50-75 hours.
+    - *Superseded by 34(f) (2026-12-03):* the 50-75-hour estimate no longer applies. The coordinator's inferred estimate to the HA-delivered milestone is about 4-7 days of wall-clock time.
+  - Gates stay NOT PASSED.
+- **Decision 34 (2026-12-03, E7: production suffix composition; source: pool plan `d63743b7`, report commit `81399d4017b82fd449e52a049238f849accc84a9`, `reports/d63743b70af54e6fb28b90532fc22137/ed5b4164893249a5ac585eac5cddc88c.md`):**
+  - The report is static implementation planning, not an implementation, qualification or S7/S8 result. Its estimates are inferred.
+  - (a) **Adopted.** The packets:
+    - R: resource fencing, the route adapter and retained route provenance;
+    - S: the startup-claim adapter;
+    - A: construction of the existing S3 admission adapter;
+    - B: WP-B4;
+    - K: the trusted CR-S4-1 K3 backend and the E5 replay wrapper;
+    - V: the S6 production round adapters and the classification resource fence;
+    - G: the typed D9 qualification verifier;
+    - I: the final runner, context and seal wiring.
+    - Also adopted: the report's exclusive write ownership (its section 4.1), its sequence (section 7), the ACA-first minimum (section 6.1) and its non-results (section 6.2), and D9 as typed qualification, not an enable switch (section 5).
+    - Estimates (inferred): 77-127 engineer-hours in all, of which the ACA-first subset is 60-100 (overlapping, not additive).
+  - (b) **Execution.**
+    - S5 is I, and first lands item 0: the module registration, refusing scaffolds, the frozen cross-lane signatures, and `dd009-e7-scope.md`.
+    - R, G and B stay S5-accountable. The pool implements R, K, G, S, V and B on item 0's SHA.
+    - S5 reviews R, K, G and B; S2 reviews S and V.
+    - S3 implements A after its flip. S7a owns the integrated E8 evidence.
+  - (c) **The D9 acceptance interface** (the coordinator supplies it, per the report's section 5):
+    - It is a typed, versioned, create-only acceptance record in the operations store, written only through an authenticated admin verb and read back. No flag, env var, config, default or fixture creates or waives it.
+    - It binds one coherent scope:
+      - installation, scope, lineage and tenant;
+      - the authority store and prefix, and the archive-target digest;
+      - the domain;
+      - the binary SHA-256 and platform;
+      - the capacity file SHA-256, `measurement_sha256` and the approved capacity record's digest;
+      - S7 evidence (commit, CI run and job IDs, counts, and a retained evidence object with its bytes);
+      - the K3 branch (ABSENT: the WP-B1 approval digest plus the C4 evidence digest);
+      - the acceptor principal.
+    - G re-verifies every live-checkable binding on each invocation, before the claim. A mismatch, or anything unreadable, refuses before any claim or effect.
+    - The only domain in this delivery is `s8-campaign` plus the exact RG resource ID. Any other domain refuses, so general production stays `qualification_missing`.
+  - (d) **C4 for the S8 RG only.**
+    - It is an evidence object the S8 harness produces from the run's exact grant ledger plus a principal-scoped inventory, including inherited subscription and management-group assignments. It shows that no reader-capable credential exists at the archive scope.
+    - WP-B4 refuses any other RG, tenant or identity, and the WP-B3 inventory is never C4.
+    - Production C4 stays NOT PASSED (decision 32(b)).
+  - (e) **Unchanged:**
+    - decision 33(b): on ACA the first transfer publishes the route and the successor serves; the suffix stays Pending with custody held; the second-transfer rows stay BLOCKED;
+    - D9's substance;
+    - the no-closure-source rule (33(a)).
+  - (f) **Estimate.** Decision 33's 50-75-hour wall-clock estimate is superseded. The coordinator's inferred estimate to the HA-delivered milestone is now about 4-7 days of wall-clock time, dominated by E7, then the S7 rows and the S8 campaign.
   - Gates stay NOT PASSED.
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
