@@ -2413,7 +2413,15 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
         pub route_generation: u64,           // A: the Prepared K3 plan's `route.generation`
         pub proof_digest: String,            // over the startup binding, the admission receipt and the K3 Prepared checkpoint; never S6 (D4)
     }
+    /// v2 (G1): the route E4 would publish and its anchor. The adapter reads both from the
+    /// slot's control state when called; they never come from the suffix log.
+    pub(in crate::server) struct RouteTarget {
+        pub expected_route: Option<String>,  // E4's anchor: this transfer's receipt route if the slot holds one, else the reservation's `expected_route` (None: the bootstrap)
+        pub route: control_state::Route,     // the successor route at E+1
+    }
     pub(in crate::server) trait RoutePort {            // E4: `Snapshot::transfer_route` through `Objects::update`
+        fn target(&self, landed: &TransferLanded, startup: &contract::StartupBinding, planned: &closure::Route)
+            -> Result<RouteTarget, PortError>;   // v2 (G1)
         fn publish(&self, plan: &RoutePlan) -> Result<contract::RouteBinding, PortError>;
         fn read(&self, plan: &RoutePlan) -> Result<Option<contract::RouteBinding>, PortError>;
     }
@@ -2460,7 +2468,7 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
       - `landed` and `context` are new driver parameters. `SuffixOwned` keeps only T's receipt, but the startup check needs T's record, and the identity needs the four fields the grant cannot derive.
       - The ports take E1's `contract` types. `HandoffPort` is new: the handoff is an effect, so it is faked like the others.
       - `ClosureReplayPort` mirrors K3's own functions one to one (`resume`, `begin`, `ParentHeld::finish`, `reresolve`), with `binding` and `supersede` added.
-    - **Additive edits, which E5 makes:**
+    - **Additive edits, which E5 makes** (the pool landed all three as `31800ef0`; E5 replays it, see E5 v2):
       - in `tenant_provisioning.rs`, one line beside `TransferLanded`'s re-export: `pub(in crate::server) use suffix_journal::SuffixOwned;`. `suffix_journal` is private and the driver is the first user outside it; S5, the file's owner, authorizes this line only. Added now, it would be an unused import.
       - in `journal.rs`, `SuffixOwned::identity(&self, landed: &TransferLanded, context: &IdentityContext) -> Result<contract::SuffixIdentity, ApiError>`. It builds the identity from the grant's private intent and state exactly as `identity_matches` checks it, with the grant's attempt and fence. It refuses `landed` unless its operation, L and receipt are the grant's.
       - in `closure.rs`, the read-only `ParentHeld::{route, checkpoint, plan_digest}`: the Prepared plan's `closure::Route`, its checkpoint digest, and the SHA-256 of the plan's canonical bytes.
@@ -2485,7 +2493,7 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
       - Every acting step calls `suffix_holds` and its adapter re-reads its resource's version just before its final owner check (D2). A failed compare-and-swap repeats both checks.
       - A port's `Pending` before step 9 returns `SuffixResult::Pending` with nothing appended: the log's last event is the checkpoint, and custody stays held. `Unresolved` and `Refused` stop the run.
     - **The route** (E4).
-      - The driver builds the `RoutePlan` from the Prepared plan: `route_generation` is its `route.generation`, `route_digest(route)` is its `route.sha256`, and `route.binding_generation` is its `route.binding_generation`. `expected_route` is E4's anchor, read with the plan.
+      - The driver builds the `RoutePlan` from the Prepared plan: `route_generation` is its `route.generation`, `route_digest(route)` is its `route.sha256`, and `route.binding_generation` is its `route.binding_generation`. `route` and `expected_route` come from `RoutePort::target`, checked against the plan (E5 v2, G1).
       - The `RouteBinding` that `RoutePort` returns names the slot's route receipt (`control_state::Receipt`) exactly, and E6's seal checks every field against the slot it seals: `receipt.locator` is `control-state/lifecycle/{tenant}`, `receipt.digest` is the SHA-256 of `serde_json::to_vec(&receipt)`, `receipt.revision` is A in decimal, `generation` is A, and `route_digest` is the receipt's `route_digest`. `plan_digest` is `ParentHeld::plan_digest`.
       - `publish` that refuses `control_state_generation_mismatch` means A moved after K3 planned. The plan is superseded: never retried at another A. The driver calls `ClosureReplayPort::supersede`, which makes a fresh plan at the current A chained after the superseded checkpoint, with every hold kept; then it publishes again.
       - Until CR-E3-1 lands, `supersede` answers `PortError::Pending` with category `Changed` and subject `route plan superseded`, and the run stays Pending with every hold kept.
@@ -2493,8 +2501,80 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
     - **Under a cancellation** (`owned.cancellation_requested()`, D5), only settling runs: steps 1, 3, 4, 5, 7 and 8 when their evidence already exists, step 2's event when the guard is already write-enabled, and `RoundClosed` and `PendingClassification`. No handoff, K3 `begin` or `supersede`, route publication, S6 commit or completion. The result is `Pending`, with the slot held.
     - **Change requests** from this freeze, for K3's owner:
       - **CR-E3-1:** a supersede of a `Prepared` plan whose route generation can no longer publish. It is a new checkpoint for the same binding and owner, chained after the old one, with every hold kept and never an in-place edit.
-      - **CR-E3-2:** the read-only `ParentHeld` accessors listed under the additive edits.
+      - **CR-E3-2:** the read-only `ParentHeld` accessors listed under the additive edits and, from E5 v2, `ResolvedClosure::{route, plan_digest, prepared_checkpoint}` (G2). E5 makes both.
     - S6's binding revisions carry S2's native revision string (D7, done by S2 in C2), compared for equality only.
+    - **E5 v2: the owner's amendments after pool run `c94b24c3` stopped on three gaps (frozen).** Where they differ from the text above, these win. E5 runs as one task.
+      - **The replay first.** E5 starts by cherry-picking `31800ef0`, the three additive edits above.
+        - That commit does not compile alone: `driver::IdentityContext` exists only in this doc. `cargo check --locked --features server --lib` on `2314d292` plus the pick fails with E0425 at `journal.rs:77`, and the re-export is an unused import.
+        - So E5 declares `IdentityContext` in `driver.rs` exactly as frozen, in the same commit, and the driver uses every replayed item. Clippy runs with `-D warnings`.
+      - **G1: the route's source.** `RouteTarget` and `RoutePort::target` are new, in the code above; `publish` and `read` are unchanged.
+        - `planned` is K3's plan route: `ParentHeld::route()` while K3 is `Prepared`, and G2's `ResolvedClosure::route()` once it is `Drained` or `Closed`. A restart therefore rebuilds the same `RoutePlan`.
+        - The driver checks every target, in this order, before it builds the plan:
+          1. `control_state::route_digest(&target.route) == planned.sha256`, the digest check against the Prepared plan's `route.sha256`;
+          2. `target.route.tenant` is the identity's tenant;
+          3. `target.route.epoch == Some(startup.epoch)`: E+1, from the claim;
+          4. `target.route.binding_generation == planned.binding_generation`.
+        - A failed check is `PortError::Pending` with category `Changed` and subject `route target differs from the reader plan`. Nothing is published, the run returns `Pending`, and every hold is kept.
+        - The driver does not judge `expected_route`. E4 compares it with the slot's anchor and the published route, and otherwise refuses `lifecycle_transition_unavailable`.
+        - The plan is `RoutePlan { tenant, operation_id, lifecycle_generation: L, expected_route, route, route_generation: planned.generation, proof_digest }`.
+        - `proof_digest` is frozen as the SHA-256 of `serde_json::to_vec(&(startup, admission, prepared))`:
+          - `startup`: step 4's `StartupBinding`, with `first_head`;
+          - `admission`: step 5's `ReceiptRef`;
+          - `prepared`: the Prepared checkpoint digest, `ParentHeld::checkpoint()` or G2's `ResolvedClosure::prepared_checkpoint()`.
+      - **G2: K3's plan after a restart** (CR-E3-2, extended; the owner's call). `Resumed` is unchanged.
+        - `ResolvedClosure` gains three private fields, with read-only accessors. They are set only in `reresolve`, its sole constructor. `ParentHeld::finish`, `resume` to `Drained` and `resume` to `Closed` all reach it.
+          - `route(&self) -> &closure::Route`: the verified Closed receipt's `plan.route` (A, `sha256`, the readers and `binding_generation`).
+          - `plan_digest(&self) -> &str`: `cloud::sha_hex(&encode(&receipt.plan)?)`. That is `ParentHeld::plan_digest`'s formula, so the two agree for one plan.
+          - `prepared_checkpoint(&self) -> &str`: the digest of the Prepared checkpoint this receipt descends from.
+        - `journal::History` gains `prepared: Option<String>`. `load` sets it on the `None → Prepared` transition; CR-E3-1's supersede will move it to the newest Prepared. `reresolve` refuses `ClosureError::Invalid("prepared checkpoint absent")` when it is `None`.
+        - Test, in `closure/replay_tests.rs`: `begin`'s `ParentHeld::{route, plan_digest, checkpoint}` equal `ResolvedClosure::{route, plan_digest, prepared_checkpoint}`, both from `finish` and from a restarted `resume` (`Closed`).
+        - Mutants, each killed: `plan_digest` computed over another value, and `prepared` taken from the newest checkpoint of any phase.
+        - With these, a restart past step 8 re-verifies `ReaderPlanPrepared` (its receipt digest is `prepared_checkpoint`) and `RouteObserved` (A, the route digest and the plan digest) against K3's fresh evidence. It also rebuilds the `RoutePlan` that `RoutePort::read` takes.
+      - **G3: an authentic landed transfer for the driver's tests.** S5 authorizes one new test-only file, `src/server/tenant_provisioning/landed_fixture.rs`.
+        - Declare it in `tenant_provisioning.rs`, on the line after `pub(in crate::server) use transfer::TransferLanded;` (line 2921 at `2314d292`, 2922 after the replay):
+
+          ```rust
+          #[cfg(test)]
+          pub(in crate::server) mod landed_fixture;
+          ```
+
+        - It is E1's `journal_tests.rs` `Lab::build` (lines 31-114) behind a `pub(in crate::server)` surface, with the tenant known: `tenants::Store::for_test(vec![tenants::Tenant::for_test(TENANT, None)])`, as in S5's E6 lab.
+        - The transfer goes through the real verbs (`accept`, `transfer::check`, `reserve`, `bind`, `work` and `record`). `TransferLanded` comes only from `transfer::landed`. No `TransferLanded` or `SuffixOwned` constructor is added, test-only or not.
+
+          ```rust
+          pub(in crate::server) struct Landed { /* memory, operations, objects, intent, landed */ }
+          impl Landed {
+              pub(in crate::server) fn new() -> Self;                                  // a head at E=1, transferred to E=2
+              pub(in crate::server) fn memory(&self) -> &Arc<Memory>;                  // fault injection (`Memory::fault`)
+              pub(in crate::server) fn operations(&self) -> &Operations;
+              pub(in crate::server) fn objects(&self) -> &Objects;
+              pub(in crate::server) fn intent(&self) -> &Intent;
+              pub(in crate::server) fn landed(&self) -> &TransferLanded;
+              pub(in crate::server) fn claim(&self, attempt: &str) -> Result<SuffixOwned, ApiError>;  // E1's `claim_suffix` over `suffix_predecessor`
+          }
+          ```
+
+        - The driver's tests build `IdentityContext` themselves, with the values E1's `Lab::identity` uses. Nothing else in `tenant_provisioning` changes.
+      - **F1 from the E1 review: single-flight appends.** This precondition binds the driver. There is no content dedup anywhere: E1 keeps tail-only adoption.
+        - At most one `append_suffix_event` is in flight. A step's event is appended only once every earlier append in the run has a known outcome.
+        - Any error from `append_suffix_event` leaves that event's outcome unknown. The run's next store operation is a re-read with `read_suffix_events`.
+          - If the log's tail is exactly that event, under the current identity, the run adopts the tail's `EventRef` and continues.
+          - Otherwise (an unchanged log, another tail, or an unreadable log), the run stops with `PortError::Unresolved` and appends nothing more. The next run starts from the log, as every run does.
+        - The driver never looks for an equal event earlier in history.
+        - Tests, on `landed_fixture` with E1's fault store (`memory.fault(Op::Put, "journal.json", ..)`, as the review's reproducer does):
+          - (a) `Fault::After` on one event's journal write, a lost acknowledgement. The same run adopts that event and appends the next step's. The log holds each event once, in step order, and never A, B, A.
+          - (b) `Fault::Before` on that write. The run stops, and the next step's event is absent. A second run appends both, once each.
+        - Mutants, each killed:
+          - the next append without the re-read, killed by (b): the next event lands without its predecessor;
+          - adopting without comparing the tail, killed by (b);
+          - stopping even when the tail is the event, killed by (a).
+      - **E5's write scope.** Nothing else; S5 owns E6's seal and release and the `work_transfer` wiring, and production ports stay absent (D9).
+        - `failover_suffix/driver.rs`, and a new `failover_suffix/driver_tests.rs` declared from it with `#[cfg(test)] #[path]`;
+        - the three files `31800ef0` touches;
+        - for G2: `reader_apply/closure.rs`, `closure/journal.rs` and `closure/replay_tests.rs`;
+        - the new `tenant_provisioning/landed_fixture.rs`, and its two lines in `tenant_provisioning.rs`;
+        - optionally `failover_suffix/journal_tests.rs`, to reuse the fixture;
+        - a new evidence doc, `dd009-e5-suffix-driver.md`.
   - **E4 (S5)**, in `control_state.rs` (implemented in `5c2e2672`, with the owner's amendment adding `route_generation`):
     `Snapshot::transfer_route(&self, tenant: &str, operation_id: &str, lifecycle_generation: u64, expected_route: Option<&str>, route: &Route, route_generation: u64, proof_digest: &str) -> Result<Self, ApiError>`. It requires the exact `Transfer` slot at L, and either the expected predecessor route digest or the explicit unrouted bootstrap. It publishes the route and the slot receipt atomically, at exactly `route_generation` (A, the K3 plan's; a retried compare-and-swap refuses `control_state_generation_mismatch`). The receipt's proof binds only the pre-publication startup, admission and plan evidence (D4: no digest cycle with S6).
   - **E6 (S5)**, in `tenant_provisioning.rs`: `Operations::seal_transfer_suffix(&self, intent: &Intent, owned: &SuffixOwned, completion: &ResolvedSuffixCompletion, snapshot: &Snapshot, now: u64) -> Result<Sealed, ApiError>`.
