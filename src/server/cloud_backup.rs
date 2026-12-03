@@ -1520,7 +1520,10 @@ impl Sets {
             return Ok(None);
         };
         let key = self.record_key(&head.set_id);
-        let blob = self.meta.get(&key, META_MAX).map_err(ApiError::from)?;
+        let blob = self.meta.get(&key, META_MAX).map_err(|error| match error {
+            StoreError::TooLarge => corrupt("the authority head's Published record is too large"),
+            error => ApiError::from(error),
+        })?;
         let record = decode_record(&key, &blob.bytes, &head.set_id)?;
         if record.state != SetState::Published
             || record.installation_id != observed.record.installation_id

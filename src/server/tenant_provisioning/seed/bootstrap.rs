@@ -98,11 +98,11 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
     if record.phase == Phase::Serving && record.head.is_some() && record.base.is_none() {
         return recover(input, &seed, &observed);
     }
-    if record.writer_id.is_some() {
-        return Err(claimed());
-    }
     if record.base.is_some() || record.head.is_some() {
         return Err(base_present());
+    }
+    if record.writer_id.is_some() {
+        return Err(claimed());
     }
     if record.phase != Phase::Recovering {
         return Err(mismatch());
@@ -211,6 +211,21 @@ fn recovery_error(error: cloud::HaPublicationError) -> ApiError {
     }
 }
 
+pub(super) fn matches_seed_baseline(
+    seed: &SeedReceipt,
+    manifest: &cloud::Manifest,
+    head: &HeadRef,
+) -> bool {
+    manifest
+        .objects
+        .iter()
+        .find(|object| object.role == cloud::ROLE_DATABASE)
+        .is_some_and(|object| object.sha256 == seed.database_digest)
+        && head.index_sha256.is_none()
+        && head.chain_sha256 == seed.database_digest
+        && head.sequence == manifest.database.commits
+}
+
 fn recover(
     input: &Publish<'_>,
     seed: &SeedReceipt,
@@ -235,6 +250,10 @@ fn recover(
         || manifest.database.format_version != 5
         || manifest.database.dimensions != input.config.dimensions
         || manifest.database.live_records != 0
+        || !record
+            .head
+            .as_ref()
+            .is_some_and(|head| matches_seed_baseline(seed, manifest, head))
     {
         return Err(mismatch());
     }

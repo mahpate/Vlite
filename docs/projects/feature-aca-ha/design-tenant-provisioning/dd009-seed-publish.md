@@ -37,8 +37,8 @@ writer-ID, control-state or server-listener responsibility.
    and `DisposableV1`. A concurrent creation is read and validated too.
    Existing installation, scope, lineage and marker must all match.
    `Serving` with a head and no base takes receipt recovery. Otherwise refuse
-   a writer as `seed_publish_claimed`, or a base/head as
-   `seed_publish_base_present`; only empty `Recovering`, at any epoch, proceeds.
+   a base/head as `seed_publish_base_present` before checking for a writer as
+   `seed_publish_claimed`; only empty `Recovering`, at any epoch, proceeds.
 3. Check `Guards::check_write_enable`, then make one claim.
 4. Build the baseline, confirm the archive owner, and use `Sets::publish_ha`.
    Read the exact head back through `resolve_ha_baseline`.

@@ -422,3 +422,405 @@ fn valid_but_differently_bound_receipts_are_never_overwritten() {
         assert_eq!(std::fs::read(env.receipt_path()).unwrap(), bytes);
     }
 }
+
+#[test]
+fn live_successor_with_base_refuses_base_present_not_abandoned_seed_claim() {
+    let env = Env::new();
+    env.run().unwrap();
+    let seeded = env.authority.read().unwrap();
+    let transferred = env
+        .authority
+        .prepare_transfer(&seeded, 1, &seeded.record.revision)
+        .unwrap();
+    env.authority.claim(&transferred, 2).unwrap();
+    let before = env.authority.read().unwrap();
+    assert!(before.record.base.is_some());
+    assert!(before.record.writer_id.is_some());
+    env.refuse("seed_publish_base_present");
+    assert_eq!(env.authority.read().unwrap(), before);
+}
+
+#[test]
+fn claimed_non_serving_head_is_rejected_before_facade_admission() {
+    let env = Env::new();
+    env.run().unwrap();
+    let mut before = env.authority.read().unwrap().record;
+    before.phase = Phase::Recovering;
+    assert!(before.writer_id.is_some());
+    assert!(before.head.is_some());
+    assert!(before.base.is_none());
+    env.meta.set_raw(KEY, &serde_json::to_vec(&before).unwrap());
+    let bytes = serde_json::to_vec(&before).unwrap();
+    env.refuse("writer_authority_invalid");
+    assert_eq!(env.meta.raw(KEY).unwrap(), bytes);
+}
+
+#[test]
+fn claimed_headless_base_free_record_still_refuses_claimed() {
+    let env = Env::new();
+    let prepared = env.record();
+    let (_, claimed) = env.authority.claim(&prepared, 1).unwrap();
+    assert!(claimed.record.head.is_none());
+    assert!(claimed.record.base.is_none());
+    env.refuse("seed_publish_claimed");
+    assert_eq!(env.authority.read().unwrap(), claimed);
+    assert!(!env.receipt_path().exists());
+}
+
+fn publish_another_baseline(env: &Env, change_database: bool) {
+    use crate::server::{admin, authority::Claim, recovery_bundle, webhooks};
+
+    let original = env.authority.read().unwrap();
+    let (_, _, previous) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    let path = env.dir.path().join("another-baseline.vlite");
+    std::fs::copy(env.dir.path().join(format!("{ID}.vlite")), &path).unwrap();
+    if change_database {
+        let mut db = Database::open(&path).unwrap();
+        db.put(1, &[1.0, 0.0, 0.0], b"another baseline").unwrap();
+        db.delete(1).unwrap();
+        db.close().unwrap();
+    }
+    let database = cloud::Upload::file(cloud::ROLE_DATABASE, path.clone()).unwrap();
+    assert_eq!(
+        database.sha256 == env.seed().database_digest,
+        !change_database
+    );
+    let now = admin::now_ms() as u64;
+    let detail = crate::maintenance::inspect_detail(&path).unwrap();
+    let bundle = recovery_bundle::bundle(
+        recovery_bundle::capture(
+            &admin::AdminState::default(),
+            &webhooks::Dispatcher::default(),
+            now,
+        )
+        .unwrap(),
+        "installation",
+        detail.lineage,
+        &database.sha256,
+        env.policy.clone(),
+        None,
+        now,
+    );
+    let uploads = vec![
+        database,
+        cloud::Upload::bytes(
+            cloud::ROLE_BUNDLE,
+            serde_json::to_vec_pretty(&bundle).unwrap(),
+        ),
+    ];
+    let manifest = cloud::HaManifest {
+        schema: previous.schema,
+        authority: previous.authority,
+        manifest: cloud::Manifest::new(
+            &cloud::new_set_id(now).unwrap(),
+            "installation",
+            now,
+            &crate::maintenance::verify(&path).unwrap(),
+            &detail,
+            &uploads,
+            env.policy.clone(),
+        ),
+    };
+    let claim = Claim {
+        writer_id: original.record.writer_id.unwrap(),
+        epoch: original.record.epoch,
+        revision: original.record.revision,
+    };
+    let committed = env
+        .sets
+        .publish_ha(
+            &env.authority,
+            &claim,
+            &manifest,
+            &uploads,
+            now,
+            &cloud::fake::open,
+        )
+        .unwrap();
+    assert_ne!(committed.record.head, original.record.head);
+}
+
+#[test]
+fn recovery_rejects_a_different_valid_empty_baseline() {
+    let env = Env::new();
+    env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    publish_another_baseline(&env, true);
+    let (_, _, manifest) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.manifest.database.live_records, 0);
+    assert_eq!(manifest.manifest.database.commits, 2);
+    env.refuse("seed_publish_receipt_mismatch");
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn recovery_rejects_an_extended_head_of_the_same_seed_database() {
+    use crate::server::{admin, authority::Claim, recovery_bundle, webhooks};
+
+    let env = Env::new();
+    let receipt = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let observed = env.authority.read().unwrap();
+    let claim = Claim {
+        writer_id: receipt.writer_id,
+        epoch: receipt.epoch,
+        revision: observed.record.revision,
+    };
+    let archive = env.sets.open_archive_ha(&env.authority, &claim).unwrap();
+    let path = env.dir.path().join("extended.vlite");
+    std::fs::copy(env.dir.path().join(format!("{ID}.vlite")), &path).unwrap();
+    let mut database = Database::open(&path).unwrap();
+    database.put(1, &[1.0, 0.0, 0.0], b"extended").unwrap();
+    let segment = database
+        .export_log(archive.next_base(), cloud::archive::MAX_SEGMENT_BYTES)
+        .unwrap();
+    database.close().unwrap();
+    let now = admin::now_ms() as u64;
+    env.sets
+        .append_checkpoint_ha(
+            &archive,
+            &segment,
+            &|chain| {
+                let bundle = recovery_bundle::bundle(
+                    recovery_bundle::capture(
+                        &admin::AdminState::default(),
+                        &webhooks::Dispatcher::default(),
+                        now,
+                    )?,
+                    "installation",
+                    Some(segment.lineage),
+                    chain,
+                    env.policy.clone(),
+                    None,
+                    now,
+                );
+                Ok(serde_json::to_vec_pretty(&bundle).unwrap())
+            },
+            now,
+            &cloud::fake::open,
+            &env.authority,
+            &claim,
+        )
+        .unwrap();
+    let (observed, _, manifest) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    assert!(observed.record.head.unwrap().index_sha256.is_some());
+    assert_eq!(
+        manifest
+            .manifest
+            .objects
+            .iter()
+            .find(|object| object.role == cloud::ROLE_DATABASE)
+            .unwrap()
+            .sha256,
+        env.seed().database_digest
+    );
+    env.refuse("seed_publish_receipt_mismatch");
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn recovery_rejects_a_head_sequence_different_from_manifest_commits() {
+    let env = Env::new();
+    env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let mut observed = env.authority.read().unwrap();
+    observed.record.head.as_mut().unwrap().sequence += 1;
+    env.meta
+        .set_raw(KEY, &serde_json::to_vec(&observed.record).unwrap());
+    env.refuse("seed_publish_receipt_mismatch");
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn recovery_rejects_a_head_chain_different_from_the_seed_digest() {
+    let env = Env::new();
+    env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let mut observed = env.authority.read().unwrap();
+    observed.record.head.as_mut().unwrap().chain_sha256 = "0".repeat(64);
+    env.meta
+        .set_raw(KEY, &serde_json::to_vec(&observed.record).unwrap());
+    env.refuse("seed_publish_receipt_mismatch");
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn same_head_missing_receipt_recovery_is_byte_identical_and_metadata_only() {
+    let env = Env::new();
+    let receipt = env.run().unwrap();
+    let bytes = std::fs::read(env.receipt_path()).unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    env.meta.fault(Op::Put, "", Fault::Refuse, 0, usize::MAX);
+    env.data.fault(Op::Put, "", Fault::Refuse, 0, usize::MAX);
+    env.data
+        .fault(Op::Get, "/objects/", Fault::Refuse, 0, usize::MAX);
+    assert_eq!(env.run().unwrap(), receipt);
+    assert_eq!(std::fs::read(env.receipt_path()).unwrap(), bytes);
+}
+
+#[test]
+fn oversized_published_record_is_receipt_mismatch() {
+    let env = Env::new();
+    let published = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let key = format!("{PREFIX}sets/{}/record.json", published.head.set_id);
+    let bytes = vec![b'x'; 1_048_577];
+    env.meta.set_raw(&key, &bytes);
+    env.refuse("seed_publish_receipt_mismatch");
+    assert_eq!(env.meta.raw(&key).unwrap(), bytes);
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn undecodable_published_record_is_receipt_mismatch() {
+    let env = Env::new();
+    let published = env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let key = format!("{PREFIX}sets/{}/record.json", published.head.set_id);
+    env.meta.set_raw(&key, b"not JSON");
+    env.refuse("seed_publish_receipt_mismatch");
+    assert_eq!(env.meta.raw(&key).unwrap(), b"not JSON");
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn published_record_store_failures_are_not_receipt_mismatches() {
+    for (fault, code) in [
+        (Fault::Refuse, "cloud_store_failed"),
+        (Fault::Before, "cloud_store_unavailable"),
+    ] {
+        let env = Env::new();
+        let published = env.run().unwrap();
+        std::fs::remove_file(env.receipt_path()).unwrap();
+        let key = format!("{PREFIX}sets/{}/record.json", published.head.set_id);
+        env.meta.fault(Op::Get, &key, fault, 0, 1);
+        env.refuse(code);
+        assert!(!env.receipt_path().exists());
+    }
+}
+
+#[test]
+fn recovery_refuses_a_same_seed_head_advance_between_authority_observations() {
+    let env = Env::new();
+    env.run().unwrap();
+    std::fs::remove_file(env.receipt_path()).unwrap();
+    let first = env.meta.raw(KEY).unwrap();
+    publish_another_baseline(&env, false);
+    let next = env.meta.raw(KEY).unwrap();
+    env.meta.set_raw(KEY, &first);
+    let meta = env.meta.clone();
+    env.meta.hook_nth(1, move || meta.set_raw(KEY, &next));
+    env.refuse("seed_publish_receipt_mismatch");
+    assert!(!env.meta.disarm_nth());
+    assert!(!env.receipt_path().exists());
+}
+
+#[test]
+fn concurrent_matching_authority_creation_is_read_back_and_published() {
+    let env = Env::new();
+    let lineage = cloud::lineage_hex(env.seed().lineage);
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, KEY, move || {
+        AuthorityStore::new(meta, PREFIX.into())
+            .create_profiled(
+                "installation",
+                "scope",
+                &lineage,
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+    });
+    assert_eq!(env.run().unwrap().epoch, 1);
+}
+
+#[test]
+fn concurrent_foreign_authority_creation_is_read_back_and_refused() {
+    let env = Env::new();
+    let lineage = cloud::lineage_hex(env.seed().lineage);
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, KEY, move || {
+        AuthorityStore::new(meta, PREFIX.into())
+            .create_profiled(
+                "installation",
+                "foreign-scope",
+                &lineage,
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+    });
+    env.refuse("authority_identity_mismatch");
+    let observed = env.authority.read().unwrap();
+    assert_eq!(observed.record.scope_id, "foreign-scope");
+    assert!(observed.record.writer_id.is_none());
+    assert!(observed.record.head.is_none());
+    assert!(env.data.names().is_empty());
+    assert!(!env.receipt_path().exists());
+}
+
+fn refuses_seed_baseline_binding_change(change: impl FnOnce(&mut cloud::Manifest, &mut HeadRef)) {
+    let env = Env::new();
+    let receipt = env.run().unwrap();
+    let seed = env.seed();
+    let (_, _, mut ha) = env
+        .sets
+        .resolve_ha_baseline(&env.authority)
+        .unwrap()
+        .unwrap();
+    let mut head = receipt.head;
+    assert!(super::bootstrap::matches_seed_baseline(
+        &seed,
+        &ha.manifest,
+        &head
+    ));
+    change(&mut ha.manifest, &mut head);
+    assert!(!super::bootstrap::matches_seed_baseline(
+        &seed,
+        &ha.manifest,
+        &head
+    ));
+}
+
+#[test]
+fn seed_baseline_binding_rejects_another_database_object_digest() {
+    refuses_seed_baseline_binding_change(|manifest, _| {
+        manifest
+            .objects
+            .iter_mut()
+            .find(|object| object.role == cloud::ROLE_DATABASE)
+            .unwrap()
+            .sha256 = "0".repeat(64);
+    });
+}
+
+#[test]
+fn seed_baseline_binding_rejects_an_index() {
+    refuses_seed_baseline_binding_change(|_, head| {
+        head.index_sha256 = Some("0".repeat(64));
+    });
+}
+
+#[test]
+fn seed_baseline_binding_rejects_another_chain_digest() {
+    refuses_seed_baseline_binding_change(|_, head| {
+        head.chain_sha256 = "0".repeat(64);
+    });
+}
+
+#[test]
+fn seed_baseline_binding_rejects_another_sequence() {
+    refuses_seed_baseline_binding_change(|_, head| {
+        head.sequence += 1;
+    });
+}
