@@ -40,6 +40,9 @@ pub(super) struct History {
     pub receipt: Option<ReaderReferenceClosureReceipt>,
     pub digest: Option<String>,
     pub prepared: Option<String>,
+    /// The Prepared-to-Prepared step that installed the latest Prepared
+    /// checkpoint, if one did.
+    pub superseded: Option<Supersession>,
     pub intents: std::collections::BTreeSet<String>,
     pub settled: std::collections::BTreeSet<String>,
 }
@@ -128,6 +131,7 @@ pub(super) fn load(
         receipt: None,
         digest: None,
         prepared: None,
+        superseded: None,
         intents: Default::default(),
         settled: Default::default(),
     };
@@ -178,6 +182,13 @@ pub(super) fn load(
                         if !superseding {
                             return Err(ClosureError::Changed("superseding plan"));
                         }
+                        history.superseded = Some(Supersession {
+                            predecessor: history
+                                .digest
+                                .clone()
+                                .ok_or(ClosureError::Invalid("checkpoint absent"))?,
+                            owner: entry.owner.clone(),
+                        });
                         history.prepared = Some(digest.clone());
                     }
                     Some(prior)

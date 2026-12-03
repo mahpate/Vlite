@@ -39,7 +39,7 @@ struct Fake {
     fault: Cell<Option<Fault>>,
     round_mode: Cell<u8>,
     pending_volume: Cell<bool>,
-    superseded_plans: RefCell<Vec<(String, String, Vec<closure::Entry>)>>,
+    superseded_plans: RefCell<Vec<(String, String)>>,
 }
 
 fn receipt(name: &str) -> contract::ReceiptRef {
@@ -562,26 +562,17 @@ impl ClosureReplayPort for Fake {
                 subject: "route plan superseded".into(),
             }));
         }
-        // Model the not-yet-installed CR-E3-1 transition without teaching the
-        // production K3 loader to accept it: retain the prior index and bind its
-        // Prepared digest into the new immutable plan's inventory revision.
-        let previous = std::mem::take(&mut *self.entries.borrow_mut());
+        // Real K3 supersession (CR-E3-1): the same index gains one chained
+        // Prepared checkpoint whose plan differs only in its route generation;
+        // the inventory and every hold are kept.
         let from = held.checkpoint().to_owned();
         self.plan.borrow_mut().route.generation += 1;
-        self.plan.borrow_mut().inventory.revision = format!("supersedes:{from}");
-        let p = self.plan.borrow().clone();
-        let next = closure::begin(
-            self,
-            self,
-            &self.env.sets,
-            &self.verified,
-            &p.binding,
-            &self.owner.borrow(),
-        )
-        .map_err(kerror)?;
+        let next = held
+            .supersede(self, self, &self.env.sets, &self.verified)
+            .map_err(kerror)?;
         self.superseded_plans
             .borrow_mut()
-            .push((from, next.checkpoint().to_owned(), previous));
+            .push((from, next.checkpoint().to_owned()));
         Ok(next)
     }
     fn finish(&self, held: closure::ParentHeld) -> Result<closure::ResolvedClosure, PortError> {
@@ -1132,12 +1123,236 @@ fn publish_conflict_supersedes_or_stays_pending_without_retrying_another_a() {
             let chains = fake.superseded_plans.borrow();
             assert_eq!(chains.len(), 1);
             assert_ne!(chains[0].0, chains[0].1);
-            assert!(!chains[0].2.is_empty());
+            // One chained step on K3's own index, the inventory unchanged.
             assert_eq!(
-                fake.plan.borrow().inventory.revision,
-                format!("supersedes:{}", chains[0].0)
+                checkpoints(&fake)[..2],
+                [chains[0].0.clone(), chains[0].1.clone()]
             );
+            assert_eq!(fake.plan.borrow().route.generation, 9);
+            assert_eq!(fake.plan.borrow().inventory.revision, "inventory-etag");
         }
+    }
+}
+
+/// K3's checkpoint digests, in index order.
+fn checkpoints(fake: &Fake) -> Vec<String> {
+    fake.entries
+        .borrow()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            closure::Event::Checkpoint { digest } => Some(digest.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The Prepared checkpoints E1 recorded, in log order.
+fn prepared_events(fake: &Fake) -> Vec<String> {
+    fake.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            contract::SuffixEvent::ReaderPlanPrepared { receipt, .. } => Some(receipt.digest),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first run stops at `port`, before it publishes or closes anything.
+fn stopped_at(fake: &Fake, owned: &SuffixOwned, port: &str) {
+    *fake.stopped.borrow_mut() = Some(port.into());
+    assert!(matches!(fake.run(owned).unwrap(), SuffixResult::Pending(_)));
+    *fake.stopped.borrow_mut() = None;
+}
+
+/// `steps` real K3 supersessions (`ParentHeld::supersede`) under the index's
+/// current owner that no run recorded: the crash window between K3's durable
+/// checkpoint and E1's `ReaderPlanPrepared`. Returns the Prepared chain.
+fn supersede_unrecorded(fake: &Fake, steps: usize) -> Vec<String> {
+    let binding = fake.plan.borrow().binding.clone();
+    let owner = fake.owner.borrow().clone();
+    let closure::Resumed::Prepared(mut held) =
+        closure::resume(fake, fake, &fake.env.sets, &fake.verified, &binding, &owner).unwrap()
+    else {
+        panic!("expected Prepared")
+    };
+    let mut chain = vec![held.checkpoint().to_owned()];
+    for _ in 0..steps {
+        fake.plan.borrow_mut().route.generation += 1;
+        held = held
+            .supersede(fake, fake, &fake.env.sets, &fake.verified)
+            .unwrap();
+        chain.push(held.checkpoint().to_owned());
+    }
+    chain
+}
+
+/// E5 driver review F1, the report's regression: K3 durably superseded the
+/// recorded plan and the run stopped before E1 recorded the successor. The
+/// same owner's retry adopts exactly that step, then publishes its route
+/// and completes; no takeover is needed.
+#[test]
+fn a_same_owner_retry_adopts_the_supersession_a_crash_left_unrecorded() {
+    let fake = Fake::new(true);
+    let owned = fake.lab.claim("suffix").unwrap();
+    stopped_at(&fake, &owned, "publish");
+    let chain = supersede_unrecorded(&fake, 1);
+    assert_eq!(prepared_events(&fake), chain[..1]);
+    let retry = fake.run(&owned).unwrap();
+    assert!(matches!(retry, SuffixResult::Complete(_)), "{retry:?}");
+    assert_eq!(prepared_events(&fake), chain);
+    assert_eq!(fake.events().len(), 14);
+    assert_eq!(
+        fake.published
+            .borrow()
+            .as_ref()
+            .map(|route| route.generation),
+        Some(9)
+    );
+    assert_eq!(
+        fake.log.borrow().iter().filter(|e| *e == "begin").count(),
+        1
+    );
+}
+
+/// F1: the run's own supersession whose `ReaderPlanPrepared` append never
+/// applied (`Fault::Before`) stops unresolved with nothing published; the
+/// same owner's retry adopts K3's step and completes, with one K3 begin,
+/// one supersession and one route.
+#[test]
+fn an_unapplied_supersession_append_is_adopted_by_the_same_owner_retry() {
+    let fake = Fake::new(true);
+    fake.conflict.set(true);
+    fake.supersedes.set(true);
+    let owned = fake.lab.claim("suffix").unwrap();
+    // LandedBound through the first ReaderPlanPrepared are appends 0 to 5.
+    fake.lab
+        .memory()
+        .fault(Op::Put, "journal.json", Fault::Before, 6, 1);
+    assert!(matches!(
+        fake.run(&owned).unwrap(),
+        SuffixResult::Pending(SuffixPending {
+            reason: "suffix effect unresolved"
+        })
+    ));
+    let chain = fake.superseded_plans.borrow().clone();
+    assert_eq!(chain.len(), 1);
+    assert_eq!(prepared_events(&fake), [chain[0].0.clone()]);
+    assert!(fake.published.borrow().is_none());
+    let retry = fake.run(&owned).unwrap();
+    assert!(matches!(retry, SuffixResult::Complete(_)), "{retry:?}");
+    assert_eq!(
+        prepared_events(&fake),
+        [chain[0].0.clone(), chain[0].1.clone()]
+    );
+    let log = fake.log.borrow();
+    for (effect, count) in [("begin", 1), ("supersede", 1)] {
+        assert_eq!(
+            log.iter().filter(|e| *e == effect).count(),
+            count,
+            "{effect}"
+        );
+    }
+    assert_eq!(
+        fake.published
+            .borrow()
+            .as_ref()
+            .map(|route| route.generation),
+        Some(9)
+    );
+}
+
+/// F1: the adoption is an ordinary append. When it never applies, the run
+/// stops unresolved before any route, and the next retry adopts.
+#[test]
+fn an_unapplied_adoption_stops_unresolved_then_the_next_retry_adopts() {
+    let fake = Fake::new(true);
+    let owned = fake.lab.claim("suffix").unwrap();
+    stopped_at(&fake, &owned, "publish");
+    let chain = supersede_unrecorded(&fake, 1);
+    fake.lab
+        .memory()
+        .fault(Op::Put, "journal.json", Fault::Before, 0, 1);
+    assert!(matches!(
+        fake.run(&owned).unwrap(),
+        SuffixResult::Pending(SuffixPending {
+            reason: "suffix effect unresolved"
+        })
+    ));
+    assert_eq!(prepared_events(&fake), chain[..1]);
+    assert!(fake.published.borrow().is_none());
+    let retry = fake.run(&owned).unwrap();
+    assert!(matches!(retry, SuffixResult::Complete(_)), "{retry:?}");
+    assert_eq!(prepared_events(&fake), chain);
+}
+
+/// F1's refusals: replay adopts nothing but the one step this owner took
+/// from the plan it recorded last. Two steps ahead, a step another owner
+/// appended, a changed binding, a released hold, or a route observed for
+/// the old plan each keep `record`'s refusal: the retry stays pending with
+/// its log, route and holds unchanged.
+#[test]
+fn replay_refuses_every_supersession_but_its_own_single_step() {
+    for case in [
+        "two-steps",
+        "other-owner",
+        "binding",
+        "released-hold",
+        "route-observed",
+    ] {
+        let fake = Fake::new(true);
+        let first = fake.lab.claim("suffix").unwrap();
+        let owned = match case {
+            "other-owner" => {
+                // The first owner began K3's plan; the second resumed and
+                // recorded it, then the first's late step landed in K3.
+                stopped_at(&fake, &first, "publish");
+                let stale = fake.owner.borrow().clone();
+                let second = fake.lab.claim("second").unwrap();
+                stopped_at(&fake, &second, "publish");
+                let current = std::mem::replace(&mut *fake.owner.borrow_mut(), stale);
+                supersede_unrecorded(&fake, 1);
+                *fake.owner.borrow_mut() = current;
+                second
+            }
+            "route-observed" => {
+                stopped_at(&fake, &first, "finish");
+                supersede_unrecorded(&fake, 1);
+                first
+            }
+            _ => {
+                stopped_at(&fake, &first, "publish");
+                supersede_unrecorded(&fake, if case == "two-steps" { 2 } else { 1 });
+                first
+            }
+        };
+        match case {
+            "binding" => fake.plan.borrow_mut().binding.binding_generation += 1,
+            "released-hold" => {
+                let id = fake.holds.borrow().keys().next().unwrap().clone();
+                fake.holds.borrow_mut().remove(&id);
+            }
+            _ => {}
+        }
+        let events = fake.events();
+        let published = fake.published.borrow().clone();
+        let holds = fake.holds.borrow().clone();
+        assert!(
+            matches!(
+                fake.run(&owned).unwrap(),
+                SuffixResult::Pending(SuffixPending {
+                    reason: "suffix evidence pending"
+                })
+            ),
+            "{case}"
+        );
+        assert_eq!(fake.events(), events, "{case}");
+        assert_eq!(*fake.published.borrow(), published, "{case}");
+        assert_eq!(*fake.holds.borrow(), holds, "{case}");
+        assert_eq!(
+            published.map(|route| route.generation),
+            (case == "route-observed").then_some(8),
+            "{case}"
+        );
     }
 }
 

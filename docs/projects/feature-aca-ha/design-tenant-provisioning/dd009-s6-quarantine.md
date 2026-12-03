@@ -366,9 +366,24 @@ Unchanged schema-1 records retain their original Rust Debug SHA-256 byte encodin
 The explicit Context/CapacitySample/Item Debug implementations preserve the old
 field names/order and omit absent amended fields. The owned mode string has the
 same Debug bytes as the former static string. Amended classifications use
-`dd009-s6-v2:`; amended attempt evidence uses `attempt-v2:`.
-`golden_v1` pins the pre-amendment digest
-`a7e5041dccad3d36daf25a20d603340b58cb8f31c8e92ad189f7118a49d9758b`.
+`dd009-s6-v2:`.
+
+Attempt evidence encodings:
+- Slice E ruling D7 makes `PreparedBinding` and `RestoreBinding` carry the
+  authority's exact native revision, 32 lowercase hex, compared by equality
+  only.
+- The item evidence digests hash the attempts' Debug text, which carries that
+  field. So attempt evidence uses `attempt-v3:` (unmeasured) and `attempt-v4:`
+  (measured, and every registered attempt). Before D7 these were `attempt-v1:`
+  and `attempt-v2:`, with a numeric revision.
+- Records persisted under the old labels still verify. The record digest
+  covers each item's evidence digest as bytes, never an attempt type.
+- `golden_v1` was pinned at the pre-amendment digest
+  `a7e5041dccad3d36daf25a20d603340b58cb8f31c8e92ad189f7118a49d9758b`. That
+  history cannot be reproduced now that the numeric revision is gone, so it
+  and the v2 goldens are re-pinned under the new encodings. `golden_v1` now
+  pins `dece3a950ac16aba93b1e6d01731ba3d7a8c69dd804f67b788e5fa16fe0135fa`.
+
 The v2 golden/replay tests pin all five sum variants (including the Pending-only
 unknown-claim evidence) and replay every complete variant through the backend.
 Debug text is hashed, **never deserialized**.

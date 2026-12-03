@@ -195,6 +195,22 @@ fn changed(subject: &str) -> PortError {
     pending("Changed", subject)
 }
 
+/// Startup evidence counts only at the epoch T moved to. T writes its
+/// successor at E+1 with no writer (`AuthorityStore::transfer_exact`), the
+/// successor's one claim takes that record's epoch unchanged
+/// (`AuthorityStore::claim`), and every `TransferLanded` carries the epoch
+/// of T's sealed candidate (`failover_lifecycle::sealed`). Evidence at any
+/// other epoch, even one above every floor E4 checks, is never acted on.
+/// `completion` needs no second check: it requires the events recorded
+/// after this one.
+fn at_t(landed: &TransferLanded, startup: &contract::StartupBinding) -> Result<(), PortError> {
+    if startup.epoch == landed.epoch() {
+        Ok(())
+    } else {
+        Err(changed("startup evidence is not at T's epoch"))
+    }
+}
+
 fn hash(value: &impl serde::Serialize) -> Result<String, PortError> {
     serde_json::to_vec(value)
         .map(|bytes| cloud::sha_hex(&bytes))
@@ -382,6 +398,44 @@ impl<'a> Run<'a> {
         )
     }
 
+    /// E5 driver review F1: K3 can durably supersede the plan this identity
+    /// recorded and the run stop before E1 records the successor. A replay
+    /// adopts K3's resumed checkpoint only as exactly that one step: K3
+    /// validated and chained it from the checkpoint this identity recorded
+    /// last, under this binding (the recorded receipt names both), this
+    /// owner appended it, and `resume` re-proved every hold. Anything else,
+    /// including any evidence recorded after the old plan, keeps `record`'s
+    /// refusal.
+    fn held_prepared(
+        &mut self,
+        binding: &closure::Binding,
+        held: &closure::ParentHeld,
+        owner: &closure::Owner,
+    ) -> Result<(), PortError> {
+        if self.owned.cancellation_requested() {
+            return Ok(());
+        }
+        let last = self
+            .log
+            .events
+            .iter()
+            .rev()
+            .map(|payload| &payload.event)
+            .find(|event| event.identity() == &self.identity);
+        let adopt = held.superseded().is_some_and(|step| {
+            step.owner() == owner
+                && matches!(last, Some(contract::SuffixEvent::ReaderPlanPrepared { receipt, .. })
+                    if *receipt == checkpoint(binding, step.predecessor()))
+        });
+        if adopt {
+            return self.append(contract::SuffixEvent::ReaderPlanPrepared {
+                identity: self.identity.clone(),
+                receipt: checkpoint(binding, held.checkpoint()),
+            });
+        }
+        self.prepared(binding, held.checkpoint())
+    }
+
     fn route_plan(
         &self,
         landed: &TransferLanded,
@@ -491,6 +545,7 @@ impl<'a> Run<'a> {
             )?;
         }
         let claim = ports.startup().claim(landed)?;
+        at_t(landed, &claim)?;
         self.record(
             contract::SuffixEvent::ClaimObserved {
                 identity: self.identity.clone(),
@@ -499,6 +554,7 @@ impl<'a> Run<'a> {
             None,
         )?;
         let startup = ports.admission().first_head(landed, &claim)?;
+        at_t(landed, &startup)?;
         self.record(
             contract::SuffixEvent::FirstHeadObserved {
                 identity: self.identity.clone(),
@@ -530,7 +586,7 @@ impl<'a> Run<'a> {
         let readers = loop {
             match state {
                 closure::Resumed::Prepared(held) => {
-                    self.prepared(&binding, held.checkpoint())?;
+                    self.held_prepared(&binding, &held, &owner)?;
                     let plan_digest = held
                         .plan_digest()
                         .map_err(|_| changed("reader plan encoding"))?;

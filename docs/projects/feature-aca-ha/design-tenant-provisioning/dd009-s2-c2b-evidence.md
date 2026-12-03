@@ -158,8 +158,8 @@ persists is JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`.
   (`"0x8D…"`), so an `etag` is printable ASCII of 1 to 256 bytes, with `"`
   and `\` admitted. Only a `spool_reclaimed` line carries one. A reclaim
   closes its spool, so no summary ever holds an ETag, and the line stays far
-  below `MAX_LINE_BYTES`. The exception is for the coordinator's
-  confirmation.
+  below `MAX_LINE_BYTES`. The coordinator confirmed the exception on
+  2026-12-03; the split doc records it beside the ruling.
 - No persisted field carries arbitrary text, so no field had to be capped or
   kept out of the summary.
 
