@@ -7,8 +7,11 @@
 //! control journal captured into evidence. `arm`, `continue` and `release`
 //! run end to end first in R02.
 //!
-//! Scenario rows (B01-B11, C01, R01-R03, N01, F01-F02, A01-A02) are not here:
-//! each lands only once its D0-D8 dependencies have landed.
+//! The rows start from an authentic bootstrap (`bootstrap`): a seed
+//! publication at E=1, taken to R(E) by the binary's own
+//! `authority prepare-transfer`. Scenario rows (section 2) land here only
+//! once their D0-D8 dependencies have landed: R02 first. The others (B01-B11,
+//! C01, R01, R03, N01, F01-F02, A01-A02) are not here yet.
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -26,8 +29,9 @@ mod ha_disposable_writer;
 use ha_disposable_writer::blob::{
     self, BlobClient, CallFailure, CallResult, ContainerApi, ContainerPair,
 };
+use ha_disposable_writer::bootstrap::{self, AuthorityView, Phase, SeedReceipt, Transfer};
 use ha_disposable_writer::capability::{Capability, RunId};
-use ha_disposable_writer::capture::{self, Capture};
+use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{self, BarrierPoint, BarrierScope, Control};
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
@@ -40,10 +44,13 @@ use ha_disposable_writer::frames::{
 };
 use ha_disposable_writer::ha_control;
 use ha_disposable_writer::http::{RequestCounter, RequestSpec};
+use ha_disposable_writer::image_root;
 use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
 };
-use ha_disposable_writer::refusals::{self, ROW_REFUSALS, WRITER_IMAGE_BASE_MISSING};
+use ha_disposable_writer::refusals::{
+    self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_IMAGE_BASE_MISSING,
+};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
@@ -58,13 +65,14 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
-use vlite::server::WriterAuthority;
+use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 50] = [
+const EXPECTED_TESTS: [&str; 57] = [
     "announced_attempt_parses_into_an_exact_site",
     "barrier_arming_checks_scope_and_order_before_sending",
+    "bootstrap_checks_refuse_any_single_field_mismatch",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
@@ -77,6 +85,7 @@ const EXPECTED_TESTS: [&str; 50] = [
     "control_ready_is_recognized_anywhere_in_stdout_once_per_child",
     "control_session_spawns_with_only_the_capability_path_and_control_ready_first",
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
+    "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
@@ -87,20 +96,25 @@ const EXPECTED_TESTS: [&str; 50] = [
     "endpoint_gate_refuses_an_absent_endpoint",
     "failure_retains_the_tree_outside_the_checkout_with_a_container_manifest",
     "final_secret_scan_covers_every_retained_file_with_or_without_an_artifact",
+    "finish_kills_a_child_parked_at_an_outstanding_barrier",
     "forced_second_create_failure_cleans_up_the_first",
     "frame_reader_is_bounded_and_ring_reports_truncation",
     "go_gate_holds_startup_until_go_and_go_is_one_shot",
     "guard_is_installed_immediately_after_spawn",
+    "image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links",
     "listening_frames_parse_and_validate_a_loopback_port",
+    "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
+    "r02_an_already_claimed_start_is_refused_before_it_allocates",
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
     "row_refusals_match_the_servers_refusal_lines",
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
+    "seed_publication_prints_its_staged_receipt_and_show_reads_it_back",
     "setup_failures_and_panics_retain_evidence_through_the_fixture_guard",
     "spawns_the_real_server_as_a_plain_local_legacy_writer",
     "startup_refusal_lines_parse_strictly",
@@ -2383,7 +2397,11 @@ s7_test! {
         assert_eq!(summary["run"], capability.run().as_str());
         assert_eq!(summary["port"], control.port());
         assert_eq!((&summary["go"], &summary["attempt"], &summary["barriers"]), (&json!(true), &Value::Null, &json!([])));
-        assert_eq!(summary["journal"], json!({"events": events.len(), "dropped": 0, "closed": true, "log": "logs/journal.control.jsonl"}));
+        let logged = writer.events_after_exit().unwrap().len();
+        assert_eq!(
+            summary["journal"],
+            json!({"events": events.len(), "dropped": 0, "log_events": logged, "log_missed": 0, "closed": true, "log": "logs/journal.control.jsonl"})
+        );
         for file in files(&artifact) {
             assert!(!holds_token(&std::fs::read(&file).unwrap(), &capability.token_hex()), "{}", file.display());
         }
@@ -2440,6 +2458,8 @@ s7_test! {
         assert_eq!((&exited_entry["refusal"]["code"], &exited_entry["refusal"]["status"]), (&Value::Null, &Value::Null));
         assert!(exited_entry["refusal"]["error"].as_str().unwrap().starts_with("invalid_arguments: "), "{exited_entry}");
         assert_eq!(exited_entry["control"], Value::Null);
+        let signals = ["killed", "termed", "exited"].map(|label| entry(label)["signals"].clone());
+        assert_eq!(signals, [json!(["KILL"]), json!(["TERM"]), json!([])], "the signals each child was sent");
         std::fs::remove_dir_all(&retained.root).unwrap();
     }
 }
@@ -2636,6 +2656,604 @@ s7_test! {
     }
 }
 
+// The rows' bootstrap and observations: a seed publication taken to R(E)
+// through the binary's own verbs, and the server's structured log events.
+
+s7_test! {
+    fn bootstrap_checks_refuse_any_single_field_mismatch() {
+        let sha = |digit: char| digit.to_string().repeat(64);
+        let h1 = json!({"epoch": 1, "set_id": "20261203T000000Z-0123456789abcdef", "manifest_sha256": sha('a'), "index_sha256": null, "sequence": 7, "chain_sha256": sha('c')});
+        let printed = json!({"schema": bootstrap::SEED_RECEIPT_SCHEMA, "seed_receipt_digest": sha('d'), "writer_id": "1".repeat(32), "epoch": 1, "head": h1});
+        let summary = |epoch: u64, revision: char, phase: &str, writer: bool, base: &Value, head: &Value, etag: &str| {
+            json!({
+                "schema": bootstrap::RECORD_SCHEMA, "installation_id": "s7-install", "scope_id": "s7-scope",
+                "lineage": "0123456789abcdef", "epoch": epoch, "revision": revision.to_string().repeat(32),
+                "phase": phase, "writer_present": writer, "base": base, "head": head,
+                "writer_profile": "disposable-v1", "etag": etag,
+            })
+        };
+        let seeded_json = summary(1, 'e', "serving", true, &Value::Null, &h1, "\"0x1\"");
+        let recovering_json = summary(2, 'f', "recovering", false, &h1, &Value::Null, "\"0x2\"");
+        let record = json!({
+            "schema": bootstrap::RECORD_SCHEMA, "installation_id": "s7-install", "scope_id": "s7-scope",
+            "lineage": "0123456789abcdef", "writer_id": null, "epoch": 2, "revision": "f".repeat(32),
+            "phase": "recovering", "base": h1, "head": null, "claimed_unix_ms": null, "writer_profile": "disposable-v1",
+        });
+        let transfer_json = json!({"cas": {"record": record, "etag": "\"0x2\""}, "readback": {"record": record, "etag": "\"0x2\""}});
+        // Valid output parses, and the checks pass.
+        let receipt = bootstrap::staged_receipt(&printed, format!("{printed}\n").as_bytes()).expect("the staged receipt");
+        let seeded = AuthorityView::parse(&seeded_json).expect("the seeded summary");
+        let transfer = Transfer::parse(&transfer_json).expect("the transfer");
+        let recovering = AuthorityView::parse(&recovering_json).expect("the recovering summary");
+        assert_eq!((seeded.epoch, seeded.phase, seeded.etag.as_deref()), (1, Phase::Serving, Some("\"0x1\"")));
+        assert_eq!((transfer.cas.writer_id.as_deref(), transfer.cas.claimed_unix_ms), (None, None));
+        assert_eq!(transfer.cas.view, recovering);
+        assert_eq!(bootstrap::check_seeded("s7-install", "s7-scope", &receipt, &seeded), Ok(()));
+        assert_eq!(bootstrap::check_transferred(&seeded, &transfer, &recovering), Ok(()));
+        // Optional: a summary without an ETag or a profile, and a head with an index.
+        let mut plain = seeded_json.clone();
+        plain.as_object_mut().unwrap().retain(|key, _| key != "etag" && key != "writer_profile");
+        plain["head"]["index_sha256"] = json!(sha('b'));
+        let plain = AuthorityView::parse(&plain).expect("a summary without an ETag or a profile");
+        assert_eq!((plain.etag, plain.writer_profile), (None, None));
+        assert_eq!(plain.head.and_then(|head| head.index_sha256), Some(sha('b')));
+        // The staged receipt must be the printed one.
+        let mut other = printed.clone();
+        other["seed_receipt_digest"] = json!(sha('e'));
+        for staged in [other.to_string().into_bytes(), b"{".to_vec(), Vec::new()] {
+            assert!(bootstrap::staged_receipt(&printed, &staged).is_err(), "{}", String::from_utf8_lossy(&staged));
+        }
+        // Each parser requires every field and refuses any other; `show` never names the writer.
+        type Parses = fn(&Value) -> bool;
+        let parsers: [(&str, &Value, Parses, &[&str]); 4] = [
+            ("head", &h1, |value| bootstrap::Head::parse(value).is_ok(), &[]),
+            ("receipt", &printed, |value| SeedReceipt::parse(value).is_ok(), &[]),
+            ("summary", &seeded_json, |value| AuthorityView::parse(value).is_ok(), &["writer_profile", "etag"]),
+            ("transfer", &transfer_json, |value| Transfer::parse(value).is_ok(), &[]),
+        ];
+        for (what, valid, parses, optional) in parsers {
+            assert!(parses(valid), "{what}");
+            let mut extra = valid.clone();
+            extra["writer_id_prefix"] = json!("11111111");
+            assert!(!parses(&extra), "{what} with an unexpected field");
+            for key in valid.as_object().unwrap().keys().filter(|key| !optional.contains(&key.as_str())) {
+                let mut missing = valid.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert!(!parses(&missing), "{what} without {key}");
+            }
+        }
+        let mut leak = seeded_json.clone();
+        leak["writer_id"] = json!("1".repeat(32));
+        assert!(AuthorityView::parse(&leak).is_err(), "a summary naming the writer");
+        for side in ["cas", "readback"] {
+            for key in record.as_object().unwrap().keys().filter(|key| *key != "writer_profile") {
+                let mut missing = transfer_json.clone();
+                missing[side]["record"].as_object_mut().unwrap().remove(key);
+                assert!(Transfer::parse(&missing).is_err(), "the {side} record without {key}");
+            }
+            let mut extra = transfer_json.clone();
+            extra[side]["record"]["writer_present"] = json!(false);
+            assert!(Transfer::parse(&extra).is_err(), "the {side} record with an unexpected field");
+        }
+        // ... and each invalid value.
+        let documents: [(&str, &Value, Parses); 3] = [
+            ("summary", &seeded_json, |value| AuthorityView::parse(value).is_ok()),
+            ("receipt", &printed, |value| SeedReceipt::parse(value).is_ok()),
+            ("transfer", &transfer_json, |value| Transfer::parse(value).is_ok()),
+        ];
+        for (which, pointer, value) in [
+            ("summary", "/schema", json!("vlite.writer-authority/2")),
+            ("summary", "/installation_id", json!("")),
+            ("summary", "/installation_id", json!("s7 install")),
+            ("summary", "/scope_id", json!("s".repeat(129))),
+            ("summary", "/lineage", json!("0123456789ABCDEF")),
+            ("summary", "/lineage", json!("0123456789abcde")),
+            ("summary", "/epoch", json!(0)),
+            ("summary", "/epoch", json!(-1)),
+            ("summary", "/epoch", json!("1")),
+            ("summary", "/revision", json!("e".repeat(31))),
+            ("summary", "/phase", json!("claimed")),
+            ("summary", "/phase", json!("Serving")),
+            ("summary", "/writer_present", json!(1)),
+            ("summary", "/writer_profile", Value::Null),
+            ("summary", "/writer_profile", json!("legacy")),
+            ("summary", "/etag", json!("")),
+            ("summary", "/etag", json!("\"0x1\" 2")),
+            ("summary", "/etag", json!(1)),
+            ("summary", "/head/epoch", json!(0)),
+            ("summary", "/head/set_id", json!("")),
+            ("summary", "/head/set_id", json!("s7-h1")),
+            ("summary", "/head/set_id", json!("20261203T000000Z-0123456789ABCDEF")),
+            ("summary", "/head/set_id", json!("20261203T000000Z-0123456789abcde")),
+            ("summary", "/head/manifest_sha256", json!(sha('A'))),
+            ("summary", "/head/index_sha256", json!("ab")),
+            ("summary", "/head/sequence", json!(-7)),
+            ("summary", "/head/chain_sha256", Value::Null),
+            ("receipt", "/schema", json!("vlite.tenant-seed-receipt/1")),
+            ("receipt", "/seed_receipt_digest", json!(sha('g'))),
+            ("receipt", "/writer_id", json!("1".repeat(31))),
+            ("receipt", "/epoch", json!(0)),
+            ("receipt", "/head", Value::Null),
+            ("transfer", "/cas/etag", Value::Null),
+            ("transfer", "/readback/etag", json!("")),
+            ("transfer", "/cas/record/writer_id", json!("x".repeat(32))),
+            ("transfer", "/readback/record/claimed_unix_ms", json!(-1)),
+            ("transfer", "/cas/record/writer_profile", Value::Null),
+            ("transfer", "/readback/record/phase", json!("Recovering")),
+        ] {
+            let (_, valid, parses) = documents.iter().find(|(name, _, _)| *name == which).unwrap();
+            let mut document = (*valid).clone();
+            *document.pointer_mut(pointer).unwrap() = value.clone();
+            assert!(!parses(&document), "{which} {pointer} = {value}");
+        }
+        // check_seeded refuses each single-field mismatch.
+        type SeededCase = (&'static str, fn(&mut SeedReceipt, &mut AuthorityView));
+        let seeded_cases: [SeededCase; 12] = [
+            ("another installation", |_, view| view.installation_id = "s7-other".into()),
+            ("another scope", |_, view| view.scope_id = "s7-other".into()),
+            ("an unmarked record", |_, view| view.writer_profile = None),
+            ("a record at another epoch", |_, view| view.epoch = 2),
+            ("a receipt at another epoch", |receipt, view| {
+                receipt.epoch = 2;
+                receipt.head.epoch = 2;
+                view.head = Some(receipt.head.clone());
+            }),
+            ("a receipt and a record at E=2", |receipt, view| {
+                receipt.epoch = 2;
+                receipt.head.epoch = 2;
+                view.epoch = 2;
+                view.head = Some(receipt.head.clone());
+            }),
+            ("a receipt head of another epoch", |receipt, view| {
+                receipt.head.epoch = 2;
+                view.head = Some(receipt.head.clone());
+            }),
+            ("a recovering record", |_, view| view.phase = Phase::Recovering),
+            ("no writer", |_, view| view.writer_present = false),
+            ("a base", |receipt, view| view.base = Some(receipt.head.clone())),
+            ("no head", |_, view| view.head = None),
+            ("another head", |_, view| view.head.as_mut().unwrap().sequence += 1),
+        ];
+        for (why, mutate) in seeded_cases {
+            let (mut receipt, mut view) = (receipt.clone(), seeded.clone());
+            mutate(&mut receipt, &mut view);
+            assert!(bootstrap::check_seeded("s7-install", "s7-scope", &receipt, &view).is_err(), "{why}");
+        }
+        // check_transferred refuses each single-field mismatch. A change to the transferred
+        // record applies to the CAS, its readback and `show` alike, so it breaks one check.
+        type Change = fn(&mut AuthorityView);
+        let alike: [(&str, Change); 12] = [
+            ("another installation", |view| view.installation_id = "s7-other".into()),
+            ("another lineage", |view| view.lineage = "fedcba9876543210".into()),
+            ("an unmarked record", |view| view.writer_profile = None),
+            ("a skipped epoch", |view| view.epoch = 3),
+            ("a serving record", |view| view.phase = Phase::Serving),
+            ("a present writer", |view| view.writer_present = true),
+            ("a kept head", |view| view.head = view.base.clone()),
+            ("no base", |view| view.base = None),
+            ("another base", |view| view.base.as_mut().unwrap().sequence += 1),
+            ("the seeded revision", |view| view.revision = "e".repeat(32)),
+            ("the seeded ETag", |view| view.etag = Some("\"0x1\"".into())),
+            ("no ETag", |view| view.etag = None),
+        ];
+        for (why, change) in alike {
+            let (mut transfer, mut recovering) = (transfer.clone(), recovering.clone());
+            change(&mut transfer.cas.view);
+            change(&mut transfer.readback.view);
+            change(&mut recovering);
+            assert!(bootstrap::check_transferred(&seeded, &transfer, &recovering).is_err(), "{why}");
+        }
+        type TransferCase = (&'static str, fn(&mut Transfer, &mut AuthorityView));
+        let transfer_cases: [TransferCase; 5] = [
+            ("a readback that differs", |transfer, _| transfer.readback.view.etag = Some("\"0x3\"".into())),
+            ("a writer ID", |transfer, _| {
+                transfer.cas.writer_id = Some("2".repeat(32));
+                transfer.readback.writer_id = Some("2".repeat(32));
+            }),
+            ("a claim time", |transfer, _| {
+                transfer.cas.claimed_unix_ms = Some(1);
+                transfer.readback.claimed_unix_ms = Some(1);
+            }),
+            ("show without the ETag", |_, recovering| recovering.etag = None),
+            ("show of another revision", |_, recovering| recovering.revision = "0".repeat(32)),
+        ];
+        for (why, mutate) in transfer_cases {
+            let (mut transfer, mut recovering) = (transfer.clone(), recovering.clone());
+            mutate(&mut transfer, &mut recovering);
+            assert!(bootstrap::check_transferred(&seeded, &transfer, &recovering).is_err(), "{why}");
+        }
+        // A record with no head freezes its base; one with both freezes its head; one with
+        // neither freezes nothing.
+        let mut headless = seeded.clone();
+        headless.base = headless.head.take();
+        assert_eq!(bootstrap::check_transferred(&headless, &transfer, &recovering), Ok(()));
+        let mut both = seeded.clone();
+        both.base = both.head.clone().map(|head| bootstrap::Head { sequence: head.sequence - 1, ..head });
+        assert_eq!(bootstrap::check_transferred(&both, &transfer, &recovering), Ok(()));
+        let (mut stale, mut shown) = (transfer.clone(), recovering.clone());
+        stale.cas.view.base = both.base.clone();
+        stale.readback.view.base = both.base.clone();
+        shown.base = both.base.clone();
+        assert!(bootstrap::check_transferred(&both, &stale, &shown).is_err(), "the base frozen in place of the head");
+        headless.base = None;
+        let (mut baseless, mut shown) = (transfer.clone(), recovering.clone());
+        baseless.cas.view.base = None;
+        baseless.readback.view.base = None;
+        shown.base = None;
+        assert!(bootstrap::check_transferred(&headless, &baseless, &shown).is_err(), "nothing to freeze");
+    }
+}
+
+s7_test! {
+    fn seed_publication_prints_its_staged_receipt_and_show_reads_it_back() {
+        run_case("seed-publish", |fixture| {
+            let files = fixture.authority_files("seed")?;
+            let seed = fixture.seed_publish("seed-publish", &files)?;
+            assert!(seed.seed_id.len() == 32 && seed.seed_id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()), "{}", seed.seed_id);
+            assert_eq!(std::fs::metadata(&seed.staging).unwrap().permissions().mode() & 0o777, 0o700, "a private staging directory");
+            let mut staged: Vec<String> = std::fs::read_dir(&seed.staging).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            staged.sort();
+            let id = &seed.seed_id;
+            assert_eq!(staged, [format!("{id}.seed-publish-receipt.json"), format!("{id}.seed-receipt.json"), format!("{id}.vlite")]);
+            let seeded = fixture.show("seed-show", &files)?;
+            assert_eq!(bootstrap::check_seeded(&files.installation_id, &files.scope_id, &seed.receipt, &seeded), Ok(()));
+            // The lineage is the publication's output: `authority init` never ran.
+            assert_ne!(seeded.lineage, files.lineage);
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    fn log_events_are_kept_in_order_bounded_and_complete_only_after_exit() {
+        let frame = |seq: u64, stream: Stream, text: &str, truncated: bool| Frame { stream, seq, text: text.into(), truncated, terminated: true };
+        const EVENT: &str = "writer_archive_baseline_confirmed";
+        let line = r#"{"epoch":2,"event":"writer_archive_baseline_confirmed"}"#;
+        // A log event is a whole stderr line that is a JSON object with that `event`.
+        assert!(frames::is_log_event(&frame(1, Stream::Stderr, line, false), EVENT));
+        assert_eq!(frames::log_event(&frame(1, Stream::Stderr, line, false)), Some(json!({"epoch": 2, "event": EVENT})));
+        for (stream, text, truncated, why) in [
+            (Stream::Stdout, line, false, "on stdout"),
+            (Stream::Stderr, line, true, "a truncated line"),
+            (Stream::Stderr, r#"{"event":"writer_first_head_published"}"#, false, "another event"),
+            (Stream::Stderr, EVENT, false, "not JSON"),
+            (Stream::Stderr, r#"[{"event":"writer_archive_baseline_confirmed"}]"#, false, "not an object"),
+            (Stream::Stderr, r#"{"event":"writer_archive_baseline_confirmed","schema":"vlite.ha-control/1"}"#, false, "a journal frame"),
+        ] {
+            assert!(!frames::is_log_event(&frame(1, stream, text, truncated), EVENT), "{why}");
+        }
+        assert_eq!(frames::log_event(&frame(1, Stream::Stderr, line, true)), None);
+        assert_eq!(frames::log_event(&frame(1, Stream::Stderr, "[1]", false)), None);
+        // A capture keeps them in stderr order, apart from the journal and the refusal line.
+        let journal = format!(r#"{{"command":null,"detail":null,"event":"{EVENT}","id":null,"pid":4242,"run":"s7-events-1","schema":"vlite.ha-control/1","site":null}}"#);
+        let capture = Capture::new(Some(RunId::new("s7-events-1").unwrap()), 4242, None);
+        capture.observe(&frame(1, Stream::Stderr, r#"{"epoch":2,"event":"writer_authority_claimed"}"#, false));
+        capture.observe(&frame(2, Stream::Stderr, &journal, false));
+        capture.observe(&frame(3, Stream::Stderr, "plain text", false));
+        capture.observe(&frame(4, Stream::Stderr, r#"{"event":5}"#, false));
+        capture.observe(&frame(5, Stream::Stderr, line, false));
+        capture.observe(&frame(6, Stream::Stderr, r#"{"code":"writer_fenced","error":"writer_fenced: fenced","status":409}"#, false));
+        let (events, missed) = capture.log_events();
+        let names: Vec<(u64, &str)> = events.iter().map(|event| (event.seq, event.event.as_str())).collect();
+        assert_eq!((names, missed), (vec![(1, "writer_authority_claimed"), (5, EVENT)], 0));
+        assert_eq!(events[1].fields, json!({"epoch": 2, "event": EVENT}));
+        assert_eq!(capture.events().len(), 1, "the journal frame went to the journal");
+        assert_eq!(capture.refusal().map(|refusal| refusal.error), Some("writer_fenced: fenced".into()));
+        assert!(capture.violations().is_empty(), "{:?}", capture.violations());
+        // A wait finds the first match from its cursor on that satisfies its predicate.
+        let seq = |result: Result<LogEvent, LogMiss>| result.map(|event| event.seq);
+        assert_eq!(seq(capture.wait_log_event(0, EVENT, Instant::now(), |fields| fields["epoch"] == 2)), Ok(5));
+        assert_eq!(seq(capture.wait_log_event(2, EVENT, Instant::now(), |_| true)), Err(LogMiss::Deadline));
+        assert_eq!(seq(capture.wait_log_event(0, EVENT, Instant::now(), |fields| fields["epoch"] == 3)), Err(LogMiss::Deadline));
+        // A line that could have been an event but cannot be read is missed, and so is an event
+        // beyond the bound: a wait can then no longer rule an event out, and fails at once.
+        capture.observe(&frame(7, Stream::Stderr, r#"{"event":"writer_fenced""#, true));
+        capture.observe(&frame(8, Stream::Stderr, r#"{"event":"writer_fenced""#, false));
+        assert_eq!(capture.log_events().1, 2);
+        assert!(capture.violations().is_empty(), "{:?}", capture.violations());
+        let started = Instant::now();
+        assert_eq!(seq(capture.wait_log_event(0, "writer_fenced", soon(30), |_| true)), Err(LogMiss::Incomplete));
+        assert_eq!(seq(capture.wait_log_event(0, EVENT, soon(30), |_| true)), Ok(5), "a kept event is still found");
+        let bounded = Capture::new(None, 4242, None);
+        for seq in 1..=(capture::MAX_LOG_EVENTS as u64 + 1) {
+            bounded.observe(&frame(seq, Stream::Stderr, r#"{"event":"tick"}"#, false));
+        }
+        assert_eq!((bounded.log_events().0.len(), bounded.log_events().1), (capture::MAX_LOG_EVENTS, 1));
+        assert_eq!(seq(bounded.wait_log_event(0, "tock", soon(30), |_| true)), Err(LogMiss::Incomplete));
+        // A closed capture answers at once.
+        let closed = Capture::new(None, 4242, None);
+        closed.close();
+        assert_eq!(seq(closed.wait_log_event(0, EVENT, soon(30), |_| true)), Err(LogMiss::Closed));
+        assert!(started.elapsed() < Duration::from_secs(5), "no miss waits out its deadline");
+        // A real child: its complete list exists only once it has exited and its drains
+        // finished, and never once its log missed an event. It waits on a FIFO gate, then logs
+        // an event and a line over the frame bound that starts as an object.
+        let gates = scratch("event-gates");
+        let gate = gates.join("gate");
+        let gate_path = CString::new(gate.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(gate_path.as_ptr(), 0o600) }, 0);
+        let script = r#"printf '{"event":"tick","n":1}\n' >&2; read line < "$0"; printf '{"event":"tick","n":2}\n' >&2; printf '{"event":"long","pad":"' >&2; i=0; while [ $i -lt 1700 ]; do printf 'xxxxxxxxxx' >&2; i=$((i+1)); done; printf '"}\n' >&2"#;
+        let mut fixture = Fixture::with_options("events", no_artifacts()).unwrap();
+        let child = fixture.spawn_writer("events", WriterSpec::self_test_program("/bin/sh", [OsStr::new("-c"), OsStr::new(script), gate.as_os_str()])).unwrap();
+        assert_eq!(child.wait_event(soon(10), "tick", |_| true).unwrap().fields, json!({"event": "tick", "n": 1}));
+        let cursor = child.event_cursor();
+        assert_eq!(cursor, 1);
+        let running = child.events_after_exit().unwrap_err();
+        assert!(running.message().contains("it still runs"), "{running}");
+        // Read and write, so opening never blocks and the line waits for the child.
+        let mut opened = std::fs::OpenOptions::new().read(true).write(true).open(&gate).unwrap();
+        opened.write_all(b"go\n").unwrap();
+        assert_eq!(child.wait_event_from(cursor, soon(10), "tick", |_| true).unwrap().fields, json!({"event": "tick", "n": 2}));
+        assert!(child.wait_exit(soon(10)).unwrap().success());
+        drop(opened);
+        let incomplete = child.events_after_exit().unwrap_err();
+        assert!(incomplete.message().contains("1 events were missed"), "{incomplete}");
+        fixture.finish().unwrap();
+        std::fs::remove_dir_all(&gates).unwrap();
+    }
+}
+
+s7_test! {
+    /// The image-root snapshot a row compares to prove that a refused start allocated nothing:
+    /// every directory and file name, each JSON witness's exact bytes, any other file by name
+    /// only. A link, a special file, a witness over 1 MiB or over 4096 entries fail it, so it
+    /// never returns a partial view.
+    fn image_root_tree_keeps_every_name_and_witness_byte_and_refuses_links() {
+        use image_root::Entry;
+        let root = scratch("image-tree");
+        let attempt = root.join("lineage").join("2").join("attempt");
+        std::fs::create_dir_all(&attempt).unwrap();
+        std::fs::write(attempt.join("intent.json"), b"{\"stage\":\"intent\"}").unwrap();
+        std::fs::write(attempt.join("db.vlite"), b"database bytes").unwrap();
+        let expected: image_root::Tree = [
+            ("lineage", Entry::Directory),
+            ("lineage/2", Entry::Directory),
+            ("lineage/2/attempt", Entry::Directory),
+            ("lineage/2/attempt/db.vlite", Entry::File),
+            ("lineage/2/attempt/intent.json", Entry::Witness(b"{\"stage\":\"intent\"}".to_vec())),
+        ]
+        .into_iter()
+        .map(|(name, entry)| (PathBuf::from(name), entry))
+        .collect();
+        assert_eq!(image_root::tree(&root).unwrap(), expected);
+        // A changed witness byte, a new directory or a new witness is a different tree; another
+        // file's bytes are not compared.
+        std::fs::write(attempt.join("intent.json"), b"{\"stage\":\"claimd\"}").unwrap();
+        assert_ne!(image_root::tree(&root).unwrap(), expected, "a witness byte");
+        std::fs::write(attempt.join("intent.json"), b"{\"stage\":\"intent\"}").unwrap();
+        std::fs::create_dir(root.join("lineage/2/other")).unwrap();
+        assert_ne!(image_root::tree(&root).unwrap(), expected, "a new directory");
+        std::fs::remove_dir(root.join("lineage/2/other")).unwrap();
+        std::fs::write(attempt.join("receipt.json"), b"{}").unwrap();
+        assert_ne!(image_root::tree(&root).unwrap(), expected, "a new witness");
+        std::fs::remove_file(attempt.join("receipt.json")).unwrap();
+        std::fs::write(attempt.join("db.vlite"), b"other bytes").unwrap();
+        assert_eq!(image_root::tree(&root).unwrap(), expected, "a database is compared by name");
+        // A link to a witness, a link to a directory and a FIFO are refused, never followed.
+        for special in ["link.json", "link-dir", "pipe"] {
+            let path = attempt.join(special);
+            match special {
+                "link.json" => std::os::unix::fs::symlink(attempt.join("intent.json"), &path).unwrap(),
+                "link-dir" => std::os::unix::fs::symlink(&root, &path).unwrap(),
+                _ => {
+                    let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: a valid NUL-terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+                }
+            }
+            let refused = image_root::tree(&root).expect_err(special);
+            assert_eq!(refused.kind(), Kind::Protocol, "{refused}");
+            let why = format!("lineage/2/attempt/{special} under the image root is a link or a special file");
+            assert!(refused.message().contains(&why), "{special}: {refused}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert_eq!(image_root::tree(&root).unwrap(), expected);
+        // A witness of exactly 1 MiB is kept whole; one byte more fails.
+        let big = attempt.join("big.json");
+        std::fs::write(&big, vec![b' '; 1024 * 1024]).unwrap();
+        let kept = image_root::tree(&root).unwrap();
+        let whole = matches!(kept.get(Path::new("lineage/2/attempt/big.json")), Some(Entry::Witness(bytes)) if bytes.len() == 1024 * 1024);
+        assert!(whole, "a 1 MiB witness is kept whole");
+        std::fs::write(&big, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        let refused = image_root::tree(&root).expect_err("a witness over 1 MiB");
+        assert!(refused.message().contains("the witness lineage/2/attempt/big.json exceeds 1 MiB"), "{refused}");
+        std::fs::remove_file(&big).unwrap();
+        // 4096 entries are kept; one more fails instead of truncating.
+        let many = root.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for index in 0..4096 - expected.len() - 1 {
+            std::fs::write(many.join(index.to_string()), b"").unwrap();
+        }
+        assert_eq!(image_root::tree(&root).unwrap().len(), 4096);
+        std::fs::write(many.join("one-more"), b"").unwrap();
+        let refused = image_root::tree(&root).expect_err("4097 entries");
+        assert!(refused.message().contains("the image root holds over 4096 entries"), "{refused}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+s7_test! {
+    /// At finish, a live child with an outstanding barrier is killed, never terminated into a
+    /// shutdown that could pause, and finish fails with that problem and retains the evidence.
+    /// The child is a disposable start parked at its pre-bind claim on a bootstrapped authority.
+    fn finish_kills_a_child_parked_at_an_outstanding_barrier() {
+        let mut fixture = Fixture::with_options("finish-parked", no_artifacts()).unwrap();
+        let files = fixture.authority_files("parked").unwrap();
+        let boot = fixture.bootstrap("boot", &files).unwrap();
+        let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+        let capability = fixture.capability("parked").unwrap();
+        let mut writer = fixture.spawn_writer("writer", files.disposable().control(&capability)).unwrap();
+        let mut control = writer.wait_control(soon(30)).unwrap();
+        control.go().unwrap();
+        control.wait_attempt(&expected, soon(30)).unwrap();
+        let parked = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::MIN).unwrap();
+        control.continue_attempt().unwrap();
+        control.wait_arrival(&parked, soon(30)).unwrap();
+        let root = fixture.root().to_path_buf();
+        let failed = fixture.finish().expect_err("an outstanding barrier fails finish");
+        let why = "still had outstanding barriers at finish, so it was killed: after-claim-before-first-head@1 (armed)";
+        assert!(failed.message().contains(why), "{failed}");
+        let status = writer.exit_status().unwrap().expect("finish reaped the parked writer");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
+        let manifest = read_json(&root.join("manifest.json"));
+        assert!(manifest.to_string().contains(why), "{manifest}");
+        let entry = manifest["processes"].as_array().unwrap().iter().find(|process| process["label"] == "writer").unwrap();
+        assert_eq!((&entry["stopped"], &entry["signals"]), (&json!("kill"), &json!(["KILL"])), "KILL at once, never TERM first");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+s7_test! {
+    /// The control's transfer, which rows send while an attempt is parked: refused locally, with
+    /// nothing sent, before `continue`, for a view with no ETag and for one of another epoch;
+    /// then sent once, conditioned on `show`, with a CAS equal to its readback and to the next
+    /// `show` (`check_transferred`), recorded as applied, and never sent again. The attempt is
+    /// parked after its restore, before its claim; what it does once released is B03's oracle,
+    /// not this test's.
+    fn control_transfer_is_conditioned_one_shot_and_read_back() {
+        run_case("control-transfer", |fixture| {
+            let files = fixture.authority_files("transfer")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("transfer")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            let early = control.prepare_transfer(&boot.recovering).expect_err("before continue");
+            assert!(early.message().contains("needs the continued attempt") && early.message().contains("nothing was sent"), "{early}");
+            let parked = control.arm(BarrierPoint::AfterRestoreBeforeClaim, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            control.continue_attempt()?;
+            control.wait_arrival(&parked, soon(30))?;
+            let current = fixture.show("show-before", &files)?;
+            assert_eq!(current, boot.recovering, "R(E): restored, not yet claimed");
+            let no_etag = AuthorityView { etag: None, ..current.clone() };
+            let refused = control.prepare_transfer(&no_etag).expect_err("no ETag");
+            assert!(refused.message().contains("printed no ETag") && refused.message().contains("nothing was sent"), "{refused}");
+            let refused = control.prepare_transfer(&boot.seeded).expect_err("another epoch");
+            let why = format!("not this attempt's E={}", boot.epoch());
+            assert!(refused.message().contains(&why) && refused.message().contains("nothing was sent"), "{refused}");
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-after", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            assert_eq!((after.epoch, after.base.as_ref()), (boot.epoch() + 1, Some(boot.base())), "T(H1)");
+            let again = control.prepare_transfer(&after).expect_err("one shot");
+            assert!(again.message().contains("one-shot") && again.message().contains("nothing was sent"), "{again}");
+            assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["transfer"], "applied");
+            control.release(&parked, soon(30))?;
+            a.wait_exit(soon(30))?;
+            Ok(())
+        });
+    }
+}
+// Scenario rows (section 2). Each lands only once its D0-D8 dependencies
+// have landed (decision 22(g)).
+
+/// Whether `writer` printed a data listener.
+fn listening(writer: &WriterProcess) -> bool {
+    writer
+        .ring()
+        .frames
+        .iter()
+        .any(|frame| frame.stream == Stream::Stdout && frame.text.starts_with("LISTENING"))
+}
+
+s7_test! {
+    /// R02, an already-claimed start: A holds the claim at E, parked before its first head,
+    /// and B starts afterwards on the same authority and image root. B refuses
+    /// `writer_authority_claimed` (409, no HTTP) before it allocates (decision 22(f)), so it
+    /// leaves no intent, attempt or quarantine. A stays exactly C_A(E) until released, then
+    /// S_A(E,H_A), with R_A and no Q_A. R02 has no D6 assertion.
+    fn r02_an_already_claimed_start_is_refused_before_it_allocates() {
+        run_case("r02", |fixture| {
+            let files = fixture.authority_files("r02")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            // A, armed after wait-attempt and before continue, so @1 is the pre-bind claim.
+            let capability_a = fixture.capability("r02-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability_a))?;
+            let mut control_a = a.wait_control(soon(30))?;
+            control_a.go()?;
+            let site = control_a.wait_attempt(&expected, soon(30))?;
+            let parked = control_a.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            control_a.continue_attempt()?;
+            control_a.wait_arrival(&parked, soon(30))?;
+            // C_A(E): claimed before its first head, with no listener.
+            let claimed = fixture.show("show-claimed", &files)?;
+            let c_a = AuthorityView { writer_present: true, revision: claimed.revision.clone(), etag: claimed.etag.clone(), ..boot.recovering.clone() };
+            assert_eq!(claimed, c_a, "C_A(E)");
+            assert!(claimed.revision != boot.recovering.revision && claimed.etag != boot.recovering.etag, "the claim wrote the record");
+            let claim = a.wait_event(soon(10), "writer_authority_claimed", |_| true)?.fields;
+            assert_eq!((claim["epoch"].as_u64(), claim["attempt"].as_str()), (Some(epoch), Some(site.attempt.as_str())), "{claim}");
+            let prefix = claim["writer_id_prefix"].as_str().filter(|prefix| prefix.len() == 8).expect("the claim's writer prefix");
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [attempt] = attempts.as_slice() else { panic!("exactly A's attempt: {attempts:#?}") };
+            let AttemptOutcome::Claimed(receipt) = &attempt.outcome else { panic!("R_A and no Q_A: {attempt:#?}") };
+            let r_a = AttemptView {
+                installation_id: files.installation_id.clone(),
+                scope_id: files.scope_id.clone(),
+                lineage: lineage.clone(),
+                epoch,
+                nonce: site.attempt.clone(),
+                base_set_id: h1.set_id.clone(),
+                base_epoch: h1.epoch,
+                base_sequence: h1.sequence,
+                outcome: AttemptOutcome::Claimed(AttemptClaim {
+                    claim_epoch: epoch,
+                    claim_revision: claimed.revision.clone(),
+                    writer_id_prefix: prefix.to_owned(),
+                    claimed_unix_ms: receipt.claimed_unix_ms,
+                }),
+            };
+            assert_eq!(attempt, &r_a, "R_A binds A's nonce, H1 and the claim");
+            assert!(!listening(&a), "no listener before the first head");
+            let tree = image_root::tree(&files.image_root)?;
+            // B: the same authority and root, while A holds the claim.
+            let capability_b = fixture.capability("r02-b")?;
+            let mut b = fixture.spawn_writer("writer-b", files.disposable().control(&capability_b))?;
+            let mut control_b = b.wait_control(soon(30))?;
+            let refused = match control_b.go() {
+                Ok(()) => control_b.wait_attempt(&expected, soon(30)).expect_err("B announces no attempt"),
+                // B can refuse and exit before go's own reply is written.
+                Err(error) => error,
+            };
+            assert_eq!(refusals::reported(&refused), WRITER_AUTHORITY_CLAIMED.expected(), "{refused}");
+            assert_eq!(refused.pid(), Some(b.pid()));
+            let status = b.exit_status()?.expect("the refusing B was reaped");
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let line = b.refusal().expect("B's refusal line");
+            assert!(line.error.starts_with(&format!("{}: ", WRITER_AUTHORITY_CLAIMED.code)), "{line:?}");
+            let events = b.journal_events();
+            assert!(events.iter().any(|event| event.event == "go_gate" && event.detail == json!({"ok": true})));
+            assert!(!events.iter().any(|event| matches!(event.event.as_str(), "attempt_announced" | "continue_gate" | "authority_attached")), "B refused before it announced");
+            assert!(!listening(&b), "no HTTP from B");
+            assert!(b.journal_violations().is_empty(), "{:?}", b.journal_violations());
+            let logged: Vec<String> = b.events_after_exit()?.into_iter().map(|event| event.event).collect();
+            assert!(!logged.iter().any(|event| event == "writer_authority_claimed"), "B never claimed: {logged:?}");
+            // B changed nothing: the record and its ETag, the root's names and witnesses, the attempts.
+            assert_eq!(fixture.show("show-refused", &files)?, c_a, "A is still exactly C_A(E)");
+            assert_eq!(image_root::tree(&files.image_root)?, tree, "no B intent, attempt or quarantine");
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, attempts);
+            assert!(!listening(&a));
+            // Released, A binds, publishes its first head and confirms it: S_A(E,H_A).
+            control_a.release(&parked, soon(30))?;
+            let port = a.wait_listening(soon(30))?;
+            let confirmed = a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?.fields;
+            assert_eq!((confirmed["epoch"].as_u64(), confirmed["attempt_prefix"].as_str()), (Some(epoch), Some(&site.attempt[..8])), "{confirmed}");
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.header("x-vlite-epoch")), (200, Some(epoch.to_string().as_str())), "{ready:?}");
+            let served = fixture.show("show-served", &files)?;
+            let h_a = served.head.clone().expect("H_A");
+            let s_a = AuthorityView { phase: Phase::Serving, head: Some(h_a.clone()), revision: served.revision.clone(), etag: served.etag.clone(), ..c_a.clone() };
+            assert_eq!(served, s_a, "S_A(E,H_A) keeps H1 as its base");
+            assert!(h_a.epoch == epoch && h_a.set_id != h1.set_id, "{h_a:?}");
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, attempts, "R_A and no Q_A");
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -2645,6 +3263,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 50);
+        assert_eq!(EXPECTED_TESTS.len(), 57);
     }
 }
