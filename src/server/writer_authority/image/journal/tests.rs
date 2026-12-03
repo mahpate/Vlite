@@ -540,18 +540,23 @@ fn entries_and_summaries_round_trip_strictly() {
         reservation.id = String::new();
     }
     assert_no_write(&j, &dir, &bad, Unknown::Invalid("work entry invalid"));
-    let mut oversized = registered(1, 32, true);
-    if let Entry::UploadsRegistered { objects, .. } = &mut oversized {
+    // Ruling 31(c)-C2b: an escaping character is refused before the line
+    // bound, and the largest valid line (every field at its maximum, the
+    // largest sequence) fits that bound, so it is unreachable by construction.
+    let mut escaping = registered(1, 32, true);
+    if let Entry::UploadsRegistered { objects, .. } = &mut escaping {
         for o in objects {
             o.name = format!("{}{}", o.name[..32].to_owned(), "\u{1}".repeat(992));
         }
     }
-    assert_no_write(
-        &j,
-        &dir,
-        &oversized,
-        Unknown::Invalid("work entry too large"),
-    );
+    assert_no_write(&j, &dir, &escaping, Unknown::Invalid("work entry invalid"));
+    assert_eq!(validate_entry(&registered(1, 32, true)), Ok(()));
+    let largest = encode(&Line {
+        seq: u64::MAX,
+        entry: registered(1, 32, true),
+    });
+    assert_eq!(largest.len(), 39_367);
+    assert!(largest.len() as u64 <= MAX_LINE_BYTES);
     j.append(&reserved(1)).unwrap();
     force_rotation(&j);
     j.append(&settled(1, false)).unwrap();

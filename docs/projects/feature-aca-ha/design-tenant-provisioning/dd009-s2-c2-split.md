@@ -239,7 +239,7 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
 - `confirmed` names are distinct.
 - `revision` and `etag` are 1 to 256 bytes.
 - A `HeadRef`'s `set_id` is 1 to 256 bytes, and its hashes are 64 lowercase hex.
-- A line over `MAX_LINE_BYTES` is `Invalid("work entry too large")`.
+- A line over `MAX_LINE_BYTES` is `Invalid("work entry too large")`. Under ruling 31(c)-C2b below, no valid entry reaches that bound. The largest valid line is 39,367 bytes: an `uploads_registered` of 32 objects with every field at its maximum and the largest sequence. The largest `uploads_settled` line is 33,665 bytes, and every other kind is under 3 KiB. J12 pins 39,367; the check stays as a fail-closed guard.
 - **Coordinator ruling 31(c)-C2b (after the pool run):** every string the journal persists is JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`, checked on append and on read (a read-side violation is `Invalid("work journal corrupt")`). The one exception is a reclaim's `etag`, which is quoted: printable ASCII, with `"` and `\` admitted. Only a reclaim line carries it, and a reclaim closes its spool, so no summary holds it.
 - So an item costs at most 2,206 bytes of summary: a one-object debt ticket with an advanced head at every maximum. B_s items fit in `SUMMARY_MAX_BYTES`: J14 pins the worst case at 9,036,016 bytes.
 
@@ -337,7 +337,7 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
   - a second reclaim refuses.
 - J10 `nothing_is_replaced_renamed_or_deleted`: after rotations, every file ever created still exists, and its bytes extend its earlier bytes.
 - J11 `create_refuses_an_existing_directory`.
-- J12 `entries_and_summaries_round_trip_strictly`: golden lines per variant; unknown fields and kinds are refused.
+- J12 `entries_and_summaries_round_trip_strictly`: golden lines per variant; unknown fields and kinds are refused. Under ruling 31(c)-C2b, an escaping object name that once overflowed the line bound now refuses as `Invalid("work entry invalid")` and writes nothing, and the largest valid line is pinned at 39,367 bytes.
 - J13 `upload_debt_survives_settlement_and_rotation`:
   - unconfirmed objects, and every object of a head that did not advance or is unknown, stay in `debt` and in every later summary;
   - a fully confirmed advanced step closes.

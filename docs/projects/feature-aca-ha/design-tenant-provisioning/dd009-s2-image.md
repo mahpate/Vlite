@@ -943,25 +943,35 @@ Mutants: single edits in a source copy outside the checkout (`Q:\Temp`), on Wind
   - `tests/server_cli.rs` with `ha-fault-barriers` (`prepare_transfer::`);
   - `tests/server_cli.rs` with `server` alone (`authority`).
 - Each lane starts with an unmutated baseline (M0), which must pass.
-- The table holds the results so far. The lanes are still running; the next commit of this record completes it.
+- All three lanes are complete. The first run of the `ha-fault-barriers` CLI lane never compiled (`LNK1285`, a corrupt PDB on Windows), so it was rerun from a fresh build directory. The rerun's baseline passes, and the table holds its results.
 
 | ID | Single edit | Result |
 |---|---|---|
-| M0 | none (lib lane baseline) | passes |
+| M0 | none (each lane's baseline) | passes in all three lanes |
 | M1a | the ETag comparison dropped | killed by `authority_prepare_transfer_refuses_a_stale_expectation_before_any_write` (the ETag-only case writes) |
 | M1b | the epoch comparison dropped | killed by the same test (`authority_cas: Invalid` instead of `authority_mismatch`) |
 | M1c | the revision comparison dropped | killed by the same test |
 | M1d | the whole comparison dropped (a mismatch still reaches the CAS) | killed by `authority_prepare_transfer_is_one_cas_from_one_show` and `the_shared_transfer_cas_…` |
 | M1e | the caller's `admits` ignored | killed by `the_shared_transfer_cas_refuses_what_its_caller_does_not_admit_and_reports_each_step` |
-| M2a | a failed or unknown CAS retried once | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` and `…_a_lost_cas_and_a_changed_readback_once` |
+| M2a | a failed or unknown CAS retried once | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` and `…_a_lost_cas_and_a_changed_readback_once`; through the binary, by `prepare_transfer::authority_prepare_transfer_exits_4_on_an_unknown_outcome_and_never_retries` (a second PUT) |
 | M2b | a failed readback retried once | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` (the second read succeeds and the command answers) |
+| M3 | the readback equality skipped | killed by `authority_prepare_transfer_reports_a_lost_cas_and_a_changed_readback_once` and `control_tests::prepare_transfer_reports_cas_loss_and_changed_readback_without_retry` |
+| M4a | a release build accepts the verb | killed by `a_release_build_refuses_authority_prepare_transfer_as_an_unknown_verb` |
+| M4c | a release build's usage names the verb | killed by the same test and `authority_usage_lists_exactly_the_flags_each_verb_accepts` |
+| M4d | a release build's refusal names the verb | killed by `a_release_build_refuses_authority_prepare_transfer_as_an_unknown_verb` |
+| M5 | an unknown outcome exits 1 like a refusal | killed by `prepare_transfer::authority_prepare_transfer_exits_4_on_an_unknown_outcome_and_never_retries` |
+| M6 | the result pretty-printed over many lines | killed by `prepare_transfer::authority_prepare_transfer_prints_one_line_of_one_cas_and_a_rerun_is_stale` |
+| M7 | `show` and `init` no longer print the observed ETag | killed by six tests, among them `authority_init_writes_the_requested_profile_and_show_names_it` and `a_seed_published_and_transferred_by_the_commands_is_restored_and_claimed` |
 | M8 | the control's site checks dropped (its `admits` always true) | survives the branch's tests, as expected (no control test). Killed in a scratch copy by the offered control test (Linux: `3 passed; 1 failed`, `prepare_transfer_refuses_a_site_mismatch_before_any_write`); the same copy passes 4 of 4 without the mutant. |
+| M9a | an unknown CAS outcome reported as an ordinary CAS refusal | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` |
+| M9b | a lost readback after an applied CAS reported as a refusal, not unresolved | killed by the same test |
+| M10a | epoch 0 accepted | killed by `authority_prepare_transfer_refuses_its_arguments_before_the_store` |
+| M10b | a signed or non-decimal epoch that parses accepted | killed by the same test |
+| M10c | any nonempty revision accepted | killed by the same test |
+| M10d | an ETag with a control character accepted | killed by the same test |
+| M10e | an ETag longer than 256 characters accepted | killed by the same test |
 
-Pending in the lanes: M3 (the readback equality skipped), M7 (no ETag in `show`), M9a and M9b (an unknown outcome reported as an ordinary refusal), M10a-e (the epoch, revision and ETag argument checks), and, through the binary:
-- M5 (exit 1 instead of 4);
-- M6 (pretty-printed output);
-- a CAS retry seen as a second PUT;
-- M4a, c and d (the verb, its usage or its refusal text in a release build).
+Totals: 22 single edits in 23 runs (M2a ran in the lib lane and through the binary). Every edit but M8 is killed. M8 survives until its owner applies the offered control test.
 
 ## Validation (S7 bootstrap, `32ba1249` plus the adapter)
 
