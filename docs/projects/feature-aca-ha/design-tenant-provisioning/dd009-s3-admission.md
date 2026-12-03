@@ -1729,12 +1729,104 @@ impl Runtime {
 
 - **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)". It is STATIC: no row code exists yet, because every row needs the E=1 to E=2 bootstrap (S2's `authority prepare-transfer` adapter, then S7a's helper). It gives each row's steps, exact oracles and watched effects, 37 mutants with the step each must fail, 14 requests to S7a, and three points for a ruling.
 - **B04 needs a re-freeze.** The scenario table expects B04's A to bind after the transfer and fail its first archive. A disposable start installs its archive policy, which checks ownership, inside `configure_then_bind`, before the listener binds. So a transfer during the pre-bind park refuses the start: 503 `writer_authority_unavailable`, with no listener. The design pins that, and adds a post-bind test at `@2`, where the table's outcome does occur.
+- **S7a's answers (2026-12-02).** S7a accepted all 14 requests:
+  - Three are amended: request 1 becomes `Fixture::bootstrap`; 9 gives a scratch database copy only after its writer has exited; and in 11 the policy has no installation field.
+  - Request 7 comes last, and A01 runs a fallback until then.
+  - H1 is empty (seed-publish's `{"mode":"empty"}`). So the rows read an ID nothing writes (404 `not_found` once admitted) instead of seed vectors, and need no seeding writer.
 - **Base:** S7a `0865fd44`, merged as `5a4bf2a2`, cleanly. Windows validation of the merge:
   - `cargo fmt --check` passes, and so does clippy 1.100 with `-D warnings`. Both `cargo check` builds finish with no warning.
   - Full lib: 3365 passed, 0 failed, 10 ignored with `server`; 3403 passed, 0 failed, 10 ignored with `server ha-fault-barriers`. B2 17 of 17, and (f)'s golden passes.
   - `graph_surface_parity`: 7 passed, 0 failed. `api_reference.py`: 952 items. `admin_route_coverage.py`: 69 method/actions across 58 paths. `graph_build_boundary.py`, `ci_workflows.py` and `node tests/admin_tools.test.cjs` pass.
   - The section added to `dd009-s7-harness.md` keeps its row IDs: `s8-scenarios.test.ps1` passes its 565 checks on pwsh and on Windows PowerShell 5.1.
   - Not run here: S7a's target, which is Unix-only. The merged `tests/` tree is exactly S7a's: S3 has changed no file under `tests/` since HA `700a5a96`, the merge base.
+
+## Decision 31(c): the live attempt reclaims its own superseded spools (design for review)
+
+**Status (2026-12-02): proposed; no code.** Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it, and it lands after C2 and B2's production wiring. This section proposes how, so that S2 can accept or amend the one port method it needs (item 2) before C2 is final. Until 31(c) lands, zero deletes hold.
+
+1. **What may be reclaimed.** Each condition is the coordinator's; the mutant that removes it is in item 7.
+   - Only by the live attempt's own runtime, and only from its in-memory spool record (item 3). Nothing scans a directory. A new attempt starts with an empty record and a fresh `backup-state` (`Runtime::open_attempt` refuses retained state), so it never reaches a dead attempt's spools. Dead attempts stay whole for S6.
+   - Only a spool whose `settle_spool(Materialized)` returned `Ok`, at exactly `{staging}/{name}` under this runtime's own `backup-state`. A `Materialized` settle that the port refused leaves the reservation charged (port item 4), so that spool is kept.
+   - Only a spool whose set was published and confirmed, in `Runtime::publish`'s HA branch: its head CAS returned, `resolve_ha_baseline` read back the head naming the set, and `confirm_snapshot` returned `Ok`. That needs the receipt to match the head exactly (`Admission::accept_snapshot`) and a fresh ownership read.
+   - Only once a later set of the same attempt is also published and confirmed. The latest confirmed spool is always kept.
+   - Never an `Unsettled` spool, a failed or unknown publication's spool (`Pending`, an unresolved CAS, a receipt that was not applied), an unwound cycle's spool, or a spool whose reclamation was ever refused. Never an image root, an archive object, a ledger or journal entry, or anything outside the record.
+   - Checkpoints spool nothing and supersede nothing: a confirmed checkpoint reclaims no spool.
+   - A runtime without a port (the interim, legacy, readers, tests) reclaims nothing: it has no journal to write first.
+2. **The port method (C2 implements; S2 to accept or amend).**
+
+   ```rust
+   pub(in crate::server) struct Reclamation {
+       pub spool: String,    // the spool's work id, `snapshot-{32 hex}.vlite`
+       pub path: PathBuf,    // `{backup-state}/staging/{spool}`
+       pub bytes: u64,       // its `Materialized` length
+       pub set_id: String,   // the set it materialized
+       pub head: HeadRef,    // that set's confirmed head, from its own receipt
+       pub superseded_by: Superseding,
+   }
+   /// The superseding set and its receipt (`admission::SnapshotReceipt`).
+   pub(in crate::server) struct Superseding {
+       pub set_id: String,
+       pub head: HeadRef,    // `observed.record.head`
+       pub revision: String, // `observed.record.revision`
+       pub etag: String,     // `observed.etag`
+   }
+   trait AttemptWork {
+       // ... the existing methods ...
+       /// Durably journals the intent to reclaim one superseded spool,
+       /// before its unlink. Every refusal means the spool is retained.
+       fn reclaim_spool(&self, reclamation: &Reclamation) -> Evidence<()>;
+   }
+   ```
+
+   - The entry belongs in C2's work journal, beside the spool's registration from `reserve_spool`, so the journal explains every registered spool that is missing. If S2 prefers no new method, S3 can write the entry itself instead: a create-new, synced `{backup-state}/reclaimed/{spool}.json`, with its directory synced, before the unlink. C2's journal would then hold a registered spool whose absence only S3's file explains, which is why the method is proposed.
+   - Proposed retention: a reclamation entry stays for the attempt's life, like an unconfirmed object. Compaction may fold it into its spool's registration as one "reclaimed" entry, never drop it.
+   - No refund and no ledger change. The spool's reservation was released in full at `Materialized` (ruling 1), and U, measured by walking the volume, falls when the file goes.
+3. **The record.** The runtime keeps, in memory, one entry per spool it created: its `Spool`, its settle outcome, its set, that set's confirmed head and receipt, and the file's identity and length.
+   - The identity is read from the open handle in `ops::copy_retained`, after its sync: device and inode on Unix; volume serial and file index on Windows, through `GetFileInformationByHandle`. That is how `tenant_provisioning/seed.rs`'s `facts` reads them. S3 keeps its own copy in a new file, because `seed.rs` is the integrator's. Where no identity can be read, the spool is kept.
+   - An entry becomes confirmed only once `confirm_snapshot` returns `Ok` in the same cycle. A spool refused once stays kept for the attempt's life.
+4. **When and in what order.** Once `confirm_snapshot` returns `Ok` for set n, the cycle thread reclaims each earlier confirmed entry, oldest first. This happens in `Runtime::publish`'s HA branch, after `confirmed` is `Ok` and before the run answers. At that point the thread still holds the run slot, but neither the database lock nor the state lock.
+   1. Build its `Reclamation`, superseded by set n.
+   2. `reclaim_spool`. Any error keeps this spool and stops this cycle's reclamations.
+   3. Check the file without following links: a regular file at the entry's path, with the recorded identity and exactly `bytes`. Any difference keeps it.
+   4. Re-check the fence: `WriterFence::archive_authorized`, immediately before the unlink. A refusal keeps the spool and stops.
+   5. `remove_file`, then sync the staging directory. An error keeps the entry, marked kept.
+   6. Drop the entry, and log `writer_spool_reclaimed` (spool, set, bytes, superseding set).
+
+   Any refusal logs `writer_spool_retained` with its reason (`journal`, `identity`, `fence` or `unlink`). A reclamation never changes the cycle's outcome or its HTTP answer, as a failed settle never does (port item 4).
+5. **Residuals.**
+   - The fence check and the unlink are not atomic. A transfer between them lets a just-fenced attempt unlink one spool that a later confirmed set of its own had already superseded. It is the same class as the final-check residual (B02), and the journal entry precedes the unlink.
+   - A crash after the journal entry leaves the file present or absent. The entry explains either, and the next attempt never touches it.
+6. **Steady state.**
+   - After any run of confirmed snapshots, the attempt's spools in `staging` are exactly the latest confirmed one, plus every failed, unknown, unsettled or kept spool. So U ≤ U₀ + L + those spools, as decision 31 states.
+   - During a cycle, before its confirmation, the new spool and the latest confirmed one coexist. That is 2L, which 31(b)'s (S+1)·L covers for S ≥ 1. Decision 31(b)'s sizing still budgets the worst case.
+7. **Tests, failing first, and one mutant per condition.**
+   - Tests:
+     - three confirmed snapshots: after the second, the first spool is gone; after the third, the second is gone; the third stays. The fake port journals exactly the first two, each before its unlink;
+     - a failed publication, an unknown outcome, an unsettled copy, a `Materialized` settle that the port refused, and an unwound cycle each keep their spool through later confirmed sets;
+     - a later publication whose confirmation fails supersedes nothing;
+     - a journal refusal, an identity mismatch, a fence refusal and an unlink error each keep the spool, are never retried, and leave the cycle's outcome unchanged;
+     - a planted file in `staging` that the runtime did not create, and a checkpoint, reclaim nothing;
+     - a port-less runtime, and (f)'s legacy golden, are unchanged;
+     - the steady-state bound.
+   - The IO spies change from zero deletes to exactly the journaled reclamations: an unlink is allowed only at a path the fake port journaled, after that entry. The `state.json` replacement rule is unchanged.
+   - Mutants, each killed by a named test:
+     - no fence re-check;
+     - the fence checked before the journal entry rather than immediately before the unlink;
+     - reclaiming from a directory scan rather than the record;
+     - an `Unsettled` spool reclaimed;
+     - a spool whose `Materialized` settle was refused reclaimed;
+     - a failed publication's spool reclaimed;
+     - an unconfirmed set's spool reclaimed;
+     - a spool superseded by an unconfirmed set reclaimed;
+     - the latest confirmed spool reclaimed;
+     - the unlink before the journal entry;
+     - an unlink after a journal refusal;
+     - an unlink after an identity mismatch;
+     - a refused reclamation retried at the next cycle;
+     - a checkpoint confirmation that reclaims;
+     - a port-less runtime that reclaims;
+     - a failed reclamation that fails the cycle.
+8. **Docs.** `docs/HA-ACA.md` gains the two events with the implementation. There is no new error code.
 
 
 ## Change requests
