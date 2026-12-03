@@ -289,6 +289,35 @@ vlite-server authority seed-publish --target-file C:\private\authority-target.js
   seed head the base a disposable writer restores. Never clear or replace the
   writer directly.
 
+## Measure a disposable writer's image volume (DD-009, read-only)
+
+Run `vlite-server writer-image-probe --writer-image-root <dir>` as a run-owned
+job with the writer's binary, image and volume specification. It reads no
+environment variables, authority record or capacity file. The required flag
+is accepted exactly once; there are no other flags or environment fallbacks.
+The directory is never created: an existing root must be a real directory,
+not a symlink; otherwise exactly its immediate parent must already be a real,
+non-symlink directory. The probe creates, writes, locks and renames nothing.
+
+Success prints one compact JSON line with schema
+`vlite.writer-image-measurement/1`, `platform` (OS, architecture, filesystem,
+and lowercase SHA-256 of the running executable), and `volume` (`measured`,
+`total_bytes`, `available_bytes`, `total_inodes`, `available_inodes`).
+`measured` is `root` or `parent`. Linux uses the measured directory's
+`fstatvfs`: byte counts use `f_frsize`, and availability uses unprivileged
+`f_bavail` and `f_favail`, not privileged free space. Zero block size, zero
+total inodes, overflow or any unobservable value is refused, never replaced
+with zero. Other platforms refuse with `writer_image_measurement_unavailable`
+(`Linux statvfs required`).
+
+The S8 generator copies `platform` into its capacity document and must refuse
+a binary, OS or architecture mismatch with phase 1. This measurement is not a
+capacity budget, writer admission, or qualification result. Errors print
+`{"error":"<code>: <message>"}` on stderr and exit 1: `invalid_arguments`
+(400 if mapped), `writer_image_root_unverified` (409), or
+`writer_image_measurement_unavailable` (503). Success exits 0.
+A database named `writer-image-probe` needs a `./` path prefix.
+
 ## Planned or unplanned writer failover
 
 **When:** preparing a manual handoff after maintenance or writer loss in an
