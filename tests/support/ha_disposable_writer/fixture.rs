@@ -90,6 +90,30 @@ impl AuthorityFiles {
         WriterSpec::disposable(&self.image_root, &self.target, &self.key, &self.policy)
     }
 
+    /// These files for another writer of the same authority, on its own
+    /// image root `<root>/writer-images` beside A's `a/` (section 1:
+    /// ordinary A/B cases share no image state). `root` is one to eight of
+    /// `[a-z0-9]`, and is created new, owner-only, so an existing root,
+    /// A's `a/` included, is refused.
+    pub fn writer_root(&self, root: &str) -> HarnessResult<AuthorityFiles> {
+        let valid = (1..=8).contains(&root.len())
+            && root
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("writer root {root:?} is not 1-8 of [a-z0-9]"),
+            ));
+        }
+        let dir = self.dir.join(root);
+        private_dir(&dir)?;
+        Ok(AuthorityFiles {
+            image_root: dir.join("writer-images"),
+            ..self.clone()
+        })
+    }
+
     /// `--target-file <target> --shared-key-file <key>`: the store options
     /// of an operator command.
     pub fn store_args(&self) -> Vec<OsString> {
