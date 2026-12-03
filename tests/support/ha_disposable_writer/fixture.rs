@@ -64,9 +64,11 @@ pub enum WriterProfile {
 
 /// One writer authority's files: its target and archive policy, under
 /// `authority-<label>/`, the fixture's emulator key file, and the image root
-/// inside a private `a/` (the writer creates the root itself). `lineage` is
-/// `authority init`'s input only: a seed publication's lineage is one of its
-/// outputs (`bootstrap::Bootstrap::lineage`).
+/// inside a private `a/` (the writer creates the root itself). The
+/// installation is 16 lowercase hex digits, the only form a writer's archive
+/// runtime accepts (`seed_installation`). `lineage` is `authority init`'s
+/// input only: a seed publication's lineage is one of its outputs
+/// (`bootstrap::Bootstrap::lineage`).
 #[derive(Clone, Debug)]
 pub struct AuthorityFiles {
     pub dir: PathBuf,
@@ -739,8 +741,8 @@ impl Fixture {
 
     /// Writes one authority's target and archive policy for this fixture's
     /// container pair, under `authority-<label>/`, and creates its private
-    /// `a/`. Its prefix, scope and installation derive from the label and
-    /// this fixture; its lineage is fresh. The policy is the default
+    /// `a/`. Its prefix and scope derive from the label and this fixture;
+    /// its installation and lineage are fresh. The policy is the default
     /// [`PolicyOptions`].
     pub fn authority_files(&mut self, label: &str) -> HarnessResult<AuthorityFiles> {
         self.authority_files_with(label, &PolicyOptions::default())
@@ -779,7 +781,7 @@ impl Fixture {
             policy: dir.join("policy.json"),
             key: self.key_file.clone(),
             image_root: dir.join("a").join("writer-images"),
-            installation_id: format!("s7-{}", self.id),
+            installation_id: hex(&fresh_bytes::<8>(Kind::Fixture)?),
             scope_id: format!("s7-{label}-{}", self.id),
             lineage: hex(&fresh_bytes::<8>(Kind::Fixture)?),
             dir,

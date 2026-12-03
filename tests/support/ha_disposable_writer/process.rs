@@ -341,6 +341,16 @@ impl Termination {
     }
 }
 
+fn signal_name(signal: libc::c_int) -> &'static str {
+    match signal {
+        libc::SIGTERM => "TERM",
+        libc::SIGKILL => "KILL",
+        libc::SIGSTOP => "STOP",
+        libc::SIGCONT => "CONT",
+        _ => "other",
+    }
+}
+
 pub fn exit_text(status: &ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("exit code {code}"),
@@ -482,6 +492,8 @@ pub struct ChildCell {
     changed: Condvar,
     /// How the first stop that settled ended, whoever asked for it.
     stopped: Mutex<Option<Termination>>,
+    /// Every signal delivered to the child, in order.
+    signals: Mutex<Vec<libc::c_int>>,
     /// An exit watcher reaps the child. Without one, every wait reaps inline.
     watched: AtomicBool,
     /// Self-test only: the next KILL is not delivered.
@@ -516,6 +528,7 @@ impl ChildCell {
             state: Mutex::new(ChildState::Running(child)),
             changed: Condvar::new(),
             stopped: Mutex::new(None),
+            signals: Mutex::default(),
             watched: AtomicBool::new(false),
             lose_kill: AtomicBool::new(lose_kill),
         }
@@ -575,6 +588,10 @@ impl ChildCell {
         // SAFETY: every reap takes the state lock, which the caller holds, so
         // the child is unreaped and its PID cannot have been reused.
         if unsafe { libc::kill(self.pid as libc::pid_t, signal) } == 0 {
+            self.signals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(signal);
             Ok(true)
         } else {
             Err(HarnessError::io(
@@ -743,6 +760,17 @@ impl ChildCell {
     /// How the first settled stop ended; `None` until one settled.
     pub fn stopped(&self) -> Option<Termination> {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every signal delivered to the child, in order, by name: whether a
+    /// stop was a KILL at once or a TERM first.
+    pub fn signals(&self) -> Vec<&'static str> {
+        self.signals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|&signal| signal_name(signal))
+            .collect()
     }
 
     fn settled(&self, deadline: Instant) -> HarnessResult<Termination> {
@@ -1324,6 +1352,7 @@ impl WriterHandle {
         });
         json!({
             "stopped": self.cell.stopped().map(|termination| termination.how()),
+            "signals": self.cell.signals(),
             "exit": exit,
             "refusal": self.capture.refusal().map(|refusal| refusal.to_json()),
             "violations": self.capture.violations(),

@@ -10,7 +10,8 @@
 //! The rows start from an authentic bootstrap (`bootstrap`): a seed
 //! publication at E=1, taken to R(E) by the binary's own
 //! `authority prepare-transfer`. Scenario rows (section 2) land here only
-//! once their D0-D8 dependencies have landed, R02 first. None is here yet.
+//! once their D0-D8 dependencies have landed: R02 first. The others (B01-B11,
+//! C01, R01, R03, N01, F01-F02, A01-A02) are not here yet.
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -47,7 +48,9 @@ use ha_disposable_writer::image_root;
 use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
 };
-use ha_disposable_writer::refusals::{self, ROW_REFUSALS, WRITER_IMAGE_BASE_MISSING};
+use ha_disposable_writer::refusals::{
+    self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_IMAGE_BASE_MISSING,
+};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
@@ -62,11 +65,11 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
-use vlite::server::WriterAuthority;
+use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 54] = [
+const EXPECTED_TESTS: [&str; 57] = [
     "announced_attempt_parses_into_an_exact_site",
     "barrier_arming_checks_scope_and_order_before_sending",
     "bootstrap_checks_refuse_any_single_field_mismatch",
@@ -82,6 +85,7 @@ const EXPECTED_TESTS: [&str; 54] = [
     "control_ready_is_recognized_anywhere_in_stdout_once_per_child",
     "control_session_spawns_with_only_the_capability_path_and_control_ready_first",
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
+    "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
     "drop_during_panic_neither_panics_nor_blocks",
     "endpoint_gate_accepts_the_configured_loopback_emulator",
@@ -92,6 +96,7 @@ const EXPECTED_TESTS: [&str; 54] = [
     "endpoint_gate_refuses_an_absent_endpoint",
     "failure_retains_the_tree_outside_the_checkout_with_a_container_manifest",
     "final_secret_scan_covers_every_retained_file_with_or_without_an_artifact",
+    "finish_kills_a_child_parked_at_an_outstanding_barrier",
     "forced_second_create_failure_cleans_up_the_first",
     "frame_reader_is_bounded_and_ring_reports_truncation",
     "go_gate_holds_startup_until_go_and_go_is_one_shot",
@@ -102,6 +107,7 @@ const EXPECTED_TESTS: [&str; 54] = [
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
     "packaging_removes_capability_and_key_files",
+    "r02_an_already_claimed_start_is_refused_before_it_allocates",
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
@@ -2452,6 +2458,8 @@ s7_test! {
         assert_eq!((&exited_entry["refusal"]["code"], &exited_entry["refusal"]["status"]), (&Value::Null, &Value::Null));
         assert!(exited_entry["refusal"]["error"].as_str().unwrap().starts_with("invalid_arguments: "), "{exited_entry}");
         assert_eq!(exited_entry["control"], Value::Null);
+        let signals = ["killed", "termed", "exited"].map(|label| entry(label)["signals"].clone());
+        assert_eq!(signals, [json!(["KILL"]), json!(["TERM"]), json!([])], "the signals each child was sent");
         std::fs::remove_dir_all(&retained.root).unwrap();
     }
 }
@@ -3065,6 +3073,187 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// At finish, a live child with an outstanding barrier is killed, never terminated into a
+    /// shutdown that could pause, and finish fails with that problem and retains the evidence.
+    /// The child is a disposable start parked at its pre-bind claim on a bootstrapped authority.
+    fn finish_kills_a_child_parked_at_an_outstanding_barrier() {
+        let mut fixture = Fixture::with_options("finish-parked", no_artifacts()).unwrap();
+        let files = fixture.authority_files("parked").unwrap();
+        let boot = fixture.bootstrap("boot", &files).unwrap();
+        let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+        let capability = fixture.capability("parked").unwrap();
+        let mut writer = fixture.spawn_writer("writer", files.disposable().control(&capability)).unwrap();
+        let mut control = writer.wait_control(soon(30)).unwrap();
+        control.go().unwrap();
+        control.wait_attempt(&expected, soon(30)).unwrap();
+        let parked = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::MIN).unwrap();
+        control.continue_attempt().unwrap();
+        control.wait_arrival(&parked, soon(30)).unwrap();
+        let root = fixture.root().to_path_buf();
+        let failed = fixture.finish().expect_err("an outstanding barrier fails finish");
+        let why = "still had outstanding barriers at finish, so it was killed: after-claim-before-first-head@1 (armed)";
+        assert!(failed.message().contains(why), "{failed}");
+        let status = writer.exit_status().unwrap().expect("finish reaped the parked writer");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "killed, never terminated: {status:?}");
+        let manifest = read_json(&root.join("manifest.json"));
+        assert!(manifest.to_string().contains(why), "{manifest}");
+        let entry = manifest["processes"].as_array().unwrap().iter().find(|process| process["label"] == "writer").unwrap();
+        assert_eq!((&entry["stopped"], &entry["signals"]), (&json!("kill"), &json!(["KILL"])), "KILL at once, never TERM first");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+s7_test! {
+    /// The control's transfer, which rows send while an attempt is parked: refused locally, with
+    /// nothing sent, before `continue`, for a view with no ETag and for one of another epoch;
+    /// then sent once, conditioned on `show`, with a CAS equal to its readback and to the next
+    /// `show` (`check_transferred`), recorded as applied, and never sent again. The attempt is
+    /// parked after its restore, before its claim; what it does once released is B03's oracle,
+    /// not this test's.
+    fn control_transfer_is_conditioned_one_shot_and_read_back() {
+        run_case("control-transfer", |fixture| {
+            let files = fixture.authority_files("transfer")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("transfer")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            let early = control.prepare_transfer(&boot.recovering).expect_err("before continue");
+            assert!(early.message().contains("needs the continued attempt") && early.message().contains("nothing was sent"), "{early}");
+            let parked = control.arm(BarrierPoint::AfterRestoreBeforeClaim, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            control.continue_attempt()?;
+            control.wait_arrival(&parked, soon(30))?;
+            let current = fixture.show("show-before", &files)?;
+            assert_eq!(current, boot.recovering, "R(E): restored, not yet claimed");
+            let no_etag = AuthorityView { etag: None, ..current.clone() };
+            let refused = control.prepare_transfer(&no_etag).expect_err("no ETag");
+            assert!(refused.message().contains("printed no ETag") && refused.message().contains("nothing was sent"), "{refused}");
+            let refused = control.prepare_transfer(&boot.seeded).expect_err("another epoch");
+            let why = format!("not this attempt's E={}", boot.epoch());
+            assert!(refused.message().contains(&why) && refused.message().contains("nothing was sent"), "{refused}");
+            let transfer = control.prepare_transfer(&current)?;
+            let after = fixture.show("show-after", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &after), Ok(()));
+            assert_eq!((after.epoch, after.base.as_ref()), (boot.epoch() + 1, Some(boot.base())), "T(H1)");
+            let again = control.prepare_transfer(&after).expect_err("one shot");
+            assert!(again.message().contains("one-shot") && again.message().contains("nothing was sent"), "{again}");
+            assert_eq!(a.handle().ledger().expect("A's control ledger").summary()["transfer"], "applied");
+            control.release(&parked, soon(30))?;
+            a.wait_exit(soon(30))?;
+            Ok(())
+        });
+    }
+}
+// Scenario rows (section 2). Each lands only once its D0-D8 dependencies
+// have landed (decision 22(g)).
+
+/// Whether `writer` printed a data listener.
+fn listening(writer: &WriterProcess) -> bool {
+    writer
+        .ring()
+        .frames
+        .iter()
+        .any(|frame| frame.stream == Stream::Stdout && frame.text.starts_with("LISTENING"))
+}
+
+s7_test! {
+    /// R02, an already-claimed start: A holds the claim at E, parked before its first head,
+    /// and B starts afterwards on the same authority and image root. B refuses
+    /// `writer_authority_claimed` (409, no HTTP) before it allocates (decision 22(f)), so it
+    /// leaves no intent, attempt or quarantine. A stays exactly C_A(E) until released, then
+    /// S_A(E,H_A), with R_A and no Q_A. R02 has no D6 assertion.
+    fn r02_an_already_claimed_start_is_refused_before_it_allocates() {
+        run_case("r02", |fixture| {
+            let files = fixture.authority_files("r02")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            // A, armed after wait-attempt and before continue, so @1 is the pre-bind claim.
+            let capability_a = fixture.capability("r02-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability_a))?;
+            let mut control_a = a.wait_control(soon(30))?;
+            control_a.go()?;
+            let site = control_a.wait_attempt(&expected, soon(30))?;
+            let parked = control_a.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            control_a.continue_attempt()?;
+            control_a.wait_arrival(&parked, soon(30))?;
+            // C_A(E): claimed before its first head, with no listener.
+            let claimed = fixture.show("show-claimed", &files)?;
+            let c_a = AuthorityView { writer_present: true, revision: claimed.revision.clone(), etag: claimed.etag.clone(), ..boot.recovering.clone() };
+            assert_eq!(claimed, c_a, "C_A(E)");
+            assert!(claimed.revision != boot.recovering.revision && claimed.etag != boot.recovering.etag, "the claim wrote the record");
+            let claim = a.wait_event(soon(10), "writer_authority_claimed", |_| true)?.fields;
+            assert_eq!((claim["epoch"].as_u64(), claim["attempt"].as_str()), (Some(epoch), Some(site.attempt.as_str())), "{claim}");
+            let prefix = claim["writer_id_prefix"].as_str().filter(|prefix| prefix.len() == 8).expect("the claim's writer prefix");
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [attempt] = attempts.as_slice() else { panic!("exactly A's attempt: {attempts:#?}") };
+            let AttemptOutcome::Claimed(receipt) = &attempt.outcome else { panic!("R_A and no Q_A: {attempt:#?}") };
+            let r_a = AttemptView {
+                installation_id: files.installation_id.clone(),
+                scope_id: files.scope_id.clone(),
+                lineage: lineage.clone(),
+                epoch,
+                nonce: site.attempt.clone(),
+                base_set_id: h1.set_id.clone(),
+                base_epoch: h1.epoch,
+                base_sequence: h1.sequence,
+                outcome: AttemptOutcome::Claimed(AttemptClaim {
+                    claim_epoch: epoch,
+                    claim_revision: claimed.revision.clone(),
+                    writer_id_prefix: prefix.to_owned(),
+                    claimed_unix_ms: receipt.claimed_unix_ms,
+                }),
+            };
+            assert_eq!(attempt, &r_a, "R_A binds A's nonce, H1 and the claim");
+            assert!(!listening(&a), "no listener before the first head");
+            let tree = image_root::tree(&files.image_root)?;
+            // B: the same authority and root, while A holds the claim.
+            let capability_b = fixture.capability("r02-b")?;
+            let mut b = fixture.spawn_writer("writer-b", files.disposable().control(&capability_b))?;
+            let mut control_b = b.wait_control(soon(30))?;
+            let refused = match control_b.go() {
+                Ok(()) => control_b.wait_attempt(&expected, soon(30)).expect_err("B announces no attempt"),
+                // B can refuse and exit before go's own reply is written.
+                Err(error) => error,
+            };
+            assert_eq!(refusals::reported(&refused), WRITER_AUTHORITY_CLAIMED.expected(), "{refused}");
+            assert_eq!(refused.pid(), Some(b.pid()));
+            let status = b.exit_status()?.expect("the refusing B was reaped");
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let line = b.refusal().expect("B's refusal line");
+            assert!(line.error.starts_with(&format!("{}: ", WRITER_AUTHORITY_CLAIMED.code)), "{line:?}");
+            let events = b.journal_events();
+            assert!(events.iter().any(|event| event.event == "go_gate" && event.detail == json!({"ok": true})));
+            assert!(!events.iter().any(|event| matches!(event.event.as_str(), "attempt_announced" | "continue_gate" | "authority_attached")), "B refused before it announced");
+            assert!(!listening(&b), "no HTTP from B");
+            assert!(b.journal_violations().is_empty(), "{:?}", b.journal_violations());
+            let logged: Vec<String> = b.events_after_exit()?.into_iter().map(|event| event.event).collect();
+            assert!(!logged.iter().any(|event| event == "writer_authority_claimed"), "B never claimed: {logged:?}");
+            // B changed nothing: the record and its ETag, the root's names and witnesses, the attempts.
+            assert_eq!(fixture.show("show-refused", &files)?, c_a, "A is still exactly C_A(E)");
+            assert_eq!(image_root::tree(&files.image_root)?, tree, "no B intent, attempt or quarantine");
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, attempts);
+            assert!(!listening(&a));
+            // Released, A binds, publishes its first head and confirms it: S_A(E,H_A).
+            control_a.release(&parked, soon(30))?;
+            let port = a.wait_listening(soon(30))?;
+            let confirmed = a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?.fields;
+            assert_eq!((confirmed["epoch"].as_u64(), confirmed["attempt_prefix"].as_str()), (Some(epoch), Some(&site.attempt[..8])), "{confirmed}");
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.header("x-vlite-epoch")), (200, Some(epoch.to_string().as_str())), "{ready:?}");
+            let served = fixture.show("show-served", &files)?;
+            let h_a = served.head.clone().expect("H_A");
+            let s_a = AuthorityView { phase: Phase::Serving, head: Some(h_a.clone()), revision: served.revision.clone(), etag: served.etag.clone(), ..c_a.clone() };
+            assert_eq!(served, s_a, "S_A(E,H_A) keeps H1 as its base");
+            assert!(h_a.epoch == epoch && h_a.set_id != h1.set_id, "{h_a:?}");
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, attempts, "R_A and no Q_A");
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -3074,6 +3263,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 54);
+        assert_eq!(EXPECTED_TESTS.len(), 57);
     }
 }

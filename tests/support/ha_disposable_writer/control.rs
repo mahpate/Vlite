@@ -669,15 +669,24 @@ impl Control {
 
     /// Moves the authority to the next epoch through this child's control
     /// (S2d's `prepare-transfer`), conditioned on the epoch, revision and
-    /// ETag of `current`, the `show` taken just before. One shot, as the
-    /// server's is: sent at most once and never retried, after a refusal, a
-    /// lost reply or `transfer_unresolved` (the CAS may still apply). The
-    /// reply's CAS and readback are parsed strictly and must be equal;
+    /// ETag of `current`, the `show` taken just before. The server attaches
+    /// the attempt's authority only once `continue` has released its
+    /// announcement, so a transfer needs the continued attempt and waits for
+    /// the journal's `authority_attached`: a row transfers while its attempt
+    /// is parked at a barrier. One shot, as the server's is: sent at most
+    /// once and never retried, after a refusal, a lost reply or
+    /// `transfer_unresolved` (the CAS may still apply). The reply's CAS and
+    /// readback are parsed strictly and must be equal;
     /// `bootstrap::check_transferred` checks them against `current`.
     pub fn prepare_transfer(&mut self, current: &AuthorityView) -> HarnessResult<Transfer> {
         let Some(site) = self.site.clone() else {
             return Err(self.local("a transfer needs the announced attempt; wait for it first"));
         };
+        if !self.continued {
+            return Err(self.local(
+                "a transfer needs the continued attempt: the server attaches its authority only after continue",
+            ));
+        }
         if self.transfer_sent {
             return Err(
                 self.local("a transfer is one-shot: it was already sent and is never retried")
@@ -691,6 +700,14 @@ impl Control {
                 "the show is of E={} for {}, not this attempt's E={} for {}",
                 current.epoch, current.scope_id, site.epoch, site.tenant
             )));
+        }
+        let attached = self
+            .child
+            .journal_event(Instant::now() + JOURNAL_LAG, |event| {
+                event.event == "authority_attached"
+            });
+        if attached.is_err() {
+            return Err(self.local("the journal shows no authority_attached for the attempt"));
         }
         self.transfer_sent = true;
         self.ledger.lock().transfer = Some("sent");
