@@ -783,3 +783,5 @@ fn uncertain_prefix_action_prevents_suffix_close() {
     );
     assert_eq!(lab.raw(), before);
 }
+#[path = "e1_review_tests.rs"]
+mod e1_review;
