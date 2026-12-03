@@ -15,7 +15,22 @@ function Copy-Doc($Value) { ConvertFrom-VLiteS8Json ($Value | ConvertTo-Json -De
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory $scratch
 try {
-    $sha = (& git rev-parse HEAD).Trim()
+    # Every path comes from the suite's own location, never its caller's: started from another
+    # repository, a CWD-relative git call resolved that repository (HA-COORD 2026-12-02). So the
+    # body runs from a fresh foreign repository, as both PowerShell's location and the process's
+    # current directory, and a CWD-relative call fails a case even when CI starts in the checkout.
+    $callerDirectory = [Environment]::CurrentDirectory
+    $foreign = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-foreign-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory $foreign
+    & git -c init.defaultBranch=foreign init -q $foreign
+    if ($LASTEXITCODE -ne 0) { throw 'git init of the foreign repository failed' }
+    & git -C $foreign -c user.name=s8-foreign -c user.email=s8-foreign@invalid -c commit.gpgsign=false -c "core.hooksPath=$foreign/no-hooks" commit -q --allow-empty --no-verify -m foreign
+    if ($LASTEXITCODE -ne 0) { throw 'the foreign repository''s commit failed' }
+    Push-Location -LiteralPath $foreign
+    $script:ForeignPushed = $true
+    [Environment]::CurrentDirectory = $foreign
+    $sha = (& git -C $PSScriptRoot rev-parse HEAD).Trim()
+    Assert ($sha -ceq (Invoke-VLiteS8Git @('rev-parse', '--verify', 'HEAD'))) "The suite's commit $sha is not its checkout's HEAD"
     $artifactPath = 'deploy/azure-container-apps/ha/measure-gateway.ps1'
     $utf8 = [Text.UTF8Encoding]::new($false)
     function Write-Record([string]$Name, [string]$Text) {
@@ -1212,7 +1227,8 @@ try {
     }
     $d3Private = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-private-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory $d3Private
-    $repoRoot = (& git rev-parse --show-toplevel).Trim()
+    $repoRoot = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+    Assert ([IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/') -ieq $script:VLiteS8Repo.TrimEnd('\', '/')) "The suite's checkout $repoRoot is not the harness's"
     $forbidden = @($scratch, $repoRoot)
     function ConvertTo-D3Key([byte[]]$Bytes) { [Convert]::ToBase64String($Bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
     $script:D3Seed = ConvertTo-D3Key ([byte[]](0..31))
@@ -2401,6 +2417,7 @@ try {
         ReceiptPath = (Join-Path $scratch 'e2-fail-receipt.json') }
     $script:E2Change = @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: build failed' } }
     Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2FailTransport @e2FailPaths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } 'az acr build failed \(exit 1\)'
+    $script:E2Change = @{}
     Assert (-not (Test-Path -LiteralPath $e2FailPaths.ReceiptPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A failed phase 1 left a receipt or its build directory'
     $e2FailLedger = Read-VLiteS8Ledger $e2FailPaths.LedgerPath $phase1Plan
     Assert ($e2FailLedger.Count -eq 1 -and $e2FailLedger[0].result -ceq 'Confirmed' -and $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not ledger its ACR'
@@ -2412,6 +2429,8 @@ try {
         '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}' -and -not $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not clean up to 7/0/1/0'
     Assert ((@($e2FailArm.Requests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) }) -join ',') -ceq $registryId) 'Phase-1 cleanup deleted anything but its ACR by exact ID'
     # Phase 1 refuses before any Azure call: an existing output, an output in the checkout, bad inputs.
+    # No case inherits the failed build above, so each refuses for its own reason.
+    Assert ($script:E2Change.Count -eq 0) 'A phase-1 refusal case would inherit a forced runner result'
     foreach ($case in @(
         @('an existing ledger', @{ LedgerPath = $e2Paths.LedgerPath }, 'the ledger file already exists; phase 1 never replaces one'),
         @('an existing baseline', @{ BaselinePath = $e2Paths.BaselinePath }, 'the baseline file already exists'),
@@ -2661,8 +2680,11 @@ try {
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
+    # The caller's directories come back first: Windows can't delete a process's current directory.
+    if ($script:ForeignPushed) { Pop-Location }
+    [Environment]::CurrentDirectory = $callerDirectory
     Remove-Item -LiteralPath $scratch -Recurse -Force
-    foreach ($leftover in @($d3Private, $toolOut, $toolBuildRoot)) {
+    foreach ($leftover in @($d3Private, $toolOut, $toolBuildRoot, $foreign)) {
         if ($leftover -and (Test-Path -LiteralPath $leftover)) { Remove-Item -LiteralPath $leftover -Recurse -Force }
     }
 }
