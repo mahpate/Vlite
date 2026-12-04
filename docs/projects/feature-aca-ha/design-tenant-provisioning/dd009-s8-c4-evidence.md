@@ -15,6 +15,8 @@ v0 is the pool's collector (`3ebfa0d3`, pool ec19e2c9). v1:
 - scans the run actor's role assignments, and keys every principal-filtered scan by the bound object ID;
 - treats every incomplete scan as Pending, role definitions included;
 - records an identity that differs from its bound incarnation as the finding `c4_binding_mismatch`;
+- deduplicates and orders findings on `code|subject`, the parser's key. v0 used `code|subject|disposition`, so it refused a valid packet when one subject prefixed another, such as an account and its container;
+- sends the same request bytes on Windows PowerShell 5.1 and PowerShell 7: v0's `EscapeDataString` left `( ) '` unescaped on 5.1;
 - decodes ARM responses as strict UTF-8.
 
 ## Entry points
@@ -276,7 +278,7 @@ Decision 36(f), as amendment 1 changes it. On every producer call B checks:
   - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation's bytes;
   - `foundation.evidence_container_id` equals the evidence target's container (amendment 3 P4);
 - **ledger:** the live ledger's first `foundation.ledger_records` records equal the foundation's ledger bytes;
-- **stage:** it equals the stage B derives;
+- **stage:** it equals the stage B derives from the product objects (P3, under Producer inputs);
 - **freshness:** `now - live.observed_from <= 300 s`, `live.observed_to <= now + 30 s`, and `live.observed_from >= foundation.observed_to`;
 - **single use:** the `invocation_id` journal;
 - **scan matrix and pages:** as in Scans;
@@ -308,10 +310,19 @@ B does not re-run the classifier in v1.
 | `bypass.digest.value` | `887c275dc98467884c5cff0a098b05de7f0fa1e78f3bfb502877fae59b937d19` |
 | `objects.json`, raw SHA-256 | `7c697f5331e9b43fa563bd8eaadb345decce024abe8aef73f547c187bfe74624` |
 
-## Open items
+## Producer inputs (amendment 3)
 
-- **P3, the stage's provenance (amendment 3).** The collector takes the stage verbatim and checks its shape, and its `ArtifactRef`s follow item 0's rule: `name` is `objects/` plus the raw SHA-256, an evidence object. If amendment 3 instead references the reservation, seed intent and receipt as product-store objects with their product ETags, those references need a separate name rule, and B reads them through the product store rather than the evidence store. Amendment 3 decides, and the collector follows it.
-- **P4, the evidence target.** The publisher's names are relative to the evidence prefix. The collector requires the evidence container to be in the archive's account.
+- **P3, the stage's provenance.** The coordinator's ruling, which amends decision 36 for the stage's references; S5 fixes the exact line names and shapes in amendment 3:
+  - each stage line carries the product object's exact bytes as standard padded base64, with its product name and product ETag, in the seed-authorization line's shape;
+  - the harness republishes those bytes create-only as evidence objects, so the stage's `ArtifactRef`s are ordinary evidence references: `name` is `objects/<raw_sha256>` and `retention_revision` is the evidence ETag;
+  - B derives the expected stage itself: it reads the product objects through its trusted store pairs and compares their exact bytes, `raw_sha256` and `byte_length` with the evidence references;
+  - B never compares `retention_revision` with a product ETag. If a product ETag is ever needed, it gets its own field, `product_etag`.
+  - The collector's `stage` check is unchanged.
+  - Amendment 3 (`2100cd80`, golden in `amendment3_the_stage_lines_are_frozen`) froze the lines. Each carries a product object, `{schema, tenant_id, name, etag, raw_sha256, byte_length, bytes_base64}`, as the seed-authorization line does:
+    - for the seed-preflight stage, `campaign-binding` prints `vlite.dd009-seed-intent/1` and `vlite.dd009-seed-receipt/1` after its first two lines, which are unchanged;
+    - for the suffix-live stage, the read-only `transfer-stage --operation <id>` prints `vlite.dd009-c4-stage/1`: the reservation claim's product object, read from the operations store, plus `operation_id`, `attempt_id` and `fence`. One stage serves exactly one `work` run, so each transfer collects a fresh one.
+  - The harness parses and republishes these lines with decision 35(h)'s driver steps. This version of the collector takes a stage that is already built.
+- **P4, the evidence target: confirmed.** Names are `objects/<raw_sha256>`, relative to the evidence prefix. `retention_revision` is the create-only PUT's ETag exactly as returned, quotes included, so B reads each object with `If-Match` on it. The evidence container must be in the archive's account: the collector requires it, and B checks it too.
 
 ## Residuals
 
@@ -321,7 +332,8 @@ B does not re-run the classifier in v1.
 - mutation between and after snapshots, and a live packet precomputed within the 300 s window;
 - no continuity controls;
 - no in-product re-evaluation of the classifier;
-- storage immutability is not provable without ARM.
+- storage immutability is not provable without ARM;
+- a product object over about 12 KiB, because each verb line is at most 16 KiB. WP-B1 allows 64 KiB per leaf, but today's leaves are small (amendment 3).
 
 No ARM listing proves historical credential absence. Production C4 stays NOT PASSED.
 
@@ -329,4 +341,16 @@ No ARM listing proves historical credential absence. Production C4 stays NOT PAS
 
 **v0** (pool ec19e2c9, `3ebfa0d3`): 128 checks on pwsh and on Windows PowerShell 5.1; mutants C01-C25 killed, with the control C00 surviving, on both shells.
 
-**v1:** recorded with the conformance commit.
+**v1** (the conformance commit, on a merge of HA `8cf10798`), with pwsh 7.6 and Windows PowerShell 5.1:
+- **green:** 459 checks on both shells with S5's item-0 sources present, as on HA. Where they are absent, 448: the drift guard then checks the pinned `20952d5d` line. The worked vectors regenerate byte for byte in separate processes on both shells, and the drift guard also passes against amendment 3's `2100cd80`. `s8-arm-transport.test.ps1` passes 472 checks on both shells, 14 of them new: the encoder's literals, and strict UTF-8 with a pin on the live sender.
+- **red first,** with the final suites' assertions made non-fatal, the same on both shells:
+  - against v0 with the base transport (`c9f0e67c`), the C4 suite evaluated 91 checks: 52 failed and 116 threw, from the first fixture on, which needs the create-only publisher that v0 lacks;
+  - against the base transport, exactly the transport suite's 2 new safety blocks fail;
+  - the base's requests differ by shell: 5.1 sends `principalId eq '…'` and `atScope()` with raw quotes and parentheses, where pwsh sends `%27` and `%28%29`.
+- **mutants:** 45, each run in its own process by the suite's `-Mutants` harness on both shells, in parallel batches (`-MutantIds`). All are killed on both shells, and the control C00 survives:
+  - C01-C25 again, with two retargeted. C21 now targets the live builder's binding-digest comparison. C11 now forges a 403 as an empty 200 before its page is recorded: at v0's target, after the recording, v1's page-chain self-check already makes the scan incomplete, so the old mutant is equivalent;
+  - 20 new, D01-D20: the binding digest under the foundation's domain; every continuation terminal; every status code 200; a constant `retention_revision`; no scan of the run actor's assignments; a container key not lowercased; a non-canonical product line admitted; the evidence container admitted as the archive; an identity that differs from its incarnation admitted; a lossy re-encode; incarnation bytes not hashed against their reference; the parser's page-chain check dropped; its matrix check dropped; v0's role-definition exemption restored; the seed authorization's hash unchecked; the dynamic families opened; dynamic keys outside the resource group admitted; findings keyed by disposition too (the order bug fixed here); a case-insensitive family match; and the parser's binding-digest check dropped.
+- **encoder and decoder mutants,** through the repository mutant runner, each file restored byte for byte after its run, on both shells:
+  - 7 in the transport. T02-T06 are killed on both shells: lowercase hex, `~` escaped, a lossy decode, and the sender decoding without the helper, two ways. T01, `EscapeDataString` back in the principal filter, is equivalent on pwsh, where .NET escapes the same characters, and is killed on 5.1. T00 is the comment-only control;
+  - 2 in the collector: E01, `EscapeDataString` back in `atScope()`, likewise survives pwsh and is killed on 5.1, by the worked vectors. E00 is the comment-only control.
+- **fresh worktree** of the commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).

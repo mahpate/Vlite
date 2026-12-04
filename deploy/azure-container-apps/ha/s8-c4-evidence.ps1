@@ -36,11 +36,64 @@ function Get-VLiteS8C4Digest([string]$Domain, [byte[]]$Bytes) {
     } finally { $stream.Dispose() }
 }
 
-function New-VLiteS8C4Artifact([byte[]]$Bytes, [string]$MediaType, $Artifacts) {
+# Decision 36 and its amendment 1: the closed shapes shared with item 0's types
+# (src/server/failover_suffix/qualification.rs, S5 amendment 2 at 20952d5d).
+$script:VLiteS8C4Shapes = @{
+    artifact = @('name', 'raw_sha256', 'byte_length', 'media_type', 'retention_revision')
+    principal = @('directory_id', 'object_id')
+    'workload-principal' = @('principal', 'client_id', 'resource_id', 'incarnation')
+    tss = @('resolver_id', 'endpoint', 'account', 'container', 'prefix')
+    scope = @('installation_id', 'scope_id', 'tenant_id', 'lineage', 'authority', 'operations')
+    'archive-digest' = @('protocol', 'value')
+    tagged = @('algorithm', 'domain', 'value')
+    platform = @('os', 'architecture', 'filesystem')
+    principals = @('drv', 'gw', 'run', 'w0')
+    binding = @('domain', 'resource_group_id', 'directory_id', 'subscription_id', 'run_id', 'scope', 'archive', 'archive_target_digest',
+        'candidate_commit', 'harness_commit', 'tool_sha256', 'image_digest', 'binary_sha256', 'platform', 'phase1_plan', 'phase2_plan', 'principals')
+    page = @('ordinal', 'request', 'response', 'status_code', 'continuation')
+}
+
+function Get-VLiteS8C4CanonicalBytes($Value) {
+    return ,([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $Value)))
+}
+
+function Get-VLiteS8C4Tagged([string]$Domain, [byte[]]$Bytes) {
+    # A labelled digest (decision 36(b)), never substituted for a raw SHA-256.
+    return @{ algorithm = 'sha256'; domain = $Domain; value = (Get-VLiteS8C4Digest $Domain $Bytes) }
+}
+
+function ConvertTo-VLiteS8C4StrictBytes([string]$Text) {
+    # A lone surrogate is refused, never re-encoded as U+FFFD: nothing altered is retained.
+    try { return ,([Text.UTF8Encoding]::new($false, $true).GetBytes($Text)) } catch { throw 's8_c4_refused: scan-body' }
+}
+
+function New-VLiteS8C4Retention([scriptblock]$Publish) {
+    # One injected create-only publisher (If-None-Match: *) writes every artifact; the ETag it returns is
+    # the retention_revision, and identical bytes reuse their first reference (amendment 1(e)).
+    if ($null -eq $Publish) { throw 's8_c4_refused: retention' }
+    return @{ Publish = $Publish; artifacts = @{}; refs = @{} }
+}
+
+function Copy-VLiteS8C4Ref($Ref) {
+    $copy = @{}
+    foreach ($key in $Ref.Keys) { $copy[$key] = $Ref[$key] }
+    return $copy
+}
+
+function New-VLiteS8C4Artifact([byte[]]$Bytes, [string]$MediaType, $Retention) {
     if ($MediaType -cnotin @('application/json', 'application/x-ndjson', 'text/plain')) { throw 's8_c4_refused: artifact-type' }
+    if ($null -eq $Bytes -or $Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_c4_refused: retention' }
     $hash = Get-VLiteS8Sha256 $Bytes
-    $Artifacts[$hash] = $Bytes.Clone()
-    return @{ name = "objects/$hash"; raw_sha256 = $hash; byte_length = [long]$Bytes.Length; media_type = $MediaType }
+    if ($Retention.refs.ContainsKey($hash)) {
+        if ($Retention.refs[$hash].media_type -cne $MediaType) { throw 's8_c4_refused: artifact-type' }
+        return (Copy-VLiteS8C4Ref $Retention.refs[$hash])
+    }
+    $name = "objects/$hash"
+    $revision = & $Retention.Publish $name ([byte[]]$Bytes.Clone()) $MediaType
+    if ($revision -isnot [string] -or $revision -cnotmatch '\A[\x21-\x7e]{1,128}\z') { throw 's8_c4_refused: retention' }
+    $Retention.artifacts[$hash] = [byte[]]$Bytes.Clone()
+    $Retention.refs[$hash] = @{ name = $name; raw_sha256 = $hash; byte_length = [long]$Bytes.Length; media_type = $MediaType; retention_revision = $revision }
+    return (Copy-VLiteS8C4Ref $Retention.refs[$hash])
 }
 
 function New-VLiteS8C4State([scriptblock]$Send) {
@@ -94,7 +147,7 @@ function Get-VLiteS8C4Path([string]$Kind, [string]$Id) {
         if ($type -cne $wanted) { throw 's8_c4_refused: path-id' }
     }
     $path = "$Id$suffix`?api-version=$api"
-    if ($Kind -cin @('container-assignments', 'eligibility')) { $path += '&%24filter=' + [Uri]::EscapeDataString('atScope()') }
+    if ($Kind -cin @('container-assignments', 'eligibility')) { $path += '&%24filter=' + (ConvertTo-VLiteS8PercentEncoded 'atScope()') }
     return $path
 }
 
@@ -124,21 +177,34 @@ function Read-VLiteS8C4Scan($Context, [string]$Kind, [string]$Path, [switch]$Lis
     $scan = @{ kind = $Kind; request_sha256 = ''; pages = @(); status = 'incomplete' }
     $capture = @{ Pages = [Collections.Generic.List[object]]::new(); First = ''; Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
     $source = $Context.State
-    $artifacts = $Context.artifacts
+    $context = $Context
     $initial = $Path
+    $isList = [bool]$List
     $maxBytes = $script:VLiteS8ArmMaxBytes
+    $armHost = $script:VLiteS8ArmHost
     $recording = New-VLiteS8C4State {
         param($Method, $Path, $Body, $Headers)
         Assert-VLiteS8C4Continuation $Path $initial $capture.Seen
-        $request = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical @{ method = $Method; path = $Path }))
-        $requestRef = New-VLiteS8C4Artifact $request 'application/json' $artifacts
+        $requestRef = New-VLiteS8C4Artifact (Get-VLiteS8C4CanonicalBytes @{ method = $Method; path = $Path }) 'application/json' $context
         if ($capture.First -ceq '') { $capture.First = $requestRef.raw_sha256 }
         $response = Invoke-VLiteS8Arm $source $Method $Path $Body $Headers
-        if ($response.Body -is [string]) {
-            $bytes = [Text.Encoding]::UTF8.GetBytes($response.Body)
-            if ($bytes.Length -gt $maxBytes) { throw 's8_c4_refused: response-limit' }
-            $capture.Pages.Add((New-VLiteS8C4Artifact $bytes 'application/json' $artifacts))
+        if ($response.Body -isnot [string]) { throw 's8_c4_refused: scan-body' }
+        $bytes = ConvertTo-VLiteS8C4StrictBytes $response.Body
+        if ($bytes.Length -gt $maxBytes) { throw 's8_c4_refused: response-limit' }
+        # Amendment 1(d): a list page's own nextLink, without scheme and host, names the next request.
+        $continuation = @{ kind = 'terminal' }
+        if ($isList) {
+            $document = $null
+            try { $document = ConvertFrom-VLiteS8Json $response.Body } catch { $document = $null }
+            if ($document -is [Collections.IDictionary] -and $document.Contains('nextLink') -and $null -ne $document.nextLink) {
+                $link = [string]$document.nextLink
+                if (-not $link.StartsWith("$armHost/", [StringComparison]::Ordinal)) { throw 's8_c4_refused: continuation' }
+                $next = Get-VLiteS8C4CanonicalBytes @{ method = 'GET'; path = $link.Substring($armHost.Length) }
+                $continuation = @{ kind = 'next'; request_sha256 = (Get-VLiteS8Sha256 $next) }
+            }
         }
+        $capture.Pages.Add(@{ ordinal = [long]$capture.Pages.Count; request = $requestRef
+            response = (New-VLiteS8C4Artifact $bytes 'application/json' $context); status_code = [long]$response.StatusCode; continuation = $continuation })
         return $response
     }.GetNewClosure()
     $items = @()
@@ -190,18 +256,36 @@ function Read-VLiteS8C4Scan($Context, [string]$Kind, [string]$Path, [switch]$Lis
     }
     $scan.request_sha256 = $capture.First
     if ($scan.request_sha256 -ceq '') {
-        $scan.request_sha256 = (New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical @{ method = 'GET'; path = $Path }))) 'application/json' $artifacts).raw_sha256
+        $scan.request_sha256 = (New-VLiteS8C4Artifact (Get-VLiteS8C4CanonicalBytes @{ method = 'GET'; path = $Path }) 'application/json' $Context).raw_sha256
     }
     $scan.pages = $capture.Pages.ToArray()
+    if ($scan.status -ceq 'complete' -and -not (Test-VLiteS8C4PageChain $scan)) {
+        $scan.status = 'incomplete'; $scan.error = 's8_c4_refused: page-chain'; $items = @()
+    }
     $Context.scans.Add($scan)
     $Context.data[$Kind] = $items
     return ,$items
 }
 
+function Test-VLiteS8C4PageChain($Scan) {
+    # Decision 36(c) and amendment 1(d): contiguous ordinals from 0, page 0 is the scan's request, each
+    # next names the following page's request; a complete scan is all 200 and ends terminal.
+    $pages = @($Scan.pages)
+    if ($pages.Count -gt 50 -or ($Scan.status -ceq 'complete' -and $pages.Count -eq 0)) { return $false }
+    for ($i = 0; $i -lt $pages.Count; $i++) {
+        $page = $pages[$i]
+        if ($page.ordinal -ne $i -or ($i -eq 0 -and $page.request.raw_sha256 -cne $Scan.request_sha256)) { return $false }
+        if ($i -lt $pages.Count - 1 -and ($page.continuation.kind -cne 'next' -or $page.continuation.request_sha256 -cne $pages[$i + 1].request.raw_sha256)) { return $false }
+        if ($Scan.status -ceq 'complete' -and ($page.status_code -ne 200 -or ($i -eq $pages.Count - 1 -and $page.continuation.kind -cne 'terminal'))) { return $false }
+    }
+    return $true
+}
+
 function Invoke-VLiteS8C4Collect($State, $Expected) {
     Assert-VLiteS8C4Expected $Expected
-    $context = @{ State = (New-VLiteS8C4State $State.Send); artifacts = @{}; scans = [Collections.Generic.List[object]]::new()
-        data = @{}; observed_from = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
+    if ($State -isnot [Collections.IDictionary] -or $State.Publish -isnot [scriptblock]) { throw 's8_c4_refused: retention' }
+    $context = @{ State = (New-VLiteS8C4State $State.Send); Publish = $State.Publish; artifacts = @{}; refs = @{}
+        scans = [Collections.Generic.List[object]]::new(); data = @{}; observed_from = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
     $null = Read-VLiteS8C4Scan $context 'resources' (Get-VLiteS8C4Path 'resources' $Expected.resourceGroupId) -List
     $null = Read-VLiteS8C4Scan $context 'account' (Get-VLiteS8ArmExactPath $Expected.accountId)
     $null = Read-VLiteS8C4Scan $context 'containers' (Get-VLiteS8C4Path 'containers' $Expected.accountId) -List
@@ -215,13 +299,14 @@ function Invoke-VLiteS8C4Collect($State, $Expected) {
     $identityIds = @($Expected.identities.Values) + @($context.data.resources | Where-Object { $_.id -imatch '/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/]+$' } | ForEach-Object { $_.id })
     foreach ($id in (Get-VLiteS8C4SortedStrings $identityIds -Unique)) {
         $key = $id.ToLowerInvariant()
-        $context.data["principal-assignments:$key"] = @()
-        $identity = Read-VLiteS8C4Scan $context "identity:$key" (Get-VLiteS8C4Path 'identity' $id)
+        $null = Read-VLiteS8C4Scan $context "identity:$key" (Get-VLiteS8C4Path 'identity' $id)
         $null = Read-VLiteS8C4Scan $context "federation:$key" (Get-VLiteS8C4Path 'federation' $id) -List
-        if ($id -iin @($Expected.identities.Values) -and $identity.Count -eq 1) {
-            try { $path = Get-VLiteS8PrincipalAssignmentsPath $identity[0].properties.principalId } catch { $context.scans.Add(@{ kind = "principal-assignments:$key"; request_sha256 = ('0' * 64); pages = @(); status = 'incomplete' }); continue }
-            $null = Read-VLiteS8C4Scan $context "principal-assignments:$key" $path -List
-        }
+    }
+    # Amendment 1(b): principal-filtered scans for w0, gw, drv and run use the bound object IDs, never a live read.
+    $binding = $Expected.binding
+    $objectIds = @($binding.principals.run.object_id) + @(foreach ($role in @('w0', 'gw', 'drv')) { $binding.principals[$role].principal.object_id })
+    foreach ($objectId in (Get-VLiteS8C4SortedStrings $objectIds)) {
+        $null = Read-VLiteS8C4Scan $context "principal-assignments:$($objectId.ToLowerInvariant())" (Get-VLiteS8PrincipalAssignmentsPath $objectId) -List
     }
     foreach ($kind in @('apps', 'jobs')) {
         $workloads = Read-VLiteS8C4Scan $context $kind (Get-VLiteS8C4Path $kind $Expected.resourceGroupId) -List
@@ -372,10 +457,19 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
     $findings = [Collections.Generic.List[object]]::new()
     $data = $Observations.data
     $rg = $Expected.resourceGroupId
-    $principals = @{ run = $Expected.runActorObjectId }
+    $binding = $Expected.binding
+    $archive = (Get-VLiteS8C4ArchiveIds $binding).container
+    $principals = @{ run = $binding.principals.run.object_id }
     foreach ($role in @('w0', 'gw', 'drv')) {
-        $identity = @($data["identity:$($Expected.identities[$role].ToLowerInvariant())"])
-        if ($identity.Count -eq 1) { $principals[$role] = $identity[0].properties.principalId }
+        $bound = $binding.principals[$role]
+        $principals[$role] = $bound.principal.object_id
+        # Amendment 1(e): a complete identity read that differs from the bound incarnation refuses.
+        $identity = @($data["identity:$($bound.resource_id)"])
+        if ((Test-VLiteS8C4Complete $Observations "identity:$($bound.resource_id)") -and $identity.Count -eq 1 -and (
+            $identity[0].properties.principalId -cne $bound.principal.object_id -or $identity[0].properties.clientId -cne $bound.client_id -or
+            $identity[0].properties.tenantId -cne $bound.principal.directory_id)) {
+            Add-VLiteS8C4Finding $findings 'c4_binding_mismatch' 'refuse' $bound.resource_id
+        }
     }
     $latest = @{}
     foreach ($record in $LedgerRecords) { $latest[$record.resourceId] = $record }
@@ -416,8 +510,8 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
                 Add-VLiteS8C4Finding $findings 'c4_grant_mismatch' 'refuse' $assignment.id
             }
         }
-        if ($p.principalId -ieq $principals.gw -and ((Test-VLiteS8C4Below $p.scope $Expected.archiveContainerId) -or
-            (Test-VLiteS8C4Below $Expected.archiveContainerId $p.scope) -or $p.scope -ceq '/' -or
+        if ($p.principalId -ieq $principals.gw -and ((Test-VLiteS8C4Below $p.scope $archive) -or
+            (Test-VLiteS8C4Below $archive $p.scope) -or $p.scope -ceq '/' -or
             $p.scope -imatch '^/providers/Microsoft\.Management/managementGroups/[^/]+$')) {
             Add-VLiteS8C4Finding $findings 'c4_gw_archive_grant' 'refuse' $assignment.id
         }
@@ -441,7 +535,8 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
     }
     foreach ($role in @('w0', 'gw', 'drv')) {
         $id = $Expected.identities[$role].ToLowerInvariant()
-        $actual = @($data["principal-assignments:$id"])
+        $assignmentKind = "principal-assignments:$($principals[$role])"
+        $actual = @($data[$assignmentKind])
         $wanted = @($Expected.grants | Where-Object { $_.assigneeRole -ceq $role } | ForEach-Object { $_.id })
         foreach ($assignment in $actual) {
             $grant = $confirmed[$assignment.id]
@@ -452,7 +547,7 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
             }
         }
         foreach ($grantId in $wanted) {
-            if ($grantId -inotIn @($actual | ForEach-Object { $_.id }) -and (Test-VLiteS8C4Complete $Observations "principal-assignments:$id")) {
+            if ($grantId -inotIn @($actual | ForEach-Object { $_.id }) -and (Test-VLiteS8C4Complete $Observations $assignmentKind)) {
                 Add-VLiteS8C4Finding $findings 'c4_grant_mismatch' 'refuse' $grantId
             }
         }
@@ -570,16 +665,12 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
             conditional = $conditional; conditionSha256 = $conditionHash; capability = $cap.capability; write = $cap.write }
     }
     foreach ($scan in $Observations.scans) {
-        if ($scan.status -ceq 'complete') { continue }
-        if ($scan.kind -clike 'role-definition:*') {
-            $roleId = $scan.kind.Substring('role-definition:'.Length)
-            $needed = @($assignments.Values | Where-Object { $_.properties.roleDefinitionId -ieq $roleId -and (Test-VLiteS8C4Below $_.properties.scope $rg) })
-            if ($needed.Count -eq 0) { continue }
-        }
-        Add-VLiteS8C4Finding $findings 'c4_scan_incomplete' 'pending' $scan.kind
+        # Amendment 1(c): every incomplete scan, a role definition's included, is Pending.
+        if ($scan.status -cne 'complete') { Add-VLiteS8C4Finding $findings 'c4_scan_incomplete' 'pending' $scan.kind }
     }
+    # Findings order bytewise by code, then subject: the parser's key. Disposition follows from the code.
     $deduplicated = @{}
-    foreach ($finding in $findings) { $deduplicated["$($finding.code)|$($finding.subject)|$($finding.disposition)"] = $finding }
+    foreach ($finding in $findings) { $deduplicated["$($finding.code)|$($finding.subject)"] = $finding }
     $ordered = @(foreach ($key in (Get-VLiteS8C4SortedStrings @($deduplicated.Keys))) { $deduplicated[$key] })
     $result = 'CANDIDATE'
     if (@($ordered | Where-Object { $_.disposition -ceq 'pending' }).Count -gt 0) { $result = 'INCOMPLETE' }
@@ -605,46 +696,125 @@ function Assert-VLiteS8C4Expected($Expected) {
     foreach ($id in @($Expected.accountId) + @($Expected.containerIds) + @($Expected.identities.Values) + @($Expected.apps.Values) + @($Expected.jobs)) {
         try { $null = Get-VLiteS8ArmType $id } catch { throw 's8_c4_refused: expected' }
     }
-    if ($Expected.archiveContainerId -cnotin $Expected.containerIds -or $Expected.evidenceContainerId -cnotin $Expected.containerIds) { throw 's8_c4_refused: expected' }
+    if ($Expected.evidenceContainerId -cnotin $Expected.containerIds -or $Expected.toolSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 's8_c4_refused: expected' }
+    try { Assert-VLiteS8C4Schema $Expected.binding 'binding' } catch { throw 's8_c4_refused: binding' }
+    Assert-VLiteS8C4BindingMatches $Expected.binding $Expected
 }
 
-function New-VLiteS8C4Binding($Expected, $Observations) {
+function Get-VLiteS8C4ArchiveIds($Binding) {
+    # Amendment 1(a): the account and the archive container derive from the binding, ASCII-lowercased.
+    $account = "$($Binding.resource_group_id)/providers/Microsoft.Storage/storageAccounts/$($Binding.archive.account)".ToLowerInvariant()
+    return @{ account = $account; container = "$account/blobServices/default/containers/$($Binding.archive.container)".ToLowerInvariant() }
+}
+
+function Assert-VLiteS8C4BindingMatches($Binding, $Expected) {
+    # The binding is the run's one trusted input; anything the run also expects must agree with it.
+    $archive = Get-VLiteS8C4ArchiveIds $Binding
+    $objectIds = @($Binding.principals.run.object_id) + @(foreach ($role in @('w0', 'gw', 'drv')) { $Binding.principals[$role].principal.object_id })
+    if ($Binding.resource_group_id -cne $Expected.resourceGroupId.ToLowerInvariant() -or $Binding.subscription_id -cne $Expected.subscriptionId -or
+        $Binding.directory_id -cne $Expected.directoryId -or $Binding.run_id -cne $Expected.runId -or $Binding.image_digest -cne $Expected.imageDigest -or
+        $Binding.binary_sha256 -cne $Expected.binarySha256 -or $Binding.candidate_commit -cne $Expected.candidateCommit -or
+        $Binding.harness_commit -cne $Expected.harnessCommit -or $Binding.tool_sha256 -cne $Expected.toolSha256 -or
+        $Binding.principals.run.object_id -cne $Expected.runActorObjectId -or $archive.account -cne $Expected.accountId.ToLowerInvariant() -or
+        $archive.container -cnotin @($Expected.containerIds | ForEach-Object { $_.ToLowerInvariant() }) -or
+        $archive.container -ceq $Expected.evidenceContainerId.ToLowerInvariant() -or
+        @($objectIds | Select-Object -Unique).Count -ne 4) { throw 's8_c4_refused: c4_binding_mismatch' }
+    foreach ($role in @('w0', 'gw', 'drv')) {
+        if ($Binding.principals[$role].resource_id -cne $Expected.identities[$role].ToLowerInvariant()) { throw 's8_c4_refused: c4_binding_mismatch' }
+    }
+    foreach ($pair in @(@('platform', 'platform'), @('phase1_plan', 'phase1Plan'), @('phase2_plan', 'phase2Plan'))) {
+        if ((ConvertTo-VLiteS8C4Canonical $Binding[$pair[0]]) -cne (ConvertTo-VLiteS8C4Canonical $Expected[$pair[1]])) { throw 's8_c4_refused: c4_binding_mismatch' }
+    }
+}
+
+function ConvertFrom-VLiteS8C4ProductLines([string[]]$Lines) {
+    # S5's read-only campaign-binding verb (amendment 1(a)): only its first two stdout lines, each
+    # "<marker> <JCS>", printable ASCII and at most 16 KiB. The pretty report after them is never read.
+    try {
+        $markers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1')
+        if (@($Lines).Count -lt 2) { throw 'lines' }
+        $values = @{}
+        for ($i = 0; $i -lt 2; $i++) {
+            $line = $Lines[$i]
+            if ($line -isnot [string] -or $line.Length -gt 16384 -or $line -cmatch '[^\x20-\x7e]' -or
+                -not $line.StartsWith("$($markers[$i]) ", [StringComparison]::Ordinal)) { throw 'line' }
+            $json = $line.Substring($markers[$i].Length + 1)
+            $value = ConvertFrom-VLiteS8Json $json
+            if ($value -isnot [Collections.IDictionary] -or (ConvertTo-VLiteS8C4Canonical $value) -cne $json -or $value.schema -cne $markers[$i]) { throw 'json' }
+            $values[$i] = $value
+        }
+        $product = $values[0]
+        Assert-VLiteS8C4Fields $product @('schema', 'scope', 'archive', 'archive_target_digest')
+        Assert-VLiteS8C4Schema $product.scope 'scope'
+        Assert-VLiteS8C4Schema $product.archive 'tss'
+        Assert-VLiteS8C4Schema $product.archive_target_digest 'archive-digest'
+        $authorization = $values[1]
+        Assert-VLiteS8C4Fields $authorization @('schema', 'tenant_id', 'name', 'etag', 'raw_sha256', 'byte_length', 'bytes_base64')
+        Assert-VLiteS8C4Strings $authorization @('tenant_id', 'name', 'etag', 'raw_sha256', 'bytes_base64')
+        $bytes = [Convert]::FromBase64String($authorization.bytes_base64)
+        if ([Convert]::ToBase64String($bytes) -cne $authorization.bytes_base64 -or (Get-VLiteS8Sha256 $bytes) -cne $authorization.raw_sha256 -or
+            ($authorization.byte_length -isnot [int] -and $authorization.byte_length -isnot [long]) -or $bytes.Length -ne $authorization.byte_length -or
+            $authorization.tenant_id -cne $product.scope.tenant_id -or $authorization.name.Length -eq 0 -or $authorization.etag.Length -eq 0) { throw 'authorization' }
+        return @{ scope = $product.scope; archive = $product.archive; archive_target_digest = $product.archive_target_digest
+            seed_authorization = @{ bytes = $bytes; name = $authorization.name; etag = $authorization.etag } }
+    } catch { throw 's8_c4_refused: product-half' }
+}
+
+function New-VLiteS8C4CampaignBinding($Expected, $Product, $Incarnations) {
+    # Item 0's CampaignBinding, built once and shared byte for byte with D9 (amendment 1(e)): the verb's
+    # product half, each identity's retained creation readback, and the run inputs.
+    if ($Product -isnot [Collections.IDictionary] -or -not $Product.Contains('scope')) { throw 's8_c4_refused: product-half' }
+    if ($Incarnations -isnot [Collections.IDictionary]) { throw 's8_c4_refused: incarnation' }
     $principals = @{ run = @{ directory_id = $Expected.directoryId; object_id = $Expected.runActorObjectId } }
     foreach ($role in @('drv', 'gw', 'w0')) {
-        $id = $Expected.identities[$role]
-        $identity = @($Observations.data["identity:$($id.ToLowerInvariant())"])
-        if ($identity.Count -ne 1 -or $identity[0].properties.tenantId -cne $Expected.directoryId -or
-            $identity[0].properties.principalId -cnotmatch $script:VLiteS8GuidPattern -or
-            $identity[0].properties.clientId -cnotmatch $script:VLiteS8GuidPattern) { throw 's8_c4_refused: binding-identity' }
-        $principals[$role] = @{ principal = @{ directory_id = $Expected.directoryId; object_id = $identity[0].properties.principalId }
-            client_id = $identity[0].properties.clientId; resource_id = $id.ToLowerInvariant() }
+        $incarnation = $Incarnations[$role]
+        try {
+            Assert-VLiteS8C4Schema $incarnation.ref 'artifact'
+            $bytes = [byte[]]$incarnation.bytes
+            if ((Get-VLiteS8Sha256 $bytes) -cne $incarnation.ref.raw_sha256 -or $bytes.Length -ne $incarnation.ref.byte_length -or
+                $incarnation.ref.media_type -cne 'application/json') { throw 'incarnation' }
+            $document = ConvertFrom-VLiteS8Json ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
+        } catch { throw 's8_c4_refused: incarnation' }
+        $p = $document.properties
+        if ($document -isnot [Collections.IDictionary] -or $document.id -isnot [string] -or $document.id -ine $Expected.identities[$role] -or
+            $p -isnot [Collections.IDictionary] -or $p.tenantId -cne $Expected.directoryId -or
+            $p.principalId -cnotmatch $script:VLiteS8GuidPattern -or $p.clientId -cnotmatch $script:VLiteS8GuidPattern) { throw 's8_c4_refused: incarnation' }
+        $principals[$role] = @{ principal = @{ directory_id = $Expected.directoryId; object_id = $p.principalId }; client_id = $p.clientId
+            resource_id = $Expected.identities[$role].ToLowerInvariant(); incarnation = (Copy-VLiteS8C4Ref $incarnation.ref) }
     }
-    return @{ domain = 's8-campaign'; resource_group_id = $Expected.resourceGroupId.ToLowerInvariant()
-        subscription_id = $Expected.subscriptionId; directory_id = $Expected.directoryId; run_id = $Expected.runId
-        account_id = $Expected.accountId.ToLowerInvariant(); archive_container_id = $Expected.archiveContainerId.ToLowerInvariant()
-        evidence_container_id = $Expected.evidenceContainerId.ToLowerInvariant(); image_digest = $Expected.imageDigest
-        binary_sha256 = $Expected.binarySha256; candidate_commit = $Expected.candidateCommit; harness_commit = $Expected.harnessCommit
-        principals = $principals }
+    $binding = @{ domain = 's8-campaign'; resource_group_id = $Expected.resourceGroupId.ToLowerInvariant(); directory_id = $Expected.directoryId
+        subscription_id = $Expected.subscriptionId; run_id = $Expected.runId; scope = $Product.scope; archive = $Product.archive
+        archive_target_digest = $Product.archive_target_digest; candidate_commit = $Expected.candidateCommit; harness_commit = $Expected.harnessCommit
+        tool_sha256 = $Expected.toolSha256; image_digest = $Expected.imageDigest; binary_sha256 = $Expected.binarySha256; platform = $Expected.platform
+        phase1_plan = $Expected.phase1Plan; phase2_plan = $Expected.phase2Plan; principals = $principals }
+    try { Assert-VLiteS8C4Schema $binding 'binding' } catch { throw 's8_c4_refused: binding' }
+    Assert-VLiteS8C4BindingMatches $binding $Expected
+    return (ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8C4Canonical $binding))
 }
 
 function New-VLiteS8C4PacketResult($Packet, $Observations, $Evaluation, $Expected) {
-    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $Packet))
-    $null = ConvertFrom-VLiteS8C4Packet $bytes
-    return @{ Bytes = $bytes; Sha256 = (Get-VLiteS8Sha256 $bytes); Digest = (Get-VLiteS8C4Digest $Packet.schema $bytes)
+    $bytes = Get-VLiteS8C4CanonicalBytes $Packet
+    $null = ConvertFrom-VLiteS8C4Packet $bytes $Expected.binding
+    # The packet is retained create-only like every artifact it references, and labelled by its schema's domain.
+    $ref = New-VLiteS8C4Artifact $bytes 'application/json' $Observations
+    return @{ Bytes = $bytes; Sha256 = $ref.raw_sha256; Digest = (Get-VLiteS8C4Tagged $Packet.schema $bytes); Ref = $ref; Binding = $Expected.binding
         Artifacts = $Observations.artifacts; Bypass = $Evaluation.bypass
         RunResourceIds = @($Expected.accountId) + @($Expected.containerIds) + @($Expected.identities.Values) + @($Expected.apps.Values) +
             @($Expected.jobs) + @($Expected.grants | ForEach-Object { $_.id }) }
 }
 
-function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$LedgerBytes, $PolicyApproval) {
+function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$LedgerBytes, $PolicyApproval, $SeedAuthorization) {
+    # Decision 36(d): taken after seed genesis; seed_authorization holds WP-B1's exact retained bytes.
+    try { Assert-VLiteS8C4Schema $PolicyApproval 'artifact'; Assert-VLiteS8C4Schema $SeedAuthorization 'artifact' } catch { throw 's8_c4_refused: foundation-input' }
     $observations = Invoke-VLiteS8C4Collect $State $Expected
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
-    $binding = New-VLiteS8C4Binding $Expected $observations
     $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
     $packet.schema = 'vlite.s8-c4-foundation/1'
-    $packet.binding = $binding
-    $packet.binding_digest = Get-VLiteS8C4Digest 'vlite.s8-c4-binding/1' ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $binding)))
+    $packet.binding = $Expected.binding
+    $packet.binding_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
+    $packet.seed_authorization = $SeedAuthorization
     $packet.producer_policy_approval = $PolicyApproval
+    $packet.evidence_container_id = $Expected.evidenceContainerId.ToLowerInvariant()
     return (New-VLiteS8C4PacketResult $packet $observations $evaluation $Expected)
 }
 
@@ -654,19 +824,23 @@ function New-VLiteS8C4PacketCommon($Observations, $Evaluation, $LedgerRecords, [
         $scans[$scan.kind] = @{ kind = $scan.kind; request_sha256 = $scan.request_sha256; pages = $scan.pages; status = $scan.status }
     }
     return @{ predicate = 'no-legitimate-unretained-reader/1'
-        ledger = (New-VLiteS8C4Artifact $LedgerBytes 'application/x-ndjson' $Observations.artifacts)
+        ledger = (New-VLiteS8C4Artifact $LedgerBytes 'application/x-ndjson' $Observations)
         ledger_records = [long]@($LedgerRecords).Count
         scans = @(foreach ($key in (Get-VLiteS8C4SortedStrings @($scans.Keys))) { $scans[$key] })
-        bypass = @{ digest = (Get-VLiteS8C4Digest 'vlite.s8-c4-bypass/1' ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical @($Evaluation.bypass)))))
+        bypass = @{ digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-bypass/1' (Get-VLiteS8C4CanonicalBytes @($Evaluation.bypass)))
             nonempty = (@($Evaluation.bypass).Count -gt 0) }
         observed_from = $Observations.observed_from; observed_to = $Observations.observed_to
         result = $Evaluation.result; findings = $Evaluation.findings }
 }
 
 function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerBytes, $Foundation, $Stage) {
+    # The stage is an argument, so the caller read it before this scan starts (decision 36(e)).
     $foundationPacket = ConvertFrom-VLiteS8C4Packet $Foundation.Bytes
     if ($foundationPacket.schema -cne 'vlite.s8-c4-foundation/1') { throw 's8_c4_refused: foundation' }
     Assert-VLiteS8C4Schema $Stage 'stage'
+    Assert-VLiteS8C4Expected $Expected
+    $bindingDigest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
+    if ((ConvertTo-VLiteS8C4Canonical $foundationPacket.binding_digest) -cne (ConvertTo-VLiteS8C4Canonical $bindingDigest)) { throw 's8_c4_refused: c4_binding_mismatch' }
     $original = $Foundation.Artifacts[$foundationPacket.ledger.raw_sha256]
     if ($original -isnot [byte[]] -or (Get-VLiteS8Sha256 $original) -cne $foundationPacket.ledger.raw_sha256 -or $LedgerBytes.Length -lt $original.Length) {
         throw 's8_c4_refused: c4_ledger_rewritten'
@@ -676,14 +850,12 @@ function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerByt
     }
     if (@($LedgerRecords).Count -lt $foundationPacket.ledger_records) { throw 's8_c4_refused: c4_ledger_rewritten' }
     $observations = Invoke-VLiteS8C4Collect $State $Expected
-    $binding = New-VLiteS8C4Binding $Expected $observations
-    $bindingDigest = Get-VLiteS8C4Digest 'vlite.s8-c4-binding/1' ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $binding)))
-    if ($bindingDigest -cne $foundationPacket.binding_digest) { throw 's8_c4_refused: c4_binding_mismatch' }
+    if ([string]::CompareOrdinal($observations.observed_from, $foundationPacket.observed_to) -lt 0) { throw 's8_c4_refused: foundation-time' }
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
     $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
     $packet.schema = 'vlite.s8-c4-live/1'
-    $packet.foundation = New-VLiteS8C4Artifact $Foundation.Bytes 'application/json' $observations.artifacts
-    $packet.foundation_digest = Get-VLiteS8C4Digest 'vlite.s8-c4-foundation/1' $Foundation.Bytes
+    $packet.foundation = New-VLiteS8C4Artifact $Foundation.Bytes 'application/json' $observations
+    $packet.foundation_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $Foundation.Bytes
     $packet.binding_digest = $bindingDigest
     $random = New-Object byte[] 16
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -704,42 +876,93 @@ function Assert-VLiteS8C4Strings($Value, [string[]]$Fields) {
     }
 }
 
-function Assert-VLiteS8C4Schema($Value, [string]$Type) {
+function Assert-VLiteS8C4Schema($Value, [string]$Type, [string]$Domain = '') {
     $hash = '\A[0-9a-f]{64}\z'
+    $guid = $script:VLiteS8GuidPattern
+    if ($script:VLiteS8C4Shapes.Contains($Type)) { Assert-VLiteS8C4Fields $Value $script:VLiteS8C4Shapes[$Type] }
     switch -CaseSensitive ($Type) {
         'artifact' {
-            Assert-VLiteS8C4Fields $Value @('name', 'raw_sha256', 'byte_length', 'media_type')
-            Assert-VLiteS8C4Strings $Value @('name', 'raw_sha256', 'media_type')
+            Assert-VLiteS8C4Strings $Value @('name', 'raw_sha256', 'media_type', 'retention_revision')
             if ($Value.raw_sha256 -cnotmatch $hash -or $Value.name -cne "objects/$($Value.raw_sha256)" -or
                 ($Value.byte_length -isnot [int] -and $Value.byte_length -isnot [long]) -or $Value.byte_length -lt 0 -or
-                $Value.media_type -cnotin @('application/json', 'application/x-ndjson', 'text/plain')) { throw 's8_c4_refused: packet-schema' }
+                $Value.media_type -cnotin @('application/json', 'application/x-ndjson', 'text/plain') -or
+                $Value.retention_revision -cnotmatch '\A[\x21-\x7e]{1,128}\z') { throw 's8_c4_refused: packet-schema' }
         }
         'principal' {
-            Assert-VLiteS8C4Fields $Value @('directory_id', 'object_id')
             Assert-VLiteS8C4Strings $Value @('directory_id', 'object_id')
-            if ($Value.directory_id -cnotmatch $script:VLiteS8GuidPattern -or $Value.object_id -cnotmatch $script:VLiteS8GuidPattern) { throw 's8_c4_refused: packet-schema' }
+            if ($Value.directory_id -cnotmatch $guid -or $Value.object_id -cnotmatch $guid) { throw 's8_c4_refused: packet-schema' }
         }
         'workload-principal' {
-            Assert-VLiteS8C4Fields $Value @('principal', 'client_id', 'resource_id')
             Assert-VLiteS8C4Strings $Value @('client_id', 'resource_id')
             Assert-VLiteS8C4Schema $Value.principal 'principal'
-            if ($Value.client_id -cnotmatch $script:VLiteS8GuidPattern -or $Value.resource_id -cnotmatch '^/subscriptions/[a-z0-9./_-]+$') { throw 's8_c4_refused: packet-schema' }
+            Assert-VLiteS8C4Schema $Value.incarnation 'artifact'
+            if ($Value.client_id -cnotmatch $guid -or $Value.incarnation.media_type -cne 'application/json' -or
+                $Value.resource_id -cnotmatch '\A/subscriptions/[a-z0-9./_-]+/providers/microsoft\.managedidentity/userassignedidentities/[a-z0-9_-]+\z') { throw 's8_c4_refused: packet-schema' }
+        }
+        'tss' {
+            # Amendment 1(a): the closed resolver literal and the account's canonical Blob endpoint.
+            Assert-VLiteS8C4Strings $Value $script:VLiteS8C4Shapes.tss
+            if ($Value.resolver_id -cne 'vlite.trusted-store/1' -or $Value.account -cnotmatch '\A[a-z0-9]{3,24}\z' -or
+                $Value.endpoint -cne "https://$($Value.account).blob.core.windows.net" -or
+                $Value.container -cnotmatch '\A[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}\z') { throw 's8_c4_refused: packet-schema' }
+        }
+        'scope' {
+            Assert-VLiteS8C4Strings $Value @('installation_id', 'scope_id', 'tenant_id', 'lineage')
+            if ($Value.installation_id.Length -eq 0 -or $Value.scope_id.Length -eq 0 -or $Value.tenant_id -cnotmatch '\A[0-9a-f]{32}\z' -or
+                $Value.lineage -cnotmatch '\A[0-9a-f]{16}\z') { throw 's8_c4_refused: packet-schema' }
+            Assert-VLiteS8C4Schema $Value.authority 'tss'
+            Assert-VLiteS8C4Schema $Value.operations 'tss'
+        }
+        'archive-digest' {
+            Assert-VLiteS8C4Strings $Value @('protocol', 'value')
+            if ($Value.protocol -cne 'vlite.archive-target-sha256/1' -or $Value.value -cnotmatch $hash) { throw 's8_c4_refused: packet-schema' }
+        }
+        'tagged' {
+            Assert-VLiteS8C4Strings $Value @('algorithm', 'domain', 'value')
+            if ($Value.algorithm -cne 'sha256' -or $Value.domain -cne $Domain -or $Value.value -cnotmatch $hash) { throw 's8_c4_refused: packet-schema' }
+        }
+        'platform' {
+            Assert-VLiteS8C4Strings $Value @('os', 'architecture', 'filesystem')
+            if ($Value.os -cne 'linux' -or $Value.architecture -cne 'x86_64' -or $Value.filesystem -cnotmatch '\A[a-z0-9][a-z0-9._-]{0,63}\z') { throw 's8_c4_refused: packet-schema' }
+        }
+        'principals' {
+            Assert-VLiteS8C4Schema $Value.run 'principal'
+            foreach ($role in @('drv', 'gw', 'w0')) { Assert-VLiteS8C4Schema $Value[$role] 'workload-principal' }
         }
         'binding' {
-            Assert-VLiteS8C4Fields $Value @('domain', 'resource_group_id', 'subscription_id', 'directory_id', 'run_id', 'account_id',
-                'archive_container_id', 'evidence_container_id', 'image_digest', 'binary_sha256', 'candidate_commit', 'harness_commit', 'principals')
-            Assert-VLiteS8C4Strings $Value @($Value.Keys | Where-Object { $_ -cne 'principals' })
+            Assert-VLiteS8C4Strings $Value @('domain', 'resource_group_id', 'directory_id', 'subscription_id', 'run_id', 'candidate_commit', 'harness_commit',
+                'tool_sha256', 'image_digest', 'binary_sha256')
             if ($Value.domain -cne 's8-campaign' -or $Value.resource_group_id -cne $script:VLiteS8Root.ToLowerInvariant() -or
-                $Value.subscription_id -cne $script:VLiteS8Subscription -or $Value.directory_id -cnotmatch $script:VLiteS8GuidPattern -or
-                $Value.run_id -cnotmatch '\A[0-9a-f]{12}\z' -or $Value.binary_sha256 -cnotmatch $hash -or
+                $Value.subscription_id -cne $script:VLiteS8Subscription -or $Value.directory_id -cnotmatch $guid -or
+                $Value.run_id -cnotmatch '\A[0-9a-f]{12}\z' -or $Value.binary_sha256 -cnotmatch $hash -or $Value.tool_sha256 -cnotmatch $hash -or
                 $Value.image_digest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or $Value.candidate_commit -cnotmatch '\A[0-9a-f]{40}\z' -or
                 $Value.harness_commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 's8_c4_refused: packet-schema' }
-            foreach ($field in @('account_id', 'archive_container_id', 'evidence_container_id')) {
-                if ($Value[$field] -cnotmatch '^/subscriptions/[a-z0-9./_-]+$' -or -not (Test-VLiteS8C4Below $Value[$field] $Value.resource_group_id)) { throw 's8_c4_refused: packet-schema' }
+            Assert-VLiteS8C4Schema $Value.scope 'scope'
+            Assert-VLiteS8C4Schema $Value.archive 'tss'
+            Assert-VLiteS8C4Schema $Value.archive_target_digest 'archive-digest'
+            Assert-VLiteS8C4Schema $Value.platform 'platform'
+            Assert-VLiteS8C4Schema $Value.phase1_plan 'artifact'
+            Assert-VLiteS8C4Schema $Value.phase2_plan 'artifact'
+            Assert-VLiteS8C4Schema $Value.principals 'principals'
+            foreach ($principal in @($Value.principals.run, $Value.principals.drv.principal, $Value.principals.gw.principal, $Value.principals.w0.principal)) {
+                if ($principal.directory_id -cne $Value.directory_id) { throw 's8_c4_refused: packet-schema' }
             }
-            Assert-VLiteS8C4Fields $Value.principals @('drv', 'gw', 'run', 'w0')
-            Assert-VLiteS8C4Schema $Value.principals.run 'principal'
-            foreach ($role in @('drv', 'gw', 'w0')) { Assert-VLiteS8C4Schema $Value.principals[$role] 'workload-principal' }
+            foreach ($role in @('drv', 'gw', 'w0')) {
+                if (-not $Value.principals[$role].resource_id.StartsWith("$($Value.resource_group_id)/", [StringComparison]::Ordinal)) { throw 's8_c4_refused: packet-schema' }
+            }
+        }
+        'page' {
+            Assert-VLiteS8C4Schema $Value.request 'artifact'
+            Assert-VLiteS8C4Schema $Value.response 'artifact'
+            if (($Value.ordinal -isnot [int] -and $Value.ordinal -isnot [long]) -or $Value.ordinal -lt 0 -or
+                ($Value.status_code -isnot [int] -and $Value.status_code -isnot [long]) -or $Value.status_code -lt 100 -or $Value.status_code -gt 599 -or
+                $Value.request.media_type -cne 'application/json' -or $Value.response.media_type -cne 'application/json' -or
+                $Value.continuation -isnot [Collections.IDictionary]) { throw 's8_c4_refused: packet-schema' }
+            if ($Value.continuation.kind -ceq 'terminal') { Assert-VLiteS8C4Fields $Value.continuation @('kind') }
+            elseif ($Value.continuation.kind -ceq 'next') {
+                Assert-VLiteS8C4Fields $Value.continuation @('kind', 'request_sha256')
+                if ($Value.continuation.request_sha256 -isnot [string] -or $Value.continuation.request_sha256 -cnotmatch $hash) { throw 's8_c4_refused: packet-schema' }
+            } else { throw 's8_c4_refused: packet-schema' }
         }
         'stage' {
             try {
@@ -760,52 +983,94 @@ function Assert-VLiteS8C4Schema($Value, [string]$Type) {
     }
 }
 
-function ConvertFrom-VLiteS8C4Packet([byte[]]$Bytes) {
+function Assert-VLiteS8C4Matrix($Scans, $Binding) {
+    # Amendment 1(b)-(c): the static matrix derived from the binding, each kind exactly once; otherwise only
+    # the keyed dynamic families, keyed inside the RG except a role definition's.
+    $rg = $Binding.resource_group_id.ToLowerInvariant()
+    $archive = (Get-VLiteS8C4ArchiveIds $Binding).container
+    $static = @('resources', 'account', 'containers', 'rg-assignments', 'eligibility', 'local-users', 'apps', 'jobs',
+        "container:$archive", "container-assignments:$archive", "principal-assignments:$($Binding.principals.run.object_id.ToLowerInvariant())")
+    foreach ($role in @('w0', 'gw', 'drv')) {
+        $id = $Binding.principals[$role].resource_id.ToLowerInvariant()
+        $static += @("identity:$id", "federation:$id", "principal-assignments:$($Binding.principals[$role].principal.object_id.ToLowerInvariant())")
+    }
+    $kinds = @($Scans | ForEach-Object { $_.kind })
+    foreach ($kind in $static) {
+        if (@($kinds | Where-Object { $_ -ceq $kind }).Count -ne 1) { throw 's8_c4_refused: packet-schema' }
+    }
+    $escaped = [regex]::Escape($rg)
+    $guid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    $families = @("\Arole-definition:(?:/subscriptions/$guid)?/providers/microsoft\.authorization/roledefinitions/$guid\z",
+        "\A(?:container|container-assignments):$escaped/providers/microsoft\.storage/storageaccounts/[a-z0-9]{3,24}/blobservices/default/containers/[a-z0-9-]{3,63}\z",
+        "\A(?:identity|federation):$escaped/providers/microsoft\.managedidentity/userassignedidentities/[a-z0-9_-]+\z",
+        "\Arevisions:$escaped/providers/microsoft\.app/containerapps/[a-z0-9-]+\z",
+        "\Aexecutions:$escaped/providers/microsoft\.app/jobs/[a-z0-9-]+\z")
+    foreach ($kind in $kinds) {
+        if ($kind -cin $static) { continue }
+        if (@($families | Where-Object { $kind -cmatch $_ }).Count -ne 1) { throw 's8_c4_refused: packet-schema' }
+    }
+}
+
+function ConvertFrom-VLiteS8C4Packet([byte[]]$Bytes, $Binding = $null) {
+    # A live packet names no binding of its own, so it is read against the trusted one.
     try {
-        if ($Bytes.Length -gt 1MB) { throw 's8_c4_refused: packet-schema' }
+        if ($Bytes.Length -gt 1MB) { throw 'size' }
         $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
         $packet = ConvertFrom-VLiteS8Json $text
-        if ((ConvertTo-VLiteS8C4Canonical $packet) -cne $text) { throw 's8_c4_refused: packet-schema' }
-        Assert-VLiteS8C4Strings $packet @('schema', 'predicate', 'binding_digest', 'observed_from', 'observed_to', 'result')
+        if ((ConvertTo-VLiteS8C4Canonical $packet) -cne $text) { throw 'canonical' }
+        Assert-VLiteS8C4Strings $packet @('schema', 'predicate', 'observed_from', 'observed_to', 'result')
         $common = @('schema', 'predicate', 'binding_digest', 'ledger', 'ledger_records', 'scans', 'bypass', 'observed_from', 'observed_to', 'result', 'findings')
         if ($packet.schema -ceq 'vlite.s8-c4-foundation/1') {
-            Assert-VLiteS8C4Fields $packet ($common + @('binding', 'producer_policy_approval'))
+            Assert-VLiteS8C4Fields $packet ($common + @('binding', 'seed_authorization', 'producer_policy_approval', 'evidence_container_id'))
             Assert-VLiteS8C4Schema $packet.binding 'binding'
+            if ($null -ne $Binding -and (ConvertTo-VLiteS8C4Canonical $packet.binding) -cne (ConvertTo-VLiteS8C4Canonical $Binding)) { throw 'binding' }
+            $Binding = $packet.binding
+            Assert-VLiteS8C4Schema $packet.seed_authorization 'artifact'
             Assert-VLiteS8C4Schema $packet.producer_policy_approval 'artifact'
-            if ($packet.binding_digest -cne (Get-VLiteS8C4Digest 'vlite.s8-c4-binding/1' ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $packet.binding))))) { throw 's8_c4_refused: packet-schema' }
+            $archive = Get-VLiteS8C4ArchiveIds $Binding
+            if ($packet.evidence_container_id -isnot [string] -or $packet.evidence_container_id -ceq $archive.container -or
+                $packet.evidence_container_id -cnotmatch ('\A' + [regex]::Escape("$($archive.account)/blobservices/default/containers/") + '[a-z0-9-]{3,63}\z')) { throw 'evidence' }
         } elseif ($packet.schema -ceq 'vlite.s8-c4-live/1') {
             Assert-VLiteS8C4Fields $packet ($common + @('foundation', 'foundation_digest', 'invocation_id', 'stage'))
-            Assert-VLiteS8C4Strings $packet @('foundation_digest', 'invocation_id')
-            Assert-VLiteS8C4Schema $packet.foundation 'artifact'; Assert-VLiteS8C4Schema $packet.stage 'stage'
-            if ($packet.foundation_digest -cnotmatch '\A[0-9a-f]{64}\z' -or $packet.invocation_id -cnotmatch '\A[0-9a-f]{32}\z') { throw 's8_c4_refused: packet-schema' }
-        } else { throw 's8_c4_refused: packet-schema' }
-        if ($packet.predicate -cne 'no-legitimate-unretained-reader/1' -or $packet.binding_digest -cnotmatch '\A[0-9a-f]{64}\z' -or
+            if ($null -eq $Binding) { throw 'binding' }
+            Assert-VLiteS8C4Schema $Binding 'binding'
+            Assert-VLiteS8C4Strings $packet @('invocation_id')
+            Assert-VLiteS8C4Schema $packet.foundation 'artifact'
+            Assert-VLiteS8C4Schema $packet.foundation_digest 'tagged' 'vlite.s8-c4-foundation/1'
+            Assert-VLiteS8C4Schema $packet.stage 'stage'
+            if ($packet.invocation_id -cnotmatch '\A[0-9a-f]{32}\z') { throw 'invocation' }
+        } else { throw 'schema' }
+        Assert-VLiteS8C4Schema $packet.binding_digest 'tagged' 'vlite.s8-c4-binding/1'
+        if ($packet.binding_digest.value -cne (Get-VLiteS8C4Digest 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Binding))) { throw 'binding-digest' }
+        if ($packet.predicate -cne 'no-legitimate-unretained-reader/1' -or
             ($packet.ledger_records -isnot [int] -and $packet.ledger_records -isnot [long]) -or
-            $packet.result -cnotin @('CANDIDATE', 'REFUSED', 'INCOMPLETE') -or $packet.scans -isnot [array] -or $packet.findings -isnot [array]) { throw 's8_c4_refused: packet-schema' }
+            $packet.result -cnotin @('CANDIDATE', 'REFUSED', 'INCOMPLETE') -or $packet.scans -isnot [array] -or $packet.findings -isnot [array]) { throw 'common' }
         Assert-VLiteS8C4Schema $packet.ledger 'artifact'
         Assert-VLiteS8C4Fields $packet.bypass @('digest', 'nonempty')
-        Assert-VLiteS8C4Strings $packet.bypass @('digest')
-        if ($packet.bypass.digest -cnotmatch '\A[0-9a-f]{64}\z' -or $packet.bypass.nonempty -isnot [bool]) { throw 's8_c4_refused: packet-schema' }
+        Assert-VLiteS8C4Schema $packet.bypass.digest 'tagged' 'vlite.s8-c4-bypass/1'
+        if ($packet.bypass.nonempty -isnot [bool]) { throw 'bypass' }
         foreach ($field in @('observed_from', 'observed_to')) {
             $time = [DateTime]::MinValue
             if (-not [DateTime]::TryParseExact($packet[$field], "yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture,
-                [Globalization.DateTimeStyles]::None, [ref]$time)) { throw 's8_c4_refused: packet-schema' }
+                [Globalization.DateTimeStyles]::None, [ref]$time)) { throw 'time' }
         }
-        if ([string]::CompareOrdinal($packet.observed_from, $packet.observed_to) -gt 0) { throw 's8_c4_refused: packet-schema' }
+        if ([string]::CompareOrdinal($packet.observed_from, $packet.observed_to) -gt 0) { throw 'time' }
         $previous = ''
         foreach ($scan in $packet.scans) {
             Assert-VLiteS8C4Fields $scan @('kind', 'request_sha256', 'pages', 'status')
             Assert-VLiteS8C4Strings $scan @('kind', 'request_sha256', 'status')
-            if ($scan.kind -cnotmatch '\A(?:resources|account|containers|rg-assignments|eligibility|local-users|apps|jobs|(?:container|container-assignments|identity|federation|principal-assignments|revisions|executions|role-definition):/subscriptions/[a-z0-9./_-]+)\z' -or
-                [string]::CompareOrdinal($scan.kind, $previous) -le 0 -or $scan.request_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-                $scan.status -cnotin @('complete', 'incomplete') -or $scan.pages -isnot [array] -or $scan.pages.Count -gt 50) { throw 's8_c4_refused: packet-schema' }
+            if ([string]::CompareOrdinal($scan.kind, $previous) -le 0 -or $scan.request_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+                $scan.status -cnotin @('complete', 'incomplete') -or $scan.pages -isnot [array]) { throw 'scan' }
             $previous = $scan.kind
-            foreach ($page in $scan.pages) { Assert-VLiteS8C4Schema $page 'artifact' }
+            foreach ($page in $scan.pages) { Assert-VLiteS8C4Schema $page 'page' }
+            if (-not (Test-VLiteS8C4PageChain $scan)) { throw 'chain' }
         }
+        Assert-VLiteS8C4Matrix $packet.scans $Binding
+        $kinds = @($packet.scans | ForEach-Object { $_.kind })
         $pending = @('c4_ledger_unsettled', 'c4_scan_incomplete', 'c4_role_unknown')
         $refuse = @('c4_unledgered_assignment', 'c4_unledgered_eligibility', 'c4_grant_mismatch', 'c4_reader_configuration', 'c4_w1_present',
             'c4_protocol_identity_extra_grant', 'c4_protocol_identity_federated', 'c4_identity_attachment', 'c4_gw_archive_grant',
-            'c4_template_drift', 'c4_image_drift', 'c4_unadmitted_workload', 'c4_storage_posture', 'c4_evidence_writer')
+            'c4_template_drift', 'c4_image_drift', 'c4_unadmitted_workload', 'c4_storage_posture', 'c4_evidence_writer', 'c4_binding_mismatch')
         $previous = ''; $derived = 'CANDIDATE'
         foreach ($finding in $packet.findings) {
             Assert-VLiteS8C4Fields $finding @('code', 'disposition', 'subject')
@@ -814,15 +1079,16 @@ function ConvertFrom-VLiteS8C4Packet([byte[]]$Bytes) {
             if ([string]::CompareOrdinal($key, $previous) -le 0 -or
                 ($finding.code -cnotin $pending -and $finding.code -cnotin $refuse) -or
                 ($finding.code -cin $pending -and $finding.disposition -cne 'pending') -or
-                ($finding.code -cin $refuse -and $finding.disposition -cne 'refuse') -or $finding.subject -isnot [string] -or
-                ($finding.subject -cnotmatch '\A/[A-Za-z0-9./_-]+\z' -and $finding.subject -cnotmatch $script:VLiteS8GuidPattern -and
-                    $finding.subject -cnotmatch '\A(?:resources|account|containers|rg-assignments|eligibility|local-users|apps|jobs|(?:container|container-assignments|identity|federation|principal-assignments|revisions|executions|role-definition):/subscriptions/[a-z0-9./_-]+)\z')) {
-                throw 's8_c4_refused: packet-schema'
-            }
+                ($finding.code -cin $refuse -and $finding.disposition -cne 'refuse') -or
+                ($finding.subject -cnotmatch '\A/[A-Za-z0-9./_-]+\z' -and $finding.subject -cnotmatch $script:VLiteS8GuidPattern -and $finding.subject -cnotin $kinds)) { throw 'finding' }
             $previous = $key
             if ($finding.disposition -ceq 'refuse') { $derived = 'REFUSED' } elseif ($derived -ceq 'CANDIDATE') { $derived = 'INCOMPLETE' }
         }
-        if ($derived -cne $packet.result) { throw 's8_c4_refused: packet-schema' }
+        foreach ($scan in $packet.scans) {
+            # Amendment 1(c): every incomplete scan, static or dynamic, is Pending in the packet's own findings.
+            if ($scan.status -ceq 'incomplete' -and @($packet.findings | Where-Object { $_.code -ceq 'c4_scan_incomplete' -and $_.subject -ceq $scan.kind }).Count -ne 1) { throw 'pending' }
+        }
+        if ($derived -cne $packet.result) { throw 'result' }
         return $packet
     } catch { throw 's8_c4_refused: packet-schema' }
 }
@@ -855,9 +1121,9 @@ function Save-VLiteS8C4Evidence($Evidence, [string]$Directory) {
 }
 
 function Format-VLiteS8C4Summary($Evidence) {
-    $packet = ConvertFrom-VLiteS8C4Packet $Evidence.Bytes
-    $lines = @("C4 $($packet.result)", "raw_sha256=$($Evidence.Sha256)", "digest=$($Evidence.Digest)",
-        "binding_digest=$($packet.binding_digest)", "bypass_digest=$($packet.bypass.digest)", "bypass_nonempty=$($packet.bypass.nonempty.ToString().ToLowerInvariant())")
+    $packet = ConvertFrom-VLiteS8C4Packet $Evidence.Bytes $Evidence.Binding
+    $lines = @("C4 $($packet.result)", "raw_sha256=$($Evidence.Sha256)", "digest=$($Evidence.Digest.value)",
+        "binding_digest=$($packet.binding_digest.value)", "bypass_digest=$($packet.bypass.digest.value)", "bypass_nonempty=$($packet.bypass.nonempty.ToString().ToLowerInvariant())")
     foreach ($finding in $packet.findings) {
         $line = $finding.code
         foreach ($id in $Evidence.RunResourceIds) {

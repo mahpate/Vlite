@@ -86,10 +86,24 @@ function Get-VLiteS8ArmExactPath([string]$Id) {
     return "$($Id)?api-version=$($script:VLiteS8ArmApi[(Get-VLiteS8ArmType $Id)])"
 }
 
+function ConvertTo-VLiteS8PercentEncoded([string]$Value) {
+    # RFC 3986: every UTF-8 byte outside the unreserved set becomes %XX (uppercase hex). .NET Framework's
+    # EscapeDataString leaves ( ) ' ! * unescaped where .NET's escapes them, so a request must not use it:
+    # the same request has to be the same bytes under Windows PowerShell 5.1 and PowerShell 7.
+    $builder = [Text.StringBuilder]::new()
+    foreach ($byte in [Text.Encoding]::UTF8.GetBytes($Value)) {
+        if (($byte -ge 0x30 -and $byte -le 0x39) -or ($byte -ge 0x41 -and $byte -le 0x5A) -or ($byte -ge 0x61 -and $byte -le 0x7A) -or
+            $byte -in 0x2D, 0x2E, 0x5F, 0x7E) {
+            $null = $builder.Append([char]$byte)
+        } else { $null = $builder.Append('%').Append($byte.ToString('X2')) }
+    }
+    return $builder.ToString()
+}
+
 function Get-VLiteS8PrincipalAssignmentsPath([string]$PrincipalId) {
     if ($PrincipalId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') { throw 'invalid run principal GUID' }
     return "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&%24filter=" +
-        [Uri]::EscapeDataString("principalId eq '$PrincipalId'")
+        (ConvertTo-VLiteS8PercentEncoded "principalId eq '$PrincipalId'")
 }
 
 function Get-VLiteS8ArmJobPath([string]$Id, [string]$Suffix) {
@@ -710,12 +724,19 @@ function New-VLiteS8ArmTransport {
     }.GetNewClosure()
 }
 
+function ConvertFrom-VLiteS8ArmBodyBytes([byte[]]$Bytes) {
+    # Strict UTF-8 (decision 36 amendment 1(f)): invalid bytes refuse instead of decoding to U+FFFD, so a
+    # body the C4 collector retains is the exact octets ARM sent. A BOM stays a U+FEFF character.
+    try { return [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { throw 'ARM response is not valid UTF-8' }
+}
+
 function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60)
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
-        MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue }
+        MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
+        Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes} }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
@@ -756,7 +777,7 @@ function New-VLiteS8ArmSender {
                     }
                     $responseHeaders = @{}
                     foreach ($header in $response.Headers) { $responseHeaders[$header.Key] = $header.Value -join ',' }
-                    return @{ StatusCode = [int]$response.StatusCode; Body = [Text.Encoding]::UTF8.GetString($memory.ToArray()); Headers = $responseHeaders }
+                    return @{ StatusCode = [int]$response.StatusCode; Body = (& $limits.Decode $memory.ToArray()); Headers = $responseHeaders }
                 } finally { $memory.Dispose(); $stream.Dispose() }
             } finally { $response.Dispose() }
         } finally { $client.Dispose(); $handler.Dispose() }

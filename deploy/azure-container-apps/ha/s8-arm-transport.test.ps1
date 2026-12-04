@@ -1161,6 +1161,38 @@ try {
         Assert ($r.result -ceq 'Confirmed' -and $r.cleanupState -ceq 'Unknown' -and $r.ownershipProof -ceq 'foreign' -and
             $state.deletes -eq 1) 'S5 a foreign-marked record was reconciled automatically'
     }
+    Safety 'C4 a request is the same bytes on Windows PowerShell 5.1 and PowerShell 7' {
+        # .NET Framework's EscapeDataString leaves ( ) ' ! * unescaped, so the encoder may not depend on it.
+        $value = "principalId eq 'x'(y)!*~-._AZaz09/" + [char]0xE9
+        Assert ((ConvertTo-VLiteS8PercentEncoded $value) -ceq 'principalId%20eq%20%27x%27%28y%29%21%2A~-._AZaz09%2F%C3%A9') 'C4 the encoder is not RFC 3986 with uppercase hex'
+        $principal = '0123abcd-0000-4000-8000-00000000cafe'
+        Assert ((Get-VLiteS8PrincipalAssignmentsPath $principal) -ceq ("/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments" +
+            "?api-version=2022-04-01&%24filter=principalId%20eq%20%27$principal%27")) 'C4 the principal-assignments request is not the literal'
+    }
+    Safety 'C4 ARM bodies decode as strict UTF-8 and keep their exact octets' {
+        function ConvertFrom-Hex([string]$Hex) {
+            $bytes = [byte[]]::new($Hex.Length / 2)
+            for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+            return ,$bytes
+        }
+        $strict = [Text.UTF8Encoding]::new($false, $true)
+        # Empty, plain, a BOM, and a two- and a four-byte character: decoding then encoding is the identity.
+        foreach ($hex in @('', '7B7D', 'EFBBBF7B7D', '7B22C3A9F09F9880227D')) {
+            $bytes = ConvertFrom-Hex $hex
+            $text = ConvertFrom-VLiteS8ArmBodyBytes $bytes
+            Assert ([Convert]::ToBase64String($strict.GetBytes($text)) -ceq [Convert]::ToBase64String($bytes)) "C4 decoding $hex is not the identity"
+        }
+        # An invalid byte, a bad continuation, an overlong form, an encoded surrogate, a truncated sequence,
+        # a code point above U+10FFFF, and a valid prefix cut short.
+        foreach ($hex in @('FF', 'C328', 'C0AF', 'EDA080', 'E282', 'F4908080', '7B22C3')) {
+            $bytes = ConvertFrom-Hex $hex
+            Refuses { ConvertFrom-VLiteS8ArmBodyBytes $bytes } '\AARM response is not valid UTF-8\z'
+        }
+        # The live sender has no seam without an Azure CLI token, so pin that it decodes through the helper.
+        $sender = ${function:New-VLiteS8ArmSender}.ToString()
+        Assert ($sender.Contains('Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}') -and $sender.Contains('Body = (& $limits.Decode $memory.ToArray())') -and
+            -not $sender.Contains('GetString(')) 'C4 the live sender does not decode through ConvertFrom-VLiteS8ArmBodyBytes'
+    }
     if ($safetyFailures.Count) { throw "S8 safety: $($safetyFailures.Count) failing checks: $($safetyFailures -join '; ')" }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {

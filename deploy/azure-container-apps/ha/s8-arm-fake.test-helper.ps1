@@ -375,7 +375,7 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             $page = New-VLiteS8FakeArmPage $Arm $resource '2022-04-01' $values $skip
             if ($page.Body -match 'nextLink') {
                 $d = ConvertFrom-VLiteS8Json $page.Body
-                $d.nextLink += '&%24filter=' + [Uri]::EscapeDataString($query['$filter'])
+                $d.nextLink += '&%24filter=' + (ConvertTo-VLiteS8PercentEncoded $query['$filter'])
                 $page.Body = ConvertTo-Json -InputObject $d -Depth 50 -Compress
             }
             return $page
