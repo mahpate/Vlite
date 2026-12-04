@@ -11,7 +11,9 @@ GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds v
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
 Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
-run-actor check, then the creates; only the suites call it until then.
+run-actor check, the LA preflight and the creates, then (h-wiring) the evidence container's
+readiness, the seed and binding steps and the checkpoint, where it stops; only the suites call it
+until then.
 
 Schema s8-inputs version 7 follows decision 20, with decision 25's documents and tools, the
 harness's own tool build (D3 ruling 1), slice F's retired configuration records, decision 36
@@ -891,6 +893,8 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         limits = $Inputs.limits; driverSteps = $steps; capacity = (Get-VLiteS8CapacityDemand $bodies $steps)
         # h-wiring D5: the workspace the LA preflight checks and the step output is read from.
         logWorkspaceCustomerId = $Inputs.logWorkspaceCustomerId
+        # h-wiring D4: the producer policy approval, when the inputs carry one; the checkpoint retains its document.
+        producerPolicyApproval = $(if (@($Inputs.Keys) -ccontains 'producerPolicyApproval') { $Inputs.producerPolicyApproval } else { $null })
         image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
         # Phase 2 never takes its own baseline: it admits phase 1's by the receipt's hashes.
         baseline = @{ planSha256 = $receipt.phase1PlanSha256; sha256 = $receipt.baselineSha256 }
@@ -1541,7 +1545,9 @@ function Invoke-VLiteS8PhaseTwo {
     # 6) the evidence container's readiness for the run actor (D2), the preflight's buffered evidence published there
     # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
-    # product half. Result is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded.
+    # product half. Then (step 7) the checkpoint retains the foundation's inputs (D4, D6) and phase 2 stops there: a
+    # rehearsal with D4's message, a run with the approval before the packet (s8-checkpoint.ps1). Result is filled as
+    # phase 2 goes, so a caller that catches a stop still holds what it recorded.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
@@ -1604,7 +1610,12 @@ function Invoke-VLiteS8PhaseTwo {
     if ($Result.binding.status -cne 'Succeeded') { throw $script:VLiteS8BindingStop }
     if ($Result.binding.output.status -cne 'Found') { throw $script:VLiteS8BindingPending }
     $Result.product = ConvertFrom-VLiteS8C4ProductLines ([string[]]@($Result.binding.output.lines.Values))
-    return $Result
+    # Step 7, the checkpoint (s8-checkpoint.ps1): the foundation's inputs, each retained create-only (D4, D6). A
+    # rehearsal stops there with D4's message; a run with the approval stops before the packet, whose Expected lacks
+    # three image facts phase 2 has no source for (the h-wiring conflict).
+    $Result.checkpoint = Invoke-VLiteS8Checkpoint $plan $ledger $ledgerFile $Result.product (New-VLiteS8RawReader $Transport) $retention $approval
+    if ($null -eq $approval) { throw $script:VLiteS8NoPolicyCheckpoint }
+    throw $script:VLiteS8FoundationConflict
 }
 
 function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledger, [string]$ResourceId,
@@ -2480,10 +2491,11 @@ function Format-VLiteS8Result($Result) {
     if ($Result.status -ceq 'S8_TOOL_BUILT') { 'tools=' + (ConvertTo-VLiteS8Canonical $Result.tools) }
 }
 
-# h-wiring: phase 2 calls the log channel (which loads the C4 collector) and the evidence store. Each of them loads
-# this file itself only when it is loaded alone.
+# h-wiring: phase 2 calls the log channel (which loads the C4 collector), the evidence store and, after the seed step,
+# the checkpoint. Each of them loads this file itself only when it is loaded alone.
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
+. (Join-Path $PSScriptRoot 's8-checkpoint.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'
