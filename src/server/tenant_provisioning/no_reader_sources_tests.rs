@@ -103,10 +103,21 @@ fn authentic_transfer_constructs_sources_but_missing_identity_is_pending() {
         sources.custody(),
         Err(no_readers::Outcome::Pending { .. })
     ));
-    assert!(matches!(
-        sources.route_history(),
-        Err(no_readers::Outcome::Unsupported { .. })
-    ));
+    let history = sources
+        .route_history()
+        .expect("R's authenticated history resolves for an authentic held Transfer");
+    // Landed's TENANT, reserved unrouted: no route then, and none published since.
+    assert_eq!(history.tenant, "0123456789abcdef0123456789abcdef");
+    assert_eq!(history.expected_route_at_reservation, None);
+    assert_eq!(history.record_at_reservation, None);
+    assert_eq!(history.current, None);
+    assert!(history.links.is_empty());
+    assert!(
+        history
+            .reservation
+            .name
+            .starts_with("control/state.json.transfer-history/")
+    );
 }
 
 #[test]
@@ -1739,7 +1750,7 @@ impl Composition {
 }
 
 #[test]
-fn approved_empty_composition_reaches_real_suffix_c4_but_route_history_is_unsupported() {
+fn approved_empty_composition_reaches_real_suffix_c4_and_r_history() {
     let fixture = Composition::new(false);
     let invocation = fixture.campaign.invocation();
     fixture
@@ -1755,18 +1766,17 @@ fn approved_empty_composition_reaches_real_suffix_c4_but_route_history_is_unsupp
             },
         )
         .expect("fixture-retained reservation must pass the real resolver and suffix C4");
-    assert!(matches!(
-        fixture.sources().reload_inventory(invocation),
-        Err(no_readers::Outcome::Unsupported { reason }) if reason.contains("provenance")
-    ));
+    fixture
+        .sources()
+        .reload_inventory(invocation)
+        .expect("R's real history lets WP-B3 reload and persist the inventory");
     let authorizer = fixture
         .world
         .operations
         .no_readers_authorizer(fixture.campaign.clone());
-    assert!(matches!(
-        authorizer.authorize(&fixture.bytes, &fixture.verified, &fixture.plan),
-        Err(ClosureError::Unavailable("no-readers evidence unavailable"))
-    ));
+    authorizer
+        .authorize(&fixture.bytes, &fixture.verified, &fixture.plan)
+        .expect("approved-empty composition reaches VerifiedNoReaders");
     fixture
         .world
         .evidence
@@ -1779,7 +1789,6 @@ fn approved_empty_composition_reaches_real_suffix_c4_but_route_history_is_unsupp
 }
 
 #[test]
-#[ignore = "blocked by R's unconditional Unsupported route-history accessor"]
 fn approved_empty_authorizer_composition_reaches_verified_no_readers() {
     let fixture = Composition::new(false);
     let authorizer = fixture
