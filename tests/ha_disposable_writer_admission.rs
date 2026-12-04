@@ -29,19 +29,22 @@ use ha_disposable_writer::fixture::{AuthorityFiles, Fixture, PolicyOptions, run_
 use ha_disposable_writer::frames::{self, AttemptExpectation, Stream};
 use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestSpec};
 use ha_disposable_writer::image_root;
-use ha_disposable_writer::process::WriterProcess;
+use ha_disposable_writer::process::{WriterProcess, WriterSpec};
 use ha_disposable_writer::refusals::{self, WRITER_AUTHORITY_UNAVAILABLE};
 use ha_disposable_writer::{HarnessResult, registered_tests, s7_test};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use vlite::server::{AttemptOutcome, AttemptView};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 13] = [
+const EXPECTED_TESTS: [&str; 15] = [
     "a01_admission_before_baseline",
+    "a02_byte_cap_is_exact",
+    "a02_byte_cap_is_exact_grouped",
     "a02_count_cap_is_exact",
     "a02_zero_caps_admit_no_write",
     "b04_claim_is_not_readiness",
@@ -82,6 +85,15 @@ fn vector(id: u64) -> String {
 /// `PUT /v1/vectors/{id}` with a seed-dimension vector.
 fn put(id: u64) -> RequestSpec {
     RequestSpec::put_json(&vector(id), &json!({"vector": [1.0, 2.0, 3.0]}))
+}
+
+/// [`put`] with a payload of `len` zero bytes (`payload_base64`).
+fn put_payload(id: u64, len: usize) -> RequestSpec {
+    let payload = "AAAA".repeat(len / 3) + ["", "AA==", "AAA="][len % 3];
+    RequestSpec::put_json(
+        &vector(id),
+        &json!({"vector": [1.0, 2.0, 3.0], "payload_base64": payload}),
+    )
 }
 
 fn search() -> RequestSpec {
@@ -559,6 +571,171 @@ fn fenced_probes() -> [RequestSpec; 3] {
     ]
 }
 
+/// How much `database_size` grew from `before` to `after`, in both of its fields.
+fn grown(before: (u64, u64), after: (u64, u64)) -> (u64, u64) {
+    let grew = |from: u64, to: u64| {
+        to.checked_sub(from)
+            .unwrap_or_else(|| panic!("shrank: {before:?} to {after:?}"))
+    };
+    (grew(before.0, after.0), grew(before.1, after.1))
+}
+
+/// A02's calibration (request 12): f, how much one PUT with an 8-byte payload grows H1's file.
+/// A legacy writer serves a private copy of `h1` and takes, through the same `put_in` path, the
+/// PUTs A will append, with the same IDs: ids 1 and 2 with 8 bytes, then id 3 with 7. Each frame
+/// is fixed-width, so ids 1 and 2 must each grow the file by the same f, and id 3 by f - 1. A
+/// mismatch fails the row; nothing is adjusted to fit. The legacy writer answers without an
+/// epoch, and stops before A starts.
+fn calibrate(fixture: &mut Fixture, h1: &Path) -> HarnessResult<u64> {
+    let copy = fixture.private_copy(h1, "h1.vlite")?;
+    let mut legacy = fixture.spawn_writer("calibrate", WriterSpec::legacy_existing(&copy))?;
+    let port = legacy.wait_listening(soon(30))?;
+    let mut growth = Vec::new();
+    for (id, len) in [(1, 8), (2, 8), (3, 7)] {
+        let before = database_size(&port)?;
+        let response = port.call(&put_payload(id, len), soon(10))?;
+        assert_eq!(
+            answer(&response),
+            (204, None, None),
+            "calibration PUT {id}: {response:?}"
+        );
+        growth.push(grown(before, database_size(&port)?));
+    }
+    let f = growth[0].0;
+    assert_eq!(
+        growth,
+        [(f, f), (f, f), (f - 1, f - 1)],
+        "f per 8-byte PUT, f - 1 for 7 bytes"
+    );
+    println!("A02 calibration: f = {f} bytes per 8-byte PUT");
+    let stopped = legacy.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+    assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+    Ok(f)
+}
+
+/// Writes `caps` as `files`' archive policy, in place. A02's byte cap comes from the
+/// calibration, which needs H1's file and so follows the bootstrap; A reads the policy only at
+/// its start. H1's set keeps the capture of the policy it was published under.
+fn write_policy(files: &AuthorityFiles, caps: &PolicyOptions) {
+    let target: Value = serde_json::from_slice(&std::fs::read(&files.target).unwrap()).unwrap();
+    let policy = serde_json::to_vec_pretty(&caps.policy(&target)).unwrap();
+    std::fs::write(&files.policy, policy).expect("rewrite the archive policy");
+}
+
+/// A02's byte caps, `grouped` with `--group-commit --group-commit-requests 8
+/// --group-commit-delay-ms 0`. After the calibration, A runs with caps of 64 commits and
+/// 3f - 1 bytes and takes its worker's baseline H_A at C0. Two 8-byte PUTs grow its file by
+/// exactly f each. A third 8-byte PUT passes request admission (backlog 2f, below the cap), but
+/// its frame's reservation projects 3f and refuses it before any byte is appended; a 7-byte PUT
+/// projects exactly 3f - 1 and is admitted. At the cap, `/ready` and a 1-byte PUT answer 503
+/// `writer_unarchived_budget_exceeded` until the manual run's snapshot moves the head to C0+3.
+/// A stops cleanly, having confirmed its baseline once, and nothing is deleted.
+fn byte_cap(fixture: &mut Fixture, label: &str, grouped: bool) -> HarnessResult<()> {
+    let files = fixture.authority_files(label)?;
+    let boot = fixture.bootstrap("boot", &files)?;
+    let (epoch, lineage, c0) = (
+        boot.epoch(),
+        boot.lineage().to_owned(),
+        boot.base().sequence,
+    );
+    // Step 1: calibrate, then A's caps: 64 commits and 3f - 1 bytes.
+    let f = calibrate(fixture, &boot.seed.database())?;
+    let caps = PolicyOptions {
+        max_unarchived_commits: 64,
+        max_unarchived_bytes: 3 * f - 1,
+        ..PolicyOptions::default()
+    };
+    write_policy(&files, &caps);
+    let spec = if grouped {
+        files.disposable().group_commit(8, 0)
+    } else {
+        files.disposable()
+    };
+    let mut a = fixture.spawn_writer("writer-a", spec)?;
+    let port = a.wait_listening(soon(30))?;
+    // Rule 13: a baseline from the worker.
+    a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+    a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+    let served = fixture.show("show-baseline", &files)?;
+    let h_a = served.head.clone().expect("H_A");
+    let claimed = AuthorityView {
+        writer_present: true,
+        ..boot.recovering.clone()
+    };
+    let s_a = serving(&claimed, &h_a, &served);
+    assert_eq!(served, s_a, "S_A(2,H_A)");
+    assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0));
+    let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+    let listed = listing(fixture)?;
+    // Step 2: two 8-byte PUTs, each exactly f.
+    for id in [1, 2] {
+        let before = database_size(&port)?;
+        probe(&port, put_payload(id, 8), 204, None, epoch)?;
+        assert_eq!(
+            grown(before, database_size(&port)?),
+            (f, f),
+            "PUT {id} appends f"
+        );
+    }
+    // Step 3: an 8-byte PUT 3 would reach 3f, past the cap: refused before its append.
+    let size = database_size(&port)?;
+    probe(&port, put_payload(3, 8), 503, EXCEEDED, epoch)?;
+    assert_eq!(database_size(&port)?, size, "no frame was appended");
+    probe(
+        &port,
+        RequestSpec::get(&vector(3)),
+        404,
+        Some("not_found"),
+        epoch,
+    )?;
+    probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+    // Step 4: a 7-byte PUT 3 reaches the cap exactly, and equality is admitted.
+    probe(&port, put_payload(3, 7), 204, None, epoch)?;
+    assert_eq!(
+        grown(size, database_size(&port)?),
+        (f - 1, f - 1),
+        "PUT 3 appends f - 1"
+    );
+    // Step 5: at the cap, request admission refuses.
+    probe(&port, RequestSpec::get("/ready"), 503, EXCEEDED, epoch)?;
+    let size = database_size(&port)?;
+    probe(&port, put_payload(4, 1), 503, EXCEEDED, epoch)?;
+    assert_eq!(database_size(&port)?, size, "no frame was appended");
+    probe(
+        &port,
+        RequestSpec::get(&vector(4)),
+        404,
+        Some("not_found"),
+        epoch,
+    )?;
+    assert_eq!(
+        fixture.show("show-exhausted", &files)?,
+        s_a,
+        "still S_A(2,H_A)"
+    );
+    // Step 6: a snapshot receipt frees the budget.
+    let run = probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?.json()?;
+    let snapshot = fixture.show("show-snapshot", &files)?;
+    let h_a2 = snapshot.head.clone().expect("H_A2");
+    assert_eq!(snapshot, serving(&claimed, &h_a2, &snapshot), "S_A(2,H_A2)");
+    assert_eq!((h_a2.epoch, h_a2.sequence), (epoch, c0 + 3), "{h_a2:?}");
+    assert_eq!(run["set_id"].as_str(), Some(h_a2.set_id.as_str()), "{run}");
+    probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+    probe(&port, put_payload(4, 1), 204, None, epoch)?;
+    // A stops cleanly: one baseline confirmation, never fenced.
+    let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+    assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+    let events = a.events_after_exit()?;
+    assert_eq!(named_count(&events, "writer_archive_baseline_confirmed"), 1);
+    assert_eq!(named_count(&events, "writer_fenced"), 0);
+    assert_eq!(
+        the_claimed_attempt(&files, &lineage, epoch)?,
+        r_a,
+        "R_A and no Q_A"
+    );
+    nothing_deleted(fixture, &listed, label)
+}
+
 /// B08 and B09: after the worker's baseline H_A, with A's monitor and shutdown parked, a PUT
 /// parks at `barrier` on its own request, after its commit check and before its local commit
 /// (B08) or its append and sync (B09), holding A's database lock. The control transfers the
@@ -861,6 +1038,26 @@ s7_test! {
             nothing_deleted(fixture, &listed, "A02 count cap")?;
             Ok(())
         });
+    }
+}
+
+s7_test! {
+    /// A02's byte cap, at 64 commits and 3f - 1 bytes, where f is the calibrated growth of one
+    /// 8-byte PUT (see `byte_cap`): the frame's reservation refuses a projected excess before its
+    /// append, and admits reaching the cap exactly.
+    fn a02_byte_cap_is_exact() {
+        run_case("a02-bytes", |fixture| byte_cap(fixture, "a02b", false));
+    }
+}
+
+s7_test! {
+    /// A02's byte cap under group commit (`--group-commit-requests 8 --group-commit-delay-ms 0`).
+    /// One PUT at a time, each PUT is its own group, so the refusal and the equality are decided
+    /// by the frame's reservation inside a group, under the database lock (see `byte_cap`).
+    /// Several queued frames sharing one group stay covered in-process
+    /// (`server::writer_fence::meter_tests::disposable_group_and_queued_writes_cannot_oversubscribe`).
+    fn a02_byte_cap_is_exact_grouped() {
+        run_case("a02-bytes-grouped", |fixture| byte_cap(fixture, "a02g", true));
     }
 }
 
