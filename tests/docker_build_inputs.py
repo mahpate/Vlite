@@ -82,8 +82,8 @@ class DockerInputs(unittest.TestCase):
                     needed == rule or (rule.endswith("/**") and needed.startswith(rule[:-2])) for rule in allowed))
 
     def test_test_stage_copies_every_embedded_file(self):
-        # include_bytes! and include_str! read their files at compile time, so the test stage needs every one.
-        stages = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n").split("FROM source AS test\n")[0]
+        # include_bytes! and include_str! read their files at compile time, so the source and test stages must copy every one.
+        stages = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n").split("FROM source AS build\n")[0]
         copied = [match.group(1) for line in stages.splitlines() if (match := re.fullmatch(r"COPY (\S+) \./\1", line.strip()))]
         allowed = [rule[1:] for rule in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines() if rule.startswith("!")]
         embedded = set()

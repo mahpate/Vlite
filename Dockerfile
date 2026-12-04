@@ -9,8 +9,6 @@ COPY site/assets/theme.css ./site/assets/theme.css
 COPY site/assets/fonts ./site/assets/fonts
 COPY site/assets/vendor/three ./site/assets/vendor/three
 COPY tests ./tests
-# The DD-009 S8 C4 vectors, which lib tests embed with include_bytes!.
-COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
 COPY examples ./examples
 COPY benchmarks/ha_reader_apply.rs ./benchmarks/ha_reader_apply.rs
 COPY benchmarks/ha_reader_apply_tests.rs ./benchmarks/ha_reader_apply_tests.rs
@@ -27,6 +25,8 @@ COPY deploy/azure-container-apps/ha/meas006-collect.sh ./deploy/azure-container-
 
 FROM source AS test
 ARG TARGETARCH
+# Only the tests need the DD-009 S8 C4 vectors, which lib tests embed with include_bytes!.
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target/debug,sharing=locked \
