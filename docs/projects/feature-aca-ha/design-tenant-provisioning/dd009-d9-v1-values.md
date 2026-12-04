@@ -2,7 +2,8 @@
 
 **Status:** frozen by S5 (product side) and the CI child (harness side), 2026-12-04, for the coordinator to land (decision 41, section 1.8 and W6):
 - both sides' golden vectors match byte for byte (section G);
-- the coordinator ruled on its open points (section F).
+- the coordinator ruled on its open points (section F);
+- amendment 1 (`successor_route`, section H) was accepted on 2026-12-04 and is folded into sections A, C, E and G. It changes only the `suffix` vector.
 
 It changes no W6 envelope field. It names the steps, the request flags, each step's closed `values`, and the trusted input each envelope field is checked against. The coordinator ruled on its open points on 2026-12-04 (section F). It becomes decision 41's section 1.8 addendum when it lands.
 
@@ -35,7 +36,7 @@ Every drv step after the checkpoint is a pre-created job whose admitted template
 
 **The request flags replace the per-invocation flags:**
 - `--request` is mutually exclusive with `--request-file` (`xfer`) and `--operation` (`work`, `stage`).
-- `--suffix-request` is mutually exclusive with `--operation`, `--suffix-attempt`, `--suffix-fence`, `--campaign-binding-file`, `--c4-foundation-file` and `--c4-live-file`.
+- `--suffix-request` is mutually exclusive with `--operation`, `--suffix-attempt`, `--suffix-fence`, `--campaign-binding-file`, `--c4-foundation-file`, `--c4-live-file` and `--successor-route-file`.
 - A mix is refused `invalid_arguments`, naming the flags and never echoing a value.
 - Without a request flag, each verb is unchanged, for local runs and tests.
 - `d9-accept` takes only `--request`.
@@ -116,8 +117,9 @@ It is a reference, not inline, because the verb consumes the request's exact byt
 | `campaign_binding` | ArtifactRef | The canonical campaign binding bytes. Replaces `--campaign-binding-file`. |
 | `c4_foundation` | ArtifactRef | Replaces `--c4-foundation-file`. |
 | `c4_live` | ArtifactRef | Replaces `--c4-live-file`. |
+| `successor_route` | ArtifactRef | The successor's route (CR-I8-2; amendment 1). Replaces `--successor-route-file`. It references the exact bytes the harness retains create-only (CR-I8-2's addition 5), and must decode as a `control_state::Route` with no unknown fields. `byte_length` is at most 16384 (CR-I8-2's 16 KiB bound, inside the ArtifactRef's 1 MiB). The read is strict: UTF-8 JSON with no duplicate keys. A refusal names the field and never echoes the contents. |
 
-Section 13's order is unchanged: connect, the held-transfer checks, B, the stage check, G, then the claim. Only the source of these values changes.
+Section 13's order is unchanged: connect, the held-transfer checks, B, the stage check, G, then the claim. Only the source of these values changes. CR-I8-2's checks 1-3 and its URL rules apply to `successor_route`'s bytes before the claim, where they applied to the flag's file.
 
 ## D. The trusted input for each envelope field
 
@@ -134,7 +136,7 @@ Every step checks `step` and `n` against its own step and flag.
 
 1. Parse the fixed args, and `n`'s grammar.
 2. Read the request at its fixed name: a bounded GET through the evidence pair. Decode it strictly and canonically. Check `schema`, `step`, `n` and `tenant_id`.
-3. Check the values' form (section C). Then do the reads the anchors need: the candidate (`d9`), the binding (`suffix`). Check every anchor that needs only reads.
+3. Check the values' form (section C). Then do the reads the anchors need: the candidate (`d9`), the binding (`suffix`). Check every anchor that needs only reads. `suffix` also reads `successor_route` here, bounded and strictly decoded. Its checks against the landed transfer run in step 5, before the claim.
 4. Write the single-use marker (P6): create-only `{operations prefix}requests/v1/consumed/{step}/{n}.json`, holding the request's raw SHA-256, with an exact readback. It is written before the verb's first write: B's consumption record, a claim, or a submit. A restarted job finds the marker and refuses.
 5. Run the verb's flow. The B-verified binding digest is compared once B has verified the stage's C4.
 
@@ -154,6 +156,7 @@ Every step checks `step` and `n` against its own step and flag.
    P5 lands `xfer`. `rdrs` and S8-14's step land with their scenario rows, with no shape change.
 5. **Answered by the CI child: the evidence store is per run.** The harness's evidence target is `{account: "vhas8<runId>", container: "s8-evidence", prefix: ""}`: a plan-owned account named after the 12-hex run ID, with a dedicated container, so the prefix is empty. A request of another run cannot be at a step's locator, so the form-only `run_id` of the binding-less steps is bounded by location, as R-W6-1 assumes.
 6. **S8-14** runs no product verb of its own: what it refuses is w0's own scheduled collection. If its container inventories need a drv listing verb, the verb lands with the row, in the `{request}` shape.
+7. **Amendment 1, `successor_route`: ACCEPTED** (section H).
 
 ## G. Golden vectors
 
@@ -166,7 +169,7 @@ Every step checks `step` and `n` against its own step and flag.
 - every ArtifactRef is `{name: "objects/<sha>", raw_sha256: <sha>, byte_length, media_type: "application/json", retention_revision: "0x8DD0000000000001"}`, with these SHA-256 patterns and byte lengths:
   - `d9`: `c4_packet` `c4` × 32, 2048; `candidate` `ca` × 32, 16384; `expected_candidate_digest` value `cd` × 32; `idempotency_key` `1d` × 32;
   - `xfer`: `request` `7e` × 32, 1024;
-  - `suffix`: `campaign_binding` `bd` × 32, 4096; `c4_foundation` `f0` × 32, 8192; `c4_live` `1e` × 32, 2048; `suffix_attempt` `worker-0123456789abcdef0123456789abcdef`; `suffix_fence` 2.
+  - `suffix`: `campaign_binding` `bd` × 32, 4096; `c4_foundation` `f0` × 32, 8192; `c4_live` `1e` × 32, 2048; `successor_route` `5e` × 32, 512; `suffix_attempt` `worker-0123456789abcdef0123456789abcdef`; `suffix_fence` 2.
 
 The canonical envelopes, with their byte length and SHA-256, are in `dd009-d9-v1-values-vectors.txt` beside this file:
 
@@ -176,7 +179,7 @@ The canonical envelopes, with their byte length and SHA-256, are in `dd009-d9-v1
 | `xfer` | 552 | `cda66f93e9ab57b530f20aad64c3240380b85120950e782989848a739d816a98` |
 | `work` | 335 | `2b10ee17a5b2201ba06dd118cbfb9c9664fa8194f272345f6815f147134e0358` |
 | `stage` | 336 | `d9e562d47b67e879a77f9d4df2fe645e8c81fb677afc5fdad9df53df028ee97f` |
-| `suffix` | 1229 | `f2c3829f86d47a274109d983ec7233621f74466d5d0677fa7a5a97791ec97697` |
+| `suffix` | 1503 | `fafa5e559eed0b511c35e3d91b1380fb10122cfed0f6735a25521ca065e6e644` |
 | `xfer`, quoted ETag (escaping) | 556 | `7ae8e30e42a340cfa7435eab7e088cb1a8ebf9e9a0e9fc5c0fb84293f369d563` |
 
 The sixth vector is `xfer`'s with `retention_revision` `"\"0x8DD0000000000001\""`, a real quoted ETag: two encoders diverge in escaping, and the first five never exercise it (the CI child's case).
@@ -197,5 +200,28 @@ The vectors come from an encoder written to G's restricted profile. The CI child
 - a `binding_digest.domain` other than `vlite.s8-c4-binding/1`, or an `expected_candidate_digest.domain` other than `vlite.dd009-d9-candidate/1`;
 - `suffix_fence` 0;
 - an ArtifactRef whose `name` is not its content address, or whose `byte_length` is 0 or 1 MiB + 1;
+- a `successor_route` whose `byte_length` is 16 KiB + 1;
 - a `d9` `idempotency_key` that is not the stem of `acceptance_key(candidate.binding)`;
 - an envelope over 16 KiB.
+
+## H. Amendment 1: `successor_route` (accepted 2026-12-04)
+
+S5 proposed it (d162fba3) and the coordinator accepted it. The CI child mirrored the new `suffix` vector byte for byte, on pwsh 7 and Windows PowerShell 5.1. It is folded into sections A, C, E and G.
+
+**Why.** CR-I8-2 (approved 2026-12-04) gives the staged run `--successor-route-file`. Its addition 5 had the harness bake that file into the job at creation. Decision 41 came later and conflicts with that:
+- it fixes drv's projected files at four;
+- it moves every value used after the checkpoint into W6's request.
+
+Addition 5 already has the harness retain the route's exact bytes create-only in the evidence store. The request references those bytes, so the verb reads exactly the retained evidence, and no second copy can diverge from it.
+
+**The ruling:**
+- `suffix.values.successor_route` is an ArtifactRef to the exact bytes the harness retains create-only under CR-I8-2's addition 5. It is bounded at 16 KiB and strictly decoded. CR-I8-2's checks 1-3 and its URL rules run before the staged claim.
+- `--suffix-request` excludes `--successor-route-file`.
+- It supersedes addition 5's baked file for request-mode `suffix` jobs. drv stays at four projected files.
+
+**What changed:** only the `suffix` vector, from 1229 bytes (`f2c3829f86d47a274109d983ec7233621f74466d5d0677fa7a5a97791ec97697`) to 1503 bytes (`fafa5e559eed0b511c35e3d91b1380fb10122cfed0f6735a25521ca065e6e644`). The other five vectors are unchanged.
+
+**Harness side (the CI child):**
+- The successor app is a plan-owned phase-2 create. Its `ingress.fqdn` comes from that ledgered ARM readback, never from an input.
+- The run actor publishes the route create-only (`If-None-Match: *`, an exact readback, and the PUT's ETag as `retention_revision`) and ledgers it before the first `suffix` request.
+- Every `suffix` request, at any `n`, references the same ArtifactRef.
