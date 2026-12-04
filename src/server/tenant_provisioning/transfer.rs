@@ -708,6 +708,12 @@ pub(super) fn finish_suffix(
 pub(super) trait SuffixRunner {
     /// Refuses when no suffix may run here, before anything is claimed.
     fn ready(&self) -> Result<(), ApiError>;
+    /// The staged claim this run takes (item 0 amendment 3 P3), or `None`
+    /// to claim as the `work` attempt (slice E's claim, which settles its
+    /// own lost acknowledgement). The qualified runner always has one.
+    fn staged(&self) -> Option<&StagedClaim> {
+        None
+    }
     /// Runs the suffix `owned`, claimed over `landed`, to where it stands:
     /// `Pending` keeps custody, and only `Complete` ends the transfer.
     fn run(
@@ -716,6 +722,15 @@ pub(super) trait SuffixRunner {
         owned: &suffix_journal::SuffixOwned,
         landed: &TransferLanded,
     ) -> Result<SuffixResult, ApiError>;
+}
+
+/// DD-009 E7 item 0 amendment 3 P3: the claim a staged suffix run takes,
+/// exactly the attempt and fence `transfer-stage` printed
+/// (`Operations::claim_staged_suffix`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StagedClaim {
+    pub attempt: String,
+    pub fence: u64,
 }
 
 /// Production (ruling D9): no suffix runs until S2 slice C, S3 B2, the
@@ -904,12 +919,13 @@ pub(super) fn suffix_stage(
 /// with nothing claimed, for a transfer that ends at T ([`ends_at_t`],
 /// decision 28); `runner`'s readiness, which production refuses
 /// (`qualification_missing`, ruling D9) before anything is claimed; the
-/// suffix claim by any attempt from the predecessor fence read now
-/// (`Operations::claim_suffix`, ruling D1 C); the run; then, once it
-/// completes, the end ([`end_suffix`]: sealed `Succeeded`, then the guard
-/// and then the slot released). A pending or refused suffix keeps custody:
-/// the slot, the reservation and the guard. `authority` must be the
-/// target's.
+/// suffix claim from the predecessor fence read now: `runner`'s staged
+/// claim when it has one (`Operations::claim_staged_suffix`, item 0
+/// amendment 3 P3), else by any attempt (`Operations::claim_suffix`,
+/// ruling D1 C); the run; then, once it completes, the end
+/// ([`end_suffix`]: sealed `Succeeded`, then the guard and then the slot
+/// released). A pending or refused suffix keeps custody: the slot, the
+/// reservation and the guard. `authority` must be the target's.
 pub(super) fn suffix(
     ops: &Operations,
     objects: &Objects,
@@ -927,7 +943,17 @@ pub(super) fn suffix(
     }
     runner.ready()?;
     let predecessor = ops.suffix_predecessor(&intent.operation_id)?;
-    let owned = ops.claim_suffix(objects, intent, attempt, &landed, &predecessor)?;
+    let owned = match runner.staged() {
+        Some(staged) => ops.claim_staged_suffix(
+            objects,
+            intent,
+            &staged.attempt,
+            staged.fence,
+            &landed,
+            &predecessor,
+        )?,
+        None => ops.claim_suffix(objects, intent, attempt, &landed, &predecessor)?,
+    };
     match runner.run(ops, &owned, &landed)? {
         SuffixResult::Pending(pending) => Ok(Some(SuffixRun::Pending(pending.reason))),
         SuffixResult::Complete(completion) => {

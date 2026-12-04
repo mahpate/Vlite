@@ -391,6 +391,7 @@ fn work_on(
             operation: operation.into(),
             attempt: attempt.into(),
             authority: authority(target, AUTHORITY),
+            suffix: None,
         },
     )
 }
@@ -1390,6 +1391,7 @@ fn dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names() {
                 operation: id.clone(),
                 attempt: "worker-1".into(),
                 authority: other(&lab.target),
+                suffix: None,
             },
         )
         .unwrap_err();
@@ -2582,6 +2584,7 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
         operation: readers,
         attempt: "worker-1".into(),
         authority: authority(&target, AUTHORITY),
+        suffix: None,
     })
     .unwrap_err();
     assert_eq!(error.code, "operation_request_invalid");
@@ -2782,6 +2785,221 @@ fn cli_transfer_verbs_take_the_targets_store_only_where_they_act_on_it() {
     );
     assert!(USAGE.contains("| transfer-report --tenant <id> |"));
     assert!(USAGE.contains("| transfer --tenant <id> --request-file <file> |"));
+}
+
+/// DD-009 E7 item 0 amendment 3 P3: `work` takes a staged suffix run's
+/// flags all together, and only for the work of one transfer, with the
+/// stage's attempt and fence in `transfer-stage`'s grammar. Anything else
+/// is refused before the admin directory or any store is touched.
+#[test]
+fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
+    let args = |values: &[&str]| {
+        values
+            .iter()
+            .chain(&[
+                "--target-file",
+                "missing-target.json",
+                "--object",
+                "control/state.json",
+                "--admin-dir",
+                "missing-admin",
+            ])
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    };
+    let operation = "2".repeat(32);
+    let operation = operation.as_str();
+    let one = [
+        "work",
+        "--operation",
+        operation,
+        "--authority-target-file",
+        "missing-authority.json",
+    ];
+    let suffix = [
+        ["--suffix-attempt", "stage-1"],
+        ["--suffix-fence", "7"],
+        ["--campaign-binding-file", "binding.json"],
+        ["--evidence-target-file", "evidence.json"],
+        ["--c4-foundation-file", "foundation.json"],
+        ["--c4-live-file", "live.json"],
+    ];
+    fn with<'a>(base: &[&'a str], flags: &[[&'a str; 2]]) -> Vec<&'a str> {
+        base.iter()
+            .copied()
+            .chain(flags.iter().flatten().copied())
+            .collect()
+    }
+    let refused = |values: &[&str], detail: &str| {
+        let error = tenant_deployment_command(&args(values)).unwrap_err();
+        assert!(
+            error.starts_with("invalid_arguments") && error.contains(detail),
+            "{values:?}: {error}"
+        );
+    };
+    for missing in 0..suffix.len() {
+        let mut flags = suffix.to_vec();
+        let [name, _] = flags.remove(missing);
+        refused(
+            &with(&one, &flags),
+            &format!("{name} is required with the suffix flags"),
+        );
+    }
+    refused(
+        &with(&one, &[["--evidence-shared-key-file", "key"]]),
+        "--suffix-attempt is required with the suffix flags",
+    );
+    let bases: [&[&str]; 2] = [&["work", "--operation", operation], &["work"]];
+    for base in bases {
+        refused(
+            &with(base, &suffix),
+            "the suffix flags apply only to the work of one transfer (--operation and --authority-target-file)",
+        );
+    }
+    let others: [&[&str]; 2] = [
+        &[
+            "transfer-stage",
+            "--operation",
+            operation,
+            "--authority-target-file",
+            "t.json",
+        ],
+        &["status", "--operation", operation],
+    ];
+    for base in others {
+        refused(&with(base, &suffix), "is not an option of this command");
+    }
+    let long = "a".repeat(129);
+    let attempt = "--suffix-attempt must be 1 to 128 characters";
+    let fence = "--suffix-fence must be a positive safe integer";
+    for (index, value, detail) in [
+        (0, "", attempt),
+        (0, "stage/1", attempt),
+        (0, "stage 1", attempt),
+        (0, long.as_str(), attempt),
+        (1, "0", fence),
+        (1, "-7", fence),
+        (1, "+7", fence),
+        (1, "07", fence),
+        (1, "7.0", fence),
+        (1, "9007199254740992", fence),
+    ] {
+        let mut flags = suffix;
+        flags[index][1] = value;
+        refused(&with(&one, &flags), detail);
+    }
+    let keyed = [&suffix[..], &[["--evidence-shared-key-file", "key"]]].concat();
+    for flags in [&suffix[..], &keyed[..]] {
+        let error = tenant_deployment_command(&args(&with(&one, flags))).unwrap_err();
+        assert!(
+            error.starts_with("invalid_target: the authority target file"),
+            "accepted, so the authority target file is read: {error}"
+        );
+    }
+    assert!(USAGE.contains(
+        "; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file>;"
+    ));
+}
+
+/// DD-009 E7 item 0 amendment 3 P3 (ruling 5(c)): a staged suffix run's
+/// runner is decided before `work` does anything else, from the files its
+/// flags name. Its invocation is read and checked first, so a binding file
+/// that is not a binding refuses (`invocation_file_invalid`) where the same
+/// work without the suffix flags goes on to the operation
+/// (`operation_not_found`), and a missing file refuses naming the flag's
+/// own file. Nothing contacts a store: every target is a loopback emulator
+/// on a closed port.
+#[test]
+fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, value) = super::runtime_files(directory.path());
+    let admin = directory.path().join("admin");
+    std::fs::create_dir(&admin).unwrap();
+    let write = |name: &str, contents: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let authority = write(
+        "authority.json",
+        r#"{"account":"devstoreaccount1","container":"data","coordination_container":"authority","prefix":"authority/","endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"}"#,
+    );
+    let evidence = write(
+        "evidence.json",
+        r#"{"account":"devstoreaccount1","container":"evidence","prefix":"c4/","endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"}"#,
+    );
+    let binding = write("binding.json", "{}");
+    let reference = write("reference.json", "{}");
+    let key = value["shared_key_file"].as_str().unwrap();
+    let admin = admin.to_str().unwrap();
+    let mut work = vec![
+        "work",
+        "--operation",
+        "0",
+        "--authority-target-file",
+        authority.as_str(),
+        "--authority-shared-key-file",
+        key,
+        "--target-file",
+        value["target_file"].as_str().unwrap(),
+        "--object",
+        "control/state.json",
+        "--admin-dir",
+        admin,
+        "--shared-key-file",
+        key,
+    ];
+    let run = |values: &[&str]| {
+        tenant_deployment_command(&values.iter().map(OsString::from).collect::<Vec<_>>())
+            .unwrap_err()
+    };
+    let error = run(&work);
+    assert!(error.starts_with("operation_not_found"), "{error}");
+    work.extend([
+        "--suffix-attempt",
+        "stage-1",
+        "--suffix-fence",
+        "1",
+        "--campaign-binding-file",
+        binding.as_str(),
+        "--evidence-target-file",
+        evidence.as_str(),
+        "--evidence-shared-key-file",
+        key,
+        "--c4-foundation-file",
+        reference.as_str(),
+        "--c4-live-file",
+        reference.as_str(),
+    ]);
+    let error = run(&work);
+    assert!(error.starts_with("invocation_file_invalid"), "{error}");
+    let missing = directory.path().join("missing.json");
+    let missing = missing.to_str().unwrap();
+    for (flag, refusal) in [
+        (
+            "--campaign-binding-file",
+            "invocation_file_invalid: the campaign binding file could not be read",
+        ),
+        (
+            "--evidence-target-file",
+            "invalid_target: the evidence target file could not be read",
+        ),
+        (
+            "--c4-foundation-file",
+            "invocation_file_invalid: the C4 foundation reference file could not be read",
+        ),
+        (
+            "--c4-live-file",
+            "invocation_file_invalid: the C4 live reference file could not be read",
+        ),
+        ("--evidence-shared-key-file", "invalid_shared_key: "),
+    ] {
+        let mut changed = work.clone();
+        let at = changed.iter().position(|value| *value == flag).unwrap();
+        changed[at + 1] = missing;
+        let error = run(&changed);
+        assert!(error.starts_with(refusal), "{flag}: {error}");
+    }
 }
 
 /// Review ac151bd1 test 6, end to end with the seed-publish facade
@@ -3462,11 +3680,13 @@ fn journal_of(lab: &Lab, id: &str) -> Journal {
 }
 
 /// A suffix runner for `work` in place of E5's driver over its ports (the
-/// command line's runs none, ruling D9). It counts its runs.
+/// command line's runs none, ruling D9). It counts its runs, and claims as
+/// the work's attempt unless it is `staged`.
 struct Runner<'a> {
     lab: &'a Lab,
     suffix: Suffix,
     runs: Cell<usize>,
+    staged: Option<transfer::StagedClaim>,
 }
 
 /// What a [`Runner`]'s suffix does.
@@ -3488,6 +3708,19 @@ impl<'a> Runner<'a> {
             lab,
             suffix,
             runs: Cell::new(0),
+            staged: None,
+        }
+    }
+
+    /// A staged run's runner (DD-009 E7 item 0 amendment 3 P3): it claims
+    /// exactly `attempt` at `fence`.
+    fn staged(lab: &'a Lab, suffix: Suffix, attempt: &str, fence: u64) -> Self {
+        Self {
+            staged: Some(transfer::StagedClaim {
+                attempt: attempt.into(),
+                fence,
+            }),
+            ..Self::new(lab, suffix)
         }
     }
 }
@@ -3495,6 +3728,10 @@ impl<'a> Runner<'a> {
 impl transfer::SuffixRunner for Runner<'_> {
     fn ready(&self) -> Result<(), ApiError> {
         Ok(())
+    }
+
+    fn staged(&self) -> Option<&transfer::StagedClaim> {
+        self.staged.as_ref()
     }
 
     fn run(
@@ -4024,6 +4261,57 @@ fn dd009_e5w_a_refused_suffix_keeps_custody() {
     let completes = Runner::new(&lab, Suffix::Completes);
     let worked = lab.work_by(&id, "worker-1", &completes).unwrap();
     assert_eq!(worked["transfer"]["ended"], true, "{worked}");
+    ended_by_suffix(&lab, &id);
+}
+
+/// DD-009 E7 item 0 amendment 3 P3, `work` with a staged suffix run: the
+/// suffix claim takes exactly the stage's attempt at the stage's fence,
+/// never the work's own attempt. A stage whose fence is not the journal's
+/// next refuses (`actuator_fence_stale`) before anything is claimed or
+/// run, and so does a stage once claimed: a lost acknowledgement costs a
+/// new stage. Custody stays until a staged run completes and ends the
+/// transfer.
+#[test]
+fn dd009_e7_i8_a_staged_run_claims_exactly_its_stage() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let pending = Runner::new(&lab, Suffix::Pending("evidence-1"));
+    lab.work_by(&id, "worker-1", &pending).unwrap();
+    let next = journal_of(&lab, &id).fence + 1;
+    let objects = lab.objects();
+    for stale in [next - 1, next + 1] {
+        let runner = Runner::staged(&lab, Suffix::Completes, "stage-1", stale);
+        let error = lab.work_by(&id, "worker-2", &runner).unwrap_err();
+        assert_eq!(
+            error.code, "actuator_fence_stale",
+            "{stale}: {}",
+            error.message
+        );
+        assert_eq!(runner.runs.get(), 0, "{stale}");
+        assert_eq!(lab.objects(), objects, "{stale}: nothing claimed");
+    }
+    let staged = Runner::staged(&lab, Suffix::Pending("evidence-2"), "stage-1", next);
+    let worked = lab.work_by(&id, "worker-2", &staged).unwrap();
+    assert_eq!(
+        worked["transfer"]["suffix_pending"], "evidence-2",
+        "{worked}"
+    );
+    let journal = journal_of(&lab, &id);
+    assert_eq!(
+        (journal.attempt.as_deref(), journal.fence),
+        (Some("stage-1"), next)
+    );
+    custody(&lab, &id);
+    let objects = lab.objects();
+    let error = lab.work_by(&id, "worker-3", &staged).unwrap_err();
+    assert_eq!(error.code, "actuator_fence_stale", "{}", error.message);
+    assert_eq!(staged.runs.get(), 1, "a claimed stage never runs again");
+    assert_eq!(lab.objects(), objects, "nothing claimed");
+    let completes = Runner::staged(&lab, Suffix::Completes, "stage-2", next + 1);
+    let worked = lab.work_by(&id, "worker-3", &completes).unwrap();
+    assert_eq!(worked["transfer"]["ended"], true, "{worked}");
+    assert_eq!(journal_of(&lab, &id).attempt.as_deref(), Some("stage-2"));
     ended_by_suffix(&lab, &id);
 }
 

@@ -1019,6 +1019,9 @@ fn ledger_and_volume_reads_are_bounded_at_the_exact_limit() {
     }
 }
 
+/// S3's review of C1'' (ruling 6): a ledger write over `MAX_LEDGER_BYTES` is
+/// a full ledger, `Invalid("capacity ledger full")` (503), never `Capacity`
+/// (507): growing the volume would not clear it.
 #[test]
 fn oversized_ledger_write_is_refused_before_any_file_is_written() {
     let (_dir, volume, work) = fixture();
@@ -1036,7 +1039,10 @@ fn oversized_ledger_write_is_refused_before_any_file_is_written() {
     let path = volume.directory().join("ledger.json");
     let before = fs::read(&path).unwrap();
     let entries = fs::read_dir(volume.directory()).unwrap().count();
-    assert_eq!(volume.write_ledger(&ledger), Err(Unknown::Capacity));
+    assert_eq!(
+        volume.write_ledger(&ledger),
+        Err(Unknown::Invalid("capacity ledger full"))
+    );
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read_dir(volume.directory()).unwrap().count(), entries);
 }
@@ -1148,4 +1154,73 @@ fn replaced_lock_file_refuses_after_locking() {
         check_lock_path(&file, &path),
         Err(Unknown::Invalid("capacity lock replaced"))
     );
+}
+
+/// The threads that have found a ledger lock held ([`lock`]'s test seam).
+static LOCK_WAITERS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Called by [`lock`] while this thread waits for a held lock.
+pub(super) fn waiting_for_lock() {
+    let id = std::thread::current().id();
+    let mut waiters = LOCK_WAITERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !waiters.contains(&id) {
+        waiters.push(id);
+    }
+}
+
+/// C1'' review (LR6b): `locked` checks the root's identity again once it
+/// holds the lock. A reserve that passed the first check and is waiting for
+/// the lock when the root path is made to name another directory (one that
+/// holds the same capacity directory, lock file and ledger, so the lock's own
+/// inode check passes) refuses `Invalid("volume identity")` and writes
+/// nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_root_replaced_while_a_reserve_waits_for_the_lock_is_refused_after_locking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let volume = Volume::open_path(&root, &profile()).unwrap();
+    inject_measurement(
+        &root,
+        Some(Measured {
+            used: 100,
+            available_bytes: 1000,
+            available_inodes: 100,
+        }),
+    );
+    let work = volume.work(&"a".repeat(32), "restore");
+    let sample = work.sample().unwrap();
+    let ledger = volume.directory().join("ledger.json");
+    let before = fs::read(&ledger).unwrap();
+    let holder = regular(&volume.directory().join("ledger.lock"), true).unwrap();
+    lock(&holder, true).unwrap();
+    let contender = std::thread::spawn(move || work.reserve_atomic(&sample, &peak()));
+    let id = contender.thread().id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !LOCK_WAITERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&id)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reserve never waited for the lock"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let replacement = dir.path().join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    fs::rename(root.join(CAPACITY_DIR), replacement.join(CAPACITY_DIR)).unwrap();
+    fs::rename(&root, dir.path().join("replaced")).unwrap();
+    fs::rename(&replacement, &root).unwrap();
+    drop(holder);
+    assert_eq!(
+        contender.join().unwrap(),
+        Err(Unknown::Invalid("volume identity"))
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), before);
 }

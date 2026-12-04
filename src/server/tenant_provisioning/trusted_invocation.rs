@@ -40,15 +40,21 @@ use axum::http::StatusCode;
 use super::{ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded};
 use crate::server::{
     authority::{AuthorityStore, WriterProfile},
-    cloud_backup::{ObjectStore, Sets, Target, azure},
+    cloud_backup::{ObjectStore, Sets, Target, azure, is_sha256, sha_hex},
     control_state::{self, Objects},
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
-        qualification::{ArtifactRef, CampaignBinding, TrustedStoreScope},
+        qualification::{
+            ArtifactRef, AuthenticatedAcceptor, CampaignBinding, D9Candidate, LiveBindings,
+            Prerequisite, Runtime, S7Evidence, TrustedStoreScope,
+        },
     },
     image_quarantine::{self, Evidence, Unknown, records::RecordOwnership},
     reader_apply::closure::{self, ClosureError},
-    writer_authority::image::membership::{MembershipOwnership, Seal},
+    writer_authority::image::{
+        capacity::CapacityFile,
+        membership::{MembershipOwnership, Seal},
+    },
 };
 
 /// The trusted clock: the server's own, never a request's.
@@ -603,6 +609,149 @@ impl TrustedInvocation {
                 owned,
             }),
         })
+    }
+}
+
+/// A reader that has no authentic accepted input yet. G's finalized
+/// contract makes each such reader refuse explicitly.
+fn unauthentic(what: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "qualification_missing",
+        format!(
+            "DD-009 E7 lane I: no authentic {what} exists yet, so no invocation qualifies a suffix: the slot, the reservation and the guard stay held"
+        ),
+    )
+}
+
+/// A retained artifact that is not what its reference names.
+fn unretained(what: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "qualification_missing",
+        format!("DD-009 E7 lane I: the retained artifact {what}"),
+    )
+}
+
+/// G's bound on one retained artifact.
+const MAX_ARTIFACT: u64 = 1024 * 1024;
+
+/// G's `LiveBindings` over one invocation (amendment 3, the G view). It
+/// reads only through the invocation:
+/// - `now_unix_ms` is its trusted clock, and `trusted_binding` its
+///   binding, whose product half `connect` resolved live;
+/// - `operations_store` is the operations pair's store and scope prefix;
+/// - `artifact` reads only a content-addressed name (`objects/<raw
+///   SHA-256>`) through the evidence pair, under its prefix, and refuses
+///   unless the read's ETag is the reference's retention revision, and its
+///   length and raw SHA-256 are the reference's;
+/// - `verify_target` requires the retained archive target to be the exact
+///   bytes `connect` read, whose digest is the binding's.
+///
+/// Every other reader needs an authentic accepted input the product does
+/// not have yet, so it refuses `qualification_missing`, naming the input.
+/// No invocation qualifies a suffix until they exist.
+impl LiveBindings for TrustedInvocation {
+    fn runtime(&self) -> Result<Runtime, ApiError> {
+        Err(unauthentic(
+            "observation of the running image's admitted digest",
+        ))
+    }
+
+    fn capacity_file(&self) -> Result<Vec<u8>, ApiError> {
+        Err(unauthentic(
+            "admitted capacity file of the successor (S2's evidence)",
+        ))
+    }
+
+    fn artifact(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, ApiError> {
+        if !is_sha256(&artifact.raw_sha256)
+            || artifact.name != format!("objects/{}", artifact.raw_sha256)
+            || !(1..=MAX_ARTIFACT).contains(&artifact.byte_length)
+        {
+            return Err(unretained("reference is not a bounded content address"));
+        }
+        let evidence = &self.evidence;
+        let blob = evidence
+            .store
+            .get(
+                &format!("{}{}", evidence.scope.prefix, artifact.name),
+                MAX_ARTIFACT,
+            )
+            .map_err(|error| unretained(&format!("could not be read: {error:?}")))?;
+        if blob.etag != artifact.retention_revision {
+            return Err(unretained("is not at its retention revision"));
+        }
+        if blob.bytes.len() as u64 != artifact.byte_length
+            || sha_hex(&blob.bytes) != artifact.raw_sha256
+        {
+            return Err(unretained("is not the bytes its reference names"));
+        }
+        Ok(blob.bytes)
+    }
+
+    fn now_unix_ms(&self) -> Result<u64, ApiError> {
+        (self.clock)()
+    }
+
+    fn trusted_binding(&self) -> Result<CampaignBinding, ApiError> {
+        Ok(self.binding.clone())
+    }
+
+    fn operations_store(&self) -> Result<(&dyn ObjectStore, &str), ApiError> {
+        Ok((
+            self.operations.store.as_ref(),
+            self.operations.scope.prefix.as_str(),
+        ))
+    }
+
+    fn acceptance_provenance(
+        &self,
+        _: &CampaignBinding,
+        _: &str,
+        _: &[u8],
+        _: &str,
+    ) -> Result<(), ApiError> {
+        Err(unauthentic(
+            "authentication of the acceptance's publisher and protected create-only retention",
+        ))
+    }
+
+    fn authorize(&self, _: &D9Candidate, _: &AuthenticatedAcceptor) -> Result<(), ApiError> {
+        Err(unauthentic(
+            "committed acceptor policy and current authorization of the acceptor",
+        ))
+    }
+
+    fn verify_target(&self, candidate: &D9Candidate) -> Result<(), ApiError> {
+        if self.artifact(&candidate.archive_target)? != self.archive_target_bytes
+            || candidate.archive_target_digest != self.binding.archive_target_digest
+        {
+            return Err(unretained(
+                "archive target is not the target this invocation connected with",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_prerequisite(&self, _: &CampaignBinding, _: &Prerequisite) -> Result<(), ApiError> {
+        Err(unauthentic("accepted S2 C, S3 B2 or CR-S4-1 capability"))
+    }
+
+    fn verify_capacity(&self, _: &D9Candidate, _: &CapacityFile) -> Result<(), ApiError> {
+        Err(unauthentic(
+            "accepted measurement, envelope and live volume sample (S2)",
+        ))
+    }
+
+    fn verify_s7(&self, _: &CampaignBinding, _: &S7Evidence) -> Result<(), ApiError> {
+        Err(unauthentic("immutable S7 CI provenance"))
+    }
+
+    fn verify_wp_b1(&self, _: &D9Candidate) -> Result<(), ApiError> {
+        Err(unauthentic(
+            "WP-B1 verification of the candidate's seed-origin chain",
+        ))
     }
 }
 

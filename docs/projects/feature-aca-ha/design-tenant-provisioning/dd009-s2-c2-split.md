@@ -74,7 +74,7 @@ pub(in crate::server) struct VolumeMeasurement {
 
 - **Flags.** Exactly one flag, `--writer-image-root <dir>`: required, given once, parsed with `gateway_mode::flags`.
   - Anything else is `invalid_arguments: …; usage: vlite-server writer-image-probe --writer-image-root <dir>`. The error never echoes a value.
-  - No environment variable is read: neither `VLITE_WRITER_PROFILE` nor any other `VLITE_*`.
+  - No VLite configuration variable is read: neither `VLITE_WRITER_PROFILE` nor any other `VLITE_*`. The probe connects to no store, so it reads no managed-identity endpoint either.
 - **The measured directory:**
   - An existing root must be a directory and not a symlink (`symlink_metadata`). It is measured itself: `"measured": "root"`.
   - For an absent root, its parent must exist, as a directory that is not a symlink, and is measured: `"measured": "parent"`. The root is never created.
@@ -382,6 +382,7 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
   - `AttemptWork` over C1's ledger and C2b's journal at `<attempt>/work/`, including `reclaim_spool` and the mandatory-port flip (503 `writer_attempt_work_unavailable`), in the same batch.
   - The F5 one-thread pin.
   - **LR6b** (agent reading: no document defines it). Two real `vlite-server` disposable starts on Linux share one image root and one capacity file, at that volume's capacity boundary. Exactly one reserves and proceeds. The other refuses 507 `writer_image_space_insufficient` before any intent, attempt directory or download.
+    - Superseded as a definition: the coordinator's later C1″ message defines LR6b as the mutant that skips `Volume::locked`'s identity check after the lock. Its killer is recorded in `dd009-s2-image.md`, "C1″ LR6b". The two-start test stays as boundary coverage.
   - Integration of C2a and C2b, and their runbook rows.
 - To keep the replay conflict-free, C2d adds nothing at the end of `tests/server_cli.rs`, and nothing next to the new lines in `image.rs`, `server.rs`, `vlite-server.rs`'s `USAGE` and command pattern, or `HA-ACA.md`. It does not touch `capacity.rs`'s platform functions.
 
@@ -391,4 +392,4 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
 2. Upload debt stays in the journal's open state and counts in B_s (above). This follows the C1″ review ruling, which is stricter than 31(c) item 2's description of the open state. A store outage of about a day then closes archive work until a new attempt. B_s could be raised instead, with a matching `SUMMARY_MAX_BYTES` at about 2.5 KiB per item.
 3. `Unsettled` spools leave the open state, and their charge stays in C1's ledger, as ruling 1 has it.
 4. A journal is only ever created, never reopened for writing: no resume.
-5. LR6b is read as stated under C2d.
+5. LR6b is read as stated under C2d. (Superseded: the C1″ message later defined LR6b; see C2d.)
