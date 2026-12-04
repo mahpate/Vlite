@@ -132,6 +132,7 @@ function New-BlobService {
         if ($fault.Contains('Status')) {
             $failure = @{}
             if ($fault.Code) { $failure['x-ms-error-code'] = $fault.Code }
+            if ($fault.Contains('RetryAfter')) { $failure['Retry-After'] = $fault.RetryAfter }
             return @{ StatusCode = $fault.Status; Headers = $failure; Body = [byte[]]::new(0) }
         }
         if ($fault.Contains('ETag')) { if ($null -eq $fault.ETag) { $answer.Headers.Remove('ETag') } else { $answer.Headers['ETag'] = $fault.ETag } }
@@ -759,6 +760,112 @@ Assert ($later.retention_revision -ceq $first.retention_revision -and $case.Serv
 $null = Add-Blob $case.Service (Get-Name $phase2) $forged 'application/json'
 Refuses { New-VLiteS8C4Artifact $phase2 'application/json' $retention } 'conflict'
 Assert (-not $retention.refs.ContainsKey($phase2Sha)) 'C4: a refused publish leaves no reference'
+
+# --- h-wiring D2: the readiness probe (coordinator ruling, 2026-12-04) ---------------------------------------------
+# Before phase 2's first publish, GETs of the reserved name objects/ + 64 zeros, which no publish writes (a name is its
+# bytes' raw SHA-256), relative to the prefix: 404 BlobNotFound is ready. A 403 (the run actor's grant not yet
+# effective), a GET with no answer (a failed exchange or body read, or a body past its deadline, ruling 5), a 408, a
+# 429 or a 5xx polls again 15 s later, within one bound of 40 GETs; a 408, 429 or 5xx waits its Retry-After seconds
+# instead when that is longer, at most 600. A 200 refuses foreign-object, any other answer and the sender's own
+# refusals refuse at once, and the bound spent refuses not-ready.
+$readyName = 'objects/' + ('0' * 64)
+function New-ScriptedSend($Service, [object[]]$Script) {
+    # Each call takes the next entry: a string is what the sender throws; $null passes the request to the service.
+    $queue = [Collections.Generic.Queue[object]]::new()
+    foreach ($entry in $Script) { $queue.Enqueue($entry) }
+    $send = $Service.Send
+    $calls = [Collections.Generic.List[string]]::new()
+    return @{ Calls = $calls; Send = {
+            param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+            $calls.Add("$Method $Url")
+            if ($queue.Count -gt 0) { $next = $queue.Dequeue(); if ($null -ne $next) { throw $next } }
+            & $send $Method $Url $Body $Headers
+        }.GetNewClosure() }
+}
+function Wait-Ready($Case, [scriptblock]$Send = $Case.Service.Send) { Wait-VLiteS8EvidenceReady $Case.Target $Send $Case.Sleep }
+$case = New-Case ''
+$ready = Wait-Ready $case
+Assert ((Get-VLiteS8SortedKeys $ready) -ceq 'answers,polls,waits' -and $ready.polls -eq 1 -and (@($ready.answers) -join ',') -ceq '404' -and
+    @($ready.waits).Count -eq 0 -and $case.Sleeps.Count -eq 0) "ready: a first 404 BlobNotFound is not ready at once: $(ConvertTo-Json $ready -Compress)"
+Assert ((Get-Methods $case.Service) -ceq 'GET' -and $case.Service.Requests[0].Url -ceq (Get-Url $case $readyName) -and
+    (Get-HeaderList $case.Service.Requests[0].Headers) -ceq 'x-ms-version=2023-11-03' -and $case.Service.Writes -eq 0) 'ready: the probe is not one GET of the reserved name with x-ms-version alone'
+$case = New-Case
+$null = Wait-Ready $case
+Assert ($case.Service.Requests[0].Url -ceq "$($containerUrl)evidence/$readyName") 'ready: the reserved name is not relative to the prefix'
+# The run actor's grant takes effect: 403s, then 404.
+$case = New-Case ''
+foreach ($n in 1..2) { $case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch'; RetryAfter = '120' }) }
+$ready = Wait-Ready $case
+Assert ($ready.polls -eq 3 -and (@($ready.answers) -join ',') -ceq '403,403,404' -and (@($ready.waits) -join ',') -ceq '15,15' -and
+    ($case.Sleeps -join ',') -ceq '15,15' -and (Get-Methods $case.Service) -ceq 'GET,GET,GET') "ready: 403s are not polled 15 s apart until the 404 (a 403's Retry-After unused): $(ConvertTo-Json $ready -Compress)"
+# 408, 429 and 5xx: the same bound, each after its Retry-After when longer, at most 600 s; only delta-seconds count.
+$case = New-Case ''
+foreach ($fault in @(@{ Status = 429; Code = 'TooManyRequests'; RetryAfter = '30' }, @{ Status = 503; Code = 'ServerBusy'; RetryAfter = '5' },
+    @{ Status = 500; Code = 'InternalError'; RetryAfter = '100000' }, @{ Status = 429; Code = 'TooManyRequests'; RetryAfter = 'Wed, 21 Oct 2026 07:28:00 GMT' },
+    @{ Status = 408; Code = 'OperationTimedOut'; RetryAfter = '45' }, @{ Status = 502; Code = '' }, @{ Status = 599; Code = '' })) {
+    $fault.Method = 'GET'
+    $case.Service.Faults.Add($fault)
+}
+$ready = Wait-Ready $case
+Assert ($ready.polls -eq 8 -and (@($ready.answers) -join ',') -ceq '429,503,500,429,408,502,599,404' -and
+    (@($ready.waits) -join ',') -ceq '30,15,600,15,45,15,15' -and ($case.Sleeps -join ',') -ceq '30,15,600,15,45,15,15') "ready: 408, 429 and 5xx are not polled after their Retry-After, at most 600 s: $(ConvertTo-Json $ready -Compress)"
+# No answer: a failed exchange, a body that did not arrive whole or passed its deadline, or a Send that threw.
+$case = New-Case ''
+$scripted = New-ScriptedSend $case.Service @('s8_evidence_refused: send', 's8_evidence_refused: receive', 's8_evidence_refused: deadline',
+    'fixture: the connection was reset', $null)
+$ready = Wait-Ready $case $scripted.Send
+Assert ($ready.polls -eq 5 -and (@($ready.answers) -join ',') -ceq 'none,none,none,none,404' -and (@($ready.waits) -join ',') -ceq '15,15,15,15' -and
+    $scripted.Calls.Count -eq 5) "ready: a GET with no answer is not polled again: $(ConvertTo-Json $ready -Compress)"
+# The sender's own refusals are not transient: they refuse at once, as themselves.
+foreach ($rule in @('token', 'url', 'header', 'method', 'body', 'response-size')) {
+    $case = New-Case ''
+    $scripted = New-ScriptedSend $case.Service @("s8_evidence_refused: $rule")
+    Refuses { Wait-Ready $case $scripted.Send } $rule
+    Assert ($scripted.Calls.Count -eq 1 -and $case.Sleeps.Count -eq 0) "ready: the sender's $rule refusal was polled again"
+}
+# The bound: 40 GETs, 39 waits, however the answers mix.
+$case = New-Case ''
+foreach ($n in 1..40) { $case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' }) }
+Refuses { Wait-Ready $case } 'not-ready'
+Assert ((Get-Methods $case.Service) -ceq ((@('GET') * 40) -join ',') -and $case.Sleeps.Count -eq 39 -and @($case.Sleeps | Where-Object { $_ -ne 15 }).Count -eq 0) 'ready: 40 403s are not the bound, 15 s apart'
+$case = New-Case ''
+foreach ($n in 1..20) { $case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' }) }
+foreach ($n in 1..20) { $case.Service.Faults.Add(@{ Method = 'GET'; Status = 503; Code = 'ServerBusy' }) }
+$case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' })
+Refuses { Wait-Ready $case } 'not-ready'
+Assert ($case.Service.Requests.Count -eq 40 -and $case.Service.Faults.Count -eq 1) 'ready: 403s and 503s do not share one bound of 40 GETs'
+$case = New-Case ''
+foreach ($n in 1..39) { $case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' }) }
+$ready = Wait-Ready $case
+Assert ($ready.polls -eq 40 -and @($ready.waits).Count -eq 39) 'ready: a 404 at the 40th GET is not ready'
+# A foreign object under the reserved name refuses, and so does any other answer, each after one GET.
+$case = New-Case ''
+$null = Add-Blob $case.Service $readyName $phase1 'application/json' ''
+Refuses { Wait-Ready $case } 'foreign-object'
+Assert ((Get-Methods $case.Service) -ceq 'GET' -and $case.Sleeps.Count -eq 0) 'ready: a 200 under the reserved name was polled again'
+foreach ($fault in @(@{ Status = 404; Code = 'ContainerNotFound' }, @{ Status = 404; Code = '' }, @{ Status = 401; Code = 'InvalidAuthenticationInfo' },
+    @{ Status = 400; Code = 'InvalidUri' }, @{ Status = 409; Code = 'LeaseIdMissing' }, @{ Status = 412; Code = 'ConditionNotMet' }, @{ Status = 304; Code = '' },
+    @{ Status = 206; Code = '' })) {
+    $case = New-Case ''
+    $fault.Method = 'GET'
+    $case.Service.Faults.Add($fault)
+    Refuses { Wait-Ready $case } ("http $($fault.Status) $($fault.Code)").TrimEnd()
+    Assert ((Get-Methods $case.Service) -ceq 'GET' -and $case.Sleeps.Count -eq 0) "ready: a $($fault.Status) $($fault.Code) was polled again"
+}
+Refuses { Wait-VLiteS8EvidenceReady @{ account = $account; container = 's8-evidence' } $case.Service.Send $case.Sleep } 'target'
+# Ruling 5 through the live sender: a body past its deadline is a GET with no answer, polled again within the bound.
+$case = New-Case ''
+$bridge = New-StallingExchange $case.Service @('GET')
+$ready = Wait-VLiteS8EvidenceReady $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+Assert ($ready.polls -eq 2 -and (@($ready.answers) -join ',') -ceq 'none,404' -and (@($ready.waits) -join ',') -ceq '15' -and
+    (Get-Methods $case.Service) -ceq 'GET,GET') "ready: a stalled body was not a GET with no answer, polled again: $(ConvertTo-Json $ready -Compress)"
+Assert ($bridge.Bodies.Count -eq 1 -and $bridge.Bodies[0].Disposed -and -not $bridge.Bodies[0].OuterBoundReached) 'ready: the stalled probe body was not disposed at its deadline'
+$case = New-Case ''
+$bridge = New-StallingExchange $case.Service (@('GET') * 40)
+$outcome = Measure-VLiteS8Read { Wait-VLiteS8EvidenceReady $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 100) $case.Sleep }
+$script:Messages.Add($outcome.Message)
+Assert ($outcome.Message -ceq 's8_evidence_refused: not-ready' -and $case.Service.Requests.Count -eq 40 -and $case.Sleeps.Count -eq 39 -and
+    @($bridge.Bodies | Where-Object { -not $_.Disposed -or $_.OuterBoundReached }).Count -eq 0) "ready: 40 stalled bodies are not the bound: '$($outcome.Message)'"
 
 # --- Invariants over every request the suite made -----------------------------------------------------------------
 $all = @(foreach ($service in $script:Services) { $service.Requests })

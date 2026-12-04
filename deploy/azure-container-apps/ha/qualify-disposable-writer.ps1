@@ -1416,16 +1416,115 @@ function ConvertTo-VLiteS8PreflightRecord($Preflight) {
             responseSha256 = $access.responseSha256 } }
 }
 
+# h-wiring steps 4 to 6 (coordinator rulings on D1 to D3, 2026-12-04): their pinned stops, the evidence container and
+# the drv grants' floor. Phase 2 stops on each; the run's normal cleanup then removes it, so it reruns cleanly.
+$script:VLiteS8EvidenceNotReady = 'the run actor''s grant on the evidence container did not take effect within 40 GETs 15 s apart (h-wiring D2); phase 2 stops, and cleanup removes the run'
+$script:VLiteS8PreflightEvidenceRefusal = 'the LA preflight''s evidence does not read back as the SHA-256 the phase-2 result recorded (h-wiring D1); phase 2 stops'
+$script:VLiteS8DrvGrantSeconds = 600
+$script:VLiteS8SeedStop = 'the seed step''s execution did not end Succeeded: drv archive grants not yet effective, or another seed-publish failure, since its output is never read (h-wiring D2 and D3); phase 2 stops, and cleanup removes the run so it reruns cleanly'
+$script:VLiteS8BindingStop = 'the binding step''s execution did not end Succeeded (campaign-binding is the seed''s check, h-wiring D3); phase 2 stops before the checkpoint'
+$script:VLiteS8BindingPending = 'the binding step''s four marker lines were not in the workspace within the read''s bound; phase 2 stops before the checkpoint'
+# campaign-binding's four marker lines, in order (item 0 amendments 2 and 3).
+$script:VLiteS8BindingMarkers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1', 'vlite.dd009-seed-intent/1', 'vlite.dd009-seed-receipt/1')
+# The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3).
+$script:VLiteS8PhaseTwoSteps = @('seed', 'binding')
+
+function Get-VLiteS8EvidenceTarget($Plan) {
+    # The run's evidence container, s8-evidence in the archive's account (P4), with no prefix.
+    $account = (Get-VLiteS8RunIds $Plan.runId).account
+    return @{ account = $account.Substring($account.LastIndexOf('/') + 1); container = 's8-evidence'; prefix = '' }
+}
+
+function Publish-VLiteS8PreflightEvidence($Preflight, $Record, $Retention, $Target, [scriptblock]$Send) {
+    # h-wiring D1: the preflight ran before the evidence container existed, so its exact bytes waited in memory: each ARM
+    # read's response, the query's text and its deciding response. Once the container is ready they are its first
+    # objects, each published create-only, read back as packet B reads it and compared with the SHA-256 the phase-2
+    # result recorded at the preflight. The references are returned only when every one matches, so nothing is ever
+    # kept under a provisional revision; any mismatch refuses.
+    $items = [Collections.Generic.List[object]]::new()
+    $reads = @($Preflight.reads)
+    for ($i = 0; $i -lt $reads.Count; $i++) {
+        $items.Add(@{ bytes = $reads[$i].response; media = 'application/json'; sha256 = $Record.reads[$i].responseSha256 })
+    }
+    $items.Add(@{ bytes = $Preflight.queryAccess.query; media = 'text/plain'; sha256 = $Record.queryAccess.querySha256 })
+    $items.Add(@{ bytes = $Preflight.queryAccess.response; media = 'application/json'; sha256 = $Record.queryAccess.responseSha256 })
+    $refs = [Collections.Generic.List[object]]::new()
+    foreach ($item in $items) {
+        if ($item.bytes -isnot [byte[]] -or $item.sha256 -isnot [string] -or (Get-VLiteS8Sha256 $item.bytes) -cne $item.sha256) {
+            throw $script:VLiteS8PreflightEvidenceRefusal
+        }
+        # The publisher's own readback and packet B's read both compare the bytes; either mismatch is the pinned refusal.
+        try {
+            $ref = New-VLiteS8C4Artifact $item.bytes $item.media $Retention
+            $read = Read-VLiteS8EvidenceObject $Target $ref $Send
+        } catch { if ($_.Exception.Message -ceq 's8_evidence_refused: readback') { throw $script:VLiteS8PreflightEvidenceRefusal }; throw }
+        if ($ref.raw_sha256 -cne $item.sha256 -or (Get-VLiteS8Sha256 $read) -cne $item.sha256 -or -not (Test-VLiteS8EvidenceSameBytes $read $item.bytes)) {
+            throw $script:VLiteS8PreflightEvidenceRefusal
+        }
+        $refs.Add($ref)
+    }
+    return @{ reads = @($refs | Select-Object -First $reads.Count); query = $refs[$reads.Count]; response = $refs[$reads.Count + 1] }
+}
+
+function Wait-VLiteS8DrvGrants($Plan, $Ledger, [scriptblock]$Clock, [scriptblock]$Sleep) {
+    # h-wiring D2(b): drv's grants take effect some minutes after their creates, and the seed step is their first use,
+    # so it starts no earlier than 600 s after the last drv grant's confirmation (its ledger endedAtUtc), by the
+    # phase-2 clock and sleep. Returns that confirmation, the floor, the start and each wait, for the phase-2 result.
+    $last = $null
+    foreach ($grant in @($Plan.grants | Where-Object { $_.assigneeRole -ceq 'drv' })) {
+        $confirmed = @($Ledger | Where-Object { $_.resourceId -ceq $grant.id -and $_.result -ceq 'Confirmed' })
+        $at = [DateTimeOffset]::MinValue
+        if ($confirmed.Count -ne 1 -or $confirmed[0].endedAtUtc -isnot [string] -or
+            -not [DateTimeOffset]::TryParse($confirmed[0].endedAtUtc, [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$at)) { throw 'the seed step waits for each drv grant''s ledgered confirmation' }
+        if ($null -eq $last -or $at.UtcDateTime -gt $last) { $last = $at.UtcDateTime }
+    }
+    if ($null -eq $last) { throw 'the seed step waits for each drv grant''s ledgered confirmation' }
+    $notBefore = $last.AddSeconds($script:VLiteS8DrvGrantSeconds)
+    $waits = [Collections.Generic.List[int]]::new()
+    while ($true) {
+        $now = & $Clock
+        if ($now -isnot [DateTime] -or $now.Kind -ne [DateTimeKind]::Utc) { throw 'the phase-2 clock gives no UTC time' }
+        $remaining = ($notBefore - $now).TotalSeconds
+        if ($remaining -le 0) { break }
+        # A sleep of the time left passes the floor; a clock that does not move refuses instead of waiting on.
+        if ($waits.Count -ge 3) { throw "the phase-2 clock did not pass the drv grants' $($script:VLiteS8DrvGrantSeconds) s floor" }
+        $seconds = [int][Math]::Ceiling($remaining)
+        $waits.Add($seconds)
+        $null = & $Sleep $seconds
+    }
+    $format = "yyyy-MM-dd'T'HH':'mm':'ss.fffffff'Z'"
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    return @{ lastGrantConfirmedAtUtc = $last.ToString($format, $culture); notBeforeUtc = $notBefore.ToString($format, $culture)
+        startedAtUtc = $now.ToString($format, $culture); waits = $waits.ToArray() }
+}
+
+function New-VLiteS8BindingReader($Channel, [string]$JobName, [DateTime]$NotBeforeUtc, $Retention) {
+    # The binding step's ReadOutput: after its execution Succeeded, its four marker lines through the log channel, in
+    # order, with the query and its deciding response retained. An execution that did not succeed has nothing to read.
+    # The closure carries the function it calls, since it may run where this file's functions are out of scope.
+    $read = ${function:Read-VLiteS8StepOutput}
+    $markers = $script:VLiteS8BindingMarkers
+    return {
+        param($Result)
+        if ($Result.status -cne 'Succeeded') { return $null }
+        & $read $Channel $JobName $Result.execution $markers $NotBeforeUtc $Retention
+    }.GetNewClosure()
+}
+
 function Invoke-VLiteS8PhaseTwo {
-    # Phase 2 up to the scenario steps, offline-testable: the transport, the keygen runner, the run-actor probe,
-    # the log and evidence senders and the clock are injected, and the CLI refuses Run until the coordinator's go.
-    # It validates the inputs, refuses a live run without the producer policy approval (h-wiring D4), and makes the
-    # keygen material before any Azure call. Its first Azure step is Start-VLiteS8PhaseTwo (the bound phase-1
-    # baseline plus exactly the run ACR); then the authenticated principal must be the plan's runActor (decision 36
-    # item 6: its grant names it, by the exact object ID); then the LA preflight (h-wiring: before any write, with
-    # its bytes buffered, D1); then the environment's core quota (item 5 condition 6: room for the run and its step
-    # jobs, read before any write), then the registry import and the slice-D2 creates, then the apps and the job.
-    # Result is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded.
+    # Phase 2 up to the checkpoint, offline-testable: the transport, the keygen runner, the run-actor probe, the log and
+    # evidence senders and the clock are injected, and the CLI refuses Run until the coordinator's go. It validates
+    # the inputs, refuses a live run without the producer policy approval (h-wiring D4), and makes the keygen material
+    # before any Azure call. Its first Azure step is Start-VLiteS8PhaseTwo (the bound phase-1 baseline plus exactly
+    # the run ACR); then the authenticated principal must be the plan's runActor (decision 36 item 6: its grant names
+    # it, by the exact object ID); then the LA preflight (h-wiring: before any write, with its bytes buffered, D1);
+    # then the environment's core quota (item 5 condition 6: room for the run and its step jobs, read before any
+    # write), then the registry import and the slice-D2 creates, then the apps and the job. Then (h-wiring steps 4 to
+    # 6) the evidence container's readiness for the run actor (D2), the preflight's buffered evidence published there
+    # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
+    # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
+    # product half. Result is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
@@ -1469,6 +1568,25 @@ function Invoke-VLiteS8PhaseTwo {
     Invoke-VLiteS8Provision $plan $ledger $Transport $persist
     $secrets = Invoke-VLiteS8ProvisionApps $plan $ledger $script:VLiteS8AppOrder $material $Transport $persist
     $Result.secrets = $secrets
+    # h-wiring step 4 (D2): the run actor's writes to the evidence container wait for its grant to take effect.
+    $target = Get-VLiteS8EvidenceTarget $plan
+    try { $Result.evidenceReady = Wait-VLiteS8EvidenceReady $target $built.Evidence $Sleep }
+    catch { if ($_.Exception.Message -ceq 's8_evidence_refused: not-ready') { throw $script:VLiteS8EvidenceNotReady }; throw }
+    $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $built.Evidence $Sleep)
+    $Result.preflightEvidence = Publish-VLiteS8PreflightEvidence $preflight $Result.preflight $retention $target $built.Evidence
+    # Step 5 (D2, D3): the seed, from the run identity and its derived seed ID, no earlier than drv's grants' floor.
+    $Result.drvGrants = Wait-VLiteS8DrvGrants $plan $ledger $Clock $Sleep
+    $seedValues = [ordered]@{ installation = $Inputs.identity.installationId; scope = $Inputs.identity.scopeId
+        seed = (Get-VLiteS8SeedId $plan.runId); tenant = $Inputs.identity.tenantId }
+    $Result.seed = Invoke-VLiteS8DriverStep $plan $ledger 'seed' $seedValues $material $Transport $persist
+    if ($Result.seed.status -cne 'Succeeded') { throw $script:VLiteS8SeedStop }
+    # Step 6: the binding over the control object the gateway reads; its lines are read from just before its start.
+    $bindingValues = [ordered]@{ object = $plan.documents['gateway-config'].json.control_state.object; tenant = $Inputs.identity.tenantId }
+    $reader = New-VLiteS8BindingReader $channel (Get-VLiteS8StepJobName $plan.runId 'binding') (& $Clock) $retention
+    $Result.binding = Invoke-VLiteS8DriverStep $plan $ledger 'binding' $bindingValues $material $Transport $persist -ReadOutput $reader
+    if ($Result.binding.status -cne 'Succeeded') { throw $script:VLiteS8BindingStop }
+    if ($Result.binding.output.status -cne 'Found') { throw $script:VLiteS8BindingPending }
+    $Result.product = ConvertFrom-VLiteS8C4ProductLines ([string[]]@($Result.binding.output.lines.Values))
     return $Result
 }
 

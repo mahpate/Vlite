@@ -12,6 +12,7 @@ Assert-VLiteS8EvidenceTarget Target                 -> refuses `target` unless e
 New-VLiteS8EvidenceSender [TimeoutSeconds]          -> the live Send(method, url, body, headers)
 New-VLiteS8EvidencePublisher Target [Send] [Sleep]  -> the C4 Publish(name, bytes, media_type)
 Read-VLiteS8EvidenceObject Target Ref [Send]        -> an ArtifactRef's exact bytes, checked as packet B checks them
+Wait-VLiteS8EvidenceReady Target [Send] [Sleep]     -> @{ polls; answers; waits } once the run actor can use the container
 
 A Send returns @{ StatusCode = <int>; Headers = <case-insensitive map>; Body = <byte[]> }. The live one
 sends only GET and PUT, only to https://<account>.blob.core.windows.net/, with an Azure CLI token for
@@ -30,6 +31,15 @@ Publish(name, bytes, media_type), where name is objects/<raw SHA-256 of bytes>, 
   all, then `unavailable`.
 - Any other status refuses `http <status> <x-ms-error-code>`.
 Refusals throw `s8_evidence_refused: <rule>`.
+
+Wait-VLiteS8EvidenceReady (h-wiring D2, coordinator ruling 2026-12-04) runs before phase 2's first publish, since the
+run actor's grant on the container takes effect some minutes after its create: GETs of the reserved name objects/ + 64
+zeros, which no publish writes (a name is its bytes' raw SHA-256), 15 s apart and at most 40. 404 BlobNotFound is
+ready. A 403, a GET with no answer (the exchange failed, or its body did not arrive whole or passed its deadline,
+ruling 5), a 408, a 429 or a 5xx polls again within the same bound; a 408, 429 or 5xx after its Retry-After
+delta-seconds when that is longer, at most 600. A 200 refuses `foreign-object`: an object no run writes is there. Any
+other answer, and the sender's own refusals (its URL, header, method, body, token and size rules), refuse at once;
+the bound spent refuses `not-ready`.
 #>
 
 # qualify-disposable-writer.ps1 loads this module, so it is imported only when this loads alone.
@@ -60,6 +70,14 @@ $script:VLiteS8EvidenceContainerPattern = '[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,
 # A path segment never ends in '.': .NET Framework's Uri strips a segment's trailing dots, so 5.1 would
 # address another blob. That also refuses the '.' and '..' segments.
 $script:VLiteS8EvidenceSegmentPattern = '[a-z0-9._-]*[a-z0-9_-]'
+# h-wiring D2: the readiness probe's reserved name and its bound, 40 GETs 15 s apart, and the longest Retry-After it
+# honors. A GET with no answer is one of these sender refusals: the exchange failed, or its body did not arrive whole
+# or passed its deadline (ruling 5).
+$script:VLiteS8EvidenceReadyName = 'objects/' + ('0' * 64)
+$script:VLiteS8EvidenceReadyPolls = 40
+$script:VLiteS8EvidenceReadySeconds = 15
+$script:VLiteS8EvidenceRetryAfterMaxSeconds = 600
+$script:VLiteS8EvidenceNoAnswer = @('send', 'receive', 'deadline')
 
 function Assert-VLiteS8EvidenceTarget($Target) {
     # get_Keys and get_Count: a key named Keys or Count would otherwise answer .Keys or .Count itself.
@@ -276,9 +294,13 @@ function New-VLiteS8EvidenceState($Target, [scriptblock]$Send, [scriptblock]$Sle
         Publish = ${function:Invoke-VLiteS8EvidencePublish} }
 }
 
-function Invoke-VLiteS8EvidenceRequest($State, [string]$Method, [string]$Url, [byte[]]$Body, $Headers) {
-    # One call of the Send. A throw or a malformed answer is $null, an unknown outcome; its message is dropped.
-    try { $answer = @(& $State.Send $Method $Url $Body $Headers) } catch { return $null }
+function Invoke-VLiteS8EvidenceRequest($State, [string]$Method, [string]$Url, [byte[]]$Body, $Headers, $Outcome = $null) {
+    # One call of the Send. A throw or a malformed answer is $null, an unknown outcome; its message is dropped. Outcome
+    # (the readiness probe's map) keeps one fact of a throw: the rule of the sender's refusal, when it was one.
+    try { $answer = @(& $State.Send $Method $Url $Body $Headers) } catch {
+        if ($Outcome -is [Collections.IDictionary] -and $_.Exception.Message -cmatch '\As8_evidence_refused: ([a-z-]{1,32})\z') { $Outcome.rule = $Matches[1] }
+        return $null
+    }
     if ($answer.Count -ne 1 -or $answer[0] -isnot [Collections.IDictionary]) { return $null }
     $status = $answer[0]['StatusCode']
     $headers = $answer[0]['Headers']
@@ -374,4 +396,40 @@ function Read-VLiteS8EvidenceObject($Target, $Ref, [scriptblock]$Send) {
     if ((Get-VLiteS8EvidenceHeader $response.Headers 'ETag') -cne $Ref['retention_revision']) { throw 's8_evidence_refused: readback' }
     if ((Get-VLiteS8EvidenceHeader $response.Headers 'Content-Type') -cne $Ref['media_type']) { throw 's8_evidence_refused: readback' }
     return ,$bytes
+}
+
+function Wait-VLiteS8EvidenceReady($Target, [scriptblock]$Send, [scriptblock]$Sleep) {
+    # h-wiring D2: the bounded readiness probe (see the header). Returns the GETs sent, each one's answer (its status,
+    # or none) and each wait, for the phase-2 result.
+    $state = New-VLiteS8EvidenceState $Target $Send $Sleep
+    $url = $state.Base + $script:VLiteS8EvidenceReadyName
+    $answers = [Collections.Generic.List[string]]::new()
+    $waits = [Collections.Generic.List[int]]::new()
+    for ($poll = 1; $poll -le $script:VLiteS8EvidenceReadyPolls; $poll++) {
+        $outcome = @{ rule = '' }
+        $response = Invoke-VLiteS8EvidenceRequest $state 'GET' $url $null @{ 'x-ms-version' = $state.Version } $outcome
+        $wait = $script:VLiteS8EvidenceReadySeconds
+        if ($null -eq $response) {
+            if ($outcome.rule.Length -gt 0 -and $outcome.rule -cnotin $script:VLiteS8EvidenceNoAnswer) { throw "s8_evidence_refused: $($outcome.rule)" }
+            $answers.Add('none')
+        } elseif ($response.StatusCode -eq 404 -and (Get-VLiteS8EvidenceErrorCode $response) -ceq 'BlobNotFound') {
+            $answers.Add('404')
+            return @{ polls = $poll; answers = $answers.ToArray(); waits = $waits.ToArray() }
+        } elseif ($response.StatusCode -eq 200) {
+            throw 's8_evidence_refused: foreign-object'
+        } elseif ($response.StatusCode -eq 403) {
+            $answers.Add('403')
+        } elseif (Test-VLiteS8EvidenceUnknown $response) {
+            $answers.Add([string]$response.StatusCode)
+            $after = Get-VLiteS8EvidenceHeader $response.Headers 'Retry-After'
+            if ($after -is [string] -and $after -cmatch '\A[0-9]{1,6}\z') {
+                $wait = [int][Math]::Min([Math]::Max([long]$after, [long]$wait), [long]$script:VLiteS8EvidenceRetryAfterMaxSeconds)
+            }
+        } else { throw (Get-VLiteS8EvidenceHttpRefusal $response) }
+        if ($poll -lt $script:VLiteS8EvidenceReadyPolls) {
+            $waits.Add($wait)
+            $null = & $state.Sleep $wait
+        }
+    }
+    throw 's8_evidence_refused: not-ready'
 }
