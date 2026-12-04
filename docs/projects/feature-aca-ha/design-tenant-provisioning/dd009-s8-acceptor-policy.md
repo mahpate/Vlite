@@ -70,6 +70,7 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
   - **No second section.** The record step prints no section, because a second one would make W2 refuse the log.
   - **Upload.** The job uploads the summary as `ha-azurite-result`.
   - **Pins.** `tests/ci_workflows.py` holds the two hash calls, each just before its `::endgroup::`, and the record step and its upload between the run step and the failure-only sanitizer.
+- **W2's sources.** The run attempt, the job and its raw log are read from GitHub exactly as returned, by `s8-github-capture.ps1` ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)). It isn't wired yet: the W2 producer composes it with the evidence store.
 
 ## Not in it
 
@@ -116,4 +117,7 @@ The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1
 - **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target.
   - **Run mode, 8 scenarios on both OSes.** The passing run printed the real executables' SHA-256s, confirmed with `sha256sum` and `Get-FileHash`. `--exact` left a longer sibling of a named case unrun. A renamed case, a bare module path (0 tests run), an ignored case (with and without a reason), a failing case and an unknown target each failed the job.
   - **S7 and hash modes, on Linux.** This mirrored ha-azurite: bash `tee`'d logs, cargo's runner wrapper set, and the hash call inside each section. The hashes equal `sha256sum`'s. The record step passed with an extra, non-required case, and failed on a missing required case and on a failing non-required one.
-- **not run here:** the real kinds' 32 and 21 cases. They run in the jobs, in CI.
+- **the real kinds, on Linux under WSL** (at `e8371a93`, cargo 1.99.1, the runner as the jobs call it):
+  - `--kind s3-b2` passed its 32 lib cases in one section, with 4058 filtered out. Its I/O spies, which watch with inotify, passed under libtest;
+  - `--kind cr-s4-1` passed its 19 lib cases and its 2 `server_reader_apply_cli` cases, each target in its own section;
+  - each section's hash line named the executable cargo ran: the lib test binary `03a0b707…` in both kinds, and `server_reader_apply_cli` `5d944b22…`.
