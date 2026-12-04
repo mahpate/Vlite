@@ -422,6 +422,10 @@ mod tests {
         let resolved = adapter.finish(held).unwrap_or_else(|_| panic!("Closed"));
         assert_eq!(resolved.route().generation, first + 1);
         assert!(matches!(
+            resolved.kind(),
+            closure::ClosureKind::NoReadersRequired(_)
+        ));
+        assert!(matches!(
             adapter.resume(&binding, &owner),
             Ok(closure::Resumed::Closed(_))
         ));
