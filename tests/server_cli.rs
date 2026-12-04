@@ -2587,7 +2587,9 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
         "{usage}"
     );
     let listed = flags(&usage);
+    // WP-B1: the seed-only approval pair is listed too.
     let mut expected = vec![
+        "--approve-no-readers",
         "--archive-policy-file",
         "--dimensions",
         "--installation-id",
@@ -2597,6 +2599,7 @@ fn authority_usage_lists_exactly_the_flags_each_verb_accepts() {
         "--shared-key-file",
         "--staging-dir",
         "--target-file",
+        "--tenant-id",
         "--writer-profile",
     ];
     if barriers {
