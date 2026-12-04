@@ -1679,6 +1679,17 @@ Tests:
 | FL3 | the startup arm answers 507 | the start test |
 | FL4 | a restore release that finds its record gone counts as done | the release test |
 
+**Validation,** on the merged head `54417705` (HA `8c38424b`, batch 50, plus this branch):
+- Linux (WSL, rustc 1.99.1):
+  - `cargo fmt --all -- --check`: clean;
+  - the whole library with `server ha-fault-barriers`: 4077 passed, 0 failed, 13 ignored;
+  - the whole library with `server`: 4073 passed, 0 failed, 13 ignored;
+  - `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- Windows, in a detached worktree of `54417705`:
+  - S8-03's guard: 597 checks pass on pwsh and on Windows PowerShell 5.1;
+  - `python tests/api_reference.py`: OK, 952 items;
+  - `python tests/graph_build_boundary.py`: OK.
+
 **Agent decisions, for confirmation:**
 - 28. At a start, a restore release that finds its record gone (`Missing`) answers 409 `writer_image_root_unverified`, and the attempt is quarantined at `restored`. It does not answer 503.
   - Ruling 5 makes it an error, never success (`dd009-s3-admission.md`), though the coordinator's ruling message also said 503.
