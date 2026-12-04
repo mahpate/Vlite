@@ -183,13 +183,13 @@ fn replace_number(text: &str, key: &str, lexeme: &str) -> String {
     format!("{}{lexeme}{}", &text[..start], &text[start + digits..])
 }
 
-/// T:389-390 and T:452-453, `"key":` replaced by `"key":<value>,"key":`.
+/// T:389 and T:452, `"key":` replaced by `"key":<value>,"key":`.
 fn duplicate(text: &str, pointer: &str, value: &str) -> String {
     let marker = marker(text, pointer.rsplit_once('/').unwrap().1);
     text.replacen(&marker, &format!("{marker}{value},{marker}"), 1)
 }
 
-/// T:782-801 (K26, K27): the independently composed golden bytes, their
+/// T:782-802 (K26, K27): the independently composed golden bytes, their
 /// SHA-256, field order, size and single terminal LF, with fixtures allowed;
 /// with fixtures refused, as on the production path, the golden profile
 /// refuses (T:836-839).
@@ -294,7 +294,7 @@ fn each_record_bound_refuses_with_its_rule() {
     }
 }
 
-/// The admitted side of the bounds at M:333-337: C = 1 (as T:760-761 reads
+/// The admitted side of the bounds at M:333-337: C = 1 (as T:760-763 reads
 /// it), one inode, and `max_restored_bytes` equal to `max_database_bytes`.
 #[test]
 fn record_bounds_admit_their_boundary_values() {
@@ -364,7 +364,7 @@ fn doubling_overflows_before_the_margin() {
     );
 }
 
-/// T:603-609: 36 + (u64::MAX - 36) fits; adding the 64 MiB margin overflows (M:344).
+/// T:603-608: 36 + (u64::MAX - 36) fits; adding the 64 MiB margin overflows (M:344).
 #[test]
 fn adding_the_margin_overflows() {
     let document = with(
@@ -379,7 +379,7 @@ fn adding_the_margin_overflows() {
     assert_eq!(run(&document, &measurement()), Err("u64 addition overflow"));
 }
 
-/// T:548-560: every numeric field of both inputs refuses each lexeme that is
+/// T:548-561: every numeric field of both inputs refuses each lexeme that is
 /// not an exact u64 token: a sign, a leading zero, `-0`, a fraction, an
 /// exponent, a string, a boolean, an array, an object, or 2^64.
 #[test]
@@ -419,7 +419,7 @@ fn every_number_refuses_each_lexeme_that_is_not_an_exact_u64() {
     }
 }
 
-/// T:561-571: exact u64 values above 2^53 and at u64::MAX are admitted in a
+/// T:562-571: exact u64 values above 2^53 and at u64::MAX are admitted in a
 /// record number, which the output carries unrounded, and a volume number.
 #[test]
 fn exact_large_u64_values_are_admitted() {
@@ -432,7 +432,7 @@ fn exact_large_u64_values_are_admitted() {
     }
 }
 
-/// T:495-500 (K25): profile grammar and the case-insensitive fixture
+/// T:495-501 (K25): profile grammar and the case-insensitive fixture
 /// prefixes refuse on the production path; with fixtures allowed (M:315)
 /// the prefixed IDs are admitted and the grammar still refuses.
 #[test]
@@ -492,7 +492,7 @@ fn legitimate_profiles_are_admitted_and_carried() {
 }
 
 /// T:441-455: a record field that is missing, null, or repeated after a null
-/// refuses; so does a key repeated with its own valid value (M:136-137).
+/// refuses; so does a key repeated with its own valid value (M:136).
 #[test]
 fn record_fields_missing_null_or_repeated_refuse() {
     let line = compact(&measurement());
@@ -543,7 +543,7 @@ fn record_nonstring_or_nonobject_values_refuse() {
     }
 }
 
-/// T:471-491: a case alias ahead of a key, a case-renamed key, a BOM, a
+/// T:471-494: a case alias ahead of a key, a case-renamed key, a BOM, a
 /// comment or single quotes refuse either input.
 #[test]
 fn case_aliases_and_loose_json_refuse_both_inputs() {
@@ -575,7 +575,7 @@ fn case_aliases_and_loose_json_refuse_both_inputs() {
 }
 
 /// T:540-543: malformed record JSON, trailing content or an escaped
-/// duplicate key refuses, as does (M:91-95) a lone surrogate.
+/// duplicate key refuses, as does (M:87-88) a lone surrogate.
 #[test]
 fn malformed_record_json_refuses() {
     let original = compact(&record());
@@ -625,7 +625,7 @@ fn record_whitespace_is_admitted() {
     assert_eq!(generate(padded.as_bytes(), line.as_bytes()), Ok(expected));
 }
 
-/// T:338-344 admits `root` and `parent`; T:364-371 (K22) refuses `ancestor`,
+/// T:338-343 admits `root` and `parent`; T:364-371 (K22) refuses `ancestor`,
 /// and the match is exact (M:243).
 #[test]
 fn measured_directory_is_root_or_parent() {
@@ -784,7 +784,7 @@ fn the_measurement_hash_covers_exactly_the_line() {
 
 /// T:378-392, T:409-412: a manifest field that is missing, null, or repeated
 /// after a null refuses, as does an escaped duplicate key or a key repeated
-/// with its own valid value (M:136-137).
+/// with its own valid value (M:136).
 #[test]
 fn measurement_fields_missing_null_or_repeated_refuse() {
     let record_text = compact(&record());
@@ -871,7 +871,7 @@ fn the_encoder_carries_the_measured_filesystem_and_binary() {
     assert!(text(run(&record(), &observed)).contains(&platform));
 }
 
-/// T:813-831: output of exactly 16384 bytes (M:8) is admitted and one byte
+/// T:813-832: output of exactly 16384 bytes (M:8) is admitted and one byte
 /// more refuses. A `0x` spelling has no length bound, so the harness reaches
 /// the limit through the manifest's filesystem.
 #[test]
