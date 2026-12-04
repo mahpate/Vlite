@@ -322,7 +322,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - the tenant's WP-B1 chain, verified against that record and the target file's exact bytes;
     - the store scopes above;
     - the authorization object, read by its name, ETag and SHA-256.
-  - Item 0 scaffold: the resolvers, builders and line form are implemented and pinned, and the CLI parses the verb. Its body refuses `campaign_binding_unavailable` and prints nothing until I wires WP-B1's loader, after WP-B1 lands.
+  - Lane I implements the body over WP-B1's loader, in the frozen order (section 8). The item 0 scaffold refused `campaign_binding_unavailable`.
 - **(e) Reconciliation.**
   - G's and B's in-flight rounds built on the earlier shapes. Their fixtures and constructors must:
     - drop `incarnation_id`;
@@ -726,3 +726,54 @@ A read that cannot settle now is 503 `transfer_indeterminate`; every other refus
 - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean.
 - `node --test tests/admin_tools.test.cjs`, `python tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass.
+
+## 8. Lane I: the campaign-binding verb
+
+Lane I implements the verb's body (section 4's "(a) The verb", and amendment 3's third and fourth lines) over WP-B1's loader, in the frozen order:
+1. It reads both target files (`backup_policy::read_limited`). One it cannot read is 400 `invalid_target`, before any store is connected.
+2. It connects to the authority with `cloud_recovery::connect_explicit`: the explicit key file, or else the target's managed identity, never an ambient key. A refusal keeps `RecoveryError`'s code, as 502.
+3. It reads the authority target again and requires the same bytes, or `invalid_target`.
+4. `render`, the testable core, parses both targets and reads the authority record through the connected coordination store. It refuses 409 `profile_unsupported` unless the record's writer profile is disposable-v1.
+5. It verifies `--tenant`'s chain with `load_no_readers_authorization`, over the record's installation, scope and lineage and the authority target file's exact bytes. A refusal is WP-B1's own (`no_readers_authorization::api`), for example 409 `seed_publish_receipt_mismatch` or 503 `cloud_store_unavailable`.
+6. It reads the authorization object by the verified reference, then the chain's `seed-intent.json` and `seed-receipt.json` by the references the verified authorization names. Each read (`read_exact`) is by name, bounded at WP-B1's 64 KiB, and must still have the reference's ETag and SHA-256.
+   - An object that changed or vanished since the chain verified is WP-B1's `Changed`, and an unconfirmed read its `Unreadable`: both 503, retried.
+   - A refused read is its `Store`: 502.
+7. It renders all four lines, then writes them. Nothing is written unless every step succeeds.
+
+The verb is read-only: it writes no object and authorizes nothing. B re-reads and re-verifies every printed object itself. The verb calls `ResolvedSeedOrigin::from_transfer` only to read, with the identity taken from the authority record, never from the wire.
+
+**Tests**, under `server::tenant_provisioning::campaign_binding`: 15, of which these 6 are lane I's. They replace item 0's `amendment2_the_verb_refuses_until_wp_b1`. `Seeded` is WP-B1's approved ABSENT genesis (`approved_publish`) over fake stores, published with the managed authority target's exact bytes.
+
+| Test | Pins |
+|---|---|
+| `e7_the_verb_reads_both_target_files_first` | a missing control or authority target file is `invalid_target`, and nothing is written |
+| `e7_the_verb_prints_the_verified_chains_four_lines` | the four lines, in order, byte for byte: the record's identity, and the verified chain's authorization, intent and receipt objects by name, ETag and exact bytes |
+| `e7_the_verb_refuses_an_unverified_chain_and_prints_nothing` | another tenant's chain, and the chain read with an equal target written differently, are `seed_publish_receipt_mismatch`, with nothing printed |
+| `e7_the_verb_names_only_a_disposable_v1_authority` | a legacy authority is `profile_unsupported`, with nothing printed |
+| `e7_each_product_object_is_read_by_its_digest_and_etag` | another SHA-256, ETag or name is 503 `cloud_store_unavailable`; an unconfirmed read is 503 and a refused one 502 `cloud_store_failed`; the object then reads again |
+| `e7_a_read_that_fails_after_the_chain_verified_prints_nothing` | the chain verifies, then the verb's own last read is unconfirmed: 503, and nothing is printed. A first world pins the read count (WP-B1 reads the receipt twice, the verb once more), so the fault lands on the verb's read |
+
+**Red.** The first 5 tests were written first, against stub `render` and `read_exact` seams that kept the scaffold's refusal. All 5 failed by assertion: `campaign_binding_unavailable` where `invalid_target`, `seed_publish_receipt_mismatch` or `profile_unsupported` was expected, and an `Err` where the success and exact-read tests unwrap. CB-0 and CB-0r replay those stubs against all 6 final tests.
+
+**Mutants.** Each is one exact replacement in `campaign_binding.rs` (`mutations-cb.ps1` over `mutate2.ps1` in the S5 session files), run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::campaign_binding` after a genuine baseline (`Compiling vlite`, 15 passed). The file is then restored and its SHA-256 checked. All 11 compiled, and all are killed by a failed assertion.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| CB-0 | `render` refuses `campaign_binding_unavailable` first (the scaffold) | `names_only_a_disposable_v1_authority`, `prints_the_verified_chains_four_lines`, `refuses_an_unverified_chain_and_prints_nothing`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-0r | `read_exact` refuses `campaign_binding_unavailable` first | `each_product_object_is_read_by_its_digest_and_etag`, `prints_the_verified_chains_four_lines`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-1 | `if record.writer_profile != Some(WriterProfile::DisposableV1) {` → `if false && ...` | `names_only_a_disposable_v1_authority` |
+| CB-2 | the chain verified against `&serde_json::to_vec(&authority).unwrap()`, not the file's exact bytes | `refuses_an_unverified_chain_and_prints_nothing` (the managed target re-serializes byte-identically, so only the spaced form tells) |
+| CB-3 | `if blob.etag != reference.etag \|\| sha256_hex(&blob.bytes) != reference.sha256 {` → `if blob.etag != reference.etag {` | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-4 | the same line → `if sha256_hex(&blob.bytes) != reference.sha256 {` | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-5 | a missing object → `StoreError::NotFound.into()` (404 `cloud_object_not_found`) | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-5u | an unconfirmed read → WP-B1's `Refused(Store)` (502) | `each_product_object_is_read_by_its_digest_and_etag`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-6 | the intent and receipt references swapped | `prints_the_verified_chains_four_lines` |
+| CB-7 | `out.write_all(b"early\n").ok();` before the chain is verified | `refuses_an_unverified_chain_and_prints_nothing`, `prints_the_verified_chains_four_lines`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-8 | a failed receipt read first writes a partial line; the success path is unchanged | `a_read_that_fails_after_the_chain_verified_prints_nothing` only |
+
+**Validation:**
+- `cargo test --locked --features server --lib --no-fail-fast`: 3808 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo +1.100.0 fmt --check`: clean.
+- `admin.rs` is unchanged, so `s8-scenarios.test.ps1`'s pins are unaffected; it was not rerun.
+
+**Residual, NOT RUN.** Steps 2 and 3 (connecting to the authority and re-reading its target) are not exercised offline: they need a live store, Azurite or the S8 campaign. No Azure call was made.
