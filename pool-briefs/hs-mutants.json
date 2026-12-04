@@ -1,0 +1,480 @@
+[
+  {
+    "id": "H00",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "#Requires -Version 5.1",
+        "replace": "#Requires -Version 5.1\r\n# Comment-only mutation control."
+      }
+    ]
+  },
+  {
+    "id": "H01",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "if ($dimensions.Count -and ($dimensions.Count -ne 1",
+        "replace": "if ($false -and ($dimensions.Count -ne 1"
+      }
+    ]
+  },
+  {
+    "id": "H02",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "$arguments[0] -cne 'authority' -or",
+        "replace": "$false -or"
+      },
+      {
+        "find": "$arguments[1] -cne 'seed-publish' -or",
+        "replace": "$false -or"
+      }
+    ]
+  },
+  {
+    "id": "H03",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "$arguments[$dimensions[0] + 1] -cne $script:VLiteS8SeedDimensions)) {",
+        "replace": "$false)) {"
+      }
+    ]
+  },
+  {
+    "id": "H04",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "if ($argument.Contains('/') -and $argument -cnotin $files -and $argument -cnotin $script:VLiteS8DriverDirectories) {",
+        "replace": "if ($false) {"
+      }
+    ]
+  },
+  {
+    "id": "H05",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "if ($argument.Contains('/') -and $argument -cnotin $files -and",
+        "replace": "if ($argument.Contains('/') -and -not $argument.StartsWith('/run/vlite/') -and"
+      }
+    ]
+  },
+  {
+    "id": "H06",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "$files = @(foreach ($name in $script:VLiteS8SecretNames.drv) {",
+        "replace": "$files = @(foreach ($name in $script:VLiteS8SecretNames.w0) {"
+      }
+    ]
+  },
+  {
+    "id": "H07",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "\"vlite.dd009-s8-seed-id/1|$RunId\"",
+        "replace": "\"vlite.dd009-s8-seed-id/2|$RunId\""
+      }
+    ]
+  },
+  {
+    "id": "H08",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "GetBytes(\"vlite.dd009-s8-seed-id/1|$RunId\"))).Substring(0, 32)",
+        "replace": "GetBytes(\"vlite.dd009-s8-seed-id/1|$RunId\"))).Substring(32, 32)"
+      }
+    ]
+  },
+  {
+    "id": "H09",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "if ($RunId -cnotmatch '\\A[0-9a-f]{12}\\z') { throw 'the seed ID derives from a run ID of 12 lowercase hex characters' }",
+        "replace": "# run ID unchecked"
+      }
+    ]
+  },
+  {
+    "id": "H10",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "\\z)[a-z0-9._-]{1,128}\\z'",
+        "replace": "\\z)[A-Za-z0-9._-]{1,128}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H11",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "(?!(?:\\.|\\.\\.|owner\\.json|catalog\\.json|authority\\.json|auto-failover\\.json|lifecycle-guard\\.json)\\z)",
+        "replace": "(?!(?:\\.|\\.\\.)\\z)"
+      }
+    ]
+  },
+  {
+    "id": "H12",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "installation = '\\A[0-9a-f]{16}\\z'",
+        "replace": "installation = '\\A[0-9a-f]{1,16}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H13",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "tenant = '\\A[0-9a-f]{32}\\z'",
+        "replace": "tenant = '\\A[0-9a-fA-F]{32}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H14",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "scope = '\\A[A-Za-z0-9._-]{1,128}\\z'",
+        "replace": "scope = '\\A[A-Za-z0-9._/-]{0,129}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H15",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "seed = '\\A[0-9a-f]{32}\\z'",
+        "replace": "seed = '\\A[0-9a-fA-F]{31,32}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H16",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1')",
+        "replace": "drv = @('archive-target-g1', 'control-target-g1')"
+      }
+    ]
+  },
+  {
+    "id": "H17",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1')",
+        "replace": "drv = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1')"
+      }
+    ]
+  },
+  {
+    "id": "H18",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "'archive-policy-g1' { $Plan.documents['archive-policy'].text }",
+        "replace": "'archive-policy-g1' { if ($Role -ceq 'drv') { $Plan.documents['archive-policy'].text + ' ' } else { $Plan.documents['archive-policy'].text } }"
+      }
+    ]
+  },
+  {
+    "id": "H19",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "if ([string]$key -cnotin $script:VLiteS8PolicyFields.Policy) { throw \"$label has a field backup_policy.rs Policy does not: $key\" }",
+        "replace": "$null = $key"
+      }
+    ]
+  },
+  {
+    "id": "H20",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "foreach ($pair in @(@('archive', 'ArchivePolicy'), @('disposable_writer', 'DisposableWriterPolicy'))) {",
+        "replace": "foreach ($pair in @(,@('disposable_writer', 'DisposableWriterPolicy'))) {"
+      }
+    ]
+  },
+  {
+    "id": "H21",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "foreach ($pair in @(@('archive', 'ArchivePolicy'), @('disposable_writer', 'DisposableWriterPolicy'))) {",
+        "replace": "foreach ($pair in @(,@('archive', 'ArchivePolicy'))) {"
+      }
+    ]
+  },
+  {
+    "id": "H22",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "(Get-VLiteS8SortedKeys $target) -cne 'account,auth,container,coordination_container,prefix' -or",
+        "replace": "$false -or"
+      }
+    ]
+  },
+  {
+    "id": "H23",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "if ($target[$key] -isnot [string] -or $target[$key] -cne $ArchiveTarget[$key]) { $key }",
+        "replace": "if ($target[$key] -isnot [string]) { $key }"
+      }
+    ]
+  },
+  {
+    "id": "H24",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "$target[$key] -cne $ArchiveTarget[$key]",
+        "replace": "$target[$key] -ne $ArchiveTarget[$key]"
+      }
+    ]
+  },
+  {
+    "id": "H25",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "if ($Policy['enabled'] -isnot [bool] -or -not $Policy['enabled'] -or $Policy['archive'] -isnot [Collections.IDictionary] -or",
+        "replace": "if ($Policy['archive'] -isnot [Collections.IDictionary] -or"
+      }
+    ]
+  },
+  {
+    "id": "H26",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "$Policy['archive']['enabled'] -isnot [bool] -or -not $Policy['archive']['enabled']) {",
+        "replace": "$false) {"
+      }
+    ]
+  },
+  {
+    "id": "H27",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "    Assert-VLiteS8ArchivePolicy $Documents['archive-policy'].json $Documents['archive-target'].json",
+        "replace": "    # the archive policy unchecked"
+      }
+    ]
+  },
+  {
+    "id": "H28",
+    "file": "deploy\\azure-container-apps\\ha\\s8-secrets.ps1",
+    "edits": [
+      {
+        "find": "$State.object -cnotmatch $script:VLiteS8ObjectGrammar",
+        "replace": "$State.object -cnotmatch '\\A[A-Za-z0-9._-]{1,128}\\z'"
+      }
+    ]
+  },
+  {
+    "id": "H29",
+    "file": "deploy\\azure-container-apps\\ha\\qualify-disposable-writer.ps1",
+    "edits": [
+      {
+        "find": "if ($Inputs.identity -is [Collections.IDictionary] -and @($Inputs.identity.Keys) -ccontains 'lineage') {",
+        "replace": "if ($false) {"
+      }
+    ]
+  },
+  {
+    "id": "H30",
+    "file": "deploy\\azure-container-apps\\ha\\qualify-disposable-writer.ps1",
+    "edits": [
+      {
+        "find": "        if ($Inputs.identity.writerProfile -cne $script:VLiteS8WriterProfile) {",
+        "replace": "        $null = $Inputs.identity['lineage']\r\n        if ($Inputs.identity.writerProfile -cne $script:VLiteS8WriterProfile) {"
+      }
+    ]
+  },
+  {
+    "id": "H31",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "if (@($Steps).Count) { $stepJobs = $script:VLiteS8MaxConcurrentSteps }",
+        "replace": "$stepJobs = $script:VLiteS8MaxConcurrentSteps"
+      }
+    ]
+  },
+  {
+    "id": "H32",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "'--dimensions', '8', '--tenant-id', '<tenant>', '--approve-no-readers', 'absent-v1')",
+        "replace": "'--dimensions', '8')"
+      },
+      {
+        "find": "values = @{ installation = 'installation'; scope = 'scope'; seed = 'seed'; tenant = 'tenant' } },",
+        "replace": "values = @{ installation = 'installation'; scope = 'scope'; seed = 'seed' } },"
+      }
+    ]
+  },
+  {
+    "id": "H33",
+    "file": "deploy\\azure-container-apps\\ha\\s8-driver-steps.ps1",
+    "edits": [
+      {
+        "find": "'--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/admin')",
+        "replace": "'--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/data')"
+      }
+    ]
+  },
+  {
+    "id": "R01",
+    "file": "src\\server\\writer_authority.rs",
+    "edits": [
+      {
+        "find": "\"seed-publish\" => allowed.extend([",
+        "replace": "\"seed-publish\" => allowed.extend([\"--extra-flag\","
+      }
+    ]
+  },
+  {
+    "id": "R02",
+    "file": "src\\server\\writer_authority\\seed_publication.rs",
+    "edits": [
+      {
+        "find": "let staging = PathBuf::from(required(\"--staging-dir\")?);",
+        "replace": "let staging = PathBuf::from(values.remove(\"--staging-dir\").unwrap_or_default());"
+      }
+    ]
+  },
+  {
+    "id": "R03",
+    "file": "src\\server\\writer_authority\\seed_publication.rs",
+    "edits": [
+      {
+        "find": "const ABSENT_V1: &str = \"absent-v1\";",
+        "replace": "const ABSENT_V1: &str = \"absent-v2\";"
+      }
+    ]
+  },
+  {
+    "id": "R04",
+    "file": "src\\server\\tenant_provisioning\\admin.rs",
+    "edits": [
+      {
+        "find": "None if verb == \"campaign-binding\" => allowed.extend([\"--tenant\"].iter().chain(&AUTHORITY)),",
+        "replace": "None if verb == \"campaign-binding\" => allowed.extend([\"--tenant\", \"--request-file\"].iter().chain(&AUTHORITY)),"
+      }
+    ]
+  },
+  {
+    "id": "R05",
+    "file": "src\\server\\tenant_provisioning\\admin.rs",
+    "edits": [
+      {
+        "find": "let admin_dir = PathBuf::from(required(\"--admin-dir\")?);",
+        "replace": "let admin_dir = PathBuf::from(values.remove(\"--admin-dir\").unwrap_or_default());"
+      }
+    ]
+  },
+  {
+    "id": "R06",
+    "file": "src\\lib.rs",
+    "edits": [
+      {
+        "find": "pub const MAX_DIMENSIONS: usize = 65_536;",
+        "replace": "pub const MAX_DIMENSIONS: usize = 4;"
+      }
+    ]
+  },
+  {
+    "id": "R07",
+    "file": "src\\server\\tenant_provisioning.rs",
+    "edits": [
+      {
+        "find": "seed::SeedConfig::new(dimensions, seed::Encryption::None, br#\"{\"mode\":\"empty\"}\"#)?;",
+        "replace": "seed::SeedConfig::new(dimensions, seed::Encryption::None, br#\"{\"mode\":\"vectors\"}\"#)?;"
+      }
+    ]
+  },
+  {
+    "id": "R08",
+    "file": "src\\server\\control_state.rs",
+    "edits": [
+      {
+        "find": "| \"auto-failover.json\"",
+        "replace": "| \"auto-failover.json\" | \"control.json\""
+      }
+    ]
+  },
+  {
+    "id": "R09",
+    "file": "Dockerfile",
+    "edits": [
+      {
+        "find": "&& mkdir /admin \\",
+        "replace": "&& mkdir /admin2 \\"
+      }
+    ]
+  },
+  {
+    "id": "R10",
+    "file": "src\\server\\backup_policy.rs",
+    "edits": [
+      {
+        "find": "pub orphan_grace_hours: u64,",
+        "replace": "pub orphan_grace_secs: u64,"
+      }
+    ]
+  },
+  {
+    "id": "R11",
+    "file": "src\\server\\cloud_backup.rs",
+    "edits": [
+      {
+        "find": "/// Where the sets live. Holds no secret: managed identity needs none and the",
+        "replace": "/// Where the sets live. Holds a secret: managed identity needs none and the"
+      }
+    ]
+  },
+  {
+    "id": "R12",
+    "file": "src\\server\\backup_policy.rs",
+    "edits": [
+      {
+        "find": "|| target.prefix != expected.prefix",
+        "replace": "|| target.prefix.len() != expected.prefix.len()"
+      }
+    ]
+  },
+  {
+    "id": "R13",
+    "file": "src\\server\\backup_policy.rs",
+    "edits": [
+      {
+        "find": "if !policy.enabled || policy.archive_interval_ms().is_none() {",
+        "replace": "if policy.archive_interval_ms().is_none() {"
+      }
+    ]
+  }
+]
