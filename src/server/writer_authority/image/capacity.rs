@@ -599,8 +599,9 @@ impl Volume {
 
     fn write_ledger(&self, ledger: &Ledger) -> Evidence<()> {
         let bytes = serde_json::to_vec(ledger).map_err(|_| Unknown::Persistence)?;
+        // S3's review of C1'' (ruling 6): a full ledger, not a full volume.
         if bytes.len() as u64 > MAX_LEDGER_BYTES {
-            return Err(Unknown::Capacity);
+            return Err(Unknown::Invalid("capacity ledger full"));
         }
         let directory = self.directory();
         let temporary = directory.join(format!("ledger.json.{}.tmp", &nonce()?[..16]));
