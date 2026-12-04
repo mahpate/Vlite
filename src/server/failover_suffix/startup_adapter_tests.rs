@@ -378,6 +378,93 @@ fn only_a_higher_authority_epoch_is_a_definite_fencing_refusal() {
     ));
 }
 
+impl Fixture {
+    /// A later transfer moves this lineage's authority past E+1.
+    fn transfer_past(&self) -> authority::Observed {
+        let store = AuthorityStore::new(self.memory.clone(), self.target.prefix.clone());
+        let observed = store.read().unwrap();
+        let later = store
+            .prepare_transfer(&observed, observed.record.epoch, &observed.record.revision)
+            .unwrap();
+        assert_eq!(later.record.epoch, self.landed.landed().epoch() + 1);
+        later
+    }
+
+    fn fenced(&self) -> bool {
+        matches!(
+            self.claim(),
+            Err(PortError::Refused(error)) if error.code == "writer_fenced"
+        )
+    }
+}
+
+/// S-3: once the authority is past E+1, nothing at E+1 can be admitted, so
+/// missing or invalid claim evidence is the fence, not Pending.
+#[test]
+fn a_later_epoch_fences_even_without_valid_claim_evidence() {
+    for variant in ["claim absent", "claim request absent", "claim malformed"] {
+        let f = Fixture::new();
+        match variant {
+            "claim absent" => {
+                f.memory.remove(&f.name());
+            }
+            "claim request absent" => {
+                std::fs::remove_file(
+                    f.epoch
+                        .join(history::HISTORY)
+                        .join(format!("{}.claim.json", f.receipt.attempt.nonce)),
+                )
+                .unwrap();
+            }
+            _ => {
+                f.memory.set_raw(&f.name(), b"{broken");
+            }
+        }
+        f.transfer_past();
+        match f.claim() {
+            Err(PortError::Refused(error)) if error.code == "writer_fenced" => {}
+            Err(PortError::Pending(why)) => {
+                panic!("{variant}: Pending {} {}", why.category, why.subject)
+            }
+            _ => panic!("{variant}: not the fence"),
+        }
+    }
+}
+
+/// S-3 fences only this lineage: another lineage's later epoch is no
+/// evidence about E+1, so the claim stays Pending.
+#[test]
+fn a_foreign_lineage_at_a_later_epoch_stays_pending() {
+    let f = Fixture::new();
+    f.memory.remove(&f.name());
+    let mut foreign = f.transfer_past().record;
+    let lineage = u64::from_str_radix(&foreign.lineage, 16).unwrap() ^ 1;
+    foreign.lineage = format!("{lineage:016x}");
+    f.memory.set_raw(
+        "authority/authority.json",
+        &serde_json::to_vec(&foreign).unwrap(),
+    );
+    let read = AuthorityStore::new(f.memory.clone(), f.target.prefix.clone())
+        .read()
+        .unwrap();
+    assert!(read.record.epoch > f.landed.landed().epoch());
+    assert_ne!(read.record.lineage, f.landed.landed().record().lineage);
+    f.pending("Missing");
+}
+
+/// S-3 fences only on an authority it read: an unreadable re-read keeps
+/// the Pending, though the same authority, once readable, is the fence.
+#[test]
+fn an_unreadable_fence_read_stays_pending() {
+    let f = Fixture::new();
+    f.memory.remove(&f.name());
+    f.transfer_past();
+    f.memory
+        .fault(Op::Get, "authority.json", Fault::Refuse, 0, 1);
+    f.pending("Missing");
+    assert!(f.fenced(), "the readable authority past E+1 is the fence");
+}
+
 #[test]
 fn store_prefix_and_history_context_must_match_the_trusted_inputs() {
     let f = Fixture::new();
@@ -494,11 +581,11 @@ fn each_store_identity_field_mismatch_is_pending_invalid_claim_binding() {
 
 struct FakeClaimHistory {
     expected_nonce: String,
-    result: Evidence<history::Registered>,
+    result: Evidence<ClaimEvidence>,
 }
 
 impl ClaimHistory for FakeClaimHistory {
-    fn registered(&self, nonce: &str) -> Evidence<history::Registered> {
+    fn registered(&self, nonce: &str) -> Evidence<ClaimEvidence> {
         assert_eq!(nonce, self.expected_nonce);
         self.result.clone()
     }
@@ -506,10 +593,110 @@ impl ClaimHistory for FakeClaimHistory {
 
 impl Fixture {
     fn fake_history(&self, result: Evidence<history::Registered>) -> Arc<dyn ClaimHistory> {
+        self.fake(result.map(ClaimEvidence::local))
+    }
+
+    fn fake(&self, result: Evidence<ClaimEvidence>) -> Arc<dyn ClaimHistory> {
         Arc::new(FakeClaimHistory {
             expected_nonce: self.receipt.attempt.nonce.clone(),
             result,
         })
+    }
+
+    /// The member producer 1 links for this fixture's attempt, and its
+    /// published claim request (the local twin's fields).
+    fn member(&self) -> (Member, ClaimRequest) {
+        let attempt = &self.receipt.attempt;
+        let member = Member {
+            schema: membership::MEMBER_SCHEMA.into(),
+            seq: 1,
+            prior: None,
+            epoch: attempt.epoch,
+            nonce: attempt.nonce.clone(),
+            operation_id: format!("start-{}", attempt.nonce),
+            child: format!("a-{}", attempt.nonce),
+            context: self.context.clone(),
+            volume: "b".repeat(32),
+            replica: None,
+            process: history::Process::Unavailable,
+            binary_sha256: "d".repeat(64),
+            expected: membership::Expected {
+                revision: attempt.revision.clone(),
+                etag: attempt.etag.clone(),
+                base: attempt.base.clone(),
+            },
+            registered_unix_ms: 1,
+        };
+        let request = ClaimRequest {
+            schema: history::CLAIM_REQUEST_SCHEMA.into(),
+            operation_id: member.operation_id.clone(),
+            nonce: member.nonce.clone(),
+            epoch: member.epoch,
+            revision: member.expected.revision.clone(),
+            etag: member.expected.etag.clone(),
+            requested_unix_ms: 2,
+        };
+        (member, request)
+    }
+
+    fn central(&self) -> StartupAdapter {
+        self.adapter_with_history(Arc::new(MembershipClaimHistory::new(
+            self.sets.clone(),
+            self.landed.landed().epoch(),
+        )))
+    }
+
+    /// Producer 1 links an attempt of E with `nonce`, as a start does
+    /// before its reservation (dd009-s2-membership.md section 6), on the
+    /// real ledger in the fixture's coordination store.
+    fn register(&self, nonce: &str, context: Context) -> Membership<'_> {
+        let (member, _) = self.member();
+        let membership =
+            Membership::open(self.memory.as_ref(), &self.target.prefix, member.epoch).unwrap();
+        membership
+            .register(membership::MemberDraft {
+                nonce: nonce.into(),
+                context,
+                volume: member.volume,
+                provenance: Provenance {
+                    process: member.process,
+                    replica: member.replica,
+                    binary_sha256: member.binary_sha256,
+                },
+                expected: member.expected,
+                registered_unix_ms: member.registered_unix_ms,
+            })
+            .unwrap();
+        membership
+    }
+
+    /// Producer 1's frozen wire format (dd009-s2-membership.md section 3),
+    /// written by hand: this attempt linked as member 1 of E under an open
+    /// head, with its claim request holding exactly the local twin's bytes.
+    fn link_member(&self) {
+        let (member, request) = self.member();
+        let membership =
+            Membership::open(self.memory.as_ref(), &self.target.prefix, member.epoch).unwrap();
+        let bytes = serde_json::to_vec(&member).unwrap();
+        self.memory.set_raw(&membership.member_name(1), &bytes);
+        let head = membership::Head {
+            schema: membership::HEAD_SCHEMA.into(),
+            epoch: member.epoch,
+            tip: Some(cloud::sha_hex(&bytes)),
+            count: 1,
+            seal: None,
+        };
+        self.memory
+            .set_raw(&membership.head_name(), &serde_json::to_vec(&head).unwrap());
+        let twin = std::fs::read(
+            self.epoch
+                .join(history::HISTORY)
+                .join(format!("{}.claim.json", member.nonce)),
+        )
+        .unwrap();
+        assert_eq!(twin, serde_json::to_vec(&request).unwrap());
+        self.memory
+            .set_raw(&membership.claim_name(&member.nonce), &twin);
     }
 }
 
@@ -579,4 +766,162 @@ fn local_history_looks_up_the_requested_nonce_not_the_first_registration() {
     // Both registrations are valid; the canonical receipt names the second.
     assert_eq!(history::read(&f.epoch).unwrap().len(), 2);
     assert!(f.claim().is_ok());
+}
+
+/// Producer 1's member, mapped as `MembershipClaimHistory` maps it,
+/// corroborates the receipt as the local history does: the same binding,
+/// with no local history at all.
+#[test]
+fn central_evidence_corroborates_the_claim() {
+    let f = Fixture::new();
+    let local = f
+        .claim()
+        .unwrap_or_else(|_| panic!("the local history corroborates"));
+    std::fs::remove_dir_all(f.epoch.join(history::HISTORY)).unwrap();
+    let (member, request) = f.member();
+    let central = f
+        .adapter_with_history(f.fake(Ok(ClaimEvidence::central(member, Some(request)))))
+        .claim(f.landed.landed())
+        .unwrap_or_else(|_| panic!("a linked member with its request corroborates"));
+    assert_eq!(central, local);
+}
+
+/// Either reader's evidence corroborates only the receipt's exact attempt:
+/// the nonce and its start operation, E, the authority observation its
+/// claim CAS conditions on, the base and the trusted context.
+#[test]
+fn claim_evidence_must_name_the_receipts_attempt() {
+    for field in [
+        "nonce",
+        "operation_id",
+        "epoch",
+        "revision",
+        "etag",
+        "base",
+        "context",
+    ] {
+        let f = Fixture::new();
+        let (member, request) = f.member();
+        let mut evidence = ClaimEvidence::central(member, Some(request));
+        match field {
+            "nonce" => evidence.nonce = "34".repeat(16),
+            "operation_id" => evidence.operation_id = format!("start-{}", "34".repeat(16)),
+            "epoch" => evidence.epoch += 1,
+            "revision" => evidence.revision = "f".repeat(32),
+            "etag" => evidence.etag = "\"another\"".into(),
+            "base" => evidence.base.sequence += 1,
+            "context" => {
+                evidence
+                    .context
+                    .measurement
+                    .as_mut()
+                    .unwrap()
+                    .capacity_profile_digest = "e".repeat(64);
+            }
+            _ => unreachable!(),
+        }
+        let adapter = f.adapter_with_history(f.fake(Ok(evidence)));
+        assert!(
+            matches!(
+                adapter.claim(f.landed.landed()),
+                Err(PortError::Pending(reason))
+                    if reason.category == "Invalid" && reason.subject == "claim history"
+            ),
+            "{field}"
+        );
+    }
+}
+
+/// `MembershipClaimHistory` over producer 1's frozen wire format, written by
+/// hand: a member linked under an open head corroborates the receipt with
+/// exactly the local binding (S2's R3-1: no other answer passes).
+#[test]
+fn membership_history_corroborates_a_linked_member() {
+    let f = Fixture::new();
+    let local = f
+        .claim()
+        .unwrap_or_else(|_| panic!("the local history corroborates"));
+    f.link_member();
+    let central = f
+        .central()
+        .claim(f.landed.landed())
+        .unwrap_or_else(|_| panic!("the linked member corroborates"));
+    assert_eq!(central, local);
+}
+
+/// `MembershipClaimHistory` over producer 1's real ledger (S2's R3-2): this
+/// attempt, registered and with its claim request published as a start
+/// publishes them, corroborates the receipt with exactly the local binding.
+#[test]
+fn membership_history_corroborates_a_registered_member() {
+    let f = Fixture::new();
+    let local = f
+        .claim()
+        .unwrap_or_else(|_| panic!("the local history corroborates"));
+    let (_, request) = f.member();
+    f.register(&f.receipt.attempt.nonce, f.context.clone())
+        .request_claim(&request)
+        .unwrap();
+    let central = f
+        .central()
+        .claim(f.landed.landed())
+        .unwrap_or_else(|_| panic!("the registered member corroborates"));
+    assert_eq!(central, local);
+}
+
+/// The real ledger's other answers. Another attempt's member does not stand
+/// in for this one (Missing); a member without its claim request is
+/// Missing `claim request`; a member under another context is Invalid
+/// `claim history`. Each is Pending.
+#[test]
+fn membership_history_pends_on_an_unlinked_unrequested_or_foreign_member() {
+    let pending =
+        |f: &Fixture, category: &str, subject: &str| match f.central().claim(f.landed.landed()) {
+            Err(PortError::Pending(reason)) => {
+                assert_eq!((&*reason.category, &*reason.subject), (category, subject));
+            }
+            _ => panic!("expected Pending({category} {subject})"),
+        };
+    let f = Fixture::new();
+    f.register(&"34".repeat(16), f.context.clone());
+    pending(&f, "Missing", "membership nonce");
+    f.register(&f.receipt.attempt.nonce, f.context.clone());
+    pending(&f, "Missing", "claim request");
+
+    let f = Fixture::new();
+    let mut context = f.context.clone();
+    context
+        .measurement
+        .as_mut()
+        .unwrap()
+        .capacity_profile_digest = "e".repeat(64);
+    let (_, request) = f.member();
+    f.register(&f.receipt.attempt.nonce, context)
+        .request_claim(&request)
+        .unwrap();
+    pending(&f, "Invalid", "claim history");
+}
+
+/// A nonce the ledger has not linked (an empty ledger here) is Pending
+/// Missing, and the observation writes nothing.
+#[test]
+fn membership_history_is_pending_until_the_member_is_linked() {
+    let f = Fixture::new();
+    let names = f.memory.names();
+    assert!(matches!(
+        f.central().claim(f.landed.landed()),
+        Err(PortError::Pending(reason)) if reason.category == "Missing"
+    ));
+    assert_eq!(f.memory.names(), names);
+}
+
+/// The central history under S-3: past E+1, the fence.
+#[test]
+fn membership_history_under_a_later_epoch_is_fenced() {
+    let f = Fixture::new();
+    f.transfer_past();
+    assert!(matches!(
+        f.central().claim(f.landed.landed()),
+        Err(PortError::Refused(error)) if error.code == "writer_fenced"
+    ));
 }
