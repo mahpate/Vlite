@@ -53,7 +53,8 @@ use ha_disposable_writer::process::{
     self, Observed, Termination, WatchFailure, WriterProcess, WriterSpec,
 };
 use ha_disposable_writer::refusals::{
-    self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_IMAGE_BASE_MISSING,
+    self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_AUTHORITY_CONFLICT,
+    WRITER_IMAGE_BASE_MISSING,
 };
 use ha_disposable_writer::successor::{self, SuccessorProbes};
 use ha_disposable_writer::watchdog::Watchdog;
@@ -75,7 +76,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 80] = [
+const EXPECTED_TESTS: [&str; 83] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
@@ -133,7 +134,10 @@ const EXPECTED_TESTS: [&str; 80] = [
     "park_states_are_decided_from_the_journal_alone",
     "parks_hold_the_monitor_and_shutdown_until_unparked",
     "parks_settle_a_raced_entry_and_a_lost_reply_through_the_journal",
+    "r01_same_e_contenders_a_released_first",
+    "r01_same_e_contenders_b_released_first",
     "r02_an_already_claimed_start_is_refused_before_it_allocates",
+    "r03_a_second_transfer_refuses_both_prepared_claims",
     "reap_is_bounded_term_then_kill",
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
@@ -5450,6 +5454,443 @@ s7_test! {
     }
 }
 
+// R01 and R03: contenders prepared at a pre-claim park.
+
+/// A disposable writer announced, armed and continued by [`prepare`]. Once its arrival at
+/// `after-restore-before-claim@1` is shown, it is prepared: restored, and parked before its
+/// claim.
+struct Prepared {
+    files: fixture::AuthorityFiles,
+    writer: WriterProcess,
+    control: Control,
+    site: ha_control::Site,
+    restored: control::ArmedBarrier,
+    first_head: Option<control::ArmedBarrier>,
+}
+
+/// Starts a disposable writer of `files` with a control. After `wait-attempt` and before
+/// `continue` it arms `after-restore-before-claim@1`, and for a contender that must park once
+/// it has claimed, the pre-bind `after-claim-before-first-head@1` (decision 22(h)). Then it
+/// continues the attempt.
+fn prepare(
+    fixture: &mut Fixture,
+    label: &str,
+    files: &fixture::AuthorityFiles,
+    expected: &AttemptExpectation,
+    first_head: bool,
+) -> HarnessResult<Prepared> {
+    let capability = fixture.capability(&format!("{}-{label}", fixture.case()))?;
+    let mut writer = fixture.spawn_writer(
+        &format!("writer-{label}"),
+        files.disposable().control(&capability),
+    )?;
+    let mut control = writer.wait_control(soon(30))?;
+    control.go()?;
+    let site = control.wait_attempt(expected, soon(30))?;
+    let restored = control.arm(
+        BarrierPoint::AfterRestoreBeforeClaim,
+        BarrierScope::Attempt,
+        NonZeroU32::MIN,
+    )?;
+    let first_head = if first_head {
+        Some(control.arm(
+            BarrierPoint::AfterClaimBeforeFirstHead,
+            BarrierScope::Attempt,
+            NonZeroU32::MIN,
+        )?)
+    } else {
+        None
+    };
+    control.continue_attempt()?;
+    Ok(Prepared {
+        files: files.clone(),
+        writer,
+        control,
+        site,
+        restored,
+        first_head,
+    })
+}
+
+/// The name of `leaf` among epoch `epoch`'s attempt objects in the authority store, under the
+/// target's prefix (`image::coordination_name`): `claim.json` is a claim's published receipt.
+fn attempt_object(files: &fixture::AuthorityFiles, epoch: u64, leaf: &str) -> String {
+    let target: Value = serde_json::from_slice(&std::fs::read(&files.target).unwrap()).unwrap();
+    let prefix = target["prefix"].as_str().expect("the target's prefix");
+    format!("{prefix}writer-attempts/v1/e-{epoch:020}/{leaf}")
+}
+
+/// R01, same-E contenders, with `winner` (0 for A, 1 for B) released first. A and B start at
+/// E from the unclaimed R(E), each on its own image root, so the roots and nonces differ, and
+/// each parks once restored, before its claim. Released first, the winner claims and parks
+/// before its first head: C_W(E), with R_W and the one published claim receipt. Released
+/// next, the loser's claim, prepared from the same unclaimed version, loses its
+/// compare-and-swap: it refuses `writer_authority_conflict` (409), not
+/// `writer_authority_claimed`, and is quarantined at `restored`, with no receipt, no claim and
+/// no listener, while the record stays exactly C_W(E). Released, the winner serves
+/// S_W(E,H_W;H1). D6, the loser's classification (quarantined at its own E, never eligible as a
+/// retired epoch), is INCOMPLETE.
+fn r01_same_e_contenders(case: &str, winner: usize) {
+    run_case(case, |fixture| {
+        let files = fixture.authority_files("r01")?;
+        let boot = fixture.bootstrap("boot", &files)?;
+        let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+        let expected = AttemptExpectation {
+            tenant: files.scope_id.clone(),
+            epoch,
+        };
+        let a = prepare(fixture, "a", &files, &expected, winner == 0)?;
+        let b = prepare(
+            fixture,
+            "b",
+            &files.writer_root("b")?,
+            &expected,
+            winner == 1,
+        )?;
+        for contender in [&a, &b] {
+            contender
+                .control
+                .wait_arrival(&contender.restored, soon(60))?;
+        }
+        // Both prepared from the unclaimed record, and neither has changed it: R(E).
+        assert_eq!(
+            fixture.show("show-prepared", &files)?,
+            boot.recovering,
+            "R(E)"
+        );
+        let view = |contender: &Prepared, outcome: AttemptOutcome| AttemptView {
+            installation_id: files.installation_id.clone(),
+            scope_id: files.scope_id.clone(),
+            lineage: lineage.clone(),
+            epoch,
+            nonce: contender.site.attempt.clone(),
+            base_set_id: h1.set_id.clone(),
+            base_epoch: h1.epoch,
+            base_sequence: h1.sequence,
+            outcome,
+        };
+        for contender in [&a, &b] {
+            let restored = view(
+                contender,
+                AttemptOutcome::Unresolved {
+                    stage: Some("restored".into()),
+                },
+            );
+            assert_eq!(
+                image_root::attempts(&contender.files, &lineage, epoch)?,
+                [restored],
+                "restored, unclaimed"
+            );
+            assert!(!listening(&contender.writer), "no listener before a claim");
+        }
+        assert!(
+            a.site.attempt != b.site.attempt && a.files.image_root != b.files.image_root,
+            "the nonces and roots differ"
+        );
+        let objects = attempt_object(&files, epoch, "");
+        assert_eq!(
+            fixture.list_blobs(fixture.containers().coord(), &objects)?,
+            [],
+            "no claim published yet"
+        );
+        let (mut w, mut l) = if winner == 0 { (a, b) } else { (b, a) };
+        // The winner, released first, claims and parks before its first head: C_W(E).
+        let parked = w
+            .first_head
+            .clone()
+            .expect("the winner parks before its first head");
+        w.control.release(&w.restored, soon(30))?;
+        w.control.wait_arrival(&parked, soon(30))?;
+        let claimed = fixture.show("show-claimed", &files)?;
+        let c_w = AuthorityView {
+            writer_present: true,
+            revision: claimed.revision.clone(),
+            etag: claimed.etag.clone(),
+            ..boot.recovering.clone()
+        };
+        assert_eq!(claimed, c_w, "C_W(E)");
+        assert!(
+            claimed.revision != boot.recovering.revision && claimed.etag != boot.recovering.etag,
+            "the claim wrote the record"
+        );
+        let claim = w
+            .writer
+            .wait_event(soon(10), "writer_authority_claimed", |_| true)?
+            .fields;
+        assert_eq!(
+            (claim["epoch"].as_u64(), claim["attempt"].as_str()),
+            (Some(epoch), Some(w.site.attempt.as_str())),
+            "{claim}"
+        );
+        let prefix = claim["writer_id_prefix"]
+            .as_str()
+            .filter(|prefix| prefix.len() == 8)
+            .expect("the claim's writer prefix");
+        let attempts = image_root::attempts(&w.files, &lineage, epoch)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("exactly the winner's attempt: {attempts:#?}")
+        };
+        let AttemptOutcome::Claimed(receipt) = &attempt.outcome else {
+            panic!("R_W: {attempt:#?}")
+        };
+        let r_w = view(
+            &w,
+            AttemptOutcome::Claimed(AttemptClaim {
+                claim_epoch: epoch,
+                claim_revision: claimed.revision.clone(),
+                writer_id_prefix: prefix.to_owned(),
+                claimed_unix_ms: receipt.claimed_unix_ms,
+            }),
+        );
+        assert_eq!(
+            attempt, &r_w,
+            "R_W binds the winner's nonce, H1 and the claim"
+        );
+        // The one claim receipt published is exactly the winner's `receipt.json`.
+        let claim_name = attempt_object(&files, epoch, "claim.json");
+        let published: Vec<String> = fixture
+            .list_blobs(fixture.containers().coord(), &objects)?
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(published, [claim_name.as_str()], "one claim receipt");
+        let (database, _) = image_root::attempt_database(&w.files, attempt)?;
+        let receipt_bytes = std::fs::read(database.with_file_name("receipt.json")).unwrap();
+        assert_eq!(
+            fixture
+                .get_blob(fixture.containers().coord(), &claim_name)?
+                .bytes,
+            receipt_bytes,
+            "the winner's receipt"
+        );
+        assert!(!listening(&w.writer), "no listener before the first head");
+        // The loser's claim, prepared from the same unclaimed version, loses its compare-and-swap.
+        match l.control.release(&l.restored, soon(30)) {
+            Ok(()) => {}
+            // The loser can refuse and exit before release's own reply is written.
+            Err(error) => assert_eq!(
+                refusals::reported(&error),
+                WRITER_AUTHORITY_CONFLICT.expected(),
+                "{error}"
+            ),
+        }
+        let status = l.writer.wait_exit(soon(30))?;
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        let logged: Vec<String> = l
+            .writer
+            .events_after_exit()?
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
+        assert!(
+            !logged
+                .iter()
+                .any(|event| event == "writer_authority_claimed"),
+            "the loser never claimed: {logged:?}"
+        );
+        let line = l.writer.refusal().expect("the loser's refusal line");
+        let refused = (line.code.as_deref(), line.status);
+        assert_eq!(
+            refused,
+            (
+                Some(WRITER_AUTHORITY_CONFLICT.code),
+                Some(WRITER_AUTHORITY_CONFLICT.status)
+            ),
+            "not claimed: {line:?}"
+        );
+        assert!(!listening(&l.writer), "no HTTP from the loser");
+        assert!(
+            l.writer.journal_violations().is_empty(),
+            "{:?}",
+            l.writer.journal_violations()
+        );
+        let attempts = image_root::attempts(&l.files, &lineage, epoch)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("exactly the loser's attempt: {attempts:#?}")
+        };
+        let AttemptOutcome::Quarantined {
+            quarantined_unix_ms,
+            ..
+        } = &attempt.outcome
+        else {
+            panic!("Q_L: {attempt:#?}")
+        };
+        let q_l = view(
+            &l,
+            AttemptOutcome::Quarantined {
+                reason: WRITER_AUTHORITY_CONFLICT.code.into(),
+                stage: "restored".into(),
+                claim: None,
+                quarantined_unix_ms: *quarantined_unix_ms,
+            },
+        );
+        assert_eq!(
+            attempt, &q_l,
+            "Q_L(writer_authority_conflict, restored), with no receipt"
+        );
+        assert_eq!(
+            fixture.show("show-lost", &files)?,
+            c_w,
+            "the record is still exactly C_W(E)"
+        );
+        let published: Vec<String> = fixture
+            .list_blobs(fixture.containers().coord(), &objects)?
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(published, [claim_name], "still one claim receipt");
+        // Released, the winner binds, publishes its first head and confirms it: S_W(E,H_W;H1).
+        w.control.release(&parked, soon(30))?;
+        let port = w.writer.wait_listening(soon(30))?;
+        let confirmed = w
+            .writer
+            .wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?
+            .fields;
+        assert_eq!(
+            (
+                confirmed["epoch"].as_u64(),
+                confirmed["attempt_prefix"].as_str()
+            ),
+            (Some(epoch), Some(&w.site.attempt[..8])),
+            "{confirmed}"
+        );
+        let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+        assert_eq!(
+            (ready.status, ready.header("x-vlite-epoch")),
+            (200, Some(epoch.to_string().as_str())),
+            "{ready:?}"
+        );
+        let served = fixture.show("show-served", &files)?;
+        let h_w = served.head.clone().expect("H_W");
+        let s_w = AuthorityView {
+            phase: Phase::Serving,
+            head: Some(h_w.clone()),
+            revision: served.revision.clone(),
+            etag: served.etag.clone(),
+            ..c_w.clone()
+        };
+        assert_eq!(served, s_w, "S_W(E,H_W) keeps H1 as its base");
+        assert!(h_w.epoch == epoch && h_w.set_id != h1.set_id, "{h_w:?}");
+        assert_eq!(
+            image_root::attempts(&w.files, &lineage, epoch)?,
+            [r_w],
+            "R_W"
+        );
+        assert_eq!(
+            image_root::attempts(&l.files, &lineage, epoch)?,
+            [q_l],
+            "Q_L"
+        );
+        Ok(())
+    });
+}
+
+s7_test! {
+    /// R01 with A released first: A claims, and B's prepared claim loses.
+    fn r01_same_e_contenders_a_released_first() {
+        r01_same_e_contenders("r01-a", 0);
+    }
+}
+
+s7_test! {
+    /// R01 again, on a fresh fixture with the release order reversed: B claims, and A's
+    /// prepared claim loses.
+    fn r01_same_e_contenders_b_released_first() {
+        r01_same_e_contenders("r01-b", 1);
+    }
+}
+
+s7_test! {
+    /// R03, a second transfer against a prepared successor. A starts at E from R(E) and parks
+    /// once restored, before its claim, and a transfer from A's control host takes the record
+    /// to E+1. B starts at E+1 from that record, on its own root, and parks the same way; a
+    /// second transfer, from B's control host while B is prepared, takes the record to E+2.
+    /// Each host transfers once, and A's consumed transfer is never retried. Released, both
+    /// stale claims lose their compare-and-swap: each refuses `writer_authority_conflict` (409)
+    /// and is quarantined at `restored`, with no receipt, no claim and no HTTP. The record ends
+    /// exactly (E+2, Recovering, head null, base H1, no writer). D6, that neither attempt is
+    /// ever resumed or resurrected, is INCOMPLETE.
+    fn r03_a_second_transfer_refuses_both_prepared_claims() {
+        run_case("r03", |fixture| {
+            let files = fixture.authority_files("r03")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, h1, lineage) = (boot.epoch(), boot.base().clone(), boot.lineage().to_owned());
+            let at = |epoch| AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let transferred = |record: &AuthorityView, epoch| {
+                assert_eq!((record.epoch, record.phase, record.base.as_ref(), record.head.as_ref(), record.writer_present), (epoch, Phase::Recovering, Some(&h1), None, false), "{record:?}");
+            };
+            // A, prepared at E; the first transfer, from A's host: T(H1) at E+1.
+            let mut a = prepare(fixture, "a", &files, &at(epoch), false)?;
+            a.control.wait_arrival(&a.restored, soon(60))?;
+            let prepared = fixture.show("show-prepared", &files)?;
+            assert_eq!(prepared, boot.recovering, "R(E)");
+            let transfer = a.control.prepare_transfer(&prepared)?;
+            let t1 = fixture.show("show-first", &files)?;
+            assert_eq!(bootstrap::check_transferred(&prepared, &transfer, &t1), Ok(()));
+            transferred(&t1, epoch + 1);
+            let again = a.control.prepare_transfer(&t1).expect_err("one transfer per host");
+            assert!(again.message().contains("one-shot") && again.message().contains("nothing was sent"), "{again}");
+            // B, prepared at E+1 from that record; the second transfer, from B's host while B is
+            // prepared: E+2, with H1 still the base.
+            let mut b = prepare(fixture, "b", &files.writer_root("b")?, &at(epoch + 1), false)?;
+            b.control.wait_arrival(&b.restored, soon(60))?;
+            assert_eq!(fixture.show("show-successor", &files)?, t1, "B's preparation changed nothing");
+            let transfer = b.control.prepare_transfer(&t1)?;
+            let t2 = fixture.show("show-second", &files)?;
+            assert_eq!(bootstrap::check_transferred(&t1, &transfer, &t2), Ok(()));
+            transferred(&t2, epoch + 2);
+            let view = |contender: &Prepared, epoch, outcome| AttemptView {
+                installation_id: files.installation_id.clone(),
+                scope_id: files.scope_id.clone(),
+                lineage: lineage.clone(),
+                epoch,
+                nonce: contender.site.attempt.clone(),
+                base_set_id: h1.set_id.clone(),
+                base_epoch: h1.epoch,
+                base_sequence: h1.sequence,
+                outcome,
+            };
+            for (contender, epoch) in [(&a, epoch), (&b, epoch + 1)] {
+                let restored = view(contender, epoch, AttemptOutcome::Unresolved { stage: Some("restored".into()) });
+                assert_eq!(image_root::attempts(&contender.files, &lineage, epoch)?, [restored], "restored, unclaimed");
+                assert!(!listening(&contender.writer), "no listener before a claim");
+            }
+            // Released, both stale claims lose their compare-and-swap.
+            for (contender, epoch) in [(&mut a, epoch), (&mut b, epoch + 1)] {
+                match contender.control.release(&contender.restored, soon(30)) {
+                    Ok(()) => {}
+                    // A stale claim can refuse and exit before release's own reply is written.
+                    Err(error) => assert_eq!(refusals::reported(&error), WRITER_AUTHORITY_CONFLICT.expected(), "{error}"),
+                }
+                let status = contender.writer.wait_exit(soon(30))?;
+                assert_eq!(status.code(), Some(1), "{status:?}");
+                let logged: Vec<String> = contender.writer.events_after_exit()?.into_iter().map(|event| event.event).collect();
+                assert!(!logged.iter().any(|event| event == "writer_authority_claimed"), "no claim: {logged:?}");
+                let line = contender.writer.refusal().expect("the refusal line");
+                let refused = (line.code.as_deref(), line.status);
+                assert_eq!(refused, (Some(WRITER_AUTHORITY_CONFLICT.code), Some(WRITER_AUTHORITY_CONFLICT.status)), "{line:?}");
+                assert!(!listening(&contender.writer), "no HTTP");
+                assert!(contender.writer.journal_violations().is_empty(), "{:?}", contender.writer.journal_violations());
+                let attempts = image_root::attempts(&contender.files, &lineage, epoch)?;
+                let [attempt] = attempts.as_slice() else { panic!("exactly one attempt: {attempts:#?}") };
+                let AttemptOutcome::Quarantined { quarantined_unix_ms, .. } = &attempt.outcome else { panic!("Q(restored): {attempt:#?}") };
+                let outcome = AttemptOutcome::Quarantined {
+                    reason: WRITER_AUTHORITY_CONFLICT.code.into(),
+                    stage: "restored".into(),
+                    claim: None,
+                    quarantined_unix_ms: *quarantined_unix_ms,
+                };
+                assert_eq!(attempt, &view(contender, epoch, outcome), "Q(writer_authority_conflict, restored), with no receipt");
+                assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt at E={epoch}");
+            }
+            // Neither stale claim changed the record: exactly (E+2, Recovering, head null, base H1).
+            assert_eq!(fixture.show("show-final", &files)?, t2, "the second transfer's record");
+            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch + 2, ""))?, [], "no claim at E+2");
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -5459,6 +5900,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 80);
+        assert_eq!(EXPECTED_TESTS.len(), 83);
     }
 }

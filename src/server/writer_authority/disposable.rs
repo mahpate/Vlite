@@ -588,8 +588,9 @@ fn claim_steps(
         .check_write_enable()
         .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
     // Slice C2c: the claim request is published in the history before the
-    // one claim CAS, so a request without a receipt is a claim whose outcome
-    // is unresolved. A refusal sends no CAS.
+    // one claim CAS. It is write-ahead: the CAS may have been sent, and a
+    // request without a receipt is unresolved, neither sent nor unsent (pool
+    // review 5f67da02 F2). A refusal sends no CAS.
     image.history.request_claim(now())?;
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
