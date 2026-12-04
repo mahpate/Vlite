@@ -1067,7 +1067,7 @@ The environment, Azurite and the target command are as in S7a's ledger.
 
 ## S7 rows (S3)
 
-**Status (2026-12-04): A01, A02, B04, B05, B06, B07, B08 and B09 implemented and green on Linux, A01 in its full form.** The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap, S7a's `Fixture::bootstrap`.
+**Status (2026-12-04): A01, A02, B04, B05, B06, B07, B08 and B09 implemented and green on Linux, A01 in its full form.** Their S6 (D6) portions are **INCOMPLETE**: B04 to B09 assert none of them (see "D6: the S6 portions"). The row split gives S3 (`c53ed173`) eight rows: A01, A02, B04, B05, B06, B07, B08 and B09. They go in a new target, `tests/ha_disposable_writer_admission.rs`, gated in-file with `#![cfg(all(unix, feature = "server", feature = "ha-fault-barriers"))]`, with no `Cargo.toml` edit. The target loads this support layer read-only with `#[path = "support/ha_disposable_writer/mod.rs"]`, declares its tests with `s7_test!`, and keeps its own sorted `EXPECTED_TESTS`, checked with `registered_tests`. Every row starts from the E=1 to E=2 bootstrap, S7a's `Fixture::bootstrap`.
 - **Implemented**, on the S3 branch with S7a's requests 3 and 4 (`b2024845`), 12 and 13 (`6a5e2237`, which contains `e5ee4e93`), 9 (`ad74a135`) and 7 (`9e887ac7`) merged: `a01_admission_before_baseline` (its full form), `a02_byte_cap_is_exact`, `a02_byte_cap_is_exact_grouped`, `a02_count_cap_is_exact`, `a02_zero_caps_admit_no_write`, `b04_claim_is_not_readiness` (`@1`), `b04_post_bind_claim_is_not_readiness` (`@2`), `b05_late_first_receipt_never_opens_the_latch`, `b05_fenced_writer_refuses_its_first_receipt`, `b06_uploaded_checkpoint_is_not_a_head`, `b06_uploaded_snapshot_is_not_a_head`, `b07_new_write_admission_obeys_the_fence`, `b08_commit_check_residual_answers_outcome_unknown` and `b09_flush_residual_answers_outcome_unknown`, with `registered_tests_match_the_static_expectation`. Every B starts through S7a's `Fixture::start_successor` (request 13), on its own image root (rule 11); the row-local `successor` only names the rows' probes. B07, B08 and B09 read A's database through S7a's `Fixture::attempt_copy` (request 9), which copies it only once every child on A's image root has exited and been reaped, and opens the copy read-only with the library (rule 9). A01's step 4 probes beside its pending run (request 7). All 39 mutants are killed, A01-h now at A01's own step 4, and B07-s, the one expected survivor, survives. Linux fmt and clippy pass, and the rows pass with HA `8cf10798` (batch 39) merged into this branch. The evidence is in "Evidence ledger (S3 rows)" at the end of this section.
 - **Next:** none of these rows waits on S7a.
 - This section is the design the rows implement: each row's fixture, steps, exact oracles, the effects it watches and the mutants it must kill. The requests to S7a with S7a's answers, and the points that need a ruling, are at the end. The design's code facts are from the S3 branch at `5a4bf2a2`, which merges S7a `0865fd44` into S3 `78046b88`; both are on HA `700a5a96`.
@@ -1204,6 +1204,26 @@ Two tests, each after a baseline H_A from the worker. In both, A's stderr has no
 ### B09: the flush residual
 
 `b09_flush_residual_answers_outcome_unknown`, with A started with `--durability full`. It runs as B08, with `before-local-flush@1` on the PUT's request instead. `Meter::admit` reaches that barrier after the frame's reservation and before its append and sync. The oracle is the same: 502 `write_outcome_unknown`, A's file grows, A's copy after its exit holds id 1 as its only frame after C0, B is unchanged, and A exits 1.
+
+### D6: the S6 portions
+
+Section 4 lists D6, S6's production wiring, among the needs of B04 to B09; A01 and A02 need none of it. Section 4's closing rule applies here as it does to S7a's R01 and R03 ("D6 (ruling (a))"): without D6, a row records isolated roots and zero observed deletions, asserts the S2 witnesses that have landed, and labels its S6 portion incomplete rather than manufacturing it. In place of that portion, every B row asserts:
+- **Isolated roots.** B starts on its own image root through `start_successor` (rule 11), which checks R_B with no Q_B.
+- **A's witnesses.** `the_claimed_attempt` finds R_A at stage `claimed` with no Q_A, unchanged once A has exited.
+- **Zero observed deletions.** `nothing_deleted` checks both containers, from the row's listing to its end (rule 7).
+
+None of this is S6 evidence. No row reads a classification, a cleanup-debt or no-resume record, or a capacity charge, and S7a's support layer has no reader for any of them. Every transfer in these rows is the control's `prepare-transfer`: one authority CAS and its readback (`prepare_transfer_once`, in fault-barrier builds only). S5's suffix, the path that classifies through S6's production adapter (`image_quarantine::production`, used by `failover_suffix/production.rs`), never runs. So each row's S6 portion, from section 2's last column, is **INCOMPLETE**:
+
+| Row | S6 portion (section 2) | What the row asserts instead |
+|---|---|---|
+| B04 | A's claimed attempt is retained | R_A at stage `claimed` with no Q_A; zero deletes |
+| B05 | None named; section 4 lists D6 | As B04 |
+| B06 | Unreferenced upload IDs and bytes stay charged and protected (cleanup debt, quarantine-only) | Every object listed persists: the uploaded checkpoint objects, or the snapshot's set record, still `Staging` with no manifest. No charge is asserted (point 3 of "Points for a ruling") |
+| B07 | None named; section 4 lists D6 | As B04 |
+| B08 | An old owner that is still open gives no permission to reclaim | A's file grew and B's did not; B still answers 404 for the write; zero deletes |
+| B09 | Handle retention | As B08 |
+
+Part of D6 has landed at HA `db195bc0` (batch 43): slice C's capacity ledger (C1) with S2's C2d parts 1 and 2, whose port charges every spool to it; slice B's collection guards (B1); and S3's B2 wiring with the flip (batch 36). Which of these portions a row could assert on that base, and through what reader, is open; none can be asserted through the current support layer.
 
 ### Mutants
 
@@ -1364,3 +1384,4 @@ The tree is the S3 branch at `bd81ebe5` (S3 `e2ccfce8`, which contains HA `ee1d9
 - **NOT FAILING-FIRST.** Every assertion here already holds on HA, so the first green proves nothing by itself; the red evidence is the mutants above.
 - **Observed, not asserted.** B04-a disables both of the archive's ownership checks, because both call `archive_authorized`: the check before its work, and `ha_error`'s latch after a failed protocol step (`backup_policy.rs`, `ha_error`, called by both `publish_ha` and `append_checkpoint_ha` on failure). So under B04-a the worker's first archive lost its head CAS to the transfer and failed 409 `writer_fenced` while A's fence stayed serving, until the parked monitor's control deadline fenced A (`ha_control_failed`). Unmutated, the check before the work fences A with observed epoch 3 (post-bind step 3), and a head CAS lost after a passing check (S7a's B01) is latched by `ha_error` as 503 `writer_authority_unavailable`.
 - **NOT RUN.** The flip without S2's C2d part 2 (point 3 above). CI runs the target from S7a's `0475d889` on, which adds it to the `ha-azurite` job (`.github` is not S3's to edit); it ran on the flip with C2d part 2 in CI run 47226841851, above.
+- **INCOMPLETE.** D6: the S6 portions of B04 to B09 (see "D6: the S6 portions"). No run above asserts any part of them.
