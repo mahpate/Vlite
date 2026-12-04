@@ -286,10 +286,10 @@ try {
     Assert ($receiptLine.StartsWith('{"base":{"epoch":1,')) 'Fixture is not in server key order'
     $lines = @('2026-12-02T10:00:00.0000000Z starting', '{"event":"authority_command","outcome":"ok","verb":"show"}',
         $receiptLine, "2026-12-02T10:00:02.0000000Z $quarantineLine  ")
-    $events = @(ConvertFrom-VLiteS8WitnessLog $lines 'vha-s8-123456abcdef-w1--abc-5d9f' $identity)
+    $events = @(ConvertFrom-VLiteS8WitnessLog $lines 'vha-s8-123456abcdef-w0--abc-5d9f' $identity)
     Assert ($events.Count -eq 2) 'Witness events not both read from the console log'
     Assert ($events[0].event -ceq 'writer_image_receipt' -and $events[0].interpreted -eq $true -and
-        $events[0].replicaId -ceq 'vha-s8-123456abcdef-w1--abc-5d9f' -and
+        $events[0].replicaId -ceq 'vha-s8-123456abcdef-w0--abc-5d9f' -and
         $events[0].attemptId -ceq "e-00000000000000000002/a-$nonce" -and $events[0].E -eq 2 -and
         $events[0].writerIdPrefix -ceq '1a2b3c4d' -and $events[0].claimRevision -ceq ('e' * 32) -and
         $events[0].authorityRevision -ceq ('f' * 32) -and $events[0].base.sequence -eq 5) 'Receipt witness binding lost'
@@ -301,11 +301,11 @@ try {
     $table = @{ tables = @(@{ name = 'PrimaryResult'
         columns = @(@{ name = 'TimeGenerated'; type = 'datetime' }, @{ name = 'RevisionName_s'; type = 'string' },
             @{ name = 'ContainerGroupName_s'; type = 'string' }, @{ name = 'Log_s'; type = 'string' })
-        rows = @(@('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w1--abc', 'vha-s8-123456abcdef-w1--abc-5d9f', $receiptLine),
-            @('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w1--abc', 'vha-s8-123456abcdef-w1--abc-5d9f', 'listening')) }) }
+        rows = @(@('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w0--abc', 'vha-s8-123456abcdef-w0--abc-5d9f', $receiptLine),
+            @('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w0--abc', 'vha-s8-123456abcdef-w0--abc-5d9f', 'listening')) }) }
     $fromTable = @(ConvertFrom-VLiteS8WitnessRows (Copy-Doc $table) $identity)
-    Assert ($fromTable.Count -eq 1 -and $fromTable[0].replicaId -ceq 'vha-s8-123456abcdef-w1--abc-5d9f' -and
-        $fromTable[0].acaRevision -ceq 'vha-s8-123456abcdef-w1--abc') 'Log Analytics table rows lost the replica binding'
+    Assert ($fromTable.Count -eq 1 -and $fromTable[0].replicaId -ceq 'vha-s8-123456abcdef-w0--abc-5d9f' -and
+        $fromTable[0].acaRevision -ceq 'vha-s8-123456abcdef-w0--abc') 'Log Analytics table rows lost the replica binding'
     $objects = @(@{ TimeGenerated = '2026-12-02T10:00:01Z'; RevisionName_s = 'r'; ContainerGroupName_s = 'replica-b'; Log_s = $quarantineLine })
     Assert (@(ConvertFrom-VLiteS8WitnessRows $objects $identity)[0].replicaId -ceq 'replica-b') 'Log Analytics object rows lost the replica binding'
     Refuses { ConvertFrom-VLiteS8WitnessRows @{ tables = @(@{ columns = @(@{ name = 'Log_s' }); rows = @(, @($receiptLine)) }) } $identity } 'ContainerGroupName_s'
