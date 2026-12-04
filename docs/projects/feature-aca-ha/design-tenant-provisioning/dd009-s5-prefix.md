@@ -3272,3 +3272,14 @@ The coordinator's review of the seed facade (`review-seed.md`, on the pool's `9d
 - The driver does. `route_binding` (`driver.rs:467-498`) rebuilds the whole expected `RouteBinding`, including `plan_digest` from K3's `ParentHeld::plan_digest` or `ResolvedClosure::plan_digest`, and requires equality before it records `RouteObserved` (in the drive) and again in `completion` (`driver.rs:810`), before it resolves.
 - So `plan_digest` is authenticated only transitively: E6 trusts that a `ResolvedSuffixCompletion` comes from the driver. `ResolvedSuffixCompletion` (`failover_suffix.rs:58-76`) has private fields. Its only production constructor is `driver::resolve_completion` (`driver.rs:139-166`); `for_test` exists only under `cfg(test)`.
 - **Dependency, recorded:** if anything ever needs a second production constructor of `ResolvedSuffixCompletion`, E6 must compare `plan_digest` itself (against K3's Prepared plan), in the same change.
+
+### E5 mutant replay 92a3dcb9: D-M3 as two boundaries
+
+- **Basis.** The E5 replay (pool `92a3dcb9`, at HA `8c422bb1`; synthesis `2ec05939:reports/92a3dcb90ce548ec992f074a7a8804cb/99603c20a8a5452ca786e197ea7937f6.md`) compiled all 33 variants and killed every one under both `server` and `server ha-fault-barriers`. It is labelled INCOMPLETE only because of D-M3's pre-K3-begin reading. The coordinator ruled that D-M3 is recorded as two boundaries.
+- **K3's durable begin is enforced by construction.**
+  - In `driver.rs` (unchanged since `8c422bb1`, lines 570-604), publication's inputs exist only in K3's `ParentHeld`, which only `closure.resume` or `closure.begin` returns (575-579). Those inputs are the plan digest (`held.plan_digest()`, 590) and the route plan built from `held.route()` and `held.checkpoint()` (593-600).
+  - So a publication before the durable begin has no inputs. A mutant cannot place one there without fabricating a plan, and that would add semantics rather than remove a check.
+- **E1's durable Prepared observation is the executed variant, and it is killed.** R1 moved `held_prepared(&binding, &held, &owner)?` (589) after the route publication, before `observe_route`. It failed the publisher's last-event assertion (`ReaderPlanPrepared` must be the last event before publication; driver tests, `T:471`).
+- **The six S-only survivors stay killed by the named gate.** EC-M1..EC-M5 survive the driver selector `S` alone; composed tests C (`dd009_compose_a_startup_claim_not_at_ts_epoch_is_never_acted_on`) and H (`dd009_compose_a_first_head_not_at_ts_epoch_is_never_acted_on`) kill them. Supersession F1-M6 survives `S`; K3's `superseded_names_the_one_step_behind_each_prepared_in_run_and_on_resume` (K) kills it.
+  - C, H and K stay in E5's named gate: `server::tenant_provisioning::admin::tests::transfer_verbs::composition` and `server::reader_apply::closure::supersede_tests`.
+  - The synthesis's smaller focused killers are optional. They would duplicate C, H and K.
