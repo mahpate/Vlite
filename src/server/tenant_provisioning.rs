@@ -2953,6 +2953,10 @@ mod suffix_journal;
 // completed.
 mod suffix_seal;
 mod transfer;
+// DD-009 E7 item 0 amendment 3 (lane I): one invocation's trusted inputs,
+// of which G's `LiveBindings`, B's campaign, K's ABSENT plan inputs and
+// V's suffix custody are views.
+pub(super) mod trusted_invocation;
 mod worker;
 
 pub(super) use admin::{Deployments, refuse_managed_tenant};
