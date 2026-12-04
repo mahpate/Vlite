@@ -823,6 +823,66 @@ impl Fixture {
         self.secrets.add(label, bytes);
     }
 
+    /// A private copy of the regular file `source`, as `copies/<name>` in
+    /// this fixture's root: created new and synced, the file 0600 and the
+    /// directory 0700. A row works on the copy, never the original: A02's
+    /// calibration serves a copy of H1's database. `name` is 1-64 of
+    /// `[a-z0-9.-]`, starting with a letter or a digit. A source that is a
+    /// link or not a regular file, a taken name and any other name are
+    /// refused with `Kind::Fixture`, and no copy is left.
+    pub fn private_copy(&self, source: &Path, name: &str) -> HarnessResult<PathBuf> {
+        let valid = name.len() <= 64
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
+            });
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("copy name {name:?} is not 1-64 of [a-z0-9.-] from a letter or a digit"),
+            ));
+        }
+        let refused = |why: &str| {
+            HarnessError::new(Kind::Fixture, format!("copy {}: {why}", source.display()))
+        };
+        match fs::symlink_metadata(source) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(refused("not a regular file")),
+            Err(error) => return Err(refused(&error.to_string())),
+        }
+        let dir = self.root.join("copies");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(refused("copies/ is not a directory")),
+            Err(error) if error.kind() == ErrorKind::NotFound => private_dir(&dir)?,
+            Err(error) => return Err(HarnessError::io(Kind::Fixture, "inspect copies/", &error)),
+        }
+        let path = dir.join(name);
+        let io = |what: &str, error: std::io::Error| {
+            HarnessError::io(Kind::Fixture, &format!("{what} {}", path.display()), &error)
+        };
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source)
+            .map_err(|error| refused(&error.to_string()))?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| io("create", error))?;
+        if let Err(error) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+            let _ = fs::remove_file(&path);
+            return Err(io("copy into", error));
+        }
+        Ok(path)
+    }
+
     /// Spawns a child the fixture and its watchdog own. A disposable-v1
     /// start with no capacity file of its own gets its image root's
     /// generated one ([`Self::generated_capacity`]) first.
