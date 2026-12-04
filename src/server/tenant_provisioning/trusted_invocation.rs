@@ -128,6 +128,9 @@ struct ConnectedStores {
     evidence: Arc<dyn ObjectStore>,
 }
 
+/// What connects one target's store with its explicit key.
+type Connector<'a> = &'a dyn Fn(&Target, Option<Vec<u8>>) -> Result<Arc<dyn ObjectStore>, ApiError>;
+
 /// One connected store and the scope the product resolved it to, through
 /// amendment 2's resolvers. Only [`TrustedInvocation::connect`] pairs a
 /// store with a scope. A clone shares the same connected store.
@@ -237,6 +240,22 @@ impl TrustedInvocation {
         ops: &Operations,
         files: &InvocationFiles<'_>,
     ) -> Result<Self, ApiError> {
+        Self::connect_with(ops, files, &|target, key| {
+            Ok(azure::connect(target, key)
+                .map_err(unconnected)?
+                .coordination()
+                .0)
+        })
+    }
+
+    /// [`Self::connect`], where `connector` connects one target's store
+    /// with its explicit key: production's is `azure::connect`'s
+    /// coordination store.
+    fn connect_with(
+        ops: &Operations,
+        files: &InvocationFiles<'_>,
+        connector: Connector<'_>,
+    ) -> Result<Self, ApiError> {
         let target = |path: &Path, which: &str| {
             read_file(path)
                 .ok_or_else(|| invalid_target(format!("the {which} target file could not be read")))
@@ -265,18 +284,9 @@ impl TrustedInvocation {
         };
         let (authority_key, evidence_key) = (key(files.authority_key)?, key(files.evidence_key)?);
         let stores = ConnectedStores {
-            authority: azure::connect(&authority, authority_key.clone())
-                .map_err(unconnected)?
-                .coordination()
-                .0,
-            archive: azure::connect(&archive_target(&authority), authority_key)
-                .map_err(unconnected)?
-                .coordination()
-                .0,
-            evidence: azure::connect(&evidence, evidence_key)
-                .map_err(unconnected)?
-                .coordination()
-                .0,
+            authority: connector(&authority, authority_key.clone())?,
+            archive: connector(&archive_target(&authority), authority_key)?,
+            evidence: connector(&evidence, evidence_key)?,
         };
         let clock: Clock = Arc::new(|| Ok(crate::server::admin::now_ms() as u64));
         Self::assemble(ops, clock, &bytes, stores)

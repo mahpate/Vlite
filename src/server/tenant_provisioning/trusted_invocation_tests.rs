@@ -487,61 +487,158 @@ fn item8_the_archive_is_the_authority_targets_data_container() {
     );
 }
 
+/// Item 8: `connect` connects exactly three stores, once each, from the
+/// bytes it read and only the explicit key files: the authority target with
+/// its key, the authority target's data container alone (the archive) with
+/// that key, and the evidence target with its own. Through a connector that
+/// records each connection over the live world's stores, it then holds
+/// those stores: `connect`'s success path, offline.
+#[test]
+fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
+    let live = Live::new();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let control = write("control.json", &live.bytes.control_target);
+    let authority = write("authority.json", &live.bytes.authority_target);
+    let evidence = write("evidence.json", &live.bytes.evidence_target);
+    let binding = write("binding.json", &live.bytes.campaign_binding);
+    let foundation = write("foundation.json", &live.bytes.c4_foundation);
+    let reference = write("live.json", &live.bytes.c4_live);
+    let authority_key = write("authority-key", b"a2V5LWZvci10aGUtYXV0aG9yaXR5");
+    let evidence_key = write("evidence-key", b"a2V5LWZvci10aGUtZXZpZGVuY2U=");
+    let files = InvocationFiles {
+        control_target: &control,
+        authority_target: &authority,
+        authority_key: Some(&authority_key),
+        evidence_target: &evidence,
+        evidence_key: Some(&evidence_key),
+        campaign_binding: &binding,
+        c4_foundation: &foundation,
+        c4_live: &reference,
+    };
+    let stores: [Arc<dyn ObjectStore>; 3] = [
+        live.authority.clone(),
+        live.archive.clone(),
+        live.evidence.clone(),
+    ];
+    let connected = std::cell::RefCell::new(Vec::new());
+    let invocation = TrustedInvocation::connect_with(&live.ops, &files, &|target, key| {
+        connected.borrow_mut().push((target.clone(), key));
+        let index = match (
+            target.container.as_str(),
+            target.coordination_container.as_deref(),
+        ) {
+            ("s8-data", Some("s8-authority")) => 0,
+            ("s8-data", None) => 1,
+            ("s8-evidence", None) => 2,
+            other => panic!("not one of the run's targets: {other:?}"),
+        };
+        Ok(stores[index].clone())
+    })
+    .unwrap();
+    let target = |text: &str| serde_json::from_str::<Target>(text).unwrap();
+    let key = |path: &std::path::Path| Some(azure::read_shared_key(path).unwrap());
+    assert_eq!(
+        connected.into_inner(),
+        [
+            (target(AUTHORITY_TARGET), key(&authority_key)),
+            (
+                archive_target(&target(AUTHORITY_TARGET)),
+                key(&authority_key)
+            ),
+            (target(EVIDENCE_TARGET), key(&evidence_key)),
+        ]
+    );
+    for (pair, store) in [
+        invocation.authority(),
+        invocation.archive(),
+        invocation.evidence(),
+    ]
+    .into_iter()
+    .zip(&stores)
+    {
+        assert!(Arc::ptr_eq(pair.store(), store));
+    }
+    assert!(Arc::ptr_eq(
+        invocation.operations().store(),
+        &live.ops.store
+    ));
+    assert_eq!(invocation.binding(), &live.binding());
+    assert_eq!(
+        invocation.archive_target_bytes(),
+        AUTHORITY_TARGET.as_bytes()
+    );
+    assert_eq!(invocation.c4(), &c4());
+}
+
 /// One `connect` row: what it breaks, its edit of what was read and
-/// connected, and the refusal it must meet.
+/// connected, and the refusal it must meet: its code, and its message too
+/// where the row names one.
 type ConnectRow = (&'static str, fn(&mut Live), &'static str);
 
+/// The refusal of a binding file whose product half is not the live one.
+const PRODUCT_HALF: &str = "invocation_binding_mismatch: DD-009 E7 amendment 3: the campaign binding file's product half is not the live one";
+/// P1's refusal of an evidence store that is not a container of its own in
+/// the archive's account.
+const OWN_EVIDENCE: &str = "invocation_binding_mismatch: DD-009 E7 amendment 3: the evidence store is not a container of its own in the archive's account";
+
 /// Item 8: a binding file whose product half is not the live one is
-/// `invocation_binding_mismatch`, and so is any P1 break. A file that is
-/// not what it names, operation records outside the control target's
-/// prefix, or an authority that is not disposable-v1, is refused by its own
-/// check.
+/// refused by that comparison, before any pair is built: its scope, its
+/// archive, or its archive target digest, which is that of the authority
+/// target file's exact bytes. Any P1 break is refused by P1's own check. A
+/// file that is not what it names, operation records outside the control
+/// target's prefix, or an authority that is not disposable-v1, is refused
+/// by its own check.
 #[test]
 fn item8_connect_refuses_what_is_not_the_live_binding() {
     let rows: [ConnectRow; 18] = [
         (
             "another installation",
             |live| live.edit_binding(|b| b["scope"]["installation_id"] = "other".into()),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another scope",
             |live| live.edit_binding(|b| b["scope"]["scope_id"] = "other".into()),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another lineage",
             |live| live.edit_binding(|b| b["scope"]["lineage"] = "fedcba9876543210".into()),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another authority container",
             |live| live.edit_binding(|b| b["scope"]["authority"]["container"] = "other".into()),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another operations root",
             |live| {
                 live.edit_binding(|b| b["scope"]["operations"]["prefix"] = "control/other/".into())
             },
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another archive container",
             |live| live.edit_binding(|b| b["archive"]["container"] = "other".into()),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "another archive target digest",
             |live| {
                 live.edit_binding(|b| b["archive_target_digest"]["value"] = "0".repeat(64).into())
             },
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "an equal authority target, written differently",
             |live| live.bytes.authority_target = AUTHORITY_TARGET.replace(',', ", ").into_bytes(),
-            "invocation_binding_mismatch",
+            PRODUCT_HALF,
         ),
         (
             "evidence in the archive's container",
@@ -550,7 +647,7 @@ fn item8_connect_refuses_what_is_not_the_live_binding() {
                     .replace("s8-evidence", "s8-data")
                     .into_bytes()
             },
-            "invocation_binding_mismatch",
+            OWN_EVIDENCE,
         ),
         (
             "evidence in another account",
@@ -559,7 +656,7 @@ fn item8_connect_refuses_what_is_not_the_live_binding() {
                     .replace("vhas8run", "otheraccount")
                     .into_bytes()
             },
-            "invocation_binding_mismatch",
+            OWN_EVIDENCE,
         ),
         (
             "an evidence target with a coordination container",
@@ -608,10 +705,12 @@ fn item8_connect_refuses_what_is_not_the_live_binding() {
             "writer_authority_missing",
         ),
     ];
-    for (what, edit, code) in rows {
+    for (what, edit, refusal) in rows {
         let mut live = Live::new();
         edit(&mut live);
-        assert_eq!(refused(live.assemble()).code, code, "{what}");
+        let error = refused(live.assemble());
+        let shown = format!("{}: {}", error.code, error.message);
+        assert!(shown.starts_with(refusal), "{what}: {shown}");
     }
 }
 
