@@ -44,6 +44,7 @@ use super::super::{
 pub(in crate::server) mod capacity;
 pub(in crate::server) mod history;
 pub(in crate::server) mod journal;
+pub(in crate::server) mod membership;
 mod root;
 #[cfg(test)]
 mod tests;
