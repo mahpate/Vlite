@@ -265,6 +265,35 @@ foreach ($grant in $h1Evidence) {
         @($h1.Lists[(Get-VLiteS8C4Path 'container-assignments' $h1.Expected.evidenceContainerId)] | Where-Object { $_.id -ceq $grant.id }).Count -eq 1) "The plan's evidence grant $($grant.id) is not ledgered and observed"
 }
 Assert (@($h1Evaluation.findings | Where-Object { $_.code -cin @('c4_ledger_unsettled', 'c4_unledgered_assignment', 'c4_grant_mismatch', 'c4_evidence_writer') }).Count -eq 0) 'The plan''s real evidence grants raised a grant finding'
+# Decision 41 section 1.4 amends 35(b): an unledgered writer-capable assignment that applies to the operations container
+# (s8-control), where G's acceptance is published, refuses like an archive-applicable one. The collector refuses every
+# unledgered assignment at the RG or below, whatever container it applies to; these pin s8-control's cases at the
+# container, its account and the RG. drv's own ledgered Contributor there is in the candidate baseline above.
+$controlIds = Get-VLiteS8RunIds '0123456789ab'
+$controlId = $controlIds.containers['s8-control']
+$controlWriterRole = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/$($script:VLiteS8BuiltInRoles['Storage Blob Data Contributor'])"
+foreach ($controlScope in @($controlId, $controlIds.account, $script:VLiteS8Root)) {
+    $writerScope = $controlScope
+    Check-Mutation { param($f)
+        $extra = @{ id = "$writerScope/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid "control-writer|$writerScope")"
+            properties = @{ scope = $writerScope; roleDefinitionId = $controlWriterRole; principalId = (New-VLiteS8Guid 'control-writer'); principalType = 'ServicePrincipal' } }
+        $f.Lists[(Get-VLiteS8C4Path 'rg-assignments' $f.Expected.resourceGroupId)] += $extra
+        $f.Lists[(Get-VLiteS8C4Path 'container-assignments' $controlId)] += $extra
+    } 'c4_unledgered_assignment'
+}
+# An inherited writer on s8-control (above the RG) is not refused: it is a retained bypass row with write, the
+# bypass principals that section 4 records as provenance's residual.
+$inherited = New-Fixture
+$inheritedScope = "/subscriptions/$script:VLiteS8Subscription"
+$inheritedWriter = @{ id = "$inheritedScope/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid 'inherited-control-writer')"
+    properties = @{ scope = $inheritedScope; roleDefinitionId = $controlWriterRole; principalId = (New-VLiteS8Guid 'inherited-control-writer'); principalType = 'Group' } }
+$inherited.Lists[(Get-VLiteS8C4Path 'rg-assignments' $inherited.Expected.resourceGroupId)] += $inheritedWriter
+foreach ($id in $inherited.Expected.containerIds) { $inherited.Lists[(Get-VLiteS8C4Path 'container-assignments' $id)] += $inheritedWriter }
+$inheritedEvaluation = Evaluate $inherited
+Assert ([string]::Equals($inheritedEvaluation.result, 'CANDIDATE', [StringComparison]::Ordinal) -and @($inheritedEvaluation.bypass | Where-Object {
+    [string]::Equals($_.principalId, $inheritedWriter.properties.principalId, [StringComparison]::Ordinal) -and $_.write -eq $true -and
+    [string]::Equals($_.capability, 'DirectRead', [StringComparison]::Ordinal) }).Count -eq 1) `
+    'An inherited writer on the operations container is not a retained bypass row with write, or it was refused'
 $sent = @{ count = 0 }
 $guard = New-VLiteS8C4State { param($Method, $Path, $Body, $Headers) $sent.count++; @{ StatusCode = 200; Body = '{}'; Headers = @{} } }.GetNewClosure()
 Refuses { & $guard.Send 'DELETE' "$script:VLiteS8Root/resources?api-version=2021-04-01" $null @{} } 'non-GET'
@@ -874,7 +903,11 @@ if ($Mutants) {
         @('D47', 's8-c4-evidence.ps1', '$reservation = New-VLiteS8C4Artifact $Stage.reservation.bytes ''application/json'' $Retention', '$reservation = New-VLiteS8C4Artifact $Stage.reservation.bytes ''application/json'' $Retention; $reservation.retention_revision = $Stage.reservation.etag'),
         @('D48', 's8-c4-evidence.ps1', ' -or -not (Test-VLiteS8C4StageIds $Stage)', ''),
         @('D49', 's8-c4-evidence.ps1', ' -or $Product.seed_receipt.bytes -isnot [byte[]]', ''),
-        @('D50', 's8-c4-evidence.ps1', ', @(3, ''vlite.dd009-seed-receipt/1'', ''seed_receipt'', ''seed-receipt.json'')', '')
+        @('D50', 's8-c4-evidence.ps1', ', @(3, ''vlite.dd009-seed-receipt/1'', ''seed_receipt'', ''seed-receipt.json'')', ''),
+        # Decision 41 section 1.4: the operations container's writers.
+        @('D51', 's8-c4-evidence.ps1', 'if (-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) {', 'if ((-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) -and ((Test-VLiteS8C4Below $p.scope $archive) -or (Test-VLiteS8C4Below $archive $p.scope))) {'),
+        @('D52', 's8-c4-evidence.ps1', 'if (-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) {', 'if ((-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) -and -not $p.scope.EndsWith(''/containers/s8-control'', [StringComparison]::OrdinalIgnoreCase)) {'),
+        @('D53', 's8-c4-evidence.ps1', '$bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()', 'if ($cap.write) { Add-VLiteS8C4Finding $findings ''c4_unledgered_assignment'' ''refuse'' $entry.id }; $bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-c4-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "C01,C02" arrives as one string.

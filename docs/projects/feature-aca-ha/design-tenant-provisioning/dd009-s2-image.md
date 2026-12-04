@@ -593,7 +593,7 @@ Agent decisions, for confirmation:
 2. `NOT_FROM_PANEL_ROUTES` is unchanged. Its scan reads only `tenant_provisioning.rs`, `tenant_provisioning/admin.rs` and `control_state.rs`, and the facade raises the three seed-publish codes in `seed/bootstrap.rs`. Listing them fails the test's own check. With the facade's snippet applied in a detached worktree at `f8e74e68`, `node --test tests/admin_tools.test.cjs` failed `codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES`, naming exactly the three codes. Their runbook rows, with `authority_identity_mismatch`'s, are in `docs/HA-ACA.md`.
 3. The receipt is printed whole, including the claim's full `writer_id` (it is in the facade's receipt schema). `authority show` prints only `writer_present`. The same receipt is in the staging directory.
 4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses. (Amended for the installation ID by the S7a finding 1 ruling, below: it is now checked first, against the archive runtime's format. The scope ID is unchanged.)
-5. No configuration comes from the environment, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
+5. No VLite configuration variable is read, `VLITE_ENCRYPTION_KEY` and `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` included: a shared key comes only from `--shared-key-file`. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
 
 Red:
 - The lib tests (Windows, `ha-fault-barriers`): `1 passed; 4 failed`. Each of the four new tests failed with `invalid_arguments: the verb must be init or show`; `authority_init_writes_the_requested_profile_and_show_names_it` passed on the new connection.
@@ -826,7 +826,7 @@ The verb:
 vlite-server authority prepare-transfer --target-file <json> [--shared-key-file <path>] --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>
 ```
 
-- Explicit files only; no configuration comes from the environment. Like every authority command, it connects through `azure::connect`, which reads the managed-identity endpoint variables (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`); see seed-publish's decision 5.
+- Explicit files only; no VLite configuration variable is read, `VLITE_ENCRYPTION_KEY` and `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` included. Like every authority command, it connects through `azure::connect`, which reads the managed-identity endpoint variables (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`); see seed-publish's decision 5.
 - Every argument is checked before the target is read:
   - each of the four flags is required;
   - the epoch is a positive decimal integer: digits only, within `u64`, above 0;
@@ -1642,3 +1642,82 @@ The coordinator's C1 status for C2 (2026-12-03) left C2 three operational items 
     - the 507 row, the `writer_image_capacity_invalid` row and the `writer_attempt_work_unavailable` row;
     - the spool paragraph, which says a dead attempt's files are never touched.
   - **Later design:** reclaiming by owner nonce needs a liveness proof, for example a lock held for the attempt's life. That comes after S8, beside producer 4's classification of dead attempts.
+
+## C1″ review ruling 6: a full capacity ledger is 503, not 507
+
+S3's review of C1″, ruling 6 (coordinator, 2026-12-03), was assigned to C2: a ledger write over `MAX_LEDGER_BYTES` refuses `Invalid("capacity ledger full")`, which maps to 503, instead of `Capacity` (507). The PRD and `dd009-s3-admission.md` already recorded the ruling, but it never landed in code.
+
+What happened before this fix:
+- C1's `write_ledger` still answered `Capacity`.
+- So a start whose reservation would pass the bound refused 507 `writer_image_space_insufficient` ("no reservable space").
+- That code's runbook action is to grow or free the volume, which cannot clear a full ledger.
+
+The fix:
+- **C1** (`capacity.rs`, `write_ledger`): the over-bound write refuses `Invalid("capacity ledger full")` before any file is written. The constant is unchanged (1 MiB).
+- **Startup** (`image::capacity_refusal`): an explicit arm maps it to 503 `writer_attempt_work_unavailable`. Without that arm, the generic `Invalid` arm would answer 409 `writer_image_root_unverified` ("the ledger is unproven"), which is not the cause.
+- **The work port** (`cloud_backup::work::refusal`) already maps every answer but `Capacity` to 503, so it needs no change.
+- **Runbook:** `docs/HA-ACA.md`'s 503 row now names a full ledger at a start as a cause that no retry clears. Its remedy for such causes, a new volume, applies.
+
+Tests:
+- `oversized_ledger_write_is_refused_before_any_file_is_written` (C1) now expects `Invalid("capacity ledger full")`.
+- `a_full_capacity_ledger_refuses_the_reservation_with_503` (new, nonces 0xd8 and 0xd9):
+  - a failed restore leaves one real charge;
+  - copies of it, of one byte and one inode each, fill the ledger until one more charge would pass the bound;
+  - the next start refuses 503 before its attempt, and nothing under the root changes.
+- `a_release_that_finds_its_record_gone_quarantines_the_restored_attempt` (new, nonce 0xda): agent decision 28, below.
+
+**Red,** on `9649e679` (the two tests alone; Linux, WSL, rustc 1.99.1): `0 passed; 2 failed`. C1's test got `Err(Capacity)`. The start refused `writer_image_space_insufficient: the image volume has no reservable space to reserve the restore's peak`.
+
+**Green,** on `b6a85143`: the two tests pass 2/0, and the capacity and disposable modules pass 97/0.
+
+**Mutants** (Linux; each compiled from the pristine tree, then restored). All are killed:
+
+| Mutant | Edit | Killed by |
+|---|---|---|
+| FL1 | `write_ledger` answers `Capacity` again (the red state) | both tests |
+| FL2 | the startup arm never matches, so the generic `Invalid` arm answers 409 | the start test |
+| FL3 | the startup arm answers 507 | the start test |
+| FL4 | a restore release that finds its record gone counts as done | the release test |
+
+**Validation,** on the merged head `54417705` (HA `8c38424b`, batch 50, plus this branch):
+- Linux (WSL, rustc 1.99.1):
+  - `cargo fmt --all -- --check`: clean;
+  - the whole library with `server ha-fault-barriers`: 4077 passed, 0 failed, 13 ignored;
+  - the whole library with `server`: 4073 passed, 0 failed, 13 ignored;
+  - `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- Windows, in a detached worktree of `54417705`:
+  - S8-03's guard: 597 checks pass on pwsh and on Windows PowerShell 5.1;
+  - `python tests/api_reference.py`: OK, 952 items;
+  - `python tests/graph_build_boundary.py`: OK.
+
+**Agent decisions, for confirmation:**
+- 28. At a start, a restore release that finds its record gone (`Missing`) answers 409 `writer_image_root_unverified`, and the attempt is quarantined at `restored`. It does not answer 503.
+  - Ruling 5 makes it an error, never success (`dd009-s3-admission.md`), though the coordinator's ruling message also said 503.
+  - This start created the record, and nothing in C2 removes it except this one release. So its absence means the ledger was changed outside C2: the ledger is unproven, and 503's "start again" would never clear it.
+  - On a running writer's port, a settle that finds its record gone is a failed settle. It is logged (`writer_attempt_work_unsettled`), and the spool is never offered for reclamation (`backup_policy.rs`).
+
+## C1″ LR6b: the identity check after the ledger lock
+
+The coordinator's Linux run of C1″ (2026-12-03) found mutant LR6b surviving. It replaces `Volume::locked`'s second identity check, the one after `check_lock_path`, with `if false {`, and all 36 capacity tests still passed. That check is not redundant:
+1. A reserve passes the first identity check and waits in `lock()`.
+2. The root path is made to name another directory that holds the same `capacity-v1` directory. The lock file is the same inode, so `check_lock_path` (LR6a's guard) passes.
+3. Without the second check the reserve proceeds: `read_ledger` still finds its volume ID, and `write_ledger` writes into the moved ledger.
+
+The identity both checks compare is the root directory's (device, inode, `f_fsid`), taken by `Volume::open_path`. `volume.json` is read only by `open_path`, so rewriting it reaches neither check. The test therefore replaces the root directory itself.
+
+**Test** (Linux, `capacity/tests.rs`): `a_root_replaced_while_a_reserve_waits_for_the_lock_is_refused_after_locking`.
+- The test holds the ledger lock and starts a reserve on another thread.
+- Once that thread waits for the lock, the test swaps the root as above and releases the lock.
+- The reserve must refuse `Invalid("volume identity")`, and the ledger's bytes must be unchanged.
+
+**Seam:** in its wait branch, `lock()` calls `tests::waiting_for_lock()`, under `#[cfg(test)]` only, which records the waiting thread. The swap happens only after the reserve is recorded as waiting, so no sleep decides the outcome. Default and `ha-fault-barriers` builds are unchanged.
+
+**Evidence** on `fb0dd51e` (Linux, WSL, rustc 1.99.1):
+- the capacity module: 37 passed, 0 failed with `server`, and 37/0 with `server ha-fault-barriers`;
+- the new test alone, 30 runs: 30 passed;
+- **LR6b, KILLED.** The edit is the coordinator's (`c1pp-wsl.py`'s pattern), applied at `capacity.rs:570`. Result: 36 passed, 1 failed, and only the new test fails. The reserve returned `Ok(Reservation { .. })` where `Err(Invalid("volume identity"))` was required. The source was restored and compared with `cmp`.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean; `cargo fmt --all -- --check`: clean;
+- the whole library with `server`: 4074 passed, 0 failed, 13 ignored;
+- Windows: clippy with all features and all targets is clean; the capacity module passes 30/0 (the new test is Linux-only).
+
+**The name.** `dd009-s2-c2-split.md` listed an "LR6b" under C2d as an agent reading, because no document defined it then. That reading became the two-start boundary test `two_starts_at_the_capacity_boundary_reserve_the_restore_once`, which stays as boundary coverage. The C1″ message that defines LR6b as this mutant arrived later.

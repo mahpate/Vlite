@@ -1571,7 +1571,91 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file>; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+
+/// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
+/// one transfer's `work`. All but the last are required together.
+const SUFFIX: [&str; 7] = [
+    "--suffix-attempt",
+    "--suffix-fence",
+    "--campaign-binding-file",
+    "--evidence-target-file",
+    "--c4-foundation-file",
+    "--c4-live-file",
+    "--evidence-shared-key-file",
+];
+
+/// What `work`'s suffix flags name ([`SUFFIX`]): the claim `transfer-stage`
+/// printed, in its grammar, and the invocation's own files.
+struct SuffixFlags {
+    claim: transfer::StagedClaim,
+    campaign_binding: PathBuf,
+    evidence_target: PathBuf,
+    evidence_key: Option<PathBuf>,
+    c4_foundation: PathBuf,
+    c4_live: PathBuf,
+}
+
+impl SuffixFlags {
+    /// The staged run of the work whose control target is `control_target`
+    /// and whose authority target and key are `authority`.
+    fn staged(
+        self,
+        control_target: &std::path::Path,
+        (authority_target, authority_key): &(PathBuf, Option<PathBuf>),
+    ) -> super::suffix_context::StagedSuffix {
+        super::suffix_context::StagedSuffix {
+            claim: self.claim,
+            control_target: control_target.to_owned(),
+            authority_target: authority_target.clone(),
+            authority_key: authority_key.clone(),
+            campaign_binding: self.campaign_binding,
+            evidence_target: self.evidence_target,
+            evidence_key: self.evidence_key,
+            c4_foundation: self.c4_foundation,
+            c4_live: self.c4_live,
+        }
+    }
+}
+
+/// `work`'s suffix flags, taken from `values`: `None` without any, else
+/// all the required ones, with `--suffix-attempt` in the live packet's
+/// grammar and `--suffix-fence` a positive safe integer, as
+/// `transfer-stage` prints them. Errors never echo a value.
+fn suffix_flags(
+    values: &mut std::collections::BTreeMap<&'static str, OsString>,
+    usage: &dyn Fn(&str) -> String,
+) -> Result<Option<SuffixFlags>, String> {
+    use crate::server::gateway_mode::utf8;
+    let mut given = SUFFIX.map(|name| values.remove(name));
+    if given.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    if let Some(name) = SUFFIX[..6]
+        .iter()
+        .zip(&given)
+        .find_map(|(name, value)| value.is_none().then_some(name))
+    {
+        return Err(usage(&format!("{name} is required with the suffix flags")));
+    }
+    let mut take = |index: usize| given[index].take().unwrap_or_default();
+    let attempt = utf8(SUFFIX[0], take(0))?;
+    if !super::campaign_binding::stage_id(&attempt) {
+        return Err(usage(
+            "--suffix-attempt must be 1 to 128 characters of A-Z, a-z, 0-9, '.', '_' and '-'",
+        ));
+    }
+    let fence = super::campaign_binding::stage_fence(&utf8(SUFFIX[1], take(1))?)
+        .ok_or_else(|| usage("--suffix-fence must be a positive safe integer"))?;
+    Ok(Some(SuffixFlags {
+        claim: transfer::StagedClaim { attempt, fence },
+        campaign_binding: PathBuf::from(take(2)),
+        evidence_target: PathBuf::from(take(3)),
+        c4_foundation: PathBuf::from(take(4)),
+        c4_live: PathBuf::from(take(5)),
+        evidence_key: given[6].take().map(PathBuf::from),
+    }))
+}
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1633,11 +1717,13 @@ pub(super) enum Command {
         authority: transfer::Authority,
     },
     /// DD-009 decision 23(a): `work --operation <id>` of a transfer, over
-    /// its target's coordination store ([`work_transfer`]).
+    /// its target's coordination store ([`work_transfer`]). With `suffix`,
+    /// a staged suffix run (DD-009 E7 item 0 amendment 3 P3).
     TransferWork {
         operation: String,
         attempt: String,
         authority: transfer::Authority,
+        suffix: Option<Box<super::suffix_context::StagedSuffix>>,
     },
     /// DD-009 decision 23(a): `cancel` of a transfer, over its target's
     /// coordination store ([`transfer::cancel`]).
@@ -2232,22 +2318,34 @@ pub(super) fn run(
             &attempt,
             now,
         ),
-        // A transfer's work needs no proof and builds no ARM adapter.
+        // A transfer's work needs no proof and builds no ARM adapter. A
+        // staged suffix run's runner is decided first, before anything is
+        // swept, claimed or written (DD-009 E7 ruling 5(c)).
         Command::TransferWork {
             operation,
             attempt,
             authority,
-        } => work_with(
-            deployments,
-            log,
-            &super::worker::Proofs::default(),
-            &super::worker::production_arm(None),
-            Some(&operation),
-            Some(&authority),
-            &attempt,
-            &transfer::Unqualified,
-            now,
-        ),
+            suffix,
+        } => {
+            let qualified = suffix
+                .map(|staged| staged.runner(&deployments.ops))
+                .transpose()?;
+            let runner: &dyn transfer::SuffixRunner = match &qualified {
+                Some(runner) => runner,
+                None => &transfer::Unqualified,
+            };
+            work_with(
+                deployments,
+                log,
+                &super::worker::Proofs::default(),
+                &super::worker::production_arm(None),
+                Some(&operation),
+                Some(&authority),
+                &attempt,
+                runner,
+                now,
+            )
+        }
     }
 }
 
@@ -2291,9 +2389,12 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         None if verb == "status" => allowed.push("--operation"),
         None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "approve-readers" => allowed.push("--request-file"),
-        None if verb == "work" => {
-            allowed.extend(["--operation", "--aca-job"].iter().chain(&AUTHORITY))
-        }
+        None if verb == "work" => allowed.extend(
+            ["--operation", "--aca-job"]
+                .iter()
+                .chain(&AUTHORITY)
+                .chain(&SUFFIX),
+        ),
         None if verb == "transfer-report" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
         None if verb == "campaign-binding" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
         None if verb == "transfer-stage" => {
@@ -2323,6 +2424,12 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     if verb == "work" && authority_files.is_some() && !values.contains_key("--operation") {
         return Err(usage(
             "--authority-target-file applies only to the work of one transfer (--operation)",
+        ));
+    }
+    let suffix = suffix_flags(&mut values, &usage)?;
+    if suffix.is_some() && authority_files.is_none() {
+        return Err(usage(
+            "the suffix flags apply only to the work of one transfer (--operation and --authority-target-file)",
         ));
     }
     // Connects to the target's coordination store (no request is sent).
@@ -2414,6 +2521,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
                 Some(files) => Command::TransferWork {
                     operation: utf8("--operation", required("--operation")?)?,
                     attempt,
+                    suffix: suffix.map(|flags| Box::new(flags.staged(&source.target_file, &files))),
                     authority: connect(files)?,
                 },
                 None => Command::Work {
