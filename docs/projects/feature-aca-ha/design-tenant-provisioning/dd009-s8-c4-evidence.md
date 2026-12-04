@@ -1,294 +1,332 @@
-# DD-009 S8 C4 evidence wire contract
+# DD-009 S8 C4 evidence wire contract, v1
 
-**Production C4: NOT PASSED.** This is an offline, synthetic-model collector and
-packet builder, not campaign authorization. Decision 35's predicate,
-`no-legitimate-unretained-reader/1`, covers product-issued or deployment-configured
-reader paths in the exact S8 resource group. Protocol participants are w0, gw,
-drv and the authenticated run actor. Inherited subscription, management-group
-and root principals are bypass principals: enumerated, not exempted by omission,
-but outside this trust boundary. Their raw enumeration stays outside the
-repository. A synthetic CANDIDATE does not establish historical absence.
+**Production C4: NOT PASSED.** This is the wire contract of the S8 C4 collector, `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. Version 1 conforms to decision 36 and its amendment 1, which fold in S5's item-0 amendment 2 (`20952d5d`). Lane B's verifier is written against this text. Where this text and those decisions differ, the decisions win and this text is corrected.
+
+The collector makes GET calls only and is tested offline against a synthetic ARM fake. Decision 35's predicate, `no-legitimate-unretained-reader/1`, covers product-issued or deployment-configured reader paths in the exact S8 resource group. The protocol participants are w0, gw, drv and the authenticated run actor. Inherited subscription, management-group and root principals are bypass principals: enumerated and retained, never exempted by omission, and never written to this repository. A CANDIDATE packet does not establish historical absence.
+
+## Changes from v0
+
+v0 is the pool's collector (`3ebfa0d3`, pool ec19e2c9). v1:
+- binds item 0's `CampaignBinding`, built once from the product half, the identity incarnations and the run inputs, and shared with D9; v0 derived a binding from each scan;
+- labels its four digests as `TaggedDigest`;
+- records each request and response as a `Page`, with its status code and continuation;
+- adds `seed_authorization` and `evidence_container_id` to the foundation;
+- gives every `ArtifactRef` a `retention_revision`, from one create-only publisher;
+- scans the run actor's role assignments, and keys every principal-filtered scan by the bound object ID;
+- treats every incomplete scan as Pending, role definitions included;
+- records an identity that differs from its bound incarnation as the finding `c4_binding_mismatch`;
+- decodes ARM responses as strict UTF-8.
 
 ## Entry points
 
-Dot-source `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. It imports the
-existing qualification helpers without invoking the harness main block.
-Every new function has the `VLiteS8C4` prefix.
-
-`Invoke-VLiteS8C4Collect $State $Expected` returns `data`, ordered `scans`,
-`artifacts` (raw-hash to byte-array), and UTC observation bounds.
-`Test-VLiteS8C4 $Observations $Expected $LedgerRecords` returns
-`@{ result; findings; bypass }`.
-
-The explicit Expected map contains `runId`, `subscriptionId`, `resourceGroupId`,
-`directoryId`, `accountId`, `archiveContainerId`, `evidenceContainerId`,
-`containerIds`, `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped
-`grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`,
-`templates`, `runActorObjectId`, and baseline resource-ID array `originals`.
-`templates` maps workload IDs to `Get-VLiteS8C4Projection` results. The image
-repository and login server are derived from the existing pinned S8 helpers.
-LedgerRecords are the latest records returned by `Read-VLiteS8Ledger`, not a
-replacement for its validated, original JSONL bytes.
-
-Builders take positional arguments:
+Dot-source `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. It imports the qualification helpers without invoking the harness. Every function has the `VLiteS8C4` prefix, and arguments are positional.
 
 ```text
-New-VLiteS8C4Foundation State Expected LedgerRecords LedgerBytes PolicyApproval
+ConvertFrom-VLiteS8C4ProductLines Lines                    -> {scope, archive, archive_target_digest, seed_authorization:{bytes, name, etag}}
+New-VLiteS8C4Retention Publish                             -> a retention context
+New-VLiteS8C4Artifact Bytes MediaType Retention            -> ArtifactRef
+New-VLiteS8C4CampaignBinding Expected Product Incarnations -> CampaignBinding
+Invoke-VLiteS8C4Collect State Expected                     -> observations
+Test-VLiteS8C4 Observations Expected LedgerRecords         -> {result, findings, bypass}
+New-VLiteS8C4Foundation State Expected LedgerRecords LedgerBytes PolicyApproval SeedAuthorization
 New-VLiteS8C4Live State Expected LedgerRecords LedgerBytes Foundation Stage
+ConvertFrom-VLiteS8C4Packet Bytes [Binding]
+Save-VLiteS8C4Evidence Evidence Directory
+Format-VLiteS8C4Summary Evidence
 ```
 
-They return `Bytes`, raw `Sha256`, semantic `Digest`, and `Artifacts`, with
-protected-only `Bypass` and local `RunResourceIds` bookkeeping. Live repeats
-collection, compares the complete binding, requires an exact foundation ledger
-byte prefix and a nondecreasing record count, and generates 16 CSPRNG bytes for
-each invocation ID. PolicyApproval is an owner-supplied committed artifact ref.
-Unavailable principal readback cannot produce a binding; building then throws
-`s8_c4_refused: binding-identity` rather than inventing a principal.
+- `State` is `@{ Send; Publish }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`.
+- `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
+- `LedgerRecords` are `Read-VLiteS8Ledger`'s latest records; `LedgerBytes` are the ledger's exact JSONL bytes.
+- A builder returns `Bytes` (the packet's canonical bytes), `Sha256` (raw), `Digest` (the packet's `TaggedDigest`), `Ref` (the packet's own `ArtifactRef`, already published), `Binding`, `Artifacts` (raw hash to bytes), the protected `Bypass` rows and local `RunResourceIds`.
+- `ConvertFrom-VLiteS8C4Packet` checks canonical bytes, closed shapes, the scan matrix, page chains, order, digests and result consistency. A live packet names no binding, so it is read against the trusted binding, the second argument; without one the parser refuses. It is a parser, not packet B's verifier.
 
-## GET-only scans
+Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `foundation`, `foundation-time`, `stage`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
 
-Let RG be the exact `$script:VLiteS8Root`, SUB its pinned subscription,
-A the exact account, C an exact expected container, U an exact UAMI, P its
-principal GUID, W an app, J a job, and G a lowercase role-definition GUID.
-IDs are validated before sending; role definitions are fetched once per G.
-No Graph, data-plane, secrets, keys, SAS, execution or write call is made.
+## The product half and the binding
 
-| Path before query | API | Purpose |
-|---|---|---|
-| `RG/resources` | 2021-04-01 | Resource superset, identities and w1 detection |
-| `A` | 2023-05-01 | Required account posture |
-| `A/blobServices/default/containers`, exact `C` | 2023-05-01 | Exact container set and public access |
-| `C/providers/Microsoft.Authorization/roleAssignments` | 2022-04-01 | Container inheritance, `atScope()` filter |
-| `RG/providers/Microsoft.Authorization/roleAssignments` | 2022-04-01 | Unfiltered assignments above, at and below RG |
-| `RG/providers/Microsoft.Authorization/roleEligibilityScheduleInstances` | 2020-10-01 | Eligibility, `atScope()` filter |
-| `A/localUsers` | 2023-05-01 | Empty local-user set |
-| exact `U`, `U/federatedIdentityCredentials` | 2023-01-31 | Principal/client/directory and federation |
-| `SUB/providers/Microsoft.Authorization/roleAssignments` | 2022-04-01 | `principalId eq 'P'`, each protocol UAMI |
-| `RG/providers/Microsoft.App/containerApps`, `RG/providers/Microsoft.App/jobs` | 2024-03-01 | All RG workloads and identity attachments |
-| `W/revisions`, `J/executions` | 2024-03-01 | Every retained template, not just current |
-| `SUB/providers/Microsoft.Authorization/roleDefinitions/G` | 2022-04-01 | Permission expansion, never role-name inference |
-
-Every query starts with `api-version`; filters use `&%24filter=` and one
-`EscapeDataString` encoding. Collection follows table order, with each container's
-exact GET followed by its assignment list; identities and child workloads expand
-earlier results. Containers, identities, workloads and role GUIDs expand in
-ordinal order. Existing account/container/principal path builders are called.
-Every send, list and document passes through the existing transport helpers,
-behind a plain GET-only `@{ Send = scriptblock }`; the write transport closure
-is never constructed. The optional live sender is wrapped before any send.
-
-Paging preserves endpoint, API and filter; only `$skiptoken` may be added.
-Loops, changed queries, malformed bodies/items, duplicate IDs, non-200s
-(including 403 and required 404), over 50 pages or a response over 16 MiB make
-the scan incomplete. Failed scans retain their error in local observations;
-absence is not inferred from them. An unresolved role definition is Unknown.
-Only definitions needed exclusively for bypass enumeration may remain
-unavailable without making the baseline incomplete; their scan still records
-`incomplete` and their bypass row records `Unknown`.
-
-Account Shared Key and public access must explicitly be Boolean false.
-`isLocalUserEnabled`, `isSftpEnabled`, `isHnsEnabled` must be false or absent;
-explicit null is not false. These three optional `2023-05-01` properties are
-allowed to be omitted for an unconfigured account. The fixture omits all three;
-no actual provider-default omission has been observed or claimed. Local users
-must be empty, all expected containers must exist with `publicAccess:"None"`,
-and no additional container is admitted.
-
-## Classification and evaluation
-
-ARM wildcards are case-insensitive, with only `*` interpreted as wildcard.
-Each permission block applies its own exclusions; blocks are unioned.
-Blob `.../containers/blobs/read` gives DirectRead, and `.../blobs/write`
-independently sets `write:true`. Actions covering storage-account write,
-listKeys, listAccountSas, listServiceSas, blob-service generateUserDelegationKey,
-or roleAssignments/write give CanObtainRead. DirectRead takes precedence;
-otherwise use CanObtainRead, None, or Unknown for malformed/unresolved roles.
-Conditions never lower capability. Their exact UTF-8 bytes get a raw SHA-256;
-the bypass row uses `conditionSha256:""` when unconditional.
-
-Confirmed grants must match ID, scope, role and resolved principal, without a
-condition. Protocol principal inventories must equal their ledger grants;
-run's ledgered evidence-container Contributor grant is not a UAMI grant.
-No federation, w1, reader configuration, extra identity attachment, unadmitted
-workload or gw archive grant is admitted. Only run may write evidence among
-protocol participants. Projections preserve init/main container order, name,
-image, command, args, sorted env names, sorted `(name,path)` mounts and sorted
-`(name,storageType)` volumes. Executions compare exposed fields only.
-
-The finding-code set is closed:
-
-| Disposition | Codes |
-|---|---|
-| pending | `c4_ledger_unsettled`, `c4_scan_incomplete`, `c4_role_unknown` |
-| refuse | `c4_unledgered_assignment`, `c4_unledgered_eligibility`, `c4_grant_mismatch`, `c4_reader_configuration`, `c4_w1_present`, `c4_protocol_identity_extra_grant`, `c4_protocol_identity_federated`, `c4_identity_attachment`, `c4_gw_archive_grant`, `c4_template_drift`, `c4_image_drift`, `c4_unadmitted_workload`, `c4_storage_posture`, `c4_evidence_writer` |
-
-A finding is `{code,disposition,subject}`. Subjects are ARM IDs, principal GUIDs
-or scan kinds, never display names. Any refuse produces REFUSED; otherwise
-any pending produces INCOMPLETE; otherwise CANDIDATE. Builder-only refusals
-include `c4_binding_mismatch`, `c4_ledger_rewritten`, and `stage` (including a
-missing/nonpositive suffix fence), prefixed by `s8_c4_refused: `.
-
-## Canonical bytes and exact schemas
-
-All shown fields are required; all objects recursively reject unknown,
-duplicate and case-alias keys. Strings/keys are printable ASCII. SafeUInt is an
-int/long in `[0,9007199254740991]`; Boolean is distinct. No null, float, decimal,
-negative, exponent, BOM or noncanonical JSON spelling is admitted. Canonical
-JSON is UTF-8 without newline, with ordinal keys, delegated to the ledger
-serializer. Array order is significant. Hash is 64 lowercase hex; commits
-are 40 lowercase hex; GUIDs and binding ARM IDs are lowercase; RunId is 12 hex.
-Times are actual UTC `yyyy-MM-ddTHH:mm:ssZ` with from <= to.
+S5's read-only verb `vlite-server tenant-deployment campaign-binding` prints two lines first. Each is `<marker> <JCS>`, printable ASCII, at most 16 KiB:
 
 ```text
-ArtifactRef = {name:"objects/"+raw_sha256, raw_sha256:Hash,
- byte_length:SafeUInt, media_type:"application/json"|"application/x-ndjson"|"text/plain"}
-Principal = {directory_id:GUID, object_id:GUID}
-WorkloadPrincipal = {principal:Principal, client_id:GUID, resource_id:ArmId}
-Binding = {domain:"s8-campaign", resource_group_id:ArmId, subscription_id:GUID,
- directory_id:GUID, run_id:RunId, account_id:ArmId, archive_container_id:ArmId,
- evidence_container_id:ArmId, image_digest:"sha256:"+Hash, binary_sha256:Hash,
- candidate_commit:Commit, harness_commit:Commit,
- principals:{drv:WorkloadPrincipal, gw:WorkloadPrincipal, run:Principal, w0:WorkloadPrincipal}}
-Scan = {kind:String, request_sha256:Hash, pages:[ArtifactRef],
- status:"complete"|"incomplete"}
-Finding = {code:ClosedCode, disposition:"refuse"|"pending", subject:Subject}
-BypassSummary = {digest:Hash, nonempty:Boolean}
-Stage = {kind:"seed-preflight", seed_intent:ArtifactRef, seed_receipt:ArtifactRef}
-      | {kind:"suffix-live", operation_id:String, attempt_id:String,
-         fence:SafeUIntPositive, reservation:ArtifactRef}
-Foundation = {schema:"vlite.s8-c4-foundation/1",
- predicate:"no-legitimate-unretained-reader/1", binding:Binding, binding_digest:Hash,
- producer_policy_approval:ArtifactRef, ledger:ArtifactRef, ledger_records:SafeUInt,
- scans:[Scan], bypass:BypassSummary, observed_from:Time, observed_to:Time,
- result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}
-Live = {schema:"vlite.s8-c4-live/1", predicate:"no-legitimate-unretained-reader/1",
- foundation:ArtifactRef, foundation_digest:Hash, binding_digest:Hash,
- invocation_id:Hex32, stage:Stage, ledger:ArtifactRef, ledger_records:SafeUInt,
- scans:[Scan], bypass:BypassSummary, observed_from:Time, observed_to:Time,
- result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}
+vlite.dd009-product-binding/1 {"archive":TrustedStoreScope,"archive_target_digest":ArchiveTargetDigest,"schema":"vlite.dd009-product-binding/1","scope":Scope}
+vlite.dd009-seed-authorization/1 {"byte_length":SafeUInt,"bytes_base64":Base64,"etag":String,"name":String,"raw_sha256":Hash,"schema":"vlite.dd009-seed-authorization/1","tenant_id":Hex32}
 ```
 
-Stage operation/attempt strings match `[A-Za-z0-9._-]{1,128}`. Scan kinds are
-`resources`, `account`, `containers`, `rg-assignments`, `eligibility`,
-`local-users`, `apps`, `jobs`, or `container:ID`, `container-assignments:ID`,
-`identity:ID`, `federation:ID`, `principal-assignments:ID`, `revisions:ID`,
-`executions:ID`, `role-definition:ID`, with lowercase subscription ARM IDs.
-Scans sort by kind; findings by `(code,subject)`; pages retain ordinal request
-order. A request artifact is canonical `{method:"GET",path:ExactRelativePath}`;
-`request_sha256` names the first request. Every page request and response is
-also in the artifact map. `ConvertFrom-VLiteS8C4Packet` checks canonical bytes,
-closed shapes, ordering, foundation binding digest and result consistency.
-It is a parser, not packet B's authenticity/coverage verifier.
+`ConvertFrom-VLiteS8C4ProductLines` reads only those two lines, in that order, and never the report after them.
+- Each JSON must equal its own canonical form, carry its marker as `schema`, and have exactly its fields.
+- `bytes_base64` is standard padded base64 that re-encodes to itself. The decoded bytes must match `raw_sha256` and `byte_length`, and `tenant_id` must equal `scope.tenant_id`.
+- Anything else refuses `product-half`.
+- The pinned vector is S5's golden line from `campaign_binding::tests::amendment2_the_two_lines_are_frozen` at `20952d5d`. The suite checks it, and every shared type's fields, against S5's source whenever that source is in the checkout.
+
+`New-VLiteS8C4CampaignBinding` builds item 0's `CampaignBinding` once:
+- `scope`, `archive` and `archive_target_digest` are the first line's values, verbatim;
+- each workload principal comes from its incarnation, the identity's exact ARM readback bytes published create-only, with their `ArtifactRef`. The bytes must hash to the reference, parse as strict UTF-8 JSON, name the expected identity, and carry the run's directory as `tenantId` and GUIDs as `principalId` and `clientId`. Otherwise it refuses `incarnation`;
+- `run` is `{directory_id, object_id}` of the authenticated run actor;
+- the rest are the run inputs. `tool_sha256` is the host tool's SHA-256 (report 879c99a7 §7, step 2).
+
+The binding is canonicalized once and shared byte for byte with D9's candidate. The harness publishes the seed authorization's decoded bytes create-only and passes their `ArtifactRef` to the foundation as `seed_authorization`.
+
+From the binding `B` (amendment 1(a)), ASCII-lowercased:
+
+```text
+account_id           = lower(B.resource_group_id + "/providers/Microsoft.Storage/storageAccounts/" + B.archive.account)
+archive_container_id = lower(account_id + "/blobServices/default/containers/" + B.archive.container)
+```
+
+The archive container must be one of the run's containers, and is never the evidence container.
+
+## Canonical bytes and types
+
+`C(x)` is the ledger serializer's canonical JSON: UTF-8 with no BOM, no whitespace and no newline, object keys sorted ordinally, arrays in their order. The profile admits objects, arrays, printable-ASCII strings (keys included), Booleans, and integers in `[0, 9007199254740991]`. It admits no null, float, negative number, exponent or duplicate key. Wire bytes must equal `C(parse(bytes))`, and every object has exactly its listed fields.
+
+`Time` is UTC to the second, exactly `YYYY-MM-DDTHH:MM:SSZ`: 20 characters, no fraction, no offset, truncated from the clock. Times compare bytewise, and `observed_from <= observed_to`.
+
+```text
+Hash = 64 lowercase hex     Commit = 40 lowercase hex     Hex32 = 32 lowercase hex     RunId = 12 lowercase hex
+GUID = lowercase 8-4-4-4-12     SafeUInt = integer in [0, 2^53-1]     ArmId = lowercase ARM ID
+ETag = 1 to 128 characters in 0x21-0x7E, exactly as the publisher's PUT returned it, Azure's quotes included
+ArtifactRef = {name:"objects/"+raw_sha256, raw_sha256:Hash, byte_length:SafeUInt,
+               media_type:"application/json"|"application/x-ndjson"|"text/plain", retention_revision:ETag}
+Principal = {directory_id:GUID, object_id:GUID}
+WorkloadPrincipal = {principal:Principal, client_id:GUID,
+                     resource_id:ArmId of a user-assigned identity in the RG, incarnation:ArtifactRef (application/json)}
+TrustedStoreScope = {resolver_id:"vlite.trusted-store/1", endpoint:"https://"+account+".blob.core.windows.net",
+                     account:[a-z0-9]{3,24}, container:ContainerName, prefix:String}
+Scope = {installation_id:non-empty String, scope_id:non-empty String, tenant_id:Hex32, lineage:16 lowercase hex,
+         authority:TrustedStoreScope, operations:TrustedStoreScope}
+ArchiveTargetDigest = {protocol:"vlite.archive-target-sha256/1", value:Hash}
+TaggedDigest = {algorithm:"sha256", domain:String, value:Hash}
+Platform = {os:"linux", architecture:"x86_64", filesystem:[a-z0-9][a-z0-9._-]{0,63}}
+CampaignBinding = {domain:"s8-campaign", resource_group_id:the pinned RG (ArmId), directory_id:GUID,
+  subscription_id:the pinned subscription, run_id:RunId, scope:Scope, archive:TrustedStoreScope,
+  archive_target_digest:ArchiveTargetDigest, candidate_commit:Commit, harness_commit:Commit, tool_sha256:Hash,
+  image_digest:"sha256:"+Hash, binary_sha256:Hash, platform:Platform, phase1_plan:ArtifactRef, phase2_plan:ArtifactRef,
+  principals:{drv:WorkloadPrincipal, gw:WorkloadPrincipal, run:Principal, w0:WorkloadPrincipal}}
+Page = {ordinal:SafeUInt, request:ArtifactRef, response:ArtifactRef, status_code:SafeUInt in [100, 599],
+        continuation:{kind:"terminal"} | {kind:"next", request_sha256:Hash}}
+Scan = {kind:String, request_sha256:Hash, pages:[Page], status:"complete"|"incomplete"}
+Finding = {code:ClosedCode, disposition:"pending"|"refuse", subject:String}
+Stage = {kind:"seed-preflight", seed_intent:ArtifactRef, seed_receipt:ArtifactRef}
+      | {kind:"suffix-live", operation_id:[A-Za-z0-9._-]{1,128}, attempt_id:[A-Za-z0-9._-]{1,128},
+         fence:SafeUInt >= 1, reservation:ArtifactRef}
+Foundation = {schema:"vlite.s8-c4-foundation/1", predicate:"no-legitimate-unretained-reader/1",
+  binding:CampaignBinding, binding_digest:TaggedDigest, seed_authorization:ArtifactRef,
+  producer_policy_approval:ArtifactRef, evidence_container_id:ArmId, ledger:ArtifactRef, ledger_records:SafeUInt,
+  scans:[Scan], bypass:{digest:TaggedDigest, nonempty:Boolean}, observed_from:Time, observed_to:Time,
+  result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}
+Live = {schema:"vlite.s8-c4-live/1", predicate:"no-legitimate-unretained-reader/1", foundation:ArtifactRef,
+  foundation_digest:TaggedDigest, binding_digest:TaggedDigest, invocation_id:Hex32, stage:Stage,
+  ledger:ArtifactRef, ledger_records:SafeUInt, scans:[Scan], bypass:{digest:TaggedDigest, nonempty:Boolean},
+  observed_from:Time, observed_to:Time, result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}
+```
+
+- `ContainerName` is 3 to 63 lowercase letters, digits and single hyphens, starting and ending with a letter or digit.
+- Every principal's `directory_id` equals the binding's, and each workload `resource_id` starts with `resource_group_id + "/"`.
+- Request and response artifacts are `application/json`. A request artifact's bytes are `C({method:"GET", path:Path})`, where `Path` is the exact relative path and query sent.
+- `evidence_container_id` is `account_id + "/blobservices/default/containers/" + name`, and is not the archive container.
+- `invocation_id` is 16 CSPRNG bytes in lowercase hex, fresh for each live packet.
+
+## Digests
 
 ```text
 frame(b) = u64_big_endian(byte_length(b)) || b
-H(domain,b) = lowercase_hex(SHA256(frame(UTF8(domain)) || frame(b)))
-binding_digest = H("vlite.s8-c4-binding/1", C(binding))
-foundation Digest = H("vlite.s8-c4-foundation/1", C(foundation))
-live Digest = H("vlite.s8-c4-live/1", C(live))
-bypass.digest = H("vlite.s8-c4-bypass/1", C(bypass_rows))
-Sha256/raw_sha256 = SHA256(exact artifact bytes), without domain/framing
+H(d, b)  = lowercase_hex(SHA256(frame(UTF8(d)) || frame(b)))
+binding_digest.value    = H("vlite.s8-c4-binding/1",    C(binding))
+foundation_digest.value = H("vlite.s8-c4-foundation/1", the foundation packet's bytes)
+live packet digest      = H("vlite.s8-c4-live/1",       the live packet's bytes)
+bypass.digest.value     = H("vlite.s8-c4-bypass/1",     C(bypass rows))
+raw_sha256              = lowercase_hex(SHA256(exact artifact bytes)), never framed
 ```
 
-The independent .NET test vector frames `test` and `abc` with lengths 4 and 3:
-`0000000000000004746573740000000000000003616263`.
-Its SHA-256 is
-`c47a230abe5a4fb0bb509492d2c8118a4991dc96dfde58dce8a3459621719552`.
-The test pins that literal and computes SHA-256 directly over the explicit bytes,
-independently of the production framing routine.
+Each `TaggedDigest` carries `algorithm:"sha256"` and its domain. A raw SHA-256 and a `TaggedDigest` never substitute for each other. The framing vector: `frame("test") || frame("abc")` is `0000000000000004746573740000000000000003616263`, and its SHA-256 is `c47a230abe5a4fb0bb509492d2c8118a4991dc96dfde58dce8a3459621719552`.
 
-Protected bypass rows are `{principalId,principalType,roleDefinitionId,scope,
-conditional,conditionSha256,capability,write}`, sorted by
-`(principalId,roleDefinitionId,scope)` with condition hash/assignment ID tie
-breakers. Duplicate source scans collapse by assignment ID; distinct assignments
-and eligibility instances retain separate rows. No bypass row is in a packet.
+## Scans
 
-## Retention and packet B
+### Kinds and order
 
-`Save-VLiteS8C4Evidence Evidence Directory` writes create-only `packet.json`,
-`objects/<raw hash>` and protected `bypass.json`, flushes and checks exact
-readback hashes. The directory must be outside the checkout, without reparse
-ancestors. The owner must publish create-only with exact readback in protected
-storage; this local writer does not establish Azure retention.
-`Format-VLiteS8C4Summary Evidence` emits result, finding codes, run-resource ARM
-subjects, raw/semantic/binding/bypass digests and bypass nonempty, never a bypass
-principal, principal type, role name or count.
+A scan's `kind` is a family name, or `family:key` with an ASCII-lowercased key. The static matrix derives from the binding (amendment 1(b)), and each static kind appears exactly once:
+- `resources`, `account`, `containers`, `rg-assignments`, `eligibility`, `local-users`, `apps`, `jobs`;
+- `container:` and `container-assignments:`, each followed by `archive_container_id`;
+- for w0, gw and drv: `identity:` and `federation:`, each followed by lower(`principals.X.resource_id`);
+- for w0, gw, drv and run: `principal-assignments:` followed by the bound object ID, `principals.X.principal.object_id` or `principals.run.object_id`.
 
-Packet B never calls ARM. It must derive the expected domain and complete scan
-matrix independently, resolve and authenticate protected artifacts/policy,
-check raw hashes/lengths and semantic domains, replay pages and ledger facts,
-compare foundation/live bindings and exact ledger prefix, validate the actual
-stage/fence, enforce trusted freshness and journal single use of invocation_id.
-It re-checks custody, routes, WP-B1 and the B3 reload itself on every producer
-call. A parsed CANDIDATE, a self-issued signature, or an empty B3 scan is not C4.
-There is no SignedC4 envelope in this version.
+The only other kinds are dynamic (amendment 1(c)), at most one scan per kind:
+- `role-definition:` followed by `/subscriptions/{sub}/providers/microsoft.authorization/roledefinitions/{guid}` or `/providers/microsoft.authorization/roledefinitions/{guid}`;
+- `container:` and `container-assignments:` for the run's other containers (authority, control and evidence);
+- `identity:` and `federation:` for any other user-assigned identity the `resources` scan finds in the RG;
+- `revisions:` followed by an app ID, and `executions:` followed by a job ID.
 
-Residuals remain: bypass readers and their group members, denies not consulted
-(never used to clear an allow), limited execution-history retention, out-of-band
-copies, other RGs, and later mutation between/after snapshots. No ARM listing
-proves historical credential absence, no hostile binary/process, atomic IAM
-exclusion or inaccessible old-volume closure.
+Every dynamic key except a role definition's starts with lower(`resource_group_id`) + `/` and names an ID of its family's resource type. Any other family, a malformed or out-of-RG key, or a duplicate kind refuses as a closed-shape violation.
 
-## Executed evidence and deviations
+**Order:** a packet's `scans` are sorted bytewise (ordinally) by `kind`, static and dynamic alike. Kinds are distinct, so the order is total. This one rule serves both producer and verifier. It replaces amendment 3 P2's proposed static-then-dynamic order.
 
-Red first: both requested shells failed at test line 3 because
-`s8-c4-evidence.ps1` did not exist, exit 1. No commit was made: the peer's explicit
-no-commit instruction overrides the brief's request to commit the red tests.
+### Requests
 
-Green: `pwsh -NoProfile -File deploy\azure-container-apps\ha\s8-c4-evidence.test.ps1`
-and `powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-deploy\azure-container-apps\ha\s8-c4-evidence.test.ps1` each passed **128 checks**.
-Both shells passed the unchanged transport (323), scenarios (584) and writer
-qualification (2053) checks. The writer suite initially failed an existing
-checkout-alias assertion: Git reported the Q: checkout while PSScriptRoot used
-the C: alias. Invoking the unchanged suite through Git's canonical checkout
-path passed on both shells; no existing file was edited.
+Let `RG` be the pinned resource group ID and `SUB` its subscription. `A` is the run's storage account ID, `C` a run container ID, `U` a user-assigned identity ID, `O` a bound object ID, `W` an app ID, `J` a job ID and `G` a role-definition GUID. Each is spelled as the harness's pinned ID helpers spell it, for example `/subscriptions/SUB/resourceGroups/vlite-ha-test-20261126`. A scan's first request is:
 
-`python tests\release_docs.py` passed (15 pages/READMEs);
-`python tests\agent_docs.py` passed; `python tests\content_budget.py` passed
-(all 10 budgets); `git diff --check` passed.
-
-Mutation mode is reproducible with either shell's normal suite command plus
-`-Mutants`. It copies PowerShell fixtures into a unique external scratch tree,
-applies one named source mutation per copy, rejects parser-error kills, and
-removes the tree in finally. C00 is the unchanged control.
-Both shells produced **26/26 expected outcomes: 25 mutants killed, one control
-survived**. The Windows PowerShell campaign began with 123 base checks; the
-PowerShell 7 hardening replay began with 127. The final normal runs above include
-the additional scalar-type and malformed-source assertions (128 each).
-
-| Mutant | Killing check |
+| Kind | Path and query of page 0 |
 |---|---|
-| C00 | Control survives the full suite |
-| C01 | `non-GET` refusal and zero sends |
-| C02 | Missing `c4_unledgered_assignment/refuse` |
-| C03 | Baseline must remain CANDIDATE despite inherited readers |
-| C04 | Earlier revision reader configuration is inspected |
-| C05 | Execution override yields `c4_template_drift/refuse` |
-| C06 | Second w0 attachment yields `c4_identity_attachment/refuse` |
-| C07 | Null Shared Key yields `c4_storage_posture/refuse` |
-| C08 | Local user yields `c4_storage_posture/refuse` |
-| C09 | Public container yields `c4_storage_posture/refuse` |
-| C10 | All four bypass rows, including later pages, are retained |
-| C11 | HTTP 403 yields `c4_scan_incomplete/pending` |
-| C12 | w1 yields `c4_w1_present/refuse` |
-| C13 | Wrong image yields `c4_image_drift/refuse` |
-| C14 | Conditional inherited Reader remains DirectRead |
-| C15 | Unresolved inherited role remains Unknown |
-| C16 | Exclusions are local to their permission block |
-| C17 | Explicit framed .NET digest vector |
-| C18 | Canonical keys must be ordinal sorted |
-| C19 | Double canonicalization must refuse |
-| C20 | Summary contains no bypass principal ID |
-| C21 | Different live binary binding must refuse |
-| C22 | Extra subscription grant yields `c4_protocol_identity_extra_grant/refuse` |
-| C23 | Federation yields `c4_protocol_identity_federated/refuse` |
-| C24 | drv evidence write yields `c4_evidence_writer/refuse` |
-| C25 | Equal-length changed ledger prefix must refuse |
+| `resources` | `RG/resources?api-version=2021-04-01` |
+| `account` | `A?api-version=2023-05-01` |
+| `containers` | `A/blobServices/default/containers?api-version=2023-05-01` |
+| `container:` | `C?api-version=2023-05-01` |
+| `container-assignments:` | `C/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&%24filter=atScope%28%29` |
+| `rg-assignments` | `RG/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01` |
+| `eligibility` | `RG/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01&%24filter=atScope%28%29` |
+| `local-users` | `A/localUsers?api-version=2023-05-01` |
+| `identity:` | `U?api-version=2023-01-31` |
+| `federation:` | `U/federatedIdentityCredentials?api-version=2023-01-31` |
+| `principal-assignments:` | `/subscriptions/SUB/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&%24filter=principalId%20eq%20%27O%27` |
+| `apps` | `RG/providers/Microsoft.App/containerApps?api-version=2024-03-01` |
+| `jobs` | `RG/providers/Microsoft.App/jobs?api-version=2024-03-01` |
+| `revisions:` | `W/revisions?api-version=2024-03-01` |
+| `executions:` | `J/executions?api-version=2024-03-01` |
+| `role-definition:` | `/subscriptions/SUB/providers/Microsoft.Authorization/roleDefinitions/G?api-version=2022-04-01` |
 
-The existing sender returns a decoded Body string, not raw HTTP octets.
-Consequently artifacts preserve that response text's UTF-8 bytes exactly,
-without re-canonicalization; original invalid-UTF-8 octets cannot be recovered
-through this unchanged interface. Request artifacts are the exact safe logical
-method/path, not HTTP headers or credentials. This transport limitation must be
-resolved or explicitly accepted before real packet B qualification.
+`account`, `container:`, `identity:` and `role-definition:` are one exact GET each; the rest are lists.
+- Each `$filter` value is percent-encoded with uppercase hex for every byte outside `A-Za-z0-9-._~`, the same on PowerShell 5.1 and 7; the table's paths are literal.
+- A list's later pages request what the previous page's `nextLink` names: the `nextLink` without `https://management.azure.com`, its path and query exactly as returned.
+- A continuation must keep the path, `api-version` and `$filter`, may add only `$skiptoken`, and may not repeat.
+- Request paths are evidence, not something B recomputes: B reads them from the request artifacts.
+
+### Pages
+
+Each request and its response form one `Page`:
+- `ordinal` counts from 0 in request order;
+- `request` is the request artifact, and page 0's `request.raw_sha256` is the scan's `request_sha256`;
+- `response` holds the response body's exact bytes, and `status_code` is the HTTP status;
+- `continuation` is `next` when a list page's body has a non-null `nextLink`. Its `request_sha256` is the SHA-256 of `C({method:"GET", path:<nextLink without scheme and host>})`. Otherwise, and always for an exact GET, it is `terminal`.
+
+A complete scan has:
+- 1 to 50 pages;
+- `status_code` 200 on every page;
+- every page but the last `next`, with `request_sha256` equal to the following page's `request.raw_sha256`;
+- a `terminal` last page.
+
+No kind has another terminal status in v1. An incomplete scan follows the same rules for the pages present, except that its last page may be `next` and any status may appear. If a scan's first request was never sent, it has no pages, and its `request_sha256` is still the hash of its canonical first request.
+
+A scan is incomplete, and never stands for an empty list, after any of these:
+- a non-200 status, 403 and 404 included;
+- an unparseable or malformed body or item, or a duplicate item ID;
+- a continuation that leaves the subscription, changes the list or repeats;
+- more than 50 pages, or a response over 16 MiB;
+- a body that is not valid UTF-8 (see Strict UTF-8);
+- a broken page chain.
+
+## Classification and findings
+
+Capabilities (decision 35(c)):
+- ARM wildcards are case-insensitive, and only `*` is a wildcard. Each permission block applies its own exclusions, and blocks are unioned.
+- `Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read` gives DirectRead; `.../blobs/write` sets `write:true`.
+- Storage-account write, `listKeys`, `listAccountSas`, `listServiceSas`, the blob service's `generateUserDelegationKey`, or `Microsoft.Authorization/roleAssignments/write` give CanObtainRead.
+- DirectRead beats CanObtainRead; otherwise None, or Unknown for a malformed or unresolved definition. A condition never lowers a capability.
+
+The finding codes are closed:
+
+| Disposition | Codes |
+|---|---|
+| pending | `c4_ledger_unsettled`, `c4_role_unknown`, `c4_scan_incomplete` |
+| refuse | `c4_binding_mismatch`, `c4_evidence_writer`, `c4_grant_mismatch`, `c4_gw_archive_grant`, `c4_identity_attachment`, `c4_image_drift`, `c4_protocol_identity_extra_grant`, `c4_protocol_identity_federated`, `c4_reader_configuration`, `c4_storage_posture`, `c4_template_drift`, `c4_unadmitted_workload`, `c4_unledgered_assignment`, `c4_unledgered_eligibility`, `c4_w1_present` |
+
+- A code's disposition is fixed by this table.
+- `subject` is an ARM ID as observed, a GUID, or one of the packet's scan kinds, never a display name.
+- `c4_scan_incomplete`'s subject is the scan's kind. Every incomplete scan, static or dynamic, has exactly one.
+- `c4_binding_mismatch`'s subject is the identity's bound `resource_id`. It is recorded when a complete `identity:` scan's `principalId`, `clientId` or `tenantId` differs from the bound principal.
+- **Order:** findings are unique by `(code, subject)` and sorted bytewise by code, then by subject. No code is a prefix of another, so this is also the bytewise order of `code + "|" + subject`.
+- **Result:** REFUSED if any finding is `refuse`; otherwise INCOMPLETE if any is `pending`; otherwise CANDIDATE.
+
+## Bypass rows
+
+An assignment or eligibility instance from any scan, scoped above the RG (its subscription, a management group, or `/`), is a bypass row:
+
+```text
+BypassRow = {principalId:GUID, principalType:String, roleDefinitionId:lowercase ARM ID, scope:lowercase scope,
+             conditional:Boolean, conditionSha256:Hash or "",
+             capability:"DirectRead"|"CanObtainRead"|"None"|"Unknown", write:Boolean}
+```
+
+- `conditionSha256` is the raw SHA-256 of the condition's exact UTF-8 bytes, or `""` when unconditional.
+- A row's key is `lower(principalId) | lower(roleDefinitionId) | lower(scope) | conditionSha256 | lower(assignment or eligibility ID)`, the parts joined by `|`. A repeated key is one row; distinct assignments remain distinct rows.
+- **Order and preimage:** rows are sorted bytewise by their key, and `bypass.digest.value = H("vlite.s8-c4-bypass/1", C(rows))`, the rows as one JSON array. `nonempty` says whether any row exists.
+- The rows are retained only as protected `bypass.json` beside the packet: never in a packet, a summary, a log or this repository. B checks the digest's shape and domain; it cannot recompute the digest without the protected rows.
+
+## Retention
+
+- One injected publisher writes every artifact: request and response pages, ledgers, incarnations, plans, the seed authorization, the policy approval, any stage artifact the harness retains, and each packet.
+- It is called as `Publish(name, bytes, media_type)`, where `name` is `objects/<raw_sha256>`, relative to the evidence target's prefix.
+- It must PUT create-only (`If-None-Match: *`) and return the ETag exactly as the response gave it: that is `retention_revision`.
+- Re-publishing identical bytes under the same name reads the existing blob, verifies its exact bytes, and returns its ETag. Different bytes under one name refuse.
+- The collector refuses an empty or malformed ETag (`retention`). Within one collection it reuses its reference for identical bytes, and refuses a second media type for them.
+- The parser checks each packet before it is published.
+- `Save-VLiteS8C4Evidence` also writes a local create-only copy outside the checkout: `packet.json`, protected `bypass.json` and `objects/<raw hash>`. It does not establish Azure retention.
+- `Format-VLiteS8C4Summary` prints the result, the codes, run-resource subjects and the digests, never a bypass principal, type, role name or count.
+
+## Strict UTF-8
+
+`New-VLiteS8ArmSender` decodes every ARM response as strict UTF-8, through `ConvertFrom-VLiteS8ArmBodyBytes`: invalid bytes refuse `ARM response is not valid UTF-8` instead of decoding to U+FFFD. The collector re-encodes each body strictly, so a lone surrogate also fails the scan and nothing altered is retained. For valid UTF-8, decoding then re-encoding is the identity, a BOM included, so response artifacts are the exact octets. This closes v0's documented decoding limitation.
+
+## What packet B checks
+
+Decision 36(f), as amendment 1 changes it. On every producer call B checks:
+- **shape:** canonical bytes and the closed shapes above;
+- **integrity:**
+  - each referenced artifact, read through the evidence store under its prefix with `If-Match: retention_revision`, has the right `raw_sha256` and length;
+  - the tagged digests and their domains are right;
+  - the foundation's binding equals the trusted `CampaignBinding`;
+  - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation's bytes;
+  - `foundation.evidence_container_id` equals the evidence target's container (amendment 3 P4);
+- **ledger:** the live ledger's first `foundation.ledger_records` records equal the foundation's ledger bytes;
+- **stage:** it equals the stage B derives;
+- **freshness:** `now - live.observed_from <= 300 s`, `live.observed_to <= now + 30 s`, and `live.observed_from >= foundation.observed_to`;
+- **single use:** the `invocation_id` journal;
+- **scan matrix and pages:** as in Scans;
+- **result:** both packets are CANDIDATE with no findings. REFUSED refuses `c4_reader_capable_credential`, naming the codes; INCOMPLETE, or any doubt, is Pending.
+
+B does not re-run the classifier in v1.
+
+## Worked vectors
+
+`dd009-s8-c4-vectors/` holds one foundation packet and one live packet. The suite's fixture builds them with the clock and invocation ID fixed, and every dependent reference and digest recomputed. The suite regenerates them on every run and fails if any byte differs; `-WriteVectors` rewrites them. The fixture is synthetic: its principals are generated GUIDs and its ETags come from a fixture publisher. Its list bodies use fixed orders, never a hashtable's, so every run on either shell gives the same bytes.
+
+| File | Content |
+|---|---|
+| `binding.json` | `C(CampaignBinding)` |
+| `foundation.json` | the foundation packet: CANDIDATE, 35 scans, no findings, 13 ledger records, both times `2026-12-01T00:00:00Z` |
+| `live.json` | the live packet: CANDIDATE, a suffix-live stage with fence 7, `invocation_id` `0123456789abcdef0123456789abcdef`, both times `2026-12-01T00:05:00Z` |
+| `bypass.json` | `C(bypass rows)`: the fixture's four synthetic rows |
+| `objects.json` | every artifact either packet references, as `[{bytes_base64, media_type, name, retention_revision}]` sorted by name: 75 objects |
+
+| Value | Lowercase hex |
+|---|---|
+| `binding.json`, raw SHA-256 | `9686f6dd6f7028c7ef99fdc74d2f199c2963182b89872f0ca2c0cf336ab1d22a` |
+| `binding_digest.value` | `f05979adb4e1d1064ccddfb51f88c106469587ac732da775b089f8447f0a1626` |
+| `foundation.json` (36504 bytes), raw SHA-256 | `3526ebf8195589aa52ed9ee65354ccd010a48bc0645172097277be5a97958121` |
+| foundation digest, `live.foundation_digest.value` | `fc4efc2929c31fd1b05d03f367fec116986d6976710c74cc3e2f5a864bc60e9e` |
+| `live.json` (32390 bytes), raw SHA-256 | `4daa7131c10e1acb851c7412dc0c9368e48c354151d8b371260f8b7da4895fed` |
+| live packet digest | `70e93bfd524a4c2847fd58ed36d7d0d44cdd0dde32bcc29ea5f2bff20a7c1e28` |
+| `bypass.json`, raw SHA-256 | `8a8db9bd87bfa076bc345b266879649bd3b6ca52eed9bf2d7b9b180531349065` |
+| `bypass.digest.value` | `887c275dc98467884c5cff0a098b05de7f0fa1e78f3bfb502877fae59b937d19` |
+| `objects.json`, raw SHA-256 | `7c697f5331e9b43fa563bd8eaadb345decce024abe8aef73f547c187bfe74624` |
+
+## Open items
+
+- **P3, the stage's provenance (amendment 3).** The collector takes the stage verbatim and checks its shape, and its `ArtifactRef`s follow item 0's rule: `name` is `objects/` plus the raw SHA-256, an evidence object. If amendment 3 instead references the reservation, seed intent and receipt as product-store objects with their product ETags, those references need a separate name rule, and B reads them through the product store rather than the evidence store. Amendment 3 decides, and the collector follows it.
+- **P4, the evidence target.** The publisher's names are relative to the evidence prefix. The collector requires the evidence container to be in the archive's account.
+
+## Residuals
+
+- bypass readers and their group members;
+- denies are not consulted, and never clear an allow;
+- limited execution-history retention, out-of-band copies, and other resource groups;
+- mutation between and after snapshots, and a live packet precomputed within the 300 s window;
+- no continuity controls;
+- no in-product re-evaluation of the classifier;
+- storage immutability is not provable without ARM.
+
+No ARM listing proves historical credential absence. Production C4 stays NOT PASSED.
+
+## Executed evidence
+
+**v0** (pool ec19e2c9, `3ebfa0d3`): 128 checks on pwsh and on Windows PowerShell 5.1; mutants C01-C25 killed, with the control C00 surviving, on both shells.
+
+**v1:** recorded with the conformance commit.
