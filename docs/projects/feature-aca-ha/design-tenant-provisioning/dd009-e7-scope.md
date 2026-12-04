@@ -523,7 +523,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - KF2: `current()` acts under the held's own owner, or the adapter is per grant and built per run (item 8 builds it per run either way);
     - KF3: recorded as a residual (each hold embeds the full plan).
 - **Section 3 ratifications.** K's `Backend<'a>` (it borrows K1's proof) and `ClosureAdapter::verified(sets, VerifiedEnrollment, &Binding)` replace item 0's `Backend` and `Backend::verified` shapes.
-- **Evidence** (the amendment-3 commit; its mutants follow in a separate commit, as amendment 2's did).
+- **Evidence** (the amendment-3 commit `2100cd80`; its mutants below were added in a follow-up commit, as amendment 2's were).
   - Tests:
     - `trusted_invocation::tests::amendment3_{connect_refuses_until_item_8, an_invocation_holds_its_connected_pairs, every_pair_must_be_the_bindings (15 rows), claimed_binds_the_held_transfer_and_its_views_share_it, claimed_refuses_a_transfer_that_is_not_the_bindings (10 rows), k_absent_plan_inputs_refuse_until_item_8, v_suffix_custody_refuses_until_item_8, the_absent_roster_is_two_sha256_digests}`;
     - `campaign_binding::tests::amendment3_{the_evidence_scope_is_one_container, the_stage_lines_are_frozen, the_transfer_stage_is_in_the_packets_grammar}`.
@@ -534,6 +534,44 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean;
     - `s8-scenarios.test.ps1`: 584 passed.
   - The seam line also adopts S3's CR-A-1 (`4cf4fd2a`, `Landed::over`), merged as `3d40688c`.
+  - Mutants, on the amendment-3 commit `2100cd80`. Each is one exact replacement, run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::trusted_invocation server::tenant_provisioning::campaign_binding`; afterwards the file is restored and its SHA-256 checked. All 34 compiled and all are killed. Test names drop their `amendment3_` prefix where unambiguous.
+
+    | Mutant | Replacement | Killed by |
+    |---|---|---|
+    | A3-M01: the authority pair's scope unchecked | `if authority.scope != binding.scope.authority {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M02: the sets' coordination store may be another | `if !Arc::ptr_eq(&coordination, &authority.store) \|\| prefix != authority.scope.prefix {` → `if prefix != authority.scope.prefix {` | `every_pair_must_be_the_bindings` |
+    | A3-M03: the sets' coordination prefix unchecked | the same line → `if !Arc::ptr_eq(&coordination, &authority.store) {` | `every_pair_must_be_the_bindings` |
+    | A3-M04: the operations pair's scope unchecked | `if operations.scope != binding.scope.operations {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M05: the operations store may be another than `Operations`' | `if !Arc::ptr_eq(&operations.store, &ops.store)` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M06: the operations root unchecked | `\|\| operations.scope.prefix != format!("{}/", ops.prefix)` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M07: the archive pair's scope unchecked | `if archive.scope != binding.archive {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M08: one target, the endpoint | `if archive.scope.endpoint != authority.scope.endpoint` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M09: one target, the account | `\|\| archive.scope.account != authority.scope.account` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M10: one target, the prefix | `\|\| archive.scope.prefix != authority.scope.prefix` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M11: the evidence endpoint may be another | `if evidence.scope.endpoint != archive.scope.endpoint` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M12: the evidence account may be another | `\|\| evidence.scope.account != archive.scope.account` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M13: the evidence container may be a role's | `\|\| shared` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M14: only the archive's container excluded | `[&archive.scope, &authority.scope, &operations.scope]` → `[&archive.scope]` | `every_pair_must_be_the_bindings` |
+    | A3-M15: the held operation unchecked (owned and landed together) | `if owned.operation_id() != intent.operation_id \|\| landed.operation_id() != intent.operation_id {` → `if false {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M16: the payload tenant may differ from the intent's | `if *tenant_id != intent.tenant_id \|\| intent.tenant_id != self.binding.scope.tenant_id {` → `if intent.tenant_id != self.binding.scope.tenant_id {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M17: the intent tenant may differ from the binding's | the same line → `if *tenant_id != intent.tenant_id {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M18: the target's authority store ID unchecked | `if target.authority_store_id != format!("{}/{}", authority.endpoint, authority.container)` → `if false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M19: the target's authority prefix unchecked | `\|\| target.authority_prefix != authority.prefix` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M20: the installation unchecked | `if target.installation_id != scope.installation_id` → `if false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M21: the scope unchecked | `\|\| target.scope_id != scope.scope_id` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M22: the lineage unchecked | `\|\| target.lineage != scope.lineage` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M23: upper-case roster hex | `.all(\|b\| b.is_ascii_digit() \|\| (b'a'..=b'f').contains(&b))` → `.all(\|b\| b.is_ascii_hexdigit())` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M24: longer roster digests | `value.len() == 64` → `value.len() >= 64` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M25: the roster revision unchecked | `if !digest(&configuration_sha256) \|\| !digest(&revision) {` → `if !digest(&configuration_sha256) {` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M26: the unwired V custody grants | `RecordOwnership::check`: `Err(Unknown::Missing(UNWIRED_CUSTODY))` → `Ok(())` | `v_suffix_custody_refuses_until_item_8` |
+    | A3-M27: the unwired K roster grants | `roster`: `Err(ClosureError::Unavailable(UNWIRED))` → `AbsentRoster::new("0".repeat(64), "0".repeat(64))` | `k_absent_plan_inputs_refuse_until_item_8` |
+    | A3-M28 (`campaign_binding.rs`): the evidence target may name a coordination container | `if target.coordination_container.is_some() {` → `if false {` | `the_evidence_scope_is_one_container` |
+    | A3-M29: unpadded base64 | `bytes_base64: BASE64_STANDARD.encode(bytes),` → `bytes_base64: base64::prelude::BASE64_STANDARD_NO_PAD.encode(bytes),` | `amendment2_the_two_lines_are_frozen`, `amendment3_the_stage_lines_are_frozen` |
+    | A3-M30: any graphic stage ID | `.all(\|b\| b.is_ascii_alphanumeric() \|\| b"._-".contains(&b))` → `.all(\|b\| b.is_ascii_graphic())` | `the_transfer_stage_is_in_the_packets_grammar`. Its campaign build failed out of memory, so it was rerun alone and compiled. |
+    | A3-M31: empty or 129-byte stage IDs | `(1..=128).contains(&value.len())` → `(0..=129).contains(&value.len())` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M32: the stage's operation ID unchecked | `if !stage_id(operation_id) \|\| !stage_id(attempt_id) \|\| …` → the same without `!stage_id(operation_id) \|\|` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M33: fence 0 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(0..=MAX_SAFE_INTEGER).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M34: fences above 2^53-1 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(1..=u64::MAX).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
 
 ## 5. Sequence
 
