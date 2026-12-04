@@ -113,3 +113,10 @@ Use one exact text replacement per mutant: apply it, run, restore and hash-check
 ## Report
 
 The commit SHA on your result branch, the red, the green counts for both selectors, the mutant table, and the clippy and fmt results. If the trait's doc comment and this brief disagree, or a needed accessor isn't visible, don't widen the visibility of anything outside your scope and don't weaken a check. Refuse, and report it.
+
+## Coordinator scaffolding note (overrides the module-line item above)
+
+The coordinator pre-registered this packet's `mod` line, with the exact comment above, in `src/server/tenant_provisioning.rs`, and committed an empty stub file for the module on this base. That keeps concurrent pool packets off a shared file, so they don't serialize. So:
+- do NOT edit `src/server/tenant_provisioning.rs`; it is not in your write scope;
+- replace the stub file's whole content with your module;
+- everything else in this brief stands.
