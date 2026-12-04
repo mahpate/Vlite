@@ -409,6 +409,21 @@ fn an_absent_or_unreadable_history_is_never_an_empty_roster() {
     std::fs::remove_file(epoch.join(HISTORY)).unwrap();
     std::fs::create_dir(epoch.join(HISTORY)).unwrap();
     assert_eq!(read(&epoch), Ok(Vec::new()));
+    // An absent directory is `Missing` only inside one that resolves: where
+    // the directory above cannot be resolved (an absent `/proc` on Linux, or
+    // here an absent parent of the root), nothing shows the history absent.
+    let fp = fingerprint(INSTALL, SCOPE, LINEAGE);
+    let epoch_name = "e-00000000000000000002";
+    let absent_root = parent.path().join("absent-root");
+    assert_eq!(
+        read(&absent_root.join(&fp).join(epoch_name)),
+        Err(Unknown::Missing("attempt history"))
+    );
+    let root_in_absent_dir = parent.path().join("absent").join("root");
+    assert_eq!(
+        read(&root_in_absent_dir.join(&fp).join(epoch_name)),
+        Err(Unknown::Unreadable("attempt history"))
+    );
     let misnamed = parent.path().join("e-2");
     std::fs::create_dir_all(misnamed.join(HISTORY)).unwrap();
     assert_eq!(
@@ -424,6 +439,75 @@ fn an_absent_or_unreadable_history_is_never_an_empty_roster() {
         &serde_json::to_vec(&registration(0x25)).unwrap(),
     );
     assert!(matches!(read(&third), Err(Unknown::Invalid(_))));
+}
+
+/// Links `link` to the directory `target`: a symbolic link on Unix, and on
+/// Windows a junction, a reparse point that needs no privilege.
+#[cfg(any(unix, windows))]
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+/// Removes a link [`link_dir`] made, never its target.
+#[cfg(any(unix, windows))]
+fn unlink_dir(link: &Path) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
+/// Pool review 5f67da02 F1: the reader follows no link at the root, the
+/// fingerprint directory, the epoch directory or `history/`. Each is refused
+/// before anything is enumerated. That covers a link to an empty directory,
+/// which would otherwise read as an empty roster, and one to retained
+/// records, which would otherwise read as this epoch's.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_linked_history_epoch_or_fingerprint_directory_is_never_read() {
+    let linked = Err(Unknown::Invalid("attempt history path is linked"));
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("root");
+    let epoch = epoch_dir(&root, 2);
+    register(&epoch, registration(0x71)).unwrap();
+    let history = epoch.join(HISTORY);
+    let retained = epoch.join("history-retained");
+    std::fs::rename(&history, &retained).unwrap();
+    // The review's repro: `history/` linked to an empty directory.
+    let empty = parent.path().join("empty-elsewhere");
+    std::fs::create_dir(&empty).unwrap();
+    link_dir(&empty, &history);
+    assert_eq!(read(&epoch), linked, "a linked empty history");
+    unlink_dir(&history);
+    // `history/` linked to the retained records themselves.
+    link_dir(&retained, &history);
+    assert_eq!(read(&epoch), linked, "a linked populated history");
+    unlink_dir(&history);
+    std::fs::rename(&retained, &history).unwrap();
+    assert_eq!(read(&epoch).unwrap().len(), 1);
+    // The epoch directory, the fingerprint directory and the root, each
+    // moved aside and linked back under its own name.
+    let fp = epoch.parent().unwrap().to_path_buf();
+    for dir in [epoch.clone(), fp, root] {
+        let real = parent.path().join("moved-aside");
+        std::fs::rename(&dir, &real).unwrap();
+        link_dir(&real, &dir);
+        assert_eq!(read(&epoch), linked, "{dir:?}");
+        unlink_dir(&dir);
+        std::fs::rename(&real, &dir).unwrap();
+        assert_eq!(read(&epoch).unwrap().len(), 1, "{dir:?}");
+    }
 }
 
 /// Coordinator amendment 1: a record is size-bounded. The writer refuses a
