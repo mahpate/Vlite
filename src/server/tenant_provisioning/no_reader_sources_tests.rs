@@ -1409,6 +1409,21 @@ struct Composition {
 
 impl Composition {
     fn new(wrong_seed_authorization: bool) -> Self {
+        Self::with_staged_check(wrong_seed_authorization, |_, _, _, _| {})
+    }
+
+    fn with_staged_check(
+        wrong_seed_authorization: bool,
+        before_claim: impl FnOnce(&mut VectorWorld, &Objects, &Intent, &TransferLanded),
+    ) -> Self {
+        Self::with_staged_claim(wrong_seed_authorization, "suffix", before_claim)
+    }
+
+    fn with_staged_claim(
+        wrong_seed_authorization: bool,
+        claim_attempt: &str,
+        before_claim: impl FnOnce(&mut VectorWorld, &Objects, &Intent, &TransferLanded),
+    ) -> Self {
         use crate::server::{
             authority::AuthorityStore, cloud_backup as cloud, credentials,
             reader_apply::enrollment, tenants, writer_authority::image, writer_fence::first_head,
@@ -1537,48 +1552,13 @@ impl Composition {
         let landed = transfer::landed(&world.operations, &intent)
             .unwrap()
             .unwrap();
-        let owned = world
+        let predecessor = world
             .operations
-            .claim_suffix(
-                &objects,
-                &intent,
-                "suffix",
-                &landed,
-                &world
-                    .operations
-                    .suffix_predecessor(&intent.operation_id)
-                    .unwrap(),
-            )
+            .suffix_predecessor(&intent.operation_id)
             .unwrap();
         let reservation = crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation(
                 (memory.clone(), format!("{}/failover/", world.operations.prefix)),
                 landed.phase_two_id(), target, landed.receipt()).unwrap();
-        let identity = owned
-            .identity(
-                &landed,
-                &IdentityContext {
-                    reservation_id: reservation.reservation_id().into(),
-                    reservation_generation: reservation.generation(),
-                    context_digest: "d".repeat(64),
-                    measurement_profile: "measurement-v1".into(),
-                },
-            )
-            .unwrap();
-        world
-            .operations
-            .append_suffix_event(
-                &owned,
-                &contract::SuffixEvent::LandedBound {
-                    identity,
-                    receipt: contract::ReceiptRef {
-                        locator: "retained-transfer".into(),
-                        digest: landed.receipt().into(),
-                        revision: "native-etag".into(),
-                    },
-                },
-            )
-            .unwrap();
-
         let prepared = authority.read().unwrap();
         let (claim, _) = authority.claim(&prepared, VECTOR_NOW).unwrap();
         let uploads: Vec<_> = ha
@@ -1686,7 +1666,12 @@ impl Composition {
         let plan = closure::Plan {
             binding: closure::Binding {
                 operation: intent.operation_id.clone(),
-                lifecycle_generation: owned.lifecycle_generation(),
+                lifecycle_generation: world
+                    .operations
+                    .binding(&intent.operation_id)
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle_generation,
                 epoch: t.epoch,
                 writer: t.writer_id.clone(),
                 nonce: t.startup_attempt_nonce.clone(),
@@ -1727,11 +1712,41 @@ impl Composition {
         live.binding_digest = foundation.binding_digest;
         live.stage = C4Stage::SuffixLive(Box::new(SuffixLiveStage {
             operation_id: intent.operation_id.clone(),
-            attempt_id: owned.attempt().into(),
-            fence: owned.fence_generation(),
+            attempt_id: "suffix".into(),
+            fence: predecessor.fence() + 1,
             reservation: world.publish(&memory.raw(reservation.reservation_id()).unwrap()),
         }));
         world.live_ref = world.publish(&canonical(&live).unwrap());
+        before_claim(&mut world, &objects, &intent, &landed);
+        let owned = world
+            .operations
+            .claim_suffix(&objects, &intent, claim_attempt, &landed, &predecessor)
+            .unwrap();
+        let identity = owned
+            .identity(
+                &landed,
+                &IdentityContext {
+                    reservation_id: reservation.reservation_id().into(),
+                    reservation_generation: reservation.generation(),
+                    context_digest: "d".repeat(64),
+                    measurement_profile: "measurement-v1".into(),
+                },
+            )
+            .unwrap();
+        world
+            .operations
+            .append_suffix_event(
+                &owned,
+                &contract::SuffixEvent::LandedBound {
+                    identity,
+                    receipt: contract::ReceiptRef {
+                        locator: "retained-transfer".into(),
+                        digest: landed.receipt().into(),
+                        revision: "native-etag".into(),
+                    },
+                },
+            )
+            .unwrap();
         let invocation = TrustedInvocation::for_test(
             &world.operations,
             VECTOR_NOW,
@@ -1774,6 +1789,410 @@ impl Composition {
         sources.invocation = Some(self.campaign.invocation());
         sources
     }
+}
+
+fn staged_verify(
+    world: &VectorWorld,
+    invocation: &TrustedInvocation,
+    intent: &Intent,
+    attempt_id: &str,
+    fence: u64,
+) -> no_readers::Result<VerifiedCampaignC4> {
+    world.operations.verify_campaign_c4(
+        invocation.evidence().store().as_ref(),
+        invocation.binding(),
+        invocation.c4().foundation(),
+        invocation.c4().live(),
+        C4Expected::StagedSuffix {
+            invocation,
+            intent,
+            attempt_id,
+            fence,
+        },
+    )
+}
+
+fn retained_objects(store: &dyn ObjectStore) -> Vec<(String, Vec<u8>, String)> {
+    store
+        .list("")
+        .unwrap()
+        .into_iter()
+        .map(|name| {
+            let blob = store.get(&name, MAX_BYTES).unwrap();
+            (name, blob.bytes, blob.etag)
+        })
+        .collect()
+}
+
+fn republish_staged(world: &mut VectorWorld, live: &mut Live) {
+    let evidence = Evidence {
+        pair: &world.evidence_pair,
+    };
+    let mut foundation: Foundation =
+        decode_canonical(&evidence.read(&world.foundation_ref, MAX_BYTES).unwrap()).unwrap();
+    foundation.binding = world.binding.clone();
+    foundation.binding_digest = tagged("vlite.s8-c4-binding/1", &world.binding).unwrap();
+    world.foundation_ref = world.publish(&canonical(&foundation).unwrap());
+    live.foundation = world.foundation_ref.clone();
+    live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
+    live.binding_digest = foundation.binding_digest;
+    world.live_ref = world.publish(&canonical(live).unwrap());
+}
+
+#[test]
+fn staged_suffix_checks_trusted_stage_scope_and_reservation_without_writes() {
+    Composition::with_staged_check(false, |world, _, intent, _| {
+        let binding = world.binding.clone();
+        let foundation = world.foundation_ref.clone();
+        let live_ref = world.live_ref.clone();
+        let original: Live = decode_canonical(
+            &Evidence {
+                pair: &world.evidence_pair,
+            }
+            .read(&live_ref, MAX_BYTES)
+            .unwrap(),
+        )
+        .unwrap();
+        let C4Stage::SuffixLive(original_stage) = &original.stage else {
+            unreachable!()
+        };
+        for mutation in 0..11 {
+            world.binding = binding.clone();
+            world.foundation_ref = foundation.clone();
+            let mut live = original.clone();
+            let C4Stage::SuffixLive(stage) = &mut live.stage else {
+                unreachable!()
+            };
+            match mutation {
+                0 => stage.operation_id = "f".repeat(32),
+                1 => stage.attempt_id = "another-attempt".into(),
+                2 => stage.fence += 1,
+                3 => world.binding.scope.tenant_id = "f".repeat(32),
+                4 => world.binding.scope.installation_id.push_str("-other"),
+                5 => world.binding.scope.scope_id.push_str("-other"),
+                6 => world.binding.scope.lineage = "f".repeat(16),
+                7 => world.binding.scope.authority.container = "another-authority".into(),
+                8 => {
+                    world.binding.scope.authority.prefix.push_str("another/");
+                    world.binding.archive.prefix = world.binding.scope.authority.prefix.clone();
+                }
+                9 => stage.reservation = world.publish(b"wrong reservation bytes"),
+                _ => {
+                    live.stage = C4Stage::SeedPreflight {
+                        seed_intent: stage.reservation.clone(),
+                        seed_receipt: stage.reservation.clone(),
+                    }
+                }
+            }
+            republish_staged(world, &mut live);
+            let invocation = world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
+            let before = retained_objects(world.operations.store.as_ref());
+            let result = staged_verify(world, &invocation, intent, "suffix", original_stage.fence);
+            assert!(
+                matches!(result, Err(no_readers::Outcome::Refused { .. })),
+                "staged mutation {mutation} must refuse: {result:?}"
+            );
+            if (3..=8).contains(&mutation) {
+                assert!(
+                    matches!(result, Err(no_readers::Outcome::Refused { ref reason, .. })
+                    if reason == "C4 suffix scope differs from the held Transfer"),
+                    "scope mutation {mutation} must reach the authentic Transfer comparison: {result:?}"
+                );
+            }
+            assert_eq!(
+                retained_objects(world.operations.store.as_ref()),
+                before,
+                "staged refusal {mutation} must write nothing"
+            );
+        }
+        world.binding = binding;
+        world.foundation_ref = foundation;
+        world.live_ref = live_ref;
+    });
+}
+
+#[test]
+fn staged_suffix_consumes_once_then_live_verification_adopts_exact_readback() {
+    let fixture = Composition::with_staged_check(false, |world, objects, intent, _| {
+        let invocation = world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
+        let before = retained_objects(world.operations.store.as_ref());
+        let fence = world
+            .operations
+            .suffix_predecessor(&intent.operation_id)
+            .unwrap()
+            .fence()
+            + 1;
+        let stage = staged_verify(world, &invocation, intent, "suffix", fence)
+            .expect("staged C4 must verify before the suffix claim")
+            .stage;
+        let live: Live = decode_canonical(
+            &Evidence {
+                pair: &world.evidence_pair,
+            }
+            .read(&world.live_ref, MAX_BYTES)
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stage, live.stage);
+        let after = retained_objects(world.operations.store.as_ref());
+        assert_eq!(after.len(), before.len() + 1);
+        for object in &before {
+            assert!(
+                after.contains(object),
+                "staging must not modify existing objects"
+            );
+        }
+        assert_eq!(
+            after
+                .iter()
+                .filter(|object| !before.contains(object))
+                .count(),
+            1
+        );
+        assert!(
+            after
+                .iter()
+                .any(|object| object.0.contains("/c4-invocations/"))
+        );
+        assert!(
+            world
+                .operations
+                .journal(&intent.operation_id)
+                .unwrap()
+                .suffix
+                .is_none()
+        );
+        assert!(
+            objects
+                .read()
+                .unwrap()
+                .0
+                .record_for(&intent.tenant_id)
+                .is_none()
+        );
+        staged_verify(world, &invocation, intent, "suffix", fence).unwrap();
+        assert_eq!(retained_objects(world.operations.store.as_ref()), after);
+
+        let mut other = live;
+        let C4Stage::SuffixLive(stage) = &mut other.stage else {
+            unreachable!()
+        };
+        stage.attempt_id = "different-stage".into();
+        let reference = world.publish(&canonical(&other).unwrap());
+        let conflicting = world.invocation(&world.foundation_ref, &reference, VECTOR_NOW);
+        assert!(matches!(
+            staged_verify(world, &conflicting, intent, "different-stage", fence),
+            Err(no_readers::Outcome::Refused { .. })
+        ));
+        assert_eq!(retained_objects(world.operations.store.as_ref()), after);
+    });
+    let invocation = fixture.campaign.invocation();
+    let before = retained_objects(fixture.world.operations.store.as_ref());
+    fixture
+        .world
+        .operations
+        .verify_campaign_c4(
+            invocation.evidence().store().as_ref(),
+            invocation.binding(),
+            invocation.c4().foundation(),
+            invocation.c4().live(),
+            C4Expected::SuffixLive {
+                sources: &fixture.sources(),
+            },
+        )
+        .expect("post-claim suffix C4 must adopt the staged consumption");
+    assert_eq!(
+        retained_objects(fixture.world.operations.store.as_ref()),
+        before
+    );
+}
+
+#[test]
+fn staged_suffix_missing_landed_transfer_is_unreadable_without_writes() {
+    Composition::with_staged_check(false, |world, _, intent, landed| {
+        let name = format!(
+            "{}/failover/failover-operations/{}.json",
+            world.operations.prefix,
+            landed.phase_two_id()
+        );
+        let store = world.operations.store.as_ref();
+        let retained = store.get(&name, MAX_BYTES).unwrap();
+        store.delete(&name).unwrap();
+        assert!(
+            transfer::landed(&world.operations, intent)
+                .unwrap()
+                .is_none()
+        );
+        let before = retained_objects(store);
+        let invocation = world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
+        let fence = world
+            .operations
+            .suffix_predecessor(&intent.operation_id)
+            .unwrap()
+            .fence()
+            + 1;
+        assert!(
+            matches!(
+                staged_verify(world, &invocation, intent, "suffix", fence),
+                Err(no_readers::Outcome::Pending {
+                    category: no_readers::Category::Unreadable,
+                    ..
+                })
+            ),
+            "a missing landed Transfer must remain unreadable"
+        );
+        assert_eq!(
+            retained_objects(store),
+            before,
+            "not-landed staging must write nothing"
+        );
+        store.put(&name, &retained.bytes, Cond::Create).unwrap();
+    });
+}
+
+#[test]
+fn staged_suffix_claim_must_match_both_staged_attempt_and_fence() {
+    for different_attempt in [true, false] {
+        let fixture = Composition::with_staged_claim(
+            false,
+            if different_attempt {
+                "different-claim"
+            } else {
+                "suffix"
+            },
+            |world, _, intent, _| {
+                let mut live: Live = decode_canonical(
+                    &Evidence {
+                        pair: &world.evidence_pair,
+                    }
+                    .read(&world.live_ref, MAX_BYTES)
+                    .unwrap(),
+                )
+                .unwrap();
+                let C4Stage::SuffixLive(stage) = &mut live.stage else {
+                    unreachable!()
+                };
+                if !different_attempt {
+                    stage.fence += 1;
+                }
+                let fence = stage.fence;
+                world.live_ref = world.publish(&canonical(&live).unwrap());
+                let invocation =
+                    world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
+                staged_verify(world, &invocation, intent, "suffix", fence).unwrap();
+            },
+        );
+        let invocation = fixture.campaign.invocation();
+        let before = retained_objects(fixture.world.operations.store.as_ref());
+        assert!(
+            matches!(
+                fixture.world.operations.verify_campaign_c4(
+                    invocation.evidence().store().as_ref(),
+                    invocation.binding(),
+                    invocation.c4().foundation(),
+                    invocation.c4().live(),
+                    C4Expected::SuffixLive {
+                        sources: &fixture.sources()
+                    },
+                ),
+                Err(no_readers::Outcome::Refused { .. })
+            ),
+            "claim mismatch (attempt={different_attempt}) must refuse"
+        );
+        assert_eq!(
+            retained_objects(fixture.world.operations.store.as_ref()),
+            before
+        );
+    }
+}
+
+#[test]
+fn published_route_history_refuses_integrated_no_readers_authorization() {
+    use crate::server::control_state::{self, ResourceOwner};
+    use crate::server::failover::operations::phase_two::lifecycle::suffix::driver::RoutePlan;
+    let fixture = Composition::new(false);
+    let held = fixture.campaign.held();
+    let owner = ResourceOwner::of(held.owned());
+    let check = || fixture.world.operations.suffix_holds(held.owned());
+    held.objects()
+        .take_over_suffix(&held.intent().tenant_id, &owner, VECTOR_NOW, check)
+        .unwrap();
+    let route =
+        control_state::Route::dedicated_for_test(&held.intent().tenant_id, held.landed().epoch());
+    let plan = RoutePlan {
+        tenant: held.intent().tenant_id.clone(),
+        operation_id: held.intent().operation_id.clone(),
+        lifecycle_generation: held.owned().lifecycle_generation(),
+        expected_route: None,
+        route,
+        route_generation: held.objects().read().unwrap().0.generation() + 1,
+        proof_digest: "f".repeat(64),
+    };
+    held.objects()
+        .publish_suffix_route(&owner, &plan, VECTOR_NOW, check)
+        .unwrap();
+    let history = held
+        .objects()
+        .no_reader_route_history(&plan.tenant, &plan.operation_id, plan.lifecycle_generation)
+        .unwrap();
+    assert_eq!(history.links.len(), 1);
+    assert_eq!(
+        history.current,
+        Some(control_state::route_digest(&plan.route))
+    );
+    assert!(
+        matches!(
+            fixture
+                .sources()
+                .reload_inventory(fixture.campaign.invocation()),
+            Err(no_readers::Outcome::Refused { .. })
+        ),
+        "a published route cannot become an empty no-links history"
+    );
+    assert!(
+        fixture
+            .world
+            .operations
+            .no_readers_authorizer(fixture.campaign.clone())
+            .authorize(&fixture.bytes, &fixture.verified, &fixture.plan)
+            .is_err()
+    );
+}
+
+#[test]
+fn integrated_manifest_readback_tamper_refuses_no_readers_authorization() {
+    let fixture = Composition::new(false);
+    let authority = fixture.world.authority.clone();
+    let tamper = authority.clone();
+    authority.hook(Op::Put, "/inventories/", move || {
+        let readback = tamper.clone();
+        tamper.hook(Op::Get, "/inventories/", move || {
+            let name = readback
+                .names()
+                .into_iter()
+                .find(|name| name.contains("/inventories/"))
+                .unwrap();
+            readback.set_raw(&name, b"tampered inventory manifest");
+        });
+    });
+    let result = fixture
+        .world
+        .operations
+        .no_readers_authorizer(fixture.campaign.clone())
+        .authorize(&fixture.bytes, &fixture.verified, &fixture.plan);
+    assert!(
+        matches!(result, Err(ClosureError::Invalid(_))),
+        "altered manifest readback must never issue VerifiedNoReaders"
+    );
+    let name = authority
+        .names()
+        .into_iter()
+        .find(|name| name.contains("/inventories/"))
+        .expect("manifest persistence was reached");
+    assert_eq!(
+        authority.raw(&name).unwrap(),
+        b"tampered inventory manifest"
+    );
 }
 
 #[test]
