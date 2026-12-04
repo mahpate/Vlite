@@ -1,5 +1,6 @@
 #Requires -Version 5.1
-. (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
+# qualify-disposable-writer.ps1 loads this module (through s8-log-channel.ps1), so it is imported only when this loads alone.
+if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
 
 function ConvertTo-VLiteS8C4Canonical($Value) {
     Assert-VLiteS8C4Profile $Value

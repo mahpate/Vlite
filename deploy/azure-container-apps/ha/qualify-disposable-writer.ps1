@@ -13,9 +13,18 @@ Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, then the creates; only the suites call it until then.
 
-Schema s8-inputs version 6 follows decision 20, with decision 25's documents and tools, the
-harness's own tool build (D3 ruling 1), slice F's retired configuration records and decision 36
-item 6's run actor:
+Schema s8-inputs version 7 follows decision 20, with decision 25's documents and tools, the
+harness's own tool build (D3 ruling 1), slice F's retired configuration records, decision 36
+item 6's run actor and the h-wiring rulings' workspace and producer policy:
+- (h-wiring D5, version 7) logWorkspaceCustomerId is the qual environment's Log Analytics workspace
+  customer ID as a lowercase GUID: a run input, never in the repository. Phase 2's LA preflight
+  requires the environment's diagnostic setting to name the original workspace, whose ARM
+  properties.customerId must be this GUID, and reads step output from it.
+- (h-wiring D4, decision 35(g), version 7) producerPolicyApproval is optional: exactly {path, sha256,
+  commit}, the producer policy document at its pinned repository path, read from git at commit (a
+  landed HA commit, an ancestor of candidateSha) and bound by its SHA-256. Invoke-VLiteS8PhaseTwo
+  refuses before any Azure call without it, unless -AllowNoProducerPolicy (a rehearsal before the
+  document lands), which stops at the checkpoint instead; -Mode Run always refuses without it.
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId, and the run actor's grant also from runActor; a
@@ -141,7 +150,10 @@ $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
     'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
-    'limits', 'retention', 'approvals')
+    'limits', 'retention', 'approvals', 'logWorkspaceCustomerId')
+# h-wiring D4 (decision 35(g)): the producer policy document, which the owner lands on HA; its landing is the approval.
+$script:VLiteS8ProducerPolicyPath = 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json'
+$script:VLiteS8NoPolicyStart = 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead'
 $script:VLiteS8RequiredArtifacts = @{
     S1 = @('property', 'interleavings')
     S2 = @('preparedImage', 'privateRoot', 'bootstrapReceipt', 'cli', 'witnessLog')
@@ -216,6 +228,21 @@ function Get-VLiteS8GitHash([string]$Sha, [string]$Path) {
     if ($Sha -cnotmatch '\A[0-9a-f]{40}\z' -or $Path -cnotmatch '\A[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\z' -or
         $Path -match '(^|/)\.\.?(/|$)') { throw 'malformed source SHA/path' }
     Get-VLiteS8Sha256 (Invoke-VLiteS8Git @('cat-file', 'blob', "${Sha}:$Path") -Bytes)
+}
+
+function Read-VLiteS8ProducerPolicy($Approval) {
+    # h-wiring D4 (decision 35(g)): the producer policy document's exact bytes, read from git at the approval's
+    # landed HA commit, as the harness reads other pinned blobs, at its one pinned path and with the pinned SHA-256.
+    if ($Approval -isnot [Collections.IDictionary] -or $Approval.commit -isnot [string] -or $Approval.commit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $Approval.sha256 -isnot [string] -or $Approval.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw 'producerPolicyApproval must name a commit (40 lowercase hex) and a sha256 (64 lowercase hex)'
+    }
+    if ($Approval.path -cne $script:VLiteS8ProducerPolicyPath) { throw "producerPolicyApproval.path must be $script:VLiteS8ProducerPolicyPath" }
+    try { $bytes = Invoke-VLiteS8Git @('cat-file', 'blob', "$($Approval.commit):$($Approval.path)") -Bytes } catch {
+        throw 'producerPolicyApproval.path is not a document at producerPolicyApproval.commit'
+    }
+    if ((Get-VLiteS8Sha256 $bytes) -cne $Approval.sha256) { throw 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit' }
+    return ,$bytes
 }
 
 function Get-VLiteS8LocalState {
@@ -613,9 +640,11 @@ function Test-VLiteS8Inputs {
             (Source-Hash $Artifact.sha $Artifact.path) -cne $Artifact.sha256) { throw "$Label source hash mismatch" }
     }
     try {
-        Check-Exact $Inputs $script:VLiteS8InputFields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 6) {
-            throw 'unknown s8-inputs schema/version (version 6 required)'
+        $fields = @($script:VLiteS8InputFields)
+        if ($Inputs -is [Collections.IDictionary] -and @($Inputs.Keys) -ccontains 'producerPolicyApproval') { $fields += 'producerPolicyApproval' }
+        Check-Exact $Inputs $fields 's8-inputs'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 7) {
+            throw 'unknown s8-inputs schema/version (version 7 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -631,6 +660,19 @@ function Test-VLiteS8Inputs {
         if ($LocalState.dirty -isnot [bool] -or $LocalState.dirty) { throw 'dirty/unverified campaign checkout' }
         if ($LocalState.head -cne $Inputs.candidateSha) { throw 'candidateSha does not match local HEAD' }
         Check-Ancestor $Inputs.harnessSha
+        # h-wiring D5: the workspace the LA preflight checks and step output is read from, by its customer ID.
+        if ($Inputs.logWorkspaceCustomerId -isnot [string] -or $Inputs.logWorkspaceCustomerId -cnotmatch $script:VLiteS8GuidPattern) {
+            throw 'logWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID'
+        }
+        # h-wiring D4 (decision 35(g)): the producer policy approval, when present, binds the landed document's bytes.
+        if ($fields -ccontains 'producerPolicyApproval') {
+            Check-Exact $Inputs.producerPolicyApproval @('path', 'sha256', 'commit') 'producerPolicyApproval'
+            Check-Sha $Inputs.producerPolicyApproval.commit 'producerPolicyApproval.commit'
+            try { Check-Ancestor $Inputs.producerPolicyApproval.commit } catch {
+                throw 'producerPolicyApproval.commit must be a landed HA commit, an ancestor of candidateSha'
+            }
+            $null = Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval
+        }
         # Decisions 20(b) and (d): the phase-1 receipt digest of the production build.
         Check-Exact $Inputs.image @('reference', 'platform', 'receipt') 'image'
         if (-not (Test-VLiteS8ImageReference $Inputs.image.reference) -or
@@ -847,6 +889,8 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         # Decision 36 item 6: the run actor its grant binds and phase 2 checks the token against.
         runActor = @{ objectId = $Inputs.runActor.objectId; principalType = $Inputs.runActor.principalType }
         limits = $Inputs.limits; driverSteps = $steps; capacity = (Get-VLiteS8CapacityDemand $bodies $steps)
+        # h-wiring D5: the workspace the LA preflight checks and the step output is read from.
+        logWorkspaceCustomerId = $Inputs.logWorkspaceCustomerId
         image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
         # Phase 2 never takes its own baseline: it admits phase 1's by the receipt's hashes.
         baseline = @{ planSha256 = $receipt.phase1PlanSha256; sha256 = $receipt.baselineSha256 }
@@ -893,14 +937,16 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
     if ($Mode -cne 'Transport') { throw "offline $Mode prohibits Azure transport" }
     if ($null -eq $Transport) { throw 'no Azure transport implemented' }
     $executionActions = @('StartJob', 'ListExecutions', 'GetExecution', 'WaitExecution')
-    if ($Request.action -cnotin (@('Inventory', 'GetExact', 'CreateExact', 'DeleteExact', 'PrincipalAssignments', 'EnvironmentUsages') +
+    if ($Request.action -cnotin (@('Inventory', 'GetExact', 'CreateExact', 'DeleteExact', 'PrincipalAssignments', 'EnvironmentUsages', 'ReadRaw') +
         $executionActions)) {
         throw 'unsupported/broad transport operation'
     }
     $Request.subscriptionId = $script:VLiteS8Subscription
     $Request.resourceGroup = $script:VLiteS8Group
     if ($Request.action -ceq 'PrincipalAssignments') { $null = Get-VLiteS8PrincipalAssignmentsPath $Request.principalId }
-    if ($Request.action -cnotin @('Inventory', 'PrincipalAssignments', 'EnvironmentUsages') -and
+    # h-wiring: one GET of an admitted read (the LA preflight, the C4 matrix, an identity), answered as its exact bytes.
+    if ($Request.action -ceq 'ReadRaw') { Assert-VLiteS8ArmReadPath $Request.path }
+    if ($Request.action -cnotin @('Inventory', 'PrincipalAssignments', 'EnvironmentUsages', 'ReadRaw') -and
         ($Request.id -isnot [string] -or -not $Request.id.StartsWith("$script:VLiteS8Root/providers/", [StringComparison]::Ordinal))) {
         throw 'exact resource ID required; group/broad operations refused'
     }
@@ -1363,38 +1409,84 @@ $script:VLiteS8ActorProbe = {
     return (ConvertFrom-VLiteS8JwtObjectId -Token (($output -join '').Trim()))
 }
 
+# h-wiring: the live senders phase 2 reads the workspace (s8-log-channel.ps1) and writes the evidence container
+# (s8-evidence-store.ps1) with. The suites inject theirs and replace this default, so no offline case builds one.
+$script:VLiteS8PhaseTwoSenders = { @{ Log = (New-VLiteS8LogSender); Evidence = (New-VLiteS8EvidenceSender) } }
+
+function New-VLiteS8RawReader([scriptblock]$Transport) {
+    # ArmGet(path) -> @{ status; bytes; headers }: one GET-only ReadRaw through the harness's transport gate. The closure
+    # carries the function it calls, since it may run where this file's functions are out of scope.
+    $invoke = ${function:Invoke-VLiteS8Transport}
+    return { param([string]$Path) & $invoke 'Transport' $Transport @{ action = 'ReadRaw'; path = $Path } }.GetNewClosure()
+}
+
+function ConvertTo-VLiteS8PreflightRecord($Preflight) {
+    # h-wiring D1: the buffered preflight's record for the phase-2 result at once: the three reads' requests, statuses,
+    # SHA-256s and deciding fields, and the query's text and response SHA-256s. The bytes stay out of it until the
+    # evidence store holds them; there is no retention_revision before that.
+    $access = $Preflight.queryAccess
+    return @{ reads = @(foreach ($read in $Preflight.reads) {
+            @{ method = $read.method; request = $read.request; status = $read.status; responseSha256 = $read.responseSha256
+                decidingFields = $read.decidingFields }
+        })
+        queryAccess = @{ status = $access.status; attempts = $access.attempts; querySha256 = (Get-VLiteS8Sha256 $access.query)
+            responseSha256 = $access.responseSha256 } }
+}
+
 function Invoke-VLiteS8PhaseTwo {
-    # Phase 2 up to the scenario steps, offline-testable: the transport, the keygen runner and the
-    # run-actor probe are injected, and the CLI refuses Run until the coordinator's go. It validates
-    # the inputs and makes the keygen material before any Azure call. Its first Azure step is
-    # Start-VLiteS8PhaseTwo (the bound phase-1 baseline plus exactly the run ACR); then the
-    # authenticated principal must be the plan's runActor (decision 36 item 6: its grant names it,
-    # by the exact object ID); then the environment's core quota (item 5 condition 6: room for the
-    # run and its step jobs, read before any write), then the registry import and the slice-D2
-    # creates, then the apps and the job.
+    # Phase 2 up to the scenario steps, offline-testable: the transport, the keygen runner, the run-actor probe,
+    # the log and evidence senders and the clock are injected, and the CLI refuses Run until the coordinator's go.
+    # It validates the inputs, refuses a live run without the producer policy approval (h-wiring D4), and makes the
+    # keygen material before any Azure call. Its first Azure step is Start-VLiteS8PhaseTwo (the bound phase-1
+    # baseline plus exactly the run ACR); then the authenticated principal must be the plan's runActor (decision 36
+    # item 6: its grant names it, by the exact object ID); then the LA preflight (h-wiring: before any write, with
+    # its bytes buffered, D1); then the environment's core quota (item 5 condition 6: room for the run and its step
+    # jobs, read before any write), then the registry import and the slice-D2 creates, then the apps and the job.
+    # Result is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
-        [scriptblock]$KeygenRunner = $script:VLiteS8KeygenRunner, [scriptblock]$ActorProbe = $script:VLiteS8ActorProbe)
+        [scriptblock]$KeygenRunner = $script:VLiteS8KeygenRunner, [scriptblock]$ActorProbe = $script:VLiteS8ActorProbe,
+        [scriptblock]$Senders = $script:VLiteS8PhaseTwoSenders, [scriptblock]$Clock = { [DateTime]::UtcNow },
+        [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }, [switch]$AllowNoProducerPolicy,
+        [Collections.IDictionary]$Result = @{})
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
+    # h-wiring D4: without the approval only a rehearsal runs, and it stops at the checkpoint.
+    $approval = $null
+    if (@($Inputs.Keys) -ccontains 'producerPolicyApproval') { $approval = Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval }
+    elseif (-not $AllowNoProducerPolicy) { throw $script:VLiteS8NoPolicyStart }
     $plan = New-VLiteS8Plan $Inputs $InputRoot
+    $Result.plan = $plan
     $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger'
     if (Test-Path -LiteralPath $ledgerFile) { throw 'the ledger file already exists; phase 2 never replaces one' }
     $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
     $forbidden = @($script:VLiteS8Repo, $InputRoot, [IO.Path]::GetDirectoryName($ledgerFile), [IO.Path]::GetDirectoryName($baselineFile))
     $material = Invoke-VLiteS8GatewayKeygen -Plan $plan -ForbiddenRoots $forbidden -PrivateRoot $PrivateRoot -Runner $KeygenRunner
     $baseline = Start-VLiteS8PhaseTwo $plan $baselineFile $Transport
+    $Result.baseline = $baseline
     $actor = @(& $ActorProbe)
     if ($actor.Count -ne 1 -or $actor[0] -isnot [string] -or $actor[0] -cne $plan.runActor.objectId) {
         throw 'the authenticated run actor is not the plan''s runActor'
     }
+    $built = @(& $Senders)
+    if ($built.Count -ne 1 -or $built[0] -isnot [Collections.IDictionary] -or $built[0].Log -isnot [scriptblock] -or
+        $built[0].Evidence -isnot [scriptblock]) { throw 'phase 2 needs its log and evidence senders' }
+    $built = $built[0]
+    # h-wiring step 2: the LA preflight reads the environment, its diagnostic setting and the workspace, then queries
+    # the workspace. Its refusal is the log channel's pinned message; nothing is ever granted on the workspace.
+    $channel = New-VLiteS8LogChannel $plan.logWorkspaceCustomerId $built.Log $Clock $Sleep
+    $preflight = Test-VLiteS8LogPreflight $channel $null (New-VLiteS8RawReader $Transport) -Buffer
+    $Result.preflight = ConvertTo-VLiteS8PreflightRecord $preflight
     $capacity = Test-VLiteS8EnvironmentCapacity $plan $Transport
+    $Result.capacity = $capacity
     $ledger = [Collections.Generic.List[object]]::new()
+    $Result.ledger = $ledger
     $persist = New-VLiteS8LedgerWriter $ledgerFile
     Invoke-VLiteS8Provision $plan $ledger $Transport $persist
     $secrets = Invoke-VLiteS8ProvisionApps $plan $ledger $script:VLiteS8AppOrder $material $Transport $persist
-    return @{ plan = $plan; ledger = $ledger; baseline = $baseline; secrets = $secrets; capacity = $capacity }
+    $Result.secrets = $secrets
+    return $Result
 }
 
 function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledger, [string]$ResourceId,
@@ -2231,6 +2323,10 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     $reasons = @($validation.Reasons)
     if ($Mode -ceq 'Run') { $reasons += $script:VLiteS8LiveRefusal }
     if ($Mode -ceq 'Run' -and -not $AttestExclusiveResourceGroup) { $reasons += 'exclusive resource group write-use attestation required' }
+    # h-wiring D4: the live run has no rehearsal parameter, so it refuses at its start check without the approval.
+    if ($Mode -ceq 'Run' -and ($Inputs -isnot [Collections.IDictionary] -or @($Inputs.Keys) -cnotcontains 'producerPolicyApproval')) {
+        $reasons += $script:VLiteS8NoPolicyStart
+    }
     if ($Mode -cnotin @('ValidateInputs', 'Plan', 'Run')) { $reasons += 'unknown mode' }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
     if ($Mode -ceq 'Run') { $result.exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
@@ -2265,6 +2361,11 @@ function Format-VLiteS8Result($Result) {
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
     if ($Result.status -ceq 'S8_TOOL_BUILT') { 'tools=' + (ConvertTo-VLiteS8Canonical $Result.tools) }
 }
+
+# h-wiring: phase 2 calls the log channel (which loads the C4 collector) and the evidence store. Each of them loads
+# this file itself only when it is loaded alone.
+. (Join-Path $PSScriptRoot 's8-log-channel.ps1')
+. (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'

@@ -8,6 +8,9 @@ $script:Checks = 0
 $liveActorProbe = $script:VLiteS8ActorProbe
 $script:LiveActorProbeCalls = 0
 $script:VLiteS8ActorProbe = { $script:LiveActorProbeCalls++; throw 'offline: the live run-actor probe is never called' }
+# h-wiring: the live log and evidence senders are never built offline; every phase-2 case injects its own.
+$script:LivePhaseTwoSenders = 0
+$script:VLiteS8PhaseTwoSenders = { $script:LivePhaseTwoSenders++; throw 'offline: the live log and evidence senders are never built' }
 function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
@@ -185,6 +188,8 @@ try {
     $record = Write-Record 'record.txt' 'offline fixture only'
     $hash = $record.sha256
     $artifactHash = Get-VLiteS8GitHash $sha $artifactPath
+    # h-wiring D4: a landed commit that can never hold the producer policy document, the history's root.
+    $policyRootCommit = @((Invoke-VLiteS8Git @('rev-list', '--max-parents=0', 'HEAD')) -split "`n")[-1].Trim()
     $subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
     $rg = "/subscriptions/$subscription/resourceGroups/vlite-ha-test-20261126"
     $provider = "$rg/providers"
@@ -301,9 +306,11 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     $manifest = @{
-        schema = 's8-inputs'; version = 6; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 7; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
+        # h-wiring D5: a synthetic workspace customer ID; the repository never names the real one.
+        logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
         image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-Record 'receipt.json' (ConvertTo-VLiteS8Canonical $receipt)) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
         protocolVersion = 'p/1'
@@ -624,11 +631,31 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 6 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 6 required'),
-        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 6 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 7 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 7 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 7 required'),
         # Decision 36 item 6 (version 6): runActor is the run actor, exactly its object ID and type.
-        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 6 required'),
+        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 7 required'),
+        # h-wiring D5 (version 7): logWorkspaceCustomerId, and D4's optional producerPolicyApproval.
+        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 7 required\)\z'),
+        @('version 6 manifest without the workspace', { param($m) $m.version = 6; $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
+        @('version 8 manifest', { param($m) $m.version = 8 }, 'version 7 required'),
+        @('version 7 as a string', { param($m) $m.version = '7' }, 'version 7 required'),
+        @('missing workspace customer ID', { param($m) $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
+        @('uppercase workspace customer ID', { param($m) $m.logWorkspaceCustomerId = $m.logWorkspaceCustomerId.ToUpperInvariant() }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
+        @('workspace customer ID in braces', { param($m) $m.logWorkspaceCustomerId = '{' + $m.logWorkspaceCustomerId + '}' }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
+        @('workspace customer ID without dashes', { param($m) $m.logWorkspaceCustomerId = $m.logWorkspaceCustomerId.Replace('-', '') }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
+        @('workspace ARM ID as the customer ID', { param($m) $m.logWorkspaceCustomerId = $originals[6].id }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
+        @('workspace customer ID as a number', { param($m) $m.logWorkspaceCustomerId = 7 }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
+        @('policy approval as a string', { param($m) $m.producerPolicyApproval = 'approved' }, '\Amissing object: producerPolicyApproval\z'),
+        @('policy approval without its commit', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64) } }, '\Amissing required input: producerPolicyApproval\.commit\z'),
+        @('policy approval with an extra field', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha; approver = 'x' } }, '\Aunknown input field: producerPolicyApproval\.approver\z'),
+        @('policy approval with a short commit', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha.Substring(0, 12) } }, '\AproducerPolicyApproval\.commit must be a full lowercase Git SHA\z'),
+        @('policy approval at an uppercase commit', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha.ToUpperInvariant() } }, '\AproducerPolicyApproval\.commit must be a full lowercase Git SHA\z'),
+        @('policy approval at a commit that is not an ancestor', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = ('0' * 40) } }, '\AproducerPolicyApproval\.commit must be a landed HA commit, an ancestor of candidateSha\z'),
+        @('policy approval at another path', { param($m) $m.producerPolicyApproval = @{ path = $artifactPath; sha256 = $artifactHash; commit = $sha } }, '\AproducerPolicyApproval\.path must be docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy\.json\z'),
+        @('policy approval before the document lands', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $policyRootCommit } }, '\AproducerPolicyApproval\.path is not a document at producerPolicyApproval\.commit\z'),
+        @('policy approval with an uppercase hash', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('A' * 64); commit = $sha } }, '\AproducerPolicyApproval must name a commit \(40 lowercase hex\) and a sha256 \(64 lowercase hex\)\z'),
         @('missing run actor', { param($m) $m.Remove('runActor') }, 'missing required input: s8-inputs\.runActor'),
         @('run actor as a string', { param($m) $m.runActor = $runActor.objectId }, '\ArunActor must be an object with exactly objectId and principalType\z'),
         @('run actor with an extra field', { param($m) $m.runActor.tenantId = (New-VLiteS8Guid 'fixture-tenant') }, '\Aunknown input field: runActor\.tenantId\z'),
@@ -724,6 +751,28 @@ try {
         Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
         Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
     }
+    # h-wiring D4: an approval binds the producer policy document's exact bytes at its landed commit. The owner lands
+    # the document later, so the suite points the pinned path at a committed fixture for the positive cases.
+    Assert ($script:VLiteS8ProducerPolicyPath -ceq 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json') 'the producer policy path is not the ruling''s'
+    $policyPinned = $script:VLiteS8ProducerPolicyPath
+    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
+    try {
+        $policyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+        $copy = Copy-Doc $manifest
+        $copy.producerPolicyApproval = Copy-Doc $policyApproval
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert ($result.Valid) "A landed producer policy approval was refused: $($result.Reasons -join '; ')"
+        $policyBytes = Read-VLiteS8ProducerPolicy $policyApproval
+        Assert ($policyBytes -is [byte[]] -and (Get-VLiteS8Sha256 $policyBytes) -ceq $policyApproval.sha256 -and
+            [Linq.Enumerable]::SequenceEqual($policyBytes, (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($policyApproval.path)") -Bytes))) 'The approval is not the document''s bytes at its commit'
+        $copy.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes('another document'))
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "A changed policy pin was admitted: $($result.Reasons -join '; ')"
+        $copy.producerPolicyApproval = Copy-Doc $policyApproval
+        $copy.producerPolicyApproval.commit = $policyRootCommit
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.path is not a document at producerPolicyApproval.commit') "The pin was read at another commit: $($result.Reasons -join '; ')"
+    } finally { $script:VLiteS8ProducerPolicyPath = $policyPinned }
     # cloud_backup.rs prefix rules, for both projected targets.
     foreach ($prefix in @('tenants/a', '/tenants/a/', 'tenants//a/', 'tenants/./a/', 'tenants/../', './', 'Tenants/a/', 'tenants/a b/',
         (('t' * 200) + '/'), 7)) {
@@ -2962,6 +3011,8 @@ try {
         $lines = [Collections.Generic.List[string]]::new()
         foreach ($request in @($Requests)) {
             if ($request.retry) { continue }
+            # h-wiring: a data-plane request is not ARM's; New-HwWorld's fakes record those.
+            if ($request.Contains('url')) { continue }
             if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
             if ($request.purpose -ceq 'until-operation-terminal' -or $request.path -clike '*/providers/Microsoft.Test/operations/*') { continue }
             $line = "$($request.method) $($request.path)"
@@ -2972,6 +3023,38 @@ try {
             $lines.Add($line)
         }
         return ,$lines.ToArray()
+    }
+    # h-wiring: phase 2's log and evidence senders and its clock, offline. The suite replaced the live senders'
+    # factory, so a case that forgot these refuses instead of reaching Azure. The log fake answers the preflight's
+    # pinned query with the table's columns (or LogStatus), and records each URL with how many ARM requests preceded
+    # it; nothing reads or writes the evidence container yet. Sleep advances the clock and is recorded, never slept.
+    $hwColumns = @(@('TenantId', 'string'), @('TimeGenerated', 'datetime'), @('ContainerAppName', 'string'), @('ContainerGroupName', 'string'),
+        @('JobName', 'string'), @('ContainerName', 'string'), @('Log', 'string'), @('RevisionName', 'string'), @('Stream', 'string'),
+        @('Type', 'string'), @('_ResourceId', 'string'))
+    $hwSchema = $utf8.GetBytes('{"tables":[{"name":"PrimaryResult","columns":[' +
+        (@(foreach ($column in $hwColumns) { '{"name":"' + $column[0] + '","type":"' + $column[1] + '"}' }) -join ',') + '],"rows":[]}]}')
+    $hwAccessUrl = "https://api.loganalytics.io/v1/workspaces/$($manifest.logWorkspaceCustomerId)/query?query=ContainerAppConsoleLogs%20%7C%20take%200&timespan=PT1H"
+    $hwPreflightPaths = @("$environmentId`?api-version=2024-03-01", "$environmentId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
+        "$($originals[6].id)?api-version=2023-09-01")
+    $hwRefusal = '(?-i)\A' + [regex]::Escape("s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; phase 2 does not start (no grant is ever created for it)") + '\z'
+    function New-HwWorld($Arm) {
+        $state = @{ Arm = $Arm; LogUrls = [Collections.Generic.List[string]]::new(); LogAt = [Collections.Generic.List[int]]::new(); LogStatus = 200
+            Evidence = [Collections.Generic.List[string]]::new(); Sleeps = [Collections.Generic.List[object]]::new(); Now = [DateTime]::UtcNow }
+        $schema = $hwSchema
+        $log = {
+            param([string]$Url)
+            $state.LogUrls.Add($Url)
+            $state.LogAt.Add($state.Arm.Requests.Count)
+            return @{ StatusCode = $state.LogStatus; Body = [byte[]]$schema.Clone() }
+        }.GetNewClosure()
+        $evidence = {
+            param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+            $state.Evidence.Add("$Method $Url")
+            throw 'fixture: no evidence request in this slice'
+        }.GetNewClosure()
+        $clock = { $state.Now }.GetNewClosure()
+        $sleep = { param($Seconds) $state.Sleeps.Add($Seconds); $state.Now = $state.Now.AddSeconds($Seconds) }.GetNewClosure()
+        return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep } }
     }
     $e3Arm = New-VLiteS8FakeArm
     $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
@@ -3037,8 +3120,10 @@ try {
     $script:D3Calls.Clear()
     $e3KeygenAt = @{}
     $e3Keygen = { param([string]$Tool, [string[]]$Arguments) $e3KeygenAt.requests = $e3Arm.Requests.Count; & $d3Runner $Tool $Arguments }
+    $e3World = New-HwWorld $e3Arm
+    $e3Seams = $e3World.Seams
     $e3Two = Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe @e3Seams -AllowNoProducerPolicy
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3Apps = @($appId.w0, $appId.gw, $jobId)
@@ -3046,6 +3131,26 @@ try {
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
         (@($e3Two.ledger | Select-Object -Last 3 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, gw, drv)'
     Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+    # h-wiring step 2: the LA preflight ran after the start check and the run-actor check, right before the quota
+    # read and before any write: three exact GETs, then one pinned query of the input workspace.
+    $hwRun = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
+    $hwUsages = [array]::IndexOf([string[]]@($hwRun | ForEach-Object { $_.path }), "$environmentId/usages?api-version=2024-03-01")
+    Assert ($hwUsages -ge 3 -and (@($hwRun[($hwUsages - 3)..($hwUsages - 1)] | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq
+        (@($hwPreflightPaths | ForEach-Object { "GET $_" }) -join "`n") -and @($hwRun | Where-Object { $_.path -clike '*diagnosticSettings*' }).Count -eq 1 -and
+        @($hwRun[0..($hwUsages - 1)] | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The preflight is not three exact GETs right before the quota read, with nothing written before it'
+    Assert ($e3World.State.LogUrls.Count -eq 1 -and $e3World.State.LogUrls[0] -ceq $hwAccessUrl -and $e3World.State.LogAt[0] -eq $e3OneRequests.Count + $hwUsages) 'The preflight did not query the input workspace once, between its reads and the quota read'
+    # D1: the phase-2 result records the buffered preflight by its requests, statuses, hashes and deciding fields only;
+    # its bytes have no retention revision until the evidence container holds them.
+    $hwRecord = $e3Two.preflight
+    Assert ((Get-VLiteS8SortedKeys $hwRecord) -ceq 'queryAccess,reads' -and @($hwRecord.reads).Count -eq 3 -and
+        (@($hwRecord.reads | ForEach-Object { "$($_.method) $($_.request) $($_.status)" }) -join "`n") -ceq (@($hwPreflightPaths | ForEach-Object { "GET $_ 200" }) -join "`n") -and
+        @($hwRecord.reads | Where-Object { (Get-VLiteS8SortedKeys $_) -cne 'decidingFields,method,request,responseSha256,status' -or $_.responseSha256 -cnotmatch '\A[0-9a-f]{64}\z' }).Count -eq 0) "The preflight's record is not its three reads: $(ConvertTo-VLiteS8Canonical $hwRecord)"
+    Assert ((ConvertTo-VLiteS8Canonical $hwRecord.reads[0].decidingFields) -ceq '{"destination":"azure-monitor","logAnalyticsConfiguration":null}' -and
+        (ConvertTo-VLiteS8Canonical $hwRecord.reads[1].decidingFields) -ceq ('{"category":"ContainerAppConsoleLogs","enabled":true,"name":"vlite-ha-qual-env-20261128","settingCount":1,"workspaceId":"' + $originals[6].id + '"}') -and
+        (ConvertTo-VLiteS8Canonical $hwRecord.reads[2].decidingFields) -ceq ('{"customerId":"' + $manifest.logWorkspaceCustomerId + '","id":"' + ($originals[6].id -replace '/resourceGroups/', '/resourcegroups/') + '"}')) "The preflight decided on other fields: $(ConvertTo-VLiteS8Canonical $hwRecord)"
+    Assert ((ConvertTo-VLiteS8Canonical $hwRecord.queryAccess) -ceq ('{"attempts":1,"querySha256":"' + (Get-VLiteS8Sha256 $utf8.GetBytes('ContainerAppConsoleLogs | take 0')) +
+        '","responseSha256":"' + (Get-VLiteS8Sha256 $hwSchema) + '","status":200}')) "The query's record is not its text's and its response's SHA-256s: $(ConvertTo-VLiteS8Canonical $hwRecord.queryAccess)"
+    Assert ($e3World.State.Evidence.Count -eq 0 -and $script:LivePhaseTwoSenders -eq 0) 'Phase 2 reached the evidence container, or built a live sender, in this slice'
     $e3Cleanup = Copy-Doc $cleanup
     $e3Cleanup.planSha256 = $e3Two.plan.planSha256
     Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
@@ -3053,6 +3158,14 @@ try {
     Assert ($e3Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e3Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 did not clean up to 7/0/1/0: $($e3Post.reasons -join '; ')"
     $e3TwoRequests = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
     Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3TwoCommands) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
+    # h-wiring: the planned preflight sits between the start check and the quota read: its three GETs, the query API's
+    # token on the S8 subscription, then its one query, which is the URL the run sent.
+    $hwPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'preflight' })
+    Assert ((@($hwPlanned | ForEach-Object { "$($_.method) $($_.path)$($_.url)$($_.file) $(@($_.arguments) -join ' ')".Trim() }) -join "`n") -ceq (@(
+        @($hwPreflightPaths | ForEach-Object { "GET $_" }) + @("RUN az account get-access-token --subscription $subscription --resource https://api.loganalytics.io --query accessToken --output tsv --only-show-errors",
+            "GET $hwAccessUrl")) -join "`n") -and $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[0]) - 1].step -ceq 'start' -and
+        $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[-1]) + 1].step -ceq 'capacity') 'The planned preflight is not its GETs, the query API''s token and its one query, between the start check and the quota read'
+    Assert ((@($e3TwoCommands | Where-Object { $_.Contains('url') } | ForEach-Object { $_.url }) -join "`n") -ceq ($e3World.State.LogUrls -join "`n")) 'Phase 2 queried other than its command list''s URLs'
     # Cleanup deletes dependents before parents and, within a rank, in ledger order, on both editions.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
     $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
@@ -3138,6 +3251,15 @@ try {
         @($e3Two.plan, 'a GET with a body', (New-VLiteS8ArmCommand 'run' 'x' 'GET' $e3IdPath 'absence' $e3Body), 'reads beyond'),
         @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
         @($e3Two.plan, 'a PATCH', (New-VLiteS8ArmCommand 'run' 'x' 'PATCH' $e3IdPath 'update' $e3Body), 'unknown method'),
+        @($e3Two.plan, 'a query of another workspace', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwAccessUrl.Replace($manifest.logWorkspaceCustomerId, (New-VLiteS8Guid 'fixture-other-workspace')) 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'another query of the workspace', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwAccessUrl.Replace('take%200', 'take%2010') 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'the query sent as a POST', (New-VLiteS8UrlCommand 'run' 'x' 'POST' $hwAccessUrl 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'a query that is also an ARM path', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwAccessUrl 'log-query'; $c.path = $hwPreflightPaths[0]; $c }), 'queries beyond the run''s Log Analytics workspace'),
+        @($phase1Plan, 'the query in phase 1', (New-VLiteS8UrlCommand 'image' 'x' 'GET' $hwAccessUrl 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'another environment''s diagnostic settings', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[2].id)/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview" 'preflight'), 'reads beyond'),
+        @($phase1Plan, 'the diagnostic settings in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'GET' $hwPreflightPaths[1] 'preflight'), 'reads beyond'),
+        @($e3Two.plan, 'a query token on the CLI default subscription', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('account', 'get-access-token', '--resource', 'https://api.loganalytics.io', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'log-token'), 'runs az beyond'),
+        @($phase1Plan, 'a query token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8LogTokenArguments) 'log-token'), 'runs az beyond'),
         @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '.') 'acr-build'), 'runs az beyond'),
         @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
         @($phase1Plan, 'az in another group', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'rg-unrelated', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
@@ -3173,20 +3295,28 @@ try {
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
     # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
     # failed keygen; without the run ACR it stops at the start check, having only read. None of
-    # them asks who the run actor is: that comes after the start check (decision 36 item 6).
+    # them asks who the run actor is: that comes after the start check (decision 36 item 6), and
+    # none queries the workspace: the LA preflight comes after that. Without the producer policy
+    # approval the live run refuses first (h-wiring D4); the other cases are rehearsals.
     foreach ($case in @(
         @('stale inputs', @{ Inputs = (& { $m = Copy-Doc $e3Manifest; $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $m }) }, @{}, 'createdAt stale/future', 0),
         @('an existing ledger', @{ LedgerPath = $e3LedgerTwo }, @{}, 'the ledger file already exists; phase 2 never replaces one', 0),
         @('no baseline', @{ BaselinePath = (Join-Path $scratch 'e3-missing-baseline.json') }, @{}, 'missing baseline file', 0),
         @('a failed keygen', @{}, @{ exit = 2 }, 'gateway-keygen failed \(exit 2\)', 1),
-        @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1)
+        @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1),
+        @('no producer policy approval', @{ AllowNoProducerPolicy = $false }, @{}, ('(?-i)\A' + [regex]::Escape($script:VLiteS8NoPolicyStart) + '\z'), 0),
+        @('a policy approval before the document lands', @{ AllowNoProducerPolicy = $false
+            Inputs = (& { $m = Copy-Doc $e3Manifest; $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha }; $m }) }, @{},
+            '(?-i)\AproducerPolicyApproval\.path is not a document at producerPolicyApproval\.commit\z', 0)
     )) {
         $arm = New-VLiteS8FakeArm
         $ledgerPath = Join-Path $scratch ('e3-refused-' + [guid]::NewGuid().ToString('N') + '.jsonl')
         $probed = [Collections.Generic.List[string]]::new()
+        $world = New-HwWorld $arm
         $parameters = @{ Inputs = $e3Manifest; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
             PrivateRoot = $d3Private; KeygenRunner = $d3Runner; ActorProbe = { $probed.Add('probe'); $runActor.objectId }.GetNewClosure()
-            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10) }
+            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
+            Senders = $world.Seams.Senders; Clock = $world.Seams.Clock; Sleep = $world.Seams.Sleep; AllowNoProducerPolicy = $true }
         foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
         $script:D3Change = $case[2]
         $script:D3Calls.Clear()
@@ -3194,7 +3324,7 @@ try {
         Assert ($script:D3Calls.Count -eq $case[4] -and @($arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
             ($case[0] -ceq 'no run ACR' -or $arm.Requests.Count -eq 0) -and -not (Test-Path -LiteralPath $ledgerPath)) "Phase 2 ($($case[0])) called Azure, wrote or ledgered before refusing"
         Assert (@(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($($case[0])) left keygen files"
-        Assert ($probed.Count -eq 0) "Phase 2 ($($case[0])) asked for the run actor before its start check passed"
+        Assert ($probed.Count -eq 0 -and $world.State.LogUrls.Count -eq 0) "Phase 2 ($($case[0])) asked for the run actor, or queried the workspace, before its start check passed"
     }
     $script:D3Change = @{}
     # Slice E4: Plan prints the scenario table after the command list, for phase 2 only, with this
@@ -4132,10 +4262,13 @@ try {
         tags = $f2gTags; properties = @{ loginServer = $login } }
     $f2gPhaseLedger = Join-Path $scratch 'f2g-phase2-short.jsonl'
     $script:D3Change = @{}
+    $f2gWorld = New-HwWorld $f2gPhase.Arm
+    $f2gSeams = $f2gWorld.Seams
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $f2gPhase.Transport -LedgerPath $f2gPhaseLedger `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe } 'the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @f2gSeams -AllowNoProducerPolicy } 'the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
     Assert (@($f2gPhase.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and -not (Test-Path -LiteralPath $f2gPhaseLedger) -and
         $f2gPhase.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) 'Phase 2 wrote, ledgered or read past a short core quota'
+    Assert ($f2gWorld.State.LogUrls.Count -eq 1 -and $f2gWorld.State.LogAt[0] -eq $f2gPhase.Arm.Requests.Count - 1) 'Phase 2 read the quota before its LA preflight passed'
 
     # Decision 36 item 6: right after its start check, before the capacity read and any write, phase 2
     # requires the authenticated principal to be the plan's runActor, by its exact (lowercase) object
@@ -4156,8 +4289,10 @@ try {
         $h1Counted = { $h1Probed.Add('probe'); & $h1Probe }.GetNewClosure()
         $script:D3Change = @{}
         $script:D3Calls.Clear()
+        $h1World = New-HwWorld $h1Actor.Arm
+        $h1Seams = $h1World.Seams
         Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $h1Actor.Transport -LedgerPath $h1Ledger `
-            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $h1Counted } '(?-i)\Athe authenticated run actor is not the plan''s runActor\z'
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $h1Counted @h1Seams -AllowNoProducerPolicy } '(?-i)\Athe authenticated run actor is not the plan''s runActor\z'
         $h1Requests = @($h1Actor.Arm.Requests)
         $h1Dispatched = @(if (Test-Path -LiteralPath $h1Ledger) {
             [IO.File]::ReadAllLines($h1Ledger) | Where-Object { (ConvertFrom-VLiteS8Json $_).result -ceq 'Dispatched' }
@@ -4166,15 +4301,96 @@ try {
         Assert ($h1Dispatched.Count -eq 0 -and @($h1Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 0) "The run-actor check ($($case[0])) dispatched or sent a PUT before refusing"
         Assert ($h1Requests.Count -gt 0 -and @($h1Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
             @($h1Requests | Where-Object { $_.path -clike '*/usages?*' }).Count -eq 0) "The run-actor check ($($case[0])) wrote, or read the quota, before refusing"
+        Assert (@($h1Requests | Where-Object { $_.path -clike '*/diagnosticSettings?*' }).Count -eq 0 -and $h1World.State.LogUrls.Count -eq 0) "The run-actor check ($($case[0])) ran the LA preflight before refusing"
         Assert (-not (Test-Path -LiteralPath $h1Ledger) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "The run-actor check ($($case[0])) left a ledger or keygen files"
     }
     # The same run with the plan's runActor passes the check and reaches the quota read.
     $h1Actor = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
     Add-VLiteS8FakeArmItem $h1Actor.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
         tags = $f2gTags; properties = @{ loginServer = $login } }
+    $h1Seams = (New-HwWorld $h1Actor.Arm).Seams
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $h1Actor.Transport -LedgerPath (Join-Path $scratch 'h1-actor-pass.jsonl') `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe } 'the run needs 2\.5 .*; phase 2 does not start'
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @h1Seams -AllowNoProducerPolicy } 'the run needs 2\.5 .*; phase 2 does not start'
     Assert ($h1Actor.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @($h1Actor.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The plan''s runActor did not pass on to the quota read'
+    # h-wiring step 2 (D5): the LA preflight refuses with the log channel's one pinned message, after the run-actor
+    # check and before the quota read: nothing is written, ledgered or dispatched, and keygen's files are gone. The
+    # environment must log to azure-monitor through one diagnostic setting to the original workspace, whose customer
+    # ID must be the input's, and the run actor must be able to query it. Each ARM read is one ReadRaw through the
+    # transport's sender: a body past its deadline (ruling 5) fails that single read, which is never repeated. The
+    # start check's inventory reads the workspace by the same path first, so the stall skips that read.
+    $hwLate = $script:VLiteS8BodyDeadlineError
+    $hwWorkspaceRead = "$($originals[6].id)?api-version=2023-09-01"
+    foreach ($case in @(
+        @('the workspace refuses the query', { param($Arm, $World) $World.State.LogStatus = 403 }, 1),
+        @('the diagnostic setting names another workspace', { param($Arm, $World)
+            $Arm.Diagnostics[0].properties.workspaceId = "$provider/Microsoft.OperationalInsights/workspaces/workspace-other" }, 0),
+        @('the diagnostic settings are unreadable', { param($Arm, $World)
+            $Arm.Faults.Add(@{ method = 'GET'; path = '*/diagnosticSettings?*'; status = 403; body = '{"error":{"code":"AuthorizationFailed"}}'; times = 1 }) }, 0),
+        @('the workspace is another customer''s', { param($Arm, $World)
+            $Arm.Items[$originals[6].id].doc.properties.customerId = New-VLiteS8Guid 'fixture-other-customer' }, 0),
+        @('the environment logs to its own workspace', { param($Arm, $World)
+            $Arm.Hooks.Add(@{ method = 'GET'; path = "$environmentId`?api-version=2024-03-01"; skip = 1; times = 1; action = {
+                param($A) $A.Items[$environmentId].doc.properties.appLogsConfiguration = @{ destination = 'log-analytics'
+                    logAnalyticsConfiguration = @{ customerId = $manifest.logWorkspaceCustomerId } } }.GetNewClosure() }) }, 0),
+        @('the workspace read''s body passes its deadline', { param($Arm, $World)
+            $Arm.Hooks.Add(@{ method = 'GET'; path = $hwWorkspaceRead; skip = 1; times = 1; after = $true; action = { param($A) throw $hwLate }.GetNewClosure() }) }, 0,
+            { param($Requests) @($Requests | Where-Object { $_.path -ceq $hwWorkspaceRead }).Count -eq 2 -and $Requests[-1].path -ceq $hwWorkspaceRead })
+    )) {
+        $hwArm = New-F2gCapacity
+        Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $f2gTags; properties = @{ loginServer = $login } }
+        $hwWorld = New-HwWorld $hwArm.Arm
+        $null = & $case[1] $hwArm.Arm $hwWorld
+        $hwLedger = Join-Path $scratch ('hw-preflight-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $hwProbed = [Collections.Generic.List[string]]::new()
+        $hwProbe = { $hwProbed.Add('probe'); $runActor.objectId }.GetNewClosure()
+        $hwSeams = $hwWorld.Seams
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath $hwLedger `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $hwProbe @hwSeams -AllowNoProducerPolicy } $hwRefusal
+        $hwRequests = @($hwArm.Arm.Requests)
+        Assert ($hwProbed.Count -eq 1 -and $script:D3Calls.Count -eq 1 -and $hwWorld.State.LogUrls.Count -eq $case[2]) "The preflight ($($case[0])) did not run once, after keygen and the run-actor check"
+        Assert ($hwRequests.Count -gt 0 -and @($hwRequests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+            @($hwRequests | Where-Object { $_.path -clike '*/usages?*' }).Count -eq 0) "The preflight ($($case[0])) wrote, or read the quota, before refusing"
+        Assert (-not (Test-Path -LiteralPath $hwLedger) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "The preflight ($($case[0])) left a ledger or keygen files"
+        if ($case.Count -gt 3) { Assert (& $case[3] $hwRequests) "The preflight ($($case[0])) repeated its failed read, or read on after it" }
+    }
+    # h-wiring D4: with the producer policy approval the live run, without the rehearsal switch, passes its start check
+    # (here on to a short quota); if the document's bytes at that commit do not hash to the pin, it refuses before
+    # keygen and any Azure call. Run mode names a missing approval. The suite points the pinned path at a committed
+    # fixture, since the owner lands the document later.
+    $hwPinned = $script:VLiteS8ProducerPolicyPath
+    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
+    try {
+        $hwApproved = Copy-Doc $e3Manifest
+        $hwApproved.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+        $hwArm = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
+        Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $f2gTags; properties = @{ loginServer = $login } }
+        $hwWorld = New-HwWorld $hwArm.Arm
+        $hwSeams = $hwWorld.Seams
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-approved.jsonl') `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } 'the run needs 2\.5 .*; phase 2 does not start'
+        Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
+        $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
+        Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
+        $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
+        $hwArm = New-F2gCapacity
+        $hwWorld = New-HwWorld $hwArm.Arm
+        $hwSeams = $hwWorld.Seams
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-repinned.jsonl') `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } '(?-i)\AproducerPolicyApproval\.sha256 is not the SHA-256 of the document at producerPolicyApproval\.commit\z'
+        Assert ($hwArm.Arm.Requests.Count -eq 0 -and $script:D3Calls.Count -eq 0 -and $hwWorld.State.LogUrls.Count -eq 0 -and
+            -not (Test-Path -LiteralPath (Join-Path $scratch 'hw-repinned.jsonl'))) 'A changed policy pin reached keygen, ARM or the workspace'
+        $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
+        Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and
+            $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
+    } finally { $script:VLiteS8ProducerPolicyPath = $hwPinned }
+    $hwRun = Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local
+    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and $hwRun.reasons -ccontains $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
+    Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'
+    Assert ($script:LivePhaseTwoSenders -eq 0) 'A phase-2 case built the live log or evidence sender'
     # The live probe reads the run actor from the S8 subscription's ARM token: the sender's own az
     # token command, then ONLY its payload's oid claim, decoded locally (base64url, strict UTF-8 JSON);
     # the token is never printed, kept or put in a message. A synthetic unsigned JWT stands in: its
