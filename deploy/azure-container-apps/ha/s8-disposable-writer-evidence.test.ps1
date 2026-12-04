@@ -301,21 +301,8 @@ try {
     $wrapped = @(ConvertTo-Json -InputObject @{ TimeStamp = '2026-12-02T10:00:01Z'; Log = $receiptLine } -Compress)
     $unwrapped = @(ConvertFrom-VLiteS8WitnessLog $wrapped 'replica-a' $identity)
     Assert ($unwrapped.Count -eq 1 -and $unwrapped[0].writerIdPrefix -ceq '1a2b3c4d') 'JSON-format console line not unwrapped'
-    $table = @{ tables = @(@{ name = 'PrimaryResult'
-        columns = @(@{ name = 'TimeGenerated'; type = 'datetime' }, @{ name = 'RevisionName_s'; type = 'string' },
-            @{ name = 'ContainerGroupName_s'; type = 'string' }, @{ name = 'Log_s'; type = 'string' })
-        rows = @(@('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w0--abc', 'vha-s8-123456abcdef-w0--abc-5d9f', $receiptLine),
-            @('2026-12-02T10:00:01Z', 'vha-s8-123456abcdef-w0--abc', 'vha-s8-123456abcdef-w0--abc-5d9f', 'listening')) }) }
-    $fromTable = @(ConvertFrom-VLiteS8WitnessRows (Copy-Doc $table) $identity)
-    Assert ($fromTable.Count -eq 1 -and $fromTable[0].replicaId -ceq 'vha-s8-123456abcdef-w0--abc-5d9f' -and
-        $fromTable[0].acaRevision -ceq 'vha-s8-123456abcdef-w0--abc') 'Log Analytics table rows lost the replica binding'
-    $objects = @(@{ TimeGenerated = '2026-12-02T10:00:01Z'; RevisionName_s = 'r'; ContainerGroupName_s = 'replica-b'; Log_s = $quarantineLine })
-    Assert (@(ConvertFrom-VLiteS8WitnessRows $objects $identity)[0].replicaId -ceq 'replica-b') 'Log Analytics object rows lost the replica binding'
-    Refuses { ConvertFrom-VLiteS8WitnessRows @{ tables = @(@{ columns = @(@{ name = 'Log_s' }); rows = @(, @($receiptLine)) }) } $identity } 'ContainerGroupName_s'
-    Refuses { ConvertFrom-VLiteS8WitnessRows @(@{ ContainerGroupName_s = 'replica-b'; Log_s = $receiptLine }) $identity } 'RevisionName_s'
-    Refuses { ConvertFrom-VLiteS8WitnessRows @(@{ ContainerGroupName_s = ' '; RevisionName_s = 'r'; Log_s = $receiptLine }) $identity } 'ContainerGroupName_s'
-    Refuses { ConvertFrom-VLiteS8WitnessRows @(@{ ContainerGroupName_s = 5; RevisionName_s = 'r'; Log_s = $receiptLine }) $identity } 'ContainerGroupName_s'
-    Refuses { ConvertFrom-VLiteS8WitnessRows @(@{ ContainerGroupName_s = 'replica-b'; RevisionName_s = 'r' }) $identity } 'Log_s'
+    # Log Analytics rows: ConvertFrom-VLiteS8WitnessConsoleRows (s8-log-channel.ps1, coordinator ruling 1 of
+    # 2026-12-04) reads the resource-specific ContainerAppConsoleLogs table, and its suite covers it.
     foreach ($case in @(
         @({ param($e) $e.writer_id = ('1a2b3c4d' * 4) }, 'never writer_id'),
         @({ param($e) $e.account_key = 'x' }, 'key or secret field: account_key'),

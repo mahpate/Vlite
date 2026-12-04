@@ -1097,7 +1097,7 @@
 - **Decision.** Four triggers in the runtime (`backup_policy.rs`) make a disposable writer's archived position unknown. Each mark goes through `WriterFence::mark_archive_unknown` or `archive_head_moved`, which are no-ops for every other writer, and logs `writer_archive_position_unknown` with its reason when the position was known.
   - **U1, `head_unresolved`.** `AuthorityError::Unresolved` from `publish_ha` or `append_checkpoint_ha` (`Handle::head_outcome`): the CAS may have landed, and its readback could not show whether it did.
   - **U2, `receipt_unapplied`.** Once `publish_ha` or `append_checkpoint_ha` returned its confirmed CAS, any failure before the receipt is applied: for a snapshot, the selected-head check (`resolve_ha_baseline` and the set filter) or `confirm_snapshot`; for a checkpoint, `confirm_checkpoint`. The authority then names a head the fence has not confirmed.
-  - **U3, `archive_head_unusable`.** Before a checkpoint, the head names no intact archive: `cloud_set_corrupt` from `resolve_ha_baseline` or `open_archive_ha`, or no head at all (`pitr_baseline_missing`; while the writer still owns the record, only an out-of-band rollback can do that). The next archive cycle then takes a snapshot.
+  - **U3, `archive_head_unusable`.** Before a checkpoint, the head names no intact archive: `cloud_set_corrupt` from `resolve_ha_baseline` or `open_archive_ha`, or no head at all (`pitr_baseline_missing`; while the writer still owns the record, only an out-of-band rollback can do that). The next archive cycle then takes a snapshot. Since CR-S5-8 (batch 32), `cloud_set_corrupt` also covers a head whose Published record is over the metadata bound; see "CR-S5-8" at the end of this section.
   - **U4, `head_moved`.** A lost CAS (`HeadMoved`) whose observed head's sequence is not the archived position (`Admission::head_moved`). That includes the CAS's own head read back under another revision (row 11): a head that resembles the CAS is not its confirmation. The comparison is by sequence, because another set at the archived sequence archives exactly the same frames, so the budget (C - H, B_C - B_H) is unchanged.
   - **Kept.**
     - Definite failures before the CAS: an upload refusal (`cloud_store_failed`), a set record whose commit could not be confirmed, a manifest that cannot be read, a policy change, busy.
@@ -1169,6 +1169,26 @@
     - The first full lib, at `378e8bb0`, failed one test: (d)'s `disposable_first_head_receipt_after_a_transfer_never_opens_the_latch`, with `ha_fault_barrier_not_arrived` after the 10 s `BARRIER_WAIT`. That run took 293 s while two other builds shared the machine. The test passed in every other run (the green, the selectors and all 15 mutant runs), and nothing from its attempt was logged before the timeout. `BARRIER_WAIT` is now 60 s. Only a failing run waits that long: `never_pauses` uses it as a deadline, and every other use expects an arrival.
   - At `378e8bb0`, apart from that timeout: full lib 3231 passed, 1 failed, 10 ignored; legacy selectors 302/0/5; parity 7/0; the Python checks unchanged; `cargo fmt --check` passes; both `cargo check` builds finish with no warning.
 - **Not in this slice.** Design rows 13 (a successor's baseline never continues the old index) and 14 (a disposable writer publishes only HA objects) go with (f), the legacy compatibility test.
+- **CR-S5-8, checked by S3 (2026-12-04).** Batch 32's `7528c6a4` makes `Sets::resolve_ha_baseline` answer `cloud_set_corrupt` instead of `cloud_store_failed` (both 502) when the head's Published record is over the metadata bound (`StoreError::TooLarge`; `META_MAX` is 1 MiB). Other store errors keep their codes.
+  - **Effect here.** There is no production change. `archive_once`'s U3 match (`backup_policy.rs:2081`) already lists `cloud_set_corrupt`. So such a head now makes the position unknown (`archive_head_unusable`), and the next cycle takes a new snapshot (`needs_snapshot`, `backup_policy.rs:1960-1965`).
+    - Before, it answered `cloud_store_failed`, a kept failure. The position stayed known and every checkpoint failed, while the budget drained toward `writer_unarchived_budget_exceeded`, until a snapshot replaced the head.
+    - The other caller, a snapshot's confirmation (`backup_policy.rs:2510`), marks `receipt_unapplied` on any error, so only its reported code changes.
+  - **Why it is right.**
+    - A record over the bound never decodes, so no successor or restore could resolve this head either. The archived position is gone, as for a corrupt manifest.
+    - The recovery cannot loop. `publish_ha` reads its own Published record back under the same bound before its head CAS (`cloud_backup.rs:1484-1488`), so a head this writer sets never names an oversized record. A new set's record starts with no pins and no drill result.
+    - A disposable writer runs no retention collection (`backup_policy.rs:2366`), so nothing in the cycle reads the old set again.
+  - **Test.** `disposable_unusable_archived_head_makes_the_position_unknown` gains a case, with attempt nonce 0x50, which nothing else in the crate uses.
+    - The head's `record.json` is overwritten with `META_MAX + 1` bytes, and the checkpoint answers `cloud_set_corrupt`. The position is unknown.
+    - The next `archive_now` publishes a new set, with no index, while the old record still holds its `META_MAX + 1` bytes.
+    - The position is known again, and the attempt's only unknown reason is `archive_head_unusable`.
+  - **Red.** M1 is `7528c6a4`'s mapping reverted to `.map_err(ApiError::from)`, in an external worktree; the test was run by its full name.
+    - Result: `panicked at src\server\backup_policy_s3_tests.rs:2178:5`, left `"cloud_store_failed"`, right `"cloud_set_corrupt"`; `0 passed; 1 failed; 3924 filtered out`.
+    - That build shared the checkout's target directory. Cargo then took the checkout's older sources as fresh, and ran the mutant's binary as the checkout's first full lib: 3910 passed, 2 failed, 13 ignored. The two failures are this test and CR-S5-8's own `ha_baseline_resolution_rejects_oversized_published_record`, both answering `cloud_store_failed`. It counts as M1's full-lib run, not as green.
+  - **Green**, on HA `a3e5861c` plus this case, rebuilt after touching the changed files (the log shows `Compiling vlite` from the checkout):
+    - the test by its full name: 1 passed, 0 failed;
+    - full lib with `--features server`: 3912 passed, 0 failed, 13 ignored, including this test and both CR-S5-8 tests;
+    - `cargo fmt --check` passes;
+    - Linux `cargo +1.100.0 fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` (rustc 1.100.0, clippy 0.1.100), on a mirror of this tree: fmt prints nothing, and clippy compiles vlite and reports no warning or error.
 
 ## (f) Legacy byte compatibility, a successor's own set and HA-only objects (design 4.1 rows 13-14, 4.2 row 312; coordinator condition 2)
 

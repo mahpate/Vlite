@@ -18,16 +18,23 @@ and no role gets a bearer or admin token (README "Private material").
 - The configuration documents come from hashed input records: documents.*, plus
   configurations.budget as the archive policy. The two targets name the run account and
   containers, and the harness adds each app's own identity client_id at injection.
+- Decision 35(h) ruling 3 (coordinator, 2026-12-04): drv also projects archive-policy-g1, because
+  its seed step's `authority seed-publish` requires --archive-policy-file. It is w0's exact bytes,
+  and the policy is schema-checked (Assert-VLiteS8ArchivePolicy): backup_policy.rs Policy's
+  fields only, so no credential field, on documents.archive-target's own target, enabled and
+  archiving, as seed-publish admits it.
 #>
 
 $script:VLiteS8SecretGeneration = 1
 # Decision 25 ruling 1: exactly templates.ps1's generation-1 set per role (sorted ordinally).
 # F2e ruling 1: the absent reader's set, and its reader.json projection, are dropped (decision 32).
 # Decision 35(h): so is the deferred second writer's; CR-HA-R3 adds w1 back.
+# Decision 35(h) ruling 3: drv's set is ruling 1's two targets plus archive-policy-g1, which its seed
+# step's seed-publish requires (--archive-policy-file); its value is w0's, the one configurations.budget.
 $script:VLiteS8SecretNames = @{
     w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
     gw = @('control-target-g1', 'gateway-config-g1', 'gw-seed-g1', 'verify-g1')
-    drv = @('archive-target-g1', 'control-target-g1')
+    drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1')
 }
 # templates.ps1 projection file names, all under /run/vlite.
 $script:VLiteS8SecretFiles = @{ 'archive-policy-g1' = 'archive-policy.json'; 'archive-target-g1' = 'archive-target.json'
@@ -36,6 +43,17 @@ $script:VLiteS8SecretFiles = @{ 'archive-policy-g1' = 'archive-policy.json'; 'ar
 $script:VLiteS8SecretMount = '/run/vlite'
 $script:VLiteS8DocumentNames = @('archive-target', 'backend-trust', 'control-target', 'gateway-config')
 $script:VLiteS8SecretHarness = 'vlite-s8-secrets/1'
+# control_state::valid_object_name without a slash (1-128 of [a-z0-9._-], not . or .., and none of the
+# coordination protocols' own objects): the control object, which the binding step passes as --object.
+$script:VLiteS8ObjectGrammar = '\A(?!(?:\.|\.\.|owner\.json|catalog\.json|authority\.json|auto-failover\.json|lifecycle-guard\.json)\z)[a-z0-9._-]{1,128}\z'
+# backup_policy.rs Policy, ArchivePolicy and DisposableWriterPolicy, each with deny_unknown_fields
+# (sorted ordinally; the qualify suite drift-guards them).
+$script:VLiteS8PolicyFields = @{
+    Policy = @('archive', 'disposable_writer', 'drill_every', 'enabled', 'interval_secs', 'keep_days', 'keep_sets', 'orphan_grace_hours',
+        'retention_enabled', 'target')
+    ArchivePolicy = @('enabled', 'interval_secs')
+    DisposableWriterPolicy = @('max_unarchived_bytes', 'max_unarchived_commits')
+}
 
 function Get-VLiteS8SortedKeys($Value) {
     # PSBase: a parsed object with a "keys" member would otherwise shadow the Keys property.
@@ -58,7 +76,7 @@ function Test-VLiteS8BlobPrefix($Prefix) {
 function Assert-VLiteS8ControlState($State, [string]$Label) {
     if ($State -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $State) -cne 'object,target_file' -or
         $State.target_file -cne "$script:VLiteS8SecretMount/control-target.json" -or
-        $State.object -isnot [string] -or $State.object -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
+        $State.object -isnot [string] -or $State.object -cnotmatch $script:VLiteS8ObjectGrammar) {
         throw "$Label control_state must be the projected control target and one object name"
     }
 }
@@ -112,6 +130,42 @@ function Assert-VLiteS8Documents($Documents, [string]$RunId) {
     }
     Assert-VLiteS8Target $Documents['control-target'].json 'documents.control-target' "vhas8$RunId" 's8-control' ''
     Assert-VLiteS8Target $Documents['archive-target'].json 'documents.archive-target' "vhas8$RunId" 's8-data' 's8-authority'
+    Assert-VLiteS8ArchivePolicy $Documents['archive-policy'].json $Documents['archive-target'].json
+}
+
+function Assert-VLiteS8ArchivePolicy($Policy, $ArchiveTarget) {
+    # Decision 35(h) ruling 3: w0 and drv project this policy, so it is schema-checked. It holds only
+    # backup_policy.rs Policy's fields, each struct denying unknown fields, so it carries no credential
+    # field: its target is cloud_backup.rs Target, which holds no secret, and must be exactly
+    # documents.archive-target's (check_writer_target compares account, container,
+    # coordination_container, prefix and endpoint). seed-publish and the writer also need it enabled
+    # with its archive enabled (read_writer_policy).
+    $label = 'configurations.budget'
+    if ($Policy -isnot [Collections.IDictionary]) { throw "$label must be a JSON object" }
+    foreach ($key in @($Policy.Keys)) {
+        if ([string]$key -cnotin $script:VLiteS8PolicyFields.Policy) { throw "$label has a field backup_policy.rs Policy does not: $key" }
+    }
+    foreach ($pair in @(@('archive', 'ArchivePolicy'), @('disposable_writer', 'DisposableWriterPolicy'))) {
+        if (-not $Policy.Contains($pair[0])) { continue }
+        if ($Policy[$pair[0]] -isnot [Collections.IDictionary]) { throw "$label $($pair[0]) must be an object" }
+        foreach ($key in @($Policy[$pair[0]].Keys)) {
+            if ([string]$key -cnotin $script:VLiteS8PolicyFields[$pair[1]]) {
+                throw "$label $($pair[0]) has a field backup_policy.rs $($pair[1]) does not: $key"
+            }
+        }
+    }
+    $target = $Policy['target']
+    if ($target -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $target) -cne 'account,auth,container,coordination_container,prefix' -or
+        @(foreach ($key in 'account', 'auth', 'container', 'coordination_container', 'prefix') {
+            if ($target[$key] -isnot [string] -or $target[$key] -cne $ArchiveTarget[$key]) { $key }
+        }).Count) {
+        throw ("$label target must be exactly documents.archive-target's account, auth, container, coordination_container and prefix " +
+            '(backup_policy::check_writer_target)')
+    }
+    if ($Policy['enabled'] -isnot [bool] -or -not $Policy['enabled'] -or $Policy['archive'] -isnot [Collections.IDictionary] -or
+        $Policy['archive']['enabled'] -isnot [bool] -or -not $Policy['archive']['enabled']) {
+        throw "$label must set enabled and archive.enabled to true (backup_policy::read_writer_policy)"
+    }
 }
 
 function Assert-VLiteS8SecretProjection([string]$Role, $SecretNames, $Volumes, $Container, [string]$Label) {

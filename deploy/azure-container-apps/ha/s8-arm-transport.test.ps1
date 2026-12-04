@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
+. (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
     $script:Checks++
@@ -1190,12 +1191,360 @@ try {
             $bytes = ConvertFrom-Hex $hex
             Refuses { ConvertFrom-VLiteS8ArmBodyBytes $bytes } '\AARM response is not valid UTF-8\z'
         }
-        # The live sender has no seam without an Azure CLI token, so pin that it decodes through the helper.
+        # Pin that the live sender decodes through the helper; R5 below also runs it, through its handler seam.
         $sender = ${function:New-VLiteS8ArmSender}.ToString()
-        Assert ($sender.Contains('Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}') -and $sender.Contains('Body = (& $limits.Decode $memory.ToArray())') -and
+        Assert ($sender.Contains('Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}') -and $sender.Contains('Body = (& $limits.Decode $bytes)') -and
             -not $sender.Contains('GetString(')) 'C4 the live sender does not decode through ConvertFrom-VLiteS8ArmBodyBytes'
     }
+    # Coordinator ruling 5 (2026-12-04): a live sender reads its body through Read-VLiteS8BoundedBody, within a
+    # deadline. The stalls come from s8-body-fake.test-helper.ps1 and end at its outer bound, so a read that ignores
+    # its deadline fails its case within seconds instead of hanging the suite.
+    $late = $script:VLiteS8BodyDeadlineError
+    $outer = $script:VLiteS8FakeBodyOuterMilliseconds
+    $ascii = [Text.Encoding]::ASCII
+    $accountBody = '{"location":"westus2","tags":{}}'
+    function Read-Bounded($Response, [long]$MaxBytes = 64, [int]$Deadline = 250) {
+        Measure-VLiteS8Read { Read-VLiteS8BoundedBody $Response $MaxBytes $Deadline 'fixture: oversized' }
+    }
+    Safety 'R5 the bounded read returns a body that ends within its deadline' {
+        $text = '{"value":[1,2,3]}'
+        $body = New-VLiteS8FakeBody ($ascii.GetBytes($text)) -Chunk 4 -DelayMilliseconds 30
+        $outcome = Read-Bounded (New-VLiteS8FakeResponse 200 @{} $body) 64 3000
+        Assert ($outcome.Message -ceq '' -and $outcome.Result -is [byte[]] -and $ascii.GetString($outcome.Result) -ceq $text) "R5 a slow body that ends within its deadline was not read whole: '$($outcome.Message)'"
+        Assert ($body.Reads -eq 6 -and $outcome.Milliseconds -lt 3000) "R5 the slow body was not read chunk by chunk within its deadline ($($body.Reads) reads)"
+        $empty = Read-Bounded (New-VLiteS8FakeResponse 204 @{} (New-VLiteS8FakeBody))
+        Assert ($empty.Message -ceq '' -and $empty.Result -is [byte[]] -and $empty.Result.Length -eq 0) 'R5 an empty body was not read as zero bytes'
+    }
+    Safety 'R5 a body that stalls after its headers ends at the deadline, and its response is disposed' {
+        foreach ($case in @('after-head', 'opening', 'trickle')) {
+            if ($case -ceq 'after-head') {
+                $body = New-VLiteS8FakeBody ($ascii.GetBytes('{"secret":"bytes-')) -Stall
+                $response = New-VLiteS8FakeResponse 200 @{} $body
+            } elseif ($case -ceq 'opening') {
+                $body = New-VLiteS8FakeBody
+                $response = New-VLiteS8FakeResponse 200 @{} $body -StallOpen
+            } else {
+                # Each byte arrives in time for its own read, but the whole body would take 2.4 s.
+                $body = New-VLiteS8FakeBody ([byte[]]::new(60)) -Chunk 1 -DelayMilliseconds 40
+                $response = New-VLiteS8FakeResponse 200 @{} $body
+            }
+            $outcome = Read-Bounded $response 1MB 250
+            Assert ($outcome.Message -ceq $late) "R5 $($case): the read did not end with the pinned deadline error: '$($outcome.Message)'"
+            Assert ($outcome.Milliseconds -ge 200 -and $outcome.Milliseconds -lt $outer) "R5 $($case): the read took $($outcome.Milliseconds) ms, not its 250 ms deadline"
+            Assert ($response.Content.Disposed -and $body.Disposed) "R5 $($case): the response was not disposed at the deadline"
+            Assert (-not $body.OuterBoundReached -and -not $response.Content.OuterBoundReached) "R5 $($case): the stall reached the fixture's outer bound"
+        }
+        Assert ($body.Reads -lt 60) "R5 a trickling body was read past its deadline ($($body.Reads) reads)"
+        Assert (-not $late.Contains('secret') -and -not $late.Contains('{')) 'R5 the deadline error names body bytes'
+    }
+    Safety 'R5 the caps hold: a declared length over the cap refuses before reading, a stream past it at its first read past' {
+        $unread = New-VLiteS8FakeBody ([byte[]]::new(65))
+        $declared = Read-Bounded (New-VLiteS8FakeResponse 200 @{ 'Content-Length' = '65' } $unread) 64
+        Assert ($declared.Message -ceq 'fixture: oversized' -and $unread.Reads -eq 0) "R5 a declared length over the cap was read: '$($declared.Message)'"
+        $streamed = New-VLiteS8FakeBody ([byte[]]::new(65)) -Chunk 16
+        $outcome = Read-Bounded (New-VLiteS8FakeResponse 200 @{} $streamed) 64
+        Assert ($outcome.Message -ceq 'fixture: oversized' -and $streamed.Reads -eq 5) "R5 a stream past the cap was not refused at its first read past it: '$($outcome.Message)', $($streamed.Reads) reads"
+        $exact = Read-Bounded (New-VLiteS8FakeResponse 200 @{ 'Content-Length' = '64' } (New-VLiteS8FakeBody ([byte[]]::new(64)) -Chunk 16)) 64
+        Assert ($exact.Message -ceq '' -and $exact.Result.Length -eq 64) "R5 a body of exactly the cap was refused: '$($exact.Message)'"
+    }
+    Safety 'R5 the live ARM sender reads its body through the bounded read' {
+        # The token is seeded where the sender keeps it, so Azure CLI never runs; az is shadowed in case it would.
+        function global:az { throw 'fixture: az must not run' }
+        try {
+            $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+            # Two senders on one handler: a body that must arrive whole is read with a deadline no machine load reaches
+            # (a stall still ends at the fake's outer bound), and the stalls with a short one.
+            $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 30000
+            $sender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 250
+            foreach ($live in @($patient, $sender)) {
+                $limits = $live.Module.SessionState.PSVariable.GetValue('limits')
+                # A sender without the handler seam would reach management.azure.com: stop before any request.
+                if ($limits -isnot [Collections.IDictionary] -or $limits['Handler'] -isnot [scriptblock]) { throw 'R5 the live sender took no handler seam; nothing was sent' }
+                $limits.Token = 'fixture-arm-token'
+                $limits.TokenAt = [DateTime]::UtcNow
+            }
+            $path = "$root/resources?api-version=2021-04-01"
+            $text = '{"name":"caf' + [char]0xE9 + '","value":[]}'
+            $handler.Enqueue((New-VLiteS8FakeResponse 200 @{ 'x-ms-request-id' = 'r5' } (New-VLiteS8FakeBody ($utf8.GetBytes($text)) -Chunk 5 -DelayMilliseconds 5)))
+            $answer = & $patient 'GET' $path $null @{}
+            Assert ($answer.StatusCode -eq 200 -and $answer.Body -ceq $text -and $answer.Headers['x-ms-request-id'] -ceq 'r5') 'R5 the live sender did not return the status, the decoded body and the headers'
+            Assert ($handler.Requests[0] -ceq "GET https://management.azure.com$path" -and $handler.Authorizations[0] -ceq 'Bearer fixture-arm-token') 'R5 the live sender''s request is not the exact GET with the bearer token'
+            $handler.Enqueue((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]@(0x7B, 0xFF, 0x7D)))))
+            Refuses { & $sender 'GET' $path $null @{} } '\AARM response is not valid UTF-8\z'
+            foreach ($request in @(@('GET', $path, $null, 200), @('PUT', "$($ids.identities.w0)?api-version=2023-01-31", '{"location":"westus2"}', 201),
+                @('POST', "$($ids.job)/start?api-version=2024-03-01", $null, 202))) {
+                $stalled = New-VLiteS8FakeBody ($utf8.GetBytes('{"secret":"')) -Stall
+                $response = New-VLiteS8FakeResponse $request[3] @{} $stalled
+                $handler.Enqueue($response)
+                $outcome = Measure-VLiteS8Read { & $sender $request[0] $request[1] $request[2] @{} }
+                Assert ($outcome.Message -ceq $late -and $outcome.Milliseconds -lt $outer) "R5 the live sender's $($request[0]) did not end at its body deadline: '$($outcome.Message)' after $($outcome.Milliseconds) ms"
+                Assert ($response.Content.Disposed -and $stalled.Disposed -and -not $stalled.OuterBoundReached) "R5 the live sender left its $($request[0]) response undisposed"
+            }
+            $unread = New-VLiteS8FakeBody ([byte[]]::new(16))
+            $handler.Enqueue((New-VLiteS8FakeResponse 200 @{ 'Content-Length' = [string](16MB + 1) } $unread))
+            Refuses { & $sender 'GET' $path $null @{} } '\Aoversized ARM response\z'
+            Assert ($unread.Reads -eq 0) 'R5 the live sender read a body whose declared length is over its cap'
+            $handler.Enqueue((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]::new(16MB + 1)))))
+            Refuses { & $sender 'GET' $path $null @{} } '\Aoversized ARM response\z'
+            Assert ($handler.Requests.Count -eq 7 -and @($handler.Authorizations | Where-Object { $_ -cne 'Bearer fixture-arm-token' }).Count -eq 0) 'R5 the live sender sent another request or another token'
+        } finally { Remove-Item -LiteralPath 'Function:\az' }
+    }
+    Safety 'R5 a write whose body passes its deadline is Unknown and never replayed' {
+        # Each write took effect at ARM, then its response body stalled: the transport throws the pinned error.
+        # A create is recorded Unknown with no foreign proof, and only the exact readback resolves it.
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $send = { param($m, $p, $b, $h)
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -cne 'GET') { throw $late }
+            $response }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+        $records = [Collections.Generic.List[object]]::new()
+        Refuses { Invoke-VLiteS8Create $plan $f.ledger (Get-VLiteS8OwnedEntry $plan $ids.identities.w0) $t (New-RecordingPersist $records) } "is Unknown; no retry: $([regex]::Escape($late))\z"
+        $r = $f.ledger[0]
+        Assert ($r.result -ceq 'Unknown' -and $r.ownershipProof -cne 'foreign' -and $records[-1].result -ceq 'Unknown') 'R5 a PUT past its body deadline was not recorded Unknown, or was marked foreign'
+        Assert (@($a.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 1 -and $a.Requests[-1].method -ceq 'PUT') 'R5 a PUT past its body deadline was replayed or followed by a read'
+        $null = Resolve-VLiteS8Operation $plan $r (New-TestTransport $a) { param($x) } -Settle
+        Assert ($r.result -ceq 'Confirmed' -and @($a.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) 'R5 the exact readback did not resolve the landed PUT as ours'
+        # A delete: cleanup stops with its record Unknown. Its acceptance was never journaled, so the absence it left
+        # cannot settle it: the next cleanup refuses, and sends no second DELETE.
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $send = { param($m, $p, $b, $h)
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'DELETE') { throw $late }
+            $response }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } "\A$([regex]::Escape($late))\z"
+        Assert ($r.cleanupState -ceq 'Unknown' -and $r.ownershipProof -cne 'foreign' -and $r.result -ceq 'Confirmed') 'R5 a DELETE past its body deadline was not left Unknown'
+        Assert (@($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1 -and $a.Requests[-1].method -ceq 'DELETE') 'R5 a DELETE past its body deadline was replayed or followed by a read'
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline (New-TestTransport $a) $cleanup { param($x) } } 'bare 404'
+        Assert (@($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'R5 a DELETE past its body deadline was sent again'
+        # A job start: no executions list is read after it.
+        $a = New-VLiteS8FakeArm
+        $null = & (New-TestTransport $a) @{ action = 'CreateExact'; id = $ids.job; body = $jobBody }
+        $send = { param($m, $p, $b, $h)
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'POST') { throw $late }
+            $response }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+        $count = $a.Requests.Count
+        Refuses { & $t @{ action = 'StartJob'; id = $ids.job } } "\A$([regex]::Escape($late))\z"
+        Assert ($a.Requests.Count -eq $count + 1 -and $a.Requests[-1].method -ceq 'POST') 'R5 a start past its body deadline was replayed or followed by a read'
+    }
+    Safety 'R5 a poll counts a GET past its body deadline as a poll with no answer, within its own bound' {
+        # The wait for Present: its first readback stalls before ARM answers it, so the wait reads once more and settles.
+        $a = New-VLiteS8FakeArm
+        $stall = @{ count = 1 }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'GET' -and $p -clike "$($ids.account)[?]*" -and $stall.count -gt 0) { $stall.count--; throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $created = & $t @{ action = 'CreateExact'; id = $ids.account; body = $accountBody }
+        Assert ($created.status -ceq 'Present' -and $created.settled -and $stall.count -eq 0) 'R5 the wait did not settle past a GET with no answer'
+        Assert (@($a.Requests | Where-Object { $_.method -ceq 'GET' }).Count -eq 3 -and $script:Sleeps.Count -eq 3) "R5 the wait did not count the stalled GET as one poll ($($script:Sleeps.Count) sleeps)"
+        # A settling readback, the same.
+        $stall.count = 1
+        $settled = & $t @{ action = 'GetExact'; id = $ids.account; settle = $true }
+        Assert ($settled.status -ceq 'Present' -and $settled.settled -and $stall.count -eq 0) 'R5 a settling readback did not read again past a GET with no answer'
+        # An operation poll: its first GET stalls, the next ones run the operation to its end.
+        $stall.count = 0
+        $op = @{ count = 1 }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'GET' -and $p -clike '*/providers/Microsoft.Test/operations/*' -and $op.count -gt 0) { $op.count--; throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $deleted = & $t @{ action = 'DeleteExact'; id = $ids.account }
+        Assert ($deleted.status -ceq 'Absent' -and $deleted.settled -and $op.count -eq 0) 'R5 an operation poll did not poll again past a GET with no answer'
+        # A job start's list poll and an execution's wait.
+        $null = & (New-TestTransport $a) @{ action = 'CreateExact'; id = $ids.job; body = $jobBody }
+        $stall = @{ list = 1; execution = 1 }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'GET' -and $p -clike "$($ids.job)/executions[?]*" -and $stall.list -gt 0) { $stall.list--; throw $late }
+            if ($m -ceq 'GET' -and $p -clike "$($ids.job)/executions/*" -and $stall.execution -gt 0) { $stall.execution--; throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $start = & $t @{ action = 'StartJob'; id = $ids.job }
+        Assert (@($start.executions).Count -eq 1 -and $stall.list -eq 0) 'R5 the start''s list poll did not read again past a GET with no answer'
+        $ended = & $t @{ action = 'WaitExecution'; id = $ids.job; name = $start.executions[0].name; deadlineSeconds = 60 }
+        Assert ($ended.status -ceq 'Succeeded' -and $stall.execution -eq 0) 'R5 the execution wait did not read again past a GET with no answer'
+    }
+    Safety 'R5 a poll whose every GET passes its body deadline ends at its own bound' {
+        $a = New-VLiteS8FakeArm
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'GET' -and $p -clike "$($ids.account)[?]*") { throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        Refuses { & $t @{ action = 'CreateExact'; id = $ids.account; body = $accountBody } } '\APresent state not settled before the deadline\z'
+        Assert ($script:Sleeps.Count -eq 3) "R5 a wait whose every GET stalls did not end at its bound ($($script:Sleeps.Count) sleeps)"
+        $a = New-VLiteS8FakeArm
+        $null = & (New-TestTransport $a) @{ action = 'CreateExact'; id = $ids.account; body = $accountBody }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'GET' -and $p -clike '*/providers/Microsoft.Test/operations/*') { throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        Refuses { & $t @{ action = 'DeleteExact'; id = $ids.account } } '\AARM operation not settled before the deadline\z'
+        Assert ($script:Sleeps.Count -eq 3) "R5 an operation poll whose every GET stalls did not end at its bound ($($script:Sleeps.Count) sleeps)"
+    }
+    Safety 'R5 outside a poll a GET past its body deadline fails the read, and only that error is no answer' {
+        $a = New-VLiteS8FakeArm
+        $send = { param($m, $p, $b, $h) $null = Invoke-VLiteS8FakeArm $a $m $p $b $h; throw $late }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        Refuses { & $t @{ action = 'GetExact'; id = $ids.apps.w0 } } "\A$([regex]::Escape($late))\z"
+        Refuses { & $t @{ action = 'Inventory'; environmentId = $environment } } "\A$([regex]::Escape($late))\z"
+        Assert ($a.Requests.Count -eq 2 -and $script:Sleeps.Count -eq 0) 'R5 a single GET past its body deadline was retried'
+        # In a poll, an HTTP failure or any other thrown failure still ends the wait at once, as before.
+        foreach ($failure in @('http', 'throw')) {
+            $a = New-VLiteS8FakeArm
+            $send = { param($m, $p, $b, $h)
+                if ($m -ceq 'GET' -and $p -clike "$($ids.account)[?]*") {
+                    if ($failure -ceq 'http') { return @{ StatusCode = 500; Body = ''; Headers = @{} } }
+                    throw 'fixture: the connection was reset'
+                }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+            $script:Sleeps.Clear()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+            Refuses { & $t @{ action = 'CreateExact'; id = $ids.account; body = $accountBody } } $(if ($failure -ceq 'http') { 'GetExact failed: HTTP 500' } else { 'connection was reset' })
+            Assert ($script:Sleeps.Count -eq 0) "R5 a wait retried a GET that failed ($failure)"
+        }
+    }
+    # Ruling 2 on ruling 5: a job create's poll with no answer never becomes its terminal body, and a delete's never
+    # becomes the confirmed exact 404 a re-create waits for.
+    Safety 'R5 a job create''s operation poll retains only a terminal answer, never a GET with no answer' {
+        foreach ($kind in 'AzureAsyncOperation', 'Location') {
+            $bodies = @{}
+            foreach ($stalls in 0, 1) {
+                $a = New-VLiteS8FakeArm
+                $a.JobCreateFailures = 1
+                $a.JobCreateOperationKind = $kind
+                $stall = @{ count = $stalls }
+                $send = { param($m, $p, $b, $h)
+                    if ($m -ceq 'GET' -and $p -clike '*/providers/Microsoft.Test/operations/*' -and $stall.count -gt 0) { $stall.count--; throw $late }
+                    Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+                $terminal = [Collections.Generic.List[object]]::new()
+                $capture = { param($Outcome, $Body) $terminal.Add(@{ outcome = $Outcome; body = $Body }) }.GetNewClosure()
+                $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+                $result = & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture }
+                Assert ($result.operationOutcome -ceq 'Failed' -and $terminal.Count -eq 1 -and $terminal[0].outcome -ceq 'Failed' -and
+                    $stall.count -eq 0) "R5 a $kind job create with $stalls stalled poll did not end Failed with one terminal answer"
+                Assert (@($a.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "R5 a $kind job create was replayed"
+                $bodies[$stalls] = $terminal[0].body
+            }
+            Assert ($bodies[0] -is [string] -and $bodies[0].Length -gt 0 -and $bodies[1] -ceq $bodies[0]) "R5 a $kind job create's stalled poll changed its terminal body: '$($bodies[1])'"
+            # Every poll stalls: the poll ends at its bound, with no outcome and no terminal body retained.
+            $a = New-VLiteS8FakeArm
+            $a.JobCreateFailures = 1
+            $a.JobCreateOperationKind = $kind
+            $send = { param($m, $p, $b, $h)
+                if ($m -ceq 'GET' -and $p -clike '*/providers/Microsoft.Test/operations/*') { throw $late }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+            $terminal = [Collections.Generic.List[object]]::new()
+            $capture = { param($Outcome, $Body) $terminal.Add($Outcome) }.GetNewClosure()
+            $script:Sleeps.Clear()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+            Refuses { & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture } } '\AARM operation not settled before the deadline\z'
+            $state = $t.Module.SessionState.PSVariable.GetValue('state')
+            Assert ($terminal.Count -eq 0 -and $state.TerminalBodies.Count -eq 0 -and $script:Sleeps.Count -eq 3) "R5 a $kind job create whose every poll stalls retained an answer, or passed its bound"
+        }
+    }
+    Safety 'R5 a job create''s Present-state readback counts a GET with no answer as one poll' {
+        # With no operation URL the readback decides the outcome, and its body is the terminal body.
+        foreach ($stalls in 1, 99) {
+            $a = New-VLiteS8FakeArm
+            $a.JobCreateFailures = 1
+            $a.Hooks.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; after = $true
+                action = { param($Arm) $Arm.Items[$ids.job].pending = 0 }.GetNewClosure() })
+            $a.Faults.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; apply = $true; status = 201; body = '{}' })
+            $stall = @{ count = $stalls }
+            $send = { param($m, $p, $b, $h)
+                if ($m -ceq 'GET' -and $p -clike "$($ids.job)[?]*" -and $stall.count -gt 0) { $stall.count--; throw $late }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+            $terminal = [Collections.Generic.List[object]]::new()
+            $capture = { param($Outcome, $Body) $terminal.Add(@{ outcome = $Outcome; body = $Body }) }.GetNewClosure()
+            $script:Sleeps.Clear()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+            if ($stalls -eq 1) {
+                $result = & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture }
+                Assert ($result.operationOutcome -ceq 'Failed' -and $terminal.Count -eq 1 -and $terminal[0].outcome -ceq 'Failed' -and
+                    $result.rawBody.Length -gt 0 -and $terminal[0].body -ceq $result.rawBody -and $stall.count -eq 0 -and
+                    $script:Sleeps.Count -eq 1) 'R5 a job''s Present-state readback did not read again past a GET with no answer'
+            } else {
+                Refuses { & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture } } '\APresent state not settled before the deadline\z'
+                Assert ($terminal.Count -eq 0 -and $script:Sleeps.Count -eq 3) 'R5 a job''s Present-state readback whose every GET stalls recorded an outcome, or passed its bound'
+            }
+            Assert (@($a.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) 'R5 a job create past a stalled readback was replayed'
+        }
+    }
+    Safety 'R5 a GET with no answer never confirms an absence: the delete''s wait ends at its bound, and its exact check fails' {
+        $a = New-VLiteS8FakeArm
+        $null = & (New-TestTransport $a) @{ action = 'CreateExact'; id = $ids.account; body = $accountBody }
+        $deleted = @{ sent = $false }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'DELETE') { $deleted.sent = $true }
+            if ($m -ceq 'GET' -and $p -clike "$($ids.account)[?]*" -and $deleted.sent) { throw $late }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h }.GetNewClosure()
+        $script:Sleeps.Clear()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        Refuses { & $t @{ action = 'DeleteExact'; id = $ids.account } } '\AAbsent state not settled before the deadline\z'
+        Assert (@($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'R5 a delete whose wait for Absent stalls was replayed'
+        # The harness's exact check after the wait is a single GET: past its deadline it fails and the record stays
+        # Confirmed, its cleanup Unknown. Only a GET that answers confirms the absence, on the next cleanup.
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $seen = @{ delete = $false; absent = $false; stalled = 0 }
+        $send = { param($m, $p, $b, $h)
+            if ($m -ceq 'DELETE') { $seen.delete = $true }
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'GET' -and $p -clike "$($ids.identities.w0)[?]*" -and $seen.delete) {
+                if ($seen.absent) { $seen.stalled++; throw $late }
+                if ($response.StatusCode -eq 404) { $seen.absent = $true }
+            }
+            $response }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } "\A$([regex]::Escape($late))\z"
+        Assert ($r.result -ceq 'Confirmed' -and $r.cleanupState -ceq 'Unknown' -and $seen.stalled -eq 1) 'R5 an exact check past its body deadline confirmed the absence'
+        $null = Remove-VLiteS8Run $plan $f.ledger $f.baseline (New-TestTransport $a) $cleanup { param($x) }
+        Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and
+            @($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'R5 an answered GET did not confirm the absence, or the delete was replayed'
+    }
     if ($safetyFailures.Count) { throw "S8 safety: $($safetyFailures.Count) failing checks: $($safetyFailures -join '; ')" }
+    # Ruling 2: only a terminal Failed operation (or the resolved resource outcome) is retryable.
+    foreach ($kind in 'AzureAsyncOperation', 'Location', 'Resource') {
+        $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = 1
+        $arm.JobCreateOperationKind = if ($kind -ceq 'Resource') { 'AzureAsyncOperation' } else { $kind }
+        if ($kind -ceq 'Resource') {
+            $arm.Hooks.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; after = $true
+                action = { param($Arm) $Arm.Items[$ids.job].pending = 0 }.GetNewClosure() })
+            $arm.Faults.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; apply = $true; status = 201; body = '{}' })
+        }
+        $terminal = [Collections.Generic.List[object]]::new()
+        $capture = { param($Outcome, $Body) $terminal.Add(@{ outcome = $Outcome; body = $Body }) }.GetNewClosure()
+        $transport = New-TestTransport $arm
+        $result = & $transport @{ action = 'CreateExact'; id = $ids.job
+            body = '{"properties":{"configuration":{"secrets":[{"name":"only-name","value":"never-retain-me"}]},"template":{"containers":[]}}}'
+            onTerminal = $capture }
+        Assert ($result.operationOutcome -ceq 'Failed' -and $terminal.Count -eq 1 -and $terminal[0].outcome -ceq 'Failed') "Job terminal $kind failure was not resolved"
+        Assert ($result.rawBody -match '"triggerType":\s*"Schedule"' -and -not $result.rawBody.Contains('never-retain-me')) "Job terminal $kind lost its skeleton GET or retained a secret"
+        Assert (@($arm.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "Transport replayed $kind job create"
+    }
+    foreach ($status in 'Canceled', 'Cancelled', 'Unknown') {
+        $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = 1
+        $arm.Hooks.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; after = $true
+            action = { param($Arm) foreach ($op in $Arm.Operations.Values) { $op.outcome = $status } }.GetNewClosure() })
+        $terminal = [Collections.Generic.List[object]]::new()
+        $capture = { param($Outcome, $Body) $terminal.Add($Outcome) }.GetNewClosure()
+        $transport = New-TestTransport $arm
+        Refuses { & $transport @{ action = 'CreateExact'; id = $ids.job; body = '{"properties":{}}'; onTerminal = $capture } } 'refusing|not settled before the deadline'
+        Assert ($terminal.Count -eq 0 -and @($arm.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "Job $status was treated as retryable Failed"
+    }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

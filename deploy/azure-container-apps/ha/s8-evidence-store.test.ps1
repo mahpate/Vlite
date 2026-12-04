@@ -3,6 +3,7 @@ param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
 . (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
+. (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
 $script:Checks = 0
 # Every refusal message, fixture service and exchange the suite sees: the end checks them all.
@@ -565,6 +566,111 @@ Assert ($live.Contains('$handler.AllowAutoRedirect = $false') -and $live.Contain
     $live.Contains('$client.MaxResponseContentBufferSize = $State.MaxBytes') -and $live.Contains('[Net.Http.HttpCompletionOption]::ResponseContentRead')) 'sender: the live request is bounded'
 Assert (${function:New-VLiteS8EvidenceSender}.ToString().Contains('& az @Arguments 2>$null')) 'sender: the live token comes from Azure CLI'
 
+# --- Coordinator ruling 5: the sender reads its body within a deadline -------------------------------------------
+# A body past its deadline refuses `deadline`, an unknown outcome to the publisher, as an unreadable body is. The
+# stalls end at the fixture's outer bound, and each case runs on its own, so a red run reports every one.
+$outer = $script:VLiteS8FakeBodyOuterMilliseconds
+$deadlineFailures = [Collections.Generic.List[string]]::new()
+function Deadline([string]$Name, [scriptblock]$Test) {
+    try { & $Test } catch { $deadlineFailures.Add("$Name : $($_.Exception.Message)") }
+}
+function New-StallingExchange($Service, [string[]]$Stall) {
+    # New-ServiceExchange, except that each answer to a method in $Stall, taken in order, keeps its status and headers
+    # while its body stalls after them, until the sender disposes it. The request itself took effect at the service.
+    $send = $Service.Send
+    $newResponse = ${function:New-Response}
+    $fakeBody = ${function:New-VLiteS8FakeBody}
+    $fakeResponse = ${function:New-VLiteS8FakeResponse}
+    $stalls = [Collections.Generic.List[string]]::new()
+    foreach ($method in $Stall) { $stalls.Add($method) }
+    $bodies = [Collections.Generic.List[object]]::new()
+    $exchange = New-Exchange ({
+        param($Request, $Body)
+        $headers = @{}
+        foreach ($header in @($Request.Headers)) { if ($header.Key -cne 'Authorization') { $headers[$header.Key] = @($header.Value) -join ',' } }
+        if ($null -ne $Request.Content) {
+            foreach ($header in @($Request.Content.Headers)) { if ($header.Key -cne 'Content-Length') { $headers[$header.Key] = @($header.Value) -join ',' } }
+        }
+        $answer = & $send $Request.Method.Method $Request.RequestUri.AbsoluteUri $Body $headers
+        if ($stalls.Count -gt 0 -and $stalls[0] -ceq $Request.Method.Method) {
+            $stalls.RemoveAt(0)
+            $stalled = & $fakeBody ([Text.Encoding]::ASCII.GetBytes('<?xml')) -Stall
+            $bodies.Add($stalled)
+            return (& $fakeResponse $answer.StatusCode $answer.Headers $stalled)
+        }
+        return (& $newResponse $answer.StatusCode $answer.Headers $answer.Body)
+    }.GetNewClosure())
+    $exchange.Bodies = $bodies
+    return $exchange
+}
+Deadline 'sender: a body that stalls after its headers refuses deadline, its response disposed' {
+    $stalled = New-VLiteS8FakeBody ([Text.Encoding]::ASCII.GetBytes('{"phase":')) -Stall
+    $response = New-VLiteS8FakeResponse 200 @{ ETag = '"0x8DD00000000009"'; 'Content-Type' = 'application/json' } $stalled
+    $exchange = New-Exchange ({ param($Request, $Body) $response }.GetNewClosure())
+    $sender = New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock 250
+    $outcome = Measure-VLiteS8Read { & $sender 'GET' $blobUrl $null $getHeaders }
+    $script:Messages.Add($outcome.Message)
+    Assert ($outcome.Message -ceq 's8_evidence_refused: deadline' -and $outcome.Milliseconds -lt $outer) "deadline: a stalled body did not refuse at its deadline: '$($outcome.Message)' after $($outcome.Milliseconds) ms"
+    Assert ($response.Content.Disposed -and $stalled.Disposed -and -not $stalled.OuterBoundReached) 'deadline: the stalled response was not disposed'
+    $opening = New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody) -StallOpen
+    $exchange = New-Exchange ({ param($Request, $Body) $opening }.GetNewClosure())
+    $outcome = Measure-VLiteS8Read { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock 250) 'GET' $blobUrl $null $getHeaders }
+    $script:Messages.Add($outcome.Message)
+    Assert ($outcome.Message -ceq 's8_evidence_refused: deadline' -and $opening.Content.Disposed) "deadline: a stalled opening did not refuse at its deadline: '$($outcome.Message)'"
+    $slow = New-VLiteS8FakeResponse 200 @{ ETag = '"0x8DD0000000000A"' } (New-VLiteS8FakeBody $phase1 -Chunk 4 -DelayMilliseconds 20)
+    $exchange = New-Exchange ({ param($Request, $Body) $slow }.GetNewClosure())
+    $answer = & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock 2000) 'GET' $blobUrl $null $getHeaders
+    Assert ($answer.StatusCode -eq 200 -and (Get-VLiteS8Sha256 $answer.Body) -ceq $phase1Sha) 'deadline: a slow body within its deadline was not read whole'
+}
+Deadline 'publish: a PUT whose body passes its deadline is an unknown outcome, resolved by the readback within three PUTs' {
+    # It landed: the readback finds the exact blob.
+    $case = New-Case
+    $bridge = New-StallingExchange $case.Service @('PUT')
+    $publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+    $etag = & $publish (Get-Name $phase1) $phase1 'application/json'
+    Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Sleeps.Count -eq 0 -and
+        $case.Service.Writes -eq 1) 'deadline: a PUT that landed, then stalled, was not resolved by its readback'
+    Assert ($bridge.Bodies.Count -eq 1 -and $bridge.Bodies[0].Disposed -and -not $bridge.Bodies[0].OuterBoundReached) 'deadline: the stalled PUT body was not disposed'
+    # It did not land: absent at the readback, so another create-only PUT after the backoff.
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; Status = 503; Code = 'ServerBusy' })
+    $bridge = New-StallingExchange $case.Service @('PUT')
+    $publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+    $etag = & $publish (Get-Name $phase1) $phase1 'application/json'
+    Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2' -and
+        $case.Service.Writes -eq 1) 'deadline: a stalled PUT that did not land was not retried create-only'
+    # Three that stall and do not land: unavailable at the bound.
+    $case = New-Case
+    foreach ($n in 1..3) { $case.Service.Faults.Add(@{ Method = 'PUT'; Status = 503; Code = 'ServerBusy' }) }
+    $bridge = New-StallingExchange $case.Service @('PUT', 'PUT', 'PUT')
+    $publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+    Refuses { & $publish (Get-Name $phase1) $phase1 'application/json' } 'unavailable'
+    Assert ((Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2,2' -and $case.Service.Writes -eq 0) 'deadline: three stalled PUTs were not the bound'
+}
+Deadline 'publish and read: a GET whose body passes its deadline is unknown, as an unreadable body is' {
+    # After a 201 the readback must be the blob: a stalled one refuses readback, with no retry.
+    $case = New-Case
+    $bridge = New-StallingExchange $case.Service @('GET')
+    $publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+    Refuses { & $publish (Get-Name $phase1) $phase1 'application/json' } 'readback'
+    Assert ((Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Sleeps.Count -eq 0) 'deadline: a stalled readback after a 201 was retried'
+    # After an unknown PUT, a stalled readback is unknown too: another create-only PUT.
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+    $bridge = New-StallingExchange $case.Service @('GET')
+    $publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) $case.Sleep
+    $etag = & $publish (Get-Name $phase1) $phase1 'application/json'
+    Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2') 'deadline: an unknown PUT and a stalled readback were not followed by a create-only PUT'
+    # Packet B's read: a stalled GET refuses readback.
+    $case = New-Case
+    $etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+    $ref = @{ name = (Get-Name $phase1); raw_sha256 = $phase1Sha; byte_length = [long]11; media_type = 'application/json'; retention_revision = $etag }
+    $bridge = New-StallingExchange $case.Service @('GET')
+    Refuses { Read-VLiteS8EvidenceObject $case.Target $ref (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock 250) } 'readback'
+    Assert ($bridge.Bodies.Count -eq 1 -and $bridge.Bodies[0].Disposed) 'deadline: packet B''s stalled read was not disposed'
+}
+if ($deadlineFailures.Count) { throw "ruling 5: $($deadlineFailures.Count) failing cases: $($deadlineFailures -join '; ')" }
+
 # --- Publish through the live sender: HttpClient messages to the fixture service ---------------------------------
 $case = New-Case
 $bridge = New-ServiceExchange $case.Service
@@ -692,14 +798,14 @@ if ($Mutants) {
         @('E23', 's8-evidence-store.ps1', '.TotalMinutes -gt 4)', '.TotalMinutes -gt 40)'),
         @('E24', 's8-evidence-store.ps1', '$response = Invoke-VLiteS8EvidenceRequest $State ''GET'' $Url $null @{ ''x-ms-version'' = $State.Version }', '$response = Invoke-VLiteS8EvidenceRequest $State ''GET'' $Url $null @{ ''x-ms-version'' = $State.Version; ''If-Match'' = ''*'' }'),
         @('E25', 's8-evidence-store.ps1', 'for ($attempt = 1; $attempt -le $State.Attempts; $attempt++) {', 'for ($attempt = 1; $attempt -le 1; $attempt++) {'),
-        @('E26', 's8-evidence-store.ps1', 'if ($memory.Length + $read -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }', ''),
+        @('E26', 's8-arm-transport.ps1', 'if ($memory.Length + $read -gt $MaxBytes) { throw $Oversized }', ''),
         @('E27', 's8-evidence-store.ps1', '$request.Content.Headers.ContentMD5 = [Convert]::FromBase64String($Headers[''Content-MD5''])', ''),
         @('E28', 's8-evidence-store.ps1', '$request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new(''Bearer'', $State.Token)', ''),
         @('E29', 's8-evidence-store.ps1', 'if ($attempt -gt 1) { $null = & $State.Sleep $State.BackoffSeconds }', ''),
         @('E30', 's8-evidence-store.ps1', '($Response.StatusCode -ge 500 -and $Response.StatusCode -le 599)', '($false)'),
         @('E31', 's8-evidence-store.ps1', 'if ($null -ne $Response.Content) { $headers += @($Response.Content.Headers) }', ''),
-        @('E32', 's8-evidence-store.ps1', 'if ($null -ne $declared -and $declared -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }', ''),
-        @('E33', 's8-evidence-store.ps1', 'if ($null -ne $declared -and $memory.Length -ne $declared) { throw ''s8_evidence_refused: receive'' }', ''),
+        @('E32', 's8-arm-transport.ps1', 'if ($null -ne $declared -and $declared -gt $MaxBytes) { throw $Oversized }', ''),
+        @('E33', 's8-evidence-store.ps1', 'if ($null -ne $declared -and $bytes.Length -ne $declared) { throw ''s8_evidence_refused: receive'' }', ''),
         @('E34', 's8-evidence-store.ps1', 'if ($key -isnot [string] -or $key -cnotin @(''account'', ''container'', ''prefix'')) { throw ''s8_evidence_refused: target'' }', ''),
         @('E35', 's8-evidence-store.ps1', ' -or $Ref[''name''] -cne "objects/$hash"', ''),
         @('E36', 's8-evidence-store.ps1', '$token -cnotmatch ''\A[A-Za-z0-9._~+/-]+=*\z''', '$false'),
@@ -716,7 +822,10 @@ if ($Mutants) {
         @('E47', 's8-evidence-store.ps1', 'if ($null -eq $State.Token -or ($now - $State.TokenAt).TotalMinutes -gt 4) {', 'if ($true) {'),
         @('E48', 's8-evidence-store.ps1', '[Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)', '[Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)'),
         @('E49', 's8-evidence-store.ps1', 'if ($found.etag -cnotmatch $State.EtagPattern) { throw ''s8_evidence_refused: etag'' }', ''),
-        @('E50', 's8-evidence-store.ps1', ' -or $found.contentType -cne $MediaType)', ')')
+        @('E50', 's8-evidence-store.ps1', ' -or $found.contentType -cne $MediaType)', ')'),
+        # Coordinator ruling 5: the old unbounded read back in the sender, and a deadline read as an empty body.
+        @('E51', 's8-evidence-store.ps1', '$bytes = Read-VLiteS8BoundedBody $Response $MaxBytes $DeadlineMilliseconds ''s8_evidence_refused: response-size''', 'if ($null -ne $declared -and $declared -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }; $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(); $memory = [IO.MemoryStream]::new(); $buffer = [byte[]]::new(65536); while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { if ($memory.Length + $read -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }; $memory.Write($buffer, 0, $read) }; $bytes = $memory.ToArray()'),
+        @('E52', 's8-evidence-store.ps1', '{ throw ''s8_evidence_refused: deadline'' }', '{ return ,([byte[]]::new(0)) }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-evstore-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "E01,E02" arrives as one string.

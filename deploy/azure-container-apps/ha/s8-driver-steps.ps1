@@ -30,17 +30,46 @@ group, on seven conditions:
 6. Before phase 2's first write, the environment's consumption-core quota must have room for the
    run, its largest step concurrency included (Test-VLiteS8EnvironmentCapacity).
 7. The suites run all of it against the fake ARM, with mutants.
-The catalog is empty until the driver slice binds its command lines: every driver execution waits
-for S5 slice E (D3 rulings 3 and 4).
+Decision 35(h) ruling 3 (coordinator, 2026-12-04) binds the two drv steps the product has today:
+seed (`authority seed-publish`) and binding (S5's `tenant-deployment campaign-binding`). Each
+transfer's transfer-stage, live C4 and work steps wait for item 8.
 #>
 
 # One @{ step; args; values } per driver command line. args follow the server binary (drv's
 # command); an argument "<name>" is a run-time value, which values declares with its grammar's
-# name. The driver slice binds the steps.
-$script:VLiteS8DriverSteps = @()
-# Run-time value grammars. operation: a tenant-deployment operation ID, the first 32 hex characters
-# of a SHA-256 (src/server/tenant_provisioning.rs, operation_id).
-$script:VLiteS8StepValueGrammars = @{ operation = '\A[0-9a-f]{32}\z' }
+# name. Decision 35(h) ruling 3 binds:
+# - seed: the ABSENT seed (WP-B1, decision 32(b)), approved for no readers. It reads drv's own
+#   archive target and policy, stages in /data (drv's EmptyDir) and pins 8 dimensions, because it
+#   publishes the empty manifest and so writes no vectors. The account allows no shared key, so it
+#   passes none.
+# - binding: S5's read-only, unaudited campaign-binding (2e6cbfee, HA batch 46) over the control
+#   state the driver publishes; /admin is the image's own admin directory (Dockerfile runtime stage).
+# The qualify suite drift-guards both against the product's flags, values, paths and dimensions.
+$script:VLiteS8DriverSteps = @(
+    @{ step = 'seed'
+        args = @('authority', 'seed-publish', '--target-file', '/run/vlite/archive-target.json', '--installation-id', '<installation>',
+            '--scope-id', '<scope>', '--archive-policy-file', '/run/vlite/archive-policy.json', '--staging-dir', '/data', '--seed-id', '<seed>',
+            '--dimensions', '8', '--tenant-id', '<tenant>', '--approve-no-readers', 'absent-v1')
+        values = @{ installation = 'installation'; scope = 'scope'; seed = 'seed'; tenant = 'tenant' } },
+    @{ step = 'binding'
+        args = @('tenant-deployment', 'campaign-binding', '--tenant', '<tenant>', '--authority-target-file', '/run/vlite/archive-target.json',
+            '--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/admin')
+        values = @{ object = 'object'; tenant = 'tenant' } }
+)
+# The only --dimensions a step passes: the seed's (decision 35(h) ruling 3).
+$script:VLiteS8SeedDimensions = '8'
+# The only directories a step names: the seed's staging (drv's EmptyDir) and campaign-binding's admin
+# directory (sorted ordinally).
+$script:VLiteS8DriverDirectories = @('/admin', '/data')
+# Run-time value grammars, each the product's own check:
+# - operation: a tenant-deployment operation ID, the first 32 hex characters of a SHA-256
+#   (src/server/tenant_provisioning.rs, operation_id);
+# - installation: backup_policy::valid_installation, 16 lowercase hex;
+# - scope: identity.scopeId's rule (authority init);
+# - seed and tenant: tenant_provisioning::is_hex(id, 32), as seed-publish checks --seed-id and --tenant-id;
+# - object: control_state::valid_object_name without a slash (s8-secrets.ps1).
+$script:VLiteS8StepValueGrammars = @{ operation = '\A[0-9a-f]{32}\z'; installation = '\A[0-9a-f]{16}\z'
+    scope = '\A[A-Za-z0-9._-]{1,128}\z'; seed = '\A[0-9a-f]{32}\z'; tenant = '\A[0-9a-f]{32}\z'; object = $script:VLiteS8ObjectGrammar }
 # The server's offline verbs a step may run (src/bin/vlite-server.rs): never a server, the gateway,
 # gateway-keygen or failover.
 $script:VLiteS8DriverVerbs = @('authority', 'tenant-deployment', 'control-state')
@@ -61,6 +90,13 @@ function Get-VLiteS8StepJobName([string]$RunId, [string]$Step) {
             'Apps job grammar (2-32 characters, starting with a letter and ending alphanumeric); a name is never truncated or hashed')
     }
     return $name
+}
+
+function Get-VLiteS8SeedId([string]$RunId) {
+    # Decision 35(h) ruling 3: the seed's ID is derived, so a retried run names the same seed: the first
+    # 32 hex characters of SHA-256("vlite.dd009-s8-seed-id/1|<runId>"), as seed-publish's --seed-id needs.
+    if ($RunId -cnotmatch '\A[0-9a-f]{12}\z') { throw 'the seed ID derives from a run ID of 12 lowercase hex characters' }
+    return (Get-VLiteS8Sha256 ([Text.UTF8Encoding]::new($false).GetBytes("vlite.dd009-s8-seed-id/1|$RunId"))).Substring(0, 32)
 }
 
 function Get-VLiteS8DriverSteps([string]$RunId) {
@@ -85,6 +121,24 @@ function Get-VLiteS8DriverSteps([string]$RunId) {
         foreach ($argument in $arguments) {
             if ($argument -cmatch '\A<([a-z][a-z0-9]*)>\z') { $null = $used.Add($Matches[1]) }
             elseif ($argument -match '[<>]') { throw "driver step '$step' puts a run-time value inside an argument; a value is a whole argument" }
+        }
+        # Decision 35(h) ruling 3: only the seed pins its dimensions. It publishes the empty manifest, so it
+        # writes no vectors; a vector-writing row takes its dimension from an input.
+        $dimensions = @(for ($index = 0; $index -lt $arguments.Count; $index++) { if ($arguments[$index] -ceq '--dimensions') { $index } })
+        if ($dimensions.Count -and ($dimensions.Count -ne 1 -or $arguments.Count -lt 2 -or $arguments[0] -cne 'authority' -or
+            $arguments[1] -cne 'seed-publish' -or $dimensions[0] + 1 -ge $arguments.Count -or
+            $arguments[$dimensions[0] + 1] -cne $script:VLiteS8SeedDimensions)) {
+            throw ("driver step '$step' passes --dimensions other than the seed's: only authority seed-publish pins " +
+                "$script:VLiteS8SeedDimensions, because it publishes the empty manifest and writes no vectors, and a vector-writing " +
+                'row takes its dimension from an input (decision 35(h) ruling 3)')
+        }
+        # A step reads only drv's own projected files under /run/vlite, and writes only its directories.
+        $files = @(foreach ($name in $script:VLiteS8SecretNames.drv) { "$script:VLiteS8SecretMount/$($script:VLiteS8SecretFiles[$name])" })
+        foreach ($argument in $arguments) {
+            if ($argument.Contains('/') -and $argument -cnotin $files -and $argument -cnotin $script:VLiteS8DriverDirectories) {
+                throw ("driver step '$step' names ${argument}: a step reads only drv's projected files ($($files -join ', ')) and writes " +
+                    "only $($script:VLiteS8DriverDirectories -join ' and ')")
+            }
         }
         $values = $entry.values
         if ($values -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $values) -cne (@($used) -join ',')) {
@@ -351,6 +405,7 @@ function Invoke-VLiteS8DriverStep {
     $stepJobs = @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $_.step } | ForEach-Object { $_.id })
     foreach ($intent in $Ledger) {
         if ($intent.resourceId -ceq $entry.id) { throw "driver step '$Step' already ran: its job runs exactly once" }
+        if ($intent.resourceType -ceq 'Microsoft.App/jobs' -and $intent.result -ceq 'Absent' -and $intent.cleanupState -ceq 'Confirmed') { continue }
         if ($intent.resourceId -cin $stepJobs) {
             if ($intent.result -cne 'Absent' -or $intent.cleanupState -cne 'Confirmed') {
                 throw "driver step job $($intent.exactName) is $($intent.result)/$($intent.cleanupState): the run stopped at that step"
@@ -389,12 +444,19 @@ function Invoke-VLiteS8DriverStep {
         catch { throw "$label is foreign: $($_.Exception.Message); the run stops, and the job is not deleted" }
         if ($intent.result -cne 'Confirmed') { throw "$label is $($intent.result) after its exact readback; no retry, and the run stops" }
         # Ours, but its create's own checks never ran: it must have provisioned before it starts.
-        Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id
-            document = $true }) 'before its start'
+        $readback = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }
+        Assert-VLiteS8StepJob $Plan $intent $expected $readback 'before its start'
+        $evidence = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $intent.jobCreate)
+        $evidence.outcome = 'Succeeded'; $evidence.matched = $true; $evidence.provisioningState = 'Succeeded'
+        if ($null -eq $evidence.readbackBody) {
+            $evidence.readbackBody = $readback.rawBody
+            $evidence.readbackSha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($readback.rawBody))
+        }
+        Update-VLiteS8LedgerOperation $intent @{ jobCreate = $evidence } $Persist
     }
     # Condition 2: started once. The Dispatched start is flushed first, so no process starts it again.
     Update-VLiteS8LedgerOperation $intent @{ executionStatus = 'Dispatched' } $Persist
-    $start = Invoke-VLiteS8Transport Transport $Transport @{ action = 'StartJob'; id = $entry.id } $Plan $intent
+    $start = Invoke-VLiteS8Transport Transport $Transport @{ action = 'StartJob'; id = $entry.id; ledger = $Ledger } $Plan $intent
     $executions = @($start.executions)
     if ($executions.Count -ne 1 -or ($null -ne $start.name -and $start.name -cne $executions[0].name)) {
         throw "$label shows $($executions.Count) executions after its one start; the run stops"

@@ -12,8 +12,9 @@ with a fixed bound; an absent line is Pending, never a default.
   https://api.loganalytics.io/v1/workspaces/<workspace customer ID>/query?query=<KQL>&timespan=<ISO 8601 period>
   with an Azure CLI token for https://api.loganalytics.io on the S8 subscription. It is a read-only
   data-plane query; the ruling ledgers only a POST query (as a read), and nothing here ever sends one.
-  Nothing here calls ARM, the Container Apps log-stream endpoints or `az monitor`. The workspace customer
-  ID (the workspace's ARM properties.customerId) is an input, validated as a lowercase GUID.
+  The preflight's injected ARM callback makes only its two pinned GETs; nothing calls the log-stream
+  endpoints or `az monitor`. The workspace customer ID (the workspace's ARM properties.customerId) is an
+  input, validated as a lowercase GUID.
 - Get-VLiteS8LogQuery is the exact KQL text, built only from inputs that passed their grammars. A driver
   step runs once in its own job vha-s8-<run>-drv-<step> (s8-driver-steps.ps1), and the harness knows the
   job's name and the execution name its start returned.
@@ -23,32 +24,30 @@ with a fixed bound; an absent line is Pending, never a default.
   marker, a claimed line that breaks those rules, or a row of another job or execution refuses at once.
   Lines that claim no marker, such as campaign-binding's pretty report after its four lines, are ignored.
   Until every marker has its line it polls again; after the bound it returns Pending with no lines.
+  A GET whose body passes the sender's deadline (coordinator ruling 5) is no response: it counts toward the
+  bound and decides nothing, so a bound in which no response came is Pending with response $null.
   The query text (text/plain) and the deciding response's bytes (application/json) are retained through
   the C4 retention context (New-VLiteS8C4Artifact), and their ArtifactRefs are returned.
 - Test-VLiteS8LogQueryAccess is the preflight before phase 2 (the coordinator's ruling: the run actor gets
   no grant on the workspace, and none is ever created for it). One pinned read in the same GET form,
-  `ContainerAppConsoleLogs_CL | take 0`, proves that the run actor can query the workspace and that the
-  table has every column the output query reads, by exact name and type. No response (a transport failure),
-  a 408, a 429 or a 5xx is retried within a fixed bound; anything else that is not a pass, the sender's own
-  refusals included, refuses at once. Every failure is one pinned message with nothing appended; a pass
-  returns the read record, retained like the output.
+  `ContainerAppConsoleLogs | take 0`, proves that the run actor can query the workspace and that the
+  table has every column the output query reads, by exact name and type. No response (a transport failure,
+  or a body past the sender's deadline), a 408, a 429 or a 5xx is retried within a fixed bound; anything else
+  that is not a pass, the sender's own refusals included, refuses at once. Every failure is one pinned message
+  with nothing appended; a pass returns the read record, retained like the output.
 
-Researched facts (Microsoft Learn, read 2026-12-03). A fact marked ASSUMED is not documented
-definitively: it is pinned below as a named constant or rule, and the first live rehearsal must confirm it.
-1. Table and columns. Container console output lands in ContainerAppConsoleLogs_CL, and Log_s is the
-   message (https://learn.microsoft.com/azure/container-apps/log-monitoring). ContainerGroupName_s names
-   the replica (https://learn.microsoft.com/azure/container-apps/troubleshoot-deployment-errors); the
-   log-monitoring page's table spells it ContainerGroupName_g, but the jobs quickstart and the
-   troubleshooting page use _s, as does ConvertFrom-VLiteS8WitnessRows. ContainerJobName_s names the job
-   (https://learn.microsoft.com/azure/container-apps/tutorial-event-driven-jobs). An execution is named
-   <job>-<suffix>: my-job-jvsgub6 (https://learn.microsoft.com/azure/container-apps/jobs-get-started-cli)
-   and testcontainerAppsJob0-pjxhsye (https://learn.microsoft.com/rest/api/resource-manager/containerapps/jobs/start),
-   and the quickstart selects one execution's lines with `ContainerGroupName_s startswith '<execution>'`.
-   ASSUMED: the suffix is 1-16 of [a-z0-9] (both examples have 7), and a replica is named
-   <execution>-<suffix>, so `startswith_cs '<execution>-'` selects that execution's replicas and no other's.
-   ASSUMED: the table has ContainerJobName_s once any job has logged to the workspace. The output query
-   reads it directly, and the preflight refuses when it or any other column the output query reads is
-   missing, so a workspace no job has logged to yet stops before phase 2 rather than polling to Pending.
+Researched facts (the coordinator's live probe, 2026-12-04; Microsoft Learn, read 2026-12-03). A fact
+marked ASSUMED is not documented definitively: it is pinned below as a named constant or rule, and the
+first live rehearsal must confirm it.
+1. The qual environment uses destination azure-monitor with a null logAnalyticsConfiguration. Its one
+   diagnostic setting sends ContainerAppConsoleLogs, SystemLogs and HTTPLogs to the original workspace
+   workspace-vlitehatest202611267IQS, whose customer ID is the run's input.
+   The resource-specific table is ContainerAppConsoleLogs. Its pinned schema below uses unsuffixed
+   columns. Probe vliteha-logprobe-98745657 printed two exact Log values; JobName was the job,
+   ContainerGroupName was <execution>-<pod>, and _ResourceId was the lowercased environment ARM ID.
+   Its rows were visible 296 seconds after start (TimeGenerated 08:52:48Z, ingestion 08:56:38Z).
+   ContainerAppName and RevisionName were empty for this job; app witnesses use those app columns.
+   ASSUMED: an execution suffix is 1-16 of [a-z0-9]; app replica names are <revision>-<hash>-<pod>.
 2. Query API. Query - Get (https://learn.microsoft.com/rest/api/logsquery/query/get): GET
    {endpoint}/v1/workspaces/{workspaceId}/query?query={query}&timespan={timespan}, scope
    https://api.loganalytics.io/.default. timespan is an ISO 8601 period; a start/end pair is separated by /
@@ -63,7 +62,7 @@ definitively: it is pinned below as a named constant or rule, and the first live
    documented. ASSUMED: a URL of at most 2048 characters is accepted (the common default query-string
    limit, IIS requestLimits maxQueryString,
    https://learn.microsoft.com/iis/configuration/system.webserver/security/requestfiltering/requestlimits/).
-   The longest URL these grammars admit is 1511 characters, so the GET form always fits. ASSUMED: with no
+   The longest output URL these grammars admit is 1744 characters, within this bound. ASSUMED: with no
    Prefer header a 200 has no render or statistics member, and its one table is PrimaryResult, as in
    every documented example. `take` returns up to the given number of rows
    (https://learn.microsoft.com/kusto/query/take-operator). ASSUMED: `take 0` returns no rows, and its
@@ -77,7 +76,7 @@ definitively: it is pinned below as a named constant or rule, and the first live
    or line splitting is documented for Container Apps; the Data Collector API truncates a field value over
    32 KB (service limits above), and Kusto truncates a string value over 1 MB at ingestion
    (https://learn.microsoft.com/kusto/query/scalar-data-types/string). ASSUMED: a stdout line of at most
-   16384 printable ASCII characters arrives whole, as one Log_s value without its line terminator.
+   16384 printable ASCII characters arrives whole, as one Log value without its line terminator.
    TimeGenerated may lie up to two days before or a day after the received time (data-ingestion-time above).
    ASSUMED: for these records it is within 300 seconds of the harness's clock, so the window starts that much
    before NotBeforeUtc.
@@ -88,7 +87,11 @@ $script:VLiteS8LogHost = 'https://api.loganalytics.io'
 $script:VLiteS8LogResource = 'https://api.loganalytics.io'
 # A step's few marker lines are far below this; the API itself returns up to about 100 MiB.
 $script:VLiteS8LogMaxBytes = 16MB
-# ASSUMED (fact 2): the longest URL accepted. The grammars below admit at most 1511 characters.
+# Coordinator ruling 5 (2026-12-04): the sender reads its body within this deadline as well as the cap, through the ARM
+# transport's Read-VLiteS8BoundedBody. It is the sender's default timeout, so one GET ends within twice that. A body
+# past it is no response: the read polls on within its bound and ends Pending there, and the preflight retries it.
+$script:VLiteS8LogBodySeconds = 60
+# ASSUMED (fact 2): the longest URL accepted; the longest output URL is 1744 characters.
 $script:VLiteS8LogMaxUrl = 2048
 # ASSUMED (fact 3): the fixed polling bound, 60 GETs with 15 seconds between them.
 $script:VLiteS8LogAttempts = 60
@@ -102,14 +105,21 @@ $script:VLiteS8LogMaxMarkers = 8
 $script:VLiteS8LogJobPattern = '\A[a-z][a-z0-9-]{0,30}[a-z0-9]\z'
 $script:VLiteS8LogExecutionSuffixPattern = '\A[a-z0-9]{1,16}\z'
 $script:VLiteS8LogMarkerPattern = '\Avlite\.[a-z0-9.-]{1,64}/[0-9]{1,4}\z'
-# The query's projection, in order, with each column's documented type.
-$script:VLiteS8LogColumns = @(@('TimeGenerated', 'datetime'), @('ContainerJobName_s', 'string'), @('ContainerGroupName_s', 'string'),
-    @('Log_s', 'string'))
+# One definition for queries, schema validation and witness rows.
+$script:VLiteS8LogSchema = @{
+    Table = 'ContainerAppConsoleLogs'
+    Columns = @(@('TimeGenerated', 'datetime'), @('JobName', 'string'), @('ContainerGroupName', 'string'),
+        @('Log', 'string'), @('_ResourceId', 'string'))
+    WitnessColumns = @(@('ContainerAppName', 'string'), @('RevisionName', 'string'),
+        @('ContainerGroupName', 'string'), @('Log', 'string'), @('_ResourceId', 'string'))
+    IngestionColumn = @('IngestedTime', 'datetime')
+}
+$script:VLiteS8LogColumns = $script:VLiteS8LogSchema.Columns
 # One URL parameter value: unreserved characters and uppercase percent escapes (ConvertTo-VLiteS8PercentEncoded).
 $script:VLiteS8LogEncoded = '(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+'
 # The preflight's one pinned read: no rows, and the table's columns (fact 2). The timespan is a documented
 # ISO 8601 duration; take 0 reads no row of it.
-$script:VLiteS8LogAccessQuery = 'ContainerAppConsoleLogs_CL | take 0'
+$script:VLiteS8LogAccessQuery = "$($script:VLiteS8LogSchema.Table) | take 0"
 $script:VLiteS8LogAccessTimespan = 'PT1H'
 # The preflight's fixed bound: at most three GETs, 15 seconds apart, and only after a transient failure.
 $script:VLiteS8LogAccessAttempts = 3
@@ -142,10 +152,12 @@ function Get-VLiteS8LogQuery($JobName, $ExecutionName, $Markers) {
     # == and startswith_cs compare case-sensitively (https://learn.microsoft.com/kusto/query/datatypes-string-operators,
     # https://learn.microsoft.com/kusto/query/startswith-cs-operator).
     $list = Assert-VLiteS8LogTarget $JobName $ExecutionName $Markers
-    $lines = @(foreach ($marker in $list) { "Log_s startswith_cs '$marker '" }) -join ' or '
-    return "ContainerAppConsoleLogs_CL | where ContainerJobName_s == '$JobName' | where ContainerGroupName_s startswith_cs '$ExecutionName-'" +
-        " | where $lines | project TimeGenerated, ContainerJobName_s, ContainerGroupName_s, Log_s" +
-        ' | order by TimeGenerated asc, ContainerGroupName_s asc, Log_s asc'
+    $lines = @(foreach ($marker in $list) { "Log startswith_cs '$marker '" }) -join ' or '
+    $projection = (@($script:VLiteS8LogColumns | ForEach-Object { $_[0] }) -join ', ')
+    return "$($script:VLiteS8LogSchema.Table) | where _ResourceId =~ '$script:VLiteS8EnvironmentId'" +
+        " | where JobName == '$JobName' | where ContainerGroupName startswith_cs '$ExecutionName-'" +
+        " | where $lines | project $projection, $($script:VLiteS8LogSchema.IngestionColumn[0]) = ingestion_time()" +
+        ' | order by TimeGenerated asc, ContainerGroupName asc, Log asc'
 }
 
 function Get-VLiteS8LogTimespan($NotBeforeUtc, $PollUtc) {
@@ -197,8 +209,12 @@ function New-VLiteS8LogSender {
     # The live Send(Url) -> @{ StatusCode; Body = <byte[]> }, as New-VLiteS8ArmSender does it: a GET and nothing
     # else. The URL gate runs before the token runner, so a refused URL never uses a token. The Azure CLI token
     # is refreshed every four minutes, held only in this closure and never printed. One bounded HttpClient
-    # request without redirects, read up to VLiteS8LogMaxBytes. TokenRunner(arguments) exists for the suites.
-    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null)
+    # request without redirects, its body read by Read-VLiteS8BoundedBody up to VLiteS8LogMaxBytes and within
+    # BodyDeadlineMilliseconds (coordinator ruling 5). A body past its deadline throws VLiteS8BodyDeadlineError,
+    # which is no response, not one of the sender's refusals. TokenRunner(arguments) and Handler (the
+    # HttpMessageHandler for one request; by default the live HttpClientHandler) exist for the suites.
+    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null, [scriptblock]$Handler = $null,
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8LogBodySeconds)
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -208,7 +224,8 @@ function New-VLiteS8LogSender {
         }
     }
     $limits = @{ AssertUrl = ${function:Assert-VLiteS8LogUrl}; TokenRunner = $TokenRunner; TokenArguments = (Get-VLiteS8LogTokenArguments)
-        MaxBytes = $script:VLiteS8LogMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue }
+        MaxBytes = $script:VLiteS8LogMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
+        ReadBody = ${function:Read-VLiteS8BoundedBody}; BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler }
     return {
         param([string]$Url)
         $uri = & $limits.AssertUrl $Url
@@ -220,8 +237,11 @@ function New-VLiteS8LogSender {
             $limits.TokenAt = [DateTime]::UtcNow
         }
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
-        $handler = [Net.Http.HttpClientHandler]::new()
-        $handler.AllowAutoRedirect = $false
+        if ($null -ne $limits.Handler) { $handler = & $limits.Handler }
+        else {
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+        }
         $client = [Net.Http.HttpClient]::new($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout)
         try {
@@ -230,20 +250,8 @@ function New-VLiteS8LogSender {
             $request.Headers.Accept.ParseAdd('application/json')
             $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             try {
-                $length = $response.Content.Headers.ContentLength
-                if ($null -ne $length -and $length -gt $limits.MaxBytes) { throw 's8_log_refused: oversized' }
-                $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                $memory = [IO.MemoryStream]::new()
-                $buffer = New-Object byte[] 8192
-                try {
-                    while ($true) {
-                        $read = $stream.Read($buffer, 0, $buffer.Length)
-                        if ($read -eq 0) { break }
-                        if ($memory.Length + $read -gt $limits.MaxBytes) { throw 's8_log_refused: oversized' }
-                        $memory.Write($buffer, 0, $read)
-                    }
-                    return @{ StatusCode = [int]$response.StatusCode; Body = [byte[]]$memory.ToArray() }
-                } finally { $memory.Dispose(); $stream.Dispose() }
+                $body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline 's8_log_refused: oversized'
+                return @{ StatusCode = [int]$response.StatusCode; Body = [byte[]]$body }
             } finally { $response.Dispose() }
         } finally { $client.Dispose(); $handler.Dispose() }
     }.GetNewClosure()
@@ -294,26 +302,30 @@ function Get-VLiteS8LogTable([byte[]]$Body) {
 }
 
 function ConvertFrom-VLiteS8LogResponse($Response) {
-    # One Send result of the output query: a 200 whose table has exactly its four projected columns, as
-    # @{ job; replica; line } rows. A refusal never echoes a token or a body.
+    # One Send result: exactly the pinned projection and ingestion timestamp.
     if ($Response -isnot [Collections.IDictionary] -or $Response.StatusCode -isnot [int] -or $Response.Body -isnot [byte[]]) {
         throw 's8_log_refused: response'
     }
     if ($Response.StatusCode -ne 200) { throw "s8_log_refused: http $($Response.StatusCode)" }
     $table = Get-VLiteS8LogTable $Response.Body
-    if ($table['columns'].Count -ne $script:VLiteS8LogColumns.Count) { throw 's8_log_refused: response' }
-    for ($i = 0; $i -lt $script:VLiteS8LogColumns.Count; $i++) {
+    $columns = @($script:VLiteS8LogColumns) + @(,$script:VLiteS8LogSchema.IngestionColumn)
+    if ($table['columns'].Count -ne $columns.Count) { throw 's8_log_refused: response' }
+    for ($i = 0; $i -lt $columns.Count; $i++) {
         $column = $table['columns'][$i]
-        if ($column['name'] -cne $script:VLiteS8LogColumns[$i][0] -or $column['type'] -cne $script:VLiteS8LogColumns[$i][1]) {
+        if ($column['name'] -cne $columns[$i][0] -or $column['type'] -cne $columns[$i][1]) {
             throw 's8_log_refused: response'
         }
     }
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($row in $table['rows']) {
-        # TimeGenerated is never read: a string, or a DateTime where ConvertFrom-Json has no -DateKind.
-        if ($row -isnot [array] -or $row.Count -ne $script:VLiteS8LogColumns.Count -or ($row[0] -isnot [string] -and $row[0] -isnot [DateTime]) -or
-            $row[1] -isnot [string] -or $row[2] -isnot [string] -or $row[3] -isnot [string]) { throw 's8_log_refused: response' }
-        $rows.Add(@{ job = $row[1]; replica = $row[2]; line = $row[3] })
+        if ($row -isnot [array] -or $row.Count -ne $columns.Count -or
+            $row[1] -isnot [string] -or $row[2] -isnot [string] -or $row[3] -isnot [string] -or
+            $row[4] -isnot [string]) { throw 's8_log_refused: response' }
+        $generated = ConvertTo-VLiteS8LogTimestamp $row[0]
+        $ingested = ConvertTo-VLiteS8LogTimestamp $row[5]
+        $delay = ($ingested - $generated).TotalSeconds
+        if ($delay -lt -$script:VLiteS8LogSkewSeconds) { throw 's8_log_refused: delay' }
+        $rows.Add(@{ job = $row[1]; replica = $row[2]; line = $row[3]; environment = $row[4]; delaySeconds = $delay })
     }
     return ,$rows.ToArray()
 }
@@ -322,11 +334,11 @@ function Find-VLiteS8LogLines($Rows, [string]$JobName, [string]$ExecutionName, [
     # Every row must be the job's and one of the execution's replicas (<execution>-<suffix>), or the response is
     # foreign. A row claims a marker when its line starts with it and no digit continues the version, so
     # vlite.x/12 is not vlite.x/1's. A claimed line must be "<marker> <rest>", printable ASCII, at most MAX_LINE,
-    # and the only one for its marker. A line that claims no marker is ignored. Returns marker -> line found.
+    # and the only one for its marker. Unclaimed lines are ignored. Returns marker -> line and measured delay.
     $prefix = "$ExecutionName-"
     $found = [ordered]@{}
     foreach ($row in $Rows) {
-        if ($row.job -cne $JobName -or -not $row.replica.StartsWith($prefix, [StringComparison]::Ordinal) -or
+        if ($row.environment -ine $script:VLiteS8EnvironmentId -or $row.job -cne $JobName -or -not $row.replica.StartsWith($prefix, [StringComparison]::Ordinal) -or
             $row.replica.Length -le $prefix.Length) { throw 's8_log_refused: foreign' }
         $line = $row.line
         foreach ($marker in $Markers) {
@@ -336,17 +348,22 @@ function Find-VLiteS8LogLines($Rows, [string]$JobName, [string]$ExecutionName, [
                 throw 's8_log_refused: line'
             }
             if ($found.Contains($marker)) { throw 's8_log_refused: duplicate' }
-            $found[$marker] = $line
+            $found[$marker] = @{ line = $line; delaySeconds = $row.delaySeconds }
         }
     }
     return $found
 }
 
-function Complete-VLiteS8LogRead([string]$Status, $Lines, [string]$Query, [byte[]]$Response, [int]$Attempts, $Retention) {
-    # The exact query text and the deciding response's exact bytes, retained create-only as evidence objects.
+function Complete-VLiteS8LogRead([string]$Status, $Lines, [string]$Query, [byte[]]$Response, [int]$Attempts, $Retention, $Delays) {
+    # The exact query text and the deciding response's exact bytes, retained create-only as evidence objects. When no
+    # GET's body came within its deadline there is no deciding response, and response is $null (coordinator ruling 5).
     $queryRef = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes($Query)) 'text/plain' $Retention
-    $responseRef = New-VLiteS8C4Artifact $Response 'application/json' $Retention
-    return @{ status = $Status; lines = $Lines; query = $queryRef; response = $responseRef; attempts = $Attempts }
+    $responseRef = $null
+    if ($null -ne $Response) { $responseRef = New-VLiteS8C4Artifact $Response 'application/json' $Retention }
+    $maximum = $null
+    if ($Delays.Count -gt 0) { $maximum = ($Delays.Values | Measure-Object -Maximum).Maximum }
+    return @{ status = $Status; lines = $Lines; query = $queryRef; response = $responseRef; attempts = $Attempts
+        delaySeconds = $Delays; maxDelaySeconds = $maximum }
 }
 
 function Read-VLiteS8StepOutput($Channel, $JobName, $ExecutionName, $Markers, $NotBeforeUtc, $Retention) {
@@ -360,20 +377,38 @@ function Read-VLiteS8StepOutput($Channel, $JobName, $ExecutionName, $Markers, $N
     $query = Get-VLiteS8LogQuery $JobName $ExecutionName $list
     $deciding = $null
     $requests = 0
+    $delays = [ordered]@{}
     for ($attempt = 1; $attempt -le $script:VLiteS8LogAttempts; $attempt++) {
         if ($attempt -gt 1) { & $Channel.Sleep $script:VLiteS8LogIntervalSeconds }
         $url = Get-VLiteS8LogUrl $Channel.WorkspaceCustomerId $query (Get-VLiteS8LogTimespan $NotBeforeUtc (& $Channel.Clock))
-        $response = & $Channel.Send $url
+        # A body past its deadline (coordinator ruling 5) is no response: a GET of the bound that decides nothing.
+        $late = $false
+        try { $response = & $Channel.Send $url } catch { if ($_.Exception.Message -cne $script:VLiteS8BodyDeadlineError) { throw }; $late = $true }
         $requests++
+        if ($late) { continue }
         $rows = ConvertFrom-VLiteS8LogResponse $response
         $deciding = $response.Body
         $found = Find-VLiteS8LogLines $rows $JobName $ExecutionName $list
+        foreach ($marker in $list) {
+            if ($found.Contains($marker)) {
+                $delays[$marker] = $found[$marker].delaySeconds
+            }
+        }
         $lines = [ordered]@{}
-        foreach ($marker in $list) { if ($found.Contains($marker)) { $lines[$marker] = $found[$marker] } }
-        if ($lines.Count -eq $list.Count) { return (Complete-VLiteS8LogRead 'Found' $lines $query $deciding $requests $Retention) }
+        foreach ($marker in $list) { if ($found.Contains($marker)) { $lines[$marker] = $found[$marker].line } }
+        if ($lines.Count -eq $list.Count) { return (Complete-VLiteS8LogRead 'Found' $lines $query $deciding $requests $Retention $delays) }
     }
     # The bound is spent and a marker still has no line: Pending, with no lines at all.
-    return (Complete-VLiteS8LogRead 'Pending' ([ordered]@{}) $query $deciding $requests $Retention)
+    return (Complete-VLiteS8LogRead 'Pending' ([ordered]@{}) $query $deciding $requests $Retention $delays)
+}
+
+function ConvertTo-VLiteS8LogTimestamp($Value) {
+    if ($Value -is [DateTime] -and $Value.Kind -eq [DateTimeKind]::Utc) { return $Value }
+    $parsed = [DateTimeOffset]::MinValue
+    if ($Value -isnot [string] -or $Value -cnotmatch '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z\z' -or
+        -not [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$parsed)) { throw 's8_log_refused: response' }
+    return $parsed.UtcDateTime
 }
 
 function Test-VLiteS8LogAccessColumns([byte[]]$Body) {
@@ -405,12 +440,13 @@ function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
         $refused = $false
         try { $response = & $Channel.Send $url } catch { $refused = $_.Exception.Message.StartsWith('s8_log_refused: ', [StringComparison]::Ordinal) }
         # The sender's own refusals (its URL gate, its token request, an oversized body) are not transient; a
-        # transport failure, such as a timeout, is no response.
+        # transport failure, such as a timeout or a body past its deadline, is no response.
         if ($refused) { throw $script:VLiteS8LogAccessRefusal }
         if ($null -eq $response) { continue }
         if ($response -isnot [Collections.IDictionary] -or $response.StatusCode -isnot [int] -or $response.Body -isnot [byte[]]) {
             throw $script:VLiteS8LogAccessRefusal
         }
+
         $status = $response.StatusCode
         if ($status -eq 408 -or $status -eq 429 -or ($status -ge 500 -and $status -le 599)) { continue }
         if ($status -ne 200 -or -not (Test-VLiteS8LogAccessColumns $response.Body)) { throw $script:VLiteS8LogAccessRefusal }
@@ -420,4 +456,116 @@ function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
             attempts = $attempt }
     }
     throw $script:VLiteS8LogAccessRefusal
+}
+
+function Get-VLiteS8LogPreflightRequests {
+    # Managed Environments - Get, the harness's Microsoft.App version.
+    # Diagnostic Settings - List:
+    # https://learn.microsoft.com/rest/api/monitor/diagnostic-settings/list?view=rest-monitor-2021-05-01-preview
+    return @("$($script:VLiteS8EnvironmentId)?api-version=2024-03-01",
+        "$script:VLiteS8EnvironmentId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview")
+}
+
+function Test-VLiteS8LogPreflight($Channel, $Retention, [scriptblock]$ArmGet) {
+    # ArmGet(exact path) -> @{ status = <int>; bytes = <byte[]> }; the owner records these as reads.
+    Assert-VLiteS8LogChannel $Channel
+    if ($Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_log_refused: retention' }
+    if ($null -eq $ArmGet) { throw $script:VLiteS8LogAccessRefusal }
+    $workspace = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })
+    if ($workspace.Count -ne 1) { throw $script:VLiteS8LogAccessRefusal }
+    $reads = [Collections.Generic.List[object]]::new()
+    foreach ($path in (Get-VLiteS8LogPreflightRequests)) {
+        try {
+            $response = & $ArmGet $path
+            if ($response -isnot [Collections.IDictionary] -or $response.status -isnot [int] -or
+                $response.status -ne 200 -or $response.bytes -isnot [byte[]] -or
+                $response.bytes.Length -gt $script:VLiteS8LogMaxBytes) { throw $script:VLiteS8LogAccessRefusal }
+            $text = ConvertFrom-VLiteS8ArmBodyBytes $response.bytes
+            $documents = @(ConvertFrom-VLiteS8Json $text)
+            if ($documents.Count -ne 1 -or $documents[0] -isnot [Collections.IDictionary]) { throw $script:VLiteS8LogAccessRefusal }
+            $document = $documents[0]
+            if ($reads.Count -eq 0) {
+                $logs = $document.properties.appLogsConfiguration
+                if ($logs -isnot [Collections.IDictionary] -or $logs.destination -cne 'azure-monitor' -or
+                    -not $logs.Contains('logAnalyticsConfiguration') -or $null -ne $logs.logAnalyticsConfiguration) {
+                    throw $script:VLiteS8LogAccessRefusal
+                }
+                $fields = @{ destination = $logs.destination; logAnalyticsConfiguration = $logs.logAnalyticsConfiguration }
+            } else {
+                if ($document.value -isnot [array] -or $document.value.Count -ne 1 -or $document.Contains('nextLink')) {
+                    throw $script:VLiteS8LogAccessRefusal
+                }
+                $setting = $document.value[0]
+                $properties = $setting.properties
+                if ($properties.workspaceId -isnot [string] -or $properties.workspaceId -ine $workspace[0].id -or
+                    $properties.logs -isnot [array]) { throw $script:VLiteS8LogAccessRefusal }
+                $categories = @($properties.logs | Where-Object { $_.category -ceq $script:VLiteS8LogSchema.Table })
+                if ($categories.Count -ne 1 -or $categories[0].enabled -isnot [bool] -or -not $categories[0].enabled) {
+                    throw $script:VLiteS8LogAccessRefusal
+                }
+                $fields = @{ name = $setting.name; workspaceId = $properties.workspaceId
+                    category = $categories[0].category; enabled = $categories[0].enabled; settingCount = $document.value.Count }
+            }
+            $reads.Add(@{ method = 'GET'; request = $path; status = $response.status
+                responseSha256 = (Get-VLiteS8Sha256 $response.bytes); decidingFields = $fields })
+        } catch { throw $script:VLiteS8LogAccessRefusal }
+    }
+    return @{ reads = $reads.ToArray(); queryAccess = (Test-VLiteS8LogQueryAccess $Channel $Retention) }
+}
+
+function Assert-VLiteS8WitnessConsoleApp($AppName) {
+    if ($AppName -isnot [string] -or $AppName -cnotmatch $script:VLiteS8LogJobPattern) { throw 's8_log_refused: witness' }
+}
+
+function Get-VLiteS8WitnessConsoleQuery($AppName, [string[]]$Markers = @('{"base":')) {
+    Assert-VLiteS8WitnessConsoleApp $AppName
+    # Both server witness events start with the sorted-key base field. Callers may pin narrower
+    # prefixes; event, run identity and replica checks still happen on each returned row.
+    if ($Markers.Count -lt 1 -or $Markers.Count -gt $script:VLiteS8LogMaxMarkers) { throw 's8_log_refused: witness' }
+    $predicates = @(foreach ($marker in $Markers) {
+        if ([string]::IsNullOrEmpty($marker) -or $marker.Length -gt $script:VLiteS8LogMaxLine -or
+            $marker -cmatch '[^\x20-\x7e]') { throw 's8_log_refused: witness' }
+        "Log startswith_cs '" + $marker.Replace('\', '\\').Replace("'", "\'") + "'"
+    })
+    $projection = (@($script:VLiteS8LogSchema.WitnessColumns | ForEach-Object { $_[0] }) -join ', ')
+    return "$($script:VLiteS8LogSchema.Table) | where _ResourceId =~ '$script:VLiteS8EnvironmentId'" +
+        " | where ContainerAppName == '$AppName' | where " + ($predicates -join ' or ') + " | project $projection"
+}
+
+function ConvertFrom-VLiteS8WitnessConsoleRows($Result, $Identity, $AppName) {
+    Assert-VLiteS8WitnessConsoleApp $AppName
+    Assert-VLiteS8RunIdentity $Identity
+    $rows = @($Result)
+    if ($Result -is [Collections.IDictionary] -and $Result.Contains('tables')) {
+        if ((Get-VLiteS8SortedKeys $Result) -cne 'tables' -or
+            $Result.tables -isnot [array] -or $Result.tables.Count -ne 1) { throw 's8_log_refused: witness' }
+        $table = $Result.tables[0]
+        if ($table -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $table) -cne 'columns,name,rows' -or
+            $table.name -cne 'PrimaryResult' -or $table.columns -isnot [array] -or $table.rows -isnot [array]) {
+            throw 's8_log_refused: witness'
+        }
+        $names = @($table.columns | ForEach-Object { $_.name })
+        foreach ($required in $script:VLiteS8LogSchema.WitnessColumns) {
+            $hits = @($table.columns | Where-Object { $_.name -ceq $required[0] })
+            if ($hits.Count -ne 1 -or $hits[0].type -cne $required[1]) { throw 's8_log_refused: witness' }
+        }
+        if (@($names | Select-Object -Unique).Count -ne $names.Count) { throw 's8_log_refused: witness' }
+        $rows = @(foreach ($cells in $table.rows) {
+            if ($cells -isnot [array] -or $cells.Count -ne $names.Count) { throw 's8_log_refused: witness' }
+            $map = @{}
+            for ($i = 0; $i -lt $names.Count; $i++) { $map[$names[$i]] = $cells[$i] }
+            $map
+        })
+    }
+    foreach ($row in $rows) {
+        foreach ($required in $script:VLiteS8LogSchema.WitnessColumns) {
+            if ($row -isnot [Collections.IDictionary] -or $row[$required[0]] -isnot [string]) { throw 's8_log_refused: witness' }
+        }
+        if ($row._ResourceId -ine $script:VLiteS8EnvironmentId -or $row.ContainerAppName -cne $AppName -or
+            $row.RevisionName -cnotmatch ('\A' + [regex]::Escape($AppName) + '--[a-z0-9]+(?:-[a-z0-9]+)*\z') -or
+            $row.ContainerGroupName -cnotmatch ('\A' + [regex]::Escape($row.RevisionName) + '-[a-z0-9]+-[a-z0-9]+\z')) {
+            throw 's8_log_refused: witness'
+        }
+        ConvertFrom-VLiteS8WitnessLog @($row.Log) $row.ContainerGroupName $Identity $row.RevisionName
+    }
 }

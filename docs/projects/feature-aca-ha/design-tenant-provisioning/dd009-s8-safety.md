@@ -16,7 +16,7 @@ Paths below are relative to `deploy/azure-container-apps/ha/`.
 | F3: surviving principal grants | Postflight discovers assignments for every principal retained by ledger history, including after identity deletion. Principal bindings are set-once, so rebuilding latest records does not discard historical principals. It uses `GET /subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=principalId eq '{guid}'` (URL-encoded), following pages. Both request construction and transport validate the exact endpoint, pinned API and lowercase GUID filter. Postflight names all survivors and fails; it never broadens automatic deletion beyond owned IDs in the RG. Unrelated inherited grants remain excluded from the RG inventory and untouched. Decision 36 item 6 (slice H1) leaves the plan's run actor out of this scan: the authenticated deployer holds pre-existing, inherited assignments the run never made. Its run grant is read exact-absent with every planned grant, and the baseline's zero role assignments at or under the group cover the rest. |
 | F4: interrupted deletion | Cleanup reconciles Dispatched/Unknown deletes before continuing in dependency order. A saved operation URL must settle first. Settled exact absence plus a durable accepted-delete receipt records Absent/Confirmed; a still-present owned incarnation may be re-deleted conditionally; a foreign incarnation refuses. Reconciliation never erases a pending cleanup state while persisting ownership readback. A regression fails the terminal append, reloads the durable journal, and verifies cleanup of a second resource resumes. Owner review S3: a saved delete operation that ended in a terminal failure no longer blocks reconciliation; the exact GET decides (below). |
 | F5: baseline drift | Phase-two start, cleanup and postflight compare every saved original/group projection field, including ordinary tags. Inventory additionally reads both NSGs, the VNET and workspace configuration. Existing environment/app projections remain in force. See the exact projection guarantee below; owner review S4 narrows the VNET part to configuration fields. |
-| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`. Before polling, the callback durably journals its validated URL, and since owner review S1 the header it came from (`operationKind`/`deleteOperationKind`). Each kind polls by its own contract (S1, below); Failed/Canceled (or Cancelled), a Location error status, a malformed response or deadline exhaustion refuse. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
+| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`. Before polling, the callback durably journals its validated URL, and since owner review S1 the header it came from (`operationKind`/`deleteOperationKind`). Each kind polls by its own contract (S1, below); Failed/Canceled (or Cancelled), a Location error status, a malformed response or deadline exhaustion refuse, except for the known Failed job-create amendment below. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
 | Secret-error qualification | `s8-secrets.ps1` replaces raw keygen stderr with a fixed refusal message and bounded integer exit code, an error ID `VLiteS8.GatewayKeygenFailed`, and structured exception `Data.ExitCode`. No stdout/stderr or result object is attached to the error. The fake keygen returns a synthetic secret in stderr; checks cover the formatted exception, all output streams and the structured exit code. |
 
 `s8-arm-fake.test-helper.ps1` independently models per-type conditional-header enforcement,
@@ -250,6 +250,88 @@ returned an ETag. F2g read the Jobs API (2026-07-01) as giving a Job no `etag`. 
 readback confirms that, a step job's DELETE goes without `If-Match`, and only the `createdAt`
 readback and the exclusive-use attestation guard the window before it. The `Microsoft.App/jobs`
 row below records what the rehearsal observes.
+
+## Job-create retry (coordinator ruling 2, 2026-12-04)
+
+Only `Microsoft.App/jobs` participates: drv and every per-command step job. The async operation's
+terminal status decides. `Azure-AsyncOperation` must explicitly report `Failed`; `Unknown`,
+cancellation, an HTTP error, malformed status or an expired deadline never qualifies. A Location's
+terminal HTTP answer delegates the outcome to the exact resource GET, as does a synchronous
+create without an operation header. An async `Succeeded` followed by a failed resource stops
+without retry. Container app creates keep their existing behavior.
+
+Each attempt has its own immutable ledger identity: the existing operation ID, then `-retry1`,
+then `-retry2`. The reader permits reuse of an exact resource ID only after that immediately
+preceding, known Failed attempt has retained both bodies and is `Absent/Confirmed` with a deletion
+receipt. It refuses a fourth attempt, another operation name and any later change to a superseded
+attempt. The exact-absence GET precedes each new `Planned` record, and `Planned` and `Dispatched`
+are flushed before its conditional PUT.
+
+The in-memory run ledger retains every operation's latest record. Consumers requiring the latest
+record per resource, including the not-yet-wired C4 collector, select the final attempt without
+rewriting or truncating the raw append-only ledger.
+
+The optional job-only `jobCreate` object leaves existing ledger records and C4 vectors unchanged.
+It retains the terminal operation body and the failed GET body as received, their UTF-8 SHA-256,
+the known outcome, readback provisioning state and the successful projection-match flag. Terminal
+evidence is flushed before the next resource read; failed readback evidence is flushed before
+ownership reconciliation. Recorded evidence cannot subsequently change or disappear. Secret
+objects carrying a `value` refuse retention, and the creating process also checks terminal bodies
+against its in-memory secret values; the suites check the durable ledger contains none of those
+values. GETs return secret names only.
+
+A known failed job is ownership-confirmed, not treated as foreign merely because its template is
+the provider's failed skeleton. Its retry DELETE requires its ETag, uses the cleanup ledger,
+conditional request and operation polling, then confirms exact settled absence. Only then can
+the next attempt open. Successful creates compare both settled resource readbacks against the
+admitted PUT's existing job projection; a mismatch remains owned for cleanup, never started.
+`StartJob` separately requires the latest same-ID ledger create to be Confirmed, provisioned
+Succeeded and readback-matched, with the existing flushed one-start record.
+
+| Last durable boundary before a crash | What a restarted process does |
+|---|---|
+| Planned, before PUT dispatch | Never issues that PUT; exact ownership reconciliation may remain Unknown. A bare 404 never authorizes replay. |
+| Dispatched, before/after PUT | Never replays. Resolve only reads/polls; a settled owned incarnation may be confirmed for cleanup. |
+| Accepted create URL and kind | Polls that saved operation, retaining a terminal Failed body and its exact failed GET for cleanup. Never re-creates or starts it. |
+| Terminal body, failed GET body, or ownership Confirmed | Retains the immutable evidence and reconciles ownership for cleanup only. No retry loop is resumed. |
+| Retry DELETE Dispatched, before its accepted receipt | Reads only. Bare absence without durable acceptance is ambiguous; present state stops for manual reconciliation. |
+| Retry DELETE accepted URL/kind | Polls and reads only. Durable acceptance plus settled exact absence confirms deletion; a still-present job is not re-deleted automatically. |
+| Absent/Confirmed, before the next Planned | Does not open the next retry. A new run and new key material are required. |
+| Retry Planned/Dispatched, or successful readback matched | Same no-replay rule applies to every attempt and start. Cleanup may dispose of the owned incarnation. |
+
+The no-delete-replay rule for interrupted failed-job deletion is deliberately stricter than
+general cleanup's existing F4/S3 re-dispatch rule: when the failed job still exists, operator
+reconciliation is required. The third Failed create stops with the pinned message
+`job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID`;
+normal cleanup deletes that final incarnation. A successfully reconciled prior retry deletion is
+never replayed.
+
+The qualification suite covers drv Failed once, step Failed twice, three failures and cleanup,
+both successful-readback mismatch paths, unknown HTTP and operation outcomes, missing 404, app
+failure, every durable record prefix for drv/step/Unknown, and a fresh-transport restart from an
+accepted create record. The ARM suite covers async, Location and synchronous outcomes, canceled
+spellings and an indefinitely Unknown status. Red first on both shells, before module edits:
+`Job retry: wrong attempt count`, exit 1.
+
+The following mutants run in scratch copies outside the checkout, against focused cases extracted
+from the qualification suite. Each is killed on pwsh 7 and Windows PowerShell 5.1; the comment-only
+control passes on both. No checkout file is replaced or restored during mutation runs.
+
+| Mutant | Killing check on both shells |
+|---|---|
+| Three re-creates allowed | Third-failure pinned stop; deterministic ledger successor gate rejects retry3. |
+| Skip the post-delete 404 check | Missing-404 case expects `cleanup absence not confirmed`; the next absence preflight also refuses. |
+| Re-create without deleting | Retained predecessor must already be Absent/Confirmed; drv's retry cannot open. |
+| Start a Failed job | Direct StartJob gate case: `Failed job reached StartJob` must never be reached. |
+| Do not retain the failed operation body | `Job retry: failed operation body not retained with its hash`. |
+| Do not retain the failed GET body | `Job retry: failed GET body not retained with its hash`. |
+| Skip successful readback equality | Mismatched drv must refuse with `differs from the admitted body`. |
+| Treat Unknown operation status as Failed | Unknown operation must expire without a second create or a start. |
+| Apply retry to an app | Failed app must retain `provisioned Failed; the run stops`, not attempt another create. |
+| Replay an interrupted failed-job DELETE | Still-present reconciliation must refuse with `no delete replay or re-create`. |
+| Start without successful provisioning | Direct provisioning-state gate case must refuse before transport. |
+| Start without a readback match | Direct match-flag gate case must refuse before transport. |
+| Comment-only control | Survives, with the complete focused retry cases green. |
 
 ## Live verification still required
 

@@ -88,6 +88,8 @@ function New-VLiteS8FakeArm {
         PutDelay = 2
         DeleteDelay = 2
         Outcome = 'Succeeded'
+        JobCreateFailures = 0
+        JobCreateOperationKind = 'AzureAsyncOperation'
         DeleteOutcome = 'Succeeded'
         # Owner review S1: Container Apps and Jobs deletes answer 202 with a Location header (the
         # Container Apps Delete REST reference); the other async types answer Azure-AsyncOperation.
@@ -179,6 +181,13 @@ function Get-VLiteS8FakeArmDocument($Item, [string]$State) {
             }
         }
         $doc.properties.eventStreamEndpoint = 'https://westus2.azurecontainerapps.dev/fake/eventstream'
+    }
+    if ($Item.type -ceq 'Microsoft.App/jobs' -and $Item.outcome -ceq 'Failed' -and $Item.skeleton) {
+        $doc.properties.Remove('template')
+        if ($doc.properties.configuration -isnot [Collections.IDictionary]) { $doc.properties.configuration = @{} }
+        $doc.properties.configuration.triggerType = 'Schedule'
+        $doc.properties.configuration.manualTriggerConfig = $null
+        $doc.properties.configuration.replicaTimeout = 0
     }
     return $doc
 }
@@ -351,6 +360,10 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             if ($operation.kind -ceq 'Location') {
                 # A Location URL: 202 with no body while running, then 204, or the failure's status.
                 if ($operation.remaining -gt 0) { $operation.remaining--; return @{ StatusCode = 202; Body = ''; Headers = @{} } }
+                if ($operation.action -ceq 'create') {
+                    $Arm.Items[$operation.id].pending = 0
+                    return @{ StatusCode = 200; Body = 'operation complete'; Headers = @{} }
+                }
                 if ($operation.outcome -ceq 'Succeeded') {
                     Remove-VLiteS8FakeArmTree $Arm $operation.id
                     return @{ StatusCode = 204; Body = ''; Headers = @{} }
@@ -358,7 +371,8 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
                 return (New-VLiteS8FakeArmResponse 500 @{ error = @{ code = 'OperationFailed' } })
             }
             if ($operation.remaining -gt 0) { $operation.remaining--; return (New-VLiteS8FakeArmResponse 200 @{ status = 'InProgress' }) }
-            if ($operation.outcome -ceq 'Succeeded') { Remove-VLiteS8FakeArmTree $Arm $operation.id }
+            if ($operation.action -ceq 'create') { $Arm.Items[$operation.id].pending = 0 }
+            elseif ($operation.outcome -ceq 'Succeeded') { Remove-VLiteS8FakeArmTree $Arm $operation.id }
             return (New-VLiteS8FakeArmResponse 200 @{ status = $operation.outcome })
         }
         if ($resource -ceq "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleAssignments") {
@@ -461,6 +475,16 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
         }
         $Arm.Items[$resource].pending = $pending
         $Arm.Items[$resource].outcome = $Arm.Outcome
+        if ($type -ceq 'Microsoft.App/jobs' -and $Arm.JobCreateFailures -gt 0) {
+            $Arm.JobCreateFailures--
+            $Arm.Items[$resource].outcome = 'Failed'
+            $Arm.Items[$resource].skeleton = $true
+            $Arm.OperationSerial++
+            $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/$($Arm.OperationSerial)?api-version=2024-01-01"
+            $Arm.Operations[$operationPath] = @{ id = $resource; remaining = $pending; outcome = 'Failed'; kind = $Arm.JobCreateOperationKind; action = 'create' }
+            $header = if ($Arm.JobCreateOperationKind -ceq 'Location') { 'Location' } else { 'Azure-AsyncOperation' }
+            return @{ StatusCode = 202; Body = ''; Headers = @{ $header = "https://management.azure.com$operationPath" } }
+        }
         $state = $(if ($pending -gt 0) { 'InProgress' } else { $null })
         return (New-VLiteS8FakeArmResponse $(if ($existed) { 200 } else { 201 }) (Get-VLiteS8FakeArmDocument $Arm.Items[$resource] $state))
     }

@@ -500,8 +500,9 @@ function ConvertFrom-VLiteS8WitnessEvent([string]$Json, [string]$ReplicaId, [str
 
 function ConvertFrom-VLiteS8WitnessLog([object[]]$Lines, [string]$ReplicaId, $Identity, [string]$AcaRevision = '') {
     # Console lines from `az containerapp logs show` (text, or --format json objects whose Log
-    # holds the line), or Log_s values. The server prints each event as one compact JSON
-    # object with sorted keys, so an event is found by its exact compact name pair.
+    # holds the line), or the Log values of ContainerAppConsoleLogs rows, which
+    # ConvertFrom-VLiteS8WitnessConsoleRows (s8-log-channel.ps1) reads. The server prints each event
+    # as one compact JSON object with sorted keys, so an event is found by its exact compact name pair.
     if ([string]::IsNullOrWhiteSpace($ReplicaId)) { throw 'witness lines need the replica (container group) that printed them' }
     Assert-VLiteS8RunIdentity $Identity
     foreach ($line in @($Lines)) {
@@ -518,31 +519,5 @@ function ConvertFrom-VLiteS8WitnessLog([object[]]$Lines, [string]$ReplicaId, $Id
         $start = $text.IndexOf('{')
         if ($start -lt 0) { throw 'malformed writer_image witness event: no JSON object' }
         ConvertFrom-VLiteS8WitnessEvent $text.Substring($start).Trim() $ReplicaId $AcaRevision $Identity
-    }
-}
-
-function ConvertFrom-VLiteS8WitnessRows($Result, $Identity) {
-    # Log Analytics ContainerAppConsoleLogs_CL: `az monitor log-analytics query` returns row
-    # objects, the query API returns tables of columns and rows. ContainerGroupName_s is the
-    # replica that printed Log_s.
-    if ($Result -is [Collections.IDictionary] -and $Result.Contains('tables')) {
-        $rows = @(foreach ($table in @($Result.tables)) {
-            $names = @(foreach ($column in @($table.columns)) { [string]$column.name })
-            foreach ($row in @($table.rows)) {
-                $map = @{}
-                for ($i = 0; $i -lt $names.Count; $i++) { $map[$names[$i]] = $row[$i] }
-                $map
-            }
-        })
-    } else {
-        $rows = @($Result)
-    }
-    foreach ($row in $rows) {
-        if ($row -isnot [Collections.IDictionary] -or $row.ContainerGroupName_s -isnot [string] -or
-            [string]::IsNullOrWhiteSpace($row.ContainerGroupName_s) -or $row.RevisionName_s -isnot [string] -or
-            $row.Log_s -isnot [string]) {
-            throw 'Log Analytics rows need string ContainerGroupName_s, RevisionName_s and Log_s (ContainerAppConsoleLogs_CL)'
-        }
-        ConvertFrom-VLiteS8WitnessLog @($row.Log_s) $row.ContainerGroupName_s $Identity $row.RevisionName_s
     }
 }

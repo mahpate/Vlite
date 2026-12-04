@@ -138,7 +138,11 @@ try {
         'Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] (explicit files only); ' +
         '[--archive-policy-file <json>] (enabled backup and archive policy); ' +
         "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`n"
-    $policy = @{ target = @{ account = "vhas8$runId" }; enabled = $true; interval_secs = 3600; retention_enabled = $false
+    # Decision 35(h) ruling 3: drv projects this policy too, for seed-publish, which admits it only with
+    # documents.archive-target's own target (backup_policy::check_writer_target).
+    $policy = @{ target = @{ account = "vhas8$runId"; container = 's8-data'; coordination_container = 's8-authority'
+            prefix = 'tenants/synthetic-1/'; auth = 'managed_identity' }
+        enabled = $true; interval_secs = 3600; retention_enabled = $false
         keep_sets = 3; keep_days = 30; orphan_grace_hours = 24; drill_every = 0; archive = @{ enabled = $true; interval_secs = 300 }
         disposable_writer = @{ max_unarchived_commits = 8; max_unarchived_bytes = 1024 } }
     $readerConfig = @{ target_file = '/run/vlite/archive-target.json'; follower_dir = '/data'; capacity_bytes = 1073741824
@@ -170,7 +174,7 @@ try {
             '--writer-profile', '--writer-image-root')
         slices = @{}; configurations = @{}; bodies = @{}
         identity = @{ deploymentId = 'deployment-1'; tenantId = 'fedcba9876543210fedcba9876543210'; incarnationId = 'incarnation-1'
-            installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; lineage = '0123456789abcdef'; writerProfile = 'disposable-v1' }
+            installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; writerProfile = 'disposable-v1' }
         infrastructure = @{ subscriptionId = $subscription; resourceGroup = 'vlite-ha-test-20261126'; originals = $originals
             managedGroupId = $managed; environmentId = $environmentId }
         limits = @{ commitBudget = 8; byteBudget = 1024; reserveBytes = 512; maxReplicas = 2
@@ -290,6 +294,12 @@ try {
             foreach ($name in 'control-target', 'archive-target') {
                 Set-Document $m $name { param($d) $d.prefix = ('t' * 191) + '/a.b_c-d/' }
             }
+            Set-Policy $m { param($p) $p.target.prefix = ('t' * 191) + '/a.b_c-d/' }
+        }),
+        # Decision 35(h) ruling 3: the policy's closed schema is backup_policy.rs Policy's, whose other fields default.
+        @('archive policy without the fields the product defaults', {
+            param($m)
+            Set-Policy $m { param($p) foreach ($key in 'interval_secs', 'keep_sets', 'keep_days', 'orphan_grace_hours') { $p.Remove($key) }; $p.archive.Remove('interval_secs') }
         })
     )) {
         $copy = Copy-Doc $manifest
@@ -330,6 +340,32 @@ try {
         @('legacy policy without budgets', { param($m) Set-Policy $m { param($p) $p.Remove('disposable_writer') } }, 'disposable_writer'),
         @('policy with backup drills', { param($m) Set-Policy $m { param($p) $p.drill_every = 24 } }, 'drill_every 0'),
         @('policy with retention', { param($m) Set-Policy $m { param($p) $p.retention_enabled = $true } }, 'retention_enabled false'),
+        # Decision 35(h) ruling 3: drv projects the archive policy too, so it is schema-checked against backup_policy.rs
+        # (each struct denies unknown fields, and cloud_backup.rs Target holds no secret), with the target and the
+        # switches seed-publish admits (backup_policy::check_writer_target and read_writer_policy).
+        @('policy with a token field', { param($m) Set-Policy $m { param($p) $p.sas_token = 'x' } }, 'configurations\.budget has a field backup_policy\.rs Policy does not: sas_token\z'),
+        @('policy with a key file', { param($m) Set-Policy $m { param($p) $p.shared_key_file = '/run/vlite/key' } }, 'configurations\.budget has a field backup_policy\.rs Policy does not: shared_key_file\z'),
+        @('policy field in another case', { param($m) Set-Policy $m { param($p) $p.Remove('keep_days'); $p.Keep_Days = 30 } }, 'backup_policy\.rs Policy does not: Keep_Days\z'),
+        @('policy archive with a key', { param($m) Set-Policy $m { param($p) $p.archive.key = 'x' } }, 'configurations\.budget archive has a field backup_policy\.rs ArchivePolicy does not: key\z'),
+        @('policy archive that is not an object', { param($m) Set-Policy $m { param($p) $p.archive = 'enabled' } }, 'configurations\.budget archive must be an object'),
+        @('policy budget with an extra cap', { param($m) Set-Policy $m { param($p) $p.disposable_writer.max_unarchived_seconds = 1 } }, 'configurations\.budget disposable_writer has a field backup_policy\.rs DisposableWriterPolicy does not: max_unarchived_seconds\z'),
+        @('policy target with a client ID', { param($m) Set-Policy $m { param($p) $p.target.client_id = $runActor.objectId } }, 'configurations\.budget target must be exactly documents\.archive-target''s account, auth, container, coordination_container and prefix \(backup_policy::check_writer_target\)\z'),
+        @('policy target with an account key', { param($m) Set-Policy $m { param($p) $p.target.account_key = 'x' } }, 'configurations\.budget target must be exactly documents\.archive-target'),
+        @('policy target with an endpoint', { param($m) Set-Policy $m { param($p) $p.target.endpoint = 'https://vhas8x.blob.core.windows.net' } }, 'configurations\.budget target must be exactly'),
+        @('policy target on the control container', { param($m) Set-Policy $m { param($p) $p.target.container = 's8-control' } }, 'configurations\.budget target must be exactly'),
+        @('policy target on another prefix', { param($m) Set-Policy $m { param($p) $p.target.prefix = 'tenants/other/' } }, 'configurations\.budget target must be exactly'),
+        @('policy target coordinating elsewhere', { param($m) Set-Policy $m { param($p) $p.target.coordination_container = 's8-data' } }, 'configurations\.budget target must be exactly'),
+        @('policy target without its coordination container', { param($m) Set-Policy $m { param($p) $p.target.Remove('coordination_container') } }, 'configurations\.budget target must be exactly'),
+        @('policy target with a shared key', { param($m) Set-Policy $m { param($p) $p.target.auth = 'emulator_shared_key' } }, 'configurations\.budget target must be exactly'),
+        @('policy target in another account', { param($m) Set-Policy $m { param($p) $p.target.account = 'vhas8aaaaaaaaaaaa' } }, 'configurations\.budget target must be exactly'),
+        @('policy target account in uppercase', { param($m) Set-Policy $m { param($p) $p.target.account = $p.target.account.ToUpperInvariant() } }, 'configurations\.budget target must be exactly'),
+        @('policy target prefix in another case', { param($m) Set-Policy $m { param($p) $p.target.prefix = 'Tenants/synthetic-1/' } }, 'configurations\.budget target must be exactly'),
+        @('policy without a target', { param($m) Set-Policy $m { param($p) $p.Remove('target') } }, 'configurations\.budget target must be exactly'),
+        @('policy not enabled', { param($m) Set-Policy $m { param($p) $p.enabled = $false } }, 'configurations\.budget must set enabled and archive\.enabled to true \(backup_policy::read_writer_policy\)\z'),
+        @('policy enabled by default only', { param($m) Set-Policy $m { param($p) $p.Remove('enabled') } }, 'configurations\.budget must set enabled and archive\.enabled to true'),
+        @('policy enabled as text', { param($m) Set-Policy $m { param($p) $p.enabled = 'true' } }, 'configurations\.budget must set enabled and archive\.enabled to true'),
+        @('policy without its archive', { param($m) Set-Policy $m { param($p) $p.Remove('archive') } }, 'configurations\.budget must set enabled and archive\.enabled to true'),
+        @('policy with its archive off', { param($m) Set-Policy $m { param($p) $p.archive.enabled = $false } }, 'configurations\.budget must set enabled and archive\.enabled to true'),
         # G2: the S2 flags and the frozen help line.
         @('missing --writer-profile', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-profile' }) }, 'missing runtime flag: --writer-profile'),
         @('missing --writer-image-root', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-image-root' }) }, 'missing runtime flag: --writer-image-root'),
@@ -340,7 +376,10 @@ try {
         @('legacy writer profile', { param($m) $m.identity.writerProfile = 'legacy' }, 'writerProfile must be disposable-v1'),
         @('profile file configuration', { param($m) $m.configurations.profile = @{ path = 'record.txt'; sha256 = $hash } }, 'unknown input field: configurations\.profile'),
         @('profile digest identity', { param($m) $m.identity.profileSha256 = $hash }, 'unknown input field: identity\.profileSha256'),
-        @('lineage not 16 hex', { param($m) $m.identity.lineage = 'lineage-1' }, 'identity\.lineage'),
+        # Decision 35(h) ruling 3: seed-publish generates the lineage (23(c)), so no input can name it; the run
+        # identity takes it from the binding step's product half (scope.lineage).
+        @('a lineage input', { param($m) $m.identity.lineage = '0123456789abcdef' }, 'identity\.lineage is retired \(decision 35\(h\) ruling 3\): seed-publish generates the lineage, and the run identity takes it from the binding step''s scope\.lineage\z'),
+        @('a malformed lineage input', { param($m) $m.identity.lineage = 'lineage-1' }, 'identity\.lineage is retired \(decision 35\(h\) ruling 3\)'),
         @('installation ID with a slash', { param($m) $m.identity.installationId = 'a/b' }, 'identity\.installationId'),
         # S7a finding 1 (HA batch 45): seed-publish, authority init and the writer start refuse an installation ID
         # that isn't 16 lowercase hex (backup_policy::valid_installation). The seed and binding driver steps pass
@@ -463,6 +502,14 @@ try {
         @('gateway control state from another file', { param($m) Set-Document $m 'gateway-config' { param($d) $d.control_state.target_file = '/run/vlite/archive-target.json' } }, 'gateway-config control_state must be the projected control target'),
         @('gateway control state with a prefix', { param($m) Set-Document $m 'gateway-config' { param($d) $d.control_state.prefix = 'x/' } }, 'gateway-config control_state must be'),
         @('gateway control object with a path', { param($m) Set-Document $m 'gateway-config' { param($d) $d.control_state.object = 'tenants/control.json' } }, 'gateway-config control_state must be'),
+        # Decision 35(h) ruling 3: the binding step passes this object as campaign-binding's --object, so it follows
+        # control_state::valid_object_name without a slash: lowercase, not . or .., and none of the protocols' own objects.
+        @('uppercase control object', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = 'Control.json' } } }, 'documents\.gateway-config control_state must be the projected control target and one object name'),
+        @('control object ..', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = '..' } } }, 'gateway-config control_state must be'),
+        @('control object .', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = '.' } } }, 'gateway-config control_state must be'),
+        @('control object the owner record', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = 'owner.json' } } }, 'gateway-config control_state must be'),
+        @('control object the authority record', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = 'authority.json' } } }, 'gateway-config control_state must be'),
+        @('control object of 129 characters', { param($m) foreach ($name in 'gateway-config', 'backend-trust') { Set-Document $m $name { param($d) $d.control_state.object = 'o' * 129 } } }, 'gateway-config control_state must be'),
         @('gateway replicas below the body', { param($m) Set-Document $m 'gateway-config' { param($d) $d.max_replicas = 1 } }, 'max_replicas must equal the bodies\.gw scale maximum'),
         @('gateway replicas zero', { param($m) Set-Document $m 'gateway-config' { param($d) $d.max_replicas = 0 } }, 'max_replicas must equal'),
         @('gateway replicas as text', { param($m) Set-Document $m 'gateway-config' { param($d) $d.max_replicas = '2' } }, 'max_replicas must equal'),
@@ -558,17 +605,44 @@ try {
             $seedLines[$i + 1] -ceq '.ok_or_else(|| usage("--tenant-id must be 32 lowercase hexadecimal characters"))?;') { $i }
     })
     Assert ($tenantAt.Count -eq 1 -and @($seedLines | Where-Object { $_ -ceq 'if !backup_policy::valid_installation(&installation) {' }).Count -eq 1) 'seed-publish no longer checks --installation-id with valid_installation and --tenant-id as 32 lowercase hex'
+    # Decision 35(h) ruling 3: nothing before the seed step reads a lineage, because seed-publish generates it. No
+    # module the run executes before the seed step names one outside its comments, except the refusal of a retired
+    # lineage input, and the evidence module names it only in its post-seed readers: authority show, the
+    # writer-image witness events and their run identity. A lineage reader belongs in a post-seed module.
+    function Get-LineageTokens([string]$Module) {
+        $tokens = $null
+        $errors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $Module), [ref]$tokens, [ref]$errors)
+        if (@($errors).Count) { return @("$Module does not parse") }
+        return @($tokens | Where-Object { $_.Kind -ne [Management.Automation.Language.TokenKind]::Comment -and $_.Text -match 'lineage' } |
+            ForEach-Object { $_.Text })
+    }
+    $retiredLineage = @("'lineage'", ('"identity.lineage is retired (decision 35(h) ruling 3): seed-publish generates the lineage, ' +
+        'and the run identity takes it from the binding step''s scope.lineage"'))
+    foreach ($module in 'qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-secrets.ps1', 's8-driver-steps.ps1', 's8-build.ps1',
+        's8-image.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-capacity.ps1', 's8-log-channel.ps1', 's8-evidence-store.ps1') {
+        $named = @(Get-LineageTokens $module)
+        $expected = @()
+        if ($module -ceq 'qualify-disposable-writer.ps1') { $expected = $retiredLineage }
+        Assert (($named -join "`n") -ceq ($expected -join "`n")) "$module names a lineage before the seed step (decision 35(h) ruling 3): $(@($named | Select-Object -First 3) -join '; ')"
+    }
+    $evidenceAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1'), [ref]$null, [ref]$null)
+    $lineageReaders = @($evidenceAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+        Where-Object { $_.Body.Extent.Text -match 'lineage' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    Assert (($lineageReaders -join ',') -ceq 'Assert-VLiteS8RunIdentity,ConvertFrom-VLiteS8WitnessEvent,Test-VLiteS8AuthorityShow') "The evidence module reads a lineage outside its post-seed readers: $($lineageReaders -join ', ')"
 
     # The plan is derived from runId alone (decisions 20(e), (f) and (i)), and the run actor's grant
     # also from runActor (decision 36 item 6).
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
-    # Twelve resources: decision 35(h)'s evidence container s8-evidence is the fourth container.
+    # Fourteen resources: decision 35(h)'s evidence container s8-evidence is the fourth container, and
+    # the seed and binding driver steps (decision 35(h) ruling 3) each own a job after the driver job.
     $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
-        @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId)
+        @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId) +
+        @(foreach ($step in 'seed', 'binding') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" })
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
-    Assert ($plan.resources.Count -eq 12) 'The plan does not have its 12 resources'
+    Assert ($plan.resources.Count -eq 14) 'The plan does not have its 14 resources'
     $evidenceEntry = @($plan.resources | Where-Object { $_.id -ceq $containerIds['s8-evidence'] })
     Assert ($evidenceEntry.Count -eq 1 -and $evidenceEntry[0].type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
         $evidenceEntry[0].name -ceq "vhas8$runId/default/s8-evidence" -and $evidenceEntry[0].parentId -ceq "$accountId/blobServices/default" -and
@@ -1596,7 +1670,17 @@ try {
     $gwValues = Get-VLiteS8SecretValues $d2Plan 'gw' $material $clientW0
     Assert ((@($gwValues.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.gw -join ',') -and $gwValues['gw-seed-g1'] -ceq $material.seed -and
         $gwValues['gateway-config-g1'] -ceq $d2Plan.documents['gateway-config'].text -and $gwValues['verify-g1'] -ceq $material.bundle) 'gw values differ'
-    Assert ((@((Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0).Keys) -join ',') -ceq 'archive-target-g1,control-target-g1') 'drv values differ'
+    # Decision 35(h) ruling 3: the closed sets are decision 25 ruling 1's, with exactly archive-policy-g1 added to drv's,
+    # because its seed step's seed-publish requires --archive-policy-file. Its bytes are w0's: the one hashed
+    # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy).
+    Assert (($script:VLiteS8SecretNames.drv -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1' -and
+        ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-trust-g1,control-target-g1,verify-g1' -and
+        ($script:VLiteS8SecretNames.gw -join ',') -ceq 'control-target-g1,gateway-config-g1,gw-seed-g1,verify-g1') ('The closed secret sets are not decision 25 ' +
+        'ruling 1''s with exactly archive-policy-g1 added to drv''s (decision 35(h) ruling 3: seed-publish requires --archive-policy-file)')
+    $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0
+    Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1') 'drv values differ'
+    Assert ($drvValues['archive-policy-g1'] -ceq $values['archive-policy-g1'] -and
+        $drvValues['archive-policy-g1'] -ceq [IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))) 'drv''s archive policy is not w0''s exact bytes, the hashed configurations.budget record'
     # F2e ruling 1: the absent reader's secret set, and with it its reader.json projection, is dropped.
     # Decision 35(h): so is the deferred second writer's, so the sets are exactly w0's, gw's and drv's.
     Assert ((Get-VLiteS8SortedKeys $script:VLiteS8SecretNames) -ceq 'drv,gw,w0') "The secret sets are not exactly drv's, gw's and w0's: $(Get-VLiteS8SortedKeys $script:VLiteS8SecretNames)"
@@ -1720,7 +1804,10 @@ try {
         $entry = ConvertFrom-VLiteS8Json $line
         $d3History[$entry.resourceId] = @($d3History[$entry.resourceId] | Where-Object { $_ }) + @($entry.result)
     }
-    foreach ($id in $d3Ids) { Assert (($d3History[$id] -join ',') -ceq 'Planned,Dispatched,Confirmed') "Ledger history of $id is not Planned, Dispatched, Confirmed" }
+    foreach ($id in $d3Ids) {
+        $expected = if ($id -ceq $jobId) { 'Planned,Dispatched,Dispatched,Dispatched,Confirmed,Confirmed' } else { 'Planned,Dispatched,Confirmed' }
+        Assert (($d3History[$id] -join ',') -ceq $expected) "Ledger history of $id differs: $($d3History[$id] -join ',')"
+    }
     $appPuts = @($d3.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.Substring(0, $_.path.IndexOf('?')) -cin $d3Ids })
     Assert ($appPuts.Count -eq 3) 'Not one PUT per app'
     $seedPuts = @($d3.Arm.Requests | Where-Object { $null -ne $_.body -and $_.body.Contains($d3Seed) })
@@ -1766,7 +1853,7 @@ try {
         generator = [ordered]@{ harness = 'vlite-s8-secrets/1'; tool = 'vlite-server gateway-keygen'; toolSha256 = $manifest.tools.vliteServer.sha256 }
         kid = 's8-kid'; generation = 1; verifyBundleSha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle))
         apps = [ordered]@{ w0 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w0 }
-            drv = [ordered]@{ count = 2; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
+            drv = [ordered]@{ count = 3; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
     Assert ((ConvertTo-VLiteS8Canonical $evidence) -ceq (ConvertTo-VLiteS8Canonical $expectedEvidence)) "Injection evidence differs: $(ConvertTo-VLiteS8Canonical $evidence)"
     # The seed exists only in memory and the gw PUT: not in the ledger, its file, the evidence,
     # the output, or what ARM returns.
@@ -2685,6 +2772,7 @@ try {
     function ConvertTo-E3Lines($Requests) {
         $lines = [Collections.Generic.List[string]]::new()
         foreach ($request in @($Requests)) {
+            if ($request.retry) { continue }
             if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
             if ($request.purpose -ceq 'until-operation-terminal' -or $request.path -clike '*/providers/Microsoft.Test/operations/*') { continue }
             $line = "$($request.method) $($request.path)"
@@ -2796,7 +2884,7 @@ try {
     # Each planned body is the ledger's: hash and operation, an identity grant's principal from its
     # identity's readback, the run actor's grant's principal and type as the plan's runActor names
     # them (decision 36 item 6), an app's secret names (the values exist only in its PUT).
-    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
+    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' -and -not $_.retry })) {
         $id = $command.path.Substring(0, $command.path.IndexOf('?'))
         $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
         Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
@@ -2933,11 +3021,135 @@ try {
     Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
 
+    # Decision 35(h) ruling 3 (coordinator, 2026-12-04): the production catalog binds the two drv steps that exist
+    # today, seed-publish and S5's campaign-binding (2e6cbfee, HA batch 46). Their run-time values are the run
+    # identity's installationId, scopeId and tenantId, the derived seed ID and the control object.
+    $productionSteps = @(
+        ("seed|vha-s8-$runId-drv-seed|authority seed-publish --target-file /run/vlite/archive-target.json --installation-id <installation> " +
+            '--scope-id <scope> --archive-policy-file /run/vlite/archive-policy.json --staging-dir /data --seed-id <seed> --dimensions 8 ' +
+            '--tenant-id <tenant> --approve-no-readers absent-v1|{"installation":"installation","scope":"scope","seed":"seed","tenant":"tenant"}'),
+        ("binding|vha-s8-$runId-drv-binding|tenant-deployment campaign-binding --tenant <tenant> --authority-target-file " +
+            '/run/vlite/archive-target.json --target-file /run/vlite/control-target.json --object <object> --admin-dir /admin|{"object":"object","tenant":"tenant"}'))
+    $admittedSteps = @($d2Plan.driverSteps | ForEach-Object { "$($_.step)|$($_.job)|$(@($_.args) -join ' ')|$(ConvertTo-VLiteS8Canonical $_.values)" })
+    Assert (($admittedSteps -join "`n") -ceq ($productionSteps -join "`n")) "The production catalog is not the seed and binding steps:`n$($admittedSteps -join "`n")"
+    Assert ("vha-s8-$runId-drv-binding".Length -eq 31 -and $script:VLiteS8SeedDimensions -ceq '8') 'The binding job name is not 31 characters, or the seed does not pin 8 dimensions'
+    # The seed ID is the first 32 hex characters of SHA-256("vlite.dd009-s8-seed-id/1|<runId>"), so a retried run
+    # names the same seed. The golden values were computed outside PowerShell.
+    Assert ((Get-VLiteS8SeedId $runId) -ceq '2a86946d68dedbf501061905a9466239' -and (Get-VLiteS8SeedId 'aaaaaaaaaaaa') -ceq 'd6047625fb01fcd6209bf8d47d60b485') 'The seed ID is not the first 32 hex characters of SHA-256(vlite.dd009-s8-seed-id/1|<runId>)'
+    foreach ($bad in @('ABCDEF123456', '123456abcde', '123456abcdef0', '', "123456abcdef`n", 'zzzzzzzzzzzz')) {
+        Refuses { Get-VLiteS8SeedId $bad } 'the seed ID derives from a run ID of 12 lowercase hex characters'
+    }
+    # Each run-time value follows the product's own check (drift-guarded below), admitted at its step.
+    $seedStep = Get-VLiteS8PlanStep $d2Plan 'seed'
+    $seedValues = [ordered]@{ installation = $manifest.identity.installationId; scope = $manifest.identity.scopeId; seed = (Get-VLiteS8SeedId $runId)
+        tenant = $manifest.identity.tenantId }
+    Assert ((ConvertTo-VLiteS8Canonical (Assert-VLiteS8StepValues $seedStep $seedValues)) -ceq (ConvertTo-VLiteS8Canonical $seedValues)) 'The seed step does not admit the run identity and its seed ID'
+    foreach ($case in @(@('installation', 'A1B2C3D4E5F60718'), @('installation', 'a1b2c3d4e5f6071'), @('installation', 'installation-1'),
+        @('scope', 'scope/1'), @('scope', ''), @('scope', ('s' * 129)), @('scope', "scope-1`n"), @('seed', '2A86946D68DEDBF501061905A9466239'),
+        @('seed', 'a86946d68dedbf501061905a9466239'), @('tenant', 'synthetic-1'), @('tenant', ('F' * 32)), @('tenant', ('f' * 33)))) {
+        $changed = [ordered]@{}
+        foreach ($key in @($seedValues.Keys)) { $changed[$key] = $seedValues[$key] }
+        $changed[$case[0]] = $case[1]
+        Refuses { Assert-VLiteS8StepValues $seedStep $changed } "driver step 'seed' value $($case[0]) does not match its grammar \($($case[0])\)"
+    }
+    $bindingStep = Get-VLiteS8PlanStep $d2Plan 'binding'
+    foreach ($object in @('control.json', 'a.b_c-d', '...', ('o' * 128), 'owner.json.v2', 'sets')) {
+        $null = Assert-VLiteS8StepValues $bindingStep @{ tenant = $manifest.identity.tenantId; object = $object }
+    }
+    foreach ($object in @('Control.json', 'a/b', '.', '..', 'owner.json', 'catalog.json', 'authority.json', 'auto-failover.json',
+        'lifecycle-guard.json', ('o' * 129), '', 'a b', "control.json`n")) {
+        Refuses { Assert-VLiteS8StepValues $bindingStep @{ tenant = $manifest.identity.tenantId; object = $object } } "driver step 'binding' value object does not match its grammar \(object\)"
+    }
+    # Drift guards: each step's flags, values, paths and dimensions are the product's own, read from this checkout.
+    function Get-RustTrimmed([string]$Path) { @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo $Path)) | ForEach-Object { $_.Trim() }) }
+    function Get-RustBlock([string[]]$Lines, [string]$First, [string]$Last) {
+        # The trimmed lines after the one line equal to $First, up to the next line equal to $Last.
+        $starts = @(for ($i = 0; $i -lt $Lines.Count; $i++) { if ($Lines[$i] -ceq $First) { $i } })
+        if ($starts.Count -ne 1) { return @("$($starts.Count) lines are $First") }
+        for ($j = $starts[0] + 1; $j -lt $Lines.Count; $j++) {
+            if ($Lines[$j] -ceq $Last) {
+                if ($j -eq $starts[0] + 1) { return @() }
+                return @($Lines[($starts[0] + 1)..($j - 1)])
+            }
+        }
+        return @("$First does not close")
+    }
+    function Get-RustFlags([string[]]$Lines) { @(foreach ($line in $Lines) { foreach ($match in [regex]::Matches($line, '"(--[a-z][a-z-]*)"')) { $match.Groups[1].Value } }) }
+    function Test-RustLine([string[]]$Lines, [string]$Line) { @($Lines | Where-Object { $_ -ceq $Line }).Count -eq 1 }
+    $authorityLines = Get-RustTrimmed 'src/server/writer_authority.rs'
+    $seedAllowed = @('--target-file', '--shared-key-file') + @(Get-RustFlags (Get-RustBlock $authorityLines '"seed-publish" => allowed.extend([' ']),'))
+    Assert ((Test-RustLine $authorityLines 'let mut allowed = vec!["--target-file", "--shared-key-file"];') -and ($seedAllowed -join ',') -ceq
+        '--target-file,--shared-key-file,--installation-id,--scope-id,--archive-policy-file,--staging-dir,--seed-id,--dimensions,--tenant-id,--approve-no-readers') "authority seed-publish admits other flags: $($seedAllowed -join ', ')"
+    $seedRequired = @([regex]::Matches((Get-IdentityRustBody 'src/server/writer_authority/seed_publication.rs' '\Apub\(super\) fn command\(\z'),
+        'required\("(--[a-z][a-z-]*)"\)') | ForEach-Object { $_.Groups[1].Value })
+    Assert (($seedRequired -join ',') -ceq '--target-file,--installation-id,--scope-id,--archive-policy-file,--staging-dir,--seed-id,--dimensions') "authority seed-publish requires other flags: $($seedRequired -join ', ')"
+    Assert ((Test-RustLine $seedLines 'const ABSENT_V1: &str = "absent-v1";') -and (Test-RustLine $seedLines 'if version.to_str() != Some(ABSENT_V1) {') -and
+        (Test-RustLine $seedLines 'values.remove("--tenant-id"),') -and (Test-RustLine $seedLines 'values.remove("--approve-no-readers"),') -and
+        (Test-RustLine $seedLines '"--tenant-id and --approve-no-readers are required together",') -and
+        (Test-RustLine $seedLines '.ok_or_else(|| usage("--seed-id must be 32 lowercase hexadecimal characters"))?;')) 'seed-publish no longer takes --seed-id as 32 lowercase hex and the pair --tenant-id --approve-no-readers absent-v1'
+    Assert ((Test-RustLine (Get-RustTrimmed 'src/lib.rs') 'pub const MAX_DIMENSIONS: usize = 65_536;') -and
+        (Test-RustLine (Get-RustTrimmed 'src/server/tenant_provisioning/seed.rs') 'if !(1..=MAX_DIMENSIONS).contains(&dimensions) {') -and
+        (Test-RustLine (Get-RustTrimmed 'src/server/tenant_provisioning.rs') 'seed::SeedConfig::new(dimensions, seed::Encryption::None, br#"{"mode":"empty"}"#)?;') -and
+        [int]$script:VLiteS8SeedDimensions -ge 1 -and [int]$script:VLiteS8SeedDimensions -le 65536) 'The seed is no longer an empty, unencrypted manifest whose dimensions are 1..MAX_DIMENSIONS, so its pinned 8 needs a new ruling'
+    $adminLines = Get-RustTrimmed 'src/server/tenant_provisioning/admin.rs'
+    $bindingAllowed = @(Get-RustFlags (Get-RustBlock $adminLines 'let mut allowed = vec![' '];'))
+    Assert ((Test-RustLine $adminLines 'const AUTHORITY: [&str; 2] = ["--authority-target-file", "--authority-shared-key-file"];') -and
+        (Test-RustLine $adminLines 'None if verb == "campaign-binding" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),') -and
+        ($bindingAllowed -join ',') -ceq '--target-file,--object,--shared-key-file,--admin-dir') "tenant-deployment campaign-binding admits other flags: $($bindingAllowed -join ', ')"
+    $bindingAllowed += @('--tenant', '--authority-target-file', '--authority-shared-key-file')
+    $bindingArm = @(Get-RustBlock $adminLines 'None if verb == "campaign-binding" => {' '}')
+    Assert ((Test-RustLine $adminLines 'target_file: PathBuf::from(required("--target-file")?),') -and (Test-RustLine $adminLines 'object: utf8("--object", required("--object")?)?,') -and
+        (Test-RustLine $adminLines 'let admin_dir = PathBuf::from(required("--admin-dir")?);') -and
+        (Test-RustLine $adminLines '.ok_or_else(|| usage("--admin-dir must be an existing admin directory"))?;') -and
+        $bindingArm -ccontains 'authority_files.ok_or_else(|| usage("--authority-target-file is required"))?;' -and
+        $bindingArm -ccontains 'tenant: utf8("--tenant", required("--tenant")?)?,') 'campaign-binding no longer requires --target-file, --object, --admin-dir (an existing directory), --tenant and --authority-target-file'
+    $bindingRequired = @('--target-file', '--object', '--admin-dir', '--tenant', '--authority-target-file')
+    foreach ($check in @(@('seed', $seedAllowed, (@($seedRequired) + @('--tenant-id', '--approve-no-readers'))), @('binding', $bindingAllowed, $bindingRequired))) {
+        $arguments = @((Get-VLiteS8PlanStep $d2Plan $check[0]).args)
+        $flags = @($arguments | Where-Object { $_.StartsWith('--') })
+        $unknown = @($flags | Where-Object { $_ -cnotin $check[1] })
+        $missing = @($check[2] | Where-Object { $_ -cnotin $flags })
+        Assert ($unknown.Count -eq 0 -and $missing.Count -eq 0 -and @($flags | Sort-Object -Unique).Count -eq $flags.Count) "The $($check[0]) step's flags are not the product's: unknown [$($unknown -join ', ')], missing [$($missing -join ', ')]"
+        for ($i = 2; $i -lt $arguments.Count; $i += 2) {
+            Assert ($arguments[$i].StartsWith('--') -and $i + 1 -lt $arguments.Count -and -not $arguments[$i + 1].StartsWith('--')) "The $($check[0]) step's arguments are not one value per flag"
+        }
+    }
+    # The object grammar is control_state::valid_object_name without a slash.
+    Assert ((Get-IdentityRustBody 'src/server/control_state.rs' '\Apub\(super\) fn valid_object_name\(name: &str\) -> bool \{\z') -ceq (@(
+        '(1..=256).contains(&name.len())', '&& name.bytes().all(|b| {',
+        "b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'/' | b'-')", '})', '&& name', ".split('/')",
+        '.all(|segment| !matches!(segment, "" | "." | ".."))', '&& !matches!(', 'name,', '"owner.json"', '| "catalog.json"', '| "authority.json"',
+        '| "auto-failover.json"', '| "lifecycle-guard.json"', ')', '&& !name.starts_with("sets/")', '&& !name.starts_with("reader-pins/")',
+        '&& !name.starts_with("tenant-operations/")') -join ' ')) 'control_state::valid_object_name changed, which the binding step''s object grammar follows'
+    # The image's runtime stage creates /data and /admin for its unprivileged user: seed-publish stages in /data
+    # (drv's EmptyDir), and campaign-binding needs --admin-dir to be an existing directory it can lock.
+    $dockerfile = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'Dockerfile')) | ForEach-Object { $_.Trim() })
+    $runtimeAt = [Array]::IndexOf([string[]]$dockerfile, 'FROM debian:bookworm-slim AS runtime')
+    $runtimeStage = @(for ($i = $runtimeAt + 1; $runtimeAt -ge 0 -and $i -lt $dockerfile.Count -and -not $dockerfile[$i].StartsWith('FROM '); $i++) { $dockerfile[$i] })
+    Assert ($runtimeStage -ccontains '&& mkdir /data \' -and $runtimeStage -ccontains '&& mkdir /admin \' -and $runtimeStage -ccontains '&& chown vlite:vlite /data /admin \' -and
+        $runtimeStage -ccontains 'USER 10001:10001' -and $dockerfile -ccontains 'FROM runtime AS api') 'The api image no longer creates /data and /admin for its unprivileged user'
+    Assert ((@($script:VLiteS8DriverDirectories) -join ',') -ceq '/admin,/data') 'A step may write somewhere other than /data and /admin'
+    # The policy drv projects: backup_policy.rs Policy's fields, each struct denying unknown fields, whose target is
+    # cloud_backup.rs Target, which holds no secret; seed-publish admits it only on its own target, enabled.
+    $policyLines = Get-RustTrimmed 'src/server/backup_policy.rs'
+    $backupLines = Get-RustTrimmed 'src/server/cloud_backup.rs'
+    foreach ($struct in @(@('Policy', $policyLines), @('ArchivePolicy', $policyLines), @('DisposableWriterPolicy', $policyLines), @('Target', $backupLines))) {
+        $at = [Array]::IndexOf([string[]]$struct[1], "pub(super) struct $($struct[0]) {")
+        [string[]]$fields = @(Get-RustBlock $struct[1] "pub(super) struct $($struct[0]) {" '}' | ForEach-Object { if ($_ -cmatch '\Apub ([a-z_]+):') { $Matches[1] } })
+        [Array]::Sort($fields, [StringComparer]::Ordinal)
+        $expected = @(switch ($struct[0]) { 'Target' { 'account', 'auth', 'client_id', 'container', 'coordination_container', 'endpoint', 'prefix' }
+            default { $script:VLiteS8PolicyFields[$struct[0]] } })
+        Assert ($at -gt 0 -and $struct[1][$at - 1] -ceq '#[serde(deny_unknown_fields)]' -and ($fields -join ',') -ceq ($expected -join ',')) "$($struct[0]) no longer denies unknown fields or has other fields: $($fields -join ', ')"
+    }
+    Assert ((Test-RustLine $backupLines '/// Where the sets live. Holds no secret: managed identity needs none and the') -and
+        ((Get-IdentityRustBody 'src/server/backup_policy.rs' '\Apub\(super\) fn check_writer_target\(target: &Target, expected: &Target\) -> Result<\(\), ApiError> \{\z') -cmatch
+            [regex]::Escape('if target.account != expected.account || target.container != expected.container || target.coordination_container != expected.coordination_container || target.prefix != expected.prefix || target.endpoint != expected.endpoint {')) -and
+        (Test-RustLine $policyLines 'if !policy.enabled || policy.archive_interval_ms().is_none() {') -and
+        (Test-RustLine $policyLines 'let archive = self.archive.as_ref().filter(|a| a.enabled)?;')) 'seed-publish no longer admits the policy on its own target, enabled and archiving, or the target may hold a secret'
+
     # Item 5 (F2g): driver step jobs vha-s8-<run>-drv-<step>, one per driver command line, under the
-    # coordinator's seven conditions, over the fake ARM. The production catalog stays empty until the
-    # driver slice binds its command lines, so the suite installs a fixture catalog: a step with a
-    # run-time value, one without, and one whose job name is exactly 32 characters.
-    Assert (@($script:VLiteS8DriverSteps).Count -eq 0) 'The production driver step catalog is not empty before the driver slice'
+    # coordinator's seven conditions, over the fake ARM. The suite installs a fixture catalog for them:
+    # a step with a run-time value, one without, and one whose job name is exactly 32 characters.
     $f2gProduction = $script:VLiteS8DriverSteps
     $f2gOperation = (Get-VLiteS8Sha256 $utf8.GetBytes('f2g-operation')).Substring(0, 32)
     $f2gCatalog = @(
@@ -2951,9 +3163,12 @@ try {
     $f2gOwned = @(foreach ($entry in @($f2gPlan.resources) + @($f2gPlan.grants)) { $entry.id })
     $f2gCleanup = Copy-Doc $cleanup
     $f2gCleanup.planSha256 = $f2gPlan.planSha256
-    function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10) {
+    function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10, [int]$JobFailures = 0,
+        [switch]$WithoutDrv, [string]$JobOperationKind = 'AzureAsyncOperation') {
         # A run through slice D3 (D2 creates, keygen, the apps and the driver job) on its own fake ARM.
         $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = $JobFailures
+        $arm.JobCreateOperationKind = $JobOperationKind
         $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } `
             -PollSeconds $PollSeconds -DeadlineSeconds $Deadline
         $baseline = Read-VLiteS8Baseline $f2gPlan $transport
@@ -2967,7 +3182,8 @@ try {
             Ledger = [Collections.Generic.List[object]]::new() }
         Invoke-VLiteS8Provision $f2gPlan $run.Ledger $run.Transport $run.Persist
         $run.Material = Invoke-D3Keygen $f2gPlan
-        $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $script:VLiteS8AppOrder $run.Material $run.Transport $run.Persist
+        $roles = if ($WithoutDrv) { @('w0', 'gw') } else { $script:VLiteS8AppOrder }
+        $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $roles $run.Material $run.Transport $run.Persist
         $run.Start = $arm.Requests.Count
         return $run
     }
@@ -2978,6 +3194,173 @@ try {
         })
     }
     function Get-F2gWrites($Run) { @($Run.Arm.Requests | Select-Object -Skip $Run.Start | Where-Object { $_.method -cin @('POST', 'DELETE') }) }
+
+    # Coordinator ruling 2: every failed job attempt is retained and deleted before a bounded retry.
+    function Assert-JobRetryEvidence($Run, [string]$Id, [int]$Failures) {
+        $attempts = @($Run.Ledger | Where-Object { $_.resourceId -ceq $Id })
+        Assert ($attempts.Count -eq $Failures + 1) 'Job retry: wrong attempt count'
+        for ($i = 0; $i -lt $Failures; $i++) {
+            $op = $attempts[$i]
+            Assert ($op.jobCreate.outcome -ceq 'Failed' -and $op.jobCreate.operationBody -match '"status":\s*"Failed"' -and
+                $op.jobCreate.operationSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($op.jobCreate.operationBody))) 'Job retry: failed operation body not retained with its hash'
+            Assert ($op.jobCreate.readbackBody -match '"triggerType":\s*"Schedule"' -and
+                $op.jobCreate.readbackSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($op.jobCreate.readbackBody))) 'Job retry: failed GET body not retained with its hash'
+            Assert ($op.result -ceq 'Absent' -and $op.cleanupState -ceq 'Confirmed') 'Job retry: failed attempt not deleted'
+            $expected = (Get-VLiteS8OperationId (Get-VLiteS8OwnedEntry $f2gPlan $Id)) + "-retry$($i + 1)"
+            Assert ($attempts[$i + 1].operationId -ceq $expected) 'Job retry: non-deterministic operation ID'
+        }
+        $writes = @($Run.Arm.Requests | Where-Object { $_.path -clike "$Id[?]*" -and $_.method -cin @('PUT', 'DELETE') })
+        Assert (($writes[0..($Failures * 2)] | ForEach-Object { $_.method }) -join ',' -ceq
+            ((@(for ($i = 0; $i -lt $Failures; $i++) { 'PUT'; 'DELETE' }) + @('PUT')) -join ',')) 'Job retry: re-create without delete'
+        Assert (@($writes | Where-Object { $_.method -ceq 'DELETE' -and -not $_.headers['If-Match'] }).Count -eq 0) 'Job retry: missing conditional delete'
+        $text = [IO.File]::ReadAllText($Run.Path)
+        foreach ($value in (Get-VLiteS8SecretValues $f2gPlan 'drv' $Run.Material (Get-D2Op $Run $identityId.drv).clientId).Values) {
+            Assert (-not $text.Contains($value)) 'Job retry: retained a secret value'
+        }
+        Assert ((Read-VLiteS8Ledger $Run.Path $f2gPlan).Count -eq $Run.Ledger.Count) 'Job retry: ledger cannot reload attempts'
+    }
+    $retryDrv = New-F2gRun 'retry-drv' -JobFailures 1
+    Assert-JobRetryEvidence $retryDrv $jobId 1
+    $retryLocation = New-F2gRun 'retry-location' -JobFailures 1 -JobOperationKind Location
+    $locationAttempts = @($retryLocation.Ledger | Where-Object { $_.resourceId -ceq $jobId })
+    Assert ($locationAttempts.Count -eq 2 -and $locationAttempts[0].jobCreate.outcome -ceq 'Failed' -and
+        $locationAttempts[0].jobCreate.operationBody -ceq 'operation complete' -and
+        $locationAttempts[0].jobCreate.operationSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes('operation complete')) -and
+        $locationAttempts[0].jobCreate.readbackBody -match '"triggerType":\s*"Schedule"' -and $locationAttempts[1].jobCreate.matched) `
+        'Job retry: Location failed resource outcome or opaque terminal body was lost'
+    Assert ((Read-VLiteS8Ledger $retryLocation.Path $f2gPlan).Count -eq $retryLocation.Ledger.Count) 'Job retry: opaque Location evidence cannot reload'
+    $retryStep = New-F2gRun 'retry-step'
+    $retryStep.Arm.JobCreateFailures = 2
+    $null = Invoke-VLiteS8DriverStep $f2gPlan $retryStep.Ledger 'show' @{} $retryStep.Material $retryStep.Transport $retryStep.Persist
+    Assert-JobRetryEvidence $retryStep $f2gJob.show 2
+    Assert (@($retryStep.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 1) 'Job retry: did not start exactly once'
+    $retryLimit = New-F2gRun 'retry-limit'
+    $retryLimit.Arm.JobCreateFailures = 4
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryLimit.Ledger 'show' @{} $retryLimit.Material $retryLimit.Transport $retryLimit.Persist } `
+        'job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID'
+    Assert (@($retryLimit.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show }).Count -eq 3 -and
+        @($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: exceeded limit or started Failed'
+    $interruptedDelete = Copy-Doc @($retryLimit.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show } | Select-Object -Last 1)[0]
+    $interruptedDelete.cleanupState = 'Dispatched'
+    $beforeDeleteReplay = @($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count
+    Refuses { Remove-VLiteS8LedgeredResource $f2gPlan $interruptedDelete $retryLimit.Transport { param($Record) } } 'no delete replay or re-create'
+    Assert (@($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq $beforeDeleteReplay) 'Job retry: interrupted failed-job delete replayed'
+    Remove-VLiteS8Run $f2gPlan $retryLimit.Ledger $retryLimit.Baseline $retryLimit.Transport $f2gCleanup $retryLimit.Persist
+    Assert (-not $retryLimit.Arm.Items.ContainsKey($f2gJob.show)) 'Job retry: normal cleanup did not delete final failure'
+    $retryMismatch = New-F2gRun 'retry-mismatch' -WithoutDrv
+    $retryMismatch.Arm.Hooks.Add(@{ method = 'PUT'; path = "$jobId[?]*"; times = 1; after = $true
+        action = { param($Arm) $Arm.Items[$jobId].doc.properties.configuration.replicaTimeout = 1 }.GetNewClosure() })
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryMismatch.Ledger (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $retryMismatch.Transport $retryMismatch.Persist `
+        -Injection @{ material = $retryMismatch.Material; ledger = $retryMismatch.Ledger } } 'differs from the admitted body'
+    Assert (@($retryMismatch.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: mismatched drv started'
+    Remove-VLiteS8Run $f2gPlan $retryMismatch.Ledger $retryMismatch.Baseline $retryMismatch.Transport $f2gCleanup $retryMismatch.Persist
+    Assert (-not $retryMismatch.Arm.Items.ContainsKey($jobId)) 'Job retry: mismatched drv was not cleaned up'
+    $retryNo404 = New-F2gRun 'retry-no-404'
+    $retryNo404.Arm.JobCreateFailures = 1
+    $retryInner = $retryNo404.Transport
+    $retryFlags = @{ deleted = $false }
+    $retryNo404Transport = {
+        param($Request)
+        if ($Request.action -ceq 'GetExact' -and $retryFlags.deleted -and $Request.id -ceq $f2gJob.show) {
+            return @{ id = $Request.id; status = 'Present'; settled = $true }
+        }
+        $result = & $retryInner $Request
+        if ($Request.action -ceq 'DeleteExact') { $retryFlags.deleted = $true }
+        return $result
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryNo404.Ledger 'show' @{} $retryNo404.Material $retryNo404Transport $retryNo404.Persist } 'cleanup absence not confirmed'
+    Assert (@($retryNo404.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show }).Count -eq 1 -and
+        @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: re-created without exact 404'
+    $beforeDeleteReplay = @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count
+    $retryNo404Reloaded = Read-VLiteS8Ledger $retryNo404.Path $f2gPlan
+    $retryNo404Op = @($retryNo404Reloaded | Where-Object { $_.resourceId -ceq $f2gJob.show })[0]
+    Remove-VLiteS8LedgeredResource $f2gPlan $retryNo404Op $retryNo404.Transport $retryNo404.Persist
+    Assert ($retryNo404Op.result -ceq 'Absent' -and @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq $beforeDeleteReplay) `
+        'Job retry: accepted interrupted deletion did not reconcile without replay'
+    $retryUnknown = New-F2gRun 'retry-unknown'
+    $retryUnknown.Arm.Faults.Add(@{ method = 'PUT'; path = "$($f2gJob.show)[?]*"; status = 500
+        body = '{"error":{"code":"InternalServerError"}}'; times = 1 })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryUnknown.Ledger 'show' @{} $retryUnknown.Material $retryUnknown.Transport $retryUnknown.Persist } 'Unknown.*no retry'
+    Assert ((Get-D2Op $retryUnknown $f2gJob.show).result -ceq 'Unknown' -and
+        @($retryUnknown.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$($f2gJob.show)[?]*" }).Count -eq 1) 'Job retry: Unknown was retried'
+    $retryUnknownOperation = New-F2gRun 'retry-unknown-operation'
+    $retryUnknownOperation.Arm.JobCreateFailures = 1
+    $retryUnknownOperation.Arm.Hooks.Add(@{ method = 'PUT'; path = "$($f2gJob.show)[?]*"; times = 1; after = $true
+        action = { param($Arm) foreach ($op in $Arm.Operations.Values) { $op.outcome = 'Unknown' } } })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryUnknownOperation.Ledger 'show' @{} $retryUnknownOperation.Material `
+        $retryUnknownOperation.Transport $retryUnknownOperation.Persist } 'operation not settled before the deadline'
+    Assert (@($retryUnknownOperation.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$($f2gJob.show)[?]*" }).Count -eq 1 -and
+        @($retryUnknownOperation.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: unknown operation replayed'
+    $retryApp = New-F2gRun 'retry-app'
+    # A step-independent container app has the same existing Failed/no-retry behavior.
+    Remove-VLiteS8LedgeredResource $f2gPlan (Get-D2Op $retryApp $appId.w0) $retryApp.Transport $retryApp.Persist
+    $retryAppLedger = [Collections.Generic.List[object]]::new()
+    foreach ($op in $retryApp.Ledger) { if ($op.resourceId -cne $appId.w0) { $retryAppLedger.Add($op) } }
+    $retryApp.Arm.Outcome = 'Failed'
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryAppLedger (Get-VLiteS8OwnedEntry $f2gPlan $appId.w0) $retryApp.Transport { param($Record) } `
+        -Injection @{ material = $retryApp.Material; ledger = $retryAppLedger } } 'provisioned Failed; the run stops'
+    Assert (@($retryAppLedger | Where-Object { $_.resourceId -ceq $appId.w0 }).Count -eq 1) 'Job retry: applied retry to app'
+    # Every durable prefix represents a process dying immediately after that flushed record.
+    foreach ($crashed in @(@{ run = $retryStep; id = $f2gJob.show }, @{ run = $retryDrv; id = $jobId }, @{ run = $retryUnknown; id = $f2gJob.show })) {
+        $lines = [IO.File]::ReadAllLines($crashed.run.Path)
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $record = ConvertFrom-VLiteS8Json $lines[$i]
+            if ($record.resourceId -cne $crashed.id) { continue }
+            $prefix = Join-Path $scratch 'retry-crash-prefix.jsonl'
+            [IO.File]::WriteAllText($prefix, (($lines[0..$i] -join "`n") + "`n"), $utf8)
+            $resumed = Read-VLiteS8Ledger $prefix $f2gPlan
+            $before = $crashed.run.Arm.Requests.Count
+            $newMaterial = Invoke-D3Keygen $f2gPlan
+            if ($crashed.id -ceq $jobId) {
+                Refuses { Invoke-VLiteS8Create $f2gPlan $resumed (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $crashed.run.Transport $crashed.run.Persist `
+                    -Injection @{ material = $newMaterial; ledger = $resumed } } 'never resumes or replays'
+            } else {
+                Refuses { Invoke-VLiteS8DriverStep $f2gPlan $resumed 'show' @{} $newMaterial $crashed.run.Transport $crashed.run.Persist } 'already ran|never resume'
+            }
+            Assert ($crashed.run.Arm.Requests.Count -eq $before) 'Job retry: resumed durable prefix replayed a request'
+        }
+    }
+    foreach ($change in @(@{ outcome = 'Failed' }, @{ matched = $false }, @{ provisioningState = 'Failed' })) {
+        $gate = Copy-Doc @($retryDrv.Ledger | Where-Object { $_.resourceId -ceq $jobId } | Select-Object -Last 1)[0]
+        $gate.resourceId = $f2gJob.show; $gate.executionStatus = 'Dispatched'
+        foreach ($key in $change.Keys) { $gate.jobCreate[$key] = $change[$key] }
+        $gateLedger = [Collections.Generic.List[object]]::new(); $gateLedger.Add($gate)
+        Refuses { Invoke-VLiteS8Transport Transport { throw 'Failed job reached StartJob' } `
+            @{ action = 'StartJob'; id = $f2gJob.show; ledger = $gateLedger } $f2gPlan $gate } 'a start needs its confirmed step job'
+    }
+    $retryCommands = Get-VLiteS8DriverStepCommands $f2gPlan 'show'
+    foreach ($retry in 1, 2) {
+        $branch = @($retryCommands | Where-Object { $_.retry -eq $retry })
+        Assert (($branch | ForEach-Object { "$($_.method) $($_.purpose)" }) -join ',' -ceq
+            'GET readback,DELETE delete,GET until-operation-terminal,GET until-absent,GET absence,GET absence,PUT create,GET until-operation-terminal,GET until-present,GET readback') 'Job retry: missing planned request'
+    }
+    $retryAccepted = New-F2gRun 'retry-accepted-crash' -WithoutDrv
+    $retryAccepted.Arm.JobCreateFailures = 1
+    $acceptedWriter = $retryAccepted.Persist
+    $acceptedCrash = @{ once = $true }
+    $crashWriter = {
+        param($Record)
+        & $acceptedWriter $Record
+        if ($Record.operationUrl -and $acceptedCrash.once) { $acceptedCrash.once = $false; throw 'process stopped after accepted record' }
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryAccepted.Ledger (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $retryAccepted.Transport $crashWriter `
+        -Injection @{ material = $retryAccepted.Material; ledger = $retryAccepted.Ledger } } 'Unknown; no retry'
+    $acceptedLines = [IO.File]::ReadAllLines($retryAccepted.Path)
+    $retryAccepted.Path = Join-Path $scratch 'retry-accepted-crash-prefix.jsonl'
+    [IO.File]::WriteAllText($retryAccepted.Path, (($acceptedLines[0..($acceptedLines.Count - 2)] -join "`n") + "`n"), $utf8)
+    $retryAccepted.Persist = New-VLiteS8LedgerWriter $retryAccepted.Path
+    $retryAccepted.Transport = New-VLiteS8ArmTransport -Send $retryAccepted.Arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) `
+        -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $reconciled = Read-VLiteS8Ledger $retryAccepted.Path $f2gPlan
+    $reconciledJob = @($reconciled | Where-Object { $_.resourceId -ceq $jobId })[0]
+    $null = Resolve-VLiteS8Operation $f2gPlan $reconciledJob $retryAccepted.Transport $retryAccepted.Persist
+    Assert ($reconciledJob.result -ceq 'Confirmed' -and $reconciledJob.jobCreate.outcome -ceq 'Failed' -and
+        $reconciledJob.jobCreate.operationBody -match '"status":\s*"Failed"' -and $reconciledJob.jobCreate.readbackBody -match '"triggerType":\s*"Schedule"') `
+        'Job retry: resumed accepted create did not retain failed operation and GET for cleanup'
+    Assert (@($retryAccepted.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$jobId[?]*" }).Count -eq 1) `
+        'Job retry: reconciliation replayed accepted create'
+    Remove-VLiteS8Run $f2gPlan $reconciled $retryAccepted.Baseline $retryAccepted.Transport $f2gCleanup $retryAccepted.Persist
+    Assert (-not $retryAccepted.Arm.Items.ContainsKey($jobId)) 'Job retry: reconciled failed create was not cleaned up'
 
     # Condition 1: one plan-owned job per step after the driver job, deleted at the jobs' cleanup
     # rank before any identity, and checked absent by postflight.
@@ -2999,8 +3382,13 @@ try {
     # Condition 6: the run's consumption cores are its apps at their maximum replicas, the driver
     # job and the largest step concurrency (one step job), at each body's cpu. Decision 35(h) leaves
     # one writer, so the apps and the driver hold 2 cores: w0 at 0.5, gw at 2 x 0.5 and drv at 0.5.
+    # The production catalog's two steps (ruling 3) add one step job at drv's 0.5; a plan without steps adds none.
+    $script:VLiteS8DriverSteps = @()
+    $f2gNoSteps = New-VLiteS8Plan $manifest $scratch
+    $script:VLiteS8DriverSteps = $f2gCatalog
     Assert ((Get-VLiteS8SortedKeys $f2gPlan.capacity) -ceq 'cores,quota,stepJobs' -and $f2gPlan.capacity.cores -eq 2.5 -and $f2gPlan.capacity.stepJobs -eq 1 -and
-        $f2gPlan.capacity.quota -ceq 'ManagedEnvironmentConsumptionCores' -and $d2Plan.capacity.cores -eq 2 -and $d2Plan.capacity.stepJobs -eq 0) 'The plan''s core demand is not 2 cores of apps and driver plus 0.5 per concurrent step job'
+        $f2gPlan.capacity.quota -ceq 'ManagedEnvironmentConsumptionCores' -and $d2Plan.capacity.cores -eq 2.5 -and $d2Plan.capacity.stepJobs -eq 1 -and
+        $f2gNoSteps.capacity.cores -eq 2 -and $f2gNoSteps.capacity.stepJobs -eq 0 -and @($f2gNoSteps.driverSteps).Count -eq 0) 'The plan''s core demand is not 2 cores of apps and driver plus 0.5 per concurrent step job'
     foreach ($case in @(@('gw', { param($b) $b.properties.template.containers[0].resources.Remove('cpu') }),
         @('drv', { param($b) $b.properties.template.containers[0].resources.cpu = 0 }),
         @('w0', { param($b) $b.properties.template.containers[0].resources.cpu = '0.5' }))) {
@@ -3048,7 +3436,24 @@ try {
         @(@{ step = 'x'; args = @('tenant-deployment', 'status'); values = @{ operation = 'operation' } }, 'must declare exactly the run-time values'),
         @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<operation>'); values = 'operation' }, 'must declare exactly the run-time values'),
         @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<operation>'); values = @{ operation = 'Operation' } }, "driver step 'x' value operation names no known grammar"),
-        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<tenant>'); values = @{ tenant = 'tenant' } }, 'value tenant names no known grammar')
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<widget>'); values = @{ widget = 'widget' } }, 'value widget names no known grammar'),
+        # Decision 35(h) ruling 3: only the seed pins its dimensions, because it publishes the empty manifest and so writes
+        # no vectors; a vector-writing row takes its dimension from an input.
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions', '16'); values = @{} }, "\Adriver step 'x' passes --dimensions other than the seed's: only authority seed-publish pins 8, because it publishes the empty manifest and writes no vectors, and a vector-writing row takes its dimension from an input \(decision 35\(h\) ruling 3\)\z"),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'work', '--dimensions', '8'); values = @{} }, 'passes --dimensions other than the seed''s'),
+        @(@{ step = 'x'; args = @('authority', 'show', '--dimensions', '8'); values = @{} }, 'passes --dimensions other than the seed''s'),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions', '<operation>'); values = @{ operation = 'operation' } }, 'passes --dimensions other than the seed''s'),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions'); values = @{} }, 'passes --dimensions other than the seed''s'),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions', '8', '--dimensions', '8'); values = @{} }, 'passes --dimensions other than the seed''s'),
+        # A step reads only drv's own projected files under /run/vlite, and writes only /data and /admin.
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/gateway.json'); values = @{} }, "\Adriver step 'x' names /run/vlite/gateway\.json: a step reads only drv's projected files \(/run/vlite/archive-policy\.json, /run/vlite/archive-target\.json, /run/vlite/control-target\.json\) and writes only /admin and /data\z"),
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/trust.json'); values = @{} }, "names /run/vlite/trust\.json: a step reads only drv's projected files"),
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/archive-target.json/'); values = @{} }, "names /run/vlite/archive-target\.json/: a step reads only"),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--staging-dir', '/tmp'); values = @{} }, "names /tmp: a step reads only"),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--staging-dir', '/data/seed'); values = @{} }, "names /data/seed: a step reads only"),
+        @(@{ step = 'x'; args = @('authority', 'seed-publish', '--staging-dir', '/DATA'); values = @{} }, "names /DATA: a step reads only"),
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file=/run/vlite/archive-target.json'); values = @{} }, "names --target-file=/run/vlite/archive-target\.json: a step reads only"),
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', 'run/vlite/archive-target.json'); values = @{} }, "names run/vlite/archive-target\.json: a step reads only")
     )) {
         $script:VLiteS8DriverSteps = @($case[0])
         Refuses { New-VLiteS8Plan $manifest $scratch } $case[1]
@@ -3121,9 +3526,9 @@ try {
     $f2gShape = @('GET absence', 'PUT create', 'GET until-operation-terminal', 'GET until-present', 'GET readback', 'POST start', 'GET until-listed', 'GET execution',
         'GET job-after-start', 'GET until-ended', 'GET job-after-execution', 'GET executions', 'GET readback', 'DELETE delete', 'GET until-operation-terminal',
         'GET until-absent', 'GET absence')
-    Assert ((@($f2gCommands | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.purpose)" }) -join ',') -ceq
+    Assert ((@($f2gCommands | Where-Object { -not $_.retry } | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.purpose)" }) -join ',') -ceq
         (@($f2gShape | ForEach-Object { "step create-job-drv-status $_" }) -join ',')) 'A step''s command list is not its create with its operation polls, one start, the checks, the wait and the delete with its operation polls'
-    $f2gPlanned = @($f2gCommands | ForEach-Object { @{ method = $_.method; path = $_.path.Replace('<execution>', $f2gResult.execution); purpose = $_.purpose } })
+    $f2gPlanned = @($f2gCommands | Where-Object { -not $_.retry } | ForEach-Object { @{ method = $_.method; path = $_.path.Replace('<execution>', $f2gResult.execution); purpose = $_.purpose } })
     Assert (((ConvertTo-E3Lines $f2gRequests) -join "`n") -ceq ((ConvertTo-E3Lines $f2gPlanned) -join "`n")) "The step's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $f2gRequests) -join "`n")"
     Assert-VLiteS8CommandScope $f2gPlan $f2gCommands
     $f2gPut = @($f2gRequests | Where-Object { $_.method -ceq 'PUT' })
@@ -3161,7 +3566,8 @@ try {
     # poll (owner review S1), so the Dispatched delete is recorded twice: before the DELETE, then
     # with its receipt, which the final record keeps.
     $f2gHistory = Get-F2gHistory $f2g $f2gJob.status
-    Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
+    Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False',
+        'Dispatched|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
         'Confirmed|NotStarted|Dispatched|False||False', 'Confirmed|NotStarted|Running|True||False', 'Confirmed|NotStarted|Succeeded|True||False',
         'Confirmed|NotStarted|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True|Location|True',
         'Absent|Confirmed|Succeeded|True|Location|True') -join "`n")) "The step job's ledger history differs:`n$($f2gHistory -join "`n")"
@@ -3170,7 +3576,7 @@ try {
     # the delete's accepted operation is journaled with its kind before its first poll, then polled
     # at that URL to its end before the absence reads (F6). The command list says each.
     $f2gPlannedPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
-    $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' })[0]
+    $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' -and -not $_.retry })[0]
     Assert ($f2gPut[0].headers['If-None-Match'] -ceq '*' -and (ConvertTo-VLiteS8Canonical $f2gPlannedPut.headers) -ceq '{"If-None-Match":"*"}') 'The step job''s create is not conditional (If-None-Match), or its command list does not say so'
     Assert (-not [string]::IsNullOrEmpty([string]$f2gOp.etag) -and $f2gRequests[$f2gDelete[0]].headers['If-Match'] -ceq $f2gOp.etag -and
         (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete is not conditional on its last ownership readback''s ETag, or its command list does not say so'
@@ -3304,7 +3710,7 @@ try {
         @('markers', $true, { param($Arm) $Arm.Items[$f2gShowId].doc.tags.vliteMeasurementOperation = 'create-job-drv-other' }.GetNewClosure(),
             "\Adriver step job vha-s8-$runId-drv-show is foreign: foreign/conflicting readback identity or body; the run stops, and the job is not deleted\z"),
         @('normal path', $null, { param($Arm) $Arm.Items[$f2gShowId].doc.properties.template.volumes[0].secrets = @() }.GetNewClosure(),
-            "\Adriver step job vha-s8-$runId-drv-show is foreign: its readback after its create differs from the admitted body at template\.volumes\[0\]\.secrets; the run stops, and the job is not deleted\z")
+            '\Aits readback after its create differs from the admitted body at template\.volumes\[0\]\.secrets\z')
     )) {
         $run = New-F2gRun "f2g-foreign-$($case[0].Replace(' ', '-'))"
         if ($null -ne $case[1]) { $run.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1; apply = $case[1] }) }
@@ -3313,6 +3719,13 @@ try {
         try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'show' @{} $run.Material $run.Transport $run.Persist } catch { $message = $_.Exception.Message }
         Assert ($message -cmatch $case[3]) "A foreign step job ($($case[0])) was not refused as foreign: $message"
         $op = Get-D2Op $run $f2gJob.show
+        if ($case[0] -ceq 'normal path') {
+            Assert ((Get-F2gWrites $run).Count -eq 0 -and $op.result -ceq 'Confirmed' -and -not $op.jobCreate.matched -and
+                $null -eq $op.executionStatus) 'A known successful but mismatched step job was started or lost ownership'
+            Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist
+            Assert (-not $run.Arm.Items.ContainsKey($f2gJob.show)) 'Cleanup did not delete the known mismatched step job'
+            continue
+        }
         Assert ((Get-F2gWrites $run).Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.show) -and $op.result -ceq 'Unknown' -and $op.cleanupState -ceq 'NotStarted' -and
             $null -eq $op.executionStatus) "The foreign step job ($($case[0])) was started or deleted, or its operation settled"
         Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'
