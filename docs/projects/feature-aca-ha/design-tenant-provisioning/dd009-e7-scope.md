@@ -939,3 +939,84 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 **Residuals:**
 - `connect`'s success path now runs offline, through the connector seam over fake stores. NOT RUN: `azure::connect` itself against a live store, Azurite or the S8 campaign. No Azure call was made.
 - The operations scope is resolved from `--target-file`'s bytes as `connect` reads them, while the CLI connected `ops` from its own read of that file. A file replaced between the two reads could name another container than `ops`'s store. P1 pins the store (`Arc::ptr_eq`) and root, but the scope's container is not re-derived from `ops`. The campaign-binding verb has the same property (amendment 2).
+
+
+## 11. Lane I: `work`'s staged suffix run (item 8, P3)
+
+**The staged claim in `transfer::suffix`:**
+- `SuffixRunner` gains `staged() -> Option<&StagedClaim>`, `None` by default. `StagedClaim {attempt, fence}` is the claim `transfer-stage` printed.
+- `transfer::suffix` claims with `Operations::claim_staged_suffix` (section 10) when the runner has one. Otherwise it claims as before: `claim_suffix` by the work's own attempt (ruling D1 C).
+- The qualified runner always has one, because its live C4 packet is bound to that attempt and fence.
+- **Amendment 3, note 4** (lane I's own scaffold): `QualifiedSuffixRunner::new(qualification, claim)` replaces item 0's `new(VerifiedSuffixQualification)`, because every qualified run claims its stage. `transfer::SuffixRunner::staged` defaults to `None`, so every other runner is unchanged.
+
+**`work`'s suffix flags** (P3's frozen line):
+- `work` admits `--suffix-attempt`, `--suffix-fence`, `--campaign-binding-file`, `--evidence-target-file`, `[--evidence-shared-key-file]`, `--c4-foundation-file` and `--c4-live-file`. No other verb does.
+- They come all together: each missing one is named (`<flag> is required with the suffix flags`).
+- They apply only to the work of one transfer, so they need `--operation` and `--authority-target-file`.
+- `--suffix-attempt` must be in the live packet's grammar (`campaign_binding::stage_id`, `[A-Za-z0-9._-]{1,128}`). `--suffix-fence` must be a positive safe integer in canonical decimal (`campaign_binding::stage_fence`: digits only, no sign, no leading zero, at most 2^53-1). Both are as `transfer-stage` prints them.
+- Errors are `invalid_arguments`, and never echo a value.
+- Without the flags, `work` is unchanged, and `s8-scenarios.test.ps1`'s pins on `Command::Work`, `work(` and `work_with(` hold.
+
+**The dispatch** (ruling 5(c)):
+- `Command::TransferWork` carries `suffix: Option<Box<StagedSuffix>>`, boxed for clippy's `large_enum_variant`.
+- With it, the runner is decided first, before `work_with` sweeps, claims or writes anything. `StagedSuffix::runner`:
+  1. connects the invocation from the flags' files, `--target-file` and the authority pair (`TrustedInvocation::connect`, which only reads);
+  2. qualifies it.
+- The qualification is CR-I8-1's pre-claim C4, then G's `verify` over the live readers. Until both exist it refuses 409 `qualification_missing`, so in production a staged run claims nothing.
+- The refusal is structural: only G's `verify` makes a `VerifiedSuffixQualification`, so no runner can be built without one.
+
+**Tests** (in `server::tenant_provisioning::admin::tests::transfer_verbs`; selector `cargo test --locked --features server --lib -- dd009_e7_i8_ cli_work_takes_a_staged_suffix cli_a_staged_work_decides dd009_e5w_ cli_transfer_verbs_take_the_targets_store cli_work_takes_an_optional_operation e7_the_cli_stage_verb amendment3_the_transfer_stage_is_in_the_packets_grammar`, 15 tests):
+- `dd009_e7_i8_a_staged_run_claims_exactly_its_stage`, through `work_with` with a staged test runner, after a pending suffix:
+  - a stage at the journal's current fence, or at the fence after its next, refuses `actuator_fence_stale` before anything is claimed or run, and the control objects are unchanged;
+  - the staged run claims exactly the stage's attempt and fence, never the work's own attempt, and keeps custody while pending;
+  - the same stage again refuses `actuator_fence_stale`, nothing is claimed, and the runner does not run again;
+  - a fresh stage completes and ends the transfer (`ended_by_suffix`), under the stage's attempt.
+- `cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer`, through `tenant_deployment_command`:
+  - each required flag missing is named;
+  - the optional key alone is refused;
+  - the flags are refused without `--authority-target-file`, with or without `--operation`, and on `transfer-stage` and `status`;
+  - the attempt grammar is enforced (empty, `/`, a space, 129 characters), and so is the fence's (`0`, `-7`, `+7`, `07`, `7.0`, 2^53);
+  - with and without the optional key, the flags are accepted and the authority target file is then read;
+  - `USAGE` names the flags.
+- `cli_a_staged_work_decides_its_runner_first_from_its_own_files`, end to end over loopback emulator targets on a closed port:
+  - the same `work` without the flags refuses `operation_not_found` (`work_with`'s first check), while with them it refuses `invocation_file_invalid`: the runner is decided first;
+  - a missing binding, evidence target, foundation reference, live reference or evidence key file refuses naming that file.
+- The existing `dd009_e5w_*` suffix runs and the CLI rows pass unchanged. Their `Command::TransferWork` constructions add `suffix: None`.
+
+**Red.** The tests use the new API, so the pre-change tree does not compile them. The red is the pre-change behaviour restored in place on the final tree, each failing by assertion:
+- **R1:** `transfer::suffix` claims as the work's attempt (`claim_suffix`), ignoring the stage. `dd009_e7_i8_a_staged_run_claims_exactly_its_stage` fails: the stale stage (at the journal's current fence) is accepted, claimed as `worker-2`.
+- **R2:** the parse drops the suffix flags (`suffix: None`). `cli_a_staged_work_decides_its_runner_first_from_its_own_files` fails: `operation_not_found`, so the runner was not decided first.
+- **R3:** the dispatch ignores the staged run (`transfer::Unqualified`). `cli_a_staged_work_decides_its_runner_first_from_its_own_files` fails the same way.
+- **R4:** `work` takes no suffix flags (`suffix_flags` is always `None`). `cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer` (a missing flag goes unnamed, and the authority target file is read instead) and `cli_a_staged_work_decides_its_runner_first_from_its_own_files` fail.
+
+**Mutants** (`mutations-i8w.ps1`, `mutate2.ps1`, the selector above; base 15 passed; `i8w-mutants.txt`). All 14 killed, R1-R4 included. "Staged" is `dd009_e7_i8_a_staged_run_claims_exactly_its_stage`, "flags" is `cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer`, and "first" is `cli_a_staged_work_decides_its_runner_first_from_its_own_files`.
+
+| ID | Mutation | Killed by (how) |
+|---|---|---|
+| I8W-R1 | the suffix claims as the work's attempt (`claim_suffix`) | staged (the stale stage is claimed) |
+| I8W-R2 | the parse drops the suffix flags | first (`operation_not_found`) |
+| I8W-R3 | the dispatch ignores the staged run | first (`operation_not_found`) |
+| I8W-R4 | `work` takes no suffix flags | flags, first |
+| I8W-M1 | the staged claim takes the work's attempt | staged (the journal names `worker-2`) |
+| I8W-M2 | the staged claim takes the journal's next fence, not the stage's | staged (the stale stage is claimed) |
+| I8W-M3 | a missing flag is not named | flags |
+| I8W-M4 | the flags are accepted without the authority target | flags (the target file is read instead) |
+| I8W-M5 | the attempt grammar unchecked | flags (an empty attempt is accepted) |
+| I8W-M6 | the fence's canonical digits unchecked | flags (`+7` is accepted) |
+| I8W-M7 | the fence's safe-integer range unchecked | flags (2^53 is accepted) |
+| I8W-M8 | the evidence key dropped | first (the emulator connect needs a key) |
+| I8W-M9 | the binding and foundation files swapped | first (the wrong file is named) |
+| I8W-M10 | the authority key dropped | first (the emulator connect needs a key) |
+
+**Validation:**
+- `cargo fmt --all -- --check`: exit 0.
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 596 checks passed.
+- `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3913 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -j 6 -- -D warnings`: the first run failed `large_enum_variant` on `Command`; with the field boxed, exit 0.
+- After the boxing, the selector passed 15 of 15 again, and I8W-R2 was re-run on the boxed line: killed by "first" (`i8w-mutants.txt`, "rerun"; round 1 is `i8w-mutants-r1.txt`).
+
+**Residuals:**
+- **Pending:** lane B round 4's `C4Expected::StagedSuffix` (CR-I8-1, ruled in `b533e49f`), and G's live readers (section 12). Until both are composed, the staged run refuses after connecting.
+- **NOT RUN offline:** the mapping of `--target-file` to the invocation's control target. Every offline invocation refuses at the binding parse, before the control target's bytes are compared with anything. Live, P1 pins the operations pair to `ops`'s store and root.
+- **A malformed `--operation` with the suffix flags** is refused after the connect, which reads the authority record, rather than before any store request, as `work_with` refuses it without them.
+- **The audit event** still names the work's own attempt. The suffix claim's attempt is the stage's, which the journal records and `transfer-stage` printed.
