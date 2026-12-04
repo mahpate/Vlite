@@ -490,6 +490,10 @@ fn not_held() -> ApiError {
     )
 }
 
+/// DD-009 E7 packet R: the guard helper behind E5's handoff port.
+#[path = "guard_suffix.rs"]
+mod suffix;
+
 #[cfg(test)]
 pub(in crate::server) mod tests {
     use super::*;

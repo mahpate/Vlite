@@ -6,6 +6,8 @@ use crate::server::{authority::HeadRef, cloud_backup as cloud};
 use serde::{Deserialize, Serialize};
 
 mod journal;
+// DD-009 E7 packet K: the production closure backend.
+pub(in crate::server) mod production;
 mod replay;
 #[allow(unused_imports)] // Adapter-facing API; production wiring is a later slice.
 pub(in crate::server) use journal::{ClosureIndex, Entry, Event, Owner};

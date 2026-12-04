@@ -122,6 +122,59 @@ fn reservation_name(prefix: &str, reservation: &Reservation) -> Result<String, E
     ))
 }
 
+/// Fails closed unless every claim in the target directory parses and
+/// none is newer than `reservation`.
+fn not_superseded(journal: &OperationJournal, reservation: &Reservation) -> Result<(), Error> {
+    let directory = reservation_directory(&journal.prefix, reservation)?;
+    let names = journal
+        .store
+        .list(&directory)
+        .map_err(|error| match error {
+            StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
+            _ => Error::Journal(OperationError::Unavailable),
+        })?;
+    for name in names {
+        let generation = name
+            .strip_prefix(&directory)
+            .and_then(|rest| rest.strip_suffix(RESERVATION_SUFFIX))
+            .filter(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .ok_or(Error::Invalid)?;
+        if generation > reservation.generation {
+            return Err(Error::Stale);
+        }
+    }
+    Ok(())
+}
+
+/// The retained claim of `expected`, re-read: the authenticated binding
+/// must equal it, at a generation nothing supersedes. Reads only the
+/// journal, so the read-only suffix context (E7 lane I) shares it.
+fn claim_holds(journal: &OperationJournal, expected: &Reservation) -> Result<(), Error> {
+    not_superseded(journal, expected)?;
+    let name = reservation_name(&journal.prefix, expected)?;
+    let blob = journal
+        .store
+        .get(&name, super::MAX_RECORD_BYTES)
+        .map_err(|error| match error {
+            StoreError::NotFound => Error::MissingProof,
+            StoreError::Unknown(_) => Error::Indeterminate,
+            _ => Error::Journal(OperationError::Unavailable),
+        })?;
+    let record: ReservationRecord =
+        serde_json::from_slice(&blob.bytes).map_err(|_| Error::Invalid)?;
+    if record.schema != RESERVATION_SCHEMA {
+        return Err(Error::Invalid);
+    }
+    if record.reservation.generation != expected.generation {
+        return Err(Error::Generation);
+    }
+    if record.reservation != *expected {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -646,30 +699,9 @@ impl<A: OfflineAdapter> Driver<'_, A> {
         Ok(self.persist(&current, next)?.record.status)
     }
 
-    /// Fails closed unless every claim in the target directory parses and
-    /// none is newer than `reservation`.
+    /// [`not_superseded`] in this driver's journal.
     fn check_superseded(&self, reservation: &Reservation) -> Result<(), Error> {
-        let directory = reservation_directory(&self.journal.prefix, reservation)?;
-        let names = self
-            .journal
-            .store
-            .list(&directory)
-            .map_err(|error| match error {
-                StoreError::NotFound | StoreError::Unknown(_) => Error::Indeterminate,
-                _ => Error::Journal(OperationError::Unavailable),
-            })?;
-        for name in names {
-            let generation = name
-                .strip_prefix(&directory)
-                .and_then(|rest| rest.strip_suffix(RESERVATION_SUFFIX))
-                .filter(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|digits| digits.parse::<u64>().ok())
-                .ok_or(Error::Invalid)?;
-            if generation > reservation.generation {
-                return Err(Error::Stale);
-            }
-        }
-        Ok(())
+        not_superseded(self.journal, reservation)
     }
 
     /// Create-only write. An existing object settles only on exact bytes.
@@ -712,33 +744,10 @@ impl<A: OfflineAdapter> Driver<'_, A> {
     }
 
     /// Every report/acknowledge/prepare/cancel/dispatch/reconcile step
-    /// re-reads the claim (F2, and S5 G3 for acknowledge and cancel). The
-    /// authenticated binding must equal it, at a generation nothing
-    /// supersedes.
+    /// re-reads the claim (F2, and S5 G3 for acknowledge and cancel):
+    /// [`claim_holds`] in this driver's journal.
     fn check_claim(&self, expected: &Reservation) -> Result<(), Error> {
-        self.check_superseded(expected)?;
-        let name = reservation_name(&self.journal.prefix, expected)?;
-        let blob = self
-            .journal
-            .store
-            .get(&name, super::MAX_RECORD_BYTES)
-            .map_err(|error| match error {
-                StoreError::NotFound => Error::MissingProof,
-                StoreError::Unknown(_) => Error::Indeterminate,
-                _ => Error::Journal(OperationError::Unavailable),
-            })?;
-        let record: ReservationRecord =
-            serde_json::from_slice(&blob.bytes).map_err(|_| Error::Invalid)?;
-        if record.schema != RESERVATION_SCHEMA {
-            return Err(Error::Invalid);
-        }
-        if record.reservation.generation != expected.generation {
-            return Err(Error::Generation);
-        }
-        if record.reservation != *expected {
-            return Err(Error::Binding);
-        }
-        Ok(())
+        claim_holds(self.journal, expected)
     }
 
     fn check_safety(&mut self, execution: &Execution, settling: bool) -> Result<String, Error> {
@@ -1195,6 +1204,11 @@ fn verdict(
 
 #[path = "failover_lifecycle.rs"]
 pub(in crate::server) mod lifecycle;
+
+/// DD-009 E7 lane I: the read-only reservation context of a landed T's
+/// suffix. A child of this module, so it reuses the reservation types.
+#[path = "failover_suffix/reservation_context.rs"]
+pub(in crate::server) mod reservation_context;
 
 #[cfg(test)]
 #[path = "failover_phase_two_tests.rs"]
