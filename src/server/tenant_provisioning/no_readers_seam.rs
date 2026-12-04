@@ -43,6 +43,17 @@ pub(in crate::server) struct VerifiedNoReaders {
 }
 
 impl VerifiedNoReaders {
+    pub(in crate::server::tenant_provisioning) fn new(
+        seed: super::seed::no_readers_authorization::VerifiedSeedAbsent,
+        c4: VerifiedCampaignC4,
+    ) -> Self {
+        Self {
+            authorization: seed.reference().clone(),
+            configuration_sha256: seed.configuration_sha256().to_owned(),
+            c4,
+        }
+    }
+
     /// WP-B1's final authorization, as recomputed from the observed bytes
     /// and ETag. K requires it to equal the plan's authority object.
     pub(in crate::server) fn authorization(&self) -> &ObjectRef {
