@@ -281,7 +281,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2282 checks | 2282 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 584 checks | 584 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 472 checks | 472 checks |
-| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 459 checks | 459 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 475 checks | 475 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -354,6 +354,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - green: `s8-c4-evidence.test.ps1` passes 459 checks and `s8-arm-transport.test.ps1` 472, on both shells. With S5's item-0 sources absent, the C4 suite passes 448: its drift guard then checks the pinned `20952d5d` line instead;
   - red first, the same on both shells: against v0, the final C4 suite evaluated 91 checks, with 52 failing and 116 throwing; against the base transport, exactly its 2 new safety blocks fail;
   - mutants: 45 in the C4 suite's harness, all killed on both shells, with the control C00 surviving. In the repository runner, 9 more for the encoder and the decoder, each with the outcome predicted for its shell;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+- **Evidence for the C4 ledger correction** (lane B round 2's finding, 2026-12-03), under the same conditions. [`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Worked vectors" and "Executed evidence", has the full record:
+  - change: the worked vectors' ledger artifact was a 16-byte placeholder under `ledger_records` 13. The fixture now retains its ledger records' exact JSONL, and the live ledger byte-extends the foundation's. The collector counts the ledger's lines, as packet B does, rather than its latest records, and refuses records that are not the bytes' latest lines (`ledger`);
+  - green: `s8-c4-evidence.test.ps1` passes 475 checks on both shells, and 464 with S5's item-0 sources absent;
+  - red first: against `a58df27f`, 17 of its 475 checks fail on both shells, and none throws;
+  - mutants: 11 new (D21-D31), all killed on both shells, with C25 rechecked and the control C00 surviving;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
