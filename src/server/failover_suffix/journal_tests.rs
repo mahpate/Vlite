@@ -144,6 +144,22 @@ impl Lab {
             predecessor,
         )
     }
+    /// The staged claim of `attempt` at `fence` (item 8).
+    fn staged(
+        &self,
+        attempt: &str,
+        fence: u64,
+        predecessor: &SuffixPredecessor,
+    ) -> Result<SuffixOwned, ApiError> {
+        self.ops().claim_staged_suffix(
+            &self.objects,
+            &self.intent,
+            attempt,
+            fence,
+            &self.landed,
+            predecessor,
+        )
+    }
     fn raw(&self) -> Vec<u8> {
         self.memory
             .raw(&self.ops().name(&self.intent.operation_id, "journal.json"))
@@ -353,6 +369,88 @@ fn unknown_claim_retries_same_attempt_and_finishes_high_water_readback() {
         memory.fault(Op::Get, "journal.json", Fault::Refuse, 0, 1);
     });
     assert!(lab.claim("resume", &predecessor).is_err());
+}
+
+/// DD-009 E7 item 8 (amendment 3 P3): a staged claim takes exactly the
+/// attempt and fence `transfer-stage` printed. Any other fence refuses
+/// `actuator_fence_stale` before anything is written, and so does a stage
+/// whose attempt the predecessor already names.
+#[test]
+fn item8_a_staged_claim_takes_exactly_its_attempt_and_fence() {
+    let lab = Lab::new();
+    let predecessor = lab.predecessor();
+    let before = lab.raw();
+    for fence in [predecessor.fence, predecessor.fence + 2] {
+        assert_eq!(
+            lab.staged("stage-a", fence, &predecessor).unwrap_err().code,
+            "actuator_fence_stale",
+            "{fence}"
+        );
+        assert_eq!(lab.raw(), before);
+    }
+    let owned = lab
+        .staged("stage-a", predecessor.fence + 1, &predecessor)
+        .unwrap();
+    assert_eq!(
+        (owned.attempt(), owned.fence.epoch),
+        ("stage-a", predecessor.fence + 1)
+    );
+    lab.ops().suffix_holds(&owned).unwrap();
+    let next = lab.predecessor();
+    let before = lab.raw();
+    assert_eq!(
+        lab.staged("stage-a", next.fence + 1, &next)
+            .unwrap_err()
+            .code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(lab.raw(), before);
+    let successor = lab.staged("stage-b", next.fence + 1, &next).unwrap();
+    assert_eq!(successor.fence.epoch, next.fence + 1);
+    assert_eq!(
+        lab.ops().suffix_holds(&owned).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+}
+
+/// DD-009 E7 item 8: a staged claim never adopts a lost acknowledgement.
+/// The same stage claimed again refuses `actuator_fence_stale`, where the
+/// adopting claim settles that exact CAS, so two runs given one stage never
+/// both hold its grant. After a write that applied but whose
+/// acknowledgement was lost, the stage is spent; after one that never
+/// applied, it is still claimable.
+#[test]
+fn item8_a_staged_claim_never_adopts_a_lost_acknowledgement() {
+    let lab = Lab::new();
+    let predecessor = lab.predecessor();
+    let fence = predecessor.fence + 1;
+    let owned = lab.staged("stage-a", fence, &predecessor).unwrap();
+    let before = lab.raw();
+    assert_eq!(
+        lab.staged("stage-a", fence, &predecessor).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    assert_eq!(lab.raw(), before);
+    lab.ops().suffix_holds(&owned).unwrap();
+    assert_eq!(
+        lab.claim("stage-a", &predecessor).unwrap().fence.epoch,
+        fence,
+        "the adopting claim settles the same CAS"
+    );
+    for fault in [Fault::Before, Fault::After] {
+        let lab = Lab::new();
+        let predecessor = lab.predecessor();
+        let fence = predecessor.fence + 1;
+        lab.memory.fault(Op::Put, "journal.json", fault, 0, 1);
+        assert!(lab.staged("stage-a", fence, &predecessor).is_err());
+        let retried = lab.staged("stage-a", fence, &predecessor);
+        if fault == Fault::After {
+            assert_eq!(retried.unwrap_err().code, "actuator_fence_stale");
+            assert_eq!(lab.predecessor().fence, fence, "the stage is spent");
+        } else {
+            lab.ops().suffix_holds(&retried.unwrap()).unwrap();
+        }
+    }
 }
 
 #[test]
