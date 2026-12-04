@@ -612,4 +612,34 @@ Red: on the merged scaffold branch with the tests but no wiring, with `server ha
 - `the_central_claim_request_precedes_the_claim_cas_with_the_local_bytes`: `left: None` at the CAS;
 - `a_central_claim_request_that_cannot_be_published_sends_no_claim`: the claim went through.
 
-Green, mutants MW1 to MW7 and the lanes need the pool's internals (plan `5ad00ab8`), and are recorded when they land.
+**Green**, on `6db84b77` (the wiring, over P1 `09cd5e20` merged as `9c8e450a`), tested as the tree `399b06c4` on Linux (WSL Ubuntu 24.04, rustc 1.99.1, as root):
+- the six tests pass;
+- the whole library passes with `server ha-fault-barriers` (3917 passed, 0 failed, 13 ignored) and with `server` (3913, 0, 13);
+- `cargo fmt --all -- --check` and clippy (`--workspace --all-targets --all-features -- -D warnings`) are clean.
+
+**Two test-fixture findings on the way.** Neither changes the wiring.
+1. *Reused nonces.* `reserve_restore` registers each attempt's restore in `cloud_backup::inject`'s process-wide registry, once per nonce for the whole test binary, even after the restore ends. The first whole-library run failed three flow tests with `storage_full_conflict: this attempt's restore is already registered`: the new tests had reused the claim-receipt tests' nonce bytes, and one loop reused its own. They now use bytes no other test uses: `0x6a`, `0x6c`, `0x6d` and `0x6e` (one per loop case), `0x6f`, `0x8a` and `0x8b`.
+2. *A substring needle.* The memory fake matches a fault's or a hook's name by substring. `an_unconfirmed_claim_receipt_quarantines_the_attempt` faulted `"claim.json"`, which now also matches the central `members/<nonce>.claim.json`, published first. In its "lost" case the central request took the fault, so the start never claimed. The test now names the receipt exactly (`CLAIM`). No other fault or hook needle in `src` matches a membership object: the only `head.json` needles are in the membership's own tests and in the reader closure tests, which run no start.
+
+**Mutants MW1 to MW7.** Each is a single edit in a copy outside the checkout, run on Linux with `server ha-fault-barriers` and the selector `server::writer_authority::disposable` (67 tests at the base). Each mutant and each restore is written anew, and every log shows the copy recompiled. All 7 are killed.
+
+| ID | Mutation | Killed by |
+|---|---|---|
+| MW1 | the member is never registered | 33 tests, among them `a_start_registers_its_member_before_its_reservation`, `a_start_in_a_sealed_epoch_refuses_before_any_effect` and `a_member_that_cannot_be_registered_refuses_before_any_effect`: every central claim request then fails |
+| MW2 | the member is registered after the reservation | the same three: a refused registration leaves its reservation in the capacity ledger |
+| MW3 | the central claim request is never published | `the_central_claim_request_precedes_the_claim_cas_with_the_local_bytes` (`left: None` at the CAS) and `a_central_claim_request_that_cannot_be_published_sends_no_claim` |
+| MW4 | the central claim request is published after the claim CAS | the same two |
+| MW5 | `refusal_status` has no status for the sealed refusal | `typed_startup_refusals_name_their_code_and_status`: the refusal has no `code` or `status` |
+| MW6 | a central claim request's refusal is ignored | `a_central_claim_request_that_cannot_be_published_sends_no_claim` |
+| MW7 | the member's expected ETag is the authority revision | 31 tests, among them `a_start_registers_its_member_before_its_reservation` (the member differs) and `the_central_claim_request_precedes_the_claim_cas_with_the_local_bytes`: the central request refuses the member's identity (`writer_authority_unavailable: attempt membership "claim request identity"`) |
+
+**Lanes.**
+- Linux, on `d5d3d7d5`, which differs from `399b06c4` only in `disposable/tests.rs`, so these carry over: `server_writer_authority_cli` 8/0; `server_cli` 36/0, and 38/0 with barriers; on Azurite 3.38.0, `authority_bootstrap_azurite` 2/0, `ha_disposable_writer_azurite` 80/0 and `ha_disposable_writer_admission` 15/0; `python tests/api_reference.py`: OK, 952 items.
+- Windows, on `399b06c4`: S8-03's guard (`s8-scenarios.test.ps1`) passes 584 checks on pwsh and on Windows PowerShell 5.1, unchanged by section 6's new exit after the base check; `python tests/graph_build_boundary.py`: OK, 10 tests, in a detached worktree.
+
+**On HA `faee6bd4`** (batch 46, merged as `f6eae916`; the merge is clean, and its tree was tested as `c2c76ce0`):
+- the whole library passes with barriers (3995/0/13) and without (3991/0/13), so no landed test reuses a new nonce;
+- `server_writer_authority_cli` 8/0 and `server_cli` with barriers 38/0; on Azurite, `authority_bootstrap_azurite` 2/0, `ha_disposable_writer_admission` 15/0 and `writer_membership_azurite` 1/0; api_reference (952), fmt and clippy are clean; S8-03 passes 596 checks on both shells, and graph_build_boundary passes;
+- `ha_disposable_writer_azurite` fails 4 of 84. S7a's R01 (both orders), R03 and N01 list E's attempt prefix whole and expect only receipts, and E's membership now lives under that prefix. The objects listed are the ones section 6 writes, and the receipts are as the rows expect.
+
+The rows' oracles are S7a's. By the coordinator's ruling (2026-12-04), S7a ports the split to every such row (also B03, C01, B11, F01 and F02, which have not landed) in one commit on top of this branch, and the wiring lands only in the same batch. A reference split for the three landed rows is on `mahpate-ha-s2-membership-split-ref`. Its `epoch_objects` splits a listing into the rest, which must still be exactly the receipts the rows expect, and E's membership, compared by name (`membership_names`). With it the target passes 84/84. MW3 then fails R01 and R03 at their membership comparison, with the request missing from E's membership, and N01, which expects none, still passes.
