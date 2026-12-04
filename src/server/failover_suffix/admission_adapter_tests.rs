@@ -8,8 +8,12 @@
 //!   T's base as its first set; S2's claim receipt binds T's revision, ETag
 //!   and base; and B's fence confirms its first head, which opens B's latch
 //!   and publishes its admission record.
-//! - S's result is the `StartupBinding` of the canonical `claim.json`, as
-//!   E5's frozen `StartupPort` returns it, read here until packet S lands.
+//! - S's result is packet S's `StartupAdapter` over B's canonical
+//!   `claim.json`, B's registered attempt history and the trusted target and
+//!   context, as E5's driver calls it. The tests check it against the claim's
+//!   exact bytes. S and A fence alike: past E+1 both refuse with
+//!   `writer_fenced`, whether B's claim evidence is valid, missing or invalid
+//!   (S-3).
 //! - The adapter's lifecycle is T's landed record. Its route binding
 //!   generation is the trusted profile's, never L's generation and never a
 //!   route generation A: a disposable writer binds no memory, so its claim
@@ -29,6 +33,7 @@ use super::{
         PortError, RoutePlan, RoutePort, RouteTarget, StartupPort, SuffixPorts, VolumeOutcome,
         run_suffix,
     },
+    startup_adapter::{LocalClaimHistory, StartupAdapter},
 };
 use crate::server::{
     authority::{AuthorityStore, WriterProfile},
@@ -37,9 +42,14 @@ use crate::server::{
         fake::{Fault, Op},
     },
     cloud_recovery::tests::{Env, setup_ha_profiled},
+    failover::operations::phase_two::lifecycle::store_id,
+    image_quarantine::{Context, MeasurementProfile, Peak, Reservation},
     reader_apply::closure,
     tenant_provisioning::{SuffixOwned, TransferLanded, landed_fixture::Landed},
-    writer_authority::image,
+    writer_authority::image::{
+        self,
+        history::{self, ClaimRequest, Provenance, Registration},
+    },
     writer_fence::{
         State, WriterFence,
         admission::{Budget, SnapshotReceipt},
@@ -48,7 +58,7 @@ use crate::server::{
         first_head::first_head_name,
     },
 };
-use std::{cell::Cell, time::Instant};
+use std::{cell::Cell, path::PathBuf, sync::Arc, time::Instant};
 
 const PREFIX: &str = "vlite/prod/";
 const NONCE: [u8; 16] = [0x5a; 16];
@@ -66,6 +76,10 @@ struct World {
     lab: Landed,
     fence: WriterFence,
     target: Vec<u8>,
+    archive: cloud::Target,
+    context: Context,
+    history: PathBuf,
+    _root: tempfile::TempDir,
 }
 
 impl World {
@@ -134,25 +148,27 @@ impl World {
             "coordination_container": "coordination", "prefix": PREFIX,
         }))
         .unwrap();
+        let archive: cloud::Target = serde_json::from_slice(&target).unwrap();
         let record = &t.record;
+        let attempt = image::AttemptRecord {
+            installation_id: record.installation_id.clone(),
+            scope_id: record.scope_id.clone(),
+            lineage: record.lineage.clone(),
+            target: archive.clone(),
+            epoch: record.epoch,
+            nonce: AttemptNonce::new(NONCE).hex(),
+            revision: record.revision.clone(),
+            etag: t.etag.clone(),
+            base: image::BaseRef {
+                set_id: base.set_id.clone(),
+                epoch: base.epoch,
+                sequence: base.sequence,
+                manifest_sha256: base.manifest_sha256.clone(),
+            },
+        };
         let receipt = serde_json::to_vec(&image::Receipt {
             schema: "vlite.writer-image-receipt/1".into(),
-            attempt: image::AttemptRecord {
-                installation_id: record.installation_id.clone(),
-                scope_id: record.scope_id.clone(),
-                lineage: record.lineage.clone(),
-                target: serde_json::from_slice(&target).unwrap(),
-                epoch: record.epoch,
-                nonce: AttemptNonce::new(NONCE).hex(),
-                revision: record.revision.clone(),
-                etag: t.etag.clone(),
-                base: image::BaseRef {
-                    set_id: base.set_id.clone(),
-                    epoch: base.epoch,
-                    sequence: base.sequence,
-                    manifest_sha256: base.manifest_sha256.clone(),
-                },
-            },
+            attempt: attempt.clone(),
             writer_id: claim.writer_id.clone(),
             claim_epoch: claim.epoch,
             claim_revision: claim.revision.clone(),
@@ -167,6 +183,68 @@ impl World {
                 Cond::Create,
             )
             .unwrap();
+        // S2's attempt history: the attempt registered under the trusted
+        // context before its work, with its claim request.
+        let context = Context {
+            writer_profile: "disposable-v1".into(),
+            incarnation: record.installation_id.clone(),
+            scope: record.scope_id.clone(),
+            lineage: record.lineage.clone(),
+            store_prefix: PREFIX.into(),
+            measurement: Some(MeasurementProfile {
+                measurement_profile_id: "lane-a.1".into(),
+                capacity_profile_digest: "a".repeat(64),
+            }),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let history_epoch = root
+            .path()
+            .join(image::fingerprint(
+                &record.installation_id,
+                &record.scope_id,
+                &record.lineage,
+            ))
+            .join(format!("e-{:020}", record.epoch));
+        let directory = history_epoch.join(history::HISTORY);
+        std::fs::create_dir_all(&directory).unwrap();
+        let registration = Registration::new(
+            attempt.clone(),
+            context.clone(),
+            &"b".repeat(32),
+            &Reservation {
+                id: "c".repeat(32),
+                sample_revision: 1,
+                peak: Peak {
+                    additional_bytes: 4096,
+                    inodes: 4,
+                },
+            },
+            &Provenance {
+                process: history::Process::Unavailable,
+                replica: None,
+                binary_sha256: "d".repeat(64),
+            },
+            1,
+        );
+        let request = ClaimRequest {
+            schema: history::CLAIM_REQUEST_SCHEMA.into(),
+            operation_id: registration.operation_id.clone(),
+            nonce: attempt.nonce.clone(),
+            epoch: attempt.epoch,
+            revision: attempt.revision.clone(),
+            etag: attempt.etag.clone(),
+            requested_unix_ms: 2_000,
+        };
+        std::fs::write(
+            directory.join(format!("{}.json", attempt.nonce)),
+            serde_json::to_vec(&registration).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join(format!("{}.claim.json", attempt.nonce)),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
         // B's fence: its first head opens the latch and records admission.
         let fence = WriterFence::disposable(
             AuthorityStore::new(env.meta.clone(), PREFIX.into()),
@@ -175,7 +253,7 @@ impl World {
                 installation_id: record.installation_id.clone(),
                 scope_id: record.scope_id.clone(),
                 lineage: record.lineage.clone(),
-                target: serde_json::from_slice(&target).unwrap(),
+                target: archive.clone(),
                 epoch: claim.epoch,
                 writer_id: claim.writer_id.clone(),
                 attempt: AttemptNonce::new(NONCE),
@@ -212,6 +290,10 @@ impl World {
             lab,
             fence,
             target,
+            archive,
+            context,
+            history: history_epoch,
+            _root: root,
         }
     }
 
@@ -233,9 +315,26 @@ impl World {
         }
     }
 
-    /// Packet S's result: the canonical `claim.json`, as E5's frozen
-    /// `StartupPort` returns it, before any first head is observed.
+    /// Packet S's adapter over this archive, B's attempt history (C2c's
+    /// local reader, until producer 1's ledger is wired) and the trusted
+    /// target and context.
+    fn startup_port(&self) -> StartupAdapter {
+        StartupAdapter::new(
+            self.env.sets.clone(),
+            self.archive.clone(),
+            store_id(&self.archive).unwrap(),
+            self.context.clone(),
+            Arc::new(LocalClaimHistory::new(self.history.clone())),
+        )
+    }
+
+    /// Packet S's result: B's claim, before any first head is observed.
     fn startup(&self) -> contract::StartupBinding {
+        ok(self.startup_port().claim(self.landed()), "S's claim")
+    }
+
+    /// The canonical `claim.json`'s exact binding, read without S.
+    fn claim_binding(&self) -> contract::StartupBinding {
         let name = image::coordination_name(PREFIX, self.landed().epoch(), "claim.json");
         let blob = self.env.meta.get(&name, MAX_BYTES).unwrap();
         let receipt = image::decode_claim_receipt(&blob.bytes).unwrap();
@@ -305,11 +404,11 @@ fn ok<T>(result: Result<T, PortError>, what: &str) -> T {
     }
 }
 
-/// E5's ports around S3's adapter: the handoff, S's claim, and spies that
-/// count the closure binding (the step after admission) and every route
-/// call, and pend.
+/// E5's ports around S3's adapter: the handoff, packet S's adapter, and
+/// spies that count the closure binding (the step after admission) and
+/// every route call, and pend.
 struct Ports {
-    startup: contract::StartupBinding,
+    startup: StartupAdapter,
     admission: Adapter,
     bindings: Cell<usize>,
     routes: Cell<usize>,
@@ -318,7 +417,7 @@ struct Ports {
 impl Ports {
     fn new(world: &World) -> Self {
         Self {
-            startup: world.startup(),
+            startup: world.startup_port(),
             admission: world.admission_port(),
             bindings: Cell::new(0),
             routes: Cell::new(0),
@@ -350,12 +449,6 @@ impl HandoffPort for Ports {
             digest: "a".repeat(64),
             revision: "1".into(),
         })
-    }
-}
-
-impl StartupPort for Ports {
-    fn claim(&self, _: &TransferLanded) -> Result<contract::StartupBinding, PortError> {
-        Ok(self.startup.clone())
     }
 }
 
@@ -434,7 +527,7 @@ impl ClassificationPort for Ports {
 
 impl SuffixPorts for Ports {
     type Handoff = Self;
-    type Startup = Self;
+    type Startup = StartupAdapter;
     type Admission = Adapter;
     type Route = Self;
     type Closure = Self;
@@ -442,8 +535,8 @@ impl SuffixPorts for Ports {
     fn handoff(&self) -> &Self {
         self
     }
-    fn startup(&self) -> &Self {
-        self
+    fn startup(&self) -> &StartupAdapter {
+        &self.startup
     }
     fn admission(&self) -> &Adapter {
         &self.admission
@@ -466,6 +559,11 @@ fn the_production_port_composes_ss_claim_with_its_first_head_and_record() {
     let world = World::new();
     let port = world.admission_port();
     let claim = world.startup();
+    assert_eq!(
+        claim,
+        world.claim_binding(),
+        "S's result is the claim's exact binding"
+    );
     let startup = ok(port.first_head(world.landed(), &claim), "first head");
     let first = world.exact(&first_head_name(PREFIX, world.landed().epoch()));
     assert_eq!(startup.first_head.as_ref(), Some(&first), "K1's first head");
@@ -593,4 +691,101 @@ fn a_rerun_rereads_admission_and_never_trusts_its_event() {
     world.run(&owned, &ports);
     assert_eq!(ports.calls(), (1, 0), "removed: stopped at admission");
     assert_eq!(world.admissions(), [exact], "the one journaled event");
+}
+
+/// A later epoch fences B: S and A both refuse with the fence, never
+/// Pending, and E5's run stops before any closure binding, route call or
+/// admission event. A managed transfer cannot start while this suffix holds
+/// the target's lifecycle guard (`lifecycle_guard_held`), so the authority's
+/// own transfer step moves E+1 to E+2 here.
+#[test]
+fn a_later_transfer_fences_s_and_a_alike() {
+    let world = World::new();
+    let owned = world.lab.claim("fenced").unwrap();
+    let authority = AuthorityStore::new(world.env.meta.clone(), PREFIX.into());
+    let current = authority.read().unwrap();
+    let later = authority
+        .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+        .unwrap();
+    assert_eq!(later.record.epoch, world.landed().epoch() + 1);
+    let fenced = |what: &str, result: Result<contract::StartupBinding, PortError>| match result {
+        Err(PortError::Refused(error)) => assert_eq!(error.code, "writer_fenced", "{what}"),
+        Err(PortError::Pending(why)) => panic!("{what}: Pending {} {}", why.category, why.subject),
+        Err(PortError::Unresolved(receipt)) => panic!("{what}: Unresolved {}", receipt.locator),
+        Ok(binding) => panic!("{what}: accepted {binding:?}"),
+    };
+    fenced("S", world.startup_port().claim(world.landed()));
+    fenced(
+        "A",
+        world
+            .admission_port()
+            .first_head(world.landed(), &world.claim_binding()),
+    );
+    let ports = Ports::new(&world);
+    let context = IdentityContext {
+        reservation_id: world.landed().phase_two_id().into(),
+        reservation_generation: 1,
+        context_digest: "d".repeat(64),
+        measurement_profile: "measurement-v1".into(),
+    };
+    let refused = run_suffix(
+        world.lab.operations(),
+        &owned,
+        world.landed(),
+        &context,
+        &ports,
+    )
+    .expect_err("a fenced successor's suffix refuses");
+    assert_eq!(refused.code, "writer_fenced");
+    assert_eq!(ports.calls(), (0, 0));
+    assert!(world.admissions().is_empty());
+}
+
+/// A fence dominates missing or invalid claim evidence. Once the authority
+/// is past E+1, nothing at E+1 can be admitted: A reads the authority first
+/// and refuses with the fence, and S's contract is "a missing claim is
+/// Pending or a definite fencing refusal". So S refuses with the fence too,
+/// rather than leaving the suffix Pending on evidence that can never count.
+#[test]
+fn a_fence_dominates_missing_or_invalid_claim_evidence() {
+    let code = |result: Result<contract::StartupBinding, PortError>| match result {
+        Err(PortError::Refused(error)) => error.code.to_string(),
+        Err(PortError::Pending(why)) => format!("Pending {} {}", why.category, why.subject),
+        Err(PortError::Unresolved(receipt)) => format!("Unresolved {}", receipt.locator),
+        Ok(_) => "accepted".into(),
+    };
+    let mut observed = Vec::new();
+    for variant in ["claim absent", "claim request absent", "claim malformed"] {
+        let world = World::new();
+        let binding = world.claim_binding();
+        match variant {
+            "claim absent" => {
+                world.env.meta.remove(&binding.claim.locator);
+            }
+            "claim request absent" => std::fs::remove_file(
+                world
+                    .history
+                    .join(history::HISTORY)
+                    .join(format!("{}.claim.json", binding.nonce)),
+            )
+            .unwrap(),
+            "claim malformed" => world.env.meta.set_raw(&binding.claim.locator, b"{broken"),
+            _ => unreachable!(),
+        }
+        let authority = AuthorityStore::new(world.env.meta.clone(), PREFIX.into());
+        let current = authority.read().unwrap();
+        authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        assert_eq!(
+            code(world.admission_port().first_head(world.landed(), &binding)),
+            "writer_fenced",
+            "A, {variant}"
+        );
+        observed.push((variant, code(world.startup_port().claim(world.landed()))));
+    }
+    assert!(
+        observed.iter().all(|(_, code)| code == "writer_fenced"),
+        "S under a later epoch: {observed:?}"
+    );
 }
