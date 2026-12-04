@@ -56,6 +56,7 @@ pub mod http;
 pub mod image_root;
 pub mod process;
 pub mod refusals;
+pub mod seeding;
 pub mod successor;
 pub mod watchdog;
 

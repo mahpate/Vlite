@@ -45,6 +45,7 @@ use super::{
         capacity::{CapacityFile, Volume},
         history,
         journal::WorkJournal,
+        membership::{Expected, MemberDraft, Membership},
     },
     mismatch, restore_error, restore_permitted,
 };
@@ -91,6 +92,34 @@ fn reserve_restore(
 ) -> Result<Reservation, String> {
     work::reserve(volume, context, &owner.hex(), "restore", peak)
         .map_err(|error| image::capacity_refusal("reserve the restore's peak", &error, true))
+}
+
+/// Decision 38 (producer 1): registers the `planned` attempt as a member of
+/// its epoch's membership ledger in the authority `store`, with the
+/// observation its claim will condition on. A sealed epoch is 409
+/// `writer_image_membership_sealed`; a registration the ledger cannot settle
+/// is 503 `writer_authority_unavailable`.
+fn register_member(
+    store: &AuthorityStore,
+    planned: &AttemptRecord,
+    context: &Context,
+    volume: &str,
+    provenance: &history::Provenance,
+) -> Result<(), String> {
+    let objects = store.objects();
+    Membership::open(objects.as_ref(), store.prefix(), planned.epoch)?.register(MemberDraft {
+        nonce: planned.nonce.clone(),
+        context: context.clone(),
+        volume: volume.to_owned(),
+        provenance: provenance.clone(),
+        expected: Expected {
+            revision: planned.revision.clone(),
+            etag: planned.etag.clone(),
+            base: planned.base.clone(),
+        },
+        registered_unix_ms: now(),
+    })?;
+    Ok(())
 }
 
 /// S3's review of C1'' (items 3 and 4): the restored attempt's one release of
@@ -199,8 +228,10 @@ impl WriterAuthority {
     /// restore from metadata and refuses a plan outside the capacity file's
     /// measured restore envelope. Only then does it draw the attempt's nonce,
     /// register its restore with the injection seam and announce it (test
-    /// and fault-barrier builds; review G6), reserve the restore's measured
-    /// peak on the ledger, publish the attempt's registration in its epoch's
+    /// and fault-barrier builds; review G6), register it as a member of its
+    /// epoch's membership ledger in the authority store (decision 38),
+    /// reserve the restore's measured peak on the ledger, publish the
+    /// attempt's registration in its epoch's
     /// history (C2c), allocate the fresh attempt (intent, then
     /// directory; an existing one is `writer_image_attempt_exists`) and
     /// restore the exact base into it through C's restore permit. A
@@ -321,6 +352,13 @@ impl WriterAuthority {
             store_prefix: self.target.prefix.clone(),
             measurement: Some(capacity.measurement()),
         };
+        // Decision 38 (producer 1): the attempt joins epoch E's membership
+        // ledger in the authority store, after its nonce and before its
+        // first effect on the volume, its reservation. A sealed epoch is
+        // 409 `writer_image_membership_sealed`, and a registration that
+        // cannot be settled is 503; either refuses with nothing reserved,
+        // registered or allocated.
+        register_member(&self.store, &planned, &context, volume.id(), &provenance)?;
         let reservation = reserve_restore(&volume, &context, &nonce, peak)?;
         // Slice C2c: the attempt's registration, published in its epoch's
         // history before its intent. Review F1: a registration or an
@@ -591,14 +629,25 @@ fn claim_steps(
     // one claim CAS. It is write-ahead: the CAS may have been sent, and a
     // request without a receipt is unresolved, neither sent nor unsent (pool
     // review 5f67da02 F2). A refusal sends no CAS.
-    image.history.request_claim(now())?;
+    let request = image.history.request_claim(now())?;
+    // Decision 38: its central twin, with the same bytes, in the epoch's
+    // membership ledger in the authority store, still before the CAS. Other
+    // bytes already there are `writer_image_attempt_exists`, and anything
+    // unsettled is 503; either sends no CAS, and the caller quarantines the
+    // attempt at `restored`, as for the local request.
+    let objects = store.objects();
+    Membership::open(
+        objects.as_ref(),
+        store.prefix(),
+        image.observed.record.epoch,
+    )?
+    .request_claim(&request)?;
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
     let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;
     // Decision 26 I-1: encoded once, so `receipt.json` and the published
     // `claim.json` hold the same bytes.
     let receipt = image.attempt.receipt(&claim, now())?;
-    let objects = store.objects();
     let published = image::coordination_name(store.prefix(), claim.epoch, image::CLAIM_FILE);
     let record = &image.observed.record;
     let identity = AttemptIdentity {

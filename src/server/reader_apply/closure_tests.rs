@@ -125,12 +125,19 @@ impl ClosurePort for Fake {
             return Err(ClosureError::Unavailable("drain"));
         }
         assert!(self.events.borrow().iter().any(|e| e == "route-readback"));
-        assert!(
-            self.held
-                .borrow()
-                .values()
-                .any(|h| h.closure.head.epoch == 1)
-        );
+        if matches!(
+            self.plan.borrow().binding.authority,
+            Authority::ReaderEnrollment(_)
+        ) {
+            assert!(
+                self.held
+                    .borrow()
+                    .values()
+                    .any(|h| h.closure.head.epoch == 1)
+            );
+        } else {
+            assert!(self.held.borrow().is_empty());
+        }
         self.events.borrow_mut().push("drained".into());
         self.read_drain()
     }

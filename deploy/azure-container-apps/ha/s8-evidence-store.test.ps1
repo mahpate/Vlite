@@ -1,0 +1,766 @@
+#Requires -Version 5.1
+param([switch]$Mutants, [string[]]$MutantIds = @())
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
+. (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
+if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
+$script:Checks = 0
+# Every refusal message, fixture service and exchange the suite sees: the end checks them all.
+$script:Messages = [Collections.Generic.List[string]]::new()
+$script:Services = [Collections.Generic.List[object]]::new()
+$script:Exchanges = [Collections.Generic.List[object]]::new()
+# A recognizable token that only ever enters through a sender's token runner.
+$script:FakeToken = 'eyJ0eXAiOiJKV1QifQ.s8-evidence-fake-token-5c1d.c2lnbmF0dXJl'
+function Assert($Value, [string]$Message) {
+    $script:Checks++
+    if (-not $Value) { throw $Message }
+}
+function Refuses([scriptblock]$Action, [string]$Rule) {
+    $message = ''
+    try { $null = & $Action } catch { $message = $_.Exception.Message }
+    $script:Messages.Add($message)
+    Assert ($message -ceq "s8_evidence_refused: $Rule") "Expected $Rule, got '$message'"
+}
+function Accepts([scriptblock]$Action, [string]$Label) {
+    $message = ''
+    try { $null = & $Action } catch { $message = $_.Exception.Message }
+    $script:Messages.Add($message)
+    Assert ($message -ceq '') "$Label refused: '$message'"
+}
+function ConvertTo-Bytes([string]$Text) { return ,([Text.UTF8Encoding]::new($false).GetBytes($Text)) }
+function Get-Name([byte[]]$Bytes) { return 'objects/' + (Get-VLiteS8Sha256 $Bytes) }
+function Get-HeaderList($Headers) {
+    # The exact header set as one string: name=value pairs in ordinal name order.
+    $names = [string[]]@(foreach ($key in @($Headers.get_Keys())) { [string]$key })
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    return (@(foreach ($name in $names) { "$name=$($Headers[$name])" }) -join '; ')
+}
+function Get-Methods($Service) { return (@($Service.Requests | ForEach-Object { $_.Method }) -join ',') }
+function Copy-Map($Map, [hashtable]$Changes) {
+    # A copy with changes; a $null change removes the key.
+    $copy = @{}
+    foreach ($key in @($Map.get_Keys())) { $copy[$key] = $Map[$key] }
+    foreach ($key in $Changes.Keys) { if ($null -eq $Changes[$key]) { $copy.Remove($key) } else { $copy[$key] = $Changes[$key] } }
+    return $copy
+}
+function Test-Clean($Value) {
+    # The fake token appears nowhere in $Value's JSON form.
+    return -not (ConvertTo-Json -InputObject $Value -Depth 8 -Compress).Contains($script:FakeToken)
+}
+$account = 'vhas80123456789ab'
+$containerUrl = "https://$account.blob.core.windows.net/s8-evidence/"
+# Vectors computed independently (Python hashlib): the raw SHA-256 and the base64 MD5.
+$phase1 = ConvertTo-Bytes '{"phase":1}'
+$phase1Sha = '71b4817726a191f6fe6266dc8ec0801834deda1eb2c99127397355918573b8cb'
+$phase1Md5 = 'mT9te11Z8LtZyRqcHB9m3w=='
+$phase2 = ConvertTo-Bytes '{"phase":2}'
+$phase2Sha = 'f3ec4656ffb7aad8582cab37451ca3f981008fd36a9ccebdf44e9b1ba0f1f345'
+$line = ConvertTo-Bytes "evidence line`n"
+$lineSha = '4700a49ea4a68dcc4083e4d49c3f13b6aa340eeba6e0682d7761a971a2dedd42'
+$lineMd5 = 'f9j0yice2kF5wevBJdUojw=='
+$emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+$emptyMd5 = '1B2M2Y8AsgTpgAmY7PhCfg=='
+$bigSha = '080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e'
+$bigMd5 = 'LHq4Wokyg+mMkx6VEa3Rgg=='
+# Other bytes of phase 1's length: a forged blob under an artifact's name.
+$forged = ConvertTo-Bytes '{"phase":3}'
+$evidence = @{ account = $account; container = 's8-evidence'; prefix = 'evidence/' }
+
+function New-BlobService {
+    # The evidence container in memory, keyed by URL (ordinal, as blob names are). A PUT is create-only
+    # only under If-None-Match: *, and Content-MD5 is checked as the service checks it. Every request is
+    # recorded: method, URL, headers, and the body's SHA-256 and length. Faults are taken in order, the
+    # first whose Method matches: Throw, or Status with Code, after the request took effect if Commit is
+    # set; or replacements in a 201 or 200 answer: ETag ($null drops it), Bytes and ContentType.
+    $service = @{ Base = $containerUrl; Blobs = [Collections.Hashtable]::new([StringComparer]::Ordinal); Serial = 0; Writes = 0
+        Requests = [Collections.Generic.List[object]]::new(); Faults = [Collections.Generic.List[object]]::new() }
+    $service.Send = {
+        param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+        $digest = ''
+        $length = -1
+        if ($null -ne $Body) {
+            $algorithm = [Security.Cryptography.SHA256]::Create()
+            try { $digest = ([BitConverter]::ToString($algorithm.ComputeHash($Body))).Replace('-', '').ToLowerInvariant() } finally { $algorithm.Dispose() }
+            $length = $Body.Length
+        }
+        $copy = [ordered]@{}
+        if ($Headers -is [Collections.IDictionary]) {
+            $names = [string[]]@(foreach ($key in @($Headers.get_Keys())) { [string]$key })
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            foreach ($name in $names) { $copy[$name] = $Headers[$name] }
+        }
+        $service.Requests.Add(@{ Method = $Method; Url = $Url; Headers = $copy; BodySha256 = $digest; BodyLength = $length })
+        $fault = @{}
+        for ($i = 0; $i -lt $service.Faults.Count; $i++) {
+            if ($service.Faults[$i].Method -ceq $Method) { $fault = $service.Faults[$i]; $service.Faults.RemoveAt($i); break }
+        }
+        $fail = { param([int]$Status, [string]$Code)
+            @{ StatusCode = $Status; Headers = @{ 'x-ms-error-code' = $Code }
+                Body = [Text.Encoding]::ASCII.GetBytes("<?xml version=`"1.0`" encoding=`"utf-8`"?><Error><Code>$Code</Code></Error>") } }
+        $answer = $null
+        if (-not ($fault.Contains('Throw') -or $fault.Contains('Status')) -or $fault.Commit -eq $true) {
+            if (-not $Url.StartsWith($service.Base, [StringComparison]::Ordinal)) { $answer = & $fail 404 'ContainerNotFound' }
+            elseif ($Method -ceq 'PUT') {
+                $md5 = ''
+                if ($null -ne $Body) {
+                    $algorithm = [Security.Cryptography.MD5]::Create()
+                    try { $md5 = [Convert]::ToBase64String($algorithm.ComputeHash($Body)) } finally { $algorithm.Dispose() }
+                }
+                if ($null -eq $Body -or $Headers['x-ms-version'] -isnot [string]) { $answer = & $fail 400 'MissingRequiredHeader' }
+                elseif ($Headers['x-ms-blob-type'] -cne 'BlockBlob') { $answer = & $fail 400 'InvalidHeaderValue' }
+                elseif ($Headers.Contains('Content-MD5') -and $Headers['Content-MD5'] -cne $md5) { $answer = & $fail 400 'Md5Mismatch' }
+                elseif ($service.Blobs.ContainsKey($Url) -and $Headers['If-None-Match'] -ceq '*') { $answer = & $fail 409 'BlobAlreadyExists' }
+                else {
+                    $service.Serial = $service.Serial + 1
+                    $service.Writes = $service.Writes + 1
+                    $etag = '"0x8DD' + $service.Serial.ToString('X11') + '"'
+                    $type = 'application/octet-stream'
+                    if ($Headers['Content-Type'] -is [string]) { $type = $Headers['Content-Type'] }
+                    $service.Blobs[$Url] = @{ Bytes = [byte[]]$Body.Clone(); ETag = $etag; ContentType = $type }
+                    $answer = @{ StatusCode = 201; Headers = @{ ETag = $etag; 'Content-MD5' = $md5 }; Body = [byte[]]::new(0) }
+                }
+            } elseif ($Method -ceq 'GET') {
+                if ($service.Blobs.ContainsKey($Url)) {
+                    $blob = $service.Blobs[$Url]
+                    $answer = @{ StatusCode = 200; Body = [byte[]]$blob.Bytes.Clone()
+                        Headers = @{ ETag = $blob.ETag; 'Content-Type' = $blob.ContentType; 'Content-Length' = [string]$blob.Bytes.Length } }
+                } else { $answer = & $fail 404 'BlobNotFound' }
+            } else { $answer = & $fail 400 'UnsupportedHttpVerb' }
+        }
+        if ($fault.Contains('Throw')) { throw 'fixture blob service: the connection was reset' }
+        if ($fault.Contains('Status')) {
+            $failure = @{}
+            if ($fault.Code) { $failure['x-ms-error-code'] = $fault.Code }
+            return @{ StatusCode = $fault.Status; Headers = $failure; Body = [byte[]]::new(0) }
+        }
+        if ($fault.Contains('ETag')) { if ($null -eq $fault.ETag) { $answer.Headers.Remove('ETag') } else { $answer.Headers['ETag'] = $fault.ETag } }
+        if ($fault.Contains('ContentType')) { $answer.Headers['Content-Type'] = $fault.ContentType }
+        if ($fault.Contains('Bytes')) { $answer.Body = [byte[]]$fault.Bytes.Clone(); $answer.Headers['Content-Length'] = [string]$fault.Bytes.Length }
+        return $answer
+    }.GetNewClosure()
+    $script:Services.Add($service)
+    return $service
+}
+function Add-Blob($Service, [string]$Name, [byte[]]$Bytes, [string]$Type, [string]$Prefix = 'evidence/') {
+    # A blob already in the container, with the service's next ETag.
+    $Service.Serial = $Service.Serial + 1
+    $etag = '"0x8DD' + $Service.Serial.ToString('X11') + '"'
+    $Service.Blobs[$Service.Base + $Prefix + $Name] = @{ Bytes = [byte[]]$Bytes.Clone(); ETag = $etag; ContentType = $Type }
+    return $etag
+}
+function New-Case([string]$Prefix = 'evidence/') {
+    # A publisher over a fresh fixture service, its backoff recorded instead of slept.
+    $target = @{ account = $account; container = 's8-evidence'; prefix = $Prefix }
+    $service = New-BlobService
+    $sleeps = [Collections.Generic.List[object]]::new()
+    $sleep = { param($Seconds) $sleeps.Add($Seconds) }.GetNewClosure()
+    return @{ Target = $target; Service = $service; Sleeps = $sleeps; Sleep = $sleep; Prefix = $Prefix
+        Publish = (New-VLiteS8EvidencePublisher $target $service.Send $sleep) }
+}
+function Get-Url($Case, [string]$Name) { return $Case.Service.Base + $Case.Prefix + $Name }
+function New-Response([int]$Status, $Headers, [byte[]]$Body) {
+    # An HttpResponseMessage as HttpClient hands it over; Content-* headers are content headers.
+    $response = [Net.Http.HttpResponseMessage]::new([Enum]::ToObject([Net.HttpStatusCode], $Status))
+    if ($null -eq $Body) { $Body = [byte[]]::new(0) }
+    $response.Content = [Net.Http.ByteArrayContent]::new($Body)
+    if ($null -ne $Headers) {
+        foreach ($key in @($Headers.get_Keys())) {
+            $collection = $response.Headers
+            if ([string]$key -like 'Content-*') { $collection = $response.Content.Headers }
+            $null = $collection.TryAddWithoutValidation([string]$key, [string]$Headers[$key])
+        }
+    }
+    return $response
+}
+function New-Exchange([scriptblock]$Responder) {
+    # The sender's HttpClient seam. Each request is recorded, its Authorization header only as whether it
+    # is the fake token's Bearer, never its value; $Responder answers it.
+    $log = [Collections.Generic.List[object]]::new()
+    $token = $script:FakeToken
+    $exchange = {
+        param($Request, $Timeout)
+        $headers = @{}
+        foreach ($header in @($Request.Headers)) { if ($header.Key -cne 'Authorization') { $headers[$header.Key] = @($header.Value) -join ',' } }
+        $contentHeaders = @{}
+        $body = $null
+        $digest = ''
+        if ($null -ne $Request.Content) {
+            foreach ($header in @($Request.Content.Headers)) { $contentHeaders[$header.Key] = @($header.Value) -join ',' }
+            $body = $Request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            $algorithm = [Security.Cryptography.SHA256]::Create()
+            try { $digest = ([BitConverter]::ToString($algorithm.ComputeHash($body))).Replace('-', '').ToLowerInvariant() } finally { $algorithm.Dispose() }
+        }
+        $auth = $Request.Headers.Authorization
+        $log.Add(@{ Method = $Request.Method.Method; Url = $Request.RequestUri.AbsoluteUri; Headers = $headers; ContentHeaders = $contentHeaders
+            BodySha256 = $digest; Timeout = $Timeout; Bearer = ($null -ne $auth -and $auth.Scheme -ceq 'Bearer' -and $auth.Parameter -ceq $token) })
+        return (& $Responder $Request $body)
+    }.GetNewClosure()
+    $result = @{ Log = $log; Exchange = $exchange }
+    $script:Exchanges.Add($result)
+    return $result
+}
+function New-ServiceExchange($Service) {
+    # The sender's requests carried to a fixture service, and its answers back as HttpClient messages.
+    $send = $Service.Send
+    $newResponse = ${function:New-Response}
+    return (New-Exchange ({
+        param($Request, $Body)
+        $headers = @{}
+        foreach ($header in @($Request.Headers)) { if ($header.Key -cne 'Authorization') { $headers[$header.Key] = @($header.Value) -join ',' } }
+        if ($null -ne $Request.Content) {
+            foreach ($header in @($Request.Content.Headers)) { if ($header.Key -cne 'Content-Length') { $headers[$header.Key] = @($header.Value) -join ',' } }
+        }
+        $answer = & $send $Request.Method.Method $Request.RequestUri.AbsoluteUri $Body $headers
+        return (& $newResponse $answer.StatusCode $answer.Headers $answer.Body)
+    }.GetNewClosure()))
+}
+$tokenCalls = [Collections.Generic.List[string]]::new()
+$fakeToken = $script:FakeToken
+$runner = { param([string[]]$Arguments) $tokenCalls.Add(($Arguments -join ' ')); $fakeToken }.GetNewClosure()
+$clock = @{ now = [DateTime]::new(2026, 12, 1, 0, 0, 0, [DateTimeKind]::Utc) }
+$clockBlock = { $clock.now }.GetNewClosure()
+$getHeaders = @{ 'x-ms-version' = '2023-11-03' }
+$putHeaders = @{ 'x-ms-version' = '2023-11-03'; 'x-ms-blob-type' = 'BlockBlob'; 'If-None-Match' = '*'; 'Content-Type' = 'application/json'
+    'Content-MD5' = $phase1Md5 }
+$blobUrl = $containerUrl + 'evidence/objects/' + $phase1Sha
+$newResponse = ${function:New-Response}
+
+# --- The evidence target ----------------------------------------------------------------------------------
+foreach ($target in @(
+    @{ account = $account; container = 's8-evidence'; prefix = '' }, $evidence,
+    [ordered]@{ account = 'abc'; container = 'a1c'; prefix = 'run.1/a_b/-x/...a/a..b/.a/' },
+    @{ account = ('a' * 24); container = ('a' + ('-b' * 31)); prefix = (('a' * 255) + '/') }
+)) { Accepts { Assert-VLiteS8EvidenceTarget $target } "target $(ConvertTo-Json $target -Compress)" }
+$spoofed = @{ account = $account; container = 's8-evidence'; prefix = ''; Keys = @('account', 'container', 'prefix'); Count = 3 }
+foreach ($target in @($null, 'https://vhas80123456789ab.blob.core.windows.net/s8-evidence/', @($account, 's8-evidence', ''),
+    @{ account = $account; container = 's8-evidence' }, @{ account = $account; container = 's8-evidence'; prefix = ''; endpoint = 'x' },
+    @{ account = $account; container = 's8-evidence'; endpoint = '' }, @{ Account = $account; container = 's8-evidence'; prefix = '' }, $spoofed
+)) { Refuses { Assert-VLiteS8EvidenceTarget $target } 'target' }
+foreach ($change in @(
+    @{ account = 'ab' }, @{ account = ('a' * 25) }, @{ account = 'Vhas80123456789ab' }, @{ account = 'vhas8-0123' }, @{ account = 'vhas8.0123' },
+    @{ account = '' }, @{ account = 5 },
+    @{ container = 'ab' }, @{ container = ('a' * 64) }, @{ container = 'S8-evidence' }, @{ container = 's8--evidence' }, @{ container = '-s8evidence' },
+    @{ container = 's8evidence-' }, @{ container = 's8_evidence' }, @{ container = 's8.evidence' }, @{ container = '' },
+    @{ prefix = 'evidence' }, @{ prefix = '/evidence/' }, @{ prefix = '/' }, @{ prefix = 'a//' }, @{ prefix = '../' }, @{ prefix = './' },
+    @{ prefix = 'a/../' }, @{ prefix = 'a/./' }, @{ prefix = 'a./' }, @{ prefix = 'run.../' }, @{ prefix = 'Evidence/' }, @{ prefix = 'a b/' },
+    @{ prefix = 'a%2f/' }, @{ prefix = 'a?/' }, @{ prefix = 'a#/' }, @{ prefix = 'a\/' }, @{ prefix = (('a' * 256) + '/') }, @{ prefix = @('a/') }
+)) {
+    $target = Copy-Map $evidence $change
+    Refuses { Assert-VLiteS8EvidenceTarget $target } 'target'
+}
+$service = New-BlobService
+Refuses { New-VLiteS8EvidencePublisher (Copy-Map $evidence @{ prefix = '../' }) $service.Send } 'target'
+Refuses { Read-VLiteS8EvidenceObject (Copy-Map $evidence @{ container = 'S8' }) @{} $service.Send } 'target'
+Assert ($service.Requests.Count -eq 0) 'target: a refused target sends nothing'
+$case = New-Case
+$case.Target.prefix = 'other/'
+$null = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($case.Service.Requests[0].Url -ceq $blobUrl) 'target: the publisher keeps the target it was built with'
+
+# --- Publish: create-only PUT, exact readback, the ETag exactly ---------------------------------------------
+$case = New-Case
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+$stored = $case.Service.Blobs[$blobUrl]
+Assert ($etag -is [string] -and $etag -ceq $stored.ETag -and $etag -cmatch '\A"0x8DD[0-9A-F]{11}"\z') "publish: the service's ETag, quotes included: $etag"
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET') 'publish: one PUT, then one readback GET'
+$put = $case.Service.Requests[0]
+Assert ($put.Url -ceq 'https://vhas80123456789ab.blob.core.windows.net/s8-evidence/evidence/objects/71b4817726a191f6fe6266dc8ec0801834deda1eb2c99127397355918573b8cb') "publish: the exact URL, $($put.Url)"
+Assert ((Get-HeaderList $put.Headers) -ceq "Content-MD5=$phase1Md5; Content-Type=application/json; If-None-Match=*; x-ms-blob-type=BlockBlob; x-ms-version=2023-11-03") "publish: the exact PUT headers, $(Get-HeaderList $put.Headers)"
+Assert ($put.BodySha256 -ceq $phase1Sha -and $put.BodyLength -eq 11) 'publish: the PUT body is the exact bytes'
+$get = $case.Service.Requests[1]
+Assert ($get.Url -ceq $put.Url -and (Get-HeaderList $get.Headers) -ceq 'x-ms-version=2023-11-03' -and $get.BodyLength -eq -1) 'publish: the readback GET carries x-ms-version alone, and no body'
+Assert ((Get-VLiteS8Sha256 $stored.Bytes) -ceq $phase1Sha -and $stored.ContentType -ceq 'application/json' -and $case.Service.Writes -eq 1) 'publish: stored once, with the exact bytes and type'
+Assert ($case.Sleeps.Count -eq 0) 'publish: no backoff'
+$case = New-Case ''
+$etag = & $case.Publish "objects/$emptySha" ([byte[]]::new(0)) 'text/plain'
+$put = $case.Service.Requests[0]
+Assert ($put.Url -ceq "https://vhas80123456789ab.blob.core.windows.net/s8-evidence/objects/$emptySha" -and $put.Headers['Content-MD5'] -ceq $emptyMd5 -and
+    $put.Headers['Content-Type'] -ceq 'text/plain' -and $put.BodyLength -eq 0 -and $etag -ceq $case.Service.Blobs[$put.Url].ETag) 'publish: an empty text/plain object, under an empty prefix'
+$etag = & $case.Publish "objects/$lineSha" $line 'application/x-ndjson'
+$put = $case.Service.Requests[2]
+Assert ($put.Headers['Content-MD5'] -ceq $lineMd5 -and $put.Headers['Content-Type'] -ceq 'application/x-ndjson' -and $etag -ceq $case.Service.Blobs[$put.Url].ETag) 'publish: an NDJSON object'
+
+# --- Re-publishing, and conflicts ---------------------------------------------------------------------------
+$case = New-Case
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+$again = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+$fresh = & (New-VLiteS8EvidencePublisher $case.Target $case.Service.Send $case.Sleep) (Get-Name $phase1) $phase1 'application/json'
+Assert ($again -ceq $etag -and $fresh -ceq $etag) 'republish: identical bytes return the existing ETag'
+Assert ($case.Service.Writes -eq 1 -and $case.Service.Blobs[$blobUrl].ETag -ceq $etag) 'republish: no second PUT body was accepted'
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET,PUT,GET' -and $case.Service.Requests[2].Headers['If-None-Match'] -ceq '*') 'republish: a create-only PUT, then the readback'
+$case = New-Case
+$forgedEtag = Add-Blob $case.Service (Get-Name $phase1) $forged 'application/json'
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'conflict'
+$stored = $case.Service.Blobs[$blobUrl]
+Assert ((Get-VLiteS8Sha256 $stored.Bytes) -ceq (Get-VLiteS8Sha256 $forged) -and $stored.ETag -ceq $forgedEtag -and $case.Service.Writes -eq 0) 'conflict: the stored blob is unchanged'
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Sleeps.Count -eq 0) 'conflict: the PUT and its readback, no retry'
+$case = New-Case
+$null = Add-Blob $case.Service (Get-Name $phase1) $phase1 'text/plain'
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'conflict'
+# An existing blob's ETag becomes the retention_revision only in the strong, quoted form.
+$case = New-Case
+$null = Add-Blob $case.Service (Get-Name $phase1) $phase1 'application/json'
+$case.Service.Faults.Add(@{ Method = 'GET'; ETag = '0x8DD00000000001' })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'etag'
+$case = New-Case
+$existing = Add-Blob $case.Service (Get-Name $phase1) $phase1 'application/json'
+$case.Service.Faults.Add(@{ Method = 'PUT'; Status = 412; Code = 'ConditionNotMet' })
+Assert ((& $case.Publish (Get-Name $phase1) $phase1 'application/json') -ceq $existing -and (Get-Methods $case.Service) -ceq 'PUT,GET') '412 ConditionNotMet reads the blob, as 409 does'
+$case = New-Case
+$null = Add-Blob $case.Service (Get-Name $phase1) $forged 'application/json'
+$case.Service.Faults.Add(@{ Method = 'PUT'; Status = 412; Code = 'ConditionNotMet' })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'conflict'
+foreach ($pair in @(@(409, 'LeaseIdMissing'), @(412, 'LeaseLost'), @(409, ''))) {
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; Status = $pair[0]; Code = $pair[1] })
+    Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } ("http $($pair[0]) $($pair[1])").TrimEnd()
+    Assert ((Get-Methods $case.Service) -ceq 'PUT') "$($pair[0]) $($pair[1]) is not an existing blob: no readback"
+}
+# A 409 whose blob is gone by the readback: absent, so another create-only PUT.
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Status = 409; Code = 'BlobAlreadyExists' })
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2') '409 then absent: retried create-only'
+
+# --- Refusals ------------------------------------------------------------------------------------------------
+$case = New-Case
+foreach ($name in @("objects/$($phase1Sha.ToUpperInvariant())", "object/$phase1Sha", "objects-$phase1Sha", "blobs/$phase1Sha",
+    "objects/$($phase1Sha.Substring(1))", "objects/${phase1Sha}0", "objects/$phase1Sha/", "/objects/$phase1Sha", "evidence/objects/$phase1Sha",
+    ('objects/' + $phase1Sha + '?comp=block'), (' objects/' + $phase1Sha), '', 'objects/', $null)) {
+    Refuses { & $case.Publish $name $phase1 'application/json' } 'name'
+}
+Refuses { & $case.Publish (Get-Name $phase2) $phase1 'application/json' } 'bytes'
+Refuses { & $case.Publish (Get-Name $phase1) $null 'application/json' } 'bytes'
+foreach ($type in @('application/octet-stream', 'Application/json', 'application/json; charset=utf-8', 'text/html', 'application/x-ndjson ', '', $null)) {
+    Refuses { & $case.Publish (Get-Name $phase1) $phase1 $type } 'media-type'
+}
+Assert ($case.Service.Requests.Count -eq 0) 'refusals: a refused input sends nothing'
+# 16 MiB is the largest object: exactly 16 MiB publishes and one byte more refuses, before any request.
+$big = [byte[]]::new(16MB)
+$etag = & $case.Publish "objects/$bigSha" $big 'application/x-ndjson'
+$put = $case.Service.Requests[0]
+Assert ($etag -ceq $case.Service.Blobs[$put.Url].ETag -and $put.BodyLength -eq 16777216 -and $put.BodySha256 -ceq $bigSha -and
+    $put.Headers['Content-MD5'] -ceq $bigMd5 -and (Get-Methods $case.Service) -ceq 'PUT,GET') 'size: exactly 16 MiB is published and read back'
+$big = [byte[]]::new(16MB + 1)
+$name = Get-Name $big
+Refuses { & $case.Publish $name $big 'application/x-ndjson' } 'size'
+Assert ($case.Service.Requests.Count -eq 2) 'size: 16 MiB + 1 sends nothing'
+$big = $null
+# The PUT's ETag must be a quoted strong ETag of at most 128 characters.
+foreach ($bad in @('0x8DD00000000001', 'W/"0x8DD00000000001"', '""', '"', '', '"0x8DD 1"', ('"0x8DD' + [char]9 + '"'), ('"0x8DD' + [char]0xe9 + '"'),
+    '"0x8DD00000000001', ('"' + ('A' * 127) + '"'), $null)) {
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; ETag = $bad })
+    Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'etag'
+}
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; ETag = '0x8DD00000000001' })
+$case.Service.Faults.Add(@{ Method = 'GET'; ETag = '0x8DD00000000001' })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'etag'
+$long = '"' + ('A' * 126) + '"'
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; ETag = $long })
+$case.Service.Faults.Add(@{ Method = 'GET'; ETag = $long })
+Assert ((& $case.Publish (Get-Name $phase1) $phase1 'application/json') -ceq $long) 'etag: 128 characters, quotes included, is the longest'
+# The readback after a 201 must be the exact blob: its bytes, the PUT's ETag and the media type.
+foreach ($fault in @(@{ ETag = '"0x8DD0000000000F"' }, @{ Bytes = $forged }, @{ ContentType = 'text/plain' }, @{ ContentType = 'application/json; charset=utf-8' },
+    @{ ETag = $null }, @{ Status = 404; Code = 'BlobNotFound' }, @{ Throw = $true }, @{ Status = 503; Code = 'ServerBusy' }, @{ Status = 500; Code = 'InternalError' })) {
+    $case = New-Case
+    $fault.Method = 'GET'
+    $case.Service.Faults.Add($fault)
+    Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'readback'
+    Assert ((Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Sleeps.Count -eq 0) "readback $(ConvertTo-Json $fault -Compress -Depth 2): no retry, nothing else"
+}
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'http 403 AuthorizationPermissionMismatch'
+# Any other PUT status refuses with the status and the service's error code, and nothing more.
+foreach ($pair in @(@(400, 'InvalidHeaderValue'), @(401, 'InvalidAuthenticationInfo'), @(403, 'AuthorizationPermissionMismatch'),
+    @(404, 'ContainerNotFound'), @(404, 'BlobNotFound'), @(200, ''), @(304, ''), @(413, 'RequestBodyTooLarge'), @(400, 'bad code!'), @(400, $script:FakeToken))) {
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; Status = $pair[0]; Code = $pair[1] })
+    $code = $pair[1]
+    if ($code -cnotmatch '\A[A-Za-z][A-Za-z0-9]*\z') { $code = '' }
+    Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } ("http $($pair[0]) $code").TrimEnd()
+    Assert ((Get-Methods $case.Service) -ceq 'PUT' -and $case.Sleeps.Count -eq 0) "http $($pair[0]): refused at once"
+}
+
+# --- Unknown outcomes ----------------------------------------------------------------------------------------
+# A PUT that took effect but whose answer was lost: the readback finds the exact blob.
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true; Commit = $true })
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Sleeps.Count -eq 0 -and
+    $case.Service.Writes -eq 1) 'unknown: a thrown PUT that landed is resolved by its readback'
+# A PUT that never landed: the readback finds nothing, so a second create-only PUT, after the backoff.
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2' -and
+    $case.Service.Writes -eq 1) 'unknown: a thrown PUT that did not land is retried'
+Assert ($case.Service.Requests[2].Headers['If-None-Match'] -ceq '*' -and $case.Service.Requests[2].Url -ceq $blobUrl) 'unknown: the retry is the same create-only PUT'
+# Three unknown outcomes refuse.
+$case = New-Case
+foreach ($n in 1..3) { $case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true }) }
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'unavailable'
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET,PUT,GET' -and ($case.Sleeps -join ',') -ceq '2,2' -and $case.Service.Writes -eq 0) 'unknown: three PUTs in all'
+# 408, 429 and 5xx are unknown outcomes, not refusals.
+foreach ($pair in @(@(503, 'ServerBusy'), @(500, 'InternalError'), @(504, ''), @(408, ''), @(429, ''))) {
+    $case = New-Case
+    $case.Service.Faults.Add(@{ Method = 'PUT'; Status = $pair[0]; Code = $pair[1] })
+    $etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+    Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET') "unknown: $($pair[0]) is resolved, then retried"
+}
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Status = 503; Code = 'ServerBusy'; Commit = $true })
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Service.Writes -eq 1) 'unknown: a 503 that landed is resolved by its readback'
+# An unknown outcome over other bytes under the name refuses; an unknown readback is retried.
+$case = New-Case
+$null = Add-Blob $case.Service (Get-Name $phase1) $forged 'application/json'
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'conflict'
+Assert ((Get-VLiteS8Sha256 $case.Service.Blobs[$blobUrl].Bytes) -ceq (Get-VLiteS8Sha256 $forged) -and $case.Service.Writes -eq 0) 'unknown: other bytes are never overwritten'
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+$case.Service.Faults.Add(@{ Method = 'GET'; Status = 503; Code = 'ServerBusy' })
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET') 'unknown: an unknown readback, then a retried PUT'
+$case = New-Case
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+$case.Service.Faults.Add(@{ Method = 'GET'; Status = 403; Code = 'AuthorizationPermissionMismatch' })
+Refuses { & $case.Publish (Get-Name $phase1) $phase1 'application/json' } 'http 403 AuthorizationPermissionMismatch'
+# A malformed answer from the Send is an unknown outcome too.
+foreach ($malformed in @('HTTP/1.1 201 Created', @{ StatusCode = '201'; Headers = @{ ETag = '"0x8DD1"' } }, @{ StatusCode = 201; Headers = 'ETag' },
+    @{ StatusCode = 201; Headers = @{}; Body = 'body' }, @{ StatusCode = 99 })) {
+    $case = New-Case
+    $inner = $case.Service.Send
+    $calls = @{ n = 0 }
+    $answer = $malformed
+    $send = { param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+        $calls.n = $calls.n + 1
+        if ($calls.n -eq 1) { return $answer }
+        & $inner $Method $Url $Body $Headers }.GetNewClosure()
+    $etag = & (New-VLiteS8EvidencePublisher $case.Target $send $case.Sleep) (Get-Name $phase1) $phase1 'application/json'
+    Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and $calls.n -eq 4 -and (Get-Methods $case.Service) -ceq 'GET,PUT,GET') "unknown: a malformed answer, $(ConvertTo-Json $malformed -Compress)"
+}
+
+# --- The live sender, offline: refusals before the token, then the HttpClient seam ----------------------------
+Assert (((Get-VLiteS8EvidenceTokenArguments) -join ' ') -ceq ("account get-access-token --subscription $script:VLiteS8Subscription " +
+    '--resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors')) 'sender: the token request pins the S8 subscription and the storage resource'
+$network = @{ n = 0 }
+$offline = { param($Request, $Timeout) $network.n = $network.n + 1; throw 'the network was reached' }.GetNewClosure()
+$sender = New-VLiteS8EvidenceSender 60 $runner $offline $clockBlock
+foreach ($method in @('DELETE', 'POST', 'HEAD', 'PATCH', 'OPTIONS', 'MERGE', 'get', 'Put', '')) {
+    Refuses { & $sender $method $blobUrl $null $getHeaders } 'method'
+}
+foreach ($url in @(('http://' + $account + '.blob.core.windows.net/s8-evidence/objects/' + $phase1Sha),
+    "https://$account.blob.core.windows.net.example.com/s8-evidence/objects/x", "https://$account.file.core.windows.net/s8-evidence/objects/x",
+    "https://$account.dfs.core.windows.net/s8-evidence/objects/x", "https://$account.blob.core.chinacloudapi.cn/s8-evidence/objects/x",
+    "https://management.azure.com/subscriptions/$script:VLiteS8Subscription", "https://VHAS80123456789AB.blob.core.windows.net/s8-evidence/objects/x",
+    ($blobUrl + '?sig=AAAA'), ($blobUrl + '?sv=2023-11-03&sr=b&sig=AAAA'), ($blobUrl + '?comp=lease'), ($blobUrl + '?restype=container'), ($blobUrl + '#x'),
+    "https://user@$account.blob.core.windows.net/s8-evidence/objects/x", "https://$($account).blob.core.windows.net:443/s8-evidence/objects/x",
+    "https://$account.blob.core.windows.net/s8-evidence", "https://$account.blob.core.windows.net/s8-evidence/",
+    "https://$account.blob.core.windows.net/`$root/objects/x", "https://$account.blob.core.windows.net/s8-evidence/./objects/x",
+    "https://$account.blob.core.windows.net/s8-evidence/a/../objects/x", "https://$account.blob.core.windows.net/s8-evidence/a./objects/x",
+    "https://$account.blob.core.windows.net/s8-evidence/objects//x", "https://$account.blob.core.windows.net/s8-evidence/objects/%2e%2e",
+    "https://$account.blob.core.windows.net/s8-evidence/objects\x", " $blobUrl", ($containerUrl + ('a' * 2048)), '', 'objects/x')) {
+    Refuses { & $sender 'GET' $url $null $getHeaders } 'url'
+}
+foreach ($entry in @(
+    @('GET', @{ 'x-ms-version' = '2023-11-03'; Authorization = 'SharedKey vhas80123456789ab:AAAA' }),
+    @('GET', @{ 'x-ms-version' = '2023-11-03'; 'If-Match' = '"0x8DD00000000001"' }), @('GET', @{}), @('GET', @{ 'x-ms-version' = '2017-11-09' }),
+    @('GET', @{ 'X-MS-VERSION' = '2023-11-03' }), @('GET', 'x-ms-version: 2023-11-03'), @('GET', @{ 'x-ms-version' = "2023-11-03`r`nAuthorization: x" }),
+    @('PUT', (Copy-Map $putHeaders @{ 'If-None-Match' = $null })), @('PUT', (Copy-Map $putHeaders @{ 'If-None-Match' = '"0x8DD00000000001"' })),
+    @('PUT', (Copy-Map $putHeaders @{ 'x-ms-blob-type' = 'AppendBlob' })), @('PUT', (Copy-Map $putHeaders @{ 'Content-Type' = 'application/octet-stream' })),
+    @('PUT', (Copy-Map $putHeaders @{ 'Content-MD5' = $emptyMd5 })), @('PUT', (Copy-Map $putHeaders @{ 'x-ms-copy-source' = 'https://other.blob.core.windows.net/c/x' })),
+    @('PUT', (Copy-Map $putHeaders @{ Authorization = 'Bearer x' })), @('PUT', (Copy-Map $putHeaders @{ 'x-ms-version' = $null })), @('PUT', $getHeaders)
+)) {
+    $body = $null
+    if ($entry[0] -ceq 'PUT') { $body = $phase1 }
+    Refuses { & $sender $entry[0] $blobUrl $body $entry[1] } 'header'
+}
+Refuses { & $sender 'GET' $blobUrl $phase1 $getHeaders } 'body'
+Refuses { & $sender 'GET' $blobUrl ([byte[]]::new(0)) $getHeaders } 'body'
+Refuses { & $sender 'PUT' $blobUrl $null $putHeaders } 'body'
+$big = [byte[]]::new(16MB + 1)
+Refuses { & $sender 'PUT' $blobUrl $big $putHeaders } 'body'
+$big = $null
+Assert ($tokenCalls.Count -eq 0 -and $network.n -eq 0) 'sender: every refusal precedes the token runner and the network'
+foreach ($bad in @('', '   ', 'short.token', (('a' * 16) + ' ' + ('b' * 16)), ($script:FakeToken + "`r`nx-ms-copy-source: y"), ('a' * 16385))) {
+    $value = $bad
+    $badRunner = { param([string[]]$Arguments) $value }.GetNewClosure()
+    Refuses { & (New-VLiteS8EvidenceSender 60 $badRunner $offline $clockBlock) 'GET' $blobUrl $null $getHeaders } 'token'
+}
+$throwing = { param([string[]]$Arguments) throw "az failed for $fakeToken" }.GetNewClosure()
+Refuses { & (New-VLiteS8EvidenceSender 60 $throwing $offline $clockBlock) 'GET' $blobUrl $null $getHeaders } 'token'
+Assert ($network.n -eq 0) 'sender: no token, no request'
+# One GET through the seam: the bearer token, x-ms-version alone, and one case-insensitive map back.
+$exchange = New-Exchange ({ param($Request, $Body)
+    & $newResponse 200 @{ ETag = '"0x8DD00000000007"'; 'Content-Type' = 'application/json'; 'Content-Length' = '11'; 'x-ms-error-code' = 'Fixture' } $phase1 }.GetNewClosure())
+$sender = New-VLiteS8EvidenceSender 45 $runner $exchange.Exchange $clockBlock
+$response = & $sender 'GET' $blobUrl $null $getHeaders
+Assert ($response.StatusCode -is [int] -and $response.StatusCode -eq 200 -and $response.Body -is [byte[]] -and
+    (Get-VLiteS8Sha256 $response.Body) -ceq $phase1Sha) 'sender: the status as an int, and the exact body'
+Assert ($response.Headers -is [Collections.IDictionary] -and $response.Headers['etag'] -ceq '"0x8DD00000000007"' -and $response.Headers['CONTENT-TYPE'] -ceq 'application/json' -and
+    $response.Headers['content-length'] -ceq '11' -and $response.Headers['X-MS-ERROR-CODE'] -ceq 'Fixture') 'sender: response and content headers in one case-insensitive map'
+$sent = $exchange.Log[0]
+Assert ($sent.Method -ceq 'GET' -and $sent.Url -ceq $blobUrl -and $sent.Bearer -and (Get-HeaderList $sent.Headers) -ceq 'x-ms-version=2023-11-03' -and
+    $sent.ContentHeaders.Count -eq 0 -and $sent.BodySha256 -ceq '' -and $sent.Timeout -eq 45) 'sender: a GET with the bearer token and x-ms-version alone'
+Assert ($tokenCalls.Count -eq 1 -and $tokenCalls[0] -ceq ((Get-VLiteS8EvidenceTokenArguments) -join ' ')) 'sender: one token request, with the pinned arguments'
+# One PUT: the create-only headers on the request, Content-Type and Content-MD5 on its content, the exact body.
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 201 @{ ETag = '"0x8DD00000000008"' } $null }.GetNewClosure())
+$response = & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'PUT' $blobUrl $phase1 $putHeaders
+$sent = $exchange.Log[0]
+Assert ($response.StatusCode -eq 201 -and $response.Headers['ETag'] -ceq '"0x8DD00000000008"' -and $response.Body.Length -eq 0) 'sender: a 201 and its ETag'
+Assert ($sent.Method -ceq 'PUT' -and $sent.Bearer -and (Get-HeaderList $sent.Headers) -ceq 'If-None-Match=*; x-ms-blob-type=BlockBlob; x-ms-version=2023-11-03') "sender: the PUT's request headers, exactly"
+Assert ((Get-HeaderList $sent.ContentHeaders) -ceq "Content-MD5=$phase1Md5; Content-Type=application/json" -and $sent.BodySha256 -ceq $phase1Sha) "sender: the PUT's content headers and body, exactly"
+# The token is reused for four minutes, then refreshed.
+$tokenCalls.Clear()
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 404 @{ 'x-ms-error-code' = 'BlobNotFound' } $null }.GetNewClosure())
+$sender = New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock
+$null = & $sender 'GET' $blobUrl $null $getHeaders
+$clock.now = $clock.now.AddSeconds(239)
+$null = & $sender 'GET' $blobUrl $null $getHeaders
+Assert ($tokenCalls.Count -eq 1) 'sender: the token is reused within four minutes'
+$clock.now = $clock.now.AddSeconds(2)
+$null = & $sender 'GET' $blobUrl $null $getHeaders
+Assert ($tokenCalls.Count -eq 2 -and @($exchange.Log | Where-Object { $_.Bearer }).Count -eq 3) 'sender: the token is refreshed after four minutes'
+# A failed exchange refuses `send` and drops the exception, here one that quotes the Authorization header.
+$exchange = New-Exchange ({ param($Request, $Body) throw ('timed out sending ' + $Request.Headers.ToString()) }.GetNewClosure())
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'send'
+Assert ($exchange.Log.Count -eq 1 -and $exchange.Log[0].Bearer) 'sender: the failed request did carry the token'
+$exchange = New-Exchange ({ param($Request, $Body) 'HTTP/1.1 200 OK' }.GetNewClosure())
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'send'
+# The response cap: a declared length over it, a stream past it, and a body short of its declared length.
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 200 @{} ([byte[]]::new(16MB + 1)) }.GetNewClosure())
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'response-size'
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 200 @{ 'Content-Length' = '16777217' } $null }.GetNewClosure())
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'response-size'
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 200 @{ 'Content-Length' = '12' } $phase1 }.GetNewClosure())
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'receive'
+function New-StreamedExchange([long]$Length) {
+    # A body of $Length zero bytes from a stream of unknown length (gzip, so it is never held twice).
+    $raw = [IO.MemoryStream]::new()
+    $zip = [IO.Compression.GZipStream]::new($raw, [IO.Compression.CompressionMode]::Compress, $true)
+    $chunk = [byte[]]::new(1MB)
+    for ($left = $Length; $left -gt 0; $left -= $chunk.Length) { $zip.Write($chunk, 0, [int][Math]::Min($left, $chunk.Length)) }
+    $zip.Dispose()
+    $packed = $raw.ToArray()
+    return (New-Exchange ({ param($Request, $Body)
+        $response = [Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::OK)
+        $stream = [IO.Compression.GZipStream]::new([IO.MemoryStream]::new($packed), [IO.Compression.CompressionMode]::Decompress)
+        $response.Content = [Net.Http.StreamContent]::new($stream)
+        $response }.GetNewClosure()))
+}
+$exchange = New-StreamedExchange (16MB + 1)
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders } 'response-size'
+$exchange = New-StreamedExchange 16MB
+$response = & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock) 'GET' $blobUrl $null $getHeaders
+Assert ($response.Body.Length -eq 16777216) 'sender: a 16 MiB body of unknown length is read whole'
+$response = $null
+# The live exchange has no seam without the network, so pin its bounds: no redirects, the timeout, the cap.
+$live = ${function:Invoke-VLiteS8EvidenceSend}.ToString()
+Assert ($live.Contains('$handler.AllowAutoRedirect = $false') -and $live.Contains('$client.Timeout = [TimeSpan]::FromSeconds($State.Timeout)') -and
+    $live.Contains('$client.MaxResponseContentBufferSize = $State.MaxBytes') -and $live.Contains('[Net.Http.HttpCompletionOption]::ResponseContentRead')) 'sender: the live request is bounded'
+Assert (${function:New-VLiteS8EvidenceSender}.ToString().Contains('& az @Arguments 2>$null')) 'sender: the live token comes from Azure CLI'
+
+# --- Publish through the live sender: HttpClient messages to the fixture service ---------------------------------
+$case = New-Case
+$bridge = New-ServiceExchange $case.Service
+$publish = New-VLiteS8EvidencePublisher $case.Target (New-VLiteS8EvidenceSender 60 $runner $bridge.Exchange $clockBlock) $case.Sleep
+$etag = & $publish (Get-Name $phase1) $phase1 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and $etag.StartsWith('"') -and $etag.EndsWith('"')) 'sender: the ETag survives HttpClient exactly, quotes included'
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET' -and @($bridge.Log | Where-Object { $_.Bearer }).Count -eq 2) 'sender: the PUT and its readback, both with the bearer token'
+Assert ((Get-HeaderList $bridge.Log[0].Headers) -ceq 'If-None-Match=*; x-ms-blob-type=BlockBlob; x-ms-version=2023-11-03' -and
+    (Get-HeaderList $bridge.Log[0].ContentHeaders) -ceq "Content-MD5=$phase1Md5; Content-Type=application/json" -and
+    (Get-HeaderList $bridge.Log[1].Headers) -ceq 'x-ms-version=2023-11-03') "sender: the publisher's exact headers on the wire"
+Assert ((& $publish (Get-Name $phase1) $phase1 'application/json') -ceq $etag -and $case.Service.Writes -eq 1) 'sender: a re-publish reads the existing blob'
+$etag = & $publish "objects/$lineSha" $line 'application/x-ndjson'
+Assert ($etag -ceq $case.Service.Blobs[(Get-Url $case "objects/$lineSha")].ETag) 'sender: an NDJSON object through HttpClient'
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+$etag = & $publish (Get-Name $phase2) $phase2 'text/plain'
+Assert ($etag -ceq $case.Service.Blobs[(Get-Url $case (Get-Name $phase2))].ETag -and ($case.Sleeps -join ',') -ceq '2') 'sender: a failed exchange is an unknown outcome'
+# 401 and 403 refuse with the status and the error code, never the token or the Authorization value.
+foreach ($pair in @(@(401, 'InvalidAuthenticationInfo'), @(401, 'NoAuthenticationInformation'), @(403, 'AuthorizationPermissionMismatch'), @(403, 'AuthorizationFailure'))) {
+    $status = $pair[0]
+    $code = $pair[1]
+    $denied = New-Exchange ({ param($Request, $Body)
+        & $newResponse $status @{ 'x-ms-error-code' = $code; 'WWW-Authenticate' = 'Bearer authorization_uri=https://login.microsoftonline.com/common/oauth2/authorize resource_id=https://storage.azure.com' } ([Text.Encoding]::ASCII.GetBytes("<?xml version=`"1.0`" encoding=`"utf-8`"?><Error><Code>$code</Code></Error>")) }.GetNewClosure())
+    $publish = New-VLiteS8EvidencePublisher $evidence (New-VLiteS8EvidenceSender 60 $runner $denied.Exchange $clockBlock) $case.Sleep
+    $caught = @{ message = '' }
+    $streams = @(& {
+        $VerbosePreference = 'Continue'; $DebugPreference = 'Continue'; $InformationPreference = 'Continue'; $WarningPreference = 'Continue'
+        try { $null = & $publish (Get-Name $phase1) $phase1 'application/json' } catch { $caught.message = $_.Exception.Message }
+    } *>&1)
+    $script:Messages.Add($caught.message)
+    Assert ($caught.message -ceq "s8_evidence_refused: http $status $code") "denied: $status $code, got '$($caught.message)'"
+    Assert (-not $caught.message.Contains($script:FakeToken) -and -not $caught.message.Contains('Bearer')) "denied: $status names no token"
+    Assert ($streams.Count -eq 0) "denied: $status writes nothing to any stream"
+    Assert ($denied.Log.Count -eq 1 -and $denied.Log[0].Method -ceq 'PUT' -and $denied.Log[0].Bearer -and (Test-Clean @($denied.Log))) "denied: $status was one PUT, the token sent but never recorded"
+}
+
+# --- Read-VLiteS8EvidenceObject: packet B's check ---------------------------------------------------------------
+$case = New-Case
+$etag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+$etag2 = & $case.Publish (Get-Name $phase2) $phase2 'application/json'
+$ref = @{ name = (Get-Name $phase1); raw_sha256 = $phase1Sha; byte_length = [long]11; media_type = 'application/json'; retention_revision = $etag }
+$count = $case.Service.Requests.Count
+$bytes = Read-VLiteS8EvidenceObject $case.Target $ref $case.Service.Send
+Assert ($bytes -is [byte[]] -and (Get-VLiteS8Sha256 $bytes) -ceq $phase1Sha) 'read: the exact bytes'
+$read = $case.Service.Requests[$count]
+Assert ($case.Service.Requests.Count -eq $count + 1 -and $read.Method -ceq 'GET' -and $read.Url -ceq $blobUrl -and
+    (Get-HeaderList $read.Headers) -ceq 'x-ms-version=2023-11-03') 'read: one GET with x-ms-version alone, no conditional header'
+Accepts { Read-VLiteS8EvidenceObject $case.Target (Copy-Map $ref @{ byte_length = 11 }) $case.Service.Send } 'read: an int byte_length'
+foreach ($change in @(@{ name = (Get-Name $phase2) }, @{ name = "objects/$($phase1Sha.ToUpperInvariant())" }, @{ raw_sha256 = $phase1Sha.ToUpperInvariant() },
+    @{ byte_length = [long]12 }, @{ byte_length = [long]10 }, @{ byte_length = '11' }, @{ byte_length = -1 }, @{ byte_length = [long]16MB + 1 },
+    @{ retention_revision = $etag2 }, @{ retention_revision = $etag.Trim('"') }, @{ retention_revision = '' }, @{ media_type = 'text/plain' },
+    @{ media_type = 'application/octet-stream' }, @{ name = $null }, @{ extra = 'x' })) {
+    $bad = Copy-Map $ref $change
+    Refuses { Read-VLiteS8EvidenceObject $case.Target $bad $case.Service.Send } 'readback'
+}
+Refuses { Read-VLiteS8EvidenceObject $case.Target "objects/$phase1Sha" $case.Service.Send } 'readback'
+Refuses { Read-VLiteS8EvidenceObject $case.Target (Copy-Map $ref @{ name = "objects/$lineSha"; raw_sha256 = $lineSha; byte_length = [long]14 }) $case.Service.Send } 'readback'
+# The blob under a ref's name is what the GET returns: other bytes there, or the ref's bytes under another name, refuse.
+$null = Add-Blob $case.Service "objects/$lineSha" $forged 'application/json'
+$forgedRef = @{ name = "objects/$lineSha"; raw_sha256 = $lineSha; byte_length = [long]11; media_type = 'application/json'; retention_revision = $case.Service.Blobs[(Get-Url $case "objects/$lineSha")].ETag }
+Refuses { Read-VLiteS8EvidenceObject $case.Target $forgedRef $case.Service.Send } 'readback'
+$misplacedEtag = Add-Blob $case.Service "objects/$emptySha" $phase1 'application/json'
+Refuses { Read-VLiteS8EvidenceObject $case.Target (Copy-Map $ref @{ name = "objects/$emptySha"; retention_revision = $misplacedEtag }) $case.Service.Send } 'readback'
+foreach ($fault in @(@{ Throw = $true }, @{ Status = 503; Code = 'ServerBusy' }, @{ Status = 403; Code = 'AuthorizationPermissionMismatch' }, @{ ETag = $null })) {
+    $fault.Method = 'GET'
+    $case.Service.Faults.Add($fault)
+    Refuses { Read-VLiteS8EvidenceObject $case.Target $ref $case.Service.Send } 'readback'
+}
+
+# --- The C4 retention over the evidence store ---------------------------------------------------------------------
+$case = New-Case
+$retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $case.Target $case.Service.Send $case.Sleep)
+$first = New-VLiteS8C4Artifact $phase1 'application/json' $retention
+$second = New-VLiteS8C4Artifact $phase1 'application/json' $retention
+$third = New-VLiteS8C4Artifact $line 'application/x-ndjson' $retention
+Assert ($first.retention_revision -ceq $case.Service.Blobs[$blobUrl].ETag -and
+    $third.retention_revision -ceq $case.Service.Blobs[(Get-Url $case "objects/$lineSha")].ETag) "C4: retention_revision is the evidence store's ETag, exactly"
+Assert ($second.retention_revision -ceq $first.retention_revision -and $third.retention_revision -cne $first.retention_revision) 'C4: identical bytes keep one reference'
+Assert ($first.name -ceq "objects/$phase1Sha" -and $first.byte_length -eq 11 -and $third.name -ceq "objects/$lineSha" -and $third.media_type -ceq 'application/x-ndjson') 'C4: the references'
+Assert ($case.Service.Writes -eq 2 -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET') 'C4: one create-only PUT and readback per distinct object'
+foreach ($artifact in @($first, $second, $third)) {
+    $bytes = Read-VLiteS8EvidenceObject $case.Target $artifact $case.Service.Send
+    Assert ((Get-VLiteS8Sha256 $bytes) -ceq $artifact.raw_sha256 -and $bytes.Length -eq $artifact.byte_length) "C4: $($artifact.name) reads back as packet B reads it"
+}
+$later = New-VLiteS8C4Artifact $phase1 'application/json' (New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $case.Target $case.Service.Send $case.Sleep))
+Assert ($later.retention_revision -ceq $first.retention_revision -and $case.Service.Writes -eq 2) "C4: a later collection's re-publish returns the existing object's ETag"
+$null = Add-Blob $case.Service (Get-Name $phase2) $forged 'application/json'
+Refuses { New-VLiteS8C4Artifact $phase2 'application/json' $retention } 'conflict'
+Assert (-not $retention.refs.ContainsKey($phase2Sha)) 'C4: a refused publish leaves no reference'
+
+# --- Invariants over every request the suite made -----------------------------------------------------------------
+$all = @(foreach ($service in $script:Services) { $service.Requests })
+Assert ($all.Count -gt 100 -and @($all | Where-Object { $_.Method -cne 'PUT' -and $_.Method -cne 'GET' }).Count -eq 0) 'invariant: only PUT and GET ever reach the service'
+Assert (@($all | Where-Object { $_.Method -ceq 'PUT' -and $_.Headers['If-None-Match'] -cne '*' }).Count -eq 0) 'invariant: every PUT is create-only'
+Assert (@($all | Where-Object { $_.Method -ceq 'GET' -and (Get-HeaderList $_.Headers) -cne 'x-ms-version=2023-11-03' }).Count -eq 0) 'invariant: every GET carries x-ms-version alone'
+Assert (Test-Clean $all) 'invariant: no service record holds the token'
+Assert (@($script:Exchanges | Where-Object { -not (Test-Clean @($_.Log)) }).Count -eq 0) 'invariant: no exchange record holds the token'
+Assert (@($script:Messages | Where-Object { $_.Contains($script:FakeToken) -or $_.Contains('Bearer') }).Count -eq 0) 'invariant: no message holds the token or an Authorization value'
+Write-Output "s8-evidence-store: $script:Checks checks passed"
+
+if ($Mutants) {
+    # Each mutant replaces one exact text, found exactly once, in a scratch copy of this directory.
+    $changes = @(
+        @('E01', 's8-evidence-store.ps1', '''If-None-Match'' = ''*''; ', ''),
+        @('E02', 's8-evidence-store.ps1', 'if (-not (Test-VLiteS8EvidenceSameBytes $created.bytes $Bytes)) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E03', 's8-evidence-store.ps1', 'if ($created.etag -cne $etag) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E04', 's8-evidence-store.ps1', 'if ($created.etag -cne $etag) { throw ''s8_evidence_refused: readback'' }', 'if ($created.etag -cne $etag) { return $created.etag }'),
+        @('E05', 's8-evidence-store.ps1', 'if (-not (Test-VLiteS8EvidenceSameBytes $found.bytes $Bytes) -or $found.contentType -cne $MediaType)', 'if ($found.contentType -cne $MediaType)'),
+        @('E06', 's8-evidence-store.ps1', 'if ((Get-VLiteS8Sha256 $Bytes) -cne $Name.Substring(8)) { throw ''s8_evidence_refused: bytes'' }', ''),
+        @('E07', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceMaxBytes = 16MB', '$script:VLiteS8EvidenceMaxBytes = 16MB + 1'),
+        @('E08', 's8-evidence-store.ps1', 'if ($Method -cne ''GET'' -and $Method -cne ''PUT'') { throw ''s8_evidence_refused: method'' }', 'if ($Method -cne ''GET'' -and $Method -cne ''PUT'' -and $Method -cne ''DELETE'') { throw ''s8_evidence_refused: method'' }'),
+        @('E09', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceAttempts = 3', '$script:VLiteS8EvidenceAttempts = 4'),
+        @('E10', 's8-evidence-store.ps1', 'if ($response -isnot [Net.Http.HttpResponseMessage]) { throw ''s8_evidence_refused: send'' }', 'if ($response -isnot [Net.Http.HttpResponseMessage]) { throw (''s8_evidence_refused: send '' + $request.Headers.ToString()) }'),
+        @('E11', 's8-evidence-store.ps1', 'if ($created.contentType -cne $MediaType) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E12', 's8-evidence-store.ps1', '($put.StatusCode -eq 412 -and $code -ceq ''ConditionNotMet'')', '($false)'),
+        @('E13', 's8-evidence-store.ps1', 'if ($etag -cnotmatch $State.EtagPattern) { throw ''s8_evidence_refused: etag'' }', ''),
+        @('E14', 's8-evidence-store.ps1', '($put.StatusCode -eq 409 -and $code -ceq ''BlobAlreadyExists'')', '($put.StatusCode -eq 409)'),
+        @('E15', 's8-evidence-store.ps1', '(?:/$script:VLiteS8EvidenceSegmentPattern)+\z"', '(?:/$script:VLiteS8EvidenceSegmentPattern)+(?:\?.*)?\z"'),
+        @('E16', 's8-evidence-store.ps1', '$Headers[''If-None-Match''] -ceq ''*'' -and ', ''),
+        @('E17', 's8-evidence-store.ps1', 'if ((Get-VLiteS8EvidenceHeader $response.Headers ''ETag'') -cne $Ref[''retention_revision'']) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E18', 's8-evidence-store.ps1', 'if ((Get-VLiteS8Sha256 $bytes) -cne $hash) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E19', 's8-evidence-store.ps1', 'if ($bytes.Length -ne $length) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E20', 's8-evidence-store.ps1', 'if ((Get-VLiteS8EvidenceHeader $response.Headers ''Content-Type'') -cne $Ref[''media_type'']) { throw ''s8_evidence_refused: readback'' }', ''),
+        @('E21', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceSegmentPattern = ''[a-z0-9._-]*[a-z0-9_-]''', '$script:VLiteS8EvidenceSegmentPattern = ''[a-z0-9._-]+'''),
+        @('E22', 's8-evidence-store.ps1', '$prefix.Length -gt 256 -or', '$false -or'),
+        @('E23', 's8-evidence-store.ps1', '.TotalMinutes -gt 4)', '.TotalMinutes -gt 40)'),
+        @('E24', 's8-evidence-store.ps1', '$response = Invoke-VLiteS8EvidenceRequest $State ''GET'' $Url $null @{ ''x-ms-version'' = $State.Version }', '$response = Invoke-VLiteS8EvidenceRequest $State ''GET'' $Url $null @{ ''x-ms-version'' = $State.Version; ''If-Match'' = ''*'' }'),
+        @('E25', 's8-evidence-store.ps1', 'for ($attempt = 1; $attempt -le $State.Attempts; $attempt++) {', 'for ($attempt = 1; $attempt -le 1; $attempt++) {'),
+        @('E26', 's8-evidence-store.ps1', 'if ($memory.Length + $read -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }', ''),
+        @('E27', 's8-evidence-store.ps1', '$request.Content.Headers.ContentMD5 = [Convert]::FromBase64String($Headers[''Content-MD5''])', ''),
+        @('E28', 's8-evidence-store.ps1', '$request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new(''Bearer'', $State.Token)', ''),
+        @('E29', 's8-evidence-store.ps1', 'if ($attempt -gt 1) { $null = & $State.Sleep $State.BackoffSeconds }', ''),
+        @('E30', 's8-evidence-store.ps1', '($Response.StatusCode -ge 500 -and $Response.StatusCode -le 599)', '($false)'),
+        @('E31', 's8-evidence-store.ps1', 'if ($null -ne $Response.Content) { $headers += @($Response.Content.Headers) }', ''),
+        @('E32', 's8-evidence-store.ps1', 'if ($null -ne $declared -and $declared -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }', ''),
+        @('E33', 's8-evidence-store.ps1', 'if ($null -ne $declared -and $memory.Length -ne $declared) { throw ''s8_evidence_refused: receive'' }', ''),
+        @('E34', 's8-evidence-store.ps1', 'if ($key -isnot [string] -or $key -cnotin @(''account'', ''container'', ''prefix'')) { throw ''s8_evidence_refused: target'' }', ''),
+        @('E35', 's8-evidence-store.ps1', ' -or $Ref[''name''] -cne "objects/$hash"', ''),
+        @('E36', 's8-evidence-store.ps1', '$token -cnotmatch ''\A[A-Za-z0-9._~+/-]+=*\z''', '$false'),
+        @('E37', 's8-evidence-store.ps1', 'if ($Name -cnotmatch ''\Aobjects/[0-9a-f]{64}\z'')', 'if ($Name -notmatch ''\Aobjects/[0-9a-f]{64}\z'')'),
+        @('E38', 's8-evidence-store.ps1', 'if ($MediaType -cnotin $State.MediaTypes)', 'if ($MediaType -notin $State.MediaTypes)'),
+        @('E39', 's8-evidence-store.ps1', 'if ($Bytes.Length -gt $State.MaxBytes)', 'if ($Bytes.Length -ge $State.MaxBytes)'),
+        @('E40', 's8-evidence-store.ps1', '''Content-MD5'' = (Get-VLiteS8EvidenceMd5 $Bytes) }', '''Content-MD5'' = (Get-VLiteS8EvidenceMd5 ([byte[]]::new(1))) }'),
+        @('E41', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceVersion = ''2023-11-03''', '$script:VLiteS8EvidenceVersion = ''2021-08-06'''),
+        @('E42', 's8-evidence-store.ps1', '''--subscription'', $script:VLiteS8Subscription, ', ''),
+        @('E43', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceResource = ''https://storage.azure.com/''', '$script:VLiteS8EvidenceResource = ''https://management.azure.com/'''),
+        @('E44', 's8-evidence-store.ps1', '$Response.StatusCode -eq 408 -or $Response.StatusCode -eq 429 -or', ''),
+        @('E45', 's8-evidence-store.ps1', 'if ($code -is [string] -and $code -cmatch ''\A[A-Za-z][A-Za-z0-9]{0,99}\z'') { return $code }', 'if ($code -is [string]) { return $code }'),
+        @('E46', 's8-evidence-store.ps1', 'return @{ StatusCode = [int]$response.StatusCode;', 'return @{ StatusCode = $response.StatusCode;'),
+        @('E47', 's8-evidence-store.ps1', 'if ($null -eq $State.Token -or ($now - $State.TokenAt).TotalMinutes -gt 4) {', 'if ($true) {'),
+        @('E48', 's8-evidence-store.ps1', '[Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)', '[Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)'),
+        @('E49', 's8-evidence-store.ps1', 'if ($found.etag -cnotmatch $State.EtagPattern) { throw ''s8_evidence_refused: etag'' }', ''),
+        @('E50', 's8-evidence-store.ps1', ' -or $found.contentType -cne $MediaType)', ')')
+    )
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-evstore-mutants-' + [guid]::NewGuid().ToString('N'))
+    # From -File, "E01,E02" arrives as one string.
+    $MutantIds = @($MutantIds | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+    $unknownIds = @($MutantIds | Where-Object { $_ -cnotin (@('E00') + @($changes | ForEach-Object { $_[0] })) })
+    if ($unknownIds.Count -gt 0) { throw "Unknown mutant IDs: $($unknownIds -join ',')" }
+    $null = [IO.Directory]::CreateDirectory($scratch)
+    try {
+        $shell = (Get-Process -Id $PID).Path
+        foreach ($change in ((,@('E00', '', '', '')) + $changes)) {
+            # -MutantIds runs a subset, so batches can run in parallel; the default runs every mutant.
+            if ($MutantIds.Count -gt 0 -and $change[0] -cnotin $MutantIds) { continue }
+            $directory = Join-Path (Join-Path $scratch $change[0]) 'deploy\azure-container-apps\ha'
+            $null = [IO.Directory]::CreateDirectory($directory)
+            Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $directory
+            if ($change[0] -cne 'E00') {
+                $path = Join-Path $directory $change[1]
+                $source = [IO.File]::ReadAllText($path)
+                $at = $source.IndexOf($change[2], [StringComparison]::Ordinal)
+                if ([string]::IsNullOrEmpty($change[2]) -or $at -lt 0 -or $source.IndexOf($change[2], $at + 1, [StringComparison]::Ordinal) -ge 0) {
+                    throw "Mutant $($change[0]) target must match exactly once: $($change[2])"
+                }
+                [IO.File]::WriteAllText($path, $source.Replace($change[2], $change[3]), [Text.UTF8Encoding]::new($false))
+            }
+            $process = [Diagnostics.Process]::new()
+            $process.StartInfo.FileName = $shell
+            $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $directory 's8-evidence-store.test.ps1') + '"'
+            $process.StartInfo.UseShellExecute = $false
+            $process.StartInfo.RedirectStandardOutput = $true
+            $process.StartInfo.RedirectStandardError = $true
+            $null = $process.Start()
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            $output = $stdout.Result + $stderr.Result
+            $exitCode = $process.ExitCode
+            $process.Dispose()
+            if ($change[0] -ceq 'E00') {
+                Assert ($exitCode -eq 0) "E00 must survive: $output"
+                Write-Output 'E00 SURVIVED'
+            } else {
+                Assert ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) must be behaviorally killed: $output"
+                Write-Output "$($change[0]) KILLED"
+            }
+        }
+    } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}

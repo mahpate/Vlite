@@ -4,6 +4,10 @@
 
 use super::*;
 use crate::server::tenant_provisioning::no_readers_seam::NoReadersAuthorizer;
+use crate::server::{
+    control_state, failover::operations::phase_two::lifecycle::suffix::contract::StartupBinding,
+    tenant_provisioning::trusted_invocation::AbsentPlanInputs,
+};
 use cloud::{Cond, ObjectStore, StoreError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,6 +18,8 @@ const LEDGER_SCHEMA: &str = "vlite.reader-closure-resource/1";
 const INDEX_SCHEMA: &str = "vlite.reader-closure-index/1";
 const SOURCES: &str = "authenticated closed selection/work/root inventory unavailable";
 const AUTHORIZATION: &str = "B-to-K verified seed ABSENT and live C4 seam unavailable";
+// Empty continuation pages consume budget too; at most 1024 store requests.
+const MAX_PIN_PAGES: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,11 +48,27 @@ pub(in crate::server) struct Backend<'a> {
     root: String,
     installed: Mutex<Option<Owner>>,
     no_readers: Option<Arc<dyn NoReadersAuthorizer>>,
-    #[cfg(test)]
-    sources: Option<&'a tests::Sources>,
+    absent: Option<Arc<dyn AbsentPlanInputs>>,
+    startup: Option<StartupBinding>,
+    replan: bool,
 }
 
 impl<'a> Backend<'a> {
+    pub(in crate::server) fn with_absent(mut self, inputs: Arc<dyn AbsentPlanInputs>) -> Self {
+        self.absent = Some(inputs);
+        self
+    }
+
+    pub(in crate::server) fn with_startup(mut self, startup: StartupBinding) -> Self {
+        self.startup = Some(startup);
+        self
+    }
+
+    pub(in crate::server) fn superseding(mut self) -> Self {
+        self.replan = true;
+        self
+    }
+
     pub(in crate::server) fn with_no_readers(
         mut self,
         authorizer: Arc<dyn NoReadersAuthorizer>,
@@ -92,8 +114,9 @@ impl<'a> Backend<'a> {
             root,
             installed: Mutex::new(None),
             no_readers: None,
-            #[cfg(test)]
-            sources: None,
+            absent: None,
+            startup: None,
+            replan: false,
         })
     }
 
@@ -288,6 +311,78 @@ impl<'a> Backend<'a> {
         }
         Ok((blob.bytes, blob.etag))
     }
+
+    fn checkpoint_plan(&self) -> Result<Option<Plan>> {
+        let Some((ledger, _)) = self.read()? else {
+            return Ok(None);
+        };
+        let Some(digest) = ledger
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                Event::Checkpoint { digest } => Some(digest),
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        let blob = self
+            .store
+            .get(&self.payload_key(digest)?, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("checkpoint object"))?;
+        if cloud::sha_hex(&blob.bytes) != *digest {
+            return Err(ClosureError::Changed("checkpoint digest"));
+        }
+        let receipt: ReaderReferenceClosureReceipt = decode(&blob.bytes)?;
+        receipt.validate()?;
+        if receipt.plan.binding != self.binding {
+            return Err(ClosureError::Changed("checkpoint binding"));
+        }
+        Ok(Some(receipt.plan))
+    }
+
+    fn archive_closure(&self, head: &HeadRef) -> Result<ReferenceClosure> {
+        self.fresh()?;
+        let (_, prefix) = self.sets.coordination();
+        let root = format!("{prefix}sets/{}/", head.set_id);
+        let mut objects = self
+            .sets
+            .ha_head_objects(head)
+            .map_err(|_| ClosureError::Unavailable("complete archive object references"))?
+            .into_iter()
+            .map(|object| {
+                (
+                    object.name.clone(),
+                    ObjectRef {
+                        name: object.name,
+                        sha256: object.sha256,
+                        etag: object.etag,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let manifest = objects
+            .remove(&format!("{root}manifest.json"))
+            .ok_or(ClosureError::Unavailable("archive manifest reference"))?;
+        let index = head
+            .index_sha256
+            .as_ref()
+            .map(|digest| {
+                objects
+                    .remove(&format!("{root}objects/{digest}"))
+                    .ok_or(ClosureError::Unavailable("archive index reference"))
+            })
+            .transpose()?;
+        let closure = ReferenceClosure {
+            head: head.clone(),
+            manifest,
+            segments: objects.into_values().collect(),
+            index,
+        };
+        validate_closure(&closure)?;
+        Ok(closure)
+    }
 }
 
 fn valid_owner(owner: &Owner) -> bool {
@@ -297,11 +392,60 @@ fn valid_owner(owner: &Owner) -> bool {
 impl ClosurePort for Backend<'_> {
     fn plan(&self) -> Result<Plan> {
         self.fresh()?;
-        #[cfg(test)]
-        if let Some(sources) = self.sources {
-            return sources.plan(&self.binding);
+        if !matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
+            return Err(ClosureError::Unavailable(SOURCES));
         }
-        Err(ClosureError::Unavailable(SOURCES))
+        let startup = self
+            .startup
+            .as_ref()
+            .ok_or(ClosureError::Changed("suffix startup not supplied"))?;
+        let inputs = self
+            .absent
+            .as_ref()
+            .ok_or(ClosureError::Unavailable(SOURCES))?;
+        let checkpoint = self.checkpoint_plan()?;
+        let generation = match (&checkpoint, self.replan) {
+            (Some(plan), false) => plan.route.generation,
+            _ => {
+                let generation = inputs
+                    .control_generation()?
+                    .checked_add(1)
+                    .ok_or(ClosureError::Invalid("planned route generation overflow"))?;
+                if checkpoint
+                    .as_ref()
+                    .is_some_and(|plan| generation <= plan.route.generation)
+                {
+                    return Err(ClosureError::Changed("superseding route generation"));
+                }
+                generation
+            }
+        };
+        let roster = inputs.roster()?;
+        let target = inputs.target_route(startup)?;
+        let plan = Plan {
+            binding: self.binding.clone(),
+            inventory: Inventory {
+                revision: roster.revision().into(),
+                configuration_sha256: roster.configuration_sha256().into(),
+                desired: 0,
+                old: vec![],
+                successors: vec![],
+                current: vec![],
+                replacement: vec![],
+                inflight: vec![],
+                restores: vec![],
+                writer_roots: vec![],
+            },
+            route: Route {
+                generation,
+                sha256: control_state::route_digest(&target),
+                readers: vec![],
+                binding_generation: self.binding.binding_generation,
+            },
+        };
+        validate_plan(&plan)?;
+        kind(&self.binding, &plan.inventory, &[])?;
+        Ok(plan)
     }
 
     fn enrollment(&self, name: &str) -> Result<(Vec<u8>, String)> {
@@ -349,7 +493,7 @@ impl ClosurePort for Backend<'_> {
         let mut names = vec![];
         let mut marker = None;
         let mut seen = BTreeSet::new();
-        loop {
+        for _ in 0..MAX_PIN_PAGES {
             let page = self
                 .store
                 .list_page(&root, marker.as_deref(), 256)
@@ -361,21 +505,20 @@ impl ClosurePort for Backend<'_> {
                     .last()
                     .zip(page.names.first())
                     .is_some_and(|(a, b)| a >= b)
-                || (page.next_marker.is_some() && page.names.is_empty())
                 || names.len().saturating_add(page.names.len()) > 16_384
             {
                 return Err(ClosureError::Invalid("raw pin inventory"));
             }
             names.extend(page.names);
             let Some(next) = page.next_marker else {
-                break;
+                return Ok(names);
             };
             if next.is_empty() || !seen.insert(next.clone()) {
                 return Err(ClosureError::Invalid("raw pin continuation"));
             }
             marker = Some(next);
         }
-        Ok(names)
+        Err(ClosureError::Unavailable("raw pin page budget"))
     }
 
     fn pin_object(&self, name: &str) -> Result<(Vec<u8>, String)> {
@@ -394,53 +537,30 @@ impl ClosurePort for Backend<'_> {
         Ok((blob.bytes, blob.etag))
     }
 
-    fn closure(&self, _head: &HeadRef) -> Result<ReferenceClosure> {
-        self.fresh()?;
-        #[cfg(test)]
-        if let Some(sources) = self.sources {
-            return sources.closure(&self.sets, _head);
+    fn closure(&self, _: &HeadRef) -> Result<ReferenceClosure> {
+        match self.binding.authority {
+            Authority::NoReadersAuthorization(_) => {
+                Err(ClosureError::Invalid("an ABSENT plan names no closure"))
+            }
+            Authority::ReaderEnrollment(_) => Err(ClosureError::Unavailable(
+                "complete archive object references",
+            )),
         }
-        Err(ClosureError::Unavailable(
-            "complete archive object references",
-        ))
     }
 
-    fn hold(&self, id: &str, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference> {
-        let plan = self.plan()?;
-        // No production source is admitted until protection consumers understand
-        // this ledger. A ledger-only hold is not an archive GC pin.
-        if self.closure(&closure.head)? != *closure {
-            return Err(ClosureError::Changed("hold archive closure"));
-        }
-        let old = plan.inventory.current.contains(closure)
-            && hold_id(&self.binding, "old", closure, reason)? == id;
-        let replacement = plan.inventory.replacement.contains(closure)
-            && hold_id(&self.binding, "replacement", closure, reason)? == id;
-        if reason != format!("lifecycle:{}", self.binding.operation) || !(old || replacement) {
-            return Err(ClosureError::Invalid("hold identity or content"));
-        }
-        let reference = HeldReference {
-            id: id.into(),
-            reason: reason.into(),
-            closure: closure.clone(),
-        };
-        let hold = Hold {
-            plan,
-            reference: reference.clone(),
-            released: false,
-        };
-        self.update(|ledger| match ledger.holds.get(id) {
-            Some(prior) if prior == &hold => Ok(()),
-            Some(_) => Err(ClosureError::Changed("create-only hold content")),
-            None => {
-                ledger.holds.insert(id.into(), hold);
-                Ok(())
+    fn hold(&self, _: &str, _: &ReferenceClosure, _: &str) -> Result<HeldReference> {
+        match self.binding.authority {
+            Authority::NoReadersAuthorization(_) => {
+                Err(ClosureError::Invalid("an ABSENT plan names no closure"))
             }
-        })?;
-        Ok(reference)
+            Authority::ReaderEnrollment(_) => Err(ClosureError::Unavailable(SOURCES)),
+        }
     }
 
     fn held(&self, id: &str) -> Result<Option<HeldReference>> {
+        if !matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
+            return Err(ClosureError::Unavailable(SOURCES));
+        }
         let (ledger, _) = self.admitted()?;
         Ok(ledger
             .holds
@@ -450,6 +570,9 @@ impl ClosurePort for Backend<'_> {
     }
 
     fn release(&self, reference: &HeldReference, binding: &Binding, owner: &Owner) -> Result<()> {
+        if !matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
+            return Err(ClosureError::Unavailable(SOURCES));
+        }
         if binding != &self.binding {
             return Err(ClosureError::Changed("release binding"));
         }
@@ -497,9 +620,12 @@ impl ClosurePort for Backend<'_> {
 
     fn route(&self) -> Result<Route> {
         self.fresh()?;
-        #[cfg(test)]
-        if let Some(sources) = self.sources {
-            return sources.route();
+        if matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
+            return self
+                .absent
+                .as_ref()
+                .ok_or(ClosureError::Unavailable(SOURCES))?
+                .live_route();
         }
         Err(ClosureError::Unavailable(
             "live exact E4 route and slot receipt",
@@ -619,4 +745,4 @@ impl ClosureIndex for Backend<'_> {
 
 #[cfg(test)]
 #[path = "production_tests.rs"]
-mod tests;
+pub(in crate::server) mod tests;

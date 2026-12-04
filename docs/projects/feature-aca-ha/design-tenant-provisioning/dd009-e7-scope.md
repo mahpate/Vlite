@@ -238,6 +238,13 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
   - the ABSENT K3 branch: WP-B1's approval digest and the C4 evidence digest;
   - the acceptor principal.
 - (c) G re-verifies every live-checkable binding on each invocation, before the claim: the running binary, the scope and target, the successor's capacity profile through S2's evidence, and the C4 evidence. A mismatch, or anything unreadable, refuses before any claim or effect.
+  - **Amended 2026-12-04 (CR-I8-1, coordinator ruling):** "before any claim or effect" means before any claim or fencing effect.
+    - B's pre-claim C4 check is `C4Expected::StagedSuffix` (lane B round 4). It verifies SuffixLive's stage, scope and reservation against the trusted `--suffix-attempt`, `--suffix-fence` and the landed Transfer, without a held grant.
+    - Its create-only C4 consumption record, written only after every check passes, is the only permitted pre-claim write. It fences nothing, and a refused check writes nothing.
+    - If G refuses after a staged C4, the record stays. A retry with the same stage adopts it, and a different stage refuses (AB3).
+    - After the staged claim, B's per-call `SuffixLive` verification adopts the record by exact readback.
+    - `work`'s order is: `TrustedInvocation::connect`; B's staged C4; G's `verify`; the staged non-adopting claim with its fence pre-check; `claimed`; the runner. Every refusal before the claim leaves the previous suffix owner unfenced.
+    - Until lane B round 4 lands, the staged-C4 step refuses in production.
 - (d) Any other domain refuses, so general production stays `qualification_missing` and its gates stay NOT PASSED.
 
 **Ruling 6:** C4 for S8 only.

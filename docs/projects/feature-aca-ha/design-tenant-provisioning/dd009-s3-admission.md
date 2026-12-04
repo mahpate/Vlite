@@ -1355,7 +1355,7 @@ impl Runtime {
    - An unwind runs no settle. An unsettled reservation stays charged by C's default.
    - The spool is retained, and charged, on success, error and unwind, until decision 31(c) (below) reclaims it once a later confirmed snapshot supersedes it. Nothing else unlinks, renames, truncates or reuses it, and B2's spool owner has no deleting `Drop`. A name that already exists refuses through `create_new`, and nothing is overwritten.
      - **Decision 31 amends 24(j).**
-       - (b) The S8 capacity-file generator budgets the retained spools: C ≥ U₀ + the restore envelope + (S+1)·L + H, with H ≥ 2 MiB and S declared per scenario.
+       - (b) The S8 capacity-file generator budgets the retained spools and the work journal: C ≥ U₀ + the restore envelope + (S+1)·L + H + J, with H ≥ 2 MiB and S declared per scenario. J is the append-only work journal's bytes over the scenario's declared maximum attempt life. The coordinator added it on this plan's sizing point ("Decision 31(c)", item 6), and the PRD's decision 31(b) states it in byte form, J = n·ℓ + r·σ (the S8 plan's "F2d ruling 4's journal term", 2026-12-03).
        - (c) S3 owns it, and it comes before delivery, after C2 and B2's production wiring. The live attempt reclaims its own superseded spools, under these conditions:
          - only the live attempt, with its fence re-checked immediately before the unlink (review 9e5b16c8 F1 refined this: the fence re-check now precedes the file check, which is immediately before the unlink, so only local syscalls separate the fence from the unlink);
          - only its own `Materialized` spool files, under its own `backup-state/staging`;
@@ -1363,7 +1363,7 @@ impl Runtime {
          - never an `Unsettled`, failed, unknown or unwound spool, an image root, an archive object, a ledger or journal entry, or another attempt's root. Dead attempts stay whole for S6;
          - a durable reclamation entry (the set, the spool, its bytes, and the superseding set with its receipt) is written before the unlink. Any doubt means retain.
        - The IO spies then allow exactly the journaled reclamations and nothing else, with a mutant for each condition. In steady state, U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J.
-       - 31(c) is implemented against the fake port (see "Decision 31(c)", Implementation). Until slice C installs a real port, no runtime records a spool, so zero deletes still hold in production.
+       - 31(c) is implemented against the fake port (see "Decision 31(c)", Implementation). Since batch 36 (HA `82bc8c28`), the binary installs S2's C2d part 2 port on a disposable writer's runtime (`DisposableWork`, built in `writer_authority/disposable.rs`), and the port-mandatory flip landed with it. So a disposable writer's live attempt reclaims its superseded spools in production. A legacy runtime has no port and still deletes nothing.
    - The legacy snapshot keeps its `NamedTempFile` byte for byte.
 2. **Uploads (shared work).**
    - `register_uploads` runs before the first store write of one step, with every data-store object the step can create: its exact name, role, SHA-256 and bytes (the byte ceiling).
@@ -1766,9 +1766,9 @@ Pool review 852b99d6 of S2's C2d part 1 (report `reports/852b99d63ce14b00aa2608d
   - The section added to `dd009-s7-harness.md` keeps its row IDs: `s8-scenarios.test.ps1` passes its 565 checks on pwsh and on Windows PowerShell 5.1.
   - Not run here: S7a's target, which is Unix-only. The merged `tests/` tree is exactly S7a's: S3 has changed no file under `tests/` since HA `700a5a96`, the merge base.
 
-## Admission evidence: the producer behind E5's `AdmissionPort` (design for review)
+## Admission evidence: the producer behind E5's `AdmissionPort` (approved; implemented)
 
-**Status (2026-12-02): proposed; no code.** Coordinator ruling: this comes before 31(c), because E7 needs it. The implementation follows C2.
+**Status: approved and implemented.** The coordinator approved `302a6ef0` with the rulings in item 10. `d3706456` and `6c8d898b` implement it, merged in batch 34 (`2ac5f44f`), and [`dd009-s3-admission-evidence.md`](dd009-s3-admission-evidence.md) is their record. Coordinator ruling: this came before 31(c), because E7 needs it.
 
 E5 froze `AdmissionPort::admitted(&self, startup: &contract::StartupBinding) -> Result<contract::ReceiptRef, PortError>` as the suffix's step 5: "positive admission for this claim, not an unauthenticated 200 or authority `Serving`" (`dd009-s5-prefix.md`, slice E0, E5). The D9 planning report (`17569a8b`, the AdmissionPort row) found no producer:
 - a first-head object proves only a past publication;
@@ -1883,7 +1883,7 @@ This section is that contract.
      - `admitted_needs_the_first_head_observed`.
      - `a_published_admission_record_verifies_against_its_startup`, end to end. A real disposable fence opens its latch on the fake store, and the startup is built as E5's steps 3 and 4 do. `admitted` returns the record's receipt. After a `prepare_transfer` it answers `Refused`.
      - The adapter's `first_head`: matching, a changed claim, and a superseded authority.
-   - **Rows:** once this is implemented, A01 step 5 also asserts that E=2's `admission.json` exists, and B05 asserts that it does not.
+   - **Rows:** done in `dd009-s7-harness.md` ("S7 rows (S3)"). A01 step 5 asserts that E=2's `admission.json` follows the confirmation and binds the claim's and the first head's exact bytes, H_A and the authority the opening read. Both B05 tests assert that E=2 has none. Mutants A01-o and B05-e kill them.
    - **Mutants, each killed by the test named:**
 
      | Mutant | Killed by |
@@ -1911,14 +1911,18 @@ This section is that contract.
    - `backup_policy.rs` and `ops.rs`: the runtime loop's retry.
    - No `Cargo.toml` change, no dependency, no error code and no API change.
    - **CR-S3-8** (owner: E5 or E7): the production `SuffixPorts` constructs S3's adapter as its `Admission`, with the four inputs in item 7.
-10. **Points for a ruling.**
-    - A superseded successor (row 3) answers `Refused` with 409 `writer_fenced`. E5 says ownership and resource fences refuse. E2 instead keeps an overtaken T Pending. `Pending(Changed)` is the alternative.
-    - Retries every 30 s, with the outcome only in logs. Reporting it in `GET /v1/admin/cloud-backup`'s status would be an API change.
-    - There is no process barrier between the opening and the record. The in-process tests cover that window. An S7 row for it would need a new decision-22 site, `after-latch-open-before-admission-record`.
+10. **Rulings** (coordinator, approving `302a6ef0`: open, then record; create-only with an exact readback; the latch never waits; `admitted` fresh on every call, in the 8-step order; no error-code or API change). CR-S3-8 is accepted: S5 wires the adapter in the production `SuffixPorts` (E7).
+    - **A superseded successor (row 3) answers `Refused` with 409 `writer_fenced`.** A greater epoch means this transfer's successor is fenced, and E5's frozen rule is that fences refuse. `Pending(Changed)` would hold custody for a writer that can never be admitted again. The mutant that answers Pending is killed by `admitted_requires_the_claim_to_hold_the_authority_now` (`dd009-s3-admission-evidence.md`, "Mutation evidence").
+    - **Retry outcomes go to logs only.** There is no status or API change.
+    - **No new decision-22 barrier site in this delivery.** In-process tests cover the window between the latch opening and the record:
+      - a fence between the two: `a_fenced_writer_stops_retrying_its_admission_record`, `admitted_requires_the_claim_to_hold_the_authority_now`, and the end-to-end `a_published_admission_record_verifies_against_its_startup`, which is refused after `prepare_transfer`;
+      - a crash before the record leaves none, and `admitted` answers `Pending(Missing)` (`admitted_reads_a_missing_unreadable_or_malformed_record_as_pending`). Only the live attempt holds the record's bytes, in memory, so nothing republishes them after a crash, and a settled record is never written again (`a_failed_admission_record_keeps_the_latch_open_and_retries_its_bytes`, whose removed record stays absent, and `a_conflicting_admission_record_is_final`);
+      - duplicate or late records: `a_late_failure_cannot_undo_a_confirmed_record`, `a_conflicting_admission_record_is_final` and `admitted_refuses_a_record_that_binds_another_startup`.
+    - **Named coverage gap RS7-admission-window.** No S7 process row covers that window: it would need the decision-22 site `after-latch-open-before-admission-record`, which this delivery does not add. The S7 rows cover each side of it: A01 finds the record after a real opening, and B05 finds none when the latch never opens (item 8, "Rows"). `dd009-s7-harness.md` lists the gap under "Residuals".
 
 ## Decision 31(c): the live attempt reclaims its own superseded spools (implemented against the fake port)
 
-**Status (2026-12-03): implemented and tested against B2's fake port; see "Implementation" at the end of this section.** S2 accepted the port method for C2, with amendments that S2 revised the same day (item 2): the journal rotates by segment, so its bound never limits an attempt's life, and the half-bound watermark is withdrawn. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it. The coordinator's queue put it after the admission-evidence design and before the port-mandatory flip, against the fake port. Until slice C installs a real port, no runtime records a spool, so zero deletes still hold in production.
+**Status (2026-12-03): implemented and tested against B2's fake port; see "Implementation" at the end of this section.** S2 accepted the port method for C2, with amendments that S2 revised the same day (item 2): the journal rotates by segment, so its bound never limits an attempt's life, and the half-bound watermark is withdrawn. Decision 31 amends 24(j): before delivery, the live attempt reclaims its own superseded snapshot spools. S3 owns it. The coordinator's queue put it after the admission-evidence design and before the port-mandatory flip, against the fake port. It runs in production since batch 36 (HA `82bc8c28`), where S2's C2d part 2 installs the port and the flip landed with it. The coordinator accepted this design (`497de678`, `271a1109`) with S2's revised journal; item 6 records that ruling and the journal term J it led to.
 
 1. **What may be reclaimed.** Each condition is the coordinator's; the mutant that removes it is in item 7.
    - Only by the live attempt's own runtime, and only from its in-memory spool record (item 3). Nothing scans a directory. A new attempt starts with an empty record and a fresh `backup-state` (`Runtime::open_attempt` refuses retained state), so it never reaches a dead attempt's spools. Dead attempts stay whole for S6.
@@ -1994,11 +1998,17 @@ This section is that contract.
 6. **Steady state.**
    - After any run of confirmed snapshots, the attempt's spools in `staging` are exactly the latest confirmed one, plus every failed, unknown, unsettled or kept spool. So U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J, as decision 31 states.
    - During a cycle, before its confirmation, the new spool and the latest confirmed one coexist. That is 2L, which 31(b)'s (S+1)·L covers for S ≥ 1. Decision 31(b)'s sizing still budgets the worst case.
-   - **The journal grows (sizing point, raised with the coordinator).** Rotation means the journal's entry bound never limits an attempt's life. But nothing reclaims the journal (24(j)), and its bytes count in U through the walk.
+   - **The journal grows (sizing point; ruled, see this bullet's end).** Rotation means the journal's entry bound never limits an attempt's life. But nothing reclaims the journal (24(j)), and its bytes count in U through the walk.
      - Each snapshot adds 5 entries: its spool's registration and settle, its uploads' registration and settle, and one reclaim. Each checkpoint adds 2. At about 300 B per entry, that is about 1.5 KB per snapshot and 600 B per checkpoint.
      - On the schedule alone, at the policy's shortest intervals (snapshots every 300 s, checkpoints every 60 s), that is at most 4,320 entries, about 1.3 MB, a day, plus about one rotation summary. Manual runs and retries add to it.
      - So U ≤ U₀ + L + the failed, unknown, unsettled and kept spools + J, where J is the journal's bytes, which grow with the attempt's age.
-     - 31(b)'s fixed headroom H ≥ 2 MiB covers about a day and a half of J at those intervals. S2's runbook capacity note gives the rate. Whether 31(b)'s sizing needs a term for J over an attempt's planned life is for the coordinator.
+     - 31(b)'s fixed headroom H ≥ 2 MiB covers about a day and a half of J at those intervals. S2's runbook capacity note gives the rate.
+     - **Ruled.**
+       - Accepting this design (`497de678`, `271a1109`) with S2's revised journal, the coordinator closed this item's earlier form, in which the journal's entry bound N limited an attempt's archive life. With rotation, decision 31's steady state holds for a long-lived writer, and no attempt rollover is needed.
+       - On J's bytes, the coordinator ruled that 31(b) gets a journal term: nothing reclaims the journal and its bytes count in U, so a runbook note alone is not enough. The budget is C ≥ U₀ + E + (S+1)·L + H + J, so H no longer has to absorb J.
+       - That ruling stated J in C2's maximum entry and summary bytes (B_e and B_s), not the 300 B average above. The PRD's decision 31(b) now states it in byte form, J = n·ℓ + r·σ over the scenario's declared maximum attempt life, from the entry counts above, and that form supersedes it. The S8 plan cites it as F2d ruling 4's journal term (2026-12-03).
+       - Exceeding the budget fails closed with 507. Operators size C for the writer's planned life or plan a transfer, which starts on a fresh volume. Nothing compacts or deletes the journal (24(j) unchanged). On ACA, decision 33 allows at most one completed failover per tenant, so there the remedy is sizing.
+       - The S8 generator charges J, and `docs/HA-ACA.md`'s `writer_image_space_insufficient` row sizes for it.
 7. **Tests, failing first, and one mutant per condition.**
    - Tests:
      - three confirmed snapshots: after the second, the first spool is gone; after the third, the second is gone; the third stays. The fake port journals exactly the first two, each before its unlink;
@@ -2178,7 +2188,7 @@ Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400e
 
 ### The port-mandatory flip (port section, item 6; CR-S3-7 item 4), 2026-12-03
 
-**Status: implemented on `mahpate-ha-s3-flip`, built on `e2ccfce8`.** It lands only in the same batch as S2's C2d part 2, which installs the port (CR-S3-7 items 1 and 2); the coordinator holds any HA fast-forward that would separate them (item 6). S2 took installer option B, so no signature here changes: `admin.rs` opens the runtime with `Runtime::open_attempt(dir, work.attempt())`, then installs the port with `with_attempt_work(work)`, before the runtime is shared.
+**Status: landed in batch 36 (HA `82bc8c28`): `9544bfc8` merged it with S2's C2d part 2, which installs the port (CR-S3-7 items 1 and 2).** It was implemented on `mahpate-ha-s3-flip`, built on `e2ccfce8`, and the coordinator held any HA fast-forward that would separate the two (item 6). S2 took installer option B, so no signature here changes: `admin.rs` opens the runtime with `Runtime::open_attempt(dir, work.attempt())`, then installs the port with `with_attempt_work(work)`, before the runtime is shared.
 
 - **The change** is in `backup_policy.rs` only.
   - `Runtime::attempt_work`: a runtime on a disposable writer's fence (one with an attempt) that has no port now refuses 503 `writer_attempt_work_unavailable`, as one whose port accounts for another attempt already did. A legacy runtime (no attempt) still answers `None`, and the attempt is checked before the port, so it never refuses.
@@ -2296,6 +2306,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route binding generation. Decision 34 fixes that generation's source: the trusted plan or profile, 0 for a disposable-v1 writer, never L and never a route generation A. Lane A's `the_route_binding_generation_is_the_profiles_never_l_or_a` is its oracle (section "E7 lane A").
   2. Map its error type one to one onto `PortError::{Pending, Refused}`, unless E5's `driver.rs` exists when S3 implements it, in which case the adapter returns `PortError` itself.
   - S3 side: the producer and verifier tests in that section's item 8, including the end-to-end `a_published_admission_record_verifies_against_its_startup`.
+  - **Status: accepted** (coordinator, approving `302a6ef0`). S5 wires the adapter in the production `SuffixPorts` (E7).
 - **CR-S3-9 (owner: the coordinator, the PRD). Decision 31(c)'s order, after review 9e5b16c8 F1.**
   - `design-tenant-provisioning.prd.md`, decision 31(c)'s first condition, reads "Only the live attempt, with its fence re-checked immediately before the unlink." Since F1, the file check is what runs immediately before the unlink; the fence re-check precedes it, and only local syscalls separate the two.
   - Proposed text: "Only the live attempt, with its fence re-checked after the journal entry, and the file checked immediately before the unlink, with no remote I/O between that check and the unlink. The attempt's directories are private to its single writer process (0700, its uid); the local check-to-unlink window is a documented residual."

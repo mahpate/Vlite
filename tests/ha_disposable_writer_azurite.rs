@@ -10,8 +10,10 @@
 //! The rows start from an authentic bootstrap (`bootstrap`): a seed
 //! publication at E=1, taken to R(E) by the binary's own
 //! `authority prepare-transfer`. Scenario rows (section 2) land here only
-//! once their D0-D8 dependencies have landed: R02 first. The others (B01-B11,
-//! C01, R01, R03, N01, F01-F02, A01-A02) are not here yet.
+//! once their D0-D8 dependencies have landed: R02, R01, R03, N01, B03, C01, B11,
+//! F01 and F02 so far. B01, B02 and B10 are not here yet; A01, A02 and B04-B09
+//! are S3's (`ha_disposable_writer_admission`). Rows whose restore must replay
+//! start from the seeded base at E=3 (`seeding`).
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -35,7 +37,8 @@ use ha_disposable_writer::capability::{Capability, RunId};
 use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{
-    self, Arrival, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+    self, Arrival, BarrierPoint, BarrierScope, Control, Injection, ParkState, ParkTask, Parked,
+    StorageFullPhase,
 };
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
@@ -54,8 +57,9 @@ use ha_disposable_writer::process::{
 };
 use ha_disposable_writer::refusals::{
     self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_AUTHORITY_CONFLICT,
-    WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING,
+    WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING, WRITER_IMAGE_SPACE_INSUFFICIENT,
 };
+use ha_disposable_writer::seeding::{self, Seeded};
 use ha_disposable_writer::successor::{self, SuccessorProbes};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
@@ -76,16 +80,19 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 84] = [
+const EXPECTED_TESTS: [&str; 92] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
+    "b03_a_transfer_refuses_a_restored_claim",
+    "b11_a_replay_crash_is_kept_not_resumed",
     "barrier_arming_checks_scope_and_order_before_sending",
     "blob_listing_xml_parses_strictly_with_entities_and_markers",
     "blob_reader_lists_and_gets_only_the_fixtures_own_containers",
     "blob_reader_refuses_short_bodies_partial_lists_and_stuck_markers",
     "bootstrap_checks_refuse_any_single_field_mismatch",
+    "c01_a_crash_before_the_claim_is_kept_not_resumed",
     "capability_file_is_create_new_0600_with_a_fresh_token_and_valid_run_id",
     "capability_file_is_removed_at_finish",
     "capability_token_never_reaches_argv_logs_or_artifacts",
@@ -115,6 +122,8 @@ const EXPECTED_TESTS: [&str; 84] = [
     "endpoint_gate_refuses_a_non_emulator_key",
     "endpoint_gate_refuses_a_non_loopback_endpoint",
     "endpoint_gate_refuses_an_absent_endpoint",
+    "f01_a_download_storage_full_refuses_507_at_intent",
+    "f02_a_replay_storage_full_refuses_507_at_intent",
     "failure_retains_the_tree_outside_the_checkout_with_a_container_manifest",
     "final_secret_scan_covers_every_retained_file_with_or_without_an_artifact",
     "finish_kills_a_child_parked_at_an_outstanding_barrier",
@@ -147,12 +156,15 @@ const EXPECTED_TESTS: [&str; 84] = [
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
     "seed_publication_prints_its_staged_receipt_and_show_reads_it_back",
+    "seeded_bootstrap_freezes_two_archived_checkpoints_as_the_base",
+    "seeding_checks_refuse_any_single_field_mismatch",
     "setup_failures_and_panics_retain_evidence_through_the_fixture_guard",
     "spawns_the_real_server_as_a_plain_local_legacy_writer",
     "startup_refusal_lines_parse_strictly",
     "stderr_capture_validates_journal_frames_and_keeps_one_refusal",
     "stdout_and_stderr_drain_on_separate_threads",
     "stdout_protocol_holds_for_each_childs_whole_stream",
+    "storage_full_events_match_the_injection_exactly",
     "success_removes_only_the_owned_tree",
     "successor_oracles_are_exact",
     "successor_starts_at_the_next_epoch_from_the_frozen_base",
@@ -5521,6 +5533,40 @@ fn attempt_object(files: &fixture::AuthorityFiles, epoch: u64, leaf: &str) -> St
     format!("{prefix}writer-attempts/v1/e-{epoch:020}/{leaf}")
 }
 
+/// Epoch `epoch`'s attempt objects in the authority store, split into the rest (full names) and
+/// its membership (decision 38: the names under `members/`, sorted). Every start registers its
+/// member there before its reservation, and publishes its central claim request there just
+/// before its claim's compare-and-swap, so a receipt is only ever among the rest.
+fn epoch_objects(
+    fixture: &Fixture,
+    files: &fixture::AuthorityFiles,
+    epoch: u64,
+) -> HarnessResult<(Vec<String>, Vec<String>)> {
+    let members = attempt_object(files, epoch, "members/");
+    let (mut rest, mut names) = (Vec::new(), Vec::new());
+    for item in fixture.list_blobs(
+        fixture.containers().coord(),
+        &attempt_object(files, epoch, ""),
+    )? {
+        match item.name.strip_prefix(&members) {
+            Some(leaf) => names.push(leaf.to_owned()),
+            None => rest.push(item.name),
+        }
+    }
+    names.sort();
+    Ok((rest, names))
+}
+
+/// An epoch's membership names: `count` members, the central claim requests of the nonces
+/// `requested`, and the head.
+fn membership_names(count: u64, requested: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = (1..=count).map(|seq| format!("{seq:020}.json")).collect();
+    names.extend(requested.iter().map(|nonce| format!("{nonce}.claim.json")));
+    names.push("head.json".to_owned());
+    names.sort();
+    names
+}
+
 /// R01, same-E contenders, with `winner` (0 for A, 1 for B) released first. A and B start at
 /// E from the unclaimed R(E), each on its own image root, so the roots and nonces differ, and
 /// each parks once restored, before its claim. Released first, the winner claims and parks
@@ -5588,10 +5634,11 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
             a.site.attempt != b.site.attempt && a.files.image_root != b.files.image_root,
             "the nonces and roots differ"
         );
-        let objects = attempt_object(&files, epoch, "");
+        // Each contender registered its member in E's membership before its reservation;
+        // neither has published a claim request or a claim.
         assert_eq!(
-            fixture.list_blobs(fixture.containers().coord(), &objects)?,
-            [],
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(2, &[])),
             "no claim published yet"
         );
         let (mut w, mut l) = if winner == 0 { (a, b) } else { (b, a) };
@@ -5649,12 +5696,15 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
         );
         // The one claim receipt published is exactly the winner's `receipt.json`.
         let claim_name = attempt_object(&files, epoch, "claim.json");
-        let published: Vec<String> = fixture
-            .list_blobs(fixture.containers().coord(), &objects)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect();
-        assert_eq!(published, [claim_name.as_str()], "one claim receipt");
+        // Beside it, E's membership holds the winner's central claim request.
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (
+                vec![claim_name.clone()],
+                membership_names(2, &[w.site.attempt.as_str()])
+            ),
+            "one claim receipt"
+        );
         let (database, _) = image_root::attempt_database(&w.files, attempt)?;
         let receipt_bytes = std::fs::read(database.with_file_name("receipt.json")).unwrap();
         assert_eq!(
@@ -5734,12 +5784,13 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
             c_w,
             "the record is still exactly C_W(E)"
         );
-        let published: Vec<String> = fixture
-            .list_blobs(fixture.containers().coord(), &objects)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect();
-        assert_eq!(published, [claim_name], "still one claim receipt");
+        // The loser's central claim request was published before its compare-and-swap lost.
+        let requested = [w.site.attempt.as_str(), l.site.attempt.as_str()];
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![claim_name], membership_names(2, &requested)),
+            "still one claim receipt"
+        );
         // Released, the winner binds, publishes its first head and confirms it: S_W(E,H_W;H1).
         w.control.release(&parked, soon(30))?;
         let port = w.writer.wait_listening(soon(30))?;
@@ -5882,7 +5933,8 @@ s7_test! {
                     quarantined_unix_ms: *quarantined_unix_ms,
                 };
                 assert_eq!(attempt, &view(contender, epoch, outcome), "Q(writer_authority_conflict, restored), with no receipt");
-                assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt at E={epoch}");
+                // Its member and its central claim request, published before its compare-and-swap lost.
+                assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(1, &[contender.site.attempt.as_str()])), "no claim receipt at E={epoch}");
             }
             // Neither stale claim changed the record: exactly (E+2, Recovering, head null, base H1).
             assert_eq!(fixture.show("show-final", &files)?, t2, "the second transfer's record");
@@ -6013,7 +6065,8 @@ s7_test! {
     /// on the same root. Once B is announced, and before it continues, the harness occupies B's
     /// nonce, its intent and its attempt directory, with a strict copy of A's retained attempt,
     /// which the server's own offline reader reads as an attempt of B's nonce. Continued, B
-    /// registers its attempt in the epoch's history (C2c) and then refuses its create-new
+    /// registers its attempt in the epoch's history (C2c) and its member in the epoch's
+    /// membership in the authority store (decision 38), and then refuses its create-new
     /// intent: `writer_image_attempt_exists` (409), exit 1, no HTTP. Under the root only that
     /// registration and the capacity ledger, whose reservation B released, change: the occupied
     /// attempt, A's attempt and every other byte are kept, and no Q is written. The record stays
@@ -6106,9 +6159,834 @@ s7_test! {
             // Kept: both attempts as they were, the record exactly R(E), and no claim receipt.
             assert_eq!(image_root::attempts(&files, &lineage, epoch)?, kept, "no Q, no adoption");
             assert_eq!(fixture.show("show-refused", &files)?, boot.recovering, "R(E)");
-            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt");
+            // E's membership: A's member and B's, each registered before its reservation, and no claim request.
+            assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(2, &[])), "no claim receipt");
             Ok(())
         });
+    }
+}
+
+// The E=3 seeded base (ruling (b)): its checks, and the seeding against the real binary.
+
+s7_test! {
+    /// Ruling (b)'s seeding checks, on synthetic values. H_seed is in the seeding writer's own
+    /// set and names an index, kept at `<prefix>sets/<set>/objects/<index_sha256>`. The index's
+    /// bytes hash to that digest, and it lists exactly one checkpoint per seed record, each the
+    /// seeding writer's at H_seed's epoch, contiguous from the baseline to H_seed's sequence
+    /// and chain. Each single-field mismatch is refused, with its reason.
+    fn seeding_checks_refuse_any_single_field_mismatch() {
+        let sha = |digit: char| digit.to_string().repeat(64);
+        let set = "20261204T000000Z-fedcba9876543210";
+        let h1 = bootstrap::Head { epoch: 1, set_id: "20261203T000000Z-0123456789abcdef".into(), manifest_sha256: sha('a'), index_sha256: None, sequence: 0, chain_sha256: sha('c') };
+        let authority = json!({"writer_id": "1".repeat(32), "epoch": 2, "scope_id": "s7-scope", "lineage": "0123456789abcdef"});
+        let checkpoint = |from: u64, to: u64, chain: char| {
+            json!({
+                "schema": seeding::HA_CHECKPOINT_SCHEMA, "authority": authority,
+                "checkpoint": {"sequence": to, "base_sequence": from, "segment_sha256": sha('d'), "segment_bytes": 96,
+                    "bundle_sha256": sha('e'), "bundle_bytes": 512, "chain_sha256": sha(chain), "captured_unix_ms": 1_000 + to},
+            })
+        };
+        let index = json!({
+            "schema": seeding::HA_INDEX_SCHEMA, "authority": authority, "prior_head_sha256": sha('f'),
+            "prior_head": {"epoch": 2, "set_id": set, "manifest_sha256": sha('5'), "index_sha256": sha('6'), "sequence": 4, "chain_sha256": sha('1')},
+            "set_id": set, "installation_id": "0123456789abcdef", "header_sha256": sha('b'),
+            "baseline_sequence": 3, "baseline_sha256": sha('9'), "checkpoints": [checkpoint(3, 4, '1'), checkpoint(4, 5, '2')],
+        });
+        // H_seed naming an index's exact bytes.
+        let head_of = |index: &Value| {
+            let bytes = serde_json::to_vec(index).unwrap();
+            let head = bootstrap::Head { epoch: 2, set_id: set.into(), manifest_sha256: sha('5'), index_sha256: Some(capacity::sha256_hex(&bytes)), sequence: 5, chain_sha256: sha('2') };
+            (head, bytes)
+        };
+        let (h_seed, bytes) = head_of(&index);
+        let digest = h_seed.index_sha256.clone().unwrap();
+        let key = seeding::index_key("s7/seeded/", &h_seed).expect("H_seed's index key");
+        assert_eq!(key, format!("s7/seeded/sets/{set}/objects/{digest}"));
+        assert_eq!(seeding::check_seed_head(&h1, &h_seed), Ok(()));
+        let span = |from, to, chain| seeding::IndexCheckpoint { base_sequence: from, sequence: to, chain_sha256: sha(chain) };
+        let read = seeding::SeedIndex { key: key.clone(), sha256: digest, baseline_sequence: 3, checkpoints: vec![span(3, 4, '1'), span(4, 5, '2')] };
+        assert_eq!(seeding::check_seed_index(&h_seed, &key, &bytes, 2), Ok(read));
+        // H_seed in H1's set, or naming no index, is refused.
+        let in_h1 = bootstrap::Head { set_id: h1.set_id.clone(), ..h_seed.clone() };
+        assert!(seeding::check_seed_head(&h1, &in_h1).unwrap_err().contains("in H1's set"));
+        let unindexed = bootstrap::Head { index_sha256: None, ..h_seed.clone() };
+        assert!(seeding::check_seed_head(&h1, &unindexed).unwrap_err().contains("names no archive index"));
+        assert_eq!(seeding::index_key("s7/seeded/", &unindexed), None);
+        assert!(seeding::check_seed_index(&unindexed, &key, &bytes, 2).unwrap_err().contains("names no archive index"));
+        // Other bytes than the ones H_seed names, and another count of records.
+        let mut flipped = bytes.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(seeding::check_seed_index(&h_seed, &key, &flipped, 2).unwrap_err().contains("do not hash"));
+        for records in [1, 3] {
+            let error = seeding::check_seed_index(&h_seed, &key, &bytes, records).unwrap_err();
+            assert!(error.contains(&format!("lists 2 checkpoints, not {records}")), "{error}");
+        }
+        // Each single-field change of the index, with H_seed naming the changed bytes.
+        type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let cases: Vec<(&str, Change<'_>, &str)> = vec![
+            ("the legacy schema", Box::new(|index| index["schema"] = json!("vlite.cloud-backup-archive/1")), "the index's schema is"),
+            ("another set", Box::new(|index| index["set_id"] = json!("20261204T000000Z-0000000000000000")), "of the set"),
+            ("no baseline", Box::new(|index| { index.as_object_mut().unwrap().remove("baseline_sequence"); }), "no baseline sequence"),
+            ("no list", Box::new(|index| index["checkpoints"] = json!({})), "lists no checkpoints"),
+            ("one checkpoint fewer", Box::new(|index| { index["checkpoints"].as_array_mut().unwrap().pop(); }), "lists 1 checkpoints, not 2"),
+            ("a checkpoint's schema", Box::new(|index| index["checkpoints"][0]["schema"] = json!(seeding::HA_INDEX_SCHEMA)), "checkpoint 0's schema"),
+            ("another epoch's checkpoint", Box::new(|index| index["checkpoints"][1]["authority"]["epoch"] = json!(3)), "checkpoint 1 was archived at 3"),
+            ("an empty span", Box::new(|index| index["checkpoints"][0]["checkpoint"]["sequence"] = json!(3)), "checkpoint 0 spans 3 to 3"),
+            ("an overlap", Box::new(|index| index["checkpoints"][1]["checkpoint"]["base_sequence"] = json!(3)), "checkpoint 1 spans 3 to 5, not from 4"),
+            ("no chain", Box::new(|index| { index["checkpoints"][1]["checkpoint"].as_object_mut().unwrap().remove("chain_sha256"); }), "checkpoint 1 names no sequences or chain"),
+            ("another chain", Box::new(|index| index["checkpoints"][1]["checkpoint"]["chain_sha256"] = json!(sha('7'))), "not at H_seed's sequence 5"),
+        ];
+        for (why, change, expected) in cases {
+            let mut changed = index.clone();
+            change(&mut changed);
+            let (head, bytes) = head_of(&changed);
+            let error = seeding::check_seed_index(&head, &key, &bytes, 2).expect_err(why);
+            assert!(error.contains(expected), "{why}: {error}");
+        }
+        // H_seed's own sequence or chain moved past the index.
+        for (why, head) in [("a later sequence", bootstrap::Head { sequence: 6, ..h_seed.clone() }), ("another chain", bootstrap::Head { chain_sha256: sha('7'), ..h_seed.clone() })] {
+            let error = seeding::check_seed_index(&head, &key, &bytes, 2).expect_err(why);
+            assert!(error.contains("not at H_seed's sequence"), "{why}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    /// Ruling (b)'s seeding against the real binary, and its three pins. (1) H_seed's index is
+    /// present: the one object at the key its head names in the data container, whose bytes
+    /// hash to the head's digest. (2) It lists two checkpoints, one per seed record, each one
+    /// commit, from the baseline to H_seed. (3) The transfer froze the base at H_seed: R(3), at
+    /// E=3, recovering, with no head and no writer. A writer at 3 then restores H_seed: it
+    /// parks at its second replay frame (`during-restore-replay@2`) and, released, claims at 3
+    /// and serves both seed records.
+    fn seeded_bootstrap_freezes_two_archived_checkpoints_as_the_base() {
+        run_case("seeded", |fixture| {
+            let files = fixture.authority_files("seeded")?;
+            let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+            let h1 = seeded.bootstrap.base().clone();
+            let h_seed = seeded.serving.head.clone().expect("H_seed");
+            // 1. Present: the one object at its key, hashing to H_seed's digest.
+            let listed: Vec<String> = fixture.list_blobs(fixture.containers().data(), &seeded.index.key)?.into_iter().map(|item| item.name).collect();
+            assert_eq!(listed, std::slice::from_ref(&seeded.index.key));
+            assert_eq!(Some(&seeded.index.sha256), h_seed.index_sha256.as_ref());
+            // 2. Two checkpoints, one per seed record, each one commit.
+            let base = seeded.index.baseline_sequence;
+            let spans: Vec<(u64, u64)> = seeded.index.checkpoints.iter().map(|checkpoint| (checkpoint.base_sequence, checkpoint.sequence)).collect();
+            assert_eq!(spans, [(base, base + 1), (base + 1, base + 2)]);
+            assert_eq!((h_seed.epoch, h_seed.sequence, seeded.serving.base.as_ref()), (2, base + 2, Some(&h1)));
+            // 3. R(3), with H_seed frozen as the base.
+            let recovering = &seeded.recovering;
+            assert_eq!((seeded.epoch(), recovering.phase, recovering.writer_present, recovering.head.as_ref()), (3, Phase::Recovering, false, None));
+            assert_eq!(seeded.base(), &h_seed);
+            // The seeded base replays: A at 3 parks at its second replay frame.
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: 3 };
+            let capability = fixture.capability("seeded-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            let second = control.arm(BarrierPoint::DuringRestoreReplay, BarrierScope::Attempt, NonZeroU32::new(2).unwrap())?;
+            control.continue_attempt()?;
+            control.wait_arrival(&second, soon(30))?;
+            control.release(&second, soon(30))?;
+            // Released, A claims at 3 and serves both seed records.
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            for (id, vector) in Seeded::records() {
+                let path = format!("/v1/vectors/{id}");
+                let get = port.call(&RequestSpec::get(&path), soon(10))?;
+                let what = format!("GET {path}");
+                assert_eq!(successor::check_answer(&what, &get, 200, None, 3).and_then(|()| successor::check_record(&what, &get, id, &vector)), Ok(()));
+            }
+            let attempts = image_root::attempts(&files, seeded.lineage(), 3)?;
+            assert_eq!(successor::check_attempt(&attempts, 3, &h_seed).map(|attempt| attempt.base_sequence), Ok(h_seed.sequence));
+            Ok(())
+        });
+    }
+}
+
+// B03, C01 and B11: an attempt that never claims, then B.
+
+s7_test! {
+    /// B03, a restored attempt loses its claim to a transfer, on the seeded base (ruling (b)),
+    /// so H1 reads as H_seed. A starts at E=3 from R(3) and parks once restored, before its
+    /// claim (`after-restore-before-claim@1`). A transfer from A's control host, conditioned on
+    /// the `show` just before it, takes the record to T(H_seed) at E+1. Released, A's claim,
+    /// prepared from R(E), loses its compare-and-swap: A refuses `writer_authority_conflict`
+    /// (409) in its structured startup error, never an HTTP reply, exits 1 with no listener and
+    /// no claim, and is quarantined at `restored`, with no receipt. The record stays exactly
+    /// T(H_seed) until B starts at E+1 on its own root and reaches S_B(E+1, H_B; H_seed), with
+    /// R_B and no Q_B, and reads both seed records (rule 11), and Q_A stays as it was. D6, S6's
+    /// classification of A's attempt, is INCOMPLETE.
+    fn b03_a_transfer_refuses_a_restored_claim() {
+        run_case("b03", |fixture| {
+            let files = fixture.authority_files("b03")?;
+            let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+            let (epoch, base, lineage) = (seeded.epoch(), seeded.base().clone(), seeded.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            // A, prepared at E: restored, and parked before its claim.
+            let mut a = prepare(fixture, "a", &files, &expected, false)?;
+            a.control.wait_arrival(&a.restored, soon(60))?;
+            let nonce = a.site.attempt.clone();
+            let view = |outcome| AttemptView {
+                installation_id: files.installation_id.clone(),
+                scope_id: files.scope_id.clone(),
+                lineage: lineage.clone(),
+                epoch,
+                nonce: nonce.clone(),
+                base_set_id: base.set_id.clone(),
+                base_epoch: base.epoch,
+                base_sequence: base.sequence,
+                outcome,
+            };
+            let unclaimed = view(AttemptOutcome::Unresolved { stage: Some("restored".into()) });
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, [unclaimed], "I_A and its restored witness, unclaimed");
+            assert!(!listening(&a.writer), "no listener before a claim");
+            // The transfer, from A's control host: exactly T(H_seed) at E+1.
+            let prepared = fixture.show("show-prepared", &files)?;
+            assert_eq!(prepared, seeded.recovering, "R(E)");
+            let transfer = a.control.prepare_transfer(&prepared)?;
+            let t = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&prepared, &transfer, &t), Ok(()));
+            assert_eq!((t.epoch, t.phase, t.base.as_ref(), t.head.as_ref(), t.writer_present), (epoch + 1, Phase::Recovering, Some(&base), None, false), "T(H_seed): {t:?}");
+            // Released, A's claim, prepared from R(E), loses its compare-and-swap.
+            match a.control.release(&a.restored, soon(30)) {
+                Ok(()) => {}
+                // A can refuse and exit before release's own reply is written.
+                Err(error) => assert_eq!(refusals::reported(&error), WRITER_AUTHORITY_CONFLICT.expected(), "{error}"),
+            }
+            let status = a.writer.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let logged: Vec<String> = a.writer.events_after_exit()?.into_iter().map(|event| event.event).collect();
+            assert!(!logged.iter().any(|event| event == "writer_authority_claimed"), "no claim: {logged:?}");
+            let line = a.writer.refusal().expect("A's structured startup error");
+            assert_eq!((line.code.as_deref(), line.status), (Some(WRITER_AUTHORITY_CONFLICT.code), Some(WRITER_AUTHORITY_CONFLICT.status)), "{line:?}");
+            assert!(!listening(&a.writer), "no HTTP");
+            assert!(a.writer.journal_violations().is_empty(), "{:?}", a.writer.journal_violations());
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [attempt] = attempts.as_slice() else { panic!("A's attempt: {attempts:#?}") };
+            let AttemptOutcome::Quarantined { quarantined_unix_ms, .. } = &attempt.outcome else { panic!("Q_A: {attempt:#?}") };
+            let q_a = view(AttemptOutcome::Quarantined { reason: WRITER_AUTHORITY_CONFLICT.code.into(), stage: "restored".into(), claim: None, quarantined_unix_ms: *quarantined_unix_ms });
+            assert_eq!(attempt, &q_a, "Q_A(writer_authority_conflict, restored), with no receipt");
+            // At E, A's member and its central claim request, published before its
+            // compare-and-swap lost; at E+1, nothing before B starts.
+            assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(1, &[nonce.as_str()])), "no claim receipt at E={epoch}");
+            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch + 1, ""))?, [], "nothing at E+1 before B");
+            // Before B, exactly T(H_seed).
+            assert_eq!(fixture.show("show-before-b", &files)?, t, "exactly T(H_seed)");
+            // B at E+1, on its own root: S_B(E+1, H_B; H_seed), with R_B and no Q_B, serving
+            // both seed records with their exact vectors.
+            let probes = SuccessorProbes { absent: 4_000_000_001, seeds: Seeded::records(), designated: 7, vector: vec![0.25, -1.5, 3.0] };
+            let b = fixture.start_successor("writer-b", &files, "b", &t, &probes, soon(60))?;
+            assert_eq!((b.epoch, &b.base, b.head.epoch), (epoch + 1, &base, epoch + 1));
+            assert!(b.head.set_id != base.set_id, "H_B is B's own head: {:?}", b.head);
+            // After B, exactly S_B, and Q_A as it was.
+            assert_eq!(fixture.show("show-after-b", &files)?, b.record, "S_B(E+1, H_B; H_seed)");
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, [q_a], "Q_A, kept");
+            Ok(())
+        });
+    }
+}
+
+/// Where C01 and B11 kill A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crash {
+    /// C01: once restored, parked before its claim (`after-restore-before-claim@1`).
+    Restored,
+    /// B11: mid-restore, parked at its second replayed frame (`during-restore-replay@2`).
+    Replaying,
+}
+
+/// C01 and B11, on the seeded base (ruling (b)) at E=3. A starts from R(3), parks at
+/// `crash`'s barrier and is killed there by its pid. B then starts at 3 on the same root,
+/// with a fresh nonce, and reaches S_B(3, H_B; H_seed), while A's retained attempt stays byte
+/// for byte as the kill left it.
+fn killed_then_fresh(case: &str, crash: Crash) {
+    run_case(case, |fixture| {
+        let files = fixture.authority_files(case)?;
+        let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+        let (epoch, h_seed, lineage) = (
+            seeded.epoch(),
+            seeded.base().clone(),
+            seeded.lineage().to_owned(),
+        );
+        let expected = AttemptExpectation {
+            tenant: files.scope_id.clone(),
+            epoch,
+        };
+        let identity = [
+            files.installation_id.as_str(),
+            files.scope_id.as_str(),
+            lineage.as_str(),
+        ]
+        .join("\0");
+        let epoch_dir = files
+            .image_root
+            .join(sha256_of(identity.as_bytes()))
+            .join(format!("e-{epoch:020}"));
+        let ledger_path = files.image_root.join("capacity-v1/ledger.json");
+        let read = |path: &Path| -> Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let digest = |path: &Path| sha256_of(&std::fs::read(path).unwrap());
+        // A, parked at the crash's barrier and killed there by its pid.
+        let capability = fixture.capability(&format!("{case}-a"))?;
+        let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+        let mut control = a.wait_control(soon(30))?;
+        control.go()?;
+        let site = control.wait_attempt(&expected, soon(30))?;
+        let (point, occurrence, stage) = match crash {
+            Crash::Restored => (BarrierPoint::AfterRestoreBeforeClaim, 1, "restored"),
+            Crash::Replaying => (BarrierPoint::DuringRestoreReplay, 2, "intent"),
+        };
+        let parked = control.arm(
+            point,
+            BarrierScope::Attempt,
+            NonZeroU32::new(occurrence).unwrap(),
+        )?;
+        control.continue_attempt()?;
+        control.wait_arrival(&parked, soon(60))?;
+        let killed = a.kill(Duration::from_secs(10))?;
+        assert!(
+            matches!(killed, Termination::AfterKill(status) if status.signal() == Some(9)),
+            "{}",
+            killed.describe()
+        );
+        assert!(!listening(&a), "no HTTP");
+        let logged: Vec<String> = a
+            .events_after_exit()?
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
+        assert!(
+            !logged
+                .iter()
+                .any(|event| event == "writer_authority_claimed"),
+            "no claim: {logged:?}"
+        );
+        let retained = AttemptView {
+            installation_id: files.installation_id.clone(),
+            scope_id: files.scope_id.clone(),
+            lineage: lineage.clone(),
+            epoch,
+            nonce: site.attempt.clone(),
+            base_set_id: h_seed.set_id.clone(),
+            base_epoch: h_seed.epoch,
+            base_sequence: h_seed.sequence,
+            outcome: AttemptOutcome::Unresolved {
+                stage: Some(stage.into()),
+            },
+        };
+        assert_eq!(
+            image_root::attempts(&files, &lineage, epoch)?,
+            std::slice::from_ref(&retained),
+            "I_A at {stage}, with no receipt and no Q"
+        );
+        let a_dir = epoch_dir.join(format!("a-{}", site.attempt));
+        let image = read(&a_dir.join("image.json"));
+        assert_eq!(image["stage"], stage, "{image}");
+        match crash {
+            // Restored: the image witness names the database's exact bytes, H_seed's commits.
+            Crash::Restored => {
+                let database = std::fs::read(a_dir.join("database.vlite")).unwrap();
+                assert_eq!(
+                    image["restored"],
+                    json!({"commits": h_seed.sequence, "bytes": database.len(), "database_sha256": sha256_of(&database)}),
+                    "{image}"
+                );
+            }
+            // Replaying: a partial image, never marked restored.
+            Crash::Replaying => assert_eq!(image["restored"], Value::Null, "{image}"),
+        }
+        let history = epoch_dir.join("history");
+        let a_intent = epoch_dir
+            .join("intents")
+            .join(format!("a-{}.json", site.attempt));
+        let a_registration = history.join(format!("{}.json", site.attempt));
+        let a_request = history.join(format!("{}.claim.json", site.attempt));
+        assert!(!a_request.exists(), "A sent no claim request");
+        let kept = (
+            file_digests(&a_dir),
+            digest(&a_intent),
+            digest(&a_registration),
+        );
+        let ledger = read(&ledger_path);
+        let charges_of = |ledger: &Value, owner: &str| -> Vec<Value> {
+            ledger["reservations"]
+                .as_array()
+                .expect("the ledger's charges")
+                .iter()
+                .filter(|charge| charge["owner"] == owner)
+                .cloned()
+                .collect()
+        };
+        let a_charges = charges_of(&ledger, &site.attempt);
+        match crash {
+            // Restored, A released its whole restore reservation once: its bytes count in U.
+            Crash::Restored => assert_eq!(a_charges, Vec::<Value>::new(), "{ledger}"),
+            // Killed mid-restore, A keeps its restore's charge (decision 24(j)).
+            Crash::Replaying => {
+                let [charge] = a_charges.as_slice() else {
+                    panic!("A's one charge: {ledger}")
+                };
+                assert_eq!(charge["work"], "restore", "{ledger}");
+            }
+        }
+        assert_eq!(
+            fixture.show("show-killed", &files)?,
+            seeded.recovering,
+            "exactly R(E), revision and ETag included"
+        );
+        // E's membership: A's member, registered before its reservation, and no claim request.
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(1, &[])),
+            "no claim receipt"
+        );
+        // B, on the same root at the same E, with a fresh nonce.
+        let capability = fixture.capability(&format!("{case}-b"))?;
+        let mut b = fixture.spawn_writer("writer-b", files.disposable().control(&capability))?;
+        let mut control = b.wait_control(soon(30))?;
+        control.go()?;
+        let fresh = control.wait_attempt(&expected, soon(30))?;
+        assert_ne!(fresh.attempt, site.attempt, "a fresh nonce");
+        control.continue_attempt()?;
+        let port = b.wait_listening(soon(30))?;
+        let confirmed = b
+            .wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?
+            .fields;
+        assert_eq!(
+            (
+                confirmed["epoch"].as_u64(),
+                confirmed["attempt_prefix"].as_str()
+            ),
+            (Some(epoch), Some(&fresh.attempt[..8])),
+            "{confirmed}"
+        );
+        let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+        assert_eq!(
+            successor::check_answer("GET /ready", &ready, 200, None, epoch),
+            Ok(())
+        );
+        for (id, vector) in Seeded::records() {
+            let path = format!("/v1/vectors/{id}");
+            let what = format!("GET {path}");
+            let get = port.call(&RequestSpec::get(&path), soon(10))?;
+            assert_eq!(
+                successor::check_answer(&what, &get, 200, None, epoch)
+                    .and_then(|()| successor::check_record(&what, &get, id, &vector)),
+                Ok(())
+            );
+        }
+        let served = fixture.show("show-served", &files)?;
+        let h_b =
+            successor::check_serving(&seeded.recovering, &served).expect("S_B(E, H_B; H_seed)");
+        assert!(h_b.set_id != h_seed.set_id, "H_B is B's own head: {h_b:?}");
+        // R_B, with no Q_B, and A as the kill left it.
+        let mut attempts = image_root::attempts(&files, &lineage, epoch)?;
+        let position = attempts
+            .iter()
+            .position(|attempt| attempt.nonce == fresh.attempt)
+            .expect("B's attempt");
+        let r_b = attempts.remove(position);
+        assert_eq!(
+            successor::check_attempt(std::slice::from_ref(&r_b), epoch, &h_seed),
+            Ok(r_b.clone()),
+            "R_B, with no Q_B"
+        );
+        assert_eq!(
+            attempts,
+            [retained],
+            "A, never resumed, adopted or quarantined"
+        );
+        assert_eq!(
+            (
+                file_digests(&a_dir),
+                digest(&a_intent),
+                digest(&a_registration)
+            ),
+            kept,
+            "A's image, intent and registration, byte for byte"
+        );
+        // D6, asserted: B's registration and claim request are B's own, and A still has none.
+        let registration = read(&history.join(format!("{}.json", fresh.attempt)));
+        assert_eq!(
+            (
+                registration["operation_id"].as_str(),
+                registration["child"].as_str()
+            ),
+            (
+                Some(format!("start-{}", fresh.attempt).as_str()),
+                Some(format!("a-{}", fresh.attempt).as_str())
+            ),
+            "{registration}"
+        );
+        assert_eq!(registration["process"]["pid"], b.pid(), "{registration}");
+        assert!(
+            history
+                .join(format!("{}.claim.json", fresh.attempt))
+                .is_file(),
+            "B's claim request"
+        );
+        assert!(!a_request.exists(), "still no claim request for A");
+        // D6, asserted: A's charge stays exactly as the kill left it.
+        assert_eq!(
+            charges_of(&read(&ledger_path), &site.attempt),
+            a_charges,
+            "A's charge, as it was"
+        );
+        Ok(())
+    });
+}
+
+s7_test! {
+    /// C01, a restored attempt crashes before its claim, on the seeded base (ruling (b)). A
+    /// starts at E=3 from R(3), parks once restored, before its claim
+    /// (`after-restore-before-claim@1`), and is killed there by its pid: it never listened,
+    /// and leaves no receipt, no claim request and no Q. Its image stays at `restored`, its
+    /// witness naming the database's exact bytes, which stay byte for byte with its intent and
+    /// registration, and the record stays exactly R(3). B starts at 3 on the same root with a
+    /// fresh nonce, restores H_seed, claims and reaches S_B(3, H_B; H_seed): `/ready` 200 and
+    /// each seed record 200 with its vector, R_B present and Q_B absent. D6, asserted: A's
+    /// registration stays with no claim request beside B's own registration and claim
+    /// request, so A is never resumed; and A, whose restore released its reservation once
+    /// restored, keeps its bytes on the volume, where U counts them, with no ledger charge.
+    /// S6's classification of A is INCOMPLETE.
+    fn c01_a_crash_before_the_claim_is_kept_not_resumed() {
+        killed_then_fresh("c01", Crash::Restored);
+    }
+}
+
+s7_test! {
+    /// B11, a replay crash, on the seeded base (ruling (b); decision 22 addendum (iv)): H_seed
+    /// holds two archived checkpoints. A starts at E=3 from R(3), parks at its second replayed
+    /// frame (`during-restore-replay@2`), and is killed there by its pid: no HTTP, no claim and
+    /// no receipt. Its intent and its partial image stay at `intent`, and the kill leaves no Q.
+    /// The record stays exactly R(3), revision and ETag included. B starts at 3 on the same
+    /// root with a fresh nonce, restores H_seed into its own attempt, claims and reaches
+    /// S_B(3, H_B; H_seed), with `/ready` 200, both seed records 200, R_B and no Q_B, while A's
+    /// partial bytes stay as they were and never become B's. D6, asserted: no-resume history
+    /// as in C01, and A's restore charge kept in the ledger (decision 24(j)), unchanged by B.
+    /// S6's classification of A, with its process-death and provenance evidence, is
+    /// INCOMPLETE.
+    fn b11_a_replay_crash_is_kept_not_resumed() {
+        killed_then_fresh("b11", Crash::Replaying);
+    }
+}
+
+// The storage-full injection (decision 22(b)): its journal check.
+
+s7_test! {
+    /// The storage-full injection's journal check, on synthetic events. Its armed and consumed
+    /// events are found by name from the cursor on, and only the exact detail, the injection's
+    /// phase and occurrence, is its own: another phase, another occurrence, a missing key, an
+    /// extra key or no detail is refused with its reason. No event yet is undecided.
+    fn storage_full_events_match_the_injection_exactly() {
+        let two = NonZeroU32::new(2).unwrap();
+        let download = StorageFullPhase::DownloadWrite;
+        assert_eq!((download.name(), StorageFullPhase::ReplayWrite.name()), ("download-write", "replay-write"));
+        let event = |name: &str, detail: Value| journal_line(name, Value::Null, detail);
+        let detail = json!({"phase": "download-write", "occurrence": 2});
+        let other = event("archive_trigger_consumed", Value::Null);
+        let events = [other.clone(), event("storage_full_armed", detail.clone()), other, event("storage_full_consumed", detail)];
+        assert_eq!(control::storage_full_event(&events, 0, "storage_full_armed", download, two), Some(Ok(1)));
+        assert_eq!(control::storage_full_event(&events, 0, "storage_full_consumed", download, two), Some(Ok(3)));
+        // From the cursor on: an earlier event is not this injection's, and none yet is undecided.
+        assert_eq!(control::storage_full_event(&events, 2, "storage_full_armed", download, two), None);
+        assert_eq!(control::storage_full_event(&events[..3], 2, "storage_full_consumed", download, two), None);
+        // Only the exact detail is the injection's.
+        for (why, detail) in [
+            ("another phase", json!({"phase": "replay-write", "occurrence": 2})),
+            ("another occurrence", json!({"phase": "download-write", "occurrence": 1})),
+            ("no occurrence", json!({"phase": "download-write"})),
+            ("an extra key", json!({"phase": "download-write", "occurrence": 2, "attempt": "0123"})),
+            ("no detail", Value::Null),
+        ] {
+            let events = [event("storage_full_consumed", detail)];
+            let refused = control::storage_full_event(&events, 0, "storage_full_consumed", download, two).expect(why).expect_err(why);
+            assert!(refused.starts_with("journal event 0, storage_full_consumed, names"), "{why}: {refused}");
+        }
+    }
+}
+
+// F01 and F02: a real StorageFull on the restore's own writes (decision 22(b)).
+
+/// Where F01 and F02 fail A's restore once with a real `StorageFull`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// F01: the base database's download write, armed before `continue`, on H1.
+    Download,
+    /// F02: the next replay write once A parks at its second replayed frame
+    /// (`during-restore-replay@2`), armed there, on the seeded base.
+    Replay,
+}
+
+/// F01 and F02. A's restore fails once with a real `StorageFull` on its own payload write
+/// (decision 22(b), S2d's `inject-storage-full`). A refuses 507 `writer_image_space_insufficient`
+/// before it binds, is quarantined at `intent` with no receipt, and keeps its restore's charge.
+/// The record stays exactly R(E), and a fresh B at the same E on the same root reaches S_B.
+fn storage_full_then_fresh(case: &str, fault: Fault) {
+    run_case(case, |fixture| {
+        let files = fixture.authority_files(case)?;
+        let (recovering, base, seeds) = match fault {
+            Fault::Download => {
+                let boot = fixture.bootstrap("boot", &files)?;
+                (boot.recovering.clone(), boot.base().clone(), Vec::new())
+            }
+            Fault::Replay => {
+                let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+                (
+                    seeded.recovering.clone(),
+                    seeded.base().clone(),
+                    Seeded::records(),
+                )
+            }
+        };
+        let (epoch, lineage) = (recovering.epoch, recovering.lineage.clone());
+        let expected = AttemptExpectation {
+            tenant: files.scope_id.clone(),
+            epoch,
+        };
+        let ledger_path = files.image_root.join("capacity-v1/ledger.json");
+        let read = |path: &Path| -> Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let charges_of = |ledger: &Value, owner: &str| -> Vec<Value> {
+            ledger["reservations"]
+                .as_array()
+                .expect("the ledger's charges")
+                .iter()
+                .filter(|charge| charge["owner"] == owner)
+                .cloned()
+                .collect()
+        };
+        // A, with a control. An injection names the announced attempt.
+        let capability = fixture.capability(&format!("{case}-a"))?;
+        let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+        let mut control = a.wait_control(soon(30))?;
+        control.go()?;
+        let early = control
+            .inject_storage_full(StorageFullPhase::DownloadWrite, NonZeroU32::MIN, soon(10))
+            .expect_err("no attempt announced yet");
+        assert!(
+            early.message().contains("wait for it first")
+                && early.message().contains("nothing was sent"),
+            "{early}"
+        );
+        let site = control.wait_attempt(&expected, soon(30))?;
+        let refused = |error: HarnessError| {
+            assert_eq!(
+                refusals::reported(&error),
+                WRITER_IMAGE_SPACE_INSUFFICIENT.expected(),
+                "{error}"
+            )
+        };
+        let injection: Injection = match fault {
+            // The attempt gate: armed before `continue`, at the base's one download write.
+            Fault::Download => {
+                let injection = control.inject_storage_full(
+                    StorageFullPhase::DownloadWrite,
+                    NonZeroU32::MIN,
+                    soon(10),
+                )?;
+                // A can refuse and exit before continue's own reply is written.
+                if let Err(error) = control.continue_attempt() {
+                    refused(error);
+                }
+                injection
+            }
+            // At the second replayed frame's arrival: the next replay write fails.
+            Fault::Replay => {
+                let parked = control.arm(
+                    BarrierPoint::DuringRestoreReplay,
+                    BarrierScope::Attempt,
+                    NonZeroU32::new(2).unwrap(),
+                )?;
+                control.continue_attempt()?;
+                control.wait_arrival(&parked, soon(60))?;
+                let injection = control.inject_storage_full(
+                    StorageFullPhase::ReplayWrite,
+                    NonZeroU32::MIN,
+                    soon(10),
+                )?;
+                // A can refuse and exit before release's own reply is written.
+                if let Err(error) = control.release(&parked, soon(30)) {
+                    refused(error);
+                }
+                injection
+            }
+        };
+        // The injection is one-shot: a second is refused, with nothing sent.
+        let again = control
+            .inject_storage_full(StorageFullPhase::ReplayWrite, NonZeroU32::MIN, soon(10))
+            .expect_err("one-shot");
+        assert!(
+            again.message().contains("one-shot") && again.message().contains("nothing was sent"),
+            "{again}"
+        );
+        // A's write failed with StorageFull: 507 before the bind, with no restore and no claim.
+        let status = a.wait_exit(soon(30))?;
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        control.wait_storage_full_consumed(&injection, soon(10))?;
+        let logged: Vec<String> = a
+            .events_after_exit()?
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
+        for event in ["writer_image_restored", "writer_authority_claimed"] {
+            assert!(
+                !logged.iter().any(|logged| logged == event),
+                "{event}: {logged:?}"
+            );
+        }
+        let line = a.refusal().expect("A's structured startup error");
+        assert_eq!(
+            (line.code.as_deref(), line.status),
+            (
+                Some(WRITER_IMAGE_SPACE_INSUFFICIENT.code),
+                Some(WRITER_IMAGE_SPACE_INSUFFICIENT.status)
+            ),
+            "{line:?}"
+        );
+        assert!(!listening(&a), "no HTTP: the restore fails before the bind");
+        assert!(
+            a.journal_violations().is_empty(),
+            "{:?}",
+            a.journal_violations()
+        );
+        let attempts = image_root::attempts(&files, &lineage, epoch)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("A's attempt: {attempts:#?}")
+        };
+        let AttemptOutcome::Quarantined {
+            quarantined_unix_ms,
+            ..
+        } = &attempt.outcome
+        else {
+            panic!("Q_A: {attempt:#?}")
+        };
+        let q_a = AttemptView {
+            installation_id: files.installation_id.clone(),
+            scope_id: files.scope_id.clone(),
+            lineage: lineage.clone(),
+            epoch,
+            nonce: site.attempt.clone(),
+            base_set_id: base.set_id.clone(),
+            base_epoch: base.epoch,
+            base_sequence: base.sequence,
+            outcome: AttemptOutcome::Quarantined {
+                reason: WRITER_IMAGE_SPACE_INSUFFICIENT.code.into(),
+                stage: "intent".into(),
+                claim: None,
+                quarantined_unix_ms: *quarantined_unix_ms,
+            },
+        };
+        assert_eq!(
+            attempt, &q_a,
+            "Q_A(writer_image_space_insufficient, intent), with no receipt"
+        );
+        // E's membership: A's member, registered before its reservation, and no claim request.
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(1, &[])),
+            "no claim receipt"
+        );
+        assert_eq!(
+            fixture.show("show-refused", &files)?,
+            recovering,
+            "exactly R(E)"
+        );
+        // D6, asserted: the failed restore keeps its charge, since its bytes may be on the volume.
+        let ledger = read(&ledger_path);
+        let a_charges = charges_of(&ledger, &site.attempt);
+        let [charge] = a_charges.as_slice() else {
+            panic!("A's one charge: {ledger}")
+        };
+        assert_eq!(charge["work"], "restore", "{ledger}");
+        // B, on the same root at the same E, with a fresh nonce: S_B(E, H_B; base).
+        let capability = fixture.capability(&format!("{case}-b"))?;
+        let mut b = fixture.spawn_writer("writer-b", files.disposable().control(&capability))?;
+        let mut control = b.wait_control(soon(30))?;
+        control.go()?;
+        let fresh = control.wait_attempt(&expected, soon(30))?;
+        assert_ne!(fresh.attempt, site.attempt, "a fresh nonce");
+        control.continue_attempt()?;
+        let port = b.wait_listening(soon(30))?;
+        let confirmed = b
+            .wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?
+            .fields;
+        assert_eq!(
+            (
+                confirmed["epoch"].as_u64(),
+                confirmed["attempt_prefix"].as_str()
+            ),
+            (Some(epoch), Some(&fresh.attempt[..8])),
+            "{confirmed}"
+        );
+        let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+        assert_eq!(
+            successor::check_answer("GET /ready", &ready, 200, None, epoch),
+            Ok(())
+        );
+        for (id, vector) in &seeds {
+            let path = format!("/v1/vectors/{id}");
+            let what = format!("GET {path}");
+            let get = port.call(&RequestSpec::get(&path), soon(10))?;
+            assert_eq!(
+                successor::check_answer(&what, &get, 200, None, epoch)
+                    .and_then(|()| successor::check_record(&what, &get, *id, vector)),
+                Ok(())
+            );
+        }
+        let served = fixture.show("show-served", &files)?;
+        let h_b = successor::check_serving(&recovering, &served).expect("S_B(E, H_B; base)");
+        assert!(h_b.set_id != base.set_id, "H_B is B's own head: {h_b:?}");
+        let mut attempts = image_root::attempts(&files, &lineage, epoch)?;
+        let position = attempts
+            .iter()
+            .position(|attempt| attempt.nonce == fresh.attempt)
+            .expect("B's attempt");
+        let r_b = attempts.remove(position);
+        assert_eq!(
+            successor::check_attempt(std::slice::from_ref(&r_b), epoch, &base),
+            Ok(r_b.clone()),
+            "R_B, with no Q_B"
+        );
+        assert_eq!(attempts, [q_a], "Q_A, as it was");
+        assert_eq!(
+            charges_of(&read(&ledger_path), &site.attempt),
+            a_charges,
+            "A's charge, as it was"
+        );
+        Ok(())
+    });
+}
+
+s7_test! {
+    /// F01, a real `StorageFull` on the base's download (decision 22(b); decision 16a's download
+    /// I/O translation). A starts at E=2 from R(2), and before `continue` its one download write
+    /// is armed to fail: H1's 32-byte database downloads in one write, as every base under 8 MiB
+    /// does. A refuses 507 `writer_image_space_insufficient` before it binds, with no restore
+    /// and no claim, and the injection is consumed. Q_A is at `intent`, with no receipt, and the
+    /// record stays exactly R(2). A fresh B at 2 on the same root reaches S_B(2, H_B; H1). D6,
+    /// asserted: A's failed restore keeps its charge, unchanged by B. S6's classification of A
+    /// is INCOMPLETE.
+    fn f01_a_download_storage_full_refuses_507_at_intent() {
+        storage_full_then_fresh("f01", Fault::Download);
+    }
+}
+
+s7_test! {
+    /// F02, a real `StorageFull` on a replay write, on the seeded base (ruling (b)). A starts at
+    /// E=3 from R(3) and parks at its second replayed frame (`during-restore-replay@2`); there
+    /// its next replay write is armed to fail, and A is released. A refuses 507
+    /// `writer_image_space_insufficient` before it binds, with no successful restore or claim,
+    /// and the injection is consumed. Q_A is at `intent`, not `restored`, with no receipt, and
+    /// the record stays exactly R(3). A fresh B at 3 on the same root restores every frame and
+    /// reaches S_B(3, H_B; H_seed), serving both seed records. D6, asserted: A's failed restore
+    /// keeps its charge, unchanged by B. S6's classification of A is INCOMPLETE.
+    fn f02_a_replay_storage_full_refuses_507_at_intent() {
+        storage_full_then_fresh("f02", Fault::Replay);
     }
 }
 
@@ -6121,6 +6999,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 84);
+        assert_eq!(EXPECTED_TESTS.len(), 92);
     }
 }

@@ -383,6 +383,8 @@ fn absent_fixture() -> (
         plan.inventory.desired = 0;
         plan.inventory.old.clear();
         plan.inventory.successors.clear();
+        plan.inventory.current.clear();
+        plan.inventory.replacement.clear();
         plan.inventory.inflight.clear();
         plan.route.readers.clear();
     }
@@ -431,7 +433,7 @@ fn assert_start_error(
 }
 
 #[test]
-fn absent_closes_resolves_and_restarts_with_parent_holds_without_k2b() {
+fn absent_closes_resolves_and_restarts_without_holds_or_k2b() {
     let (env, verified, port) = absent_fixture();
     let binding = port.inner.plan.borrow().binding.clone();
     let owner = port.inner.owner.borrow().clone();
@@ -441,8 +443,8 @@ fn absent_closes_resolves_and_restarts_with_parent_holds_without_k2b() {
     let receipt = ReaderReferenceClosureReceipt::decode_checkpoint(&bytes).unwrap();
     assert_eq!(receipt.schema, ABSENT_SCHEMA);
     assert!(matches!(receipt.kind, ClosureKind::NoReadersRequired(_)));
-    assert!(!receipt.old_holds.is_empty());
-    assert!(!receipt.replacement_holds.is_empty());
+    assert!(receipt.old_holds.is_empty());
+    assert!(receipt.replacement_holds.is_empty());
     let holds = port.inner.held.borrow().clone();
     drop(held);
     let Resumed::Prepared(held) =
@@ -622,7 +624,14 @@ fn absent_reader_fleet_refuses() {
         plan.inventory.desired = 1;
         // Use this plan's authenticated head, not the unrelated fixture's random head.
         let mut successor = reader.plan.borrow().inventory.successors[0].clone();
-        successor.head = plan.inventory.replacement.last().unwrap().head.clone();
+        successor.head = env
+            .sets
+            .read_authority()
+            .unwrap()
+            .unwrap()
+            .record
+            .head
+            .unwrap();
         plan.inventory.successors = vec![successor];
         plan.route.readers = vec!["new".into()];
     }
@@ -630,7 +639,7 @@ fn absent_reader_fleet_refuses() {
         &port,
         &env.sets,
         &verified,
-        ClosureError::Invalid("no-readers authorization with a reader fleet"),
+        ClosureError::Invalid("reader selected-head closure"),
     );
 }
 
@@ -642,7 +651,14 @@ fn absent_nonempty_membership_refuses() {
         {
             let mut plan = port.inner.plan.borrow_mut();
             let mut old = reader.plan.borrow().inventory.old[0].clone();
-            old.head = plan.inventory.current[0].head.clone();
+            old.head = env
+                .sets
+                .read_authority()
+                .unwrap()
+                .unwrap()
+                .record
+                .head
+                .unwrap();
             match membership {
                 "old" => plan.inventory.old.push(old),
                 "successor" => plan.inventory.successors.push(old),
@@ -793,23 +809,26 @@ fn retained_authorization_is_verified_again_after_restart() {
 }
 
 #[test]
-fn absent_still_requires_anchor_and_current_base_closures() {
-    for missing in ["anchor", "base"] {
+fn absent_rejects_current_and_replacement_even_when_authorizer_accepts() {
+    for current in [true, false] {
         let (env, verified, port) = absent_fixture();
-        if missing == "anchor" {
-            port.inner.plan.borrow_mut().inventory.replacement.clear();
+        let (_, _, reader) = tests::fixture();
+        let closure = reader.plan.borrow().inventory.replacement[0].clone();
+        if current {
+            port.inner.plan.borrow_mut().inventory.current.push(closure);
         } else {
-            port.inner.plan.borrow_mut().inventory.current.clear();
+            port.inner
+                .plan
+                .borrow_mut()
+                .inventory
+                .replacement
+                .push(closure);
         }
         assert_start_error(
             &port,
             &env.sets,
             &verified,
-            ClosureError::Invalid(if missing == "anchor" {
-                "missing anchor closure"
-            } else {
-                "missing current base closure"
-            }),
+            ClosureError::Invalid("an ABSENT plan names no closure"),
         );
         assert_eq!(*port.calls.borrow(), ["authorization", "verify"]);
     }
