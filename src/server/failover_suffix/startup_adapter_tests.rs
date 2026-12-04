@@ -67,7 +67,7 @@ impl Fixture {
             writer_id: claim.writer_id,
             claim_epoch: claim.epoch,
             claim_revision: claim.revision,
-            claimed_unix_ms: 42,
+            claimed_unix_ms: 43,
         };
         let context = Context {
             writer_profile: "disposable-v1".into(),
@@ -106,12 +106,16 @@ impl Fixture {
     }
 
     fn adapter(&self) -> StartupAdapter {
+        self.adapter_with_history(Arc::new(LocalClaimHistory::new(self.epoch.clone())))
+    }
+
+    fn adapter_with_history(&self, history: Arc<dyn ClaimHistory>) -> StartupAdapter {
         StartupAdapter::new(
             self.sets.clone(),
             self.target.clone(),
             store_id(&self.target).unwrap(),
             self.context.clone(),
-            self.epoch.clone(),
+            history,
         )
     }
 
@@ -170,7 +174,12 @@ impl Fixture {
             serde_json::to_vec(&request).unwrap(),
         )
         .unwrap();
-        assert_eq!(history::read(&self.epoch).unwrap().len(), 1);
+        assert!(
+            history::read(&self.epoch)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.registration.attempt == *attempt)
+        );
     }
 
     fn claim(&self) -> Result<contract::StartupBinding, PortError> {
@@ -377,7 +386,7 @@ fn store_prefix_and_history_context_must_match_the_trusted_inputs() {
         f.target.clone(),
         "https://wrong.example/container".into(),
         f.context.clone(),
-        f.epoch.clone(),
+        Arc::new(LocalClaimHistory::new(f.epoch.clone())),
     );
     assert!(matches!(
         adapter.claim(f.landed.landed()),
@@ -394,7 +403,7 @@ fn store_prefix_and_history_context_must_match_the_trusted_inputs() {
         f.target.clone(),
         store_id(&f.target).unwrap(),
         context,
-        f.epoch.clone(),
+        Arc::new(LocalClaimHistory::new(f.epoch.clone())),
     );
     assert!(matches!(
         adapter.claim(f.landed.landed()),
@@ -406,10 +415,168 @@ fn store_prefix_and_history_context_must_match_the_trusted_inputs() {
         f.target.clone(),
         store_id(&f.target).unwrap(),
         f.context.clone(),
-        f.epoch.clone(),
+        Arc::new(LocalClaimHistory::new(f.epoch.clone())),
     );
     assert!(matches!(
         adapter.claim(f.landed.landed()),
         Err(PortError::Pending(_))
     ));
+}
+
+#[test]
+fn receipt_audit_timestamp_can_be_much_later_than_the_claim() {
+    let mut f = Fixture::new();
+    f.receipt.claimed_unix_ms = 9_000_000;
+    f.publish_receipt();
+    assert!(f.claim().is_ok());
+}
+
+#[test]
+fn store_identity_ignores_auth_mode_and_client_id() {
+    let f = Fixture::new();
+    let mut attempt = f.target.clone();
+    attempt.auth = cloud::AuthMode::EmulatorSharedKey;
+    assert!(same_store(&attempt, &f.target));
+
+    let mut attempt = f.target.clone();
+    attempt.client_id = Some("12345678-1234-1234-1234-123456789abc".into());
+    assert!(same_store(&attempt, &f.target));
+}
+
+#[test]
+fn claim_authenticated_with_another_client_id_is_observed() {
+    let mut f = Fixture::new();
+    f.receipt.attempt.target.client_id = Some("12345678-1234-1234-1234-123456789abc".into());
+    f.publish_history();
+    f.publish_receipt();
+    assert!(f.claim().is_ok());
+}
+
+#[test]
+fn each_store_identity_field_mismatch_is_pending_invalid_claim_binding() {
+    for field in [
+        "endpoint",
+        "account",
+        "container",
+        "coordination_container",
+        "prefix",
+    ] {
+        let mut f = Fixture::new();
+        let target = &mut f.receipt.attempt.target;
+        match field {
+            // Explicit and implicit public endpoints are both valid; the
+            // byte-exact identity comparison deliberately fails closed.
+            "endpoint" => {
+                target.endpoint = Some("https://vlitebackup.blob.core.windows.net".into());
+            }
+            "account" => target.account = "anotheraccount".into(),
+            "container" => target.container = "another-data".into(),
+            "coordination_container" => {
+                target.coordination_container = Some("another-meta".into());
+            }
+            "prefix" => target.prefix = "another/".into(),
+            _ => unreachable!(),
+        }
+        let mut registered = history::read(&f.epoch).unwrap().remove(0);
+        registered.registration.attempt = f.receipt.attempt.clone();
+        f.publish_receipt();
+        let adapter = f.adapter_with_history(f.fake_history(Ok(registered)));
+        assert!(
+            matches!(
+                adapter.claim(f.landed.landed()),
+                Err(PortError::Pending(reason))
+                    if reason.category == "Invalid" && reason.subject == "claim binding"
+            ),
+            "{field}"
+        );
+    }
+}
+
+struct FakeClaimHistory {
+    expected_nonce: String,
+    result: Evidence<history::Registered>,
+}
+
+impl ClaimHistory for FakeClaimHistory {
+    fn registered(&self, nonce: &str) -> Evidence<history::Registered> {
+        assert_eq!(nonce, self.expected_nonce);
+        self.result.clone()
+    }
+}
+
+impl Fixture {
+    fn fake_history(&self, result: Evidence<history::Registered>) -> Arc<dyn ClaimHistory> {
+        Arc::new(FakeClaimHistory {
+            expected_nonce: self.receipt.attempt.nonce.clone(),
+            result,
+        })
+    }
+}
+
+#[test]
+fn history_seam_missing_and_unreadable_are_pending_never_fencing() {
+    let f = Fixture::new();
+    for (error, category) in [
+        (Unknown::Missing("attempt history"), "Missing"),
+        (Unknown::Unreadable("attempt history"), "Unreadable"),
+        (Unknown::Invalid("attempt history"), "Invalid"),
+        (Unknown::Changed, "Changed"),
+        (Unknown::Persistence, "Persistence"),
+        (Unknown::Capacity, "Capacity"),
+    ] {
+        let adapter = f.adapter_with_history(f.fake_history(Err(error)));
+        assert!(matches!(
+            adapter.claim(f.landed.landed()),
+            Err(PortError::Pending(reason))
+                if reason.category == category && reason.subject == "attempt history"
+        ));
+    }
+}
+
+#[test]
+fn history_seam_another_nonces_registration_is_pending_invalid() {
+    let f = Fixture::new();
+    let mut registered = history::read(&f.epoch).unwrap().remove(0);
+    registered.registration.attempt.nonce = "34".repeat(16);
+    let adapter = f.adapter_with_history(f.fake_history(Ok(registered)));
+    assert!(matches!(
+        adapter.claim(f.landed.landed()),
+        Err(PortError::Pending(reason))
+            if reason.category == "Invalid" && reason.subject == "claim history"
+    ));
+}
+
+#[test]
+fn history_seam_result_is_the_only_history_input() {
+    let f = Fixture::new();
+    let registered = history::read(&f.epoch).unwrap().remove(0);
+    let directory = f.epoch.join(history::HISTORY);
+    std::fs::remove_file(directory.join(format!("{}.json", f.receipt.attempt.nonce))).unwrap();
+    std::fs::remove_file(directory.join(format!("{}.claim.json", f.receipt.attempt.nonce)))
+        .unwrap();
+    std::fs::remove_dir(directory).unwrap();
+    f.pending("Missing");
+    let adapter = f.adapter_with_history(f.fake_history(Ok(registered)));
+    assert!(adapter.claim(f.landed.landed()).is_ok());
+
+    let f = Fixture::new();
+    let mut registered = history::read(&f.epoch).unwrap().remove(0);
+    registered.claim = None;
+    let adapter = f.adapter_with_history(f.fake_history(Ok(registered)));
+    assert!(matches!(
+        adapter.claim(f.landed.landed()),
+        Err(PortError::Pending(reason))
+            if reason.category == "Missing" && reason.subject == "claim request"
+    ));
+}
+
+#[test]
+fn local_history_looks_up_the_requested_nonce_not_the_first_registration() {
+    let mut f = Fixture::new();
+    f.receipt.attempt.nonce = "01".repeat(16);
+    f.publish_history();
+    f.receipt.attempt.nonce = "12".repeat(16);
+    // Both registrations are valid; the canonical receipt names the second.
+    assert_eq!(history::read(&f.epoch).unwrap().len(), 2);
+    assert!(f.claim().is_ok());
 }
