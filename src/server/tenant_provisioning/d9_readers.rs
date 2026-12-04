@@ -14,5 +14,6 @@ pub(super) mod policy;
 // P2: runtime and capacity.
 
 // P3: the S7 result.
+pub(super) mod s7;
 
 // P4: WP-B1, acceptance provenance and the prerequisites.
