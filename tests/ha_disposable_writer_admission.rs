@@ -40,7 +40,7 @@ use vlite::server::{AttemptOutcome, AttemptView};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 10] = [
+const EXPECTED_TESTS: [&str; 13] = [
     "a01_admission_before_baseline",
     "a02_count_cap_is_exact",
     "a02_zero_caps_admit_no_write",
@@ -50,6 +50,9 @@ const EXPECTED_TESTS: [&str; 10] = [
     "b05_late_first_receipt_never_opens_the_latch",
     "b06_uploaded_checkpoint_is_not_a_head",
     "b06_uploaded_snapshot_is_not_a_head",
+    "b07_new_write_admission_obeys_the_fence",
+    "b08_commit_check_residual_answers_outcome_unknown",
+    "b09_flush_residual_answers_outcome_unknown",
     "registered_tests_match_the_static_expectation",
 ];
 
@@ -289,14 +292,14 @@ fn transferred_to(current: &AuthorityView, x: &Head, after: &AuthorityView) -> A
 /// the transfer froze. It reaches S_B(E+1,H_B;X): `LISTENING`, its confirmed
 /// baseline, `/ready` 200, the absent read 404 and a write read back, each
 /// with the new epoch; then `show` is exactly S_B, and R_B is its one
-/// attempt. B keeps serving until the fixture stops it; its data port is
-/// returned with it.
+/// attempt. B keeps serving until the fixture stops it; its data port and
+/// S_B are returned with it.
 fn successor(
     fixture: &mut Fixture,
     files: &AuthorityFiles,
     lineage: &str,
     transferred: &AuthorityView,
-) -> HarnessResult<(WriterProcess, DataPort)> {
+) -> HarnessResult<(WriterProcess, DataPort, AuthorityView)> {
     let epoch = transferred.epoch;
     let x = transferred.base.clone().expect("the transfer froze a base");
     let mut b = fixture.spawn_writer("writer-b", files.disposable())?;
@@ -340,7 +343,50 @@ fn successor(
         (&x.set_id, x.epoch, x.sequence),
         "R_B restored X"
     );
-    Ok((b, port))
+    Ok((b, port, s_b))
+}
+
+/// `files` with its own image root, `<authority>/<name>/writer-images`, laid out as the fixture
+/// lays out A's (section 1). B08 and B09 start B while A still runs, so B never shares A's root.
+fn own_root(files: &AuthorityFiles, name: &str) -> AuthorityFiles {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = files.dir.join(name);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
+    AuthorityFiles {
+        image_root: dir.join("writer-images"),
+        ..files.clone()
+    }
+}
+
+/// A scratch copy of attempt `nonce`'s database under `files`' image root, opened with the
+/// library once its writer has exited (rule 9; until request 9). The original is never opened.
+fn scratch_copy(files: &AuthorityFiles, nonce: &str, label: &str) -> vlite::Database {
+    fn find(dir: &std::path::Path, name: &str, depth: u32) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in
+            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|file| file == name) {
+                    found.push(path);
+                } else if depth > 0 {
+                    found.extend(find(&path, name, depth - 1));
+                }
+            }
+        }
+        found
+    }
+    let found = find(&files.image_root, &format!("a-{nonce}"), 3);
+    let [attempt] = found.as_slice() else {
+        panic!("exactly one attempt directory a-{nonce}: {found:?}")
+    };
+    let copy = files.dir.join(format!("scratch-{label}.vlite"));
+    std::fs::copy(attempt.join("database.vlite"), &copy).expect("copy the attempt's database");
+    vlite::Database::open(&copy).expect("open the scratch copy")
 }
 
 /// B05's shared start: A's post-bind worker parked at `after-first-head-before-ready@1`, with
@@ -502,6 +548,134 @@ fn worker_baseline(fixture: &mut Fixture, label: &str) -> HarnessResult<Baseline
 fn set_record(fixture: &Fixture, name: &str) -> HarnessResult<Value> {
     let blob = fixture.get_blob(fixture.containers().coord(), name)?;
     Ok(serde_json::from_slice(&blob.bytes).expect("a set record is JSON"))
+}
+
+/// The probes a fenced A answers with 503 `writer_authority_unavailable` (rule 5).
+fn fenced_probes() -> [RequestSpec; 3] {
+    [
+        RequestSpec::get(&vector(ABSENT)),
+        put(NEW),
+        RequestSpec::get("/ready"),
+    ]
+}
+
+/// B08 and B09: after the worker's baseline H_A, with A's monitor and shutdown parked, a PUT
+/// parks at `barrier` on its own request, after its commit check and before its local commit
+/// (B08) or its append and sync (B09), holding A's database lock. The control transfers the
+/// authority to T(H_A), and B, on its own root, reaches S_B(3,H_B;H_A) while A holds the PUT.
+/// Released, A commits into its own file and its acknowledgement check fences it (2, 3): the
+/// PUT answers 502 `write_outcome_unknown`. B's file and its 404 for the ID are untouched. A
+/// refuses every route and exits 1; only then does a scratch copy of its database show the
+/// write as its only commit after C0, while `show` stays S_B.
+fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) -> HarnessResult<()> {
+    let Baselined {
+        files,
+        lineage,
+        epoch,
+        a,
+        mut control,
+        port,
+        s_a,
+        h_a,
+        r_a,
+    } = worker_baseline(fixture, label)?;
+    let c0 = h_a.sequence;
+    // Step 1: A's file before the write (rule 12: never read while the PUT holds the lock).
+    let size = database_size(&port)?;
+    let listed = listing(fixture)?;
+    let monitor = control.park(ParkTask::Monitor, soon(15))?;
+    assert!(monitor.entered.is_some(), "the monitor parks: {monitor:?}");
+    let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+    assert_eq!(
+        shutdown.entered, None,
+        "the shutdown parks only once A stops"
+    );
+    let request = port.next_request_id()?;
+    let parked = control.arm(barrier, BarrierScope::Request(request), NonZeroU32::MIN)?;
+    let pending = port.begin_call(&put(NEW), soon(90))?;
+    control.wait_arrival(&parked, soon(30))?;
+    // Step 2: T(H_A), and B from H_A while A holds the PUT.
+    let transfer = control.prepare_transfer(&s_a)?;
+    let after = fixture.show("show-transferred", &files)?;
+    assert_eq!(
+        bootstrap::check_transferred(&s_a, &transfer, &after),
+        Ok(())
+    );
+    let t_h_a = transferred_to(&s_a, &h_a, &after);
+    assert_eq!(after, t_h_a, "T(H_A)");
+    let b_files = own_root(&files, "b");
+    let (_b, b_port, s_b) = successor(fixture, &b_files, &lineage, &t_h_a)?;
+    let missing = || RequestSpec::get(&vector(NEW));
+    probe(&b_port, missing(), 404, Some("not_found"), epoch + 1)?;
+    let b_size = database_size(&b_port)?;
+    // Step 3: released, A commits locally, and its acknowledgement check fences it.
+    control.release(&parked, soon(30))?;
+    let answered = pending.finish(soon(30))?;
+    assert_eq!(
+        answer(&answered),
+        expect(502, Some("write_outcome_unknown"), epoch),
+        "{answered:?}"
+    );
+    let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+    let observed = (
+        fenced.fields["local_epoch"].as_u64(),
+        fenced.fields["observed_epoch"].as_u64(),
+    );
+    assert_eq!(
+        observed,
+        (Some(epoch), Some(epoch + 1)),
+        "{}",
+        fenced.fields
+    );
+    control.unpark(ParkTask::Monitor)?;
+    // Step 4: A's file grew; B's did not, and B still lacks the write.
+    control.wait_parked(ParkTask::Shutdown, soon(15))?;
+    let grown = database_size(&port)?;
+    assert!(
+        grown.0 > size.0,
+        "A committed into its own file: {size:?} to {grown:?}"
+    );
+    assert_eq!(database_size(&b_port)?, b_size, "B's file is untouched");
+    probe(&b_port, missing(), 404, Some("not_found"), epoch + 1)?;
+    // Step 5: A refuses every route and exits 1; only then is its database copied.
+    for request in fenced_probes() {
+        probe(
+            &port,
+            request,
+            503,
+            Some("writer_authority_unavailable"),
+            epoch,
+        )?;
+    }
+    control.unpark(ParkTask::Shutdown)?;
+    let status = a.wait_exit(soon(30))?;
+    assert_eq!(status.code(), Some(1), "{status:?}");
+    let events = a.events_after_exit()?;
+    assert_eq!(named_count(&events, "writer_fenced"), 1);
+    let copy = scratch_copy(&files, &r_a.nonce, label);
+    assert!(
+        copy.get(NEW).expect("read the copy").is_some(),
+        "A's copy holds the write"
+    );
+    let log = copy
+        .export_log(c0, usize::MAX)
+        .expect("the copy's log after C0");
+    assert_eq!(
+        (log.base_sequence, log.last_sequence, log.head_sequence),
+        (c0, c0 + 1, c0 + 1),
+        "the write is the copy's only commit after C0"
+    );
+    assert_eq!(
+        fixture.show("show-after-a", &files)?,
+        s_b,
+        "still S_B(3,H_B;H_A)"
+    );
+    assert_eq!(
+        the_claimed_attempt(&files, &lineage, epoch)?,
+        r_a,
+        "R_A unchanged"
+    );
+    nothing_deleted(fixture, &listed, label)
 }
 
 s7_test! {
@@ -1059,7 +1233,7 @@ s7_test! {
             // After A: T(H_A) until B claims; B, from H_A, lacks A's unarchived write.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            let (_b, b_port) = successor(fixture, &files, &lineage, &t_h_a)?;
+            let (_b, b_port, _) = successor(fixture, &files, &lineage, &t_h_a)?;
             probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B06 checkpoint, after B")?;
@@ -1142,6 +1316,87 @@ s7_test! {
             nothing_deleted(fixture, &listed, "B06 snapshot, after B")?;
             Ok(())
         });
+    }
+}
+
+s7_test! {
+    /// B07: new request admission obeys the fence. After the worker's baseline H_A, A's monitor
+    /// and shutdown are parked, and a PUT parks at `before-new-write-admission@1` on its own
+    /// request, authorized but not yet admitted by the writer. The control transfers the
+    /// authority to T(H_A), and the unparked monitor fences A (2, 3). Released, the writer's
+    /// admission refuses the PUT with 503 `writer_authority_unavailable`: no frame is appended,
+    /// and the read of its ID is refused too. Once A exits 1, a scratch copy of its database lacks
+    /// the write and is still at C0, R_A is unchanged with no new claim, and B, from H_A, reaches
+    /// S_B(3,H_B;H_A) without the write.
+    fn b07_new_write_admission_obeys_the_fence() {
+        run_case("b07", |fixture| {
+            let Baselined { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = worker_baseline(fixture, "b07")?;
+            let c0 = h_a.sequence;
+            // Step 1: A's file before the write; park the monitor and the shutdown.
+            let size = database_size(&port)?;
+            let listed = listing(fixture)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            // Step 2: the PUT parks, authorized, before the writer's admission.
+            let request = port.next_request_id()?;
+            let parked = control.arm(BarrierPoint::BeforeNewWriteAdmission, BarrierScope::Request(request), NonZeroU32::MIN)?;
+            let pending = port.begin_call(&put(NEW), soon(60))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 3: T(H_A); the unparked monitor fences A.
+            let transfer = control.prepare_transfer(&s_a)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&s_a, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&s_a, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            control.unpark(ParkTask::Monitor)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            // Step 4: released, the writer's admission refuses the PUT.
+            control.release(&parked, soon(30))?;
+            let answered = pending.finish(soon(30))?;
+            assert_eq!(answer(&answered), expect(503, Some("writer_authority_unavailable"), epoch), "{answered:?}");
+            // Step 5: no frame was appended, and the write is not readable.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(database_size(&port)?, size, "no frame was appended");
+            probe(&port, RequestSpec::get(&vector(NEW)), 503, Some("writer_authority_unavailable"), epoch)?;
+            // Step 6: A exits 1; its copy lacks the write; B, from H_A, lacks it too.
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            assert_eq!(named_count(&events, "writer_fenced"), 1);
+            let copy = scratch_copy(&files, &r_a.nonce, "b07");
+            assert!(copy.get(NEW).expect("read the copy").is_none(), "A's copy lacks the write");
+            let log = copy.export_log(c0, usize::MAX).expect("the copy's log after C0");
+            assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0, c0), "the copy is still at C0");
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A unchanged, and no new claim at E=2");
+            let (_b, b_port, _) = successor(fixture, &files, &lineage, &t_h_a)?;
+            probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            nothing_deleted(fixture, &listed, "B07")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B08: the commit-check residual answers an unknown outcome. The PUT parks at
+    /// `after-commit-check-before-local-mutation@1`, without group commit, so the direct leg runs
+    /// (see `commit_residual`).
+    fn b08_commit_check_residual_answers_outcome_unknown() {
+        run_case("b08", |fixture| commit_residual(fixture, "b08", BarrierPoint::AfterCommitCheckBeforeLocalMutation));
+    }
+}
+
+s7_test! {
+    /// B09: the flush residual answers an unknown outcome. With `--durability full`, the PUT
+    /// parks at `before-local-flush@1`, which `Meter::admit` reaches after the frame's
+    /// reservation and before its append and sync (see `commit_residual`).
+    fn b09_flush_residual_answers_outcome_unknown() {
+        run_case("b09", |fixture| commit_residual(fixture, "b09", BarrierPoint::BeforeLocalFlush));
     }
 }
 
