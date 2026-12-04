@@ -74,7 +74,7 @@ pub(in crate::server) struct VolumeMeasurement {
 
 - **Flags.** Exactly one flag, `--writer-image-root <dir>`: required, given once, parsed with `gateway_mode::flags`.
   - Anything else is `invalid_arguments: …; usage: vlite-server writer-image-probe --writer-image-root <dir>`. The error never echoes a value.
-  - No environment variable is read: neither `VLITE_WRITER_PROFILE` nor any other `VLITE_*`.
+  - No VLite configuration variable is read: neither `VLITE_WRITER_PROFILE` nor any other `VLITE_*`. The probe connects to no store, so it reads no managed-identity endpoint either.
 - **The measured directory:**
   - An existing root must be a directory and not a symlink (`symlink_metadata`). It is measured itself: `"measured": "root"`.
   - For an absent root, its parent must exist, as a directory that is not a symlink, and is measured: `"measured": "parent"`. The root is never created.

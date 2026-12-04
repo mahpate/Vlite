@@ -593,7 +593,7 @@ Agent decisions, for confirmation:
 2. `NOT_FROM_PANEL_ROUTES` is unchanged. Its scan reads only `tenant_provisioning.rs`, `tenant_provisioning/admin.rs` and `control_state.rs`, and the facade raises the three seed-publish codes in `seed/bootstrap.rs`. Listing them fails the test's own check. With the facade's snippet applied in a detached worktree at `f8e74e68`, `node --test tests/admin_tools.test.cjs` failed `codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES`, naming exactly the three codes. Their runbook rows, with `authority_identity_mismatch`'s, are in `docs/HA-ACA.md`.
 3. The receipt is printed whole, including the claim's full `writer_id` (it is in the facade's receipt schema). `authority show` prints only `writer_present`. The same receipt is in the staging directory.
 4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses. (Amended for the installation ID by the S7a finding 1 ruling, below: it is now checked first, against the archive runtime's format. The scope ID is unchanged.)
-5. No configuration comes from the environment, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
+5. No VLite configuration variable is read, `VLITE_ENCRYPTION_KEY` and `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` included: a shared key comes only from `--shared-key-file`. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
 
 Red:
 - The lib tests (Windows, `ha-fault-barriers`): `1 passed; 4 failed`. Each of the four new tests failed with `invalid_arguments: the verb must be init or show`; `authority_init_writes_the_requested_profile_and_show_names_it` passed on the new connection.
@@ -826,7 +826,7 @@ The verb:
 vlite-server authority prepare-transfer --target-file <json> [--shared-key-file <path>] --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>
 ```
 
-- Explicit files only; no configuration comes from the environment. Like every authority command, it connects through `azure::connect`, which reads the managed-identity endpoint variables (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`); see seed-publish's decision 5.
+- Explicit files only; no VLite configuration variable is read, `VLITE_ENCRYPTION_KEY` and `VLITE_CLOUD_BACKUP_SHARED_KEY_FILE` included. Like every authority command, it connects through `azure::connect`, which reads the managed-identity endpoint variables (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`); see seed-publish's decision 5.
 - Every argument is checked before the target is read:
   - each of the four flags is required;
   - the epoch is a positive decimal integer: digits only, within `u64`, above 0;
