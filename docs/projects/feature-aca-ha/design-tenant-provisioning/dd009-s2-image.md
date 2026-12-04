@@ -1305,11 +1305,13 @@ V (S6's production round adapters) codes against this interface. C2c itself land
 
 - `fn read(epoch: &Path) -> Evidence<Vec<Registered>>`:
   - `epoch` is `<root>/<fp>/e-<E:020>`, where `fp` is `image::fingerprint(installation_id, scope_id, lineage)`.
-  - It returns the epoch's registered attempts in nonce order, each with its claim request when it reached its claim CAS. It writes nothing.
-  - `Err(Unknown::Missing("attempt history"))`: there is no `history/`.
-  - `Err(Unknown::Unreadable("attempt history"))`: the directory, or an entry in it, cannot be read whole (a partial scan).
+  - It returns the epoch's registered attempts in nonce order, each with its claim request when it published one before its claim CAS. The request is write-ahead: the CAS may then have been sent, and a request without a receipt is unresolved (pool review `5f67da02` F2). It writes nothing.
+  - The listing is one point in time, not a closed roster: a start that runs concurrently may register after it (`5f67da02`'s consumer note).
+  - `Err(Unknown::Missing("attempt history"))`: there is no `history/` (or no epoch directory, `<fp>` or root) inside a directory that resolves.
+  - `Err(Unknown::Unreadable("attempt history"))`: the directory, or an entry in it, cannot be read whole (a partial scan), or the directory above an absent one cannot be resolved (on Linux, an absent `/proc`).
   - `Err(Unknown::Invalid(..))`, for any of:
     - an epoch directory not named `e-<20 digits>`;
+    - a link or reparse point at the root, `<fp>`, the epoch directory or `history/`, refused before anything is listed (`"attempt history path is linked"`; pool review `5f67da02` F1);
     - an entry other than a regular file named `<nonce>.json` or `<nonce>.claim.json` (lowercase, nonzero 32-hex), or one reached through a link;
     - a record that is malformed, over `MAX_RECORD_BYTES` (64 KiB), or not this module's exact encoding;
     - a record of another nonce, epoch or lineage than its name and directory;
@@ -1347,7 +1349,7 @@ Coordinator approval (2026-12-03) with amendments 1 to 7. The reader interface f
 
    On Linux, an unreadable or malformed identity refuses 503 `writer_authority_unavailable`, before anything of the attempt exists.
 2. **After the restore's reservation and before the intent,** `History::register` publishes `history/<nonce>.json`, the registration.
-3. **Immediately before the one claim CAS,** `History::request_claim` publishes `history/<nonce>.claim.json`, the claim request. A request without a receipt is therefore a claim whose outcome is unresolved, never one that was not sent.
+3. **Immediately before the one claim CAS,** `History::request_claim` publishes `history/<nonce>.claim.json`, the claim request. The request is write-ahead: with it, the CAS may have been sent, and a request without a receipt is unresolved. It proves neither that the CAS was sent nor that it was not, so a consumer such as lane S corroborates with the authority and the attempt's receipt and never infers either (pool review `5f67da02` F2).
 
 **Publication** (amendment 3). Each record goes through these steps:
 1. It is encoded: checked, at most 64 KiB, and in this module's exact bytes.
@@ -1445,3 +1447,60 @@ The lane ran on WSL Ubuntu 24.04 with stable 1.99.1, as root (euid 0, umask 0022
 - S8-03's guard, `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 584 checks pass on pwsh 7.6.10 and on Windows PowerShell 5.1.
 
 The mutants above ran on `3756cd66`, whose `src/` is identical to `03c34349`'s and `c3efa273`'s.
+
+## C2c review `5f67da02`: F1 to F3 (fix forward)
+
+Pool review `5f67da02` of `2bd4c4ea`. Coordinator ruling (2026-12-03): fix forward, test-first, in one commit on the S2 line. The commit is on HA `86ce6582` (batch 38), which contains `2bd4c4ea`.
+
+**F1 (Medium, reproduced): the reader followed directory links.** `read()` listed `epoch.join("history")` by path, so a link at `history/`, or at a directory above it, was followed. The review put a junction at `history/` that targets an empty directory, and `read` returned `Ok([])` while the registration was still retained. On Linux `read_dir` follows a symlink the same way. `read_record`'s `O_NOFOLLOW` guards only a record's own name.
+- Before anything is listed, the reader now walks from the root above `<fp>` through `<fp>`, the epoch directory and `history/`. A link or reparse point at any of them is `Invalid("attempt history path is linked")`. The root's own ancestors are trusted, as the root's validation trusts them (decision 11).
+- On Linux the walk is handle-relative. Each directory is opened `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` through `/proc/self/fd/<the directory above>/<name>`, which is the seed custody's pattern, so no name is resolved again after its check. `history/` is then listed, and its records opened, through its own handle (`/proc/self/fd/<history>`). There is no new `unsafe`.
+- Off Linux, where only test builds validate a root (decision 11), each directory's own metadata is checked with `symlink_metadata` and `reader::linked` before the history is listed by path. `reader::linked` is now `pub(super)`: it is the `0x400` reparse attribute on Windows, and a symlink everywhere. The race between that check and the listing is accepted there.
+- An absent directory is `Missing` only inside a directory that resolves. Otherwise it is `Unreadable`, so on Linux an absent `/proc` never reads as an absent history.
+
+**F2 (Low, wording): the claim request is write-ahead.** With a request, the CAS may have been sent. A request without a receipt is unresolved: it proves neither that the CAS was sent nor that it was not, so a consumer such as lane S corroborates with the authority and the attempt's receipt and never infers. This is reworded in history.rs (the module doc, `Registered`, `request_claim` and `read`), in disposable.rs's comment at the call, and in this document's frozen reader and C2c step 3.
+
+**F3 (Low, runbook).** HA-ACA.md's `writer_authority_unavailable` row now separates the two failures:
+- a registration failure comes before the intent;
+- an allocation failure comes before any restore work, but may leave the intent or a quarantined attempt directory, because `Attempt::allocate` writes the intent before the directory (section 9, steps 3 and 4).
+
+Either releases the restore reservation once.
+
+**Consumer note for lane V** (the review's "Consumer fit"). `read(epoch)` is one point-in-time listing of one accessible epoch. It is not a closed roster: a concurrent start may register after it, and an inaccessible volume's history cannot be read at all. The frozen reader now says so. Closure is producer 1's job, in the design note to the coordinator.
+
+**Tests** (`image/history/tests.rs`, now 12):
+- New: `a_linked_history_epoch_or_fingerprint_directory_is_never_read`. It uses symlinks on Unix and junctions on Windows, which need no privilege. Its cases:
+  - `history/` linked to an empty directory (the review's repro);
+  - `history/` linked to the retained records;
+  - the epoch directory, `<fp>` and the root, each moved aside and linked back under its own name.
+
+  After each link is removed, the same history reads whole again.
+- `an_absent_or_unreadable_history_is_never_an_empty_roster` gains the `Missing`/`Unreadable` rule: a root absent inside a directory that exists is `Missing`, and a root inside an absent directory is `Unreadable`.
+
+Red: the unfixed reader, with the new test, on Windows (junction) and on Linux (symlink):
+
+```text
+assertion `left == right` failed: a linked empty history
+  left: Ok([])
+ right: Err(Invalid("attempt history path is linked"))
+```
+
+Green: the history module's tests pass (10 on Windows, 12 on Linux).
+
+### Mutants (review `5f67da02` F1)
+
+Single-edit mutants of `history.rs`, each in a fresh copy outside the checkout, selector `--features server --lib -- server::writer_authority::image::history`. The Linux ones ran on WSL Ubuntu 24.04 with stable 1.99.1. The Windows ones exercise the non-Linux walk. All 6 are killed, and every log shows the copy being compiled.
+
+| ID | Platform | Mutation | Killed by |
+|---|---|---|---|
+| MF1-1 | Linux | the walk follows links: `O_NOFOLLOW` is dropped from the component open | `a_linked_history_epoch_or_fingerprint_directory_is_never_read`: "a linked empty history", `left: Ok([])`, the review's repro |
+| MF1-2 | Linux | the root is opened through a link (`File::open`) | `a_linked_history_epoch_or_fingerprint_directory_is_never_read` (the linked root) and `an_absent_or_unreadable_history_is_never_an_empty_roster` |
+| MF1-4 | Windows | the component check is dropped: the coordinator's "drop the component check", off Linux | `a_linked_history_epoch_or_fingerprint_directory_is_never_read` ("a linked empty history") and `an_absent_or_unreadable_history_is_never_an_empty_roster` |
+| MF1-5 | Windows | off Linux, `reader::linked` is not consulted | `a_linked_history_epoch_or_fingerprint_directory_is_never_read`, by classification only: the junction is then refused as `Unreadable`, because `is_dir` is false for it |
+| MF1-6 | Linux | an absent directory is `Missing` even where the directory above cannot be resolved | `an_absent_or_unreadable_history_is_never_an_empty_roster`: `Missing` for a root inside an absent directory |
+| MF1-6w | Windows | the same, off Linux | the same |
+
+**Agent decisions, for confirmation:**
+- 22. The walk starts at the root, so a linked root is refused too. This matches the root's own `O_NOFOLLOW` validation (decision 11).
+- 23. An absent directory is `Missing` only inside a directory that resolves. Otherwise it is `Unreadable`, so a NotFound from an unresolvable `/proc` is never evidence of an absent history.
+- 24. Off Linux, the walk checks and then lists by path, accepting the residual race there. Only test builds validate a root off Linux (decision 11).

@@ -241,7 +241,7 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, String> {
     }
 }
 
-fn linked(metadata: &Metadata) -> bool {
+pub(super) fn linked(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

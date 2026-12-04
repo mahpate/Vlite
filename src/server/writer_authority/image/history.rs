@@ -16,8 +16,10 @@
 //! to create, S6's context with the measurement, the volume's lifetime and
 //! the reservation, the replica (a diagnostic only), the process and the
 //! running binary. The claim request is written immediately before the
-//! attempt's one claim CAS: a request without a receipt is a claim whose
-//! outcome is unresolved, never one that was not sent.
+//! attempt's one claim CAS. It is write-ahead (pool review 5f67da02 F2): with
+//! a request, the CAS may have been sent, and a request without a receipt is
+//! unresolved. It proves neither that the CAS was sent nor that it was not,
+//! so a consumer corroborates with the authority and the attempt's receipt.
 //!
 //! Each record is created new and owner-only in `history-staging/`, synced,
 //! published into `history/` by a rename that never replaces, and read back
@@ -215,7 +217,7 @@ impl ClaimRequest {
 }
 
 /// One registered attempt of an epoch, with its claim request when it
-/// reached its claim CAS.
+/// published one before its claim CAS (the CAS may then have been sent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) struct Registered {
     pub registration: Registration,
@@ -361,6 +363,110 @@ fn unreadable() -> Unknown {
     Unknown::Unreadable("attempt history")
 }
 
+/// A link or reparse point on the way to the history (pool review 5f67da02
+/// F1).
+fn linked_path() -> Unknown {
+    Unknown::Invalid("attempt history path is linked")
+}
+
+/// An epoch's `history/`, reached without following a link or reparse point
+/// at the root above `<fp>`, `<fp>`, the epoch directory or `history/`
+/// itself (pool review 5f67da02 F1). The root's own ancestors are trusted,
+/// as the root's validation trusts them.
+///
+/// On Linux each directory is opened `O_NOFOLLOW | O_DIRECTORY` relative to
+/// the handle of the one above it, through `/proc/self/fd` as the seed
+/// custody does, so no name is resolved again after its check: the history
+/// is listed, and its records opened, through its own handle. Elsewhere,
+/// where only test builds validate a root, each directory's own metadata is
+/// checked before the history is listed by path.
+struct HistoryDir {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    _handle: std::fs::File,
+}
+
+impl HistoryDir {
+    fn open(epoch: &Path) -> Evidence<Self> {
+        let location = || Unknown::Invalid("attempt history location");
+        let fp = epoch.parent().ok_or_else(location)?;
+        let root = fp
+            .parent()
+            .filter(|root| !root.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let names = [
+            fp.file_name().ok_or_else(location)?,
+            epoch.file_name().ok_or_else(location)?,
+            std::ffi::OsStr::new(HISTORY),
+        ];
+        Self::walk(root, names)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn walk(root: &Path, names: [&std::ffi::OsStr; 3]) -> Evidence<Self> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let open = |path: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(|error| component_refusal(path, &error))
+        };
+        let at =
+            |handle: &std::fs::File| PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+        let mut handle = open(root)?;
+        for name in names {
+            handle = open(&at(&handle).join(name))?;
+        }
+        Ok(Self {
+            path: at(&handle),
+            _handle: handle,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn walk(root: &Path, names: [&std::ffi::OsStr; 3]) -> Evidence<Self> {
+        let check = |path: &Path| {
+            let metadata =
+                std::fs::symlink_metadata(path).map_err(|error| component_refusal(path, &error))?;
+            if super::reader::linked(&metadata) {
+                return Err(linked_path());
+            }
+            if !metadata.is_dir() {
+                return Err(unreadable());
+            }
+            Ok(())
+        };
+        let mut path = root.to_path_buf();
+        check(&path)?;
+        for name in names {
+            path.push(name);
+            check(&path)?;
+        }
+        Ok(Self { path })
+    }
+}
+
+/// Classifies a directory on the way to the history that could not be
+/// opened: a link is `Invalid`; an absent one inside a directory that is
+/// there is `Missing`; anything else, including a `/proc` that cannot be
+/// resolved, is `Unreadable`.
+fn component_refusal(path: &Path, error: &std::io::Error) -> Unknown {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if super::reader::linked(&metadata) => linked_path(),
+        Err(_)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && path
+                    .parent()
+                    .and_then(|above| std::fs::metadata(above).ok())
+                    .is_some_and(|above| above.is_dir()) =>
+        {
+            Unknown::Missing("attempt history")
+        }
+        _ => unreadable(),
+    }
+}
+
 /// Reads one record: a regular file, never followed through a link, of at
 /// most [`MAX_RECORD_BYTES`].
 fn read_record(path: &Path) -> Evidence<Vec<u8>> {
@@ -459,6 +565,8 @@ impl History {
 
     /// Publishes this attempt's claim request, immediately before its one
     /// claim CAS. A refusal sends no CAS; the caller quarantines the attempt.
+    /// A published request is write-ahead: the CAS may or may not follow
+    /// (pool review 5f67da02 F2).
     pub(in crate::server) fn request_claim(&self, now_ms: u64) -> Result<(), String> {
         let attempt = &self.registration.attempt;
         let request = ClaimRequest {
@@ -579,18 +687,23 @@ fn entry(name: &str) -> Option<(&str, bool)> {
 
 /// The registered attempts of the epoch directory `epoch`
 /// (`<root>/<fp>/e-<E:020>`), in nonce order, each with its claim request
-/// when it reached its claim CAS. Closed and fail-closed (coordinator
-/// amendment 4):
+/// when it published one before its claim CAS. Closed and fail-closed
+/// (coordinator amendment 4):
 /// - an entry of another name or kind, or a record that is malformed,
 ///   oversized, not this module's exact encoding, or of another attempt,
 ///   epoch or lineage than its name and directory, is `Invalid`;
 /// - so is a claim request without its registration, or that differs from
 ///   it;
+/// - so is a link or reparse point at `<fp>`, the epoch directory or
+///   `history/` (pool review 5f67da02 F1), refused before anything is
+///   enumerated. The root above them is the caller's validated root;
 /// - a history that is absent or cannot be read whole is `Missing` or
 ///   `Unreadable`, never an empty roster.
 ///
 /// Nothing is written. `history-staging/` is never read: what it holds was
-/// never published, so no intent of it exists.
+/// never published, so no intent of it exists. The result is one listing,
+/// not a closed roster: a start that runs concurrently may register after
+/// it.
 pub(in crate::server) fn read(epoch: &Path) -> Evidence<Vec<Registered>> {
     let location = || Unknown::Invalid("attempt history location");
     let number = epoch
@@ -604,13 +717,8 @@ pub(in crate::server) fn read(epoch: &Path) -> Evidence<Vec<Registered>> {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .ok_or_else(location)?;
-    let entries = std::fs::read_dir(epoch.join(HISTORY)).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Unknown::Missing("attempt history")
-        } else {
-            unreadable()
-        }
-    })?;
+    let history = HistoryDir::open(epoch)?;
+    let entries = std::fs::read_dir(&history.path).map_err(|_| unreadable())?;
     let unknown = || Unknown::Invalid("unknown attempt history entry");
     let mut registrations = BTreeMap::new();
     let mut claims = BTreeMap::new();
