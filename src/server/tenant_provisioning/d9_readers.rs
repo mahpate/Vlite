@@ -1,4 +1,4 @@
-//! DD-009 decision 37 (`dd009-d9-v1.md`): the D9 v1 readers behind G's
+//! DD-009 decision 41 (`dd009-d9-v1.md`): the D9 v1 readers behind G's
 //! `LiveBindings`, for the `s8-campaign` domain only. Each reader is a
 //! plain function over explicit inputs that refuses with G's
 //! `qualification_missing`; lane I's `TrustedInvocation` delegates to them.

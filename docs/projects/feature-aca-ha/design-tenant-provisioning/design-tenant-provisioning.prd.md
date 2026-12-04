@@ -3750,7 +3750,7 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
 The residuals are unchanged, and production C4 stays NOT PASSED.
 
-# Decision 37: D9 v1, G's readers, the acceptance verb and the producers (2026-12-04)
+# Decision 41: D9 v1, G's readers, the acceptance verb and the producers (2026-12-04)
 
 **Context.**
 - At HA `21e9a23b` (batch 52) plus batch 53, 8 of G's 13 `LiveBindings` readers refuse `qualification_missing`.

@@ -2931,7 +2931,7 @@ mod arm;
 mod binding;
 // DD-009 E7 item 0 amendment 2: the S8 campaign binding's product half.
 mod campaign_binding;
-// DD-009 decision 37: the D9 v1 readers behind G's `LiveBindings`.
+// DD-009 decision 41: the D9 v1 readers behind G's `LiveBindings`.
 mod d9_readers;
 mod digest;
 pub(super) mod guard;
