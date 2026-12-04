@@ -2603,6 +2603,11 @@ try {
         (@("GET $e3GrantPath readback", "DELETE $e3GrantPath delete",
             "GET /subscriptions/$subscription/<validated-operation-path-and-query> until-operation-terminal",
             "GET $e3GrantPath until-absent", "GET $e3GrantPath absence") -join "`n")) 'A planned delete is not readback, DELETE, operation polls, reads until gone, absence'
+    # The safety rules as the command lists print them: every create's PUT is If-None-Match, and
+    # every delete is If-Match on the last ownership readback's ETag (F1 and F2).
+    $e3Writes = @(@($e3ImageCommands) + @($e3TwoCommands) | Where-Object { $_.method -cin @('PUT', 'DELETE') })
+    Assert ($e3Writes.Count -gt 0 -and @($e3Writes | Where-Object { (ConvertTo-VLiteS8Canonical $_.headers) -cne
+        $(if ($_.method -ceq 'PUT') { '{"If-None-Match":"*"}' } else { '{"If-Match":"<last-ownership-readback-etag-if-returned>"}' }) }).Count -eq 0) 'A planned PUT is not If-None-Match, or a planned DELETE is not If-Match on the last ownership readback''s ETag'
     # Each planned body is the ledger's: hash and operation, a grant's principal from its identity's
     # readback, an app's secret names (the values exist only in its PUT).
     foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
@@ -2646,7 +2651,8 @@ try {
         @($e3Two.plan, 'a GET of another subscription', (New-VLiteS8ArmCommand 'run' 'x' 'GET' '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups?api-version=2021-04-01' 'list'), 'reads beyond'),
         @($e3Two.plan, 'a GET of an original network', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[5].id)?api-version=2024-03-01" 'projection'), 'reads beyond'),
         @($e3Two.plan, 'a GET with a body', (New-VLiteS8ArmCommand 'run' 'x' 'GET' $e3IdPath 'absence' $e3Body), 'reads beyond'),
-        @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), 'unknown method'),
+        @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
+        @($e3Two.plan, 'a PATCH', (New-VLiteS8ArmCommand 'run' 'x' 'PATCH' $e3IdPath 'update' $e3Body), 'unknown method'),
         @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '.') 'acr-build'), 'runs az beyond'),
         @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
         @($phase1Plan, 'az in another group', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'rg-unrelated', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
@@ -2730,6 +2736,614 @@ try {
     }
     Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
+
+    # Item 5 (F2g): driver step jobs vha-s8-<run>-drv-<step>, one per driver command line, under the
+    # coordinator's seven conditions, over the fake ARM. The production catalog stays empty until the
+    # driver slice binds its command lines, so the suite installs a fixture catalog: a step with a
+    # run-time value, one without, and one whose job name is exactly 32 characters.
+    Assert (@($script:VLiteS8DriverSteps).Count -eq 0) 'The production driver step catalog is not empty before the driver slice'
+    $f2gProduction = $script:VLiteS8DriverSteps
+    $f2gOperation = (Get-VLiteS8Sha256 $utf8.GetBytes('f2g-operation')).Substring(0, 32)
+    $f2gCatalog = @(
+        @{ step = 'status'; args = @('tenant-deployment', 'status', '--operation', '<operation>'); values = @{ operation = 'operation' } },
+        @{ step = 'show'; args = @('authority', 'show', '--target-file', '/run/vlite/archive-target.json'); values = @{} },
+        @{ step = 'publish8'; args = @('control-state', 'publish'); values = @{} })
+    $f2gJob = @{}
+    foreach ($step in 'status', 'show', 'publish8') { $f2gJob[$step] = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" }
+    $script:VLiteS8DriverSteps = $f2gCatalog
+    $f2gPlan = New-VLiteS8Plan $manifest $scratch
+    $f2gOwned = @(foreach ($entry in @($f2gPlan.resources) + @($f2gPlan.grants)) { $entry.id })
+    $f2gCleanup = Copy-Doc $cleanup
+    $f2gCleanup.planSha256 = $f2gPlan.planSha256
+    function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10) {
+        # A run through slice D3 (D2 creates, keygen, the apps and the driver job) on its own fake ARM.
+        $arm = New-VLiteS8FakeArm
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } `
+            -PollSeconds $PollSeconds -DeadlineSeconds $Deadline
+        $baseline = Read-VLiteS8Baseline $f2gPlan $transport
+        $import = $f2gPlan.imports[$registryId]
+        $tags = @{ vliteMeasurementOperation = $import.operationId; vliteMeasurementPlan = $import.planSha256; vliteMeasurementBody = $import.bodySha256 }
+        foreach ($key in @($import.tagsExpected.Keys)) { $tags[$key] = $import.tagsExpected[$key] }
+        Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $tags; properties = @{ loginServer = $login } }
+        $path = Join-Path $scratch "$Name.jsonl"
+        $run = @{ Arm = $arm; Path = $path; Transport = $transport; Baseline = $baseline; Persist = (New-VLiteS8LedgerWriter $path)
+            Ledger = [Collections.Generic.List[object]]::new() }
+        Invoke-VLiteS8Provision $f2gPlan $run.Ledger $run.Transport $run.Persist
+        $run.Material = Invoke-D3Keygen $f2gPlan
+        $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $script:VLiteS8AppOrder $run.Material $run.Transport $run.Persist
+        $run.Start = $arm.Requests.Count
+        return $run
+    }
+    function Get-F2gHistory($Run, [string]$Id) {
+        @(foreach ($line in [IO.File]::ReadAllLines($Run.Path)) {
+            $entry = ConvertFrom-VLiteS8Json $line
+            if ($entry.resourceId -ceq $Id) { "$($entry.result)|$($entry.cleanupState)|$($entry.executionStatus)|$($null -ne $entry.executionName)|$($entry.deleteOperationKind)|$($entry.deleteAccepted)" }
+        })
+    }
+    function Get-F2gWrites($Run) { @($Run.Arm.Requests | Select-Object -Skip $Run.Start | Where-Object { $_.method -cin @('POST', 'DELETE') }) }
+
+    # Condition 1: one plan-owned job per step after the driver job, deleted at the jobs' cleanup
+    # rank before any identity, and checked absent by postflight.
+    $f2gSteps = @($f2gPlan.resources | Where-Object { $null -ne $_.step })
+    Assert ((@($f2gPlan.resources | Select-Object -Last 4 | ForEach-Object { $_.id }) -join "`n") -ceq (@($jobId, $f2gJob.status, $f2gJob.show, $f2gJob.publish8) -join "`n") -and
+        (@($f2gSteps | ForEach-Object { "$($_.step)|$($_.name)|$($_.role)|$($_.type)|$($_.parentId)" }) -join "`n") -ceq
+        (@(foreach ($step in 'status', 'show', 'publish8') { "$step|vha-s8-$runId-drv-$step|drv|Microsoft.App/jobs|$rg" }) -join "`n")) 'The plan does not own one job per driver step, after the driver job'
+    Assert ("vha-s8-$runId-drv-publish8".Length -eq 32 -and @($f2gPlan.driverSteps).Count -eq 3 -and
+        (@($f2gPlan.driverSteps | ForEach-Object { "$($_.step)|$($_.job)|$(@($_.args) -join ' ')|$(ConvertTo-VLiteS8Canonical $_.values)" }) -join "`n") -ceq (@(
+            "status|vha-s8-$runId-drv-status|tenant-deployment status --operation <operation>|{`"operation`":`"operation`"}",
+            "show|vha-s8-$runId-drv-show|authority show --target-file /run/vlite/archive-target.json|{}",
+            "publish8|vha-s8-$runId-drv-publish8|control-state publish|{}") -join "`n")) 'The plan''s admitted driver steps differ from the catalog'
+    Assert (@($f2gSteps | Where-Object { (Get-VLiteS8CleanupRank $_.id) -ne 1 -or (Get-VLiteS8OperationId $_) -cne "create-job-drv-$($_.step)" }).Count -eq 0) 'A step job has another cleanup rank or operation than the driver job''s'
+    foreach ($role in 'w0', 'drv') {
+        $dependents = @(Get-VLiteS8CleanupDependents $f2gPlan $identityId[$role] 'Microsoft.ManagedIdentity/userAssignedIdentities' | ForEach-Object { $_.id })
+        Assert (@($f2gJob.Values | Where-Object { $_ -cnotin $dependents }).Count -eq 0) "Cleanup can delete the $role identity while a step job exists"
+    }
+    Assert ($f2gPlan.planSha256 -ceq $d2Plan.planSha256) 'The step catalog changed the plan hash (it is harness code, bound by harnessSha)'
+    # Condition 6: the run's consumption cores are its apps at their maximum replicas, the driver
+    # job and the largest step concurrency (one step job), at each body's cpu.
+    Assert ((Get-VLiteS8SortedKeys $f2gPlan.capacity) -ceq 'cores,quota,stepJobs' -and $f2gPlan.capacity.cores -eq 3 -and $f2gPlan.capacity.stepJobs -eq 1 -and
+        $f2gPlan.capacity.quota -ceq 'ManagedEnvironmentConsumptionCores' -and $d2Plan.capacity.cores -eq 2.5 -and $d2Plan.capacity.stepJobs -eq 0) 'The plan''s core demand is not 2.5 cores of apps and driver plus 0.5 per concurrent step job'
+    foreach ($case in @(@('gw', { param($b) $b.properties.template.containers[0].resources.Remove('cpu') }),
+        @('drv', { param($b) $b.properties.template.containers[0].resources.cpu = 0 }),
+        @('w1', { param($b) $b.properties.template.containers[0].resources.cpu = '0.5' }))) {
+        $changed = Copy-Doc $manifest
+        Set-Body $changed $case[0] $case[1]
+        Refuses { New-VLiteS8Plan $changed $scratch } "bodies\.$($case[0]) sets no positive resources\.cpu, so the run's consumption cores are unknown"
+    }
+
+    # Condition 1: a step whose job name can't fit the job grammar refuses the plan in every mode,
+    # phase 1's too; nothing is truncated or hashed. A malformed catalog entry refuses the same way.
+    $f2gLong = "driver step 'publish89' makes the job name 'vha-s8-$runId-drv-publish89' \(33 characters\), which doesn't fit the Container Apps job grammar \(2-32 characters, starting with a letter and ending alphanumeric\); a name is never truncated or hashed"
+    $script:VLiteS8DriverSteps = @(@{ step = 'publish89'; args = @('control-state', 'publish'); values = @{} })
+    foreach ($mode in 'ValidateInputs', 'Plan') {
+        $refused = Invoke-VLiteS8Qualification $mode $manifest $scratch $local { throw 'offline modes never call Azure' }
+        Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $f2gLong -and -not $refused.Contains('plan') -and
+            -not $refused.Contains('commands')) "$mode admitted a step whose job name doesn't fit: $($refused.reasons -join '; ')"
+    }
+    Refuses { New-VLiteS8Plan $manifest $scratch } $f2gLong
+    Refuses { New-VLiteS8ImagePlan $imageInputs } $f2gLong
+    Refuses { Get-VLiteS8PlanResources $runId } $f2gLong
+    foreach ($case in @(
+        @(@{ step = 'Status'; args = @('control-state', 'publish'); values = @{} }, "driver step name 'Status' must be lowercase letters and digits in hyphen-separated words"),
+        @(@{ step = 'pub-'; args = @('control-state', 'publish'); values = @{} }, 'must be lowercase letters and digits in hyphen-separated words'),
+        @(@{ step = '-pub'; args = @('control-state', 'publish'); values = @{} }, 'must be lowercase letters'),
+        @(@{ step = 'p--b'; args = @('control-state', 'publish'); values = @{} }, 'must be lowercase letters'),
+        @(@{ step = 'p_b'; args = @('control-state', 'publish'); values = @{} }, 'must be lowercase letters'),
+        @(@{ step = ''; args = @('control-state', 'publish'); values = @{} }, 'must be lowercase letters'),
+        @(@{ step = 'x'; args = @('control-state', 'publish'); values = @{}; extra = 1 }, 'a driver step is exactly its step name, args and values'),
+        @(@{ step = 'x'; args = @('control-state', 'publish') }, 'a driver step is exactly its step name, args and values'),
+        @(@{ step = 5; args = @('control-state', 'publish'); values = @{} }, 'a driver step is exactly its step name, args and values'),
+        @('x', 'a driver step is exactly its step name, args and values'),
+        @(@{ step = 'x'; args = @('gateway-keygen', '--kid', 'k'); values = @{} }, "driver step 'x' must run one of the server's offline verbs \(authority, tenant-deployment, control-state\) with printable arguments"),
+        @(@{ step = 'x'; args = @('failover', 'status'); values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = @('gateway', '--config', '/run/vlite/gateway.json'); values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = @('--serve-mode', 'writer'); values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = @('Authority', 'show'); values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = @(); values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = 'authority'; values = @{} }, "must run one of the server's offline verbs"),
+        @(@{ step = 'x'; args = @('authority', 'show', 'a b'); values = @{} }, 'with printable arguments'),
+        @(@{ step = 'x'; args = @('authority', ''); values = @{} }, 'with printable arguments'),
+        @(@{ step = 'x'; args = @('authority', 5); values = @{} }, 'with printable arguments'),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '--operation=<operation>'); values = @{ operation = 'operation' } }, "driver step 'x' puts a run-time value inside an argument; a value is a whole argument"),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<Operation>'); values = @{} }, 'a value is a whole argument'),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<operation>'); values = @{} }, "driver step 'x' must declare exactly the run-time values its arguments use"),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status'); values = @{ operation = 'operation' } }, 'must declare exactly the run-time values'),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<operation>'); values = 'operation' }, 'must declare exactly the run-time values'),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<operation>'); values = @{ operation = 'Operation' } }, "driver step 'x' value operation names no known grammar"),
+        @(@{ step = 'x'; args = @('tenant-deployment', 'status', '<tenant>'); values = @{ tenant = 'tenant' } }, 'value tenant names no known grammar')
+    )) {
+        $script:VLiteS8DriverSteps = @($case[0])
+        Refuses { New-VLiteS8Plan $manifest $scratch } $case[1]
+    }
+    $script:VLiteS8DriverSteps = @($f2gCatalog[1], $f2gCatalog[1])
+    Refuses { New-VLiteS8Plan $manifest $scratch } "driver step 'show' is listed twice"
+    $script:VLiteS8DriverSteps = $f2gCatalog
+
+    # Condition 5: run-time values are admitted against their grammar at the step, before any
+    # request or ledger write, and a refusal never repeats the value.
+    $f2g = New-F2gRun 'f2g-steps'
+    $f2gLedgerCount = $f2g.Ledger.Count
+    $f2gLineCount = [IO.File]::ReadAllLines($f2g.Path).Count
+    foreach ($case in @(
+        @('status', $null, "driver step 'status' takes its run-time values as a map"),
+        @('status', 'operation', "driver step 'status' takes its run-time values as a map"),
+        @('status', @{}, "driver step 'status' takes exactly the run-time values \[operation\]"),
+        @('status', @{ operation = $f2gOperation; tenant = 'x' }, "takes exactly the run-time values \[operation\]"),
+        @('status', @{ Operation = $f2gOperation }, "takes exactly the run-time values \[operation\]"),
+        @('status', @{ operation = $f2gOperation.ToUpperInvariant() }, "driver step 'status' value operation does not match its grammar \(operation\)"),
+        @('status', @{ operation = $f2gOperation + '0' }, 'value operation does not match its grammar'),
+        @('status', @{ operation = "$f2gOperation`n" }, 'value operation does not match its grammar'),
+        @('status', @{ operation = '--target-file=/etc/vlite' }, 'value operation does not match its grammar'),
+        @('status', @{ operation = 12345 }, 'value operation does not match its grammar'),
+        @('show', @{ operation = $f2gOperation }, "driver step 'show' takes exactly the run-time values \[\]"),
+        @('missing', @{}, "driver step 'missing' is not in the plan's catalog")
+    )) {
+        $before = $f2g.Arm.Requests.Count
+        $message = ''
+        try { $null = Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger $case[0] $case[1] $f2g.Material $f2g.Transport $f2g.Persist } catch { $message = $_.Exception.Message }
+        Assert ($message -match $case[2]) "Expected $($case[2]), got '$message'"
+        Assert ($f2g.Arm.Requests.Count -eq $before -and $f2g.Ledger.Count -eq $f2gLedgerCount -and [IO.File]::ReadAllLines($f2g.Path).Count -eq $f2gLineCount -and
+            -not $f2g.Material.used.Contains($f2gJob.status)) "A refused step ($($case[2])) reached ARM, the ledger or the material"
+        if ($case[1] -is [Collections.IDictionary] -and $case[1].Count -eq 1 -and @($case[1].Values)[0] -is [string] -and @($case[1].Values)[0].Length -gt 8) {
+            Assert (-not $message.Contains(@($case[1].Values)[0].Trim())) "A refused run-time value was repeated: $message"
+        }
+    }
+    $f2gOther = Invoke-D3Keygen $f2gPlan
+    $f2gForeign = [ordered]@{}
+    foreach ($key in @($f2gOther.Keys)) { $f2gForeign[$key] = $f2gOther[$key] }
+    $f2gForeign.runId = 'aaaaaaaaaaaa'
+    foreach ($case in @(@($null, "a driver step needs this run's in-memory keygen material"),
+        @($f2gForeign, "a driver step needs this run's in-memory keygen material"),
+        @($f2gOther, "was created with another process's keygen material; driver steps never resume in another process"))) {
+        Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'show' @{} $case[0] $f2g.Transport $f2g.Persist } $case[1]
+    }
+    Assert ($f2g.Arm.Requests.Count -eq $f2g.Start -and $f2g.Ledger.Count -eq $f2gLedgerCount -and $f2gOther.used.Count -eq 0) 'A step with another run''s or process''s material reached ARM or the ledger'
+
+    # Conditions 2, 4 and 5 end to end: the job is created from its admitted body, started once with
+    # no body, checked after the start and at the end, deleted by exact ID, and only then is the
+    # output read. The requests are exactly the step's command list.
+    $f2gReads = [Collections.Generic.List[object]]::new()
+    $f2gArm = $f2g.Arm
+    $f2gReader = { param($Result) $f2gReads.Add(@{ requests = $f2gArm.Requests.Count; present = $f2gArm.Items.ContainsKey($Result.job) }); 'the output' }.GetNewClosure()
+    # Safety F6 on the step path: the job's ledger record as the file holds it when its delete's
+    # first operation poll goes out.
+    $f2gJournaled = [Collections.Generic.List[string]]::new()
+    $f2gLedgerFile = $f2g.Path
+    $f2gStatusJob = $f2gJob.status
+    $f2g.Arm.Hooks.Add(@{ method = 'GET'; path = '*/providers/Microsoft.Test/operations/*'; times = 1; action = { param($Arm)
+        $last = @(foreach ($line in [IO.File]::ReadAllLines($f2gLedgerFile)) { $entry = ConvertFrom-VLiteS8Json $line; if ($entry.resourceId -ceq $f2gStatusJob) { $entry } })[-1]
+        $f2gJournaled.Add("$($last.cleanupState)|$($last.deleteOperationKind)|$($last.deleteAccepted)|$($last.deleteOperationUrl)") }.GetNewClosure() })
+    $f2gResult = Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'status' @{ operation = $f2gOperation } $f2g.Material $f2g.Transport $f2g.Persist -ReadOutput $f2gReader
+    Assert ((Get-VLiteS8SortedKeys $f2gResult) -ceq 'execution,job,operationId,output,status,step,values' -and $f2gResult.step -ceq 'status' -and
+        $f2gResult.job -ceq $f2gJob.status -and $f2gResult.operationId -ceq 'create-job-drv-status' -and $f2gResult.status -ceq 'Succeeded' -and
+        $f2gResult.execution -cmatch "\Avha-s8-$runId-drv-status-[0-9a-f]{7}\z" -and $f2gResult.output -ceq 'the output' -and
+        (ConvertTo-VLiteS8Canonical $f2gResult.values) -ceq (ConvertTo-VLiteS8Canonical @{ operation = $f2gOperation })) "The step's result differs: $(ConvertTo-VLiteS8Canonical $f2gResult)"
+    $f2gRequests = @($f2g.Arm.Requests | Select-Object -Skip $f2g.Start)
+    $f2gCommands = Get-VLiteS8DriverStepCommands $f2gPlan 'status'
+    $f2gShape = @('GET absence', 'PUT create', 'GET until-operation-terminal', 'GET until-present', 'GET readback', 'POST start', 'GET until-listed', 'GET execution',
+        'GET job-after-start', 'GET until-ended', 'GET job-after-execution', 'GET executions', 'GET readback', 'DELETE delete', 'GET until-operation-terminal',
+        'GET until-absent', 'GET absence')
+    Assert ((@($f2gCommands | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.purpose)" }) -join ',') -ceq
+        (@($f2gShape | ForEach-Object { "step create-job-drv-status $_" }) -join ',')) 'A step''s command list is not its create with its operation polls, one start, the checks, the wait and the delete with its operation polls'
+    $f2gPlanned = @($f2gCommands | ForEach-Object { @{ method = $_.method; path = $_.path.Replace('<execution>', $f2gResult.execution); purpose = $_.purpose } })
+    Assert (((ConvertTo-E3Lines $f2gRequests) -join "`n") -ceq ((ConvertTo-E3Lines $f2gPlanned) -join "`n")) "The step's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $f2gRequests) -join "`n")"
+    Assert-VLiteS8CommandScope $f2gPlan $f2gCommands
+    $f2gPut = @($f2gRequests | Where-Object { $_.method -ceq 'PUT' })
+    Assert ($f2gPut.Count -eq 1 -and $f2gPut[0].path -ceq "$($f2gJob.status)?api-version=2024-03-01") 'The step did not create its job with one PUT'
+    $f2gBody = ConvertFrom-VLiteS8Json $f2gPut[0].body
+    $f2gOp = Get-D2Op $f2g $f2gJob.status
+    Assert ($f2gBody.name -ceq "vha-s8-$runId-drv-status" -and (@($f2gBody.properties.template.containers[0].args) -join ' ') -ceq "tenant-deployment status --operation $f2gOperation" -and
+        $f2gBody.properties.configuration.replicaRetryLimit -eq 0 -and $f2gBody.tags.vliteMeasurementOperation -ceq 'create-job-drv-status' -and
+        $f2gBody.tags.vliteMeasurementPlan -ceq $f2gPlan.planSha256 -and $f2gBody.tags.vliteMeasurementBody -ceq $f2gOp.desiredBodySha256 -and
+        $f2gBody.tags.vliteMeasurement -ceq $runId -and $f2gBody.tags.vliteMeasurementOwner -ceq 'ha-harness') 'The step job''s PUT is not its name and command line with retry limit 0, the run tags and its markers'
+    $f2gUnmarked = Copy-Doc $f2gBody
+    foreach ($key in $markerKeys) { $f2gUnmarked.tags.Remove($key) }
+    $f2gSent = [ordered]@{}
+    foreach ($secret in $f2gUnmarked.properties.configuration.secrets) { $f2gSent[$secret.name] = $secret.value; $secret.Remove('value') }
+    Assert ((Get-VLiteS8Sha256 $utf8.GetBytes((ConvertTo-VLiteS8Canonical $f2gUnmarked))) -ceq $f2gOp.desiredBodySha256) 'The step job''s ledger hash is not its redacted PUT body'
+    $f2gClient = (Get-D2Op $f2g $identityId.drv).clientId
+    $f2gSecrets = Get-VLiteS8SecretValues $f2gPlan 'drv' $f2g.Material $f2gClient
+    Assert ((ConvertTo-VLiteS8Canonical $f2gSent) -ceq (ConvertTo-VLiteS8Canonical $f2gSecrets) -and
+        (@($f2gSent.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.drv -join ',')) 'The step job does not carry exactly drv''s secrets'
+    $f2gAdmitted = Read-VLiteS8RecordJson $scratch $manifest.bodies.drv 'bodies.drv'
+    $f2gAdmitted.name = "vha-s8-$runId-drv-status"
+    $f2gAdmitted.properties.template.containers[0].args = @('tenant-deployment', 'status', '--operation', $f2gOperation)
+    $f2gUnmarked.tags = $f2gAdmitted.tags
+    $f2gUnmarked.properties.configuration.Remove('registries')
+    Assert ((ConvertTo-VLiteS8Canonical $f2gUnmarked) -ceq (ConvertTo-VLiteS8Canonical $f2gAdmitted)) 'The step job is not drv''s admitted body with only its name and command line changed'
+    $f2gPost = @($f2gRequests | Where-Object { $_.method -ceq 'POST' })
+    Assert ($f2gPost.Count -eq 1 -and $f2gPost[0].path -ceq "$($f2gJob.status)/start?api-version=2024-03-01" -and [string]::IsNullOrEmpty($f2gPost[0].body)) 'The step did not start its job once, with no body (no template override)'
+    $f2gDelete = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].method -ceq 'DELETE') { $index } })
+    $f2gLastExecution = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].path -clike '*/executions*') { $index } })[-1]
+    Assert ($f2gDelete.Count -eq 1 -and $f2gRequests[$f2gDelete[0]].path -ceq "$($f2gJob.status)?api-version=2024-03-01" -and $f2gDelete[0] -gt $f2gLastExecution -and
+        -not $f2g.Arm.Items.ContainsKey($f2gJob.status)) 'The step job was not deleted once, by exact ID, after its last execution read'
+    Assert ($f2gReads.Count -eq 1 -and $f2gReads[0].requests -eq $f2g.Arm.Requests.Count -and -not $f2gReads[0].present) 'The output was read other than once, after the job''s delete'
+    Assert ($f2g.Material.used.Contains($f2gJob.status)) 'The keygen material does not record the step job it was injected into'
+    # The job's DELETE answers 202 with a Location URL, and its acceptance is journaled before any
+    # poll (owner review S1), so the Dispatched delete is recorded twice: before the DELETE, then
+    # with its receipt, which the final record keeps.
+    $f2gHistory = Get-F2gHistory $f2g $f2gJob.status
+    Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
+        'Confirmed|NotStarted|Dispatched|False||False', 'Confirmed|NotStarted|Running|True||False', 'Confirmed|NotStarted|Succeeded|True||False',
+        'Confirmed|NotStarted|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True|Location|True',
+        'Absent|Confirmed|Succeeded|True|Location|True') -join "`n")) "The step job's ledger history differs:`n$($f2gHistory -join "`n")"
+    # The safety rules on the step path (F2g on the safety result), as on the main path: the create
+    # is conditional (F1), the delete is conditional on the last ownership readback's ETag (F2), and
+    # the delete's accepted operation is journaled with its kind before its first poll, then polled
+    # at that URL to its end before the absence reads (F6). The command list says each.
+    $f2gPlannedPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
+    $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' })[0]
+    Assert ($f2gPut[0].headers['If-None-Match'] -ceq '*' -and (ConvertTo-VLiteS8Canonical $f2gPlannedPut.headers) -ceq '{"If-None-Match":"*"}') 'The step job''s create is not conditional (If-None-Match), or its command list does not say so'
+    Assert (-not [string]::IsNullOrEmpty([string]$f2gOp.etag) -and $f2gRequests[$f2gDelete[0]].headers['If-Match'] -ceq $f2gOp.etag -and
+        (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete is not conditional on its last ownership readback''s ETag, or its command list does not say so'
+    $f2gPolls = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].path -clike '*/providers/Microsoft.Test/operations/*') { $index } })
+    $f2gPollUrl = "https://management.azure.com$($f2gRequests[$f2gDelete[0] + 1].path)"
+    Assert ((@($f2gPolls) -join ',') -ceq (@(1, 2, 3 | ForEach-Object { $f2gDelete[0] + $_ }) -join ',') -and
+        @($f2gPolls | Where-Object { "https://management.azure.com$($f2gRequests[$_].path)" -cne $f2gPollUrl }).Count -eq 0 -and
+        "$($f2gRequests[$f2gDelete[0] + 4].method) $($f2gRequests[$f2gDelete[0] + 4].path)" -ceq "GET $($f2gJob.status)?api-version=2024-03-01" -and
+        $f2gOp.deleteOperationUrl -ceq $f2gPollUrl -and $f2gOp.deleteOperationKind -ceq 'Location' -and $f2gOp.deleteAccepted -eq $true) 'The step job''s delete was not polled at its journaled Location URL to its end (202, 202, 204) before its absence reads'
+    Assert ((@($f2gJournaled) -join "`n") -ceq "Dispatched|Location|True|$f2gPollUrl") "The step job's delete operation was not journaled with its kind before its first poll: $(@($f2gJournaled) -join '; ')"
+    $f2gRecords = @(foreach ($line in [IO.File]::ReadAllLines($f2g.Path)) { ConvertFrom-VLiteS8Json $line })
+    Assert (@($f2gRecords | Where-Object { $_.resourceId -ceq $f2gJob.status -and
+        ((ConvertTo-VLiteS8Canonical $_.stepValues) -cne (ConvertTo-VLiteS8Canonical @{ operation = $f2gOperation }) -or
+            ($null -ne $_.executionName -and $_.executionName -cne $f2gResult.execution)) }).Count -eq 0 -and
+        @($f2gRecords | Where-Object { $_.resourceId -cne $f2gJob.status -and ($null -ne $_.stepValues -or $null -ne $_.executionName -or $null -ne $_.executionStatus) }).Count -eq 0) 'A record carries another step''s values or execution, or a non-step record carries step fields'
+    $f2gFile = [IO.File]::ReadAllText($f2g.Path)
+    foreach ($value in @($f2gSecrets.Values)) { Assert (-not $f2gFile.Contains($value)) 'A drv secret value reached the ledger file' }
+    $f2gReread = Read-VLiteS8Ledger $f2g.Path $f2gPlan
+    Assert ((ConvertTo-VLiteS8Canonical @($f2gReread)) -ceq (ConvertTo-VLiteS8Canonical @($f2g.Ledger))) 'The ledger file differs from the step ledger'
+    # The ledger never clears, renames or rebinds a step's execution or values.
+    $f2gLines = [IO.File]::ReadAllLines($f2g.Path)
+    $f2gLast = @($f2gLines | Where-Object { (ConvertFrom-VLiteS8Json $_).resourceId -ceq $f2gJob.status })[-1]
+    $f2gDrvLast = @($f2gLines | Where-Object { (ConvertFrom-VLiteS8Json $_).resourceId -ceq $jobId })[-1]
+    $f2gIdLast = @($f2gLines | Where-Object { (ConvertFrom-VLiteS8Json $_).resourceId -ceq $identityId.drv })[-1]
+    $f2gDispatchedAt = @(for ($index = 0; $index -lt $f2gLines.Count; $index++) {
+        $entry = ConvertFrom-VLiteS8Json $f2gLines[$index]
+        if ($entry.resourceId -ceq $f2gJob.status -and $entry.executionStatus -ceq 'Dispatched') { $index }
+    })[0]
+    $f2gUntilDispatched = @($f2gLines[0..$f2gDispatchedAt])
+    foreach ($case in @(
+        @($f2gUntilDispatched, $f2gLines[$f2gDispatchedAt], { param($r) $r.executionStatus = $null }, "clears the operation's executionStatus"),
+        @($f2gLines, $f2gLast, { param($r) $r.executionName = 'vha-s8-other-1' }, "changes the operation's executionName"),
+        @($f2gLines, $f2gLast, { param($r) $r.stepValues = @{ operation = ('0' * 32) } }, "changes the operation's stepValues"),
+        @($f2gLines, $f2gLast, { param($r) $r.executionStatus = 'Dispatched' }, 'executionStatus must be Dispatched until the execution is named, and its status after'),
+        @($f2gLines, $f2gLast, { param($r) $r.executionStatus = 'Finished' }, 'executionStatus unknown'),
+        @($f2gLines, $f2gLast, { param($r) $r.executionName = 'bad name' }, 'executionName malformed'),
+        @($f2gLines, $f2gLast, { param($r) $r.executionStatus = $null }, 'names an execution without its status'),
+        @($f2gLines, $f2gLast, { param($r) $r.stepValues = $null }, 'records an execution without a driver step'),
+        @($f2gLines, $f2gLast, { param($r) $r.stepValues = @{ Operation = $f2gOperation } }, 'stepValues malformed'),
+        @($f2gLines, $f2gDrvLast, { param($r) $r.stepValues = @{} }, 'records run-time values only for a driver step job'),
+        @($f2gLines, $f2gIdLast, { param($r) $r.stepValues = @{} }, 'stepValues belong only to a driver step job')
+    )) {
+        $tampered = ConvertFrom-VLiteS8Json $case[1]
+        & $case[2] $tampered | Out-Null
+        $tamperPath = Join-Path $scratch ('f2g-tamper-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        [IO.File]::WriteAllText($tamperPath, ((@($case[0]) + @(ConvertTo-VLiteS8Canonical $tampered)) -join "`n") + "`n", $utf8)
+        Refuses { Read-VLiteS8Ledger $tamperPath $f2gPlan } $case[3]
+    }
+    # A step without run-time values: its planned body hash is the ledger's. A step job runs once.
+    $f2gShow = Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'show' @{} $f2g.Material $f2g.Transport $f2g.Persist
+    $f2gShowOp = Get-D2Op $f2g $f2gJob.show
+    $f2gShowPut = @((Get-VLiteS8DriverStepCommands $f2gPlan 'show') | Where-Object { $_.method -ceq 'PUT' })[0]
+    $f2gStatusPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
+    Assert ($f2gShow.status -ceq 'Succeeded' -and -not $f2gShow.Contains('output') -and $f2gShowOp.result -ceq 'Absent' -and $f2gShowOp.cleanupState -ceq 'Confirmed' -and
+        (ConvertTo-VLiteS8Canonical $f2gShowOp.stepValues) -ceq '{}' -and $f2gShowPut.body.sha256 -ceq $f2gShowOp.desiredBodySha256 -and @($f2gShowPut.body.values).Count -eq 0 -and
+        $null -eq $f2gStatusPut.body.sha256 -and (@($f2gStatusPut.body.values) -join ',') -ceq 'operation' -and
+        (@($f2gShowPut.body.injectedSecrets) -join ',') -ceq ($script:VLiteS8SecretNames.drv -join ',')) 'A second step did not run, or its planned body is not the ledger''s'
+    $before = $f2g.Arm.Requests.Count
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'status' @{ operation = $f2gOperation } $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'status' already ran: its job runs exactly once"
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan (Read-VLiteS8Ledger $f2g.Path $f2gPlan) 'show' @{} $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'show' already ran: its job runs exactly once"
+    Assert ($f2g.Arm.Requests.Count -eq $before) 'A rerun step reached ARM'
+    $f2gTwoCommands = Get-VLiteS8PhaseTwoCommands $f2gPlan
+    Assert-VLiteS8CommandScope $f2gPlan $f2gTwoCommands
+    Assert (@($f2gTwoCommands | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.path -clike "*/jobs/vha-s8-$runId-drv-*" }).Count -eq 0 -and
+        @($f2gTwoCommands | Where-Object { $_.phase -ceq 'postflight' -and $_.path -ceq "$($f2gJob.publish8)?api-version=2024-03-01" }).Count -eq 1) 'Phase 2 creates or starts a step job, or postflight does not check one absent'
+
+    # A Failed execution is a result, not a stop (refusal rows expect one); a 200 start names it.
+    $f2gFail = New-F2gRun 'f2g-failed'
+    $f2gFail.Arm.ExecutionOutcome = 'Failed'
+    $f2gFail.Arm.StartStatus = 200
+    $f2gFailed = Invoke-VLiteS8DriverStep $f2gPlan $f2gFail.Ledger 'show' @{} $f2gFail.Material $f2gFail.Transport $f2gFail.Persist -ReadOutput { param($Result) "read $($Result.status)" }
+    Assert ($f2gFailed.status -ceq 'Failed' -and $f2gFailed.output -ceq 'read Failed' -and -not $f2gFail.Arm.Items.ContainsKey($f2gJob.show) -and
+        (Get-D2Op $f2gFail $f2gJob.show).executionStatus -ceq 'Failed' -and (Get-D2Op $f2gFail $f2gJob.show).result -ceq 'Absent') 'A Failed execution was not a result whose job is deleted'
+
+    # Condition 2: only a confirmed step job with a flushed Dispatched start and no execution yet is
+    # started, and only a step job's executions are read; the gate refuses before the transport.
+    $f2gRecorded = [Collections.Generic.List[object]]::new()
+    $f2gRecorder = { param($Request) $f2gRecorded.Add($Request); throw 'the request reached the transport' }.GetNewClosure()
+    function New-F2gIntent([hashtable]$Change) {
+        $intent = Copy-Doc (Get-D2Op $f2g $f2gJob.status)
+        $intent.result = 'Confirmed'; $intent.cleanupState = 'NotStarted'; $intent.executionStatus = 'Dispatched'; $intent.executionName = $null
+        foreach ($key in @($Change.Keys)) { $intent[$key] = $Change[$key] }
+        return $intent
+    }
+    $f2gStartGate = 'a start needs its confirmed step job with a flushed Dispatched start and no execution yet'
+    foreach ($case in @(
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $null, (New-F2gIntent @{}), 'a job execution request needs the plan'),
+        @(@{ action = 'StartJob'; id = $jobId }, $f2gPlan, (New-F2gIntent @{ resourceId = $jobId }), 'only a driver step job is started or read by execution'),
+        @(@{ action = 'StartJob'; id = $appId.w0 }, $f2gPlan, (New-F2gIntent @{}), 'only a driver step job is started or read by execution'),
+        @(@{ action = 'ListExecutions'; id = $jobId }, $f2gPlan, $null, 'only a driver step job is started or read by execution'),
+        @(@{ action = 'GetExecution'; id = $f2gJob.status; name = 'bad name' }, $f2gPlan, $null, 'an execution request names one execution'),
+        @(@{ action = 'WaitExecution'; id = $f2gJob.status; deadlineSeconds = 60 }, $f2gPlan, $null, 'an execution request names one execution'),
+        @(@{ action = 'StartJob'; id = "$provider/Microsoft.App/jobs/vha-s8-ffffffffffff-drv-status" }, $f2gPlan, $null, 'not exact plan-owned'),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, $null, $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, (New-F2gIntent @{ executionStatus = $null }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, (New-F2gIntent @{ executionStatus = 'Running'; executionName = 'vha-s8-x-1' }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, (New-F2gIntent @{ executionName = 'vha-s8-x-1' }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, (New-F2gIntent @{ result = 'Unknown' }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.status }, $f2gPlan, (New-F2gIntent @{ cleanupState = 'Dispatched' }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $f2gJob.show }, $f2gPlan, (New-F2gIntent @{}), $f2gStartGate),
+        @(@{ action = 'EnvironmentUsages'; environmentId = $originals[2].id }, $null, $null, 'usages are read only for the reused qual environment'),
+        @(@{ action = 'StopJob'; id = $f2gJob.status }, $f2gPlan, $null, 'unsupported/broad transport operation')
+    )) {
+        Refuses { Invoke-VLiteS8Transport Transport $f2gRecorder $case[0] $case[1] $case[2] } $case[3]
+    }
+    Assert ($f2gRecorded.Count -eq 0) 'A refused execution request reached the transport'
+    # A Dispatched start that fails to flush never reaches the POST; the job waits for cleanup.
+    $f2gFlush = New-F2gRun 'f2g-flush'
+    $f2gFlushPersist = $f2gFlush.Persist
+    $f2gFailing = { param($Entry) if ($Entry.executionStatus -ceq 'Dispatched') { throw 'the ledger volume is full' }; & $f2gFlushPersist $Entry }.GetNewClosure()
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2gFlush.Ledger 'show' @{} $f2gFlush.Material $f2gFlush.Transport $f2gFailing } 'the ledger volume is full'
+    Assert (@($f2gFlush.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0 -and (Get-D2Op $f2gFlush $f2gJob.show).result -ceq 'Confirmed' -and
+        $null -eq (Get-D2Op $f2gFlush $f2gJob.show).executionStatus -and $f2gFlush.Arm.Items.ContainsKey($f2gJob.show)) 'The job started without its flushed Dispatched start'
+
+    # Condition 3: an unknown create resolves only by an exact-name readback against the admitted
+    # body. Ours continues (once, unreplayed); a mismatch is foreign: the run stops, the job stays,
+    # its operation stays Unknown, and cleanup refuses rather than delete it.
+    $f2gLost = ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'InternalServerError'; message = 'the response was lost' } }
+    $f2gShowPath = "$($f2gJob.show)[?]*"
+    $f2gOurs = New-F2gRun 'f2g-unknown-ours'
+    $f2gOurs.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1; apply = $true })
+    $f2gOursResult = Invoke-VLiteS8DriverStep $f2gPlan $f2gOurs.Ledger 'show' @{} $f2gOurs.Material $f2gOurs.Transport $f2gOurs.Persist
+    Assert ($f2gOursResult.status -ceq 'Succeeded' -and -not $f2gOurs.Arm.Items.ContainsKey($f2gJob.show) -and
+        ((Get-F2gHistory $f2gOurs $f2gJob.show)[0..3] -join ',') -ceq 'Planned|NotStarted||False||False,Dispatched|NotStarted||False||False,Unknown|NotStarted||False||False,Confirmed|NotStarted||False||False' -and
+        @($f2gOurs.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike $f2gShowPath }).Count -eq 1 -and
+        @($f2gOurs.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 1) 'An unknown create that reads back as the admitted body did not run once, unreplayed'
+    $f2gShowId = $f2gJob.show
+    foreach ($case in @(
+        @('content', $true, { param($Arm) $Arm.Items[$f2gShowId].doc.properties.template.containers[0].args = @('authority', 'show', '--target-file', '/run/vlite/other.json') }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-show is foreign: its readback after its create differs from the admitted body at template\.containers\[0\]\.args; the run stops, and the job is not deleted\z"),
+        @('markers', $true, { param($Arm) $Arm.Items[$f2gShowId].doc.tags.vliteMeasurementOperation = 'create-job-drv-other' }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-show is foreign: foreign/conflicting readback identity or body; the run stops, and the job is not deleted\z"),
+        @('normal path', $null, { param($Arm) $Arm.Items[$f2gShowId].doc.properties.template.volumes[0].secrets = @() }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-show is foreign: its readback after its create differs from the admitted body at template\.volumes\[0\]\.secrets; the run stops, and the job is not deleted\z")
+    )) {
+        $run = New-F2gRun "f2g-foreign-$($case[0].Replace(' ', '-'))"
+        if ($null -ne $case[1]) { $run.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1; apply = $case[1] }) }
+        $run.Arm.Hooks.Add(@{ method = 'PUT'; path = $f2gShowPath; times = 1; after = $true; action = $case[2] })
+        $message = ''
+        try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'show' @{} $run.Material $run.Transport $run.Persist } catch { $message = $_.Exception.Message }
+        Assert ($message -cmatch $case[3]) "A foreign step job ($($case[0])) was not refused as foreign: $message"
+        $op = Get-D2Op $run $f2gJob.show
+        Assert ((Get-F2gWrites $run).Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.show) -and $op.result -ceq 'Unknown' -and $op.cleanupState -ceq 'NotStarted' -and
+            $null -eq $op.executionStatus) "The foreign step job ($($case[0])) was started or deleted, or its operation settled"
+        Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'
+        Assert ($run.Arm.Items.ContainsKey($f2gJob.show) -and (Get-F2gWrites $run).Count -eq 0) "Cleanup deleted the foreign step job ($($case[0]))"
+    }
+    $f2gAbsent = New-F2gRun 'f2g-unknown-absent'
+    $f2gAbsent.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1 })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2gAbsent.Ledger 'show' @{} $f2gAbsent.Material $f2gAbsent.Transport $f2gAbsent.Persist } "\Adriver step job vha-s8-$runId-drv-show is Unknown after its exact readback; no retry, and the run stops\z"
+    Assert ((Get-F2gWrites $f2gAbsent).Count -eq 0 -and (Get-D2Op $f2gAbsent $f2gJob.show).result -ceq 'Unknown' -and
+        @($f2gAbsent.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike $f2gShowPath }).Count -eq 1) 'An unknown create that reads back absent was retried or started'
+    # Ours, but provisioned Failed: the unknown create's own checks never ran, so the job must show
+    # Succeeded before its start. Otherwise the run stops, and the job waits for cleanup.
+    $f2gProvisionFailed = New-F2gRun 'f2g-unknown-provision-failed'
+    $f2gProvisionFailed.Arm.Outcome = 'Failed'
+    $f2gProvisionFailed.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1; apply = $true })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2gProvisionFailed.Ledger 'show' @{} $f2gProvisionFailed.Material $f2gProvisionFailed.Transport $f2gProvisionFailed.Persist } `
+        "\Adriver step job vha-s8-$runId-drv-show is Failed before its start; the run stops before its output is read, and the job is left for cleanup\z"
+    $f2gProvisionOp = Get-D2Op $f2gProvisionFailed $f2gJob.show
+    Assert ((Get-F2gWrites $f2gProvisionFailed).Count -eq 0 -and $f2gProvisionFailed.Arm.Items.ContainsKey($f2gJob.show) -and $f2gProvisionOp.result -ceq 'Confirmed' -and
+        $f2gProvisionOp.cleanupState -ceq 'NotStarted' -and $null -eq $f2gProvisionOp.executionStatus) 'An unknown create that provisioned Failed was started or deleted, or left unconfirmed'
+
+    # Condition 4: after the start, the execution must run the admitted container and the job must
+    # still mount what was admitted; at the end, both again. Drift stops the run before the output
+    # is read, and the job is left for the backstop cleanup, which removes it.
+    $f2gStatusId = $f2gJob.status
+    $f2gStatusStart = "$($f2gJob.status)/start[?]*"
+    $f2gStatusExecution = "$($f2gJob.status)/executions/*"
+    $f2gStop = 'the run stops before its output is read, and the job is left for cleanup'
+    $f2gAddExecution = { param($Arm, [string]$Name, [string]$Status) $item = $Arm.Items[$f2gStatusId]; $first = $item.executions[0]
+        $item.executions.Add(@{ name = $Name; id = $first.id.Replace($first.name, $Name); reads = 0; status = $Status; startTime = $first.startTime
+            endTime = $null; template = $first.template }) }.GetNewClosure()
+    foreach ($case in @(
+        @('template', 'POST', $f2gStatusStart, 0, { param($Arm) $Arm.Items[$f2gStatusId].executions[0].template.containers[0].args = @('authority', 'show') }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-status's execution after its start differs from the admitted container at containers\[0\]\.args; $f2gStop\z", 'Running'),
+        @('image', 'POST', $f2gStatusStart, 0, { param($Arm) $Arm.Items[$f2gStatusId].executions[0].template.containers[0].image = 'ghcr.io/example/other@sha256:0' }.GetNewClosure(),
+            "'s execution after its start differs from the admitted container at containers\[0\]\.image; $f2gStop\z", 'Running'),
+        @('mount after the start', 'POST', $f2gStatusStart, 0, { param($Arm) $Arm.Items[$f2gStatusId].doc.properties.template.containers[0].volumeMounts[0].mountPath = '/run/elsewhere' }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-status: its readback after its start differs from the admitted body at template\.containers\[0\]\.volumeMounts\[0\]\.mountPath; $f2gStop\z", 'Running'),
+        @('mount during the execution', 'GET', $f2gStatusExecution, 1, { param($Arm) $Arm.Items[$f2gStatusId].doc.properties.template.containers[0].volumeMounts[0].mountPath = '/run/elsewhere' }.GetNewClosure(),
+            "its readback after its execution differs from the admitted body at template\.containers\[0\]\.volumeMounts\[0\]\.mountPath; $f2gStop\z", 'Running'),
+        @('template at the end', 'GET', $f2gStatusExecution, 1, { param($Arm) $Arm.Items[$f2gStatusId].executions[0].template.containers[0].env = @() }.GetNewClosure(),
+            "'s execution at its end differs from the admitted container at containers\[0\]\.env; $f2gStop\z", 'Running'),
+        @('a second execution at the start', 'POST', $f2gStatusStart, 0, { param($Arm) & $f2gAddExecution $Arm 'vha-s8-foreign-1' 'Running' }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-status shows 2 executions after its one start; the run stops\z", 'Dispatched'),
+        @('a second execution during the run', 'GET', $f2gStatusExecution, 1, { param($Arm) & $f2gAddExecution $Arm 'vha-s8-foreign-2' 'Succeeded' }.GetNewClosure(),
+            "\Adriver step job vha-s8-$runId-drv-status shows another execution beside vha-s8-$runId-drv-status-[0-9a-f]{7}; the run stops\z", 'Running')
+    )) {
+        $run = New-F2gRun "f2g-drift-$($case[0].Replace(' ', '-'))"
+        $run.Arm.Hooks.Add(@{ method = $case[1]; path = $case[2]; skip = $case[3]; times = 1; after = $true; action = $case[4] })
+        $reads = [Collections.Generic.List[object]]::new()
+        $reader = { param($Result) $reads.Add($Result) }.GetNewClosure()
+        $message = ''
+        try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'status' @{ operation = $f2gOperation } $run.Material $run.Transport $run.Persist -ReadOutput $reader }
+        catch { $message = $_.Exception.Message }
+        Assert ($message -cmatch $case[5]) "Drift ($($case[0])) did not stop the run: $message"
+        $op = Get-D2Op $run $f2gJob.status
+        Assert ($reads.Count -eq 0 -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0 -and
+            @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'POST' }).Count -eq 1 -and $run.Arm.Items.ContainsKey($f2gJob.status) -and
+            $op.result -ceq 'Confirmed' -and $op.cleanupState -ceq 'NotStarted' -and $op.executionStatus -ceq $case[6]) "Drift ($($case[0])) read the output, deleted or restarted the job"
+        if ($case[0] -ceq 'template') {
+            Refuses { Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'show' @{} $run.Material $run.Transport $run.Persist } "\Adriver step job vha-s8-$runId-drv-status is Confirmed/NotStarted: the run stopped at that step\z"
+            Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist
+            Assert (-not $run.Arm.Items.ContainsKey($f2gJob.status) -and @($run.Ledger | Where-Object { $_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' }).Count -eq 0 -and
+                (ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $f2gPlan $run.Baseline $run.Ledger $run.Transport)) -ceq
+                '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'The backstop cleanup did not remove the step job left by drift, to 7/0/1/0'
+        }
+    }
+    # An execution that never ends stops the run at its deadline (drv's replicaTimeout plus 300 s).
+    $f2gHang = New-F2gRun 'f2g-hang' -PollSeconds 300 -Deadline 900
+    $f2gHang.Arm.ExecutionPolls = 100000
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2gHang.Ledger 'show' @{} $f2gHang.Material $f2gHang.Transport $f2gHang.Persist } 'the execution did not end before the deadline'
+    Assert (@($f2gHang.Arm.Requests | Select-Object -Skip $f2gHang.Start | Where-Object { $_.path -clike "$($f2gJob.show)/executions/*" }).Count -eq 9 -and
+        @(Get-F2gWrites $f2gHang | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0 -and $f2gHang.Arm.Items.ContainsKey($f2gJob.show)) 'The wait did not poll an unending execution to its 2100-second deadline, or deleted its job'
+
+    # The safety rules on the step path, end to end (F2g on the safety result).
+    # F1: a same-ID job that appears between the absence read and the PUT is never adopted, started
+    # or deleted. ARM refuses the conditional create (412), or, as Container Apps does, ignores
+    # If-None-Match and updates the job, so its systemData shows an update, not a create.
+    foreach ($enforce in $true, $false) {
+        $run = New-F2gRun "f2g-f1-$enforce"
+        $run.Arm.EnforceCreate['Microsoft.App/jobs'] = $enforce
+        $run.Arm.Hooks.Add(@{ method = 'PUT'; path = $f2gShowPath; times = 1; action = { param($Arm)
+            Add-VLiteS8FakeArmItem $Arm $f2gShowId 'Microsoft.App/jobs' @{ name = "vha-s8-$runId-drv-show"; location = 'westus2'; tags = @{ owner = 'foreign' }
+                properties = @{} } }.GetNewClosure() })
+        $message = ''
+        try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'show' @{} $run.Material $run.Transport $run.Persist } catch { $message = $_.Exception.Message }
+        $op = Get-D2Op $run $f2gJob.show
+        Assert ($message -cmatch "\Adriver step job vha-s8-$runId-drv-show is foreign: foreign/conflicting operation is never adopted or deleted; the run stops, and the job is not deleted\z" -and
+            $op.result -ceq 'Unknown' -and $op.ownershipProof -ceq 'foreign' -and $op.cleanupState -ceq 'NotStarted' -and $null -eq $op.executionStatus) "A same-ID job before the step's create (If-None-Match enforced: $enforce) was not refused as foreign: $message"
+        Assert ((Get-F2gWrites $run).Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.show) -and
+            ($enforce -eq ($run.Arm.Items[$f2gJob.show].doc.tags.owner -ceq 'foreign'))) "The same-ID job (If-None-Match enforced: $enforce) was started or deleted, or kept or overwritten against its precondition"
+        Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'
+        Assert ($run.Arm.Items.ContainsKey($f2gJob.show) -and (Get-F2gWrites $run).Count -eq 0) "Cleanup deleted the same-ID job (If-None-Match enforced: $enforce)"
+    }
+    # F2: a job that replaces the step job between its last readback and its DELETE (here with a new
+    # ETag) gets 412 from the conditional delete. The record turns foreign, the replacement stays,
+    # and the backstop cleanup refuses rather than delete it. A replacement that keeps the markers
+    # and the body but is a new incarnation (systemData.createdAt) is refused before any DELETE.
+    $f2gStatusPath = "$($f2gJob.status)[?]*"
+    $run = New-F2gRun 'f2g-f2-412'
+    $run.Arm.Hooks.Add(@{ method = 'DELETE'; path = $f2gStatusPath; times = 1; action = { param($Arm)
+        Add-VLiteS8FakeArmItem $Arm $f2gStatusId 'Microsoft.App/jobs' @{ name = "vha-s8-$runId-drv-status"; location = 'westus2'; tags = @{ owner = 'foreign' }
+            properties = @{} } }.GetNewClosure() })
+    $reads = [Collections.Generic.List[object]]::new()
+    $reader = { param($Result) $reads.Add($Result) }.GetNewClosure()
+    $message = ''
+    try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'status' @{ operation = $f2gOperation } $run.Material $run.Transport $run.Persist -ReadOutput $reader }
+    catch { $message = $_.Exception.Message }
+    $op = Get-D2Op $run $f2gJob.status
+    Assert ($message -match 'HTTP 412' -and $reads.Count -eq 0 -and $op.result -ceq 'Confirmed' -and $op.cleanupState -ceq 'Unknown' -and $op.ownershipProof -ceq 'foreign' -and
+        $op.executionStatus -ceq 'Succeeded' -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1 -and
+        $run.Arm.Items[$f2gJob.status].doc.tags.owner -ceq 'foreign') "A replacement before the step job's DELETE was not kept and marked foreign by the conditional delete: $message"
+    Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'
+    Assert ($run.Arm.Items.ContainsKey($f2gJob.status) -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'Cleanup deleted the replacement of the step job'
+    $run = New-F2gRun 'f2g-f2-incarnation'
+    $run.Arm.Hooks.Add(@{ method = 'GET'; path = "$($f2gJob.status)/executions[?]*"; skip = 1; times = 1; after = $true; action = { param($Arm)
+        Add-VLiteS8FakeArmItem $Arm $f2gStatusId 'Microsoft.App/jobs' (Copy-VLiteS8FakeArmValue $Arm.Items[$f2gStatusId].doc) }.GetNewClosure() })
+    $reads = [Collections.Generic.List[object]]::new()
+    $reader = { param($Result) $reads.Add($Result) }.GetNewClosure()
+    $message = ''
+    try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'status' @{ operation = $f2gOperation } $run.Material $run.Transport $run.Persist -ReadOutput $reader }
+    catch { $message = $_.Exception.Message }
+    $op = Get-D2Op $run $f2gJob.status
+    Assert ($message -ceq 'foreign replacement: systemData.createdAt changed' -and $reads.Count -eq 0 -and $op.result -ceq 'Confirmed' -and $op.cleanupState -ceq 'NotStarted' -and
+        @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.status)) "A new incarnation of the step job was not refused before its DELETE: $message"
+    Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'foreign replacement: systemData.createdAt changed'
+    Assert ($run.Arm.Items.ContainsKey($f2gJob.status) -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' -and $_.path -clike $f2gStatusPath }).Count -eq 0) 'Cleanup deleted a new incarnation of the step job'
+    # F4: a delete a crash interrupted is reconciled by the next process's cleanup (a new transport,
+    # the ledger file re-read, a new writer). Accepted and journaled before the crash, the journaled
+    # operation decides, with no second DELETE. Flushed Dispatched but never sent, the job reads
+    # back as ours and gets its one conditional DELETE then. Either way the run ends at 7/0/1/0.
+    function New-F2gCrash($Run, [string]$Id, [bool]$Accepted) {
+        # A process that dies right after it writes the step job's Dispatched delete record: the one
+        # flushed before the DELETE (Accepted false) or the one journaling its acceptance (true).
+        $writer = $Run.Persist
+        $state = @{ dead = $false }
+        return { param($Entry)
+            if ($state.dead) { throw 'the process is gone' }
+            & $writer $Entry
+            if ($Entry.resourceId -ceq $Id -and $Entry.cleanupState -ceq 'Dispatched' -and $Entry.deleteAccepted -eq $Accepted) { $state.dead = $true; throw 'the process died' }
+        }.GetNewClosure()
+    }
+    foreach ($accepted in $true, $false) {
+        $run = New-F2gRun "f2g-f4-$accepted"
+        $reads = [Collections.Generic.List[object]]::new()
+        $reader = { param($Result) $reads.Add($Result) }.GetNewClosure()
+        $message = ''
+        try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'status' @{ operation = $f2gOperation } $run.Material $run.Transport (New-F2gCrash $run $f2gJob.status $accepted) -ReadOutput $reader }
+        catch { $message = $_.Exception.Message }
+        $deletes = @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' -and $_.path -clike $f2gStatusPath })
+        $file = Read-VLiteS8Ledger $run.Path $f2gPlan
+        $saved = @($file | Where-Object { $_.resourceId -ceq $f2gJob.status })[0]
+        Assert ($message -cmatch '\Athe process (died|is gone)\z' -and $reads.Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.status) -and $deletes.Count -eq [int]$accepted -and
+            "$($saved.result)|$($saved.cleanupState)|$($saved.deleteAccepted)|$($saved.deleteOperationKind)" -ceq $(if ($accepted) { 'Confirmed|Dispatched|True|Location' } else { 'Confirmed|Dispatched|False|' })) "A crash in the step job's delete (accepted: $accepted) did not leave it as its ledger file records it: $message"
+        $transport = New-VLiteS8ArmTransport -Send $run.Arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        Remove-VLiteS8Run $f2gPlan $file $run.Baseline $transport $f2gCleanup (New-VLiteS8LedgerWriter $run.Path)
+        $deletes = @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' -and $_.path -clike $f2gStatusPath })
+        Assert ($deletes.Count -eq 1 -and -not $run.Arm.Items.ContainsKey($f2gJob.status) -and $saved.result -ceq 'Absent' -and $saved.cleanupState -ceq 'Confirmed' -and
+            $saved.deleteAccepted -eq $true -and $saved.deleteOperationKind -ceq 'Location' -and
+            (ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $f2gPlan $run.Baseline $file $transport)) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "The next cleanup did not reconcile the crashed step job delete (accepted: $accepted) with one DELETE in all, to 7/0/1/0"
+    }
+
+    # Condition 6: before phase 2's first write, the reused environment's consumption-core quota
+    # must have room for the run and its largest step concurrency; equality is room.
+    function New-F2gCapacity([scriptblock]$Change = { param($Usages) }) {
+        $arm = New-VLiteS8FakeArm
+        & $Change $arm.Usages | Out-Null
+        @{ Arm = $arm; Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10) }
+    }
+    $f2gCap = New-F2gCapacity
+    $f2gEvidence = Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport
+    Assert ((Get-VLiteS8SortedKeys $f2gEvidence) -ceq 'currentValue,demand,limit,quota' -and $f2gEvidence.quota -ceq 'ManagedEnvironmentConsumptionCores' -and
+        $f2gEvidence.currentValue -eq 0.5 -and $f2gEvidence.limit -eq 10 -and $f2gEvidence.demand -eq 3) 'The capacity evidence is not the quota, its use, its limit and the run''s demand'
+    Assert ((@($f2gCap.Arm.Requests | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq "GET $environmentId/usages?api-version=2024-03-01") 'The capacity check read other than the reused environment''s usages, once'
+    $f2gCap = New-F2gCapacity { param($Usages) $Usages[0].limit = 3.5 }
+    Assert ((Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport).demand -eq 3) 'A quota with exactly the run''s cores free was refused'
+    foreach ($case in @(
+        @({ param($Usages) $Usages[0].limit = 3.25 }, "\Athe environment has 2\.75 of its ManagedEnvironmentConsumptionCores free, and the run needs 3 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start\z"),
+        @({ param($Usages) $Usages[0].currentValue = 9.5 }, 'has 0\.5 of its ManagedEnvironmentConsumptionCores free, and the run needs 3'),
+        @({ param($Usages) $Usages.Clear() }, "\Athe environment reports 0 ManagedEnvironmentConsumptionCores usages, so its capacity is unknown; phase 2 does not start\z"),
+        @({ param($Usages) $Usages.Add(@{ name = @{ value = 'ManagedEnvironmentConsumptionCores' }; currentValue = 0; limit = 100; unit = 'Count' }) }, 'reports 2 ManagedEnvironmentConsumptionCores usages'),
+        @({ param($Usages) $Usages[0].name.value = 'ManagedEnvironmentCores' }, 'reports 0 ManagedEnvironmentConsumptionCores usages'),
+        @({ param($Usages) $Usages[0].name.value = 'managedEnvironmentConsumptionCores' }, 'reports 0 ManagedEnvironmentConsumptionCores usages'),
+        @({ param($Usages) $Usages[0].unit = 'Percent' }, "ManagedEnvironmentConsumptionCores is not counted in cores; phase 2 does not start"),
+        @({ param($Usages) $Usages[0].currentValue = -1 }, 'ManagedEnvironmentConsumptionCores currentValue is not a nonnegative number; phase 2 does not start'),
+        @({ param($Usages) $Usages[0].limit = '10' }, 'ManagedEnvironmentConsumptionCores limit is not a nonnegative number'),
+        @({ param($Usages) $Usages[0].limit = $null }, 'ManagedEnvironmentConsumptionCores limit is not a nonnegative number'),
+        @({ param($Usages) $Usages[0].name = 'ManagedEnvironmentConsumptionCores' }, 'malformed ARM usage')
+    )) {
+        $f2gCap = New-F2gCapacity $case[0]
+        Refuses { Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport } $case[1]
+        Assert (@($f2gCap.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The capacity check wrote'
+    }
+    # Phase 2 reads the quota right after its start check and refuses before any write or ledger.
+    $f2gPhase = New-F2gCapacity { param($Usages) $Usages[0].limit = 3.25 }
+    $f2gImport = $e3TwoPlan.plan.imports[$registryId]
+    $f2gTags = @{ vliteMeasurementOperation = $f2gImport.operationId; vliteMeasurementPlan = $f2gImport.planSha256; vliteMeasurementBody = $f2gImport.bodySha256 }
+    foreach ($key in @($f2gImport.tagsExpected.Keys)) { $f2gTags[$key] = $f2gImport.tagsExpected[$key] }
+    Add-VLiteS8FakeArmItem $f2gPhase.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+        tags = $f2gTags; properties = @{ loginServer = $login } }
+    $f2gPhaseLedger = Join-Path $scratch 'f2g-phase2-short.jsonl'
+    $script:D3Change = @{}
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $f2gPhase.Transport -LedgerPath $f2gPhaseLedger `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner } 'the run needs 3 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
+    Assert (@($f2gPhase.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and -not (Test-Path -LiteralPath $f2gPhaseLedger) -and
+        $f2gPhase.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) 'Phase 2 wrote, ledgered or read past a short core quota'
+
+    # The command lists: a step's start is its one POST, with no body, on a step job; only a step
+    # job's executions and the reused environment's usages are read.
+    $f2gStartPath = "$($f2gJob.status)/start?api-version=2024-03-01"
+    foreach ($case in @(
+        @($f2gPlan, 'a start with a body', (New-VLiteS8ArmCommand 'step' 'x' 'POST' $f2gStartPath 'start' @{ template = @{} }), "starts beyond the run's driver step jobs"),
+        @($f2gPlan, 'the driver job''s start', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
+        @($f2gPlan, 'a stop', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($f2gJob.status)/stop?api-version=2024-03-01" 'stop'), 'starts beyond'),
+        @($f2gPlan, 'a start under another API version', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($f2gJob.status)/start?api-version=2023-05-01" 'start'), 'starts beyond'),
+        @($f2gPlan, 'an app restart', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($appId.w0)/restart?api-version=2024-03-01" 'restart'), 'starts beyond'),
+        @($f2gPlan, 'another run''s step start', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$provider/Microsoft.App/jobs/vha-s8-ffffffffffff-drv-status/start?api-version=2024-03-01" 'start'), 'starts beyond'),
+        @($f2gPlan, 'the test environment''s usages', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[2].id)/usages?api-version=2024-03-01" 'list'), 'reads beyond'),
+        @($f2gPlan, 'the driver job''s executions', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$jobId/executions?api-version=2024-03-01" 'list'), 'reads beyond'),
+        @($f2gPlan, 'an app''s revisions', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$($appId.w0)/revisions?api-version=2024-03-01" 'list'), 'reads beyond'),
+        @($f2gPlan, 'a named execution', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$($f2gJob.status)/executions/vha-s8-x-1?api-version=2024-03-01" 'execution'), 'reads beyond'),
+        @($phase1Plan, 'a step start in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'POST' $f2gStartPath 'start'), 'starts beyond'),
+        @($phase1Plan, 'usages in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'GET' "$environmentId/usages?api-version=2024-03-01" 'list'), 'reads beyond')
+    )) {
+        $base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $f2gCommands }
+        Refuses { Assert-VLiteS8CommandScope $case[0] (@($base) + @($case[2])) } $case[3]
+    }
+    $script:VLiteS8DriverSteps = $f2gProduction
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
     # The caller's directories come back first: Windows can't delete a process's current directory.

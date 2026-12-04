@@ -2929,12 +2929,20 @@ mod admin;
 mod archive_target;
 mod arm;
 mod binding;
+// DD-009 E7 item 0 amendment 2: the S8 campaign binding's product half.
+mod campaign_binding;
 mod digest;
 pub(super) mod guard;
+// DD-009 E7 packet B: the production no-reader sources (K3's `Sources`).
+pub(super) mod no_reader_sources;
+// DD-009 E7: the frozen B→K seam (lane I's item-0 amendment).
+pub(super) mod no_readers_seam;
 pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+// DD-009 E7 lane I: the suffix's invocation context and qualified runner.
+mod suffix_context;
 // DD-009 slice E: the transfer suffix's journal methods. The file sits with
 // the suffix's other files, but the module is this one's child, so it
 // shares the journal's private compare-and-swap, fence and high-water
