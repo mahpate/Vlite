@@ -461,6 +461,16 @@ impl VerifiedSuffixQualification {
     pub(in crate::server) fn measurement_profile(&self) -> &str {
         &self.measurement_profile
     }
+
+    /// Test-only (CR-I8-3): a qualification for lane I's composition tests,
+    /// as `VerifiedCampaignC4::for_test` is B's. Production constructs one
+    /// only through [`verify`].
+    #[cfg(test)]
+    pub(in crate::server) fn for_test(measurement_profile: &str) -> Self {
+        Self {
+            measurement_profile: measurement_profile.to_owned(),
+        }
+    }
 }
 
 fn missing(what: &str) -> ApiError {

@@ -3737,8 +3737,8 @@ impl transfer::SuffixRunner for Runner<'_> {
     fn run(
         &self,
         ops: &Operations,
-        owned: &SuffixOwned,
-        landed: &TransferLanded,
+        owned: &Arc<SuffixOwned>,
+        landed: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError> {
         self.runs.set(self.runs.get() + 1);
         match self.suffix {
@@ -3950,8 +3950,8 @@ impl transfer::SuffixRunner for Driven {
     fn run(
         &self,
         ops: &Operations,
-        owned: &SuffixOwned,
-        landed: &TransferLanded,
+        owned: &Arc<SuffixOwned>,
+        landed: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError> {
         let context = driver::IdentityContext {
             reservation_id: landed.phase_two_id().into(),
@@ -4313,6 +4313,49 @@ fn dd009_e7_i8_a_staged_run_claims_exactly_its_stage() {
     assert_eq!(worked["transfer"]["ended"], true, "{worked}");
     assert_eq!(journal_of(&lab, &id).attempt.as_deref(), Some("stage-2"));
     ended_by_suffix(&lab, &id);
+}
+
+/// A staged run's runner that is not ready: it never claims or runs.
+struct NotReady(transfer::StagedClaim);
+
+impl transfer::SuffixRunner for NotReady {
+    fn ready(&self) -> Result<(), ApiError> {
+        Err(conflict(
+            "suffix_not_ready_for_test",
+            "the staged runner is not ready",
+        ))
+    }
+
+    fn staged(&self) -> Option<&transfer::StagedClaim> {
+        Some(&self.0)
+    }
+
+    fn run(
+        &self,
+        _: &Operations,
+        _: &Arc<SuffixOwned>,
+        _: &Arc<TransferLanded>,
+    ) -> Result<SuffixResult, ApiError> {
+        unreachable!("a runner that is not ready never claims")
+    }
+}
+
+/// DD-009 E7 item 8 (the slices 3-4 review's finding 1): a staged run whose
+/// runner refuses readiness refuses with that refusal before anything is
+/// swept, claimed or written. It never falls through to steps 1-6 and T.
+#[test]
+fn dd009_e7_i8_a_staged_run_that_is_not_ready_never_runs_t() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let not_ready = NotReady(transfer::StagedClaim {
+        attempt: "stage-1".into(),
+        fence: 1,
+    });
+    let objects = lab.objects();
+    let error = lab.work_by(&id, "worker-1", &not_ready).unwrap_err();
+    assert_eq!(error.code, "suffix_not_ready_for_test", "{}", error.message);
+    assert_eq!(lab.objects(), objects, "no step 1-6 and no T");
 }
 
 /// DD-009 decision 28 with the suffix wired: a headless transfer of a

@@ -453,6 +453,66 @@ fn item8_a_staged_claim_never_adopts_a_lost_acknowledgement() {
     }
 }
 
+/// DD-009 E7 item 8 (S3's B4 review F1): a staged claim never claims a
+/// cancelled transfer. Cancellation requested before the claim, or between
+/// the claim's first read and its CAS, refuses `operation_cancelled` before
+/// anything is written: the journal and the mark are unchanged, and the
+/// attempt settling the cancellation keeps its grant and settles (ruling
+/// D5's adopting claim is unchanged).
+#[test]
+fn item8_a_staged_claim_refuses_a_cancelled_transfer_and_keeps_its_settler() {
+    let mark = |lab: &Lab| lab.ops().read_mark(&lab.intent.operation_id).unwrap().0;
+    let lab = Lab::new();
+    lab.objects
+        .update(NOW, |snapshot| {
+            snapshot.request_cancel(TENANT, &lab.intent.operation_id, NOW)
+        })
+        .unwrap();
+    let settler = lab.claim("settler", &lab.predecessor()).unwrap();
+    assert!(settler.cancellation_requested());
+    let predecessor = lab.predecessor();
+    let (raw, raised) = (lab.raw(), mark(&lab));
+    let error = lab
+        .staged("stage-a", predecessor.fence + 1, &predecessor)
+        .unwrap_err();
+    assert_eq!(error.code, "operation_cancelled", "{}", error.message);
+    assert_eq!(lab.raw(), raw, "nothing written");
+    assert_eq!(mark(&lab), raised, "the mark is unchanged");
+    let bound = contract::SuffixEvent::LandedBound {
+        identity: lab.identity(&settler),
+        receipt: lab.receipt(),
+    };
+    assert_eq!(
+        lab.ops()
+            .append_suffix_event(&settler, &bound)
+            .unwrap()
+            .sequence,
+        1,
+        "the settler keeps its grant"
+    );
+
+    let lab = Lab::new();
+    let predecessor = lab.predecessor();
+    let (raw, raised) = (lab.raw(), mark(&lab));
+    let memory = lab.memory.clone();
+    let operation = lab.intent.operation_id.clone();
+    lab.memory.hook(Op::Get, "journal.json", move || {
+        Objects::new(memory, CONTROL)
+            .update(NOW, |snapshot| {
+                snapshot.request_cancel(TENANT, &operation, NOW)
+            })
+            .unwrap();
+    });
+    let error = lab
+        .staged("stage-a", predecessor.fence + 1, &predecessor)
+        .unwrap_err();
+    assert_eq!(error.code, "operation_cancelled", "{}", error.message);
+    assert_eq!(lab.raw(), raw, "nothing written");
+    assert_eq!(mark(&lab), raised, "the mark is unchanged");
+    let settler = lab.claim("settler", &predecessor).unwrap();
+    assert!(settler.cancellation_requested());
+}
+
 #[test]
 fn suffix_claim_requires_exact_landed_transfer() {
     let lab = Lab::new();
