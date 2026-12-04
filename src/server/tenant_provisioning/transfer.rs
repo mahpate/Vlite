@@ -803,6 +803,101 @@ pub(super) fn resumable(
     }
 }
 
+/// DD-009 E7 (item 0 amendment 3 P3): the suffix-live stage of a transfer,
+/// which `transfer-stage` prints: the reservation claim T ran under, by
+/// its name, with its exact bytes and ETag, and the fence the next suffix
+/// claim takes.
+pub(super) struct SuffixStage {
+    pub name: String,
+    pub etag: String,
+    pub bytes: Vec<u8>,
+    pub fence: u64,
+}
+
+/// A reservation claim is a small JSON record; anything larger is not one.
+const MAX_STAGE_CLAIM: u64 = 64 * 1024;
+
+fn not_landed() -> ApiError {
+    conflict(
+        "transfer_not_landed",
+        "T has not landed and been sealed, so the transfer has no suffix stage yet: run work --operation <id> first",
+    )
+}
+
+fn stage_changed() -> ApiError {
+    conflict(
+        "transfer_refused",
+        "the reservation claim T ran under vanished or changed while it was read; nothing was printed",
+    )
+}
+
+fn stage_unreadable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transfer_indeterminate",
+        "the reservation claim T ran under could not be read now; nothing was printed; retry",
+    )
+}
+
+/// DD-009 E7 (item 0 amendment 3 P3): the suffix-live stage of the
+/// transfer `intent`, read-only, in this order:
+/// - T landed and sealed (the [`landed`] read), in a transfer that does
+///   not end at T ([`ends_at_t`]);
+/// - the reservation T ran under (`resolve_suffix_reservation`);
+/// - its retained claim's exact bytes and ETag, read through the operation
+///   records' store, which holds the phase-two journal ([`journal`]);
+/// - the reservation resolved again, so the bytes are of a claim that
+///   still names it;
+/// - the predecessor's fence plus one, which the next suffix claim takes.
+///
+/// `authority` must be the target's. Writes nothing.
+pub(super) fn suffix_stage(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &Authority,
+    intent: &Intent,
+) -> Result<SuffixStage, ApiError> {
+    use crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation;
+    let (target, _) = transfer_of(intent)?;
+    authority.names(target)?;
+    let landed = landed(ops, intent)?.ok_or_else(not_landed)?;
+    if ends_at_t(objects, intent, &landed)? {
+        return Err(conflict(
+            "suffix_headless",
+            "the unrouted headless transfer ends at T",
+        ));
+    }
+    let resolve = || {
+        resolve_suffix_reservation(
+            journal(ops),
+            landed.phase_two_id(),
+            target,
+            landed.receipt(),
+        )
+    };
+    let reservation = resolve()?;
+    let blob = match ops.store.get(reservation.reservation_id(), MAX_STAGE_CLAIM) {
+        Ok(blob) => blob,
+        Err(StoreError::NotFound) => return Err(stage_changed()),
+        Err(_) => return Err(stage_unreadable()),
+    };
+    // Resolved again after the read: the claim read must still hold, the
+    // sealed reservation with no newer generation. The sealed record that
+    // names it is pinned by T's receipt, so the reservation cannot differ.
+    resolve()?;
+    let fence = ops
+        .suffix_predecessor(&intent.operation_id)?
+        .fence()
+        .checked_add(1)
+        .ok_or_else(state_invalid)?;
+    Ok(SuffixStage {
+        name: reservation.reservation_id().to_owned(),
+        etag: blob.etag,
+        bytes: blob.bytes,
+        fence,
+    })
+}
+
 /// DD-009 slice E: the suffix (steps 7-10) of the transfer `intent` after
 /// T, which `work` runs as actuator `attempt`, in this order: T read again
 /// (the [`landed`] read: the suffix binds to its sealed bytes); `None`,

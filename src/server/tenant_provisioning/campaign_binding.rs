@@ -81,6 +81,7 @@ use serde_json::Value;
 use super::{ApiError, Operations, sha256_hex};
 use crate::server::{
     cloud_backup::{ObjectStore, Sets, Target},
+    control_state::Objects,
     failover::operations::phase_two::lifecycle::{
         canonical_store,
         suffix::qualification::{
@@ -589,6 +590,51 @@ fn read_exact(store: &dyn ObjectStore, reference: &ObjectRef) -> Result<Vec<u8>,
         return Err(changed());
     }
     Ok(blob.bytes)
+}
+
+/// `transfer-stage` (item 0 amendment 3 P3): the one
+/// `vlite.dd009-c4-stage/1` line for the transfer `operation`, whose
+/// target's authority is `authority`, with `attempt` as the attempt the
+/// next `work` run claims: the operation, the attempt, the fence that
+/// claim takes, and the reservation claim T ran under, byte for byte
+/// (`transfer::suffix_stage`). Read-only: it writes no object, and nothing
+/// is printed unless every read succeeds.
+pub(super) fn transfer_stage_verb(
+    ops: &Operations,
+    objects: &Objects,
+    authority: &super::transfer::Authority,
+    operation: &str,
+    attempt: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<Value, ApiError> {
+    if !super::is_hex(operation, 32) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "operation_not_found",
+            "no such operation",
+        ));
+    }
+    let intent = ops.load(operation)?.intent;
+    let stage = super::transfer::suffix_stage(ops, objects, authority, &intent)?;
+    let value = transfer_stage(
+        &intent.tenant_id,
+        operation,
+        attempt,
+        stage.fence,
+        &stage.name,
+        &stage.etag,
+        &stage.bytes,
+    )?;
+    let text = format!("{}\n", line(C4_STAGE_MARKER, &value)?);
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(crate::server::internal)?;
+    Ok(serde_json::json!({
+        "operation_id": operation,
+        "attempt_id": attempt,
+        "fence": stage.fence,
+        "reservation": stage.name,
+    }))
 }
 
 #[cfg(test)]
@@ -1455,6 +1501,272 @@ mod tests {
                 "campaign_binding_unencodable",
                 "{operation} {attempt} {fence}"
             );
+        }
+    }
+
+    use crate::server::tenant_provisioning::landed_fixture::Landed;
+
+    const ATTEMPT: &str = "worker-0123456789abcdef0123456789abcdef";
+
+    /// T over a served disposable-v1 authority, in a store of its own
+    /// under `authority/` (`Landed::over`), with a head or without one, and
+    /// the `transfer::Authority` the transfer verbs connect to it.
+    fn transferred(head: bool) -> (Landed, Arc<Memory>, super::super::transfer::Authority) {
+        use crate::server::authority::{AuthorityStore, HeadRef, WriterProfile};
+        let store = Arc::new(Memory::default());
+        let authority = AuthorityStore::new(store.clone(), "authority/".into());
+        let created = authority
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        let (claim, claimed) = authority.claim(&created, 42).unwrap();
+        if head {
+            authority
+                .advance_head(
+                    &claim,
+                    &claimed,
+                    HeadRef {
+                        epoch: 1,
+                        set_id: "20261204T000000Z-0123456789abcdef".into(),
+                        manifest_sha256: "c".repeat(64),
+                        index_sha256: Some("d".repeat(64)),
+                        sequence: 10,
+                        chain_sha256: "e".repeat(64),
+                    },
+                )
+                .unwrap();
+        }
+        let lab = Landed::over(store.clone(), "authority/");
+        let connected = super::super::transfer::Authority::new(
+            store.clone(),
+            "authority/",
+            "https://target.example/container",
+        );
+        (lab, store, connected)
+    }
+
+    /// `transfer-stage` of `operation` over `lab`'s stores, as `authority`:
+    /// its result and output.
+    fn staged(
+        lab: &Landed,
+        authority: &super::super::transfer::Authority,
+        operation: &str,
+    ) -> (Result<Value, ApiError>, Vec<u8>) {
+        let mut out = Vec::new();
+        let result = transfer_stage_verb(
+            lab.operations(),
+            lab.objects(),
+            authority,
+            operation,
+            ATTEMPT,
+            &mut out,
+        );
+        (result, out)
+    }
+
+    /// The one reservation claim T's phase two wrote, in the operation
+    /// records' store: its name, and its exact bytes and ETag.
+    fn reservation_claim(lab: &Landed) -> (String, Vec<u8>, String) {
+        let names = lab
+            .memory()
+            .list("ops/failover/failover-reservations/")
+            .unwrap();
+        let [name] = names.as_slice() else {
+            panic!("one claim: {names:?}")
+        };
+        let blob = lab.memory().get(name, 1 << 20).unwrap();
+        (name.clone(), blob.bytes, blob.etag)
+    }
+
+    /// Every object in `store`, with its ETag.
+    fn objects_of(store: &Memory) -> Vec<(String, String)> {
+        store
+            .names()
+            .into_iter()
+            .map(|name| {
+                let etag = store.get(&name, 1 << 20).unwrap().etag;
+                (name, etag)
+            })
+            .collect()
+    }
+
+    /// Amendment 3 P3: the one stage line names the transfer, the attempt,
+    /// the fence the next suffix claim takes (the journal's plus one), and
+    /// the reservation claim T ran under, by its name, ETag and exact
+    /// bytes, read through the operation records' store. Nothing is
+    /// written, and the next claim from that predecessor takes exactly
+    /// that fence.
+    #[test]
+    fn e7_transfer_stage_prints_the_stage_the_next_claim_takes() {
+        let (lab, store, authority) = transferred(true);
+        let operation = lab.intent().operation_id.clone();
+        let (name, bytes, etag) = reservation_claim(&lab);
+        let fence = lab.operations().journal(&operation).unwrap().fence + 1;
+        let before = (objects_of(lab.memory()), objects_of(&store));
+        let (result, out) = staged(&lab, &authority, &operation);
+        result.unwrap();
+        let expected = line(
+            C4_STAGE_MARKER,
+            &transfer_stage(
+                &lab.intent().tenant_id,
+                &operation,
+                ATTEMPT,
+                fence,
+                &name,
+                &etag,
+                &bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected + "\n");
+        assert_eq!(
+            (objects_of(lab.memory()), objects_of(&store)),
+            before,
+            "it writes nothing"
+        );
+        assert_eq!(lab.claim(ATTEMPT).unwrap().fence_generation(), fence);
+    }
+
+    /// The stage needs the transfer's own authority, and a suffix: another
+    /// authority prefix is `lifecycle_target_mismatch`, and a headless
+    /// transfer of an unrouted tenant, which ends at T, is
+    /// `suffix_headless`. An unknown operation is `operation_not_found`,
+    /// and so is a malformed operation ID, before any store request.
+    /// Nothing is printed.
+    #[test]
+    fn e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let (lab, store, _) = transferred(true);
+        let operation = lab.intent().operation_id.clone();
+        let other = super::super::transfer::Authority::new(
+            store,
+            "other/",
+            "https://target.example/container",
+        );
+        let (headless, _, authority) = transferred(false);
+        let unknown = "f".repeat(32);
+        for (lab, authority, operation, code) in [
+            (
+                &lab,
+                &other,
+                operation.as_str(),
+                "lifecycle_target_mismatch",
+            ),
+            (
+                &headless,
+                &authority,
+                headless.intent().operation_id.as_str(),
+                "suffix_headless",
+            ),
+            (
+                &headless,
+                &authority,
+                unknown.as_str(),
+                "operation_not_found",
+            ),
+        ] {
+            let (result, out) = staged(lab, authority, operation);
+            assert_eq!(result.unwrap_err().code, code, "{operation}");
+            assert!(out.is_empty(), "{operation}");
+        }
+        headless
+            .memory()
+            .fault(Op::Get, "", Fault::Refuse, 0, usize::MAX);
+        let (result, out) = staged(&headless, &authority, "not-an-operation");
+        assert_eq!(result.unwrap_err().code, "operation_not_found");
+        assert!(out.is_empty());
+    }
+
+    /// The reservation is resolved again after its claim's bytes are read,
+    /// so the line is printed only while that claim is still the one T ran
+    /// under. Here that second resolution cannot read the claim: 503
+    /// `transfer_indeterminate`, and nothing is printed. A first world pins
+    /// the read count (one read per resolution, and the verb's own), so
+    /// the fault in the second lands on the second resolution.
+    #[test]
+    fn e7_transfer_stage_resolves_the_reservation_again_after_reading_its_claim() {
+        use crate::server::cloud_backup::{
+            StoreError,
+            fake::{Fault, Op},
+        };
+        let (pinned, _, authority) = transferred(true);
+        let (name, _, _) = reservation_claim(&pinned);
+        pinned.memory().fault(Op::Get, &name, Fault::Before, 3, 1);
+        let (result, out) = staged(&pinned, &authority, &pinned.intent().operation_id);
+        result.unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
+        assert!(matches!(
+            pinned.memory().get(&name, 1 << 20),
+            Err(StoreError::Unknown(_))
+        ));
+        let (lab, _, authority) = transferred(true);
+        let (name, _, _) = reservation_claim(&lab);
+        lab.memory().fault(Op::Get, &name, Fault::Before, 2, 1);
+        let (result, out) = staged(&lab, &authority, &lab.intent().operation_id);
+        assert_eq!(result.unwrap_err().code, "transfer_indeterminate");
+        assert!(out.is_empty());
+    }
+
+    /// The CLI stage verb takes the operation and the authority target,
+    /// beside the flags every verb takes, and refuses anything else before
+    /// the admin directory is touched.
+    #[test]
+    fn e7_the_cli_stage_verb_takes_the_operation_and_the_authority_target() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .chain(&[
+                    "--target-file",
+                    "missing-target.json",
+                    "--object",
+                    "control/state.json",
+                    "--admin-dir",
+                    "missing-admin",
+                ])
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        let operation = "2".repeat(32);
+        let rows: [(&[&str], &str); 4] = [
+            (
+                &["transfer-stage", "--operation", &operation],
+                "--authority-target-file is required",
+            ),
+            (
+                &["transfer-stage", "--authority-target-file", "t.json"],
+                "--operation is required",
+            ),
+            (
+                &[
+                    "transfer-stage",
+                    "--operation",
+                    &operation,
+                    "--authority-target-file",
+                    "t.json",
+                    "--tenant",
+                    TENANT,
+                ],
+                "is not an option of this command",
+            ),
+            (
+                &[
+                    "transfer-stage",
+                    "--operation",
+                    &operation,
+                    "--authority-target-file",
+                    "missing-authority.json",
+                ],
+                "invalid_target: the authority target file could not be read consistently",
+            ),
+        ];
+        for (refused, detail) in rows {
+            let error = super::super::tenant_deployment_command(&args(refused)).unwrap_err();
+            assert!(error.contains(detail), "{refused:?}: {error}");
         }
     }
 }
