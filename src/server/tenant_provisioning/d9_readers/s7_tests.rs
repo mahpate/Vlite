@@ -83,10 +83,12 @@ impl Fixture {
             "test alpha::one ... ok",
             "test beta ... ok",
             "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s",
+            "tested-executable ha_target sha256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             "##[endgroup]",
             "##[group]lib (1 named tests)",
             "test gamma::three ... ok",
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s",
+            "tested-executable lib sha256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
             "##[endgroup]",
         ];
         let log = lines
@@ -140,6 +142,21 @@ impl Fixture {
         verify_s7_result(&self.binding, &self.s7, &expectation(), &|r, max| {
             read_object(&objects, r, max)
         })
+    }
+
+    fn replace_executable(&mut self, target: &str, replacement: &str) {
+        let exe = self.w2["tested_executables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|exe| exe["target"] == target)
+            .unwrap();
+        let line = format!(
+            "tested-executable {target} sha256={}",
+            exe["sha256"].as_str().unwrap()
+        );
+        assert!(self.log.contains(&line));
+        self.log = self.log.replace(&line, replacement);
     }
 }
 
@@ -446,6 +463,113 @@ fn tested_executables_must_match_required_targets_once_sorted() {
         edit(&mut f);
         refused(f.check());
     }
+}
+
+#[test]
+fn executable_log_line_is_required_in_each_target_section() {
+    for target in ["ha_target", "lib"] {
+        let mut f = Fixture::new();
+        f.replace_executable(target, "");
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_line_must_be_unique() {
+    for (target, hash) in [("ha_target", "d".repeat(64)), ("lib", "e".repeat(64))] {
+        let mut f = Fixture::new();
+        let line = format!("tested-executable {target} sha256={hash}");
+        f.replace_executable(target, &format!("{line}\n{PREFIX}{line}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_target_must_match_current_section() {
+    for (target, other, hash) in [
+        ("ha_target", "lib", "d".repeat(64)),
+        ("lib", "ha_target", "e".repeat(64)),
+    ] {
+        let mut f = Fixture::new();
+        f.replace_executable(target, &format!("tested-executable {other} sha256={hash}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_hash_must_match_w2() {
+    for target in ["ha_target", "lib"] {
+        let mut f = Fixture::new();
+        f.replace_executable(
+            target,
+            &format!("tested-executable {target} sha256={}", "f".repeat(64)),
+        );
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_uppercase_hex_refuses() {
+    let mut f = Fixture::new();
+    f.replace_executable(
+        "ha_target",
+        &format!("tested-executable ha_target sha256={}", "D".repeat(64)),
+    );
+    refused(f.check());
+}
+
+#[test]
+fn executable_log_short_hex_refuses() {
+    let mut f = Fixture::new();
+    f.replace_executable(
+        "lib",
+        &format!("tested-executable lib sha256={}", "e".repeat(63)),
+    );
+    refused(f.check());
+}
+
+#[test]
+fn executable_log_fields_and_spacing_are_exact() {
+    for replacement in [
+        format!(
+            "tested-executable ha_target sha256={} extra",
+            "d".repeat(64)
+        ),
+        "tested-executable ha_target".into(),
+        format!("tested-executable  ha_target sha256={}", "d".repeat(64)),
+        format!("tested-executable ha_target  sha256={}", "d".repeat(64)),
+        format!("tested-executable ha_target sha256={} ", "d".repeat(64)),
+        format!("tested-executable ha_target sha256=\t{}", "d".repeat(64)),
+    ] {
+        let mut f = Fixture::new();
+        // A valid line follows so malformed-line rejection is not just the missing-line gate.
+        let valid = format!("tested-executable ha_target sha256={}", "d".repeat(64));
+        f.replace_executable("ha_target", &format!("{replacement}\n{PREFIX}{valid}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_lines_in_non_required_section_are_ignored() {
+    let mut f = Fixture::new();
+    f.log = format!(
+        "{PREFIX}##[group]unrelated\n{PREFIX}tested-executable malformed\n\
+         {PREFIX}tested-executable lib sha256={}\n{PREFIX}##[endgroup]\n{}",
+        "f".repeat(64),
+        f.log
+    );
+    f.check().unwrap();
+}
+
+#[test]
+fn executable_log_lines_outside_sections_are_ignored() {
+    let mut f = Fixture::new();
+    f.log = format!(
+        "{PREFIX}tested-executable malformed\n{}{PREFIX}tested-executable lib sha256={}\n",
+        f.log,
+        "f".repeat(64)
+    );
+    f.check().unwrap();
 }
 
 #[test]
