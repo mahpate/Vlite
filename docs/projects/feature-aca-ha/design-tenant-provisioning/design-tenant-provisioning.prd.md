@@ -3750,6 +3750,40 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
 The residuals are unchanged, and production C4 stays NOT PASSED.
 
+# Decision 41: D9 v1, G's readers, the acceptance verb and the producers (2026-12-04)
+
+**Context.**
+- At HA `21e9a23b` (batch 52) plus batch 53, 8 of G's 13 `LiveBindings` readers refuse `qualification_missing`.
+- No D9 acceptance verb exists, and the harness has no D9 producer.
+- So no invocation can qualify a suffix, and decision 34's ACA-first minimum can't run.
+
+Sources: pool plan `454b9b8f` (Tasks A and B; Task C was cancelled), and the owner memos of S2 and S3.
+
+**Decision.** [dd009-d9-v1.md](dd009-d9-v1.md) is the frozen v1 contract for the `s8-campaign` domain:
+- **(a) G is unchanged.** Its readers run in one of two modes:
+  - mode (a), at seed preflight: attributed, and only while the record has no base and E has no S2 attempt evidence;
+  - mode (b), at every `work`: the successor is resolved from E's `claim.json` and membership, never "the latest member".
+- **(b) `runtime()`:** a freshly hashed binary, with OS and architecture compiled in. The filesystem and image digest are attributed (S2).
+- **(c) Capacity:** in mode (a), the candidate's retained file. In mode (b), w0's create-only `members/<nonce>.capacity.json`, sampled under its ledger lock before its claim.
+- **(d) `verify_wp_b1()`:** WP-B1's pre-claim seed-origin chain verifier, `load_no_readers_authorization`. The four-argument verifier stays post-claim (S3).
+- **(e) `acceptance_provenance()`:** S3's option A. The publisher is drv by the C4 evidence, plus a revocation marker. This amends 35(b): C4 also refuses unledgered writers on the operations container.
+- **(f) `authorize()`:**
+  - the self-observed managed-identity claims;
+  - the compiled C4 producer policy W1a and D9 acceptor policy W1b, approved only by landing them on HA;
+  - the actor-only control markers.
+- **(g) `verify_prerequisite()`:**
+  - compiled protocol constants, the policy entry and retained CI results, with no ancestry check;
+  - `s3-b2` is accepted with the RS7-B06-spool and D6 S6 residuals.
+- **(h) `verify_s7()`:** the run actor's retained W2 result for the 117 target-qualified required cases.
+- **(i) The verb and requests:**
+  - the verb is `vlite-server tenant-deployment d9-accept`;
+  - every drv step after the checkpoint uses a fixed request locator (W6);
+  - the 0935 start-override ruling is withdrawn;
+  - drv's projected files grow to 4, adding `evidence-target.json`.
+- **(j) Wire and packets:** wire W1a, W1b and W2-W7, product packets P1-P6, and the CI child's harness half, each with an exclusive scope.
+
+Section 4 of that document records the residuals. Gates stay NOT PASSED. Outside `s8-campaign`, D9 stays `qualification_missing`.
+
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
