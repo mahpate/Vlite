@@ -91,12 +91,12 @@ plus `measured-profile`, an S6 `writer_profile` fixture in the
 image-quarantine tests. The module reads them once per process from the
 checkout it sits in, the candidate's own sources, so a lane's new test
 profile refuses without any edit here. A checkout without `src`, `tests` or
-any such literal refuses, so the read never fails open. At `5d287fa4` the
-set is `bootstrap-azurite.1`, `cli-fixture.1`, `m` (from the history tests'
-`"m".repeat(128)`), `measured-profile`, `other`, `probe-round-trip`,
-`s-fixture.1`, `s2-fixture.1`, `test-only-measurement` and `test-profile.1`.
-HA batch 45 adds `lane-a.1`, `measured-s8` and `membership-fixture.1`, which
-the same code refuses unchanged.
+any such literal refuses, so the read never fails open. With HA batch 44
+merged, the set is `bootstrap-azurite.1`, `cli-fixture.1`, `m` (from the
+history tests' `"m".repeat(128)`), `measured-profile`, `membership-fixture.1`,
+`other`, `probe-round-trip`, `s-fixture.1`, `s2-fixture.1`,
+`test-only-measurement` and `test-profile.1`. HA batch 45 adds `lane-a.1` and
+`measured-s8`, which the same code refuses unchanged.
 All byte/inode values are integer JSON tokens in `[0, 18446744073709551615]`,
 without signs, leading zeroes, fractions or exponents.
 C and `additional_peak_inodes` must be positive;
@@ -447,8 +447,8 @@ Evidence, under the conditions above (pwsh 7.6 and Windows PowerShell 5.1,
 | KA02 | `server_writer_authority_cli.rs:51` uses `cli-fixture.2` | Stays green, as designed: all 631 checks pass | 0 |
 
 - **Fresh verify:** a fresh worktree of the pushed head: every HA
-  PowerShell suite passes on pwsh, and the six suites CI runs on 5.1 pass
-  there too (23 runs).
+  PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass
+  there too (27 runs).
 
 ## Wiring left to the S8 owner
 
