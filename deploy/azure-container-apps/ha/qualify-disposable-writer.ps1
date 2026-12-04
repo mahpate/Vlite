@@ -39,8 +39,9 @@ item 6's run actor:
   is the tenant's only transfer, so the plan has no w1 identity, app, grant, body or secret set,
   and w0 alone contends for the bootstrap claim. CR-HA-R3 adds w1 back.
 - (h) The writer profile comes from the authority marker: identity carries the
-  installationId/scopeId/lineage/writerProfile for `authority init --writer-profile`,
-  and S5 maps profileMarker and managedTransfer. There is no profile file.
+  installationId/scopeId/writerProfile for `authority init --writer-profile`,
+  and S5 maps profileMarker and managedTransfer. There is no profile file. The lineage is
+  seed-publish's output (23(c)), so no input names it (decision 35(h) ruling 3).
 - (g) Zero unarchived budgets are valid; both must equal the disposable_writer block
   of the archive policy recorded as configurations.budget.
 - The help capture must contain the frozen S2 help line and every required flag.
@@ -629,7 +630,7 @@ function Test-VLiteS8Inputs {
         # D3 ruling 4 (slice F): hash-only records that the bodies, documents and identity supersede.
         $retired = [ordered]@{
             writer = 'bodies.w0 carries the writer''s command line, and the documents, configurations.budget and the in-run key bundle every file it reads'
-            archiveAuthority = 'documents.archive-target and identity carry the authority store, prefix and lineage'
+            archiveAuthority = 'documents.archive-target and identity carry the authority store and prefix'
             trustGateway = 'documents.gateway-config and backend-trust carry the trust, with its keys generated in-run'
         }
         if ($Inputs.configurations -is [Collections.IDictionary]) {
@@ -657,9 +658,12 @@ function Test-VLiteS8Inputs {
         # Decision 20(h): the identity that `authority init --writer-profile` records. S7a finding 1 (HA batch 45):
         # seed-publish, authority init and the writer start refuse an installation ID that isn't 16 lowercase hex
         # (backup_policy::valid_installation). The seed and binding driver steps pass tenantId as their tenant, which
-        # both verbs require as 32 lowercase hex (tenant_provisioning::is_hex).
-        Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'lineage',
-            'writerProfile') 'identity'
+        # both verbs require as 32 lowercase hex (tenant_provisioning::is_hex). Decision 35(h) ruling 3: seed-publish
+        # generates the lineage (23(c)), so no input names it, and nothing before the seed step reads one.
+        if ($Inputs.identity -is [Collections.IDictionary] -and @($Inputs.identity.Keys) -ccontains 'lineage') {
+            throw "identity.lineage is retired (decision 35(h) ruling 3): seed-publish generates the lineage, and the run identity takes it from the binding step's scope.lineage"
+        }
+        Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'writerProfile') 'identity'
         if ($Inputs.identity.installationId -isnot [string] -or $Inputs.identity.installationId -cnotmatch '\A[0-9a-f]{16}\z') {
             throw 'identity.installationId must be 16 lowercase hex (backup_policy::valid_installation, S7a finding 1)'
         }
@@ -669,7 +673,6 @@ function Test-VLiteS8Inputs {
         if ($Inputs.identity.tenantId -isnot [string] -or $Inputs.identity.tenantId -cnotmatch '\A[0-9a-f]{32}\z') {
             throw 'identity.tenantId must be 32 lowercase hex (seed-publish --tenant-id, campaign-binding --tenant)'
         }
-        if ($Inputs.identity.lineage -cnotmatch '\A[0-9a-f]{16}\z') { throw 'identity.lineage must be 16 lowercase hex (authority init --lineage)' }
         if ($Inputs.identity.writerProfile -cne $script:VLiteS8WriterProfile) {
             throw 'identity.writerProfile must be disposable-v1, the authority marker profile (decision 20h)'
         }

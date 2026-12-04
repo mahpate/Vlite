@@ -58,9 +58,11 @@
 | Writer app w0 | `Microsoft.App/containerApps/vha-s8-R-w0` | yes | 2 |
 | Gateway app gw | `Microsoft.App/containerApps/vha-s8-R-gw` | yes | 2 |
 | Driver job drv | `Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
+| Seed step job | `Microsoft.App/jobs/vha-s8-R-drv-seed` | yes | 1 |
+| Binding step job | `Microsoft.App/jobs/vha-s8-R-drv-binding` | yes | 1 |
 
-- **Counts.** 12 resources, plus 12 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee (an identity's resource ID, or the run actor's object ID), so a retried run derives the same exact IDs.
-- **Driver step jobs** (item 5, F2g; section 8). One more job per driver command line, `Microsoft.App/jobs/vha-s8-R-drv-<step>`, after the driver job in plan order, tagged, at rank 1. Each is plan-owned, so cleanup and postflight cover it, but only as a backstop: its step creates it just in time and deletes it by exact ID once its execution ends. The step catalog stays empty until the driver slice binds its command lines, so today's plan has none and the counts above don't change. A step name is lowercase letters and digits in hyphen-separated words, at most 8 characters with `R`'s 12, because the job name must fit the Container Apps grammar (2-32 characters, starting with a letter and ending alphanumeric). A step that can't fit refuses the plan in every mode, phase 1's too, and no name is ever truncated or hashed.
+- **Counts.** 14 resources, plus 12 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee (an identity's resource ID, or the run actor's object ID), so a retried run derives the same exact IDs.
+- **Driver step jobs** (item 5, F2g; section 8). One more job per driver command line, `Microsoft.App/jobs/vha-s8-R-drv-<step>`, after the driver job in plan order, tagged, at rank 1. Each is plan-owned, so cleanup and postflight cover it, but only as a backstop: its step creates it just in time and deletes it by exact ID once its execution ends. Decision 35(h) ruling 3 (coordinator, 2026-12-04) binds the two steps the product has today, `seed` and `binding` (section 8, "The catalog"), so the plan has their two jobs. A step name is lowercase letters and digits in hyphen-separated words, at most 8 characters with `R`'s 12, because the job name must fit the Container Apps grammar (2-32 characters, starting with a letter and ending alphanumeric). A step that can't fit refuses the plan in every mode, phase 1's too, and no name is ever truncated or hashed.
 - **Nothing else.** No environment, workspace, network, file share or environment storage binding is created, and the reused environment is never written.
 - **No reader** (decision 32; F2e ruling 1). Readers on seeded tenants are absent, so the plan has no reader identity, app, grant, body or secret set, and no reader control container. CR-HA-R1 adds back what it needs (section 2).
 - **No second writer** (decision 35(h); coordinator ruling 2026-12-03). The seeded bootstrap is the tenant's only transfer, so the plan has no w1 identity, app, grant, body or secret set, and w0 is its one writer. w1 is deferred with the BLOCKED second-transfer rows, and CR-HA-R3 adds it back (section 2).
@@ -104,10 +106,11 @@ Built-in roles only, with no conditions, each at the exact registry or container
   - Each test needs expected = passed, with 0 ignored. Every artifact needs at least one test.
 - **Image.** `image.reference` is a `repository@sha256:<64 hex>` digest for `linux/amd64`, equal to the phase-1 receipt's (`Test-VLiteS8ImageReceipt`).
 - **Help and flags** (G2). `configurations.localImageHelp`, the image's own help output, contains the frozen S2 help line. Every flag in `flags` appears in it, and the list includes `--writer-profile` and `--writer-image-root`.
-- **Identity** (20(h)). `installationId`, `scopeId`, a 16-hex `lineage` and `writerProfile: disposable-v1`, as seed-publish records them.
+- **Identity** (20(h)). `installationId`, `scopeId`, `tenantId` and `writerProfile: disposable-v1`, as seed-publish records them.
   - `installationId` is 16 lowercase hex: S7a finding 1 (HA batch 45) makes seed-publish, `authority init` and the writer start refuse any other (`backup_policy::valid_installation`).
   - `tenantId` is 32 lowercase hex, because the seed and binding driver steps pass it as their tenant (`seed-publish --tenant-id`, `campaign-binding --tenant`; `tenant_provisioning::is_hex`).
   - The qualify suite drift-guards both rules against the product's source.
+  - No `lineage` (decision 35(h) ruling 3). seed-publish generates the lineage (23(c)), so no input can know it, and an input that names one refuses as retired. The run identity takes its lineage from the binding step's product half (`scope.lineage`), after the seed step. The qualify suite checks that nothing before the seed step reads a lineage: no module the run executes before it names one outside its comments, except the retired-input refusal, and the evidence module names it only in its post-seed readers (authority show, the writer-image witness events and their run identity).
 - **Limits** (G1, 20(g)).
   - `commitBudget` and `byteBudget` are nonnegative (zero is valid). Each equals the archive policy's `disposable_writer` block (`configurations.budget`), which must also set `drill_every: 0` and `retention_enabled: false` (12b).
   - `reserveBytes`, `maxReplicas`, `costUsd`, `activeSeconds` and `cleanupSeconds` must be positive. Nothing enforces the last three yet: that is the driver's.
@@ -115,11 +118,13 @@ Built-in roles only, with no conditions, each at the exact registry or container
 - **Bodies** (`Assert-VLiteS8Body`). One redacted body per role (w0, gw, drv), carrying secret names only. A `bodies.rd` refuses as retired (decision 32, F2f), and a `bodies.w1` as deferred (decision 35(h)).
   - Each body is in the reused environment and `westus2`, uses only its own run identity and pulls only the phase-1 digest. It sets no registry (the harness binds the run ACR) and carries no measurement tag.
   - No file share (volumes are Secret or EmptyDir), no public ingress, no `VLITE_HA_CONTROL` (barriers are S7-only, 20(b)) and no secret read from an environment variable.
-  - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`).
+  - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`). drv's set is decision 25 ruling 1's two targets plus `archive-policy-g1` (decision 35(h) ruling 3), because its seed step's seed-publish requires `--archive-policy-file`; the value is w0's exact bytes.
   - Its container's `command` is exactly `["/usr/local/bin/vlite-server"]`: no shell and no flag outside `args`, so the role checks below see the server's whole command line (F2d).
   - w0 runs `--writer-profile disposable-v1 --serve-mode writer`, with `--writer-image-root` under `/data` (ruling A). It configures no memory bindings, by flag or environment variable (`--memory-bindings-file`, `VLITE_MEMORY_BINDINGS_FILE`; decision 27(a), F2 ruling 4), and the product's startup refusal stays the backstop. gw runs `gateway`.
     - The driver job is one manual execution: parallelism 1, completions 1, retries 0 and no ingress. The writer has at most one replica. gw has at most `limits.maxReplicas`, which must equal `documents.gateway-config`'s `max_replicas`.
 - **Documents** (decision 25). `archive-target`, `backend-trust`, `control-target` and `gateway-config`, projected as secrets. The targets must name the run account and its containers.
+  - The control object that `gateway-config` and `backend-trust` name follows `control_state::valid_object_name` without a slash: 1-128 of `[a-z0-9._-]`, not `.` or `..`, and none of the coordination protocols' own objects. The binding step passes it as `campaign-binding --object` (decision 35(h) ruling 3).
+  - The archive policy, `configurations.budget`, is projected to w0 and drv, and is schema-checked (`Assert-VLiteS8ArchivePolicy`; decision 35(h) ruling 3). It holds only `backup_policy.rs` Policy's fields, whose structs each deny unknown fields, so it carries no credential field. Its target must be exactly `documents.archive-target`'s account, auth, container, coordination container and prefix, which seed-publish and the writer require (`check_writer_target`), and it must set `enabled` and `archive.enabled` to true (`read_writer_policy`). The qualify suite drift-guards the fields and both checks.
 - **Tools** (D3 ruling 1). `tools.vliteServer` is the harness's own build of `candidateSha` (Tool mode), pinned by SHA-256. Its build receipt, `tools.vliteServerBuild`, is checked again against the binary (section 5).
 - **Retention and approvals.** The evidence location, duration, ACL and reviewer, and the approvals record by hash.
 - Validation checks artifacts and hashes, not whether an approval or a test report is true.
@@ -293,12 +298,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2321 checks | 2321 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2505 checks | 2505 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 597 checks | 597 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 469 checks | 469 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 471 checks | 471 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 534 checks | 534 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 631 checks | 631 checks |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
+| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 178 checks | 178 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service | 325 checks | 325 checks |
 | `s8-log-channel.test.ps1` | `s8-log-channel.ps1`, a driver step's output lines and the Log Analytics preflight (not yet wired), against a fake query API | 349 checks | 349 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
@@ -440,6 +445,59 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 4 edits against `s8-c4-evidence.test.ps1`: the fixture's evidence-grant filter dropped (C01), which changes three worked vectors (foundation, live and objects) and packet B's ledger rule; the old container append back (C02); and drv's evidence Reader dropped or a w0 evidence Reader added in the harness (C03, C04), which the real-grants check catches;
     - on Windows PowerShell 5.1, the six scenarios edits, the four C4 edits and seven decoder, probe and actor-check edits (H08, H21, H22 and H26-H29) are killed too, and the three controls survive;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+- **Evidence for the seed and binding driver steps** (decision 35(h) ruling 3, coordinator ruling 2026-12-04), under the same conditions:
+  - change: the production catalog binds the two drv steps the product has today (section 8, "Driver step jobs").
+    - The seed step runs `authority seed-publish` of the ABSENT seed, approved for no readers, on drv's own archive target and policy. It stages in `/data` and pins 8 dimensions.
+    - The binding step runs S5's read-only `tenant-deployment campaign-binding` over the control object, with the image's `/admin`.
+    - Their values are the run identity's `installationId`, `scopeId` and `tenantId`, the seed ID derived from the run ID, and the control object. Each follows the product's own check.
+    - The plan owns their two jobs: 14 resources (section 1).
+    - Only seed-publish may pass `--dimensions`, and only 8. An argument that names a path must be one of drv's projected files, `/data` or `/admin`.
+    - drv projects `archive-policy-g1`, w0's exact bytes, and the policy is schema-checked: only `backup_policy.rs`'s fields, on `documents.archive-target`'s own target, enabled and archiving (section 1, Documents). The control object follows `control_state::valid_object_name` without a slash.
+    - `identity.lineage` is retired: seed-publish generates the lineage. No module the run executes before the seed step names one outside its comments.
+    - Each transfer's steps wait for item 8;
+  - green, on both shells: `qualify-disposable-writer.test.ps1` passes 2505 checks and `s8-arm-transport.test.ps1` 471. The other six S8 suites keep their counts: `s8-scenarios.test.ps1` 597, `s8-c4-evidence.test.ps1` 534, `s8-capacity.test.ps1` 631, `s8-disposable-writer-evidence.test.ps1` 178, `s8-evidence-store.test.ps1` 325 and `s8-log-channel.test.ps1` 349;
+  - the counts, compared call site by call site with an instrumented copy of each version, against the base `625e57d7`. There the two suites counted 2340 and 469. Before this commit, this section's table still showed H1's 2321 and 173, which missed `6ee9548d`'s identity checks (19 and 5);
+    - `qualify-disposable-writer.test.ps1` has 165 more:
+      - 61 come from case tables. 30 new manifest cases have two checks each: 23 policy-schema refusals, 6 control-object refusals, and the two retired-lineage refusals that replace the old lineage grammar's one. The new valid policy variant adds one;
+      - 12 come from loops over more entries: one check per ARM call (10, the two step jobs), and drv's third secret in the per-secret and ledger-file checks;
+      - 50 check the catalog: the catalog exactly; the binding job's name and the seed's dimensions; the seed ID's goldens and six refused run IDs; the seed step's admission; 12 refused values and 13 refused objects; 14 refused catalog entries (six on `--dimensions`, eight on paths); and the directories;
+      - 29 are drift guards:
+        - seed-publish's flags, required flags and checks;
+        - its empty manifest and `MAX_DIMENSIONS`;
+        - campaign-binding's flags and its required arm;
+        - each step's flags against the product's (2), and one value per flag (14);
+        - `valid_object_name`;
+        - the Dockerfile's `/data` and `/admin`;
+        - the four policy structs and the policy's admission;
+      - 12 guard the lineage: one per pre-seed module (11), plus the evidence module's readers;
+      - 2 check drv's secrets: the closed sets, and its policy's bytes;
+      - 3 are replaced one for one:
+        - drv's values;
+        - the resource count (12 to 14);
+        - the capacity check, now 2.5 cores and one step job with the catalog, and 2 and none without;
+      - 1 is dropped: the empty production catalog's;
+    - `s8-arm-transport.test.ps1` has 2 more, from its unchanged suite: one check per plan entry (24 to 26);
+  - red first: the final suite, with its assertions made non-fatal, run against the base on pwsh:
+    - as committed, it evaluated 2373 checks: 345 failed and 20 threw. The base still requires `identity.lineage`, so most cases refuse for that before their own reason;
+    - with the fixture's lineage restored, it evaluated 2459 checks: 104 failed and 9 threw. The failures, each on its own new behavior:
+      - the policy schema (46, two per case);
+      - the retired lineage (3), and its token guard (1);
+      - the control object (10). The base already refused the 129-character name;
+      - the plan's 14 resources (2);
+      - the secret sets, drv's values, its policy's bytes and the injection evidence (4);
+      - the catalog (2) and the seed ID (6);
+      - the object grammar (13);
+      - the drift guards on the seed's empty manifest and the directories (2);
+      - the capacity check (1);
+      - the dimension and path refusals (6 and 8).
+
+      The nine throws are the base's missing seed-ID function and catalog steps, which also skip the 12 seed-value cases;
+  - mutants: 47, each run on both shells against `qualify-disposable-writer.test.ps1`, one at a time in each scratch worktree, with each file restored byte for byte after its run. On pwsh the owner ran eight, and three scratch worktrees in parallel the other 39; on Windows PowerShell 5.1 a pool worker ran all 47 in three (pool plan `f2348b64`). All are killed on both shells except the comment-only control H00. H16 is killed as the catalog loads, before any check runs, by the path rule's refusal of `/run/vlite/archive-policy.json`; the owner re-ran it on 5.1 with the same refusal:
+    - 16 edits to `s8-driver-steps.ps1`: `--dimensions` unchecked (H01), admitted for another verb (H02) or with another count (H03); the path rule dropped (H04), widened to any name under `/run/vlite` (H05), or given w0's files (H06); the seed ID's domain tag (H07), its second 32 characters (H08) or an unchecked run ID (H09); each value grammar (H12-H15); a step job's cores counted without a catalog (H31); the seed step without `--tenant-id` and `--approve-no-readers` (H32); and the binding step's admin directory moved to `/data` (H33);
+    - 15 edits to `s8-secrets.ps1`: the control object in uppercase (H10), one of the protocols' own objects (H11), or checked at run time with a wider grammar (H28); drv without `archive-policy-g1` (H16), with a fourth secret (H17), or with other policy bytes than w0's (H18); and the policy schema: an unknown field (H19), the archive or disposable-writer block unchecked (H20, H21), the target's keys unchecked (H22), its values unchecked (H23) or compared case-insensitively (H24), `enabled` or `archive.enabled` unchecked (H25, H26), and the policy unchecked (H27);
+    - 2 edits to the harness: the retired lineage refused for another reason (H29), and a pre-seed read of `identity.lineage`, which the token guard catches (H30);
+    - 13 edits to the product's source and the Dockerfile, which the drift guards catch: seed-publish's allowed flags (R01) and required `--staging-dir` (R02), `ABSENT_V1` (R03), campaign-binding's allowed flags (R04) and required `--admin-dir` (R05), `MAX_DIMENSIONS` (R06), the seed's empty manifest (R07), `valid_object_name`'s protocol objects (R08), the Dockerfile's `/admin` (R09), a policy field (R10), the archive target's no-secret statement (R11), and the policy's target prefix and enabled checks (R12, R13);
+  - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
@@ -631,7 +689,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - **Findings and rulings.** The coordinator ruled on each E4 finding (2026-12-02), and E4b implements the rulings.
   1. **A true fresh install isn't live-qualified** (E4 ruling 1).
      - The run's one authority target is w0's, so the run has one tenant, and that tenant is the seeded one.
-     - `authority init --writer-profile disposable-v1` there would create the record with the inputs' lineage, and seed-publish would then refuse it (`authority_identity_mismatch`).
+     - `authority init --writer-profile disposable-v1` there would create the record with a lineage the operator chose (an input until decision 35(h) ruling 3 retired it), and seed-publish would then refuse it (`authority_identity_mismatch`).
      - The row stays offline, covered by S2's fresh-install case (`writer_authority/disposable/tests.rs`), and is recorded as not live-qualified. No second tenant is provisioned for it.
   2. **On the seeded path, w0 refuses `writer_authority_missing`, then `writer_authority_claimed`** (E4 ruling 2 and ruling A).
      - E4's rows used w0 as a disposable writer, but body admission still required decision 20(a)'s legacy seed writer. As admitted, w0 could never serve: its archive policy has the `disposable_writer` block, and a legacy start refuses it (`invalid_arguments: archive_policy_invalid`, `archive_admission.rs` `bind`) before reading the authority. Ruling A makes w0 a second disposable-v1 writer, with w1's body rule and the same secrets.
@@ -785,7 +843,16 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   6. **Capacity.** Section 1, phase 2's step 4: the consumption-core quota, with one step job at drv's cpu as the largest step concurrency, because a step deletes its job before it returns.
   7. **Tests.** Recording-mock tests against the fake ARM, with mutants (section 4, F2g).
   - **The safety rules** (`dd009-s8-safety.md`; the coordinator's ruling for F2g's rebase, 2026-12-03). A step job's create and delete are the main path's, so they carry its rules. The PUT sends `If-None-Match: *`, and the first confirmation needs `systemData` to prove a genuine create (F1). The DELETE follows a readback that must still show the recorded `createdAt`, and sends `If-Match` with that readback's ETag (F2). An accepted request's operation URL is journaled with its kind before its first poll, then polled to its end (F6, S1). A 409 or 412 marks the record foreign, and a foreign job is never started, adopted or deleted. A delete that a crash interrupted is reconciled by the next cleanup from the ledger file (F4, S3). The suite checks each on a step job, with mutants (section 4). If a Job's readback carries no ETag, as F2g's reading of the Jobs API says, its DELETE goes without `If-Match`; `dd009-s8-safety.md` records that residual.
-  - **The catalog** (`$script:VLiteS8DriverSteps`) is empty until the driver slice binds its command lines (S5 slice E; D3 rulings 3 and 4), so today's plan has no step job. A step may run only an offline verb (`authority`, `tenant-deployment` or `control-state`), never a server, the gateway, `gateway-keygen` or failover.
+  - **The catalog** (`$script:VLiteS8DriverSteps`; decision 35(h) ruling 3, coordinator, 2026-12-04). It binds the two drv steps the product has today; each transfer's `transfer-stage`, live C4 and `work` steps wait for item 8. A step may run only an offline verb (`authority`, `tenant-deployment` or `control-state`), never a server, the gateway, `gateway-keygen` or failover.
+    - `seed`: `authority seed-publish --target-file /run/vlite/archive-target.json --installation-id <installation> --scope-id <scope> --archive-policy-file /run/vlite/archive-policy.json --staging-dir /data --seed-id <seed> --dimensions 8 --tenant-id <tenant> --approve-no-readers absent-v1`. This is the ABSENT seed (WP-B1, decision 32(b)), approved for no readers. It passes no shared key, because the account allows none. The seed ID is derived (`Get-VLiteS8SeedId`): the first 32 hex characters of SHA-256(`vlite.dd009-s8-seed-id/1|R`), so a retried run names the same seed.
+    - `binding`: `tenant-deployment campaign-binding --tenant <tenant> --authority-target-file /run/vlite/archive-target.json --target-file /run/vlite/control-target.json --object <object> --admin-dir /admin`. This is S5's read-only, unaudited verb (2e6cbfee, HA batch 46). Its four marker lines feed the C4 packets, which the h-wiring slice reads.
+    - **Values.** `installation` is 16 lowercase hex (`valid_installation`), `scope` follows `identity.scopeId`'s rule, `seed` and `tenant` are 32 lowercase hex (`is_hex`), and `object` follows `valid_object_name` without a slash. Each is admitted at its step from the run identity, the seed ID or the control object.
+    - **Admission.** Only the seed passes `--dimensions`, and only 8, because it publishes the empty manifest and writes no vectors; a vector-writing row would take its dimension from an input. A step names no path except drv's projected files under `/run/vlite` and two directories: `/data` (drv's EmptyDir, the seed's staging) and `/admin` (the image's runtime stage; campaign-binding's admin directory).
+    - **Drift guards** (qualify suite), against the product's source:
+      - the allowed flags (`writer_authority.rs`, `tenant_provisioning/admin.rs`) and the required ones (`seed_publication.rs` `command`, admin.rs);
+      - `ABSENT_V1`, `MAX_DIMENSIONS` and the empty, unencrypted seed (`SeedConfig::new`);
+      - `valid_object_name`;
+      - the Dockerfile's `/data` and `/admin` for uid 10001.
   - `Get-VLiteS8DriverStepCommands` lists one step's 17 commands: its 15 requests, with the main path's conditional headers on its PUT and its DELETE, and after each of them the operation polls an accepted request adds. `Assert-VLiteS8CommandScope` admits them, with a start only for the run's own step jobs. `-Mode Plan` doesn't print them yet: the driver slice adds them with the scenario steps.
   - **Rejected: an update before each start.** The Jobs API's PUT and PATCH take no `If-Match` header, and a Job carries no `etag` (API 2026-07-01), so the update can't be ETag-conditioned. drv would also become mutable, with a new ledger operation for each update.
 - **The capacity record.** The numbers the probe can't measure come from an approved input record that replaces the hash-only `configurations.capacity` (G12): `measurement_profile_id`, the budget C, the headroom H, the free reserve, the six-field restore envelope and the largest snapshot spool L. It is pinned by hash and listed in `approvals`. No fixture or test value is admitted (24(d): no defaults and no fixture profiles). So every test profile the product's own sources use refuses: each `measurement_profile_id` literal in a Rust source under `src` or `tests`, such as `test-profile.1` or `s2-fixture.1`, and `measured-profile`, an S6 `writer_profile` fixture in the image-quarantine tests. The module reads them from its checkout, so a new test profile refuses without an edit (`dd009-s8-capacity.md`).
@@ -844,5 +911,5 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 - No slice made an Azure call (not even a read), dispatched CI or changed a PRD.
 - No live inventory was taken. The originals and the `ME_` group are decision 20(e)'s, from the coordinator's read-only baseline at 2026-12-02T09:14:46Z, and phase 1 reads them again before its first create. Current quota, permissions and prices are unverified.
-- The scenario driver, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8). The driver step jobs are implemented and tested offline (F2g, section 8), but their catalog stays empty until the driver slice binds its command lines. The reader is absent by decision 32, and F2f dropped its footprint from the plan (section 2).
+- The scenario driver, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8). The driver step jobs are implemented and tested offline (F2g, section 8), and their catalog binds the seed and binding steps (decision 35(h) ruling 3); the h-wiring slice wires them into phase 2, and each transfer's steps wait for item 8. The reader is absent by decision 32, and F2f dropped its footprint from the plan (section 2).
 - Decision 33(d) blocks the second-transfer rows (S8-05, S8-06A, S8-08, S8-11 and S8-12), so the bootstrap is the only transfer S8 runs, and its suffix stays `Pending` (section 6, finding 12). The second writer w1, which a second transfer would start, is deferred with them by decision 35(h), and its footprint is dropped from the plan; CR-HA-R3 adds it back (section 2).
