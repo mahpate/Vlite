@@ -72,6 +72,10 @@ function New-VLiteS8FakeArm {
         DeleteDelay = 2
         Outcome = 'Succeeded'
         DeleteOutcome = 'Succeeded'
+        # Owner review S1: Container Apps and Jobs deletes answer 202 with a Location header (the
+        # Container Apps Delete REST reference); the other async types answer Azure-AsyncOperation.
+        DeleteOperationKind = @{ 'Microsoft.App/containerApps' = 'Location'; 'Microsoft.App/jobs' = 'Location' }
+        OperationSerial = 0
         ForeignNextLink = $false
         Serial = 0
         EnforceCreate = @{}
@@ -236,6 +240,15 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
     if ($Method -ceq 'GET') {
         if ($Arm.Operations.ContainsKey($Path)) {
             $operation = $Arm.Operations[$Path]
+            if ($operation.kind -ceq 'Location') {
+                # A Location URL: 202 with no body while running, then 204, or the failure's status.
+                if ($operation.remaining -gt 0) { $operation.remaining--; return @{ StatusCode = 202; Body = ''; Headers = @{} } }
+                if ($operation.outcome -ceq 'Succeeded') {
+                    Remove-VLiteS8FakeArmTree $Arm $operation.id
+                    return @{ StatusCode = 204; Body = ''; Headers = @{} }
+                }
+                return (New-VLiteS8FakeArmResponse 500 @{ error = @{ code = 'OperationFailed' } })
+            }
             if ($operation.remaining -gt 0) { $operation.remaining--; return (New-VLiteS8FakeArmResponse 200 @{ status = 'InProgress' }) }
             if ($operation.outcome -ceq 'Succeeded') { Remove-VLiteS8FakeArmTree $Arm $operation.id }
             return (New-VLiteS8FakeArmResponse 200 @{ status = $operation.outcome })
@@ -332,10 +345,13 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
             Remove-VLiteS8FakeArmTree $Arm $item.id
             return (New-VLiteS8FakeArmResponse 200 $null)
         }
-        $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/$($Arm.Serial)?api-version=2024-01-01"
-        $Arm.Operations[$operationPath] = @{ id = $resource; remaining = $Arm.DeleteDelay; outcome = $Arm.DeleteOutcome }
+        $Arm.OperationSerial++
+        $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/$($Arm.OperationSerial)?api-version=2024-01-01"
+        $kind = $(if ($Arm.DeleteOperationKind[$type]) { $Arm.DeleteOperationKind[$type] } else { 'AzureAsyncOperation' })
+        $Arm.Operations[$operationPath] = @{ id = $resource; remaining = $Arm.DeleteDelay; outcome = $Arm.DeleteOutcome; kind = $kind }
         $response = New-VLiteS8FakeArmResponse 202 $null
-        $response.Headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$operationPath"; 'Retry-After' = '1' }
+        $header = $(if ($kind -ceq 'Location') { 'Location' } else { 'Azure-AsyncOperation' })
+        $response.Headers = @{ $header = "https://management.azure.com$operationPath"; 'Retry-After' = '1' }
         return $response
     }
     throw "fake ARM: unexpected method $Method"

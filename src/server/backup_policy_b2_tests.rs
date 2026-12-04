@@ -942,37 +942,50 @@ fn b2_a_failed_settlement_changes_no_outcome() {
     assert_eq!(a.spools().len(), 1);
 }
 
-/// Port section, item 6 (the coordinator's ruling (a)): until C, a
-/// disposable runtime with no port keeps its spools, uncharged, and
-/// registers nothing. Each snapshot adds one database-sized spool.
+/// Port section, item 6, the port-mandatory flip (it lands in the same
+/// batch as C's CR-S3-7 wiring): a disposable runtime without a port
+/// refuses its archive work 503 `writer_attempt_work_unavailable` before
+/// any effect. No spool, no reservation, no store write and no head; only
+/// the runtime's own status in `state.json` records the failure. The latch
+/// stays closed. The worker's first baseline fails the same way.
 #[test]
-fn b2_a_port_less_disposable_runtime_retains_its_spools_uncharged() {
+fn b2_a_port_less_disposable_runtime_refuses_before_any_effect() {
     let a = attempt(0x59, Port::None);
-    a.runtime.run_now(&a.h).unwrap();
-    let first = head(&a.store).unwrap();
-    write(&a.env, 100).unwrap();
-    a.runtime.run_now(&a.h).unwrap();
-    let second = head(&a.store).unwrap();
-    let spools = a.spools();
-    let mut uploaded: Vec<Vec<u8>> = [first, second]
-        .iter()
-        .map(|base| {
-            a.env
-                .data
-                .raw(&baseline_object(&a.env, &base.set_id, cloud::ROLE_DATABASE))
-                .unwrap()
-        })
-        .collect();
-    let mut kept: Vec<Vec<u8>> = spools.into_values().collect();
-    uploaded.sort();
-    kept.sort();
-    assert_eq!(kept, uploaded, "one retained spool per snapshot");
-    assert!(
-        a.events
-            .take()
-            .iter()
-            .all(|event| event.starts_with("meta ") || event.starts_with("data ")),
-        "no port, no port events"
+    let objects = |store: &Memory| store.list("").unwrap();
+    let files = tree(&a.backup_state());
+    let stores = (
+        objects(&a.env.meta),
+        objects(&a.env.data),
+        a.store.read().unwrap(),
+    );
+    let error = a.runtime.run_now(&a.h).unwrap_err();
+    assert_eq!(
+        (error.status, error.code),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_attempt_work_unavailable"
+        ),
+        "{error:?}"
+    );
+    a.runtime.initial_base(&a.h);
+    let after = tree(&a.backup_state());
+    retained(&files, &after, "a refused run");
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        files.keys().collect::<Vec<_>>(),
+        "no spool and no other new file"
+    );
+    let unchanged = (
+        objects(&a.env.meta),
+        objects(&a.env.data),
+        a.store.read().unwrap(),
+    );
+    assert_eq!(unchanged, stores, "no object and no head");
+    assert_eq!(a.events.take(), Vec::<String>::new(), "no store write");
+    let refused = write(&a.env, 1).expect_err("the latch stays closed");
+    assert_eq!(
+        crate::commit_refusal(&refused),
+        Some(crate::CommitRefusal::ArchiveNotReady)
     );
 }
 
@@ -1275,7 +1288,7 @@ fn b2_a_restore_permit_binds_the_attempt_and_covers_the_plan() {
 /// than its bundle: the first baseline, a larger second one, then a
 /// checkpoint. Returns the head and its plan.
 fn restorable(nonce: u8) -> (Attempt, HeadRef, RestorePlan) {
-    let a = attempt(nonce, Port::None);
+    let a = attempt(nonce, Port::Own);
     a.runtime.run_now(&a.h).unwrap();
     grow(&a.env, 100, 8);
     a.runtime.run_now(&a.h).unwrap();

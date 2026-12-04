@@ -20,12 +20,15 @@ decision 20(e):
   and subscription grants; they are out of scope, so they are dropped;
 - routes, storages and Dapr components of the reused environment. A storage or component that
   names a run resource is a shared reference; all of them, with both original environments and
-  the original app, NSG rules, VNET configuration and workspace SKU/retention, form the
-  safety projection that cleanup and postflight compare.
+  the original app, NSG rules, the VNET's address space and subnet configuration (owner review
+  S4: configuration fields only, never derived back-references) and workspace SKU/retention, form
+  the safety projection that cleanup and postflight compare.
 PrincipalAssignments separately lists every scope for each strictly validated run principal.
 Conditional requests and systemData detect collisions/replacements where the provider supports
 them; exclusive write use of the resource group is still required. Accepted async operations are
-journaled through onAccepted before polling a validated ARM operation URL to terminal success.
+journaled through onAccepted, URL and kind, before polling a validated ARM operation URL to
+terminal success (owner review S1): an Azure-AsyncOperation URL by its status, a Location URL by
+202 until 200 or 204. A transport polls an operation it saw succeed only once (S2).
 Every list follows nextLink to its end, within a page limit, or the inventory refuses.
 #>
 
@@ -197,6 +200,39 @@ function Resolve-VLiteS8ArmId($State, [string]$Id) {
     return $Id
 }
 
+function Get-VLiteS8ArmOrdinalSorted([object[]]$Items, [scriptblock]$Key) {
+    # Ordinal order, the same on both editions (culture-aware Sort-Object orders some text differently).
+    $keys = [string[]]@(foreach ($item in $Items) { [string](& $Key $item) })
+    $values = [object[]]@($Items)
+    [Array]::Sort($keys, $values, [StringComparer]::Ordinal)
+    return ,$values
+}
+
+function Get-VLiteS8ArmSubnetProjection($Subnet) {
+    # Owner review S4 (coordinator, 2026-12-03): a subnet's configuration only, exactly these fields.
+    # Derived back-references (ipConfigurations, ipConfigurationProfiles, serviceAssociationLinks,
+    # resourceNavigationLinks, privateEndpoints) follow other resources, the run's own environment
+    # scale-out among them, so they are not drift.
+    if ($Subnet -isnot [Collections.IDictionary]) { throw 'malformed original subnet' }
+    $properties = if ($Subnet.properties -is [Collections.IDictionary]) { $Subnet.properties } else { @{} }
+    $delegations = [string[]]@(foreach ($delegation in @($properties.delegations)) {
+        if ($delegation -is [Collections.IDictionary]) { [string]$delegation.properties.serviceName } })
+    [Array]::Sort($delegations, [StringComparer]::Ordinal)
+    $endpoints = @(foreach ($endpoint in @($properties.serviceEndpoints)) {
+        if ($endpoint -is [Collections.IDictionary]) {
+            $locations = [string[]]@(foreach ($location in @($endpoint.locations)) { if ($null -ne $location) { [string]$location } })
+            [Array]::Sort($locations, [StringComparer]::Ordinal)
+            [ordered]@{ service = [string]$endpoint.service; locations = $locations }
+        } })
+    return [ordered]@{ name = [string]$Subnet.name; addressPrefix = $properties.addressPrefix
+        addressPrefixes = $properties.addressPrefixes; delegations = $delegations
+        networkSecurityGroup = $properties.networkSecurityGroup.id; routeTable = $properties.routeTable.id
+        natGateway = $properties.natGateway.id; serviceEndpoints = (Get-VLiteS8ArmOrdinalSorted $endpoints { param($x) $x.service })
+        privateEndpointNetworkPolicies = $properties.privateEndpointNetworkPolicies
+        privateLinkServiceNetworkPolicies = $properties.privateLinkServiceNetworkPolicies
+        defaultOutboundAccess = $properties.defaultOutboundAccess }
+}
+
 function Get-VLiteS8ArmProjection($Value) {
     return (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical (Remove-VLiteS8ArmVolatile $Value)))))
 }
@@ -291,7 +327,9 @@ function Get-VLiteS8ArmInventory($State, [string]$EnvironmentId) {
         $projection = switch -CaseSensitive ($original.type) {
             'Microsoft.Network/networkSecurityGroups' { @{ securityRules = $doc.properties.securityRules } }
             'Microsoft.Network/virtualNetworks' {
-                @{ addressSpace = $doc.properties.addressSpace; subnets = @($doc.properties.subnets) }
+                $subnets = @(foreach ($subnet in @($doc.properties.subnets)) {
+                    if ($null -ne $subnet) { Get-VLiteS8ArmSubnetProjection $subnet } })
+                @{ addressSpace = $doc.properties.addressSpace; subnets = (Get-VLiteS8ArmOrdinalSorted $subnets { param($x) $x.name }) }
             }
             'Microsoft.OperationalInsights/workspaces' { @{ sku = $doc.properties.sku; retentionInDays = $doc.properties.retentionInDays } }
             default { throw 'unknown original security configuration type' }
@@ -391,8 +429,18 @@ function Get-VLiteS8ArmOperationPath([string]$Url) {
     return $uri.PathAndQuery
 }
 
-function Wait-VLiteS8ArmOperation($State, [string]$Url, $Headers = @{}) {
+function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers = @{}, [switch]$AllowFailure) {
+    # Owner review S1 (coordinator, 2026-12-03). An Azure-AsyncOperation URL answers a status:
+    # Succeeded, Failed and Canceled (or the spelling Cancelled) end it, compared without case, and
+    # every other status means running until the deadline. A Location URL answers 202 while running,
+    # with any or no body, then 200 or 204 when done, and the exact GET that follows decides; any
+    # other answer refuses. Returns Succeeded. AllowFailure (S3, delete reconciliation only) returns
+    # Failed instead of refusing for a terminal failure: a failed or canceled status, or a 4xx other
+    # than 408 and 429 (the operation's own failure, or an operation the provider no longer knows).
+    if ($Kind -cnotin @('AzureAsyncOperation', 'Location')) { throw 'unknown ARM operation kind' }
     $path = Get-VLiteS8ArmOperationPath $Url
+    # S2: an operation this transport already saw succeed is not polled again.
+    if ($State.Settled.Contains($Url)) { return 'Succeeded' }
     $elapsed = 0
     while ($true) {
         $delay = $State.PollSeconds
@@ -409,33 +457,41 @@ function Wait-VLiteS8ArmOperation($State, [string]$Url, $Headers = @{}) {
         & $State.Sleep $delay
         $elapsed += $delay
         $response = Invoke-VLiteS8Arm $State 'GET' $path $null
-        if ($response.StatusCode -ne 200 -and $response.StatusCode -ne 202) { throw "ARM operation poll failed: HTTP $($response.StatusCode)" }
-        $doc = Read-VLiteS8ArmDocument $response 'operation'
-        $status = if ($doc.status -is [string]) { $doc.status } else { $doc.properties.provisioningState }
-        if ($status -ceq 'Succeeded') { return }
-        if ($status -cin @('Failed', 'Canceled', 'Cancelled')) { throw "ARM operation $status; refusing" }
-        if ($status -cnotin @('InProgress', 'Running', 'Accepted', 'Deleting', 'Creating', 'Updating')) {
-            throw 'unrecognized ARM operation status'
-        }
+        $code = $response.StatusCode
         $Headers = $response.Headers
+        if ($Kind -ceq 'Location') {
+            if ($code -eq 202) { continue }
+            if ($code -eq 200 -or $code -eq 204) { $null = $State.Settled.Add($Url); return 'Succeeded' }
+        } elseif ($code -eq 200 -or $code -eq 202) {
+            $doc = Read-VLiteS8ArmDocument $response 'operation'
+            if ($doc.status -isnot [string] -or $doc.status.Length -eq 0) { throw 'malformed ARM operation status' }
+            if ($doc.status -ieq 'Succeeded') { $null = $State.Settled.Add($Url); return 'Succeeded' }
+            if ($doc.status -inotin @('Failed', 'Canceled', 'Cancelled')) { continue }
+            if ($AllowFailure) { return 'Failed' }
+            throw "ARM operation $($doc.status); refusing"
+        }
+        if ($AllowFailure -and $code -ge 400 -and $code -lt 500 -and $code -ne 408 -and $code -ne 429) { return 'Failed' }
+        throw "ARM operation poll failed: HTTP $code $(Get-VLiteS8ArmErrorCode $response.Body)".TrimEnd()
     }
 }
 
 function Complete-VLiteS8ArmResponse($State, $Response, $Request) {
+    # The URL is journaled with its kind (onAccepted) before the first poll (S1).
     $url = $null
+    $kind = $null
     if ($Response.StatusCode -in @(201, 202) -and $Response.Headers -is [Collections.IDictionary]) {
-        $url = $Response.Headers['Azure-AsyncOperation']
-        if (-not $url) { $url = $Response.Headers['Location'] }
+        if ($Response.Headers['Azure-AsyncOperation']) { $url = $Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' }
+        elseif ($Response.Headers['Location']) { $url = $Response.Headers['Location']; $kind = 'Location' }
         if ($url) { $null = Get-VLiteS8ArmOperationPath $url }
     }
     if (-not $url -and ($Response.StatusCode -eq 202 -or
         ($Response.StatusCode -eq 201 -and $Request.action -ceq 'DeleteExact'))) {
         throw 'accepted ARM operation has no operation URL; refusing unsettled outcome'
     }
-    if ($Request.onAccepted -is [scriptblock] -and ($url -or $Request.action -ceq 'DeleteExact')) { $null = & $Request.onAccepted $url }
+    if ($Request.onAccepted -is [scriptblock] -and ($url -or $Request.action -ceq 'DeleteExact')) { $null = & $Request.onAccepted $url $kind }
     if ($url) {
-        $State.Operations[$Request.id] = $url
-        Wait-VLiteS8ArmOperation $State $url $Response.Headers
+        $State.Operations[$Request.id] = @{ url = $url; kind = $kind }
+        $null = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers
         $State.Operations.Remove($Request.id)
     }
 }
@@ -492,7 +548,8 @@ function New-VLiteS8ArmTransport {
         if ([string]::IsNullOrWhiteSpace($token) -or $token.Length -lt 8) { throw 'run reference tokens must be specific' }
     }
     $state = @{ Send = $Send; Owned = $owned; Known = $known; KnownTypes = $knownTypes; RunTokens = @($RunTokens); Sleep = $Sleep
-        PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{} }
+        PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}
+        Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
     return {
         param([Collections.IDictionary]$Request)
         if ($Request.action -ceq 'Inventory') { return (Get-VLiteS8ArmInventory $state $Request.environmentId) }
@@ -500,10 +557,21 @@ function New-VLiteS8ArmTransport {
             return ,(Get-VLiteS8ArmList $state (Get-VLiteS8PrincipalAssignmentsPath $Request.principalId))
         }
         if ($Request.action -ceq 'GetExact') {
+            # A journaled operation (URL and kind) settles before the exact GET. reconcile (S3) reports
+            # a terminal failure as operationOutcome = Failed instead of refusing, so the GET decides.
             $url = $Request.operationUrl
-            if (-not $url -and $state.Operations.ContainsKey($Request.id)) { $url = $state.Operations[$Request.id] }
-            if ($url) { Wait-VLiteS8ArmOperation $state $url; $state.Operations.Remove($Request.id) }
-            return (Get-VLiteS8ArmExact $state $Request.id)
+            $kind = $Request.operationKind
+            if (-not $url -and $state.Operations.ContainsKey($Request.id)) {
+                $url = $state.Operations[$Request.id].url; $kind = $state.Operations[$Request.id].kind
+            }
+            $outcome = $null
+            if ($url) {
+                $outcome = Wait-VLiteS8ArmOperation $state $url $kind -AllowFailure:($Request.reconcile -eq $true)
+                $state.Operations.Remove($Request.id)
+            }
+            $readback = Get-VLiteS8ArmExact $state $Request.id
+            if ($null -ne $outcome) { $readback.operationOutcome = $outcome }
+            return $readback
         }
         if ($Request.action -ceq 'CreateExact') { return (Invoke-VLiteS8ArmCreate $state $Request.id $Request.body $Request) }
         if ($Request.action -ceq 'DeleteExact') { return (Invoke-VLiteS8ArmDelete $state $Request.id $Request) }

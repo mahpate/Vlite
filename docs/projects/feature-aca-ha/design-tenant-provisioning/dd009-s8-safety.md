@@ -14,9 +14,9 @@ Paths below are relative to `deploy/azure-container-apps/ha/`.
 | F2: replacement before DELETE | Exact readback returns the ETag (body or response header); the ledger saves the last ownership observation's ETag. DELETE sends that ETag as `If-Match` when available. Pre-delete ownership reads require the saved `createdAt` to match, as well as existing markers, tags and principal bindings. Missing previously observed `systemData` refuses. HTTP 409/412 on either write is not retried or adopted; a delete conflict remains Unknown/foreign. |
 | Exclusive-use precondition | The CLI requires `-AttestExclusiveResourceGroup` for live modes in addition to the unchanged authorization gate. Refusal evidence prints `exclusiveResourceGroup`; every new ledger record carries that boolean from its plan, defaulting to false for unattested offline fixtures. It is immutable through ledger history. No live ledger can currently be produced: both live modes remain refused, with or without the switch. |
 | F3: surviving principal grants | Postflight discovers assignments for every principal retained by ledger history, including after identity deletion. Principal bindings are set-once, so rebuilding latest records does not discard historical principals. It uses `GET /subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=principalId eq '{guid}'` (URL-encoded), following pages. Both request construction and transport validate the exact endpoint, pinned API and lowercase GUID filter. Postflight names all survivors and fails; it never broadens automatic deletion beyond owned IDs in the RG. Unrelated inherited grants remain excluded from the RG inventory and untouched. |
-| F4: interrupted deletion | Cleanup reconciles Dispatched/Unknown deletes before continuing in dependency order. A saved operation URL must settle first. Settled exact absence plus a durable accepted-delete receipt records Absent/Confirmed; a still-present owned incarnation may be re-deleted conditionally; a foreign incarnation refuses. Reconciliation never erases a pending cleanup state while persisting ownership readback. A regression fails the terminal append, reloads the durable journal, and verifies cleanup of a second resource resumes. |
-| F5: baseline drift | Phase-two start, cleanup and postflight compare every saved original/group projection field, including ordinary tags. Inventory additionally reads both NSGs, the VNET and workspace configuration. Existing environment/app projections remain in force. See the exact projection guarantee below. |
-| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`. Before polling, the callback durably journals its validated URL. Polling requires terminal Succeeded before exact resource absence; Failed/Canceled/Cancelled, unknown status, malformed response or deadline exhaustion refuse. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
+| F4: interrupted deletion | Cleanup reconciles Dispatched/Unknown deletes before continuing in dependency order. A saved operation URL must settle first. Settled exact absence plus a durable accepted-delete receipt records Absent/Confirmed; a still-present owned incarnation may be re-deleted conditionally; a foreign incarnation refuses. Reconciliation never erases a pending cleanup state while persisting ownership readback. A regression fails the terminal append, reloads the durable journal, and verifies cleanup of a second resource resumes. Owner review S3: a saved delete operation that ended in a terminal failure no longer blocks reconciliation; the exact GET decides (below). |
+| F5: baseline drift | Phase-two start, cleanup and postflight compare every saved original/group projection field, including ordinary tags. Inventory additionally reads both NSGs, the VNET and workspace configuration. Existing environment/app projections remain in force. See the exact projection guarantee below; owner review S4 narrows the VNET part to configuration fields. |
+| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`. Before polling, the callback durably journals its validated URL, and since owner review S1 the header it came from (`operationKind`/`deleteOperationKind`). Each kind polls by its own contract (S1, below); Failed/Canceled (or Cancelled), a Location error status, a malformed response or deadline exhaustion refuse. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
 | Secret-error qualification | `s8-secrets.ps1` replaces raw keygen stderr with a fixed refusal message and bounded integer exit code, an error ID `VLiteS8.GatewayKeygenFailed`, and structured exception `Data.ExitCode`. No stdout/stderr or result object is attached to the error. The fake keygen returns a synthetic secret in stderr; checks cover the formatted exception, all output streams and the structured exit code. |
 
 `s8-arm-fake.test-helper.ps1` independently models per-type conditional-header enforcement,
@@ -39,7 +39,13 @@ property. Each original saves ID, type, name, location and all tags; both target
 groups save ID, name, location and all tags. Configuration hashes cover:
 
 - both NSGs' complete `securityRules`;
-- VNET `addressSpace` and complete `subnets`, including prefixes, delegations and NSG associations;
+- VNET `addressSpace` and, per subnet (owner review S4), exactly: name, `addressPrefix` and
+  `addressPrefixes`, delegation `serviceName`s, the NSG, route table and NAT gateway IDs,
+  `serviceEndpoints`, `privateEndpointNetworkPolicies`, `privateLinkServiceNetworkPolicies` and
+  `defaultOutboundAccess`. Subnets, delegations and endpoints are compared in ordinal order.
+  Derived back-references (`ipConfigurations`, `ipConfigurationProfiles`,
+  `serviceAssociationLinks`, `resourceNavigationLinks`, `privateEndpoints`) are not projected: they
+  follow other resources, the run's own environment scale-out among them;
 - workspace `sku` and `retentionInDays`;
 - the existing environments' location, infrastructure group, VNET configuration, workload
   profile names/types, logs, zone redundancy and peer authentication;
@@ -92,7 +98,8 @@ Commands were run from the checkout root, with
 `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`.
 All paths in this table are under `deploy/azure-container-apps/ha/`.
 Where a suite has no aggregate assertion counter, its check count is explicitly not reported
-rather than inferred from source or invented.
+rather than inferred from source or invented. Counts are at the owner-review commit (below); the
+pool result had 323 transport checks on both shells and the same counts elsewhere.
 
 | Suite | pwsh checks / exit | Windows PowerShell 5.1 checks / exit |
 |---|---|---|
@@ -103,7 +110,7 @@ rather than inferred from source or invented.
 | `qualify-disposable-writer.test.ps1` | 2053 / 0 | 2053 / 0 |
 | `route-inventory-collection.test.ps1` | count not reported / 0 | not required |
 | `runtime-capability-help.test.ps1` | count not reported / 0 | not required |
-| `s8-arm-transport.test.ps1` | 323 / 0 | 323 / 0 |
+| `s8-arm-transport.test.ps1` | 385 / 0 | 385 / 0 |
 | `s8-disposable-writer-evidence.test.ps1` | 173 / 0 | 173 / 0 |
 | `s8-scenarios.test.ps1` | 568 / 0 | 568 / 0 |
 | `secret-materialization.test.ps1` | count not reported / 0 | not required |
@@ -137,19 +144,104 @@ the working checkout. Each exited 1; there were no survivors or equivalence waiv
 | M14 | Restore raw keygen stderr to exception | Secret-error qualification |
 | M15 | Skip attestation requirement | Exclusive RG attestation Image |
 
+## Owner review (S8 owner, 2026-12-03)
+
+The S8 owner reviewed this result as `9d39abab` (pool result `0bba9ea9` replayed onto batch 34's
+`58f63004`) on pwsh and Windows PowerShell 5.1:
+
+- All 19 suite runs passed: qualify 2053, transport 323, evidence 173 and scenarios 568 checks on
+  both shells.
+- Red against `58f63004`, with the pool's tests placed on the base: 20 of the 23 named transport
+  checks failed, and all 3 qualify checks failed. The three that pass at red (F4 reconciler
+  refuses foreign object; F2 ignoring DELETE precondition retains documented residual; F2
+  precondition conflicts never replay or adopt) accept a refusal pattern that the base's own
+  refusal also matches. M9 and X11 show that the first and third are load-bearing; the residual
+  check records the exclusive-use residual and is not claimed as a regression pin.
+- M1-M6 and M8-M15 were re-run, and each was killed. M7 is as its row says: the exact-RG write
+  guard refuses the attempted delete before ARM.
+- Of thirteen extra mutants, X01, X04, X06 and X09-X12 were killed; X02, X03, X05, X07, X08 and
+  X13 survived.
+
+Offline fixture probes then found four problems (S1-S4); S5 is the surviving extra mutants. The
+coordinator ruled on all five on 2026-12-03, and the owner commit fixes them test-first.
+
+| Finding | Ruling and fix | Checks |
+|---|---|---|
+| S1 (High): Location operations were polled by the Azure-AsyncOperation contract. A storage create (202 with Location) and a Container Apps app or job DELETE (202 with Location and Retry-After) refused with "malformed ARM operation body". | The accepted callback journals the header kind with the URL (`operationKind`, `deleteOperationKind`); a ledger record refuses a URL without a kind, a kind without a URL, and any other kind. A Location URL answers 202 while running, with any or no body (Retry-After is honoured within the bounds), then 200 or 204 when done, and the exact GET decides; any other answer refuses. An Azure-AsyncOperation status of Succeeded, Failed or Canceled (or Cancelled), compared without case, is terminal; every other status means running until the deadline. | S1 Location create polls 202 then 200 and confirms; S1 Location delete polls 202 then 204 and confirms absence; S1 Location error status refuses and stays pending; S1 any other AsyncOperation status runs until a terminal one; S1 ledger operation kinds pair with their URLs; F6 successful operation is polled before exact absence and honors Retry-After (now also asserts the kind) |
+| S2: a confirmed create's operation URL was polled again by every later readback, so an expired URL (404) blocked cleanup for good. | The transport remembers, in process, each operation it saw succeed and does not poll it again. Resolve clears `operationUrl` and `operationKind` when it confirms the create, so a later process never polls it either; the append-only ledger keeps the URL in the earlier records. | S2 a confirmed create does not re-poll its operation |
+| S3: a delete operation that ended Failed, with the resource still present, never re-dispatched, so the reconciler was stuck. | In delete reconciliation only, a terminal failure status, or a 4xx other than 408 and 429 (the operation's own failure, or an operation the provider no longer knows), returns Failed instead of refusing, and the exact GET decides. Present and owned (Resolve) re-dispatches the conditional DELETE; absent after a failure is ambiguous and refuses. 408, 429 and 5xx stay transient: they refuse without any write, and a later run retries. A 409 or 412 on the DELETE itself is still marked foreign. | S3 a failed delete operation re-dispatches a present owned resource; S3 a failed delete operation with the resource absent refuses; S3 reconciliation refuses transient poll errors and lets an unknown operation reach the exact GET |
+| S4: the VNET projection hashed whole subnet objects, so derived back-references, the run's own environment scale-out among them, caused false drift. | The per-subnet field list under "Exact baseline guarantee" above. | S4 subnet back-references are not drift; twelve "S4 subnet ... drift refuses" checks (name, addressPrefix, addressPrefixes, delegation serviceName, NSG, route table, NAT gateway, serviceEndpoints, both network policies, defaultOutboundAccess, VNET addressSpace) |
+| S5: the surviving extra mutants X02, X03, X05, X07 and X08 were coverage gaps. | A killing check for each (the mutant table below). | The S4 drift checks (X02); S5 workspace retentionInDays and sku drift refuses (X03); S5 cleanup refuses ordinary tag drift before any delete (X05); the S1 Location checks, which assert the journal before the first poll (X07); S5 create 202 without an operation header refuses (X08) |
+
+**X13 correction.** The review first classed X13, which drops the whole-cleanup foreign guard in
+`Remove-VLiteS8Run`, as equivalent, because `Resolve-VLiteS8Operation` refuses a foreign record
+before any write to it. That misses one reachable path: a 409 from a delete's operation poll
+marks the record foreign while its accepted-delete receipt is durable, and without the guard the
+next cleanup's reconciler would confirm that record once the operation reads Succeeded. "S5 a
+record marked foreign by a conflicting delete operation blocks the next cleanup" kills X13, so no
+equivalence waiver remains.
+
+### Owner-review red, green and mutants
+
+Red: with only the final `s8-arm-transport.test.ps1` placed on `9d39abab`, the suite exits 1 on
+both shells with 11 failing checks: F6 successful operation is polled before exact absence and
+honors Retry-After; the four S1 Location and status checks; S1 ledger operation kinds pair with
+their URLs; S2 a confirmed create does not re-poll its operation; the three S3 checks; and S4
+subnet back-references are not drift. The other 17 new checks pass at red: they pin behaviour
+that already worked, and the mutants below show that each is load-bearing.
+
+Green: all 19 suite runs pass on the owner commit; the counts are in the table above.
+
+Mutants: 34, each run under pwsh with the final transport suite in a scratch copy of the owner
+tree, outside the checkout. Every find matched exactly once. The control survives with 385
+checks; the other 33 are killed.
+
+| Mutant | Change | Killed by |
+|---|---|---|
+| N00 | Control: comment text only | survives (385 checks passed) |
+| N01 | Location 202 treated as done | the lifecycle cleanup (the fake deletes apps and the job through Location): "Absent state not settled before the deadline" |
+| N02 | Location 200 refused, only 204 done | S1 Location create polls 202 then 200 and confirms |
+| N03 | AsyncOperation running statuses as an allowlist | S1 any other AsyncOperation status runs until a terminal one |
+| N04 | Canceled treated as running | S3 a failed delete operation with the resource absent refuses |
+| N05 | Kind not passed to the accepted callback | the ledger writer: "deleteOperationKind malformed" |
+| N06 | Location journaled and polled as Azure-AsyncOperation | the lifecycle cleanup: "malformed ARM operation body" |
+| N07 | Confirmed create keeps its operation URL | S1 Location create; S2 |
+| N08 | In-process settled set disabled | S1 Location create; S2 |
+| N09 | Reconciler polls without reconcile | the three S3 checks |
+| N10 | Failed delete with the resource absent accepted | F6 running DELETE cannot settle on 404 reconcile=True; S3 absent |
+| N11 | 5xx counted as Failed in reconciliation | S3 reconciliation refuses transient poll errors |
+| N12 | 429 counted as Failed | S3 reconciliation refuses transient poll errors |
+| N13 | 408 counted as Failed | S3 reconciliation refuses transient poll errors |
+| N14 | Unknown operation (4xx) refuses instead of reaching the GET | S3 reconciliation refuses transient poll errors |
+| N15 | Terminal failure status refuses in reconciliation | S3 re-dispatch; S3 absent |
+| N16-N18, N20-N22 | Subnet routeTable, defaultOutboundAccess, delegations, serviceEndpoints, natGateway, privateLinkServiceNetworkPolicies dropped | the matching S4 drift check |
+| N19 | Back-reference `ipConfigurations` projected | S4 subnet back-references are not drift |
+| N23 | Kind validation removed | S1 ledger operation kinds pair with their URLs |
+| N24 | URL/kind pairing removed | S1 ledger operation kinds pair with their URLs |
+| N25 | Any other Location status treated as running | S1 Location error status refuses and stays pending; S3 reconciliation refuses transient poll errors |
+| N26 | Retry-After seconds ignored | F6 successful operation is polled before exact absence and honors Retry-After |
+| N27 | Operation outcome dropped from the readback | F6 running DELETE cannot settle on 404 reconcile=True; S3 absent |
+| X02r | VNET projection emptied | all twelve S4 drift checks |
+| X03r | Workspace projection emptied | S5 workspace retentionInDays and sku drift refuses |
+| X05r | Cleanup's baseline comparison removed | S5 cleanup refuses ordinary tag drift before any delete |
+| X07r | Journal after polling | S1 Location create, delete and error checks; S3 re-dispatch; S5 foreign record |
+| X08r | Create skips the operation | S1 Location create; S5 create 202 without an operation header refuses; S2 |
+| X13r | Whole-cleanup foreign guard removed | S5 a record marked foreign by a conflicting delete operation blocks the next cleanup |
+
 ## Live verification still required
 
 No Azure command, token request, network request, live sender execution, provisioning,
 provider rehearsal, real async deletion, or provider-specific soft-delete/child-disposal
 verification was run. Those checks were prohibited, not passed. No dependencies were installed.
 No commit or push was made, per the peer task's explicit collection instructions.
+The live rehearsal fills this table with one probe per ARM type, on run-owned resources only.
 
-| ARM type created by the harness | accepts the conditional headers without an error | honours If-None-Match | honours If-Match | returns systemData | createdAt == lastModifiedAt on a genuine create | returns an operation header on DELETE |
-|---|---|---|---|---|---|---|
-| Microsoft.ContainerRegistry/registries | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.ManagedIdentity/userAssignedIdentities | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.Storage/storageAccounts | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.Storage/storageAccounts/blobServices/containers | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.Authorization/roleAssignments | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.App/containerApps | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
-| Microsoft.App/jobs | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| ARM type created by the harness | accepts the conditional headers without an error | honours If-None-Match | honours If-Match | returns systemData | createdAt == lastModifiedAt on a genuine create | returns an operation header on DELETE | operation header kind on create and DELETE (S1) |
+|---|---|---|---|---|---|---|---|
+| Microsoft.ContainerRegistry/registries | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.ManagedIdentity/userAssignedIdentities | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.Storage/storageAccounts | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.Storage/storageAccounts/blobServices/containers | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.Authorization/roleAssignments | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.App/containerApps | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+| Microsoft.App/jobs | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
