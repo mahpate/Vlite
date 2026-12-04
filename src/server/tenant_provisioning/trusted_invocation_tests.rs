@@ -6,9 +6,16 @@
 
 use super::*;
 use crate::server::{
-    cloud_backup::fake::Memory,
+    cloud_backup::fake::{Memory, Op},
     failover::operations::phase_two::lifecycle::suffix::qualification,
-    tenant_provisioning::{DataDisposition, landed_fixture::Landed, transfer},
+    reader_apply::no_readers::{Category, Code, Outcome},
+    tenant_provisioning::{
+        DataDisposition,
+        landed_fixture::Landed,
+        no_reader_sources::{C4Stage, SuffixLiveStage, VerifiedCampaignC4},
+        suffix_context::{QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
+        transfer,
+    },
 };
 use serde_json::{Value, json};
 
@@ -190,9 +197,10 @@ const EVIDENCE_EMULATOR: &str = r#"{"account":"devstoreaccount1","container":"s8
 /// file it cannot read is 400 (`invalid_target` for a target file,
 /// `invocation_file_invalid` for the binding and the C4 references), even
 /// beside a missing key file, which would otherwise refuse 502
-/// `invalid_shared_key`. It connects only with the explicit key files, never
-/// an ambient one, then parses what it read: a binding file that is not a
-/// binding is refused only after connecting, which does no I/O here.
+/// `invalid_shared_key`. It connects only with the explicit key files, the
+/// control target's too, never an ambient one, then parses what it read: a
+/// binding file that is not a binding is refused only after connecting,
+/// which does no I/O here.
 #[test]
 fn item8_connect_reads_every_file_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
@@ -213,6 +221,8 @@ fn item8_connect_reads_every_file_before_connecting() {
     let no_key = dir.path().join("missing-key");
     let base = InvocationFiles {
         control_target: &control,
+        control_key: Some(&key),
+        object: "state.json",
         authority_target: &authority,
         authority_key: Some(&no_key),
         evidence_target: &evidence,
@@ -287,6 +297,16 @@ fn item8_connect_reads_every_file_before_connecting() {
             "one container",
         ),
         (
+            "the control key",
+            InvocationFiles {
+                control_key: Some(&no_key),
+                authority_key: Some(&key),
+                ..base
+            },
+            (gateway, "invalid_shared_key"),
+            "cannot read the shared key file",
+        ),
+        (
             "the authority key",
             InvocationFiles { ..base },
             (gateway, "invalid_shared_key"),
@@ -313,6 +333,16 @@ fn item8_connect_reads_every_file_before_connecting() {
             "needs a shared key file",
         ),
         (
+            "no control key file, and no ambient key",
+            InvocationFiles {
+                control_key: None,
+                authority_key: Some(&key),
+                ..base
+            },
+            (gateway, "invalid_input"),
+            "needs a shared key file",
+        ),
+        (
             "connected, then a binding file that is not a binding",
             InvocationFiles {
                 authority_key: Some(&key),
@@ -322,9 +352,8 @@ fn item8_connect_reads_every_file_before_connecting() {
             "is not a campaign binding",
         ),
     ];
-    let ops = Operations::new(Arc::new(Memory::default()), OPERATIONS);
     for (what, files, refusal, detail) in rows {
-        let error = refused(TrustedInvocation::connect(&ops, &files));
+        let error = refused(TrustedInvocation::connect(&files));
         assert_eq!((error.status, error.code), refusal, "{what}");
         assert!(error.message.contains(detail), "{what}: {}", error.message);
     }
@@ -487,12 +516,15 @@ fn item8_the_archive_is_the_authority_targets_data_container() {
     );
 }
 
-/// Item 8: `connect` connects exactly three stores, once each, from the
-/// bytes it read and only the explicit key files: the authority target with
-/// its key, the authority target's data container alone (the archive) with
-/// that key, and the evidence target with its own. Through a connector that
-/// records each connection over the live world's stores, it then holds
-/// those stores: `connect`'s success path, offline.
+/// Item 8: `connect` connects exactly four stores, once each, from the
+/// bytes it read and only the explicit key files: the control target with
+/// its key, the authority target with its key, the authority target's data
+/// container alone (the archive) with that key, and the evidence target
+/// with its own. Through a connector that records each connection over the
+/// live world's stores, it then holds those stores: `connect`'s success
+/// path, offline. The control target's store holds the control state and
+/// the operation records `work` runs over, named as `Deployments::connect`
+/// names them, and is the invocation's operations pair.
 #[test]
 fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
     let live = Live::new();
@@ -508,10 +540,13 @@ fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
     let binding = write("binding.json", &live.bytes.campaign_binding);
     let foundation = write("foundation.json", &live.bytes.c4_foundation);
     let reference = write("live.json", &live.bytes.c4_live);
+    let control_key = write("control-key", b"a2V5LWZvci10aGUtY29udHJvbA==");
     let authority_key = write("authority-key", b"a2V5LWZvci10aGUtYXV0aG9yaXR5");
     let evidence_key = write("evidence-key", b"a2V5LWZvci10aGUtZXZpZGVuY2U=");
     let files = InvocationFiles {
         control_target: &control,
+        control_key: Some(&control_key),
+        object: "state.json",
         authority_target: &authority,
         authority_key: Some(&authority_key),
         evidence_target: &evidence,
@@ -520,24 +555,16 @@ fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
         c4_foundation: &foundation,
         c4_live: &reference,
     };
-    let stores: [Arc<dyn ObjectStore>; 3] = [
+    let stores: [Arc<dyn ObjectStore>; 4] = [
+        live.ops.store.clone(),
         live.authority.clone(),
         live.archive.clone(),
         live.evidence.clone(),
     ];
     let connected = std::cell::RefCell::new(Vec::new());
-    let invocation = TrustedInvocation::connect_with(&live.ops, &files, &|target, key| {
+    let (control, invocation) = TrustedInvocation::connect_with(&files, &|target, key| {
         connected.borrow_mut().push((target.clone(), key));
-        let index = match (
-            target.container.as_str(),
-            target.coordination_container.as_deref(),
-        ) {
-            ("s8-data", Some("s8-authority")) => 0,
-            ("s8-data", None) => 1,
-            ("s8-evidence", None) => 2,
-            other => panic!("not one of the run's targets: {other:?}"),
-        };
-        Ok(stores[index].clone())
+        Ok(stores[run_target(target)].clone())
     })
     .unwrap();
     let target = |text: &str| serde_json::from_str::<Target>(text).unwrap();
@@ -545,6 +572,7 @@ fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
     assert_eq!(
         connected.into_inner(),
         [
+            (target(CONTROL_TARGET), key(&control_key)),
             (target(AUTHORITY_TARGET), key(&authority_key)),
             (
                 archive_target(&target(AUTHORITY_TARGET)),
@@ -559,7 +587,7 @@ fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
         invocation.evidence(),
     ]
     .into_iter()
-    .zip(&stores)
+    .zip(&stores[1..])
     {
         assert!(Arc::ptr_eq(pair.store(), store));
     }
@@ -567,12 +595,127 @@ fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
         invocation.operations().store(),
         &live.ops.store
     ));
+    let deployments = control.deployments();
+    assert!(Arc::ptr_eq(&deployments.ops().store, &live.ops.store));
+    assert_eq!(deployments.ops().prefix, OPERATIONS);
+    assert_eq!(
+        super::super::admin::Deployments::names("control/", "state.json"),
+        ("control/state.json".to_owned(), OPERATIONS.to_owned())
+    );
     assert_eq!(invocation.binding(), &live.binding());
     assert_eq!(
         invocation.archive_target_bytes(),
         AUTHORITY_TARGET.as_bytes()
     );
     assert_eq!(invocation.c4(), &c4());
+}
+
+/// Which of the run's four targets `target` is: the control target, the
+/// authority target, its data container alone (the archive), or the
+/// evidence target.
+fn run_target(target: &Target) -> usize {
+    match (
+        target.container.as_str(),
+        target.coordination_container.as_deref(),
+    ) {
+        ("s8-control-data", Some("s8-control")) => 0,
+        ("s8-data", Some("s8-authority")) => 1,
+        ("s8-data", None) => 2,
+        ("s8-evidence", None) => 3,
+        other => panic!("not one of the run's targets: {other:?}"),
+    }
+}
+
+/// Item 8 (the slices 3-4 review's finding 4, G's root of trust): one read
+/// of the control target names everything a staged run reads it for. The
+/// control state (the object `--object` names) and operation records
+/// `work` runs over, and the invocation's operations pair at the binding's
+/// operations scope, are the one store `connect` connected from it. G
+/// reads its acceptance there. Any other connection of the control
+/// target, as from another read of its file, reaches a container that
+/// holds a valid-looking acceptance: it is never made, so G refuses at the
+/// read-back of the empty container, never further.
+#[test]
+fn item8_g_reads_its_acceptance_from_the_one_read_of_the_control_target() {
+    let mut live = Live::new();
+    live.edit_binding(s8_campaign);
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let control = write("control.json", &live.bytes.control_target);
+    let authority = write("authority.json", &live.bytes.authority_target);
+    let evidence = write("evidence.json", &live.bytes.evidence_target);
+    let binding = write("binding.json", &live.bytes.campaign_binding);
+    let foundation = write("foundation.json", &live.bytes.c4_foundation);
+    let reference = write("live.json", &live.bytes.c4_live);
+    let files = InvocationFiles {
+        control_target: &control,
+        control_key: None,
+        object: "deployments.json",
+        authority_target: &authority,
+        authority_key: None,
+        evidence_target: &evidence,
+        evidence_key: None,
+        campaign_binding: &binding,
+        c4_foundation: &foundation,
+        c4_live: &reference,
+    };
+    let memory = Arc::new(Memory::default());
+    memory.set_raw("control/deployments.json", b"not a control state");
+    let named: Arc<dyn ObjectStore> = memory;
+    let other = Arc::new(Memory::default());
+    let scoped = live.binding();
+    let root = scoped.scope.operations.prefix.clone();
+    other.set_raw(
+        &format!("{root}{}", qualification::acceptance_key(&scoped).unwrap()),
+        &serde_json::to_vec(&qualification::tests::acceptance()).unwrap(),
+    );
+    let reread: Arc<dyn ObjectStore> = other.clone();
+    let stores: [Arc<dyn ObjectStore>; 4] = [
+        named.clone(),
+        live.authority.clone(),
+        live.archive.clone(),
+        live.evidence.clone(),
+    ];
+    let controls = std::cell::Cell::new(0);
+    let (control, invocation) = TrustedInvocation::connect_with(&files, &|target, _| {
+        Ok(match run_target(target) {
+            0 if controls.replace(controls.get() + 1) > 0 => reread.clone(),
+            which => stores[which].clone(),
+        })
+    })
+    .unwrap();
+    assert_eq!(controls.get(), 1, "the control target is connected once");
+    assert!(Arc::ptr_eq(&control.deployments().ops().store, &named));
+    assert!(Arc::ptr_eq(invocation.operations().store(), &named));
+    // The control state `work` reads is the object `--object` names there.
+    for objects in [&control.objects(), control.deployments().objects()] {
+        assert_eq!(
+            objects.read_published().err().map(|error| error.code),
+            Some("control_state_invalid")
+        );
+    }
+    assert_eq!(invocation.operations().scope(), &scoped.scope.operations);
+    let (store, at) = LiveBindings::operations_store(&invocation).unwrap();
+    assert_eq!(at, root);
+    let error = qualification::read_acceptance(store, at, invocation.binding()).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("acceptance read-back failed: NotFound"),
+        "{}",
+        error.message
+    );
+    let elsewhere =
+        qualification::read_acceptance(other.as_ref(), at, invocation.binding()).unwrap_err();
+    assert!(
+        !elsewhere.message.contains("NotFound"),
+        "the other container holds an acceptance: {}",
+        elsewhere.message
+    );
 }
 
 /// One `connect` row: what it breaks, its edit of what was read and
@@ -1346,4 +1489,639 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
             error.message
         );
     }
+}
+
+/// A staged run of `stage-1` at fence 2, whose files `qualify` never reads.
+fn staged_suffix() -> StagedSuffix {
+    let path = std::path::PathBuf::from;
+    StagedSuffix {
+        claim: transfer::StagedClaim {
+            attempt: "stage-1".into(),
+            fence: 2,
+        },
+        control_target: path("control.json"),
+        control_key: None,
+        object: "state.json".into(),
+        authority_target: path("authority.json"),
+        authority_key: None,
+        campaign_binding: path("binding.json"),
+        evidence_target: path("evidence.json"),
+        evidence_key: None,
+        c4_foundation: path("foundation.json"),
+        c4_live: path("live.json"),
+    }
+}
+
+/// G's fixture artifact, wherever a test needs some retained reference.
+fn artifact() -> qualification::ArtifactRef {
+    serde_json::from_value(qualification::tests::candidate()["archive_target"].clone()).unwrap()
+}
+
+/// A live stage of the transfer `operation`, at `attempt` and `fence`.
+fn suffix_live(operation: &str, attempt: &str, fence: u64) -> C4Stage {
+    C4Stage::SuffixLive(Box::new(SuffixLiveStage {
+        operation_id: operation.into(),
+        attempt_id: attempt.into(),
+        fence,
+        reservation: artifact(),
+    }))
+}
+
+/// B's verification of C4 packets whose live packet bound `stage`.
+fn verified_c4(stage: C4Stage) -> VerifiedCampaignC4 {
+    let digest = qualification::TaggedDigest {
+        algorithm: "sha256".into(),
+        domain: "test-only-c4".into(),
+        value: "c".repeat(64),
+    };
+    VerifiedCampaignC4::for_test(digest.clone(), digest.clone(), digest, artifact(), stage)
+}
+
+/// The landed fixture's control state, as a staged run's one read of its
+/// control target names it.
+fn control(world: &World) -> Control {
+    Control::new(world.records(), "control/", "state.json")
+}
+
+/// Every object of `memory`, by name: what a refused run must leave as it
+/// found it.
+fn objects(memory: &Memory) -> Vec<(String, Option<Vec<u8>>)> {
+    memory
+        .names()
+        .into_iter()
+        .map(|name| {
+            let bytes = memory.raw(&name);
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// The binding moved into the S8 campaign's subscription and resource
+/// group, with its workload identities in it, as G's own scoped fixture
+/// does.
+fn s8_campaign(binding: &mut Value) {
+    const RG: &str =
+        "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourcegroups/vlite-ha-test-20261126";
+    binding["resource_group_id"] = RG.into();
+    binding["subscription_id"] = "82506e98-9fdb-41f5-ab67-031005041a26".into();
+    for name in ["drv", "gw", "w0"] {
+        binding["principals"][name]["resource_id"] =
+            format!("{RG}/providers/microsoft.managedidentity/userassignedidentities/{name}")
+                .into();
+    }
+}
+
+/// [`s8_campaign`], with the stores in a Blob account, so G's binding
+/// checks pass and G reads its acceptance back.
+fn s8_domain(binding: &mut Value) {
+    s8_campaign(binding);
+    let blob = |store: &mut Value| {
+        store["account"] = "vlitetarget".into();
+        store["endpoint"] = "https://vlitetarget.blob.core.windows.net".into();
+    };
+    blob(&mut binding["scope"]["authority"]);
+    blob(&mut binding["scope"]["operations"]);
+    blob(&mut binding["archive"]);
+}
+
+/// Item 8 (ruling (a) on S3's B4 review F1): a staged run reads its
+/// transfer and its tenant's slot before B's C4 for the stage. Each run
+/// that cannot act refuses with B never asked, so no C4 invocation is
+/// consumed and nothing is claimed or written: another tenant's binding,
+/// an unknown operation, an operation that is not a transfer, a transfer
+/// sealed terminal (the window before its slot is released), a slot that
+/// is not this transfer's reservation at its L, and a requested
+/// cancellation. In the last, the attempt settling the cancellation keeps
+/// the grant it holds.
+#[test]
+fn item8_a_staged_run_checks_its_transfer_before_b() {
+    use super::super::{Fleet, Payload, SCHEMA, Terminal, TerminalOutcome};
+    const CONTROL: &str = "control/state.json";
+    let slot = |world: &World, edit: fn(&mut Value)| {
+        let mut control: Value =
+            serde_json::from_slice(&world.lab.memory().raw(CONTROL).unwrap()).unwrap();
+        edit(&mut control["lifecycle"][0]);
+        world
+            .lab
+            .memory()
+            .set_raw(CONTROL, &serde_json::to_vec(&control).unwrap());
+    };
+    let transfer = |world: &World| world.lab.intent().operation_id.clone();
+    type Row<'a> = (
+        &'a str,
+        fn(&mut Value),
+        &'a dyn Fn(&World) -> String,
+        StatusCode,
+        &'a str,
+    );
+    let rows: [Row<'_>; 10] = [
+        (
+            "another tenant's binding",
+            |b| b["scope"]["tenant_id"] = "f".repeat(32).into(),
+            &transfer,
+            StatusCode::CONFLICT,
+            "invocation_binding_mismatch",
+        ),
+        (
+            "an unknown operation",
+            |_| {},
+            &|_| "e".repeat(32),
+            StatusCode::NOT_FOUND,
+            "operation_not_found",
+        ),
+        (
+            "not a transfer",
+            |_| {},
+            &|world| {
+                let payload = Payload::SetReaders {
+                    tenant_id: TENANT.into(),
+                    fleet: Fleet::Absent {},
+                };
+                let accepted =
+                    world
+                        .lab
+                        .operations()
+                        .accept("admin", "readers", &payload, &[], NOW);
+                accepted.unwrap().intent.operation_id
+            },
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_a_transfer",
+        ),
+        (
+            "sealed terminal",
+            |_| {},
+            &|world| {
+                let intent = world.lab.intent();
+                let terminal = Terminal {
+                    schema: SCHEMA.into(),
+                    operation_id: intent.operation_id.clone(),
+                    tenant_id: intent.tenant_id.clone(),
+                    request_digest: intent.request_digest.clone(),
+                    outcome: TerminalOutcome::Cancelled,
+                    sealed_unix_ms: NOW,
+                };
+                let name = world
+                    .lab
+                    .operations()
+                    .name(&intent.operation_id, "terminal.json");
+                world
+                    .lab
+                    .memory()
+                    .set_raw(&name, &serde_json::to_vec(&terminal).unwrap());
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "another operation's slot",
+            |_| {},
+            &|world| {
+                slot(world, |e| e["slot"]["operation_id"] = "f".repeat(32).into());
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "another request's slot",
+            |_| {},
+            &|world| {
+                slot(world, |e| {
+                    e["slot"]["request_digest"] = "0".repeat(64).into()
+                });
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "another kind's slot",
+            |_| {},
+            &|world| {
+                slot(world, |e| e["slot"]["kind"] = "retire".into());
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "the slot at another L",
+            |_| {},
+            &|world| {
+                slot(world, |e| e["generation"] = 99.into());
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "no slot",
+            |_| {},
+            &|world| {
+                let mut control: Value =
+                    serde_json::from_slice(&world.lab.memory().raw(CONTROL).unwrap()).unwrap();
+                control["lifecycle"] = Value::Array(Vec::new());
+                world
+                    .lab
+                    .memory()
+                    .set_raw(CONTROL, &serde_json::to_vec(&control).unwrap());
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "operation_terminal",
+        ),
+        (
+            "a requested cancellation",
+            |_| {},
+            &|world| {
+                let operation = transfer(world);
+                world
+                    .lab
+                    .objects()
+                    .update(NOW, |snapshot| {
+                        snapshot.request_cancel(TENANT, &operation, NOW)
+                    })
+                    .unwrap();
+                operation
+            },
+            StatusCode::CONFLICT,
+            "operation_cancelled",
+        ),
+    ];
+    for (row, edit, operation, status, code) in rows {
+        let world = World::new();
+        // The attempt settling the transfer already holds the suffix's
+        // grant (ruling D5 lets it claim under a cancellation).
+        let settler = world.lab.claim("settler").unwrap();
+        let operation = operation(&world);
+        let invocation = world.invocation(binding(edit), |_, _| {}).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let before = objects(world.lab.memory());
+        let error = refused(staged_suffix().qualify(
+            world.lab.operations(),
+            world.lab.objects(),
+            &operation,
+            invocation,
+            control(&world),
+            &|_, _, _| {
+                asked.set(asked.get() + 1);
+                Err(Outcome::Unsupported {
+                    reason: "B is not asked".into(),
+                })
+            },
+        ));
+        assert_eq!(
+            (error.status, error.code),
+            (status, code),
+            "{row}: {}",
+            error.message
+        );
+        assert_eq!(asked.get(), 0, "{row}: B is never asked");
+        assert_eq!(
+            objects(world.lab.memory()),
+            before,
+            "{row}: nothing written"
+        );
+        let transfer = &world.lab.intent().operation_id;
+        assert_eq!(
+            world.lab.operations().journal(transfer).unwrap().fence,
+            settler.fence_generation(),
+            "{row}: the settler's grant holds"
+        );
+    }
+}
+
+/// Item 8 (CR-I8-1): once its transfer checks pass, a stage is qualified
+/// by B's C4 for exactly that stage, asked once, and then by G, before any
+/// claim. Each B refusal refuses the run with nothing claimed. A stage B
+/// verified that is not this run's (another transfer's, another attempt,
+/// another fence, or no live stage) refuses before G (the slices 3-4
+/// review's finding 1). When B verifies this run's stage, G runs through
+/// its real `verify` and refuses at the read-back, for no acceptance was
+/// published. B itself, reading the stage's packets through the
+/// invocation's evidence pair, refuses an invocation whose packets are not
+/// retained, before it consumes anything.
+#[test]
+fn item8_b_then_g_qualify_a_stage_before_any_claim() {
+    let world = World::new();
+    let staged = staged_suffix();
+    let operation = world.lab.intent().operation_id.clone();
+    let asked = std::cell::Cell::new(0);
+    let qualify = |c4: StagedC4<'_>| {
+        staged
+            .qualify(
+                world.lab.operations(),
+                world.lab.objects(),
+                &operation,
+                world.invocation(binding(s8_domain), |_, _| {}).unwrap(),
+                control(&world),
+                c4,
+            )
+            .map(drop)
+    };
+    let before = objects(world.lab.memory());
+    let reason = || "the reason".to_owned();
+    let rows = [
+        (
+            Outcome::Refused {
+                code: Code::InvalidHistory,
+                reason: reason(),
+            },
+            StatusCode::CONFLICT,
+            "qualification_missing",
+            "is refused (InvalidHistory): the reason",
+        ),
+        (
+            Outcome::Pending {
+                category: Category::Changed,
+                reason: reason(),
+            },
+            StatusCode::CONFLICT,
+            "qualification_missing",
+            "is pending (Changed): the reason",
+        ),
+        (
+            Outcome::Pending {
+                category: Category::Unreadable,
+                reason: reason(),
+            },
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cloud_store_unavailable",
+            "could not be read: the reason",
+        ),
+        (
+            Outcome::Unsupported { reason: reason() },
+            StatusCode::CONFLICT,
+            "qualification_missing",
+            "is unsupported: the reason",
+        ),
+    ];
+    for (outcome, status, code, detail) in rows {
+        let error = refused(qualify(&|_, intent, claim| {
+            asked.set(asked.get() + 1);
+            assert_eq!(
+                (intent.operation_id.as_str(), claim),
+                (operation.as_str(), &staged.claim)
+            );
+            Err(outcome.clone())
+        }));
+        assert_eq!((error.status, error.code), (status, code), "{detail}");
+        assert!(
+            error.message.contains(detail) && error.message.ends_with("nothing was claimed"),
+            "{}",
+            error.message
+        );
+    }
+    assert_eq!(asked.get(), 4, "B is asked once per run");
+    for (row, stage) in [
+        (
+            "another transfer's stage",
+            suffix_live(&"e".repeat(32), "stage-1", 2),
+        ),
+        ("another attempt", suffix_live(&operation, "stage-2", 2)),
+        ("another fence", suffix_live(&operation, "stage-1", 3)),
+        (
+            "no live stage",
+            C4Stage::SeedPreflight {
+                seed_intent: artifact(),
+                seed_receipt: artifact(),
+            },
+        ),
+    ] {
+        let error = refused(qualify(&|_, _, _| {
+            asked.set(asked.get() + 1);
+            Ok(verified_c4(stage.clone()))
+        }));
+        assert_eq!(
+            error.code, "qualification_missing",
+            "{row}: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("B's C4 verified another stage")
+                && !error.message.contains("packet G"),
+            "{row}, before G: {}",
+            error.message
+        );
+    }
+    assert_eq!(asked.get(), 8);
+    let error = refused(qualify(&|_, intent, _| {
+        asked.set(asked.get() + 1);
+        Ok(verified_c4(suffix_live(&intent.operation_id, "stage-1", 2)))
+    }));
+    assert_eq!(error.code, "qualification_missing", "{}", error.message);
+    assert!(
+        error.message.contains("packet G") && error.message.contains("acceptance read-back"),
+        "G runs after B: {}",
+        error.message
+    );
+    assert_eq!(asked.get(), 9);
+    // B reads the stage's packets through the invocation's evidence pair.
+    let evidence = Arc::new(Memory::default());
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = read.clone();
+    evidence.hook(Op::Get, "", move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    });
+    let invocation = world
+        .invocation(binding(s8_domain), |_, connected| {
+            let scope = connected.evidence.scope().clone();
+            connected.evidence = StorePair::for_test(evidence.clone(), scope);
+        })
+        .unwrap();
+    let error = refused(staged.qualify(
+        world.lab.operations(),
+        world.lab.objects(),
+        &operation,
+        invocation,
+        control(&world),
+        &|invocation, intent, claim| {
+            verify_stage(world.lab.operations(), invocation, intent, claim)
+        },
+    ));
+    assert_eq!(error.code, "qualification_missing", "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains("is pending (Changed): retained evidence is missing or changed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        read.load(std::sync::atomic::Ordering::SeqCst),
+        "B read the evidence pair"
+    );
+    assert_eq!(
+        objects(world.lab.memory()),
+        before,
+        "nothing consumed or claimed"
+    );
+}
+
+/// Item 8 (the slices 3-4 review's finding 2): a qualified run claims
+/// exactly the stage B's C4 verified, at its attempt and fence, never as
+/// the work's own attempt. A stage whose fence is not the journal's next
+/// refuses (`actuator_fence_stale`) before anything is claimed. Once it is
+/// claimed, `run` binds the invocation to the held transfer, its T and the
+/// grant (`claimed_shared`), then refuses `qualification_missing` until its
+/// ports are wired, with custody held: the journal names the stage, the
+/// mark is its fence, and the slot stays reserved. A stage once claimed
+/// never claims again. An invocation that is not the held transfer's
+/// (another installation) is refused by that binding, after its claim.
+#[test]
+fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
+    let world = World::new();
+    let (ops, state) = (world.lab.operations(), world.lab.objects());
+    let intent = world.lab.intent().clone();
+    let id = intent.operation_id.clone();
+    let authority = transfer::Authority::new(
+        world.authority.clone(),
+        "authority/",
+        "https://target.example/container",
+    );
+    let runner = |attempt: &str, fence: u64| {
+        QualifiedSuffixRunner::new(
+            qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+            transfer::StagedClaim {
+                attempt: attempt.into(),
+                fence,
+            },
+            world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+            intent.clone(),
+            control(&world),
+        )
+    };
+    let work = |runner: &QualifiedSuffixRunner| {
+        transfer::suffix(ops, state, &authority, &intent, "worker-1", runner, NOW)
+    };
+    let next = ops.suffix_predecessor(&id).unwrap().fence() + 1;
+    for stale in [next - 1, next + 1] {
+        let before = objects(world.lab.memory());
+        let error = work(&runner("stage-1", stale)).unwrap_err();
+        assert_eq!(
+            error.code, "actuator_fence_stale",
+            "{stale}: {}",
+            error.message
+        );
+        assert_eq!(
+            objects(world.lab.memory()),
+            before,
+            "{stale}: nothing claimed"
+        );
+    }
+    let error = work(&runner("stage-1", next)).unwrap_err();
+    assert_eq!(
+        (error.code, error.message.contains("suffix runner")),
+        ("qualification_missing", true),
+        "{}",
+        error.message
+    );
+    let journal = ops.journal(&id).unwrap();
+    assert_eq!(
+        (journal.attempt.as_deref(), journal.fence, journal.closed),
+        (Some("stage-1"), next, false)
+    );
+    assert_eq!(ops.read_mark(&id).unwrap().0, next);
+    assert!(
+        matches!(
+            state.read().unwrap().0.lifecycle(TENANT).map(|entry| &entry.slot),
+            Some(super::super::Slot::Reserved { operation_id, .. }) if *operation_id == id
+        ),
+        "custody: the slot stays reserved"
+    );
+    let before = objects(world.lab.memory());
+    let error = work(&runner("stage-1", next)).unwrap_err();
+    assert_eq!(error.code, "actuator_fence_stale", "{}", error.message);
+    assert_eq!(
+        objects(world.lab.memory()),
+        before,
+        "a claimed stage never claims again"
+    );
+    // `run` binds the grant it was given to its invocation: an invocation
+    // of another installation is refused after the claim, custody held.
+    let foreign = QualifiedSuffixRunner::new(
+        qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+        transfer::StagedClaim {
+            attempt: "stage-2".into(),
+            fence: next + 1,
+        },
+        world
+            .invocation(
+                binding(|b| b["scope"]["installation_id"] = "other".into()),
+                |_, _| {},
+            )
+            .unwrap(),
+        intent.clone(),
+        control(&world),
+    );
+    let error = work(&foreign).unwrap_err();
+    assert_eq!(
+        (
+            error.code,
+            error
+                .message
+                .contains("not the binding's installation, scope and lineage")
+        ),
+        ("invocation_binding_mismatch", true),
+        "{}",
+        error.message
+    );
+    let journal = ops.journal(&id).unwrap();
+    assert_eq!(
+        (journal.attempt.as_deref(), journal.fence, journal.closed),
+        (Some("stage-2"), next + 1, false)
+    );
+}
+
+/// Item 8 (ruling (b) on S3's B4 review F1, end to end): a cancellation
+/// requested after a staged run was qualified, between its staging and its
+/// claim, refuses the staged claim (`operation_cancelled`) before the mark
+/// is raised. Nothing is written, and the attempt settling the transfer
+/// keeps the grant it holds.
+#[test]
+fn item8_a_cancellation_after_qualification_claims_nothing() {
+    let world = World::new();
+    let (ops, state) = (world.lab.operations(), world.lab.objects());
+    let intent = world.lab.intent().clone();
+    let id = intent.operation_id.clone();
+    let authority = transfer::Authority::new(
+        world.authority.clone(),
+        "authority/",
+        "https://target.example/container",
+    );
+    let settler = world.lab.claim("settler").unwrap();
+    let next = ops.suffix_predecessor(&id).unwrap().fence() + 1;
+    let runner = QualifiedSuffixRunner::new(
+        qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+        transfer::StagedClaim {
+            attempt: "stage-1".into(),
+            fence: next,
+        },
+        world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+        intent.clone(),
+        control(&world),
+    );
+    state
+        .update(NOW, |snapshot| snapshot.request_cancel(TENANT, &id, NOW))
+        .unwrap();
+    let before = objects(world.lab.memory());
+    let error =
+        transfer::suffix(ops, state, &authority, &intent, "worker-1", &runner, NOW).unwrap_err();
+    assert_eq!(error.code, "operation_cancelled", "{}", error.message);
+    assert_eq!(
+        objects(world.lab.memory()),
+        before,
+        "nothing claimed or written"
+    );
+    assert_eq!(
+        ops.journal(&id).unwrap().fence,
+        settler.fence_generation(),
+        "the settler's grant holds"
+    );
+    assert_eq!(
+        ops.read_mark(&id).unwrap().0,
+        settler.fence_generation(),
+        "the mark is unchanged"
+    );
 }
