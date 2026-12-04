@@ -203,6 +203,42 @@ fn b1_an_approval_that_is_not_unicode_refuses_before_connect() {
     );
 }
 
+/// S7a finding 1 (coordinator ruling): the seed's installation ID is the
+/// one its disposable writers' archive runtime seeds, 16 lowercase
+/// hexadecimal characters. Any other is refused with that runtime's text
+/// before the target is connected, with or without the approval pair, so
+/// nothing is seeded, approved or written, and the value is never echoed.
+#[test]
+fn an_installation_id_no_archive_runtime_can_seed_refuses_before_connect() {
+    let refusal = usage("installation-id must be 16 lowercase hexadecimal characters");
+    for installation in [
+        "do-not-echo-this-secret",
+        "installation",
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+        "",
+    ] {
+        for tail in [
+            &[][..],
+            &["--tenant-id", TENANT, "--approve-no-readers", "absent-v1"],
+        ] {
+            let mut args = seed_args(tail);
+            let at = args
+                .iter()
+                .position(|arg| arg == "--installation-id")
+                .unwrap();
+            args[at + 1] = installation.into();
+            assert_eq!(
+                refused_before_connect(&args),
+                refusal,
+                "{installation:?} {tail:?}"
+            );
+        }
+    }
+}
+
 /// Review 28357fb0 F2 (Amendment 1): with the real connector, an approved
 /// publication refuses every target file the connection cannot read with
 /// exactly `connect`'s consistency text: a malformed file, one with an
