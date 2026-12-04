@@ -300,7 +300,7 @@ cannot resume without the same explicit pair. Preserve disputed artifacts;
 never backfill or overwrite evidence. This is C1 only: WP-B4's authenticated
 tenant provenance and C2-C6 remain required. Gates stay **NOT PASSED**.
 Approved local database, engine receipt and `/2` receipt live under
-`<staging>/<seed-id>.seed-absent-v1/`, not the legacy top-level paths.
+`<staging>/<seed-id>.seed-absent-v1-<d>/`, where `<d>` is the first 32 lowercase hex characters of SHA-256 of the canonical approval-request bytes, not the legacy top-level paths.
 Any retained origin object, even an orphan request from a refused attempt,
 permanently blocks legacy publication/recovery on that prefix; there is no
 in-product cleanup.
