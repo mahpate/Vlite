@@ -95,7 +95,7 @@ function Read-MeasurementText([string]$Text) {
 }
 function Read-Measurement($Document = (Measurement-Document)) { Read-MeasurementText (Json $Document) }
 function Writer-Row {
-    @{ id = 'writer-row'; apps = @('gw', 'w0', 'w1'); retainedSpools = '2'; snapshots = '1'; checkpoints = '2'; failedAppends = '1' }
+    @{ id = 'writer-row'; apps = @('gw', 'w0'); retainedSpools = '2'; snapshots = '1'; checkpoints = '2'; failedAppends = '1' }
 }
 function Binding-Id($Binding) {
     if ($Binding -is [string]) { return $Binding }
@@ -171,6 +171,67 @@ Check 'record schema is versioned independently of backup record' {
 }
 Check 'drift S7 fixture profile declaration' {
     Equal (Get-VLiteS8CapacityConstants).S7_FIXTURE_PROFILE_ID (Rust-Constant $fixtureSource 'PROFILE_ID')
+}
+# Owner review: the product's own test profile IDs, each read from the exact line of its product test
+# (at ebde7d0c: capacity/tests.rs:8, contract_tests.rs:34 and :271, probe/tests.rs:97,
+# image_quarantine/tests.rs:26, disposable/tests.rs:287, authority_bootstrap_azurite.rs:278 and
+# server_writer_authority_cli.rs:51), so a renamed test ID fails here rather than slipping past the refusal.
+foreach ($spec in @(
+    @('test-profile.1', 'src\server\writer_authority\image\capacity\tests.rs', '"measurement_profile_id": "test-profile.1",'),
+    @('test-only-measurement', 'src\server\image_quarantine\contract_tests.rs', 'measurement_profile_id: "test-only-measurement".into(),'),
+    @('probe-round-trip', 'src\server\writer_authority\image\probe\tests.rs', '"measurement_profile_id": "probe-round-trip",'),
+    @('measured-profile', 'src\server\image_quarantine\tests.rs', 'writer_profile: "measured-profile".into(),'),
+    @('s2-fixture.1', 'src\server\writer_authority\disposable\tests.rs', '"measurement_profile_id": "s2-fixture.1",'),
+    @('bootstrap-azurite.1', 'tests\authority_bootstrap_azurite.rs', '"measurement_profile_id": "bootstrap-azurite.1",'),
+    @('cli-fixture.1', 'tests\server_writer_authority_cli.rs', '"measurement_profile_id": "cli-fixture.1",')
+)) {
+    Check "drift product test profile [$($spec[0])] from its test source" {
+        $lines = @((Source $spec[1]) -split "`r?`n" | ForEach-Object { $_.Trim() })
+        Assert ($lines -ccontains $spec[2]) "The product test no longer declares $($spec[0])"
+    }
+}
+Check 'the refused product test profiles are exactly the seven drift-guarded IDs' {
+    Equal ((Get-VLiteS8CapacityConstants).PRODUCT_TEST_PROFILE_IDS -join ',') 'test-profile.1,test-only-measurement,probe-round-trip,measured-profile,s2-fixture.1,bootstrap-azurite.1,cli-fixture.1'
+}
+# Owner review: every string literal that the product's Rust sources (src and tests) give a
+# measurement_profile_id, as a JSON member, a struct field or an assignment, is a refused test
+# profile, except two values that are not profiles: the contract tests' changed measurement and the
+# history tests' 128-character boundary, "m".repeat(128). A new test profile fails here until the
+# module refuses it.
+Check 'every measurement profile literal in the product sources is refused or a named non-profile' {
+    $refused = @((Get-VLiteS8CapacityConstants).PRODUCT_TEST_PROFILE_IDS)
+    $nonProfiles = @('src\server\image_quarantine\contract_tests.rs|other', 'src\server\writer_authority\image\history\tests.rs|m')
+    $found = @(foreach ($dir in 'src', 'tests') {
+        $base = (Get-Item -LiteralPath (Join-Path $CheckoutRoot $dir)).FullName.TrimEnd('\', '/')
+        foreach ($file in @(Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object { $_.Extension -ceq '.rs' })) {
+            foreach ($match in [regex]::Matches([IO.File]::ReadAllText($file.FullName), 'measurement_profile_id"?\s*[:=]\s*"([^"\\]*)"')) {
+                $dir + '\' + $file.FullName.Substring($base.Length + 1) + '|' + $match.Groups[1].Value
+            }
+        }
+    })
+    $values = @($found | ForEach-Object { ($_ -split '\|', 2)[1] })
+    foreach ($id in @($refused | Where-Object { $_ -cne 'measured-profile' })) { Assert ($values -ccontains $id) "The scan misses $id" }
+    foreach ($nonProfile in $nonProfiles) { Assert ($found -ccontains $nonProfile) "Stale non-profile exception $nonProfile" }
+    $unclassified = @($found | Where-Object { $refused -cnotcontains ($_ -split '\|', 2)[1] -and $nonProfiles -cnotcontains $_ })
+    Assert ($unclassified.Count -eq 0) "Unclassified product measurement profiles: $($unclassified -join ', ')"
+}
+# Owner review: k, the maximal lines one journal segment holds, derives from the pinned constants,
+# min(ENTRIES_PER_SEGMENT, floor(SEGMENT_MAX_BYTES / MAX_LINE_BYTES)); it is 16 today.
+Check 'journal k derives from the pinned constants and is 16 today' {
+    Equal (Get-VLiteS8JournalLinesPerSegment) '16'
+    $byBytes = [decimal]::Floor((Rust-Constant $journalSource 'SEGMENT_MAX_BYTES') / (Rust-Constant $journalSource 'MAX_LINE_BYTES'))
+    Equal (Get-VLiteS8JournalLinesPerSegment) ([Math]::Min([decimal](Rust-Constant $journalSource 'ENTRIES_PER_SEGMENT'), [decimal]$byBytes))
+}
+foreach ($case in @(@('4096', '1048576', '131072', '8'), @('8', '1048576', '65536', '8'), @('4096', '1048576', '1048576', '1'),
+    @('4096', '1048575', '65536', '15'), @('17', '1048576', '65536', '16'))) {
+    Check "journal k [entries=$($case[0]) segment=$($case[1]) line=$($case[2])] is $($case[3])" {
+        Equal (Get-VLiteS8JournalLinesPerSegment -EntriesPerSegment $case[0] -SegmentMaxBytes $case[1] -MaxLineBytes $case[2]) $case[3]
+    }
+}
+foreach ($case in @(@('4096', '1048576', '1048577'), @('0', '1048576', '65536'), @('4096', '1048576', '0'))) {
+    Check "journal k refuses a segment that holds no line [entries=$($case[0]) segment=$($case[1]) line=$($case[2])]" {
+        Refuses { Get-VLiteS8JournalLinesPerSegment -EntriesPerSegment $case[0] -SegmentMaxBytes $case[1] -MaxLineBytes $case[2] }
+    }
 }
 foreach ($pair in @(@('Input', 'InputFields'), @('Platform', 'PlatformFields'), @('RestoreEnvelope', 'RestoreEnvelopeFields'))) {
     Check "drift Rust $($pair[0]) declaration order" {
@@ -430,6 +491,22 @@ foreach ($profile in @('a', ('a' * 128), 'Production_1.2-3', 'xs8-fixture-approv
         Equal (Read-Record $doc).measurement_profile_id $profile
     }
 }
+# Owner review: a product test profile ID never names an approved measurement, in any case, and not
+# even on the offline fixture path; IDs that only resemble one stay legitimate.
+foreach ($profile in @('test-profile.1', 'test-only-measurement', 'probe-round-trip', 'measured-profile', 's2-fixture.1',
+    'bootstrap-azurite.1', 'cli-fixture.1', 'Probe-Round-Trip', 'MEASURED-PROFILE', 'CLI-Fixture.1')) {
+    Check "record refuses a product test profile [$profile]" {
+        $doc = Record-Document; $doc.measurement_profile_id = $profile
+        Refuses { Read-Record $doc }
+        Refuses { Measure-VLiteS8CapacityBudget -Record $doc -Rows @() }
+    }
+}
+foreach ($profile in @('test-profile.10', 'test-profile', 'probe-round-trip-2', 'measured-profile.v2', 'test-only-measurement-approved')) {
+    Check "record legitimate profile near a product test profile [$profile]" {
+        $doc = Record-Document; $doc.measurement_profile_id = $profile
+        Equal (Read-Record $doc).measurement_profile_id $profile
+    }
+}
 foreach ($text in @('', '{', '[]', 'null', '{"schema":}', '{"schema":"x",}',
     ((Json (Record-Document)) + '{}'), ((Json (Record-Document)).Replace('"schema":', '"\u0073chema":"x","schema":')))) {
     Check "record malformed JSON [$text]" { Refuses { Read-RecordText $text } }
@@ -610,13 +687,21 @@ Check 'empty rows yield empty requirements and null binding' {
 }
 Check 'largest writer requirement binds, not input order' {
     $low = Writer-Row; $low.id = 'low'; $low.apps = @('w0')
-    $high = Writer-Row; $high.id = 'high'; $high.apps = @('w1'); $high.snapshots = '20'
+    $high = Writer-Row; $high.id = 'high'; $high.apps = @('w0'); $high.snapshots = '20'
     $middle = Writer-Row; $middle.id = 'middle'; $middle.retainedSpools = '3'
     $result = Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @($low, $high, @{ apps = @('drv') }, $middle)
     Equal @($result.Rows).Count 3
     Equal (Binding-Id $result.BindingRow) 'high'
     Equal $result.Rows[0].id 'low'
     Equal $result.Rows[2].id 'middle'
+}
+# Decision 35(h): w1 is deferred, so w0 is the one writer whose rows are budgeted, and a row that
+# uses w1 refuses rather than being budgeted or skipped.
+foreach ($apps in @(@('w1'), @('w0', 'w1'), @('gw', 'w1'))) {
+    Check "a writer row using the deferred w1 refuses [$($apps -join ',')]" {
+        $row = Writer-Row; $row.apps = $apps
+        Refuses { Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @($row) }
+    }
 }
 
 foreach ($tier in @(@('0.01', '1073741824'), @('0.25', '1073741824'), @('0.26', '2147483648'),

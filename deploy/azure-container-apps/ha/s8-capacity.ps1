@@ -13,6 +13,10 @@ function Get-VLiteS8CapacityConstants {
         MAX_LINE_BYTES = [uint64]65536
         SUMMARY_MAX_BYTES = [uint64]16777216
         S7_FIXTURE_PROFILE_ID = 's7-harness-fixture-v1'
+        # The product's own test profile IDs (owner review), each drift-guarded from its test source:
+        # never an approved measurement profile, fixture path or not.
+        PRODUCT_TEST_PROFILE_IDS = @('test-profile.1', 'test-only-measurement', 'probe-round-trip', 'measured-profile',
+            's2-fixture.1', 'bootstrap-azurite.1', 'cli-fixture.1')
         InputFields = @('schema', 'writer_profile', 'measurement_profile_id', 'measurement_sha256',
             'platform', 'budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'restore_envelope')
         PlatformFields = @('os', 'architecture', 'filesystem', 'binary_sha256')
@@ -282,6 +286,9 @@ function Assert-VLiteS8CapacityRecordFields($Record, [switch]$AllowFixture) {
     if (-not $AllowFixture -and $Record.measurement_profile_id -match '\A(?:s7-harness-fixture|s8-fixture)') {
         throw 's8_capacity_refused: measurement_profile_id fixture'
     }
+    if (@($constants.PRODUCT_TEST_PROFILE_IDS | Where-Object { $_ -ieq $Record.measurement_profile_id }).Count -gt 0) {
+        throw 's8_capacity_refused: measurement_profile_id product test'
+    }
     foreach ($field in @('budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'largest_spool_bytes')) {
         $number = Get-VLiteS8CapacityField $Record $field
         if ($number -is [string]) { throw 's8_capacity_refused: record numeric token' }
@@ -340,12 +347,31 @@ function Read-VLiteS8CapacityRecord([byte[]]$Bytes, [string]$ApprovedSha256) {
     return $record
 }
 
+function Get-VLiteS8JournalLinesPerSegment($EntriesPerSegment, $SegmentMaxBytes, $MaxLineBytes) {
+    # k, the maximal lines one segment holds: min(ENTRIES_PER_SEGMENT, floor(SEGMENT_MAX_BYTES /
+    # MAX_LINE_BYTES)) from the pinned constants (16 today). The arguments exist for the suite.
+    $constants = Get-VLiteS8CapacityConstants
+    if ($null -eq $EntriesPerSegment) { $EntriesPerSegment = $constants.ENTRIES_PER_SEGMENT }
+    if ($null -eq $SegmentMaxBytes) { $SegmentMaxBytes = $constants.SEGMENT_MAX_BYTES }
+    if ($null -eq $MaxLineBytes) { $MaxLineBytes = $constants.MAX_LINE_BYTES }
+    $entries = ConvertTo-VLiteS8CapacityU64 $EntriesPerSegment
+    $segment = ConvertTo-VLiteS8CapacityU64 $SegmentMaxBytes
+    $line = ConvertTo-VLiteS8CapacityU64 $MaxLineBytes
+    if ($line -eq 0) { throw 's8_capacity_refused: journal segment' }
+    $byBytes = [uint64][decimal]::Floor([decimal]$segment / [decimal]$line)
+    $k = $entries
+    if ($byBytes -lt $k) { $k = $byBytes }
+    if ($k -eq 0) { throw 's8_capacity_refused: journal segment' }
+    return [uint64]$k
+}
+
 function Get-VLiteS8JournalBytes([string]$Snapshots, [string]$Checkpoints, [string]$FailedAppends) {
     $constants = Get-VLiteS8CapacityConstants
     $n = Add-VLiteS8CapacityU64 (Multiply-VLiteS8CapacityU64 5 $Snapshots) (Multiply-VLiteS8CapacityU64 2 $Checkpoints)
-    # ceil(N/16)-1 = floor((N-1)/16), without an overflowing N+15.
+    # ceil(N/k)-1 = floor((N-1)/k), without an overflowing N+k-1.
+    $k = Get-VLiteS8JournalLinesPerSegment
     $rotations = [uint64]0
-    if ($n -gt 0) { $rotations = [uint64][decimal]::Floor(([decimal]$n - 1) / 16) }
+    if ($n -gt 0) { $rotations = [uint64][decimal]::Floor(([decimal]$n - 1) / [decimal]$k) }
     $rotations = Add-VLiteS8CapacityU64 $rotations $FailedAppends
     $lines = Add-VLiteS8CapacityU64 $n $FailedAppends
     return (Add-VLiteS8CapacityU64 (Multiply-VLiteS8CapacityU64 $lines $constants.MAX_LINE_BYTES) `
@@ -358,7 +384,9 @@ function Measure-VLiteS8CapacityBudget($Record, [object[]]$Rows) {
     $binding = $null
     foreach ($row in $Rows) {
         $apps = Get-VLiteS8CapacityField $row 'apps'
-        if ('w0' -cnotin $apps -and 'w1' -cnotin $apps) { continue }
+        # Decision 35(h): w1 is deferred, so a row that uses it can't be budgeted; w0 is the one writer.
+        if ('w1' -cin $apps) { throw 's8_capacity_refused: writer row w1 deferred' }
+        if ('w0' -cnotin $apps) { continue }
         $spools = Add-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $row 'retainedSpools') 1
         $spools = Multiply-VLiteS8CapacityU64 $spools $Record.largest_spool_bytes
         $counts = @{}
