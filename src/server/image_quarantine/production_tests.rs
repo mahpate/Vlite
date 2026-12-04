@@ -1706,3 +1706,27 @@ fn emulator_http_date() -> String {
         time % 60
     )
 }
+
+/// S2 owner review (V3): the identity's reservation and its generation are in
+/// no `Seal`, so only `assess`'s own comparison binds a round's record
+/// lifecycle to them.
+#[test]
+fn assess_binds_the_record_lifecycle_reservation_to_the_identity() {
+    let readers = resolved_readers();
+    for field in ["reservation", "reservation_generation"] {
+        let (source, custody, mut identity) = real_membership(&["one"]);
+        let adapter = connected(source, custody, 123);
+        let rounds = port_value(adapter.rounds(&identity));
+        match field {
+            "reservation" => identity.reservation_id.push_str("-other"),
+            _ => identity.reservation_generation += 1,
+        }
+        assert!(
+            matches!(port_value(adapter.assess(&identity, &rounds[0], &readers)),
+            VolumeOutcome::Pending(reasons) if reasons.len() == 1
+                && reasons[0].category == "Changed"
+                && reasons[0].subject.contains("round custody or inventory")),
+            "{field}"
+        );
+    }
+}
