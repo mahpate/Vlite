@@ -1,11 +1,12 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), and F2g, the per-command driver jobs, rebased onto it. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), F2g, the per-command driver jobs, rebased onto it, and the C4 collector's owner review and conformance to decision 36. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
-  - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-driver-steps.ps1` (the driver step jobs), `s8-scenarios.ps1` (the scenario table) and `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks).
+  - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-driver-steps.ps1` (the driver step jobs), `s8-scenarios.ps1` (the scenario table), `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks) and `s8-c4-evidence.ps1` (the C4 collector).
 - **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run principal's grants anywhere in the subscription. Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. A driver step job's create and delete follow the same rules (section 8). Section 1 summarizes these steps; that document has the exact rules.
+- **C4 evidence.** [`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md) is the wire contract of the GET-only C4 collector, version 1: decision 35's predicate, as decision 36 and its amendment 1 shape the packets, with worked vectors that lane B's verifier is written against. The collector is offline only: the run doesn't call it yet (decision 35(h) wires it), and production C4 stays NOT PASSED.
 - **History.** Decision 19 asked for this report at HA `6aabf3fa` (commit `69ad042a`), and decision 20 ruled on its gaps G1-G13. Sections 1-4 held that snapshot until slice F2 rewrote them against the implemented harness; the snapshot stays in Git history at `69ad042a`. Section 3 records how each gap was resolved.
 - **Protocol.** `dd009-s8-protocol.md` is the imported pool report, amended by decision 20 and then by decisions 21-27 with rulings A and B. Where they conflict, the later amendment governs.
 
@@ -273,13 +274,14 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the four S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the five S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2282 checks | 2282 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 584 checks | 584 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 458 checks | 458 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 472 checks | 472 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 459 checks | 459 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -347,6 +349,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - green on both shells: `qualify-disposable-writer.test.ps1` passes 2282 checks, `s8-arm-transport.test.ps1` 458 and `s8-scenarios.test.ps1` 584;
     - mutants: 48, each run on pwsh: the 35 above again and 13 new (S00-S12). All are killed except the three comment-only controls, P00, T00 and S00. The new ones drop the step list's PUT or DELETE header (S01, S02) or its create or delete polls (S03, S04), drop the main list's PUT or DELETE header (S05, S06), bypass the delete's reconciler (S07), drop its `If-Match` (S08), leave its acceptance unjournaled (S09), let a 409 or 412 not mark it foreign (S10), send the transport's create without `If-None-Match` (S11), and leave the incarnation unchecked before a delete (S12);
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for the C4 collector's conformance** (decision 36 and its amendment 1, 2026-12-03), under the same conditions. [`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Executed evidence", has the full record:
+  - change: the collector conforms to the wire contract in that document. The ARM transport encodes its queries the same way on both shells and decodes every ARM body as strict UTF-8;
+  - green: `s8-c4-evidence.test.ps1` passes 459 checks and `s8-arm-transport.test.ps1` 472, on both shells. With S5's item-0 sources absent, the C4 suite passes 448: its drift guard then checks the pinned `20952d5d` line instead;
+  - red first, the same on both shells: against v0, the final C4 suite evaluated 91 checks, with 52 failing and 116 throwing; against the base transport, exactly its 2 new safety blocks fail;
+  - mutants: 45 in the C4 suite's harness, all killed on both shells, with the control C00 surviving. In the repository runner, 9 more for the encoder and the decoder, each with the outcome predicted for its shell;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
