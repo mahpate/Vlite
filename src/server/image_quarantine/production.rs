@@ -12,7 +12,7 @@ use crate::server::{
     tenant_provisioning::trusted_invocation::SuffixCustody,
     writer_authority::image::{
         history::Process,
-        membership::{Membership, MembershipOwnership, Seal, SealedRoster},
+        membership::{Membership, Seal, SealedRoster},
     },
 };
 
@@ -121,28 +121,6 @@ fn mapped_rounds(sealed: &SealedRoster) -> Evidence<Vec<contract::VolumeRoundRef
     Ok(rounds)
 }
 
-struct SealOwnership<'a> {
-    custody: &'a dyn SuffixCustody,
-    lifecycle: &'a Lifecycle,
-    seal: Seal,
-}
-
-impl MembershipOwnership for SealOwnership<'_> {
-    fn check(&self, seal: &Seal) -> Evidence<()> {
-        self.custody.check(self.lifecycle)?;
-        if *seal != self.seal
-            || seal.operation_id != self.lifecycle.operation
-            || seal.lifecycle_generation != self.lifecycle.generation
-            || seal.fence != self.lifecycle.fence
-            || seal.transfer_digest != self.lifecycle.transfer_digest
-            || seal.successor_epoch != self.lifecycle.successor.epoch
-        {
-            return Err(Unknown::Changed);
-        }
-        Ok(())
-    }
-}
-
 fn committed<S: crate::server::cloud_backup::ObjectStore + ?Sized, O: SuffixCustody + ?Sized>(
     receipt: &QuarantineReceipt,
     store: &records::ObjectRecordStore<'_, S, O>,
@@ -197,7 +175,7 @@ pub(in crate::server) trait MembershipSource: Send + Sync {
 struct ClassificationInputs {
     membership: std::sync::Arc<dyn MembershipSource>,
     custody: std::sync::Arc<dyn SuffixCustody>,
-    lifecycle: Lifecycle,
+    successor: contract::StartupBinding,
     sealed_unix_ms: u64,
 }
 
@@ -206,19 +184,18 @@ impl ClassificationAdapter {
         Self { inputs: None }
     }
 
-    /// Item 8 supplies the connected membership and custody, and the exact
-    /// lifecycle already obtained from that custody in this invocation.
+    /// Item 8 supplies connected membership, live custody and observed startup.
     pub(in crate::server) fn new(
         membership: std::sync::Arc<dyn MembershipSource>,
         custody: std::sync::Arc<dyn SuffixCustody>,
-        lifecycle: Lifecycle,
+        successor: contract::StartupBinding,
         sealed_unix_ms: u64,
     ) -> Self {
         Self {
             inputs: Some(ClassificationInputs {
                 membership,
                 custody,
-                lifecycle,
+                successor,
                 sealed_unix_ms,
             }),
         }
@@ -228,45 +205,28 @@ impl ClassificationAdapter {
         let inputs = self.inputs.as_ref().ok_or(Unknown::Missing(
             "E's membership is not sealed (producer 1)",
         ))?;
-        let lifecycle = &inputs.lifecycle;
         let membership = inputs.membership.membership()?;
-        inputs.custody.check(lifecycle)?;
-        if identity.operation_id != lifecycle.operation
-            || identity.lifecycle_generation != lifecycle.generation
-            || identity.fence != lifecycle.fence
-            || identity.reservation_id != lifecycle.reservation
-            || identity.reservation_generation != lifecycle.reservation_generation
-            || identity.transfer_receipt != lifecycle.transfer_digest
-            || membership.epoch().checked_add(1) != Some(lifecycle.successor.epoch)
-        {
+        if membership.epoch().checked_add(1) != Some(inputs.successor.epoch) {
             return Err(Unknown::Changed);
         }
         let seal = Seal {
-            operation_id: lifecycle.operation.clone(),
-            lifecycle_generation: lifecycle.generation,
-            fence: lifecycle.fence,
-            transfer_digest: lifecycle.transfer_digest.clone(),
-            successor_epoch: lifecycle.successor.epoch,
+            operation_id: identity.operation_id.clone(),
+            lifecycle_generation: identity.lifecycle_generation,
+            fence: identity.fence,
+            transfer_digest: identity.transfer_receipt.clone(),
+            successor_epoch: inputs.successor.epoch,
             sealed_unix_ms: inputs.sealed_unix_ms,
         };
-        let ownership = SealOwnership {
-            custody: inputs.custody.as_ref(),
-            lifecycle,
-            seal: seal.clone(),
-        };
-        ownership.check(&seal)?;
-        membership.seal(seal, &ownership)?;
-        let roster = membership.sealed()?;
+        let roster = membership.seal(seal.clone(), &*inputs.custody)?;
         if roster.epoch != membership.epoch()
-            || roster.seal.operation_id != lifecycle.operation
-            || roster.seal.transfer_digest != lifecycle.transfer_digest
-            || roster.seal.successor_epoch != lifecycle.successor.epoch
-            || roster.seal.fence > lifecycle.fence
-            || roster.seal.lifecycle_generation > lifecycle.generation
+            || roster.seal.operation_id != seal.operation_id
+            || roster.seal.transfer_digest != seal.transfer_digest
+            || roster.seal.successor_epoch != seal.successor_epoch
+            || roster.seal.fence > seal.fence
+            || roster.seal.lifecycle_generation > seal.lifecycle_generation
         {
             return Err(Unknown::Changed);
         }
-        inputs.custody.check(lifecycle)?;
         Ok(roster)
     }
 }
@@ -308,12 +268,18 @@ impl ClassificationPort for ClassificationAdapter {
             let lifecycle = inputs
                 .custody
                 .expected_lifecycle(identity, round, readers)?;
-            let mut expected = inputs.lifecycle.clone();
-            expected.round.clone_from(&round.round);
-            if lifecycle != expected {
+            if lifecycle.operation != identity.operation_id
+                || lifecycle.generation != identity.lifecycle_generation
+                || lifecycle.fence != identity.fence
+                || lifecycle.reservation != identity.reservation_id
+                || lifecycle.reservation_generation != identity.reservation_generation
+                || lifecycle.transfer_digest != identity.transfer_receipt
+                || lifecycle.successor.epoch != inputs.successor.epoch
+                || lifecycle.round != round.round
+            {
                 return Err(Unknown::Changed);
             }
-            inputs.custody.check(&lifecycle)?;
+            records::RecordOwnership::check(&*inputs.custody, &lifecycle)?;
             let roster = mapped_roster(&sealed, &lifecycle.context)?;
             match inventory::validate(&roster, &lifecycle.context, &lifecycle.operation) {
                 Ok(()) | Err(Unknown::Missing("exact root observation")) => Ok(()),

@@ -237,12 +237,15 @@ impl<'a, S: ObjectStore + ?Sized, O: RecordOwnership + ?Sized> ObjectRecordStore
     }
 
     fn immutable(&self, name: &str, bytes: &[u8], lifecycle: &Lifecycle) -> Evidence<()> {
-        #[cfg(not(test))]
-        self.ownership.check(lifecycle)?;
         #[cfg(test)]
-        if !self.legacy_fixture {
-            self.ownership.check(lifecycle)?;
+        if self.legacy_fixture {
+            return self.put_immutable(name, bytes);
         }
+        RecordOwnership::check(self.ownership, lifecycle)?;
+        self.put_immutable(name, bytes)
+    }
+
+    fn put_immutable(&self, name: &str, bytes: &[u8]) -> Evidence<()> {
         match self.store.put(name, bytes, Cond::Create) {
             Ok(_) => Ok(()),
             Err(StoreError::Conflict | StoreError::Unknown(_)) => {
