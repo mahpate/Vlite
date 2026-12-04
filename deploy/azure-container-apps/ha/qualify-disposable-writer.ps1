@@ -11,13 +11,19 @@ GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds v
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
 Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
-creates; only the suites call it until then.
+run-actor check, then the creates; only the suites call it until then.
 
-Schema s8-inputs version 5 follows decision 20, with decision 25's documents and tools, the
-harness's own tool build (D3 ruling 1) and slice F's retired configuration records:
+Schema s8-inputs version 6 follows decision 20, with decision 25's documents and tools, the
+harness's own tool build (D3 ruling 1), slice F's retired configuration records and decision 36
+item 6's run actor:
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
-  every run resource and grant from runId; a manifest cannot list or widen them.
+  every run resource and grant from runId, and the run actor's grant also from runActor; a
+  manifest cannot list or widen them.
+- (decision 36 item 6, version 6) runActor is exactly {objectId, principalType}: the
+  authenticated deployer's object ID as a lowercase GUID, and User or ServicePrincipal. It is
+  the evidence container's only writer (Storage Blob Data Contributor on s8-evidence, decision
+  35(h)), and phase 2 refuses before any write unless its ARM token's oid is that object ID.
 - (f, decisions 26 and 32) Grants use built-in roles only, with no conditions. Readers on
   seeded tenants are absent (decision 32), so the plan has no reader identity, app, grant, body
   or secret set, and no reader control container (F2e ruling 1); CR-HA-R1 adds back what it
@@ -73,9 +79,10 @@ Read-VLiteS8Ledger rebuilds the latest record of each operation.
 Creates (slice D2, Invoke-VLiteS8Provision): phase 2 imports the phase-1 ACR by its receipt
 identity, then creates the identities, storage account, containers and grants in plan order.
 Phase 1 (Invoke-VLiteS8ImagePhase) creates that ACR through the same path under its own plan.
-Each body is derived from the plan alone (Get-VLiteS8DesiredBody); a grant binds the principal
-its identity's readback recorded. Planned (after an exact-absence GET) and Dispatched are
-flushed before the PUT; a failed or unconfirmed create is Unknown and is never replayed.
+Each body is derived from the plan alone (Get-VLiteS8DesiredBody); an identity's grant binds the
+principal its identity's readback recorded, and the run actor's grant binds the plan's runActor.
+Planned (after an exact-absence GET) and Dispatched are flushed before the PUT; a failed or
+unconfirmed create is Unknown and is never replayed.
 Apps and the driver job (slice D3, Invoke-VLiteS8ProvisionApps) follow once every D2 operation
 is Confirmed. Each body is the admitted redacted body plus the run tags and the run ACR pulled
 with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
@@ -130,7 +137,7 @@ $script:VLiteS8Flags = @('--serve-mode', '--gateway-trust-file', '--authority-ta
     '--reader-apply-file', '--writer-profile', '--writer-image-root')
 $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
-$script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'candidateSha', 'harnessSha', 'image', 'collector',
+$script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
     'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
     'limits', 'retention', 'approvals')
 $script:VLiteS8RequiredArtifacts = @{
@@ -144,19 +151,25 @@ $script:VLiteS8RequiredArtifacts = @{
 }
 $script:VLiteS8AppRoles = @('w0', 'gw')
 $script:VLiteS8IdentityRoles = @('w0', 'gw', 'drv')
-$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control')
+# Decision 35(h): s8-evidence holds the run's evidence packets; it is the fourth container, so the
+# earlier three keep their places in every derived list.
+$script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control', 's8-evidence')
 $script:VLiteS8BuiltInRoles = @{
     'AcrPull' = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
     'Storage Blob Data Contributor' = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
     'Storage Blob Data Reader' = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 }
-# Decision 20(f) least privilege: built-in role, scope ('registry' or a run container), assignee.
+# Decision 20(f) least privilege: built-in role, scope ('registry' or a run container), assignee
+# (an identity's role, or 'run' for the run actor).
 # s8-authority is the coordination container. Decisions 23 and 25(b): the driver writes the
 # control state and operations (s8-control), the authority (s8-authority) and, for seed-publish,
 # the archive data (s8-data). It has no ARM right. F2e ruling 1 (decision 32): the absent
 # reader's four grants, its control container and the driver's grant on that are dropped.
 # Decision 35(h): so are the deferred second writer's four (AcrPull, its two Contributors and
-# its Reader on s8-control).
+# its Reader on s8-control). Decision 35(h) and decision 36 item 6: the run actor (assignee 'run',
+# the authenticated deployer named by runActor) writes the evidence container, and drv reads it so
+# packet B can read the packets; no other assignee has evidence access, and nobody has archive
+# (s8-data) access beyond w0's and drv's grants.
 $script:VLiteS8GrantMatrix = @(
     @('AcrPull', 'registry', 'w0'),
     @('AcrPull', 'registry', 'gw'), @('AcrPull', 'registry', 'drv'),
@@ -165,7 +178,9 @@ $script:VLiteS8GrantMatrix = @(
     @('Storage Blob Data Contributor', 's8-authority', 'drv'),
     @('Storage Blob Data Reader', 's8-control', 'w0'),
     @('Storage Blob Data Reader', 's8-control', 'gw'), @('Storage Blob Data Contributor', 's8-control', 'drv'),
-    @('Storage Blob Data Contributor', 's8-data', 'drv')
+    @('Storage Blob Data Contributor', 's8-data', 'drv'),
+    @('Storage Blob Data Reader', 's8-evidence', 'drv'),
+    @('Storage Blob Data Contributor', 's8-evidence', 'run')
 )
 
 function Invoke-VLiteS8Git([string[]]$Arguments, [switch]$Bytes) {
@@ -289,18 +304,37 @@ function Get-VLiteS8PlanResources([string]$RunId) {
     return ,$entries.ToArray()
 }
 
-function Get-VLiteS8PlanGrants([string]$RunId) {
+function Assert-VLiteS8RunActor($RunActor) {
+    # Decision 36 item 6 (s8-inputs version 6): the run actor is the authenticated deployer, not a run
+    # identity, so the manifest names it exactly: its object ID as a lowercase GUID, and its type.
+    if ($RunActor -isnot [Collections.IDictionary]) { throw 'runActor must be an object with exactly objectId and principalType' }
+    foreach ($key in @($RunActor.Keys)) {
+        if ($key -cnotin @('objectId', 'principalType')) { throw "unknown input field: runActor.$key" }
+    }
+    if ($RunActor['objectId'] -isnot [string] -or $RunActor['objectId'] -cnotmatch $script:VLiteS8GuidPattern) {
+        throw 'runActor.objectId must be the run actor''s object ID as a lowercase GUID'
+    }
+    if ($RunActor['principalType'] -isnot [string] -or $RunActor['principalType'] -cnotin @('User', 'ServicePrincipal')) {
+        throw 'runActor.principalType must be User or ServicePrincipal'
+    }
+}
+
+function Get-VLiteS8PlanGrants([string]$RunId, $RunActor) {
     $ids = Get-VLiteS8RunIds $RunId
+    Assert-VLiteS8RunActor $RunActor
     $grants = foreach ($row in $script:VLiteS8GrantMatrix) {
         $scope = if ($row[1] -ceq 'registry') { $ids.registry } else { $ids.containers[$row[1]] }
         $roleGuid = $script:VLiteS8BuiltInRoles[$row[0]]
-        $assignee = $ids.identities[$row[2]]
-        # Deterministic, so a retried run derives the same exact assignment IDs.
+        # Deterministic, so a retried run derives the same exact assignment IDs: an identity's grant
+        # from the identity's resource ID, the run actor's from its object ID (decision 36 item 6).
+        $assignee = if ($row[2] -ceq 'run') { $RunActor.objectId } else { $ids.identities[$row[2]] }
         $name = New-VLiteS8Guid "vlite-s8-grant|$RunId|$scope|$roleGuid|$assignee"
-        @{ id = "$scope/providers/Microsoft.Authorization/roleAssignments/$name"; type = 'Microsoft.Authorization/roleAssignments'
+        $grant = @{ id = "$scope/providers/Microsoft.Authorization/roleAssignments/$name"; type = 'Microsoft.Authorization/roleAssignments'
             name = $name; parentId = $scope; scope = $scope; roleName = $row[0]
             roleDefinitionId = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/$roleGuid"
             assigneeRole = $row[2]; assigneeId = $assignee }
+        if ($row[2] -ceq 'run') { $grant.assigneeId = $null; $grant.assigneeObjectId = $assignee }
+        $grant
     }
     return ,@($grants)
 }
@@ -562,8 +596,8 @@ function Test-VLiteS8Inputs {
     }
     try {
         Check-Exact $Inputs $script:VLiteS8InputFields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 5) {
-            throw 'unknown s8-inputs schema/version (version 5 required)'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 6) {
+            throw 'unknown s8-inputs schema/version (version 6 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -574,6 +608,7 @@ function Test-VLiteS8Inputs {
         Check-Sha $Inputs.candidateSha 'candidateSha'
         Check-Sha $Inputs.harnessSha 'harnessSha'
         if ($Inputs.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw 'runId must be 12 lowercase hex characters' }
+        Assert-VLiteS8RunActor $Inputs.runActor
         if ($null -eq $LocalState) { $LocalState = Get-VLiteS8LocalState }
         if ($LocalState.dirty -isnot [bool] -or $LocalState.dirty) { throw 'dirty/unverified campaign checkout' }
         if ($LocalState.head -cne $Inputs.candidateSha) { throw 'candidateSha does not match local HEAD' }
@@ -619,13 +654,20 @@ function Test-VLiteS8Inputs {
                 throw "runtime flag absent from image help: $flag"
             }
         }
-        # Decision 20(h): the identity that `authority init --writer-profile` records.
+        # Decision 20(h): the identity that `authority init --writer-profile` records. S7a finding 1 (HA batch 45):
+        # seed-publish, authority init and the writer start refuse an installation ID that isn't 16 lowercase hex
+        # (backup_policy::valid_installation). The seed and binding driver steps pass tenantId as their tenant, which
+        # both verbs require as 32 lowercase hex (tenant_provisioning::is_hex).
         Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'lineage',
             'writerProfile') 'identity'
-        foreach ($field in 'installationId', 'scopeId') {
-            if ($Inputs.identity[$field] -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
-                throw "identity.$field must be 1-128 characters of A-Za-z0-9._- (authority init)"
-            }
+        if ($Inputs.identity.installationId -isnot [string] -or $Inputs.identity.installationId -cnotmatch '\A[0-9a-f]{16}\z') {
+            throw 'identity.installationId must be 16 lowercase hex (backup_policy::valid_installation, S7a finding 1)'
+        }
+        if ($Inputs.identity.scopeId -isnot [string] -or $Inputs.identity.scopeId -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
+            throw 'identity.scopeId must be 1-128 characters of A-Za-z0-9._- (authority init)'
+        }
+        if ($Inputs.identity.tenantId -isnot [string] -or $Inputs.identity.tenantId -cnotmatch '\A[0-9a-f]{32}\z') {
+            throw 'identity.tenantId must be 32 lowercase hex (seed-publish --tenant-id, campaign-binding --tenant)'
         }
         if ($Inputs.identity.lineage -cnotmatch '\A[0-9a-f]{16}\z') { throw 'identity.lineage must be 16 lowercase hex (authority init --lineage)' }
         if ($Inputs.identity.writerProfile -cne $script:VLiteS8WriterProfile) {
@@ -759,7 +801,7 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
     $receipt = Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt'
     Test-VLiteS8ImageReceipt $receipt $Inputs
     $resources = Get-VLiteS8PlanResources $Inputs.runId
-    $grants = Get-VLiteS8PlanGrants $Inputs.runId
+    $grants = Get-VLiteS8PlanGrants $Inputs.runId $Inputs.runActor
     Assert-VLiteS8PlanShape $resources $grants $Inputs.infrastructure.originals
     # Phase 1 created the registry under its own plan; phase 2 owns it only by that exact identity.
     $imports = @{}
@@ -782,6 +824,8 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         resourceGroup = $script:VLiteS8Group; location = $script:VLiteS8Location; originals = $Inputs.infrastructure.originals
         managedGroupId = $Inputs.infrastructure.managedGroupId; environmentId = $Inputs.infrastructure.environmentId
         resources = $resources; grants = $grants; imports = $imports; bodies = $bodies; documents = $documents; tools = $tools
+        # Decision 36 item 6: the run actor its grant binds and phase 2 checks the token against.
+        runActor = @{ objectId = $Inputs.runActor.objectId; principalType = $Inputs.runActor.principalType }
         limits = $Inputs.limits; driverSteps = $steps; capacity = (Get-VLiteS8CapacityDemand $bodies $steps)
         image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
         # Phase 2 never takes its own baseline: it admits phase 1's by the receipt's hashes.
@@ -1205,17 +1249,52 @@ function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Trans
 # the second writer deferred, decision 35(h)).
 $script:VLiteS8AppOrder = @('w0', 'gw', 'drv')
 
+function ConvertFrom-VLiteS8JwtObjectId([string]$Token) {
+    # Decision 36 item 6: whom an ARM token was issued to is its payload's oid claim. Only the payload
+    # is decoded (base64url, then strict UTF-8 JSON), and the signature is not checked: ARM checks the
+    # token, and this only names its subject. No message carries any part of the token.
+    $parts = $Token.Split('.')
+    if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '\A[A-Za-z0-9_-]+\z' -or $parts[1] -cnotmatch '\A[A-Za-z0-9_-]+\z' -or
+        $parts[2] -cnotmatch '\A[A-Za-z0-9_-]*\z') { throw 'the run actor''s token is not a JWT' }
+    $claims = $null
+    try {
+        $text = $parts[1].Replace('-', '+').Replace('_', '/')
+        if ($text.Length % 4 -eq 1) { throw 'length' }
+        $text = $text.PadRight($text.Length + (4 - $text.Length % 4) % 4, '=')
+        $json = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($text))
+        if ($json -cmatch '\A\s*\{') { $claims = @(ConvertFrom-VLiteS8Json $json) }
+    } catch { $claims = $null }
+    if ($null -eq $claims -or $claims.Count -ne 1 -or $claims[0] -isnot [Collections.IDictionary]) {
+        throw 'the run actor''s token payload is not a base64url JSON object'
+    }
+    # Claim names are case-sensitive (RFC 7519).
+    $oid = @(foreach ($key in @($claims[0].Keys)) { if ($key -ceq 'oid') { $claims[0][$key] } })
+    if ($oid.Count -ne 1 -or $oid[0] -isnot [string] -or $oid[0].Length -eq 0) { throw 'the run actor''s token has no oid claim' }
+    return $oid[0]
+}
+
+# The live run-actor probe: the object ID the S8 subscription's ARM token names, from the live
+# sender's own token command (Get-VLiteS8ArmTokenArguments). The token stays in this scriptblock:
+# it is never printed, logged or kept. The suites inject a probe instead.
+$script:VLiteS8ActorProbe = {
+    $output = & az @(Get-VLiteS8ArmTokenArguments) 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
+    return (ConvertFrom-VLiteS8JwtObjectId -Token (($output -join '').Trim()))
+}
+
 function Invoke-VLiteS8PhaseTwo {
-    # Phase 2 up to the scenario steps, offline-testable: the transport and the keygen runner are
-    # injected, and the CLI refuses Run until the coordinator's go. It validates the inputs and
-    # makes the keygen material before any Azure call. Its first Azure step is Start-VLiteS8PhaseTwo
-    # (the bound phase-1 baseline plus exactly the run ACR), then the environment's core quota
-    # (item 5 condition 6: room for the run and its step jobs, read before any write), then the
-    # registry import and the slice-D2 creates, then the apps and the job.
+    # Phase 2 up to the scenario steps, offline-testable: the transport, the keygen runner and the
+    # run-actor probe are injected, and the CLI refuses Run until the coordinator's go. It validates
+    # the inputs and makes the keygen material before any Azure call. Its first Azure step is
+    # Start-VLiteS8PhaseTwo (the bound phase-1 baseline plus exactly the run ACR); then the
+    # authenticated principal must be the plan's runActor (decision 36 item 6: its grant names it,
+    # by the exact object ID); then the environment's core quota (item 5 condition 6: room for the
+    # run and its step jobs, read before any write), then the registry import and the slice-D2
+    # creates, then the apps and the job.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
-        [scriptblock]$KeygenRunner = $script:VLiteS8KeygenRunner)
+        [scriptblock]$KeygenRunner = $script:VLiteS8KeygenRunner, [scriptblock]$ActorProbe = $script:VLiteS8ActorProbe)
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     $plan = New-VLiteS8Plan $Inputs $InputRoot
@@ -1225,6 +1304,10 @@ function Invoke-VLiteS8PhaseTwo {
     $forbidden = @($script:VLiteS8Repo, $InputRoot, [IO.Path]::GetDirectoryName($ledgerFile), [IO.Path]::GetDirectoryName($baselineFile))
     $material = Invoke-VLiteS8GatewayKeygen -Plan $plan -ForbiddenRoots $forbidden -PrivateRoot $PrivateRoot -Runner $KeygenRunner
     $baseline = Start-VLiteS8PhaseTwo $plan $baselineFile $Transport
+    $actor = @(& $ActorProbe)
+    if ($actor.Count -ne 1 -or $actor[0] -isnot [string] -or $actor[0] -cne $plan.runActor.objectId) {
+        throw 'the authenticated run actor is not the plan''s runActor'
+    }
     $capacity = Test-VLiteS8EnvironmentCapacity $plan $Transport
     $ledger = [Collections.Generic.List[object]]::new()
     $persist = New-VLiteS8LedgerWriter $ledgerFile
@@ -1245,7 +1328,7 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
     }
     $isGrant = $ResourceId -cin @($Plan.grants | ForEach-Object { $_.id })
     if ($isGrant -and ($PrincipalId -isnot [string] -or $PrincipalId -cnotmatch $script:VLiteS8GuidPattern)) {
-        throw 'grant intent needs the assignee principal bound from its confirmed identity'
+        throw 'grant intent needs the assignee principal bound from its confirmed identity or the plan''s runActor'
     }
     if (-not $isGrant -and $null -ne $PrincipalId) { throw 'only a grant intent binds a principal' }
     if ($entry.parentId -cne $script:VLiteS8Root -or $isGrant) {
@@ -1403,7 +1486,11 @@ function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
     # its hash, and the create gate derives it again before the PUT.
     $isGrant = $Entry.type -ceq 'Microsoft.Authorization/roleAssignments'
     if ($isGrant -and ($PrincipalId -isnot [string] -or $PrincipalId -cnotmatch $script:VLiteS8GuidPattern)) {
-        throw 'grant body needs the assignee principal bound from its confirmed identity'
+        throw 'grant body needs the assignee principal bound from its confirmed identity or the plan''s runActor'
+    }
+    # Decision 36 item 6: the run actor's grant binds the plan's runActor and nobody else.
+    if ($isGrant -and $Entry.assigneeRole -ceq 'run' -and $PrincipalId -cne $Plan.runActor.objectId) {
+        throw 'the run actor''s grant binds the plan''s runActor alone'
     }
     if (-not $isGrant -and $null -ne $PrincipalId) { throw 'only a grant body binds a principal' }
     $tags = [ordered]@{ vliteMeasurement = $Plan.runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Plan.expires }
@@ -1418,15 +1505,20 @@ function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
         'Microsoft.ManagedIdentity/userAssignedIdentities' { return [ordered]@{ location = $Plan.location; tags = $tags } }
         'Microsoft.Storage/storageAccounts' {
             # The measured account (measure-gateway.ps1:382-385), zone-redundant (protocol section 4).
+            # Decision 35(c)5 and 35(h): the creating PUT also turns off local users, SFTP and the
+            # hierarchical namespace (storage API 2023-05-01).
             return [ordered]@{ location = $Plan.location; kind = 'StorageV2'; sku = [ordered]@{ name = 'Standard_ZRS' }; tags = $tags
                 properties = [ordered]@{ supportsHttpsTrafficOnly = $true; minimumTlsVersion = 'TLS1_2'
-                    allowBlobPublicAccess = $false; allowSharedKeyAccess = $false } }
+                    allowBlobPublicAccess = $false; allowSharedKeyAccess = $false
+                    isLocalUserEnabled = $false; isSftpEnabled = $false; isHnsEnabled = $false } }
         }
         'Microsoft.Storage/storageAccounts/blobServices/containers' { return [ordered]@{ properties = [ordered]@{ publicAccess = 'None' } } }
         'Microsoft.Authorization/roleAssignments' {
-            # principalType skips the directory lookup that a just-created identity may not pass yet.
+            # principalType skips the directory lookup that a just-created identity may not pass yet;
+            # the run actor's is the type its runActor names (decision 36 item 6).
+            $principalType = if ($Entry.assigneeRole -ceq 'run') { $Plan.runActor.principalType } else { 'ServicePrincipal' }
             return [ordered]@{ properties = [ordered]@{ roleDefinitionId = $Entry.roleDefinitionId; principalId = $PrincipalId
-                principalType = 'ServicePrincipal' } }
+                principalType = $principalType } }
         }
     }
     throw "no slice-D2 body for $($Entry.type): apps and the job are slice D3"
@@ -1537,7 +1629,11 @@ function Invoke-VLiteS8Create($Plan, [Collections.Generic.List[object]]$Ledger, 
     # A driver step job (item 5) passes its admitted run-time values, and the projection its
     # readback must equal.
     $principal = $null
-    if ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments') {
+    if ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments' -and $Entry.assigneeRole -ceq 'run') {
+        # Decision 36 item 6: the run actor is no run identity; its grant binds the plan's runActor,
+        # whom phase 2 checked against the token before any write.
+        $principal = $Plan.runActor.objectId
+    } elseif ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments') {
         $identity = @($Ledger | Where-Object {
             $_.resourceId -ceq $Entry.assigneeId -and $_.result -ceq 'Confirmed' -and $_.cleanupState -ceq 'NotStarted'
         })
@@ -1846,7 +1942,12 @@ function Test-VLiteS8Postflight($Plan, $Baseline, [Collections.Generic.List[obje
             throw 'planned/unledgered resource or assignment not absent'
         }
     }
-    $principals = @($Ledger | Where-Object { $null -ne $_.principalId } | ForEach-Object { $_.principalId } | Select-Object -Unique)
+    # The run identities' principals, wherever they are assigned. Not the plan's runActor (decision
+    # 36 item 6): the authenticated deployer holds pre-existing, inherited assignments the run never
+    # made. Its run grant was read exact-absent above with every planned grant, and the baseline's
+    # zero role assignments at or under the group covers anything else under the group.
+    $principals = @($Ledger | Where-Object { $null -ne $_.principalId -and $_.principalId -cne $Plan.runActor.objectId } |
+        ForEach-Object { $_.principalId } | Select-Object -Unique)
     $surviving = [Collections.Generic.List[string]]::new()
     foreach ($principal in $principals) {
         $null = Get-VLiteS8PrincipalAssignmentsPath $principal
@@ -1883,11 +1984,11 @@ function New-VLiteS8ReadOnlyTransport([scriptblock]$Transport, [hashtable]$Count
     }.GetNewClosure()
 }
 
-function New-VLiteS8LiveTransport([string]$RunId) {
+function New-VLiteS8LiveTransport([string]$RunId, $RunActor) {
     # The live ARM transport over the run's exact IDs, with an Azure CLI token for the S8
     # subscription. The CLI builds it only for Postflight, which wraps it read-only.
     $resources = Get-VLiteS8PlanResources $RunId
-    $grants = Get-VLiteS8PlanGrants $RunId
+    $grants = Get-VLiteS8PlanGrants $RunId $RunActor
     $owned = @(foreach ($entry in @($resources) + @($grants)) { $entry.id })
     return (New-VLiteS8ArmTransport -Send (New-VLiteS8ArmSender) -OwnedIds $owned -RunTokens @($RunId))
 }
@@ -2003,7 +2104,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         if ($path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'manifest must be outside checkout' }
         $inputs = Read-VLiteS8Json $path
         $transport = { throw 'offline Azure transport forbidden' }
-        if ($Mode -ceq 'Postflight') { $transport = New-VLiteS8LiveTransport $inputs.runId }
+        if ($Mode -ceq 'Postflight') { $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor }
         $result = Invoke-VLiteS8Qualification $Mode $inputs ([IO.Path]::GetDirectoryName($path)) $null $transport `
             -LedgerPath $LedgerFile -BaselinePath $BaselineFile -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup
     } catch {

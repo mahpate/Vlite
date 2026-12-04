@@ -71,14 +71,14 @@ function New-Publisher {
     }.GetNewClosure()
     return @{ Store = $store; Publish = $publish }
 }
-function New-Fixture {
+function New-Fixture([switch]$PlanGrants) {
     $ids = Get-VLiteS8RunIds '0123456789ab'
     $publisher = New-Publisher
     $retention = New-VLiteS8C4Retention $publisher.Publish
     $expected = @{
         runId = '0123456789ab'; subscriptionId = $script:VLiteS8Subscription; resourceGroupId = $script:VLiteS8Root
         directoryId = '11111111-1111-1111-1111-111111111111'; accountId = $ids.account
-        evidenceContainerId = "$($ids.account)/blobServices/default/containers/s8-evidence"
+        evidenceContainerId = $ids.containers['s8-evidence']
         identities = @{ w0 = $ids.identities.w0; gw = $ids.identities.gw; drv = $ids.identities.drv }
         apps = @{ w0 = $ids.apps.w0; gw = $ids.apps.gw }
         jobs = @("$($ids.job)-seed", "$($ids.job)-suffix")
@@ -91,8 +91,9 @@ function New-Fixture {
         phase2Plan = (New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('{"phase":2}')) 'application/json' $retention)
     }
     # Fixed orders, never a hashtable's: pwsh randomizes string hashing per process, and the
-    # worked vectors retain these list bodies byte for byte.
-    $expected.containerIds = @(foreach ($name in $script:VLiteS8Containers) { $ids.containers[$name] }) + @($expected.evidenceContainerId)
+    # worked vectors retain these list bodies byte for byte. The plan's containers end with the
+    # evidence container (slice H1), the order the vectors were made with.
+    $expected.containerIds = @(foreach ($name in $script:VLiteS8Containers) { $ids.containers[$name] })
     $principals = @{ run = $expected.runActorObjectId }
     $documents = @{}
     $incarnations = @{}
@@ -109,14 +110,21 @@ function New-Fixture {
     $product = ConvertFrom-VLiteS8C4ProductLines $lines
     $expected.binding = New-VLiteS8C4CampaignBinding $expected $product $incarnations
     $seedAuthorization = New-VLiteS8C4Artifact $product.seed_authorization.bytes 'application/json' $retention
-    $grants = Get-VLiteS8PlanGrants $expected.runId
-    foreach ($role in @('w0', 'drv', 'run')) {
-        $roleName = 'Storage Blob Data Reader'
-        if ($role -ceq 'run') { $roleName = 'Storage Blob Data Contributor' }
-        $guid = New-VLiteS8Guid "evidence-$role"
-        $grants += @{ id = "$($expected.evidenceContainerId)/providers/Microsoft.Authorization/roleAssignments/$guid"
-            scope = $expected.evidenceContainerId; assigneeRole = $role
-            roleDefinitionId = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/$($script:VLiteS8BuiltInRoles[$roleName])" }
+    # The plan issues exactly two evidence grants (decision 36 item 6): drv's Reader and the run
+    # actor's Contributor. The worked vectors keep the fixture's own three, under its own IDs and
+    # with w0's Reader as test data, so by default the plan's are dropped for those and every
+    # vector byte stays; -PlanGrants keeps the plan's real grants instead.
+    $grants = Get-VLiteS8PlanGrants $expected.runId @{ objectId = $expected.runActorObjectId; principalType = 'ServicePrincipal' }
+    if (-not $PlanGrants) {
+        $grants = @($grants | Where-Object { $_.scope -cne $expected.evidenceContainerId })
+        foreach ($role in @('w0', 'drv', 'run')) {
+            $roleName = 'Storage Blob Data Reader'
+            if ($role -ceq 'run') { $roleName = 'Storage Blob Data Contributor' }
+            $guid = New-VLiteS8Guid "evidence-$role"
+            $grants += @{ id = "$($expected.evidenceContainerId)/providers/Microsoft.Authorization/roleAssignments/$guid"
+                scope = $expected.evidenceContainerId; assigneeRole = $role
+                roleDefinitionId = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/$($script:VLiteS8BuiltInRoles[$roleName])" }
+        }
     }
     $expected.grants = $grants
     $ledger = @(foreach ($grant in $grants) {
@@ -239,6 +247,24 @@ Assert (@($f.Requests | Where-Object { $_.path -like '*skiptoken=second' }).Coun
 Assert (@($f.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'collector GET only'
 $roleRequests = @($f.Requests | Where-Object { $_.path -clike '*roleDefinitions/*' })
 Assert (@($roleRequests.path | Select-Object -Unique).Count -eq $roleRequests.Count) 'role definitions fetched once'
+# Slice H1 (decision 36 item 6), outside the worked vectors: with the plan's real grants, the
+# evidence container has exactly drv's Reader and the run actor's Contributor under the plan's
+# IDs, and no w0 Reader; the baseline is a candidate, with both grants ledgered and confirmed.
+$h1 = New-Fixture -PlanGrants
+$h1Plan = Get-VLiteS8PlanGrants $h1.Expected.runId @{ objectId = $h1.Expected.runActorObjectId; principalType = 'ServicePrincipal' }
+$h1Evidence = @($h1.Expected.grants | Where-Object { $_.scope -ceq $h1.Expected.evidenceContainerId })
+$h1Wanted = @($h1Plan | Where-Object { $_.scope -ceq $h1.Expected.evidenceContainerId })
+Assert ((@($h1Evidence | ForEach-Object { "$($_.assigneeRole)|$($_.roleName)|$($_.id)" }) -join "`n") -ceq
+    (@($h1Wanted | ForEach-Object { "$($_.assigneeRole)|$($_.roleName)|$($_.id)" }) -join "`n") -and
+    (@($h1Evidence | ForEach-Object { "$($_.assigneeRole)|$($_.roleName)" }) -join ',') -ceq 'drv|Storage Blob Data Reader,run|Storage Blob Data Contributor' -and
+    @($h1.Expected.grants).Count -eq @($h1Plan).Count) 'The real-grants fixture does not hold exactly the plan''s grants and its two evidence grants'
+$h1Evaluation = Evaluate $h1
+Assert ($h1Evaluation.result -ceq 'CANDIDATE') "The plan's real evidence grants are not a candidate: $(ConvertTo-VLiteS8Canonical $h1Evaluation.findings)"
+foreach ($grant in $h1Evidence) {
+    Assert (@($h1.Ledger | Where-Object { $_.resourceId -ceq $grant.id -and $_.result -ceq 'Confirmed' }).Count -eq 1 -and
+        @($h1.Lists[(Get-VLiteS8C4Path 'container-assignments' $h1.Expected.evidenceContainerId)] | Where-Object { $_.id -ceq $grant.id }).Count -eq 1) "The plan's evidence grant $($grant.id) is not ledgered and observed"
+}
+Assert (@($h1Evaluation.findings | Where-Object { $_.code -cin @('c4_ledger_unsettled', 'c4_unledgered_assignment', 'c4_grant_mismatch', 'c4_evidence_writer') }).Count -eq 0) 'The plan''s real evidence grants raised a grant finding'
 $sent = @{ count = 0 }
 $guard = New-VLiteS8C4State { param($Method, $Path, $Body, $Headers) $sent.count++; @{ StatusCode = 200; Body = '{}'; Headers = @{} } }.GetNewClosure()
 Refuses { & $guard.Send 'DELETE' "$script:VLiteS8Root/resources?api-version=2021-04-01" $null @{} } 'non-GET'
