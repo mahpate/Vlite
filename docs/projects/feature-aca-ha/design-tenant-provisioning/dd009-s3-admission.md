@@ -1766,9 +1766,9 @@ Pool review 852b99d6 of S2's C2d part 1 (report `reports/852b99d63ce14b00aa2608d
   - The section added to `dd009-s7-harness.md` keeps its row IDs: `s8-scenarios.test.ps1` passes its 565 checks on pwsh and on Windows PowerShell 5.1.
   - Not run here: S7a's target, which is Unix-only. The merged `tests/` tree is exactly S7a's: S3 has changed no file under `tests/` since HA `700a5a96`, the merge base.
 
-## Admission evidence: the producer behind E5's `AdmissionPort` (design for review)
+## Admission evidence: the producer behind E5's `AdmissionPort` (approved; implemented)
 
-**Status (2026-12-02): proposed; no code.** Coordinator ruling: this comes before 31(c), because E7 needs it. The implementation follows C2.
+**Status: approved and implemented.** The coordinator approved `302a6ef0` with the rulings in item 10. `d3706456` and `6c8d898b` implement it, merged in batch 34 (`2ac5f44f`), and [`dd009-s3-admission-evidence.md`](dd009-s3-admission-evidence.md) is their record. Coordinator ruling: this came before 31(c), because E7 needs it.
 
 E5 froze `AdmissionPort::admitted(&self, startup: &contract::StartupBinding) -> Result<contract::ReceiptRef, PortError>` as the suffix's step 5: "positive admission for this claim, not an unauthenticated 200 or authority `Serving`" (`dd009-s5-prefix.md`, slice E0, E5). The D9 planning report (`17569a8b`, the AdmissionPort row) found no producer:
 - a first-head object proves only a past publication;
@@ -1883,7 +1883,7 @@ This section is that contract.
      - `admitted_needs_the_first_head_observed`.
      - `a_published_admission_record_verifies_against_its_startup`, end to end. A real disposable fence opens its latch on the fake store, and the startup is built as E5's steps 3 and 4 do. `admitted` returns the record's receipt. After a `prepare_transfer` it answers `Refused`.
      - The adapter's `first_head`: matching, a changed claim, and a superseded authority.
-   - **Rows:** once this is implemented, A01 step 5 also asserts that E=2's `admission.json` exists, and B05 asserts that it does not.
+   - **Rows:** done in `dd009-s7-harness.md` ("S7 rows (S3)"). A01 step 5 asserts that E=2's `admission.json` follows the confirmation and binds the claim's and the first head's exact bytes, H_A and the authority the opening read. Both B05 tests assert that E=2 has none. Mutants A01-o and B05-e kill them.
    - **Mutants, each killed by the test named:**
 
      | Mutant | Killed by |
@@ -1911,10 +1911,14 @@ This section is that contract.
    - `backup_policy.rs` and `ops.rs`: the runtime loop's retry.
    - No `Cargo.toml` change, no dependency, no error code and no API change.
    - **CR-S3-8** (owner: E5 or E7): the production `SuffixPorts` constructs S3's adapter as its `Admission`, with the four inputs in item 7.
-10. **Points for a ruling.**
-    - A superseded successor (row 3) answers `Refused` with 409 `writer_fenced`. E5 says ownership and resource fences refuse. E2 instead keeps an overtaken T Pending. `Pending(Changed)` is the alternative.
-    - Retries every 30 s, with the outcome only in logs. Reporting it in `GET /v1/admin/cloud-backup`'s status would be an API change.
-    - There is no process barrier between the opening and the record. The in-process tests cover that window. An S7 row for it would need a new decision-22 site, `after-latch-open-before-admission-record`.
+10. **Rulings** (coordinator, approving `302a6ef0`: open, then record; create-only with an exact readback; the latch never waits; `admitted` fresh on every call, in the 8-step order; no error-code or API change). CR-S3-8 is accepted: S5 wires the adapter in the production `SuffixPorts` (E7).
+    - **A superseded successor (row 3) answers `Refused` with 409 `writer_fenced`.** A greater epoch means this transfer's successor is fenced, and E5's frozen rule is that fences refuse. `Pending(Changed)` would hold custody for a writer that can never be admitted again. The mutant that answers Pending is killed by `admitted_requires_the_claim_to_hold_the_authority_now` (`dd009-s3-admission-evidence.md`, "Mutation evidence").
+    - **Retry outcomes go to logs only.** There is no status or API change.
+    - **No new decision-22 barrier site in this delivery.** In-process tests cover the window between the latch opening and the record:
+      - a fence between the two: `a_fenced_writer_stops_retrying_its_admission_record`, `admitted_requires_the_claim_to_hold_the_authority_now`, and the end-to-end `a_published_admission_record_verifies_against_its_startup`, which is refused after `prepare_transfer`;
+      - a crash before the record leaves none, and `admitted` answers `Pending(Missing)` (`admitted_reads_a_missing_unreadable_or_malformed_record_as_pending`). Only the live attempt holds the record's bytes, in memory, so nothing republishes them after a crash, and a settled record is never written again (`a_failed_admission_record_keeps_the_latch_open_and_retries_its_bytes`, whose removed record stays absent, and `a_conflicting_admission_record_is_final`);
+      - duplicate or late records: `a_late_failure_cannot_undo_a_confirmed_record`, `a_conflicting_admission_record_is_final` and `admitted_refuses_a_record_that_binds_another_startup`.
+    - **Named coverage gap RS7-admission-window.** No S7 process row covers that window: it would need the decision-22 site `after-latch-open-before-admission-record`, which this delivery does not add. The S7 rows cover each side of it: A01 finds the record after a real opening, and B05 finds none when the latch never opens (item 8, "Rows"). `dd009-s7-harness.md` lists the gap under "Residuals".
 
 ## Decision 31(c): the live attempt reclaims its own superseded spools (implemented against the fake port)
 
@@ -2302,6 +2306,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route binding generation. Decision 34 fixes that generation's source: the trusted plan or profile, 0 for a disposable-v1 writer, never L and never a route generation A. Lane A's `the_route_binding_generation_is_the_profiles_never_l_or_a` is its oracle (section "E7 lane A").
   2. Map its error type one to one onto `PortError::{Pending, Refused}`, unless E5's `driver.rs` exists when S3 implements it, in which case the adapter returns `PortError` itself.
   - S3 side: the producer and verifier tests in that section's item 8, including the end-to-end `a_published_admission_record_verifies_against_its_startup`.
+  - **Status: accepted** (coordinator, approving `302a6ef0`). S5 wires the adapter in the production `SuffixPorts` (E7).
 - **CR-S3-9 (owner: the coordinator, the PRD). Decision 31(c)'s order, after review 9e5b16c8 F1.**
   - `design-tenant-provisioning.prd.md`, decision 31(c)'s first condition, reads "Only the live attempt, with its fence re-checked immediately before the unlink." Since F1, the file check is what runs immediately before the unlink; the fence re-check precedes it, and only local syscalls separate the two.
   - Proposed text: "Only the live attempt, with its fence re-checked after the journal entry, and the file checked immediately before the unlink, with no remote I/O between that check and the unlink. The attempt's directories are private to its single writer process (0700, its uid); the local check-to-unlink window is a documented residual."
