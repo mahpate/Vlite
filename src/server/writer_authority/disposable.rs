@@ -45,7 +45,7 @@ use super::{
         capacity::{CapacityFile, Volume},
         history,
         journal::WorkJournal,
-        membership::{Expected, MemberDraft, Membership},
+        membership::{CLAIM_CAPACITY_SCHEMA, ClaimCapacity, Expected, MemberDraft, Membership},
     },
     mismatch, restore_error, restore_permitted,
 };
@@ -120,6 +120,33 @@ fn register_member(
         registered_unix_ms: now(),
     })?;
     Ok(())
+}
+
+/// Decision 41 (P2a): the restored attempt's capacity record, built once,
+/// immediately before its publication: the capacity file its volume was
+/// opened with, exactly, and one sample of that volume under its ledger's
+/// shared lock, after the restore's release. A volume that cannot be
+/// measured fails closed, 507.
+fn capacity_record(image: &PreparedImage) -> Result<ClaimCapacity, String> {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    let parts = image
+        .work
+        .as_ref()
+        .ok_or_else(|| "internal_error: the attempt's work port was already built".to_owned())?;
+    let sample = parts.volume.sample().map_err(|error| {
+        image::capacity_refusal("sample the image volume before the claim", &error, true)
+    })?;
+    let file = parts.volume.file();
+    Ok(ClaimCapacity {
+        schema: CLAIM_CAPACITY_SCHEMA.into(),
+        epoch: image.observed.record.epoch,
+        nonce: image.nonce.hex(),
+        volume: parts.volume.id().to_owned(),
+        capacity_file_sha256: file.file_sha256.clone(),
+        capacity_file: BASE64_STANDARD.encode(file.bytes()),
+        sample,
+        sampled_unix_ms: now(),
+    })
 }
 
 /// S3's review of C1'' (items 3 and 4): the restored attempt's one release of
@@ -625,6 +652,20 @@ fn claim_steps(
     Guards::of(&store)
         .check_write_enable()
         .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
+    let objects = store.objects();
+    let membership = Membership::open(
+        objects.as_ref(),
+        store.prefix(),
+        image.observed.record.epoch,
+    )?;
+    // Decision 41 (P2a): the attempt's capacity record, its exact capacity
+    // file and one sample of its volume taken after the restore's release,
+    // is published create-only in its epoch's membership, before its claim
+    // request, local or central. A volume that cannot be measured is 507; a
+    // record that cannot be confirmed is 503, and other bytes already there
+    // are `writer_image_attempt_exists`. Each sends no claim request and no
+    // CAS, and the caller quarantines the attempt at `restored`.
+    membership.publish_capacity(&capacity_record(image)?)?;
     // Slice C2c: the claim request is published in the history before the
     // one claim CAS. It is write-ahead: the CAS may have been sent, and a
     // request without a receipt is unresolved, neither sent nor unsent (pool
@@ -635,13 +676,7 @@ fn claim_steps(
     // bytes already there are `writer_image_attempt_exists`, and anything
     // unsettled is 503; either sends no CAS, and the caller quarantines the
     // attempt at `restored`, as for the local request.
-    let objects = store.objects();
-    Membership::open(
-        objects.as_ref(),
-        store.prefix(),
-        image.observed.record.epoch,
-    )?
-    .request_claim(&request)?;
+    membership.request_claim(&request)?;
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
     let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;

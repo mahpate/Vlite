@@ -795,9 +795,11 @@ fn the_fresh_binary_hash_reads_the_executable_on_every_call() {
     EXECUTABLE.with(|executable| *executable.borrow_mut() = None);
     assert_eq!(first, Some(digest(b"first")));
     assert_eq!(second, Some(digest(b"second")));
-    assert_eq!(fresh_binary_sha256(), running_binary_sha256());
-    assert!(fresh_binary_sha256().is_some_and(|digest| hex(&digest, 64)));
+    let running = fresh_binary_sha256();
+    assert_eq!(running, running_binary_sha256());
+    assert!(running.is_some_and(|digest| hex(&digest, 64)));
 }
+
 #[test]
 fn parser_rejects_unknown_duplicate_and_oversized_documents() {
     for pointer in ["", "/platform", "/restore_envelope"] {

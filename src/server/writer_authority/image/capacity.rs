@@ -212,8 +212,18 @@ pub(in crate::server) const S2C_PROTOCOL: &str = "vlite.s2-c/1";
 
 /// DD-009 decision 41: the SHA-256 of the running binary's file, hashed
 /// afresh on every call for D9's `runtime()` reader, never from the memo.
+/// On Linux it reads `/proc/self/exe`, the executing file itself even if its
+/// path was since replaced.
 pub(in crate::server) fn fresh_binary_sha256() -> Option<String> {
-    running_binary_sha256()
+    #[cfg(test)]
+    if let Some(path) = tests::executable() {
+        return file_sha256(&path);
+    }
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe().ok()?;
+    file_sha256(&executable)
 }
 
 /// The SHA-256 of the running binary's file, hashed once per process: the
@@ -223,19 +233,23 @@ pub(in crate::server) fn running_binary_sha256() -> Option<String> {
     static DIGEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut digest = DIGEST.lock().ok()?;
     if digest.is_none() {
-        let mut file = File::open(std::env::current_exe().ok()?).ok()?;
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).ok()?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-        }
-        *digest = Some(format!("{:x}", hash.finalize()));
+        *digest = Some(file_sha256(&std::env::current_exe().ok()?)?);
     }
     digest.clone()
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Some(format!("{:x}", hash.finalize()))
 }
 
 fn invalid(reason: &str) -> String {
@@ -791,7 +805,11 @@ impl CapacityReservation for Work {
     }
 }
 
-fn admit(sample: &CapacitySample, peak: &Peak) -> Evidence<()> {
+/// Decision 24(d)'s admission of `peak` on `sample`, equality admitted and
+/// every sum checked: `U + R + peak + H <= C`, `R + peak + reserve <=
+/// available bytes` and `R_inodes + peak inodes <= available inodes`. D9's
+/// capacity readers (decision 41) admit with it too.
+pub(in crate::server) fn admit(sample: &CapacitySample, peak: &Peak) -> Evidence<()> {
     let total = sample
         .used
         .checked_add(sample.reserved)

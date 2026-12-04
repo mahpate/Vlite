@@ -912,7 +912,9 @@ fn the_capacity_record_is_frozen_beside_its_claim_request() {
     let (membership, _, record) = capacity_member(&memory, "s2-fixture.1");
     assert_eq!(
         membership.capacity_name(NONCE),
-        format!("vlite/prod/writer-attempts/v1/e-00000000000000000002/members/{NONCE}.capacity.json")
+        format!(
+            "vlite/prod/writer-attempts/v1/e-00000000000000000002/members/{NONCE}.capacity.json"
+        )
     );
     frozen(
         &record,
@@ -962,21 +964,61 @@ fn a_capacity_record_that_disagrees_with_its_member_is_refused() {
     let cases: Vec<(&str, &str, Edit)> = vec![
         ("schema", "s2-fixture.1", Box::new(|r| r.schema.push('2'))),
         ("epoch", "s2-fixture.1", Box::new(|r| r.epoch = 3)),
-        ("nonce", "s2-fixture.1", Box::new(|r| r.nonce = "1".repeat(32))),
-        ("volume", "s2-fixture.1", Box::new(|r| {
-            r.volume = "0".repeat(32);
-            r.sample.volume = "0".repeat(32);
-        })),
-        ("sample volume", "s2-fixture.1", Box::new(|r| r.sample.volume = "0".repeat(32))),
-        ("profile", "s2-fixture.1", Box::new(|r| r.sample.writer_profile = "legacy".into())),
-        ("no measurement", "s2-fixture.1", Box::new(|r| r.sample.measurement = None)),
-        ("digest", "s2-fixture.1", Box::new(|r| r.capacity_file_sha256 = "0".repeat(64))),
-        ("bytes", "s2-fixture.1", Box::new(move |r| r.capacity_file = BASE64_STANDARD.encode(&other_file))),
-        ("base64", "s2-fixture.1", Box::new(|r| r.capacity_file = "not base64".into())),
+        (
+            "nonce",
+            "s2-fixture.1",
+            Box::new(|r| r.nonce = "1".repeat(32)),
+        ),
+        (
+            "volume",
+            "s2-fixture.1",
+            Box::new(|r| {
+                r.volume = "0".repeat(32);
+                r.sample.volume = "0".repeat(32);
+            }),
+        ),
+        (
+            "sample volume",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.volume = "0".repeat(32)),
+        ),
+        (
+            "profile",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.writer_profile = "legacy".into()),
+        ),
+        (
+            "no measurement",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.measurement = None),
+        ),
+        (
+            "digest",
+            "s2-fixture.1",
+            Box::new(|r| r.capacity_file_sha256 = "0".repeat(64)),
+        ),
+        (
+            "bytes",
+            "s2-fixture.1",
+            Box::new(move |r| r.capacity_file = BASE64_STANDARD.encode(&other_file)),
+        ),
+        (
+            "base64",
+            "s2-fixture.1",
+            Box::new(|r| r.capacity_file = "not base64".into()),
+        ),
         ("time", "s2-fixture.1", Box::new(|r| r.sampled_unix_ms = 0)),
         ("budget", "s2-fixture.1", Box::new(|r| r.sample.budget += 1)),
-        ("overhead", "s2-fixture.1", Box::new(|r| r.sample.overhead += 1)),
-        ("free reserve", "s2-fixture.1", Box::new(|r| r.sample.free_reserve += 1)),
+        (
+            "overhead",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.overhead += 1),
+        ),
+        (
+            "free reserve",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.free_reserve += 1),
+        ),
         ("file profile", "s2-other.1", Box::new(|_| {})),
     ];
     for (case, profile, edit) in cases {

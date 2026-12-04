@@ -2483,8 +2483,7 @@ mod flow {
             "the record is there at the central claim request"
         );
         let record: image::membership::ClaimCapacity =
-            serde_json::from_slice(&fixture.env.meta.raw(&capacity).expect("the record"))
-                .unwrap();
+            serde_json::from_slice(&fixture.env.meta.raw(&capacity).expect("the record")).unwrap();
         let (member, _) = members.lookup(&nonce).unwrap();
         assert_eq!(members.capacity(&member), Ok(Some(record.clone())));
         let file = std::fs::read(&fixture.capacity).unwrap();

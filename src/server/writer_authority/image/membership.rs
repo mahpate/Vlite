@@ -6,6 +6,7 @@
 //! {prefix}writer-attempts/v1/e-<E:020>/members/head.json             the CAS head (by ETag)
 //! {prefix}writer-attempts/v1/e-<E:020>/members/<seq:020>.json        a member (create-only)
 //! {prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.claim.json    its claim request (create-only)
+//! {prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.capacity.json its capacity record (create-only)
 //! ```
 //!
 //! - A start registers its member after its nonce and before its
@@ -13,6 +14,10 @@
 //!   claim request immediately before its one claim CAS. C2c's local
 //!   `history/` records are their twins. A claim request is write-ahead: the
 //!   CAS may have been sent, and an absent receipt is unresolved.
+//! - Decision 41 (P2a): after its restore's release and before its claim
+//!   request, a restored attempt publishes its capacity record: its exact
+//!   admitted capacity file and one sample of its volume. D9's capacity
+//!   readers verify the claimed successor against it.
 //! - A member is named by its place in the chain and links its
 //!   predecessor's SHA-256. Every registration and the seal advance the same
 //!   head by its ETag, so the head's `count` and `tip` name the chain. A
@@ -37,7 +42,9 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 
 pub(in crate::server) use super::history::ClaimRequest;
 use super::{
-    BaseRef, capacity::CapacityFile, coordination_name,
+    BaseRef,
+    capacity::CapacityFile,
+    coordination_name,
     history::{Process, Provenance},
 };
 use crate::server::{
@@ -491,15 +498,39 @@ impl<'a> Membership<'a> {
     /// `writer_authority_unavailable`; other bytes already there are 409
     /// `writer_image_attempt_exists`. Each refuses before the claim request,
     /// so no CAS is sent.
-    pub(in crate::server) fn publish_capacity(&self, _: &ClaimCapacity) -> Result<(), String> {
-        Err("internal_error: unimplemented".into())
+    pub(in crate::server) fn publish_capacity(&self, record: &ClaimCapacity) -> Result<(), String> {
+        let member = self.linked(&record.nonce).map_err(unavailable)?;
+        valid_capacity(record, &member).map_err(unavailable)?;
+        let bytes = encode(record).map_err(unavailable)?;
+        let name = self.capacity_name(&record.nonce);
+        match self.store.put(&name, &bytes, Cond::Create) {
+            Ok(_) | Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
+            Err(error) => return Err(unavailable(error)),
+        }
+        match self.store.get(&name, MAX_OBJECT_BYTES) {
+            Ok(blob) if blob.bytes == bytes => Ok(()),
+            Ok(_) | Err(StoreError::TooLarge) => Err(
+                "writer_image_attempt_exists: different membership capacity record bytes".into(),
+            ),
+            Err(error) => Err(unavailable(error)),
+        }
     }
 
     /// Decision 41 (P2a), D9 side: the capacity record `member` published,
     /// decoded strictly and verified against that member, read afresh;
     /// `None` while none was published.
-    pub(in crate::server) fn capacity(&self, _: &Member) -> Evidence<Option<ClaimCapacity>> {
-        Err(Unknown::Missing("unimplemented"))
+    pub(in crate::server) fn capacity(&self, member: &Member) -> Evidence<Option<ClaimCapacity>> {
+        let blob = match self
+            .store
+            .get(&self.capacity_name(&member.nonce), MAX_OBJECT_BYTES)
+        {
+            Ok(blob) => blob,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(error) => return Err(read_error(error)),
+        };
+        let record: ClaimCapacity = decode(&blob.bytes)?;
+        valid_capacity(&record, member)?;
+        Ok(Some(record))
     }
 
     /// The retiring operation's seal on its retired epoch, after
