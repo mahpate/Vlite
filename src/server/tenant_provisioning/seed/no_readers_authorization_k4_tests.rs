@@ -107,10 +107,7 @@ impl NoReadersAuthorizer for RealAuthorizer {
                 operation_id: plan.binding.operation.clone(),
                 attempt_id: "k4-test".into(),
                 fence: 1,
-                reservation: artifact.clone(),
-                custody_before: artifact.clone(),
-                custody_after: artifact.clone(),
-                route_history: artifact,
+                reservation: artifact,
             })),
         );
         Ok(VerifiedNoReaders::for_test(
