@@ -75,7 +75,8 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 76] = [
+const EXPECTED_TESTS: [&str; 78] = [
+    "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -135,6 +136,7 @@ const EXPECTED_TESTS: [&str; 76] = [
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
     "row_refusals_match_the_servers_refusal_lines",
+    "scratch_copy_of_an_attempt_waits_for_every_writer_on_its_root",
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
     "seed_publication_prints_its_staged_receipt_and_show_reads_it_back",
@@ -4962,6 +4964,196 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// Request 12. A private copy of H1's database serves a legacy writer on an existing file,
+    /// with group commit, and the original stays byte for byte as H1 published it. The copy is
+    /// created new and owner-only; a taken or bad name, a directory, a link or a missing source
+    /// is refused, with nothing written. The writer passes no `--create-if-missing`, so a
+    /// missing file refuses its start, and nothing creates it.
+    fn a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates() {
+        run_case("private-copy", |fixture| {
+            let files = fixture.authority_files("copy")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let original = boot.seed.database();
+            let published = std::fs::read(&original).unwrap();
+            let copy = fixture.private_copy(&original, "h1.vlite")?;
+            let copies = fixture.root().join("copies");
+            assert_eq!(copy, copies.join("h1.vlite"));
+            assert_eq!(std::fs::read(&copy).unwrap(), published);
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(&copy)), (0o700, 0o600));
+            let link = fixture.root().join("h1-link");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let long = "a".repeat(65);
+            let missing = copies.join("gone.vlite");
+            // `/proc/self/mem` is a regular file whose read at offset 0 fails (EIO): a copy that
+            // fails mid-way leaves nothing behind.
+            let unreadable = Path::new("/proc/self/mem");
+            let refusals = [
+                (original.as_path(), "h1.vlite", "File exists"),
+                (original.as_path(), "", "is not 1-64"),
+                (original.as_path(), ".h1", "is not 1-64"),
+                (original.as_path(), "-h1", "is not 1-64"),
+                (original.as_path(), "H1.vlite", "is not 1-64"),
+                (original.as_path(), "h1.Vlite", "is not 1-64"),
+                (original.as_path(), "h1/x", "is not 1-64"),
+                (original.as_path(), "..", "is not 1-64"),
+                (original.as_path(), long.as_str(), "is not 1-64"),
+                (files.dir.as_path(), "dir.vlite", "not a regular file"),
+                (link.as_path(), "link.vlite", "not a regular file"),
+                (missing.as_path(), "missing.vlite", "No such file"),
+                (unreadable, "mem.vlite", "copy into"),
+            ];
+            for (source, name, why) in refusals {
+                let refused = fixture.private_copy(source, name).expect_err(name);
+                assert!(refused.kind() == Kind::Fixture && refused.message().contains(why), "{name:?}: {refused}");
+            }
+            assert_eq!(entry_names(&copies), ["h1.vlite"], "a refused copy writes nothing");
+            assert_eq!(std::fs::read(&copy).unwrap(), published, "nor touches the taken one");
+            assert!(fixture.private_copy(&original, &"a".repeat(64))?.is_file(), "64 bytes is a name");
+            // A legacy writer on the existing copy, with group commit.
+            let spec = WriterSpec::legacy_existing(&copy).group_commit(8, 0);
+            let args: Vec<String> = spec.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args[0], copy.to_string_lossy());
+            assert!(!args.iter().any(|arg| arg == "--create-if-missing" || arg == "--create-format"), "{args:?}");
+            let group = ["--group-commit", "--group-commit-requests", "8", "--group-commit-delay-ms", "0"];
+            assert!(args.windows(5).any(|window| window == group), "{args:?}");
+            for pair in [["--serve-mode", "writer"], ["--durability", "full"], ["--bind", "127.0.0.1:0"]] {
+                assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+            }
+            assert!(args.iter().any(|arg| arg == "--insecure-local"), "{args:?}");
+            let mut writer = fixture.spawn_writer("legacy-copy", spec)?;
+            let port = writer.wait_listening(soon(30))?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let get = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((get.status, &get.json()?["vector"]), (200, &json!([0.5, 1.0, -2.0])), "{get:?}");
+            let termination = writer.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            assert!(std::fs::metadata(&copy).unwrap().len() > published.len() as u64, "the PUT grew the copy");
+            assert_eq!(std::fs::read(&original).unwrap(), published, "H1's file is unchanged");
+            // A missing database refuses the start, and nothing creates it.
+            let absent = copies.join("absent.vlite");
+            let refused = fixture.spawn_writer("legacy-absent", WriterSpec::legacy_existing(&absent))?;
+            let status = refused.wait_exit(soon(30))?;
+            assert!(!status.success() && !listening(&refused), "{status:?}");
+            refused.wait_event(soon(10), "startup_or_shutdown_failure", |_| true)?;
+            assert!(!absent.exists(), "the start created nothing");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 9. A scratch copy of an attempt's database waits for every child this fixture
+    /// started on the attempt's image root. While A runs, between two starts on its root that
+    /// refused, the copy is refused; so is a root no child used. A view that is not one of the
+    /// authority's attempts and a taken name are refused, with nothing copied. Once A has
+    /// exited, a writer still running on no image root does not hold the copy back. The copy
+    /// is `copies/<name>`, byte for byte A's file, and the library opens only the copy,
+    /// read-only: A's two PUTs are its only commits after C0, each cut of its log holds every
+    /// later commit, and reading changes no byte.
+    fn scratch_copy_of_an_attempt_waits_for_every_writer_on_its_root() {
+        run_case("scratch-copy", |fixture| {
+            let files = fixture.authority_files("scratch")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, lineage) = (boot.epoch(), boot.lineage().to_owned());
+            let copies = fixture.root().join("copies");
+            // Starts on A's root that refuse at the precheck, before A and while it runs.
+            let missing = files.dir.join("no-capacity.json");
+            let refused_start = |fixture: &mut Fixture, label: &str| -> HarnessResult<()> {
+                let start = fixture.spawn_writer(label, files.disposable().capacity_file(&missing))?;
+                let status = start.wait_exit(soon(30))?;
+                assert!(!status.success() && !listening(&start), "{label}: {status:?}");
+                Ok(())
+            };
+            refused_start(fixture, "writer-early")?;
+            assert!(!files.image_root.exists(), "a start refused at the precheck creates no root");
+            let mut a = fixture.spawn_writer("writer-a", files.disposable())?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let c0 = fixture.show("show-served", &files)?.head.expect("H_A").sequence;
+            refused_start(fixture, "writer-late")?;
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [attempt] = attempts.as_slice() else { panic!("exactly A's attempt: {attempts:#?}") };
+            assert!(matches!(attempt.outcome, AttemptOutcome::Claimed(_)), "R_A while A runs: {attempt:#?}");
+            let running = fixture.attempt_copy(&files, attempt, "a.vlite").expect_err("A runs");
+            assert!(running.kind() == Kind::Fixture && running.message().contains("still runs"), "{running}");
+            assert!(!copies.exists(), "a refused copy creates nothing");
+            // A's two PUTs, then A stops.
+            for (id, vector) in [(1, [0.5, 1.0, -2.0]), (2, [1.5, -0.25, 4.0])] {
+                let body = json!({"vector": vector, "payload_base64": "AAAAAAAAAAA="});
+                let put = port.call(&RequestSpec::put_json(&format!("/v1/vectors/{id}"), &body), soon(10))?;
+                assert_eq!(put.status, 204, "{put:?}");
+            }
+            let termination = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            // A writer on no image root keeps running, and does not hold the copy back.
+            let mut other = fixture.spawn_writer("writer-other", legacy(fixture, "other"))?;
+            other.wait_listening(soon(30))?;
+            // Views that are not one of the authority's attempts, and a root no child used.
+            let unused = files.writer_root("z")?;
+            let view = |change: &dyn Fn(&mut AttemptView)| {
+                let mut view = attempt.clone();
+                change(&mut view);
+                view
+            };
+            let forged = [
+                (view(&|view| view.scope_id = "s7-other".into()), &files, Kind::Fixture, "not of these files' authority"),
+                (view(&|view| view.installation_id = "0123456789abcdef".into()), &files, Kind::Fixture, "not of these files' authority"),
+                (view(&|view| view.nonce = format!("../{}", &view.nonce[3..])), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce = format!("{}F", &view.nonce[..31])), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce.truncate(31)), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce.push('0')), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce = "0".repeat(32)), &files, Kind::Protocol, "offline attempt reader refused"),
+                (view(&|view| view.epoch += 1), &files, Kind::Protocol, "offline attempt reader refused"),
+                (view(&|view| view.lineage = "0".repeat(16)), &files, Kind::Protocol, "offline attempt reader refused"),
+                (attempt.clone(), &unused, Kind::Fixture, "no child of this fixture used"),
+            ];
+            for (forged, files, kind, why) in &forged {
+                let refused = fixture.attempt_copy(files, forged, "forged.vlite").expect_err(why);
+                assert!(refused.kind() == *kind && refused.message().contains(why), "{forged:?}: {refused}");
+            }
+            assert!(!copies.exists(), "a refused copy creates nothing");
+            // The copy: A's file byte for byte, opened read-only.
+            let scratch = fixture.attempt_copy(&files, attempt, "a.vlite")?;
+            let (original, _) = image_root::attempt_database(&files, attempt)?;
+            assert!(original.starts_with(&files.image_root) && original.ends_with("database.vlite"), "{original:?}");
+            assert_eq!(scratch.path(), copies.join("a.vlite"));
+            let bytes = std::fs::read(&original).unwrap();
+            assert_eq!(std::fs::read(scratch.path()).unwrap(), bytes, "the copy is A's file");
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(scratch.path())), (0o700, 0o600));
+            assert!(scratch.database().is_read_only());
+            assert_eq!(scratch.attempt(), attempt, "A's exit left its attempt as it was");
+            // A's two PUTs are its only commits after C0, and every one is in the log's cut.
+            assert_eq!(scratch.sequence()?, c0 + 2);
+            assert_eq!((scratch.revision(1)?, scratch.revision(2)?), (Some(c0 + 1), Some(c0 + 2)));
+            assert_eq!(scratch.record(1)?.map(|record| record.vector), Some(vec![0.5, 1.0, -2.0]));
+            assert_eq!(scratch.record(2)?.map(|record| record.vector), Some(vec![1.5, -0.25, 4.0]));
+            assert_eq!((scratch.record(3)?, scratch.revision(3)?), (None, None));
+            let cut = |after: u64| -> HarnessResult<(u64, u64, u64, bool)> {
+                let log = scratch.log_after(after)?;
+                Ok((log.base_sequence, log.last_sequence, log.head_sequence, log.frames.is_empty()))
+            };
+            assert_eq!(cut(c0)?, (c0, c0 + 2, c0 + 2, false), "the log after C0");
+            assert_eq!(cut(c0 + 1)?, (c0 + 1, c0 + 2, c0 + 2, false), "the log after C0+1");
+            assert_eq!(cut(c0 + 2)?, (c0 + 2, c0 + 2, c0 + 2, true), "nothing after C0+2");
+            // A taken name copies nothing more.
+            let taken = fixture.attempt_copy(&files, attempt, "a.vlite").expect_err("taken");
+            assert!(taken.kind() == Kind::Fixture && taken.message().contains("File exists"), "{taken}");
+            assert_eq!(entry_names(&copies), ["a.vlite"]);
+            drop(scratch);
+            assert_eq!(std::fs::read(copies.join("a.vlite")).unwrap(), bytes, "reading changed no byte");
+            assert_eq!(std::fs::read(&original).unwrap(), bytes, "and A's file is as A left it");
+            other.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            Ok(())
+        });
+    }
+}
+
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -5079,6 +5271,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 76);
+        assert_eq!(EXPECTED_TESTS.len(), 78);
     }
 }

@@ -38,7 +38,7 @@ fn store_scope(container: &str, prefix: &str) -> Value {
     json!({
         "resolver_id": "vlite.trusted-store/1",
         "endpoint": "https://vlitetarget.blob.core.windows.net",
-        "account_resource_id": "/subscriptions/00000000-0000-0000-0000-0000000000a1/resourceGroups/vlite-ha-test/providers/Microsoft.Storage/storageAccounts/vlitetarget",
+        "account": "vlitetarget",
         "container": container,
         "prefix": prefix,
     })
@@ -69,12 +69,11 @@ pub(in crate::server) fn candidate() -> Value {
                 "scope_id": "scope",
                 "tenant_id": "0".repeat(32),
                 "lineage": "0123456789abcdef",
-                "incarnation_id": "incarnation",
                 "authority": store_scope("vlite-coordination", "authority/"),
-                "operations": store_scope("vlite-coordination", "ops"),
+                "operations": store_scope("vlite-coordination", "control/tenant-operations/"),
             },
-            "archive": store_scope("vlite-archive", ""),
-            "archive_target_digest": {"protocol": "vlite.archive-target/1", "value": "a".repeat(64)},
+            "archive": store_scope("vlite-archive", "authority/"),
+            "archive_target_digest": {"protocol": "vlite.archive-target-sha256/1", "value": "a".repeat(64)},
             "candidate_commit": commit,
             "harness_commit": "c".repeat(40),
             "tool_sha256": "d".repeat(64),
@@ -93,7 +92,7 @@ pub(in crate::server) fn candidate() -> Value {
         "writer_profile": "disposable-v1",
         "authority_branch": "seeded-absent",
         "archive_target": artifact('6'),
-        "archive_target_digest": {"protocol": "vlite.archive-target/1", "value": "a".repeat(64)},
+        "archive_target_digest": {"protocol": "vlite.archive-target-sha256/1", "value": "a".repeat(64)},
         "capacity": {"file": artifact('7'), "measurement": artifact('8'), "approved_record": artifact('9')},
         "s7": {
             "repository": "mahpate/Vlite",
@@ -172,8 +171,13 @@ fn item0_every_d9_literal_is_closed() {
     for pointer in [
         "/schema",
         "/binding/domain",
+        "/binding/scope/authority/resolver_id",
+        "/binding/scope/operations/resolver_id",
+        "/binding/archive/resolver_id",
+        "/binding/archive_target_digest/protocol",
         "/writer_profile",
         "/authority_branch",
+        "/archive_target_digest/protocol",
         "/s7/repository",
         "/s7/conclusion",
         "/prerequisites/0/kind",
@@ -198,7 +202,10 @@ fn item0_the_d9_wire_denies_unknown_fields_and_other_prerequisite_counts() {
     for pointer in [
         "",
         "/binding",
+        "/binding/scope",
         "/binding/scope/authority",
+        "/binding/archive",
+        "/binding/archive_target_digest",
         "/binding/principals/drv",
         "/s7/counts",
         "/prerequisites/1/evidence",
@@ -239,6 +246,34 @@ fn item0_the_d9_wire_denies_unknown_fields_and_other_prerequisite_counts() {
     ] {
         let changed = set(candidate(), "/prerequisites", count);
         assert!(serde_json::from_value::<D9Candidate>(changed).is_err());
+    }
+}
+
+/// Item 0 amendment 2: the incarnation and the storage ARM ID have no
+/// product source, so a binding that carries either does not parse.
+#[test]
+fn amendment2_the_binding_has_no_incarnation_or_storage_arm_id() {
+    for (pointer, field, value) in [
+        ("/binding/scope", "incarnation_id", json!("incarnation")),
+        (
+            "/binding/archive",
+            "account_resource_id",
+            json!(
+                "/subscriptions/00000000-0000-0000-0000-0000000000a1/resourceGroups/vlite-ha-test/providers/Microsoft.Storage/storageAccounts/vlitetarget"
+            ),
+        ),
+    ] {
+        let mut changed = candidate();
+        changed
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(field.into(), value);
+        assert!(
+            serde_json::from_value::<D9Candidate>(changed).is_err(),
+            "{pointer}/{field}"
+        );
     }
 }
 

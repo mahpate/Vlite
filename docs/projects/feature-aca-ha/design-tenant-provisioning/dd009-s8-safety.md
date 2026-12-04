@@ -228,6 +228,29 @@ checks; the other 33 are killed.
 | X08r | Create skips the operation | S1 Location create; S5 create 202 without an operation header refuses; S2 |
 | X13r | Whole-cleanup foreign guard removed | S5 a record marked foreign by a conflicting delete operation blocks the next cleanup |
 
+## Driver step jobs (F2g, rebased on this result)
+
+F2g's per-command driver step jobs (readiness section 8) create through `Invoke-VLiteS8Create`
+and delete through `Remove-VLiteS8LedgeredResource`, which since this result is the safety
+delete path. So, as the coordinator ruled for the rebase, a step job carries F1, F2 and F6
+exactly as the main path does, with F4's reconciler. `qualify-disposable-writer.test.ps1`
+checks each on a step job:
+
+- the conditional PUT and DELETE, and the headers its command list prints;
+- a same-ID job before the create: refused with 412, or detected by `systemData` when the
+  provider ignores `If-None-Match`, then never started or deleted;
+- a replacement before the DELETE (412, marked foreign, kept), and a new incarnation (refused
+  before any DELETE);
+- the delete's Location URL, journaled before its first poll and polled to its end;
+- a crash before or after the accepted DELETE, reconciled by the next process's cleanup with
+  one DELETE in all.
+
+Residual, as for every type: a DELETE carries `If-Match` only when the ownership readback
+returned an ETag. F2g read the Jobs API (2026-07-01) as giving a Job no `etag`. If the live
+readback confirms that, a step job's DELETE goes without `If-Match`, and only the `createdAt`
+readback and the exclusive-use attestation guard the window before it. The `Microsoft.App/jobs`
+row below records what the rehearsal observes.
+
 ## Live verification still required
 
 No Azure command, token request, network request, live sender execution, provisioning,

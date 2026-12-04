@@ -79,6 +79,15 @@ literal!(
     /// The verifier protocol an acceptance names.
     VerifierProtocol = "vlite.dd009-d9-verifier/1"
 );
+literal!(
+    /// The only store-scope resolver: the product's own, over a validated
+    /// `cloud_backup::Target` it connected with ([`TrustedStoreScope`]).
+    TrustedStoreResolver = "vlite.trusted-store/1"
+);
+literal!(
+    /// The archive-target digest's only protocol ([`ArchiveTargetDigest`]).
+    ArchiveTargetSha256 = "vlite.archive-target-sha256/1"
+);
 
 /// A retained artifact (section 4.1): `name` is `objects/` plus the raw
 /// SHA-256 of its exact retained bytes.
@@ -110,20 +119,34 @@ pub(in crate::server) struct WorkloadPrincipal {
     pub incarnation: ArtifactRef,
 }
 
-/// A trusted store scope: the resolver, the canonical endpoint, the
-/// storage account's ARM ID, the container and the byte-exact prefix, with
-/// no SAS, query or credential. Concretized.
+/// A trusted store scope (item 0 amendment 2): where one store role lives,
+/// with no SAS, query, auth mode or client ID. The product alone resolves
+/// it (`resolver_id`), from a `cloud_backup::Target` it validated and
+/// connected with (`tenant_provisioning::campaign_binding`):
+/// - `endpoint`: decision 23(a)'s canonical blob endpoint, exactly as
+///   `failover_lifecycle::store_id` derives it (lower-case scheme and
+///   host, no default port, no trailing slash;
+///   `https://{account}.blob.core.windows.net` when the target names
+///   none, which managed identity requires);
+/// - `account`: the target's storage account name, as validated. A
+///   storage ARM ID is not a product fact: the S8 C4 producer derives it
+///   as `{resource_group_id}/providers/Microsoft.Storage/storageAccounts/{account}`;
+/// - `container`: the role's container (the authority's and the
+///   operations' coordination container, the archive's data container);
+/// - `prefix`: the role's byte-exact root, ending in `/`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct TrustedStoreScope {
-    pub resolver_id: String,
+    pub resolver_id: TrustedStoreResolver,
     pub endpoint: String,
-    pub account_resource_id: String,
+    pub account: String,
     pub container: String,
     pub prefix: String,
 }
 
-/// The installation, scope, tenant and stores one campaign binds.
+/// The installation, scope, tenant and stores one campaign binds. There is
+/// no incarnation: every seed genesis mints a new lineage, so `lineage`
+/// already distinguishes a re-seeded scope (item 0 amendment 2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct Scope {
@@ -131,9 +154,23 @@ pub(in crate::server) struct Scope {
     pub scope_id: String,
     pub tenant_id: String,
     pub lineage: String,
-    pub incarnation_id: String,
     pub authority: TrustedStoreScope,
     pub operations: TrustedStoreScope,
+}
+
+/// The archive target's digest in its existing protocol (item 0
+/// amendment 2): `value` is the SHA-256 of the exact bytes of the archive
+/// target file the seed publication and the transfer verbs connect with.
+/// It is the value WP-B1's chain retains as `archive_target_sha256` and K1
+/// binds as `EnrollmentTarget::archive_target_sha256`. It is not K1's
+/// claim-scoped `EnrollmentBinding::target_sha256`, and not the digest of
+/// a provisioning `vlite.archive-target-binding/1` record. The bytes are
+/// the identity: the product never re-serializes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct ArchiveTargetDigest {
+    pub protocol: ArchiveTargetSha256,
+    pub value: String,
 }
 
 /// A digest in its existing protocol, such as the archive target's
@@ -186,7 +223,10 @@ pub(in crate::server) struct CampaignPrincipals {
     pub w0: WorkloadPrincipal,
 }
 
-/// One campaign's exact binding (section 4.1), shared by D9 and C4.
+/// One campaign's exact binding (section 4.1), shared by D9 and C4. Its
+/// product half (`scope`, `archive`, `archive_target_digest`) is what I's
+/// `tenant-deployment campaign-binding` verb prints; the harness copies it
+/// verbatim (item 0 amendment 2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct CampaignBinding {
@@ -197,7 +237,7 @@ pub(in crate::server) struct CampaignBinding {
     pub run_id: String,
     pub scope: Scope,
     pub archive: TrustedStoreScope,
-    pub archive_target_digest: SemanticDigest,
+    pub archive_target_digest: ArchiveTargetDigest,
     pub candidate_commit: String,
     pub harness_commit: String,
     pub tool_sha256: String,
@@ -288,7 +328,7 @@ pub(in crate::server) struct D9Candidate {
     pub writer_profile: DisposableV1,
     pub authority_branch: SeededAbsent,
     pub archive_target: ArtifactRef,
-    pub archive_target_digest: SemanticDigest,
+    pub archive_target_digest: ArchiveTargetDigest,
     pub capacity: CapacityEvidence,
     pub s7: S7Evidence,
     pub prerequisites: [Prerequisite; 3],
@@ -384,12 +424,12 @@ fn missing(what: &str) -> ApiError {
     )
 }
 
-/// G's acceptance key (section 6.1, frozen by item 0): the length-framed,
-/// domain-separated hash of the campaign domain, the exact RG, the run,
-/// the installation, scope, tenant, lineage and incarnation, and the
-/// authority and operation roots. It excludes the candidate, evidence and
-/// build hashes, so contradictory candidates collide. Refuses until G
-/// implements it.
+/// G's acceptance key (section 6.1, frozen by item 0; amendment 2 drops
+/// the incarnation): the length-framed, domain-separated hash of the
+/// campaign domain, the exact RG, the run, the installation, scope, tenant
+/// and lineage, and the authority and operation roots. It excludes the
+/// candidate, evidence and build hashes, so contradictory candidates
+/// collide. Refuses until G implements it.
 pub(in crate::server) fn acceptance_key(binding: &CampaignBinding) -> Result<String, ApiError> {
     let _ = binding;
     Err(missing("acceptance key"))

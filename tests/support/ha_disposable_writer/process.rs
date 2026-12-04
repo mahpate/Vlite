@@ -136,6 +136,28 @@ impl WriterSpec {
         Self::with_args(args)
     }
 
+    /// A plain local legacy writer on an existing database: as
+    /// [`Self::legacy_local`], but with no `--create-if-missing` or
+    /// `--create-format`, so a missing file refuses the start rather than
+    /// being created. A02's calibration serves a private copy of H1's
+    /// database this way (`Fixture::private_copy`).
+    pub fn legacy_existing(database: &Path) -> Self {
+        let mut args = vec![database.as_os_str().to_owned()];
+        args.extend(
+            [
+                "--serve-mode",
+                "writer",
+                "--durability",
+                "full",
+                "--insecure-local",
+                "--bind",
+                "127.0.0.1:0",
+            ]
+            .map(OsString::from),
+        );
+        Self::with_args(args)
+    }
+
     /// A DD-009 disposable-v1 writer on a loopback ephemeral port: no
     /// database path (each attempt restores its own), its image root, the
     /// authority target, the emulator key file and the archive policy. The
@@ -234,6 +256,35 @@ impl WriterSpec {
     /// file. `None` for every other spec.
     pub fn needs_capacity(&self) -> Option<&Path> {
         self.capacity_root.as_deref()
+    }
+
+    /// The `--writer-image-root` this spec names, if any: a disposable-v1
+    /// writer's root, or the one an operator such as the capacity probe
+    /// reads. `Fixture::attempt_copy` waits for every child on a root.
+    pub fn image_root(&self) -> Option<&Path> {
+        self.args
+            .windows(2)
+            .find(|pair| pair[0].as_os_str() == OsStr::new("--writer-image-root"))
+            .map(|pair| Path::new(&pair[1]))
+    }
+
+    /// `--group-commit --group-commit-requests <requests>
+    /// --group-commit-delay-ms <delay_ms>`: group commit with these limits,
+    /// each after the flag, as the server requires. Set it once per spec:
+    /// the server refuses a second `--group-commit`.
+    #[must_use]
+    pub fn group_commit(mut self, requests: u32, delay_ms: u64) -> Self {
+        self.args.extend(
+            [
+                "--group-commit".to_owned(),
+                "--group-commit-requests".to_owned(),
+                requests.to_string(),
+                "--group-commit-delay-ms".to_owned(),
+                delay_ms.to_string(),
+            ]
+            .map(OsString::from),
+        );
+        self
     }
 
     /// Hands the child a control capability by path, and only by path.
