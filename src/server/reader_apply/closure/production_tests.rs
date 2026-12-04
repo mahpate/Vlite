@@ -1,7 +1,23 @@
 use super::*;
 use crate::server::reader_apply::enrollment::{self, Expect};
+use crate::server::{
+    failover::operations::phase_two::lifecycle::suffix::qualification::{
+        ArtifactRef, TaggedDigest,
+    },
+    tenant_provisioning::{
+        no_reader_sources::{C4Stage, SuffixLiveStage, VerifiedCampaignC4},
+        no_readers_seam::{NoReadersAuthorizer, VerifiedNoReaders},
+    },
+};
 use cloud::fake::{Fault, Memory, Op};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 struct State {
     plan: Result<Plan>,
@@ -9,12 +25,99 @@ struct State {
     authorized: bool,
 }
 
-// Exercises post-authorization only. This is not a WP-B1/C4 producer and
-// cannot be constructed, named or enabled by a non-test build.
+// Test-only closed inventory and route sources, not a WP-B1/C4 producer.
 pub(super) struct Sources {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     data: Arc<Memory>,
     authorization: Vec<u8>,
+}
+
+struct FakeAuthorizer {
+    state: Arc<Mutex<State>>,
+    authorization: Vec<u8>,
+    responses: Mutex<VecDeque<Result<(ObjectRef, String)>>>,
+    calls: AtomicUsize,
+}
+
+impl FakeAuthorizer {
+    fn new(sources: &Sources) -> Arc<Self> {
+        Arc::new(Self {
+            state: sources.state.clone(),
+            authorization: sources.authorization.clone(),
+            responses: Mutex::new(VecDeque::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn respond(&self, response: Result<(ObjectRef, String)>) {
+        self.responses.lock().unwrap().push_back(response);
+    }
+}
+
+impl NoReadersAuthorizer for FakeAuthorizer {
+    fn authorize(
+        &self,
+        bytes: &[u8],
+        verified: &VerifiedEnrollment,
+        plan: &Plan,
+    ) -> Result<VerifiedNoReaders> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(verified.binding().epoch, plan.binding.epoch);
+        let state = self.state.lock().unwrap();
+        if !state.authorized || bytes != self.authorization {
+            return Err(ClosureError::Unavailable(AUTHORIZATION));
+        }
+        let approved = state.plan.as_ref().map_err(Clone::clone)?;
+        if approved != plan {
+            return Err(ClosureError::Changed("authorized empty roster"));
+        }
+        let Authority::NoReadersAuthorization(expected) = &plan.binding.authority else {
+            panic!("non-ABSENT authority reached the authorizer");
+        };
+        let (authorization, configuration) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok((
+                    expected.clone(),
+                    approved.inventory.configuration_sha256.clone(),
+                ))
+            })?;
+        let artifact = ArtifactRef {
+            name: authorization.name.clone(),
+            raw_sha256: authorization.sha256.clone(),
+            byte_length: bytes.len() as u64,
+            media_type: "application/json".into(),
+            retention_revision: authorization.etag.clone(),
+        };
+        let digest = TaggedDigest {
+            algorithm: "sha256".into(),
+            domain: "test-only-c4".into(),
+            value: "d".repeat(64),
+        };
+        let c4 = VerifiedCampaignC4::for_test(
+            digest.clone(),
+            digest.clone(),
+            digest,
+            artifact.clone(),
+            C4Stage::SuffixLive(Box::new(SuffixLiveStage {
+                operation_id: plan.binding.operation.clone(),
+                attempt_id: "test-attempt".into(),
+                fence: 1,
+                reservation: artifact.clone(),
+                custody_before: artifact.clone(),
+                custody_after: artifact.clone(),
+                route_history: artifact,
+            })),
+        );
+        Ok(VerifiedNoReaders::for_test(
+            authorization,
+            configuration,
+            c4,
+        ))
+    }
 }
 
 impl Sources {
@@ -31,24 +134,6 @@ impl Sources {
         }
         kind(binding, &plan.inventory, &[])?;
         Ok(plan)
-    }
-
-    pub(super) fn authorize(
-        &self,
-        bytes: &[u8],
-        verified: &VerifiedEnrollment,
-        plan: &Plan,
-    ) -> Result<AuthorizedAbsent> {
-        if !self.state.lock().unwrap().authorized || bytes != self.authorization {
-            return Err(ClosureError::Unavailable(AUTHORIZATION));
-        }
-        if self.plan(&plan.binding)? != *plan {
-            return Err(ClosureError::Changed("authorized empty roster"));
-        }
-        Ok(AuthorizedAbsent {
-            target_sha256: verified.binding().target_sha256.clone(),
-            configuration_sha256: plan.inventory.configuration_sha256.clone(),
-        })
     }
 
     pub(super) fn route(&self) -> Result<Route> {
@@ -172,11 +257,11 @@ fn fixture() -> (
         },
     };
     let sources = Sources {
-        state: Mutex::new(State {
+        state: Arc::new(Mutex::new(State {
             route: Ok(plan.route.clone()),
             plan: Ok(plan),
             authorized: true,
-        }),
+        })),
         data: env.data.clone(),
         authorization,
     };
@@ -197,7 +282,9 @@ fn backend<'a>(
         .unwrap()
         .binding
         .clone();
-    let mut backend = Backend::verified(sets, verified, &binding).unwrap();
+    let mut backend = Backend::verified(sets, verified, &binding)
+        .unwrap()
+        .with_no_readers(FakeAuthorizer::new(sources));
     backend.sources = Some(sources);
     backend
 }
@@ -255,6 +342,148 @@ fn intent(backend: &Backend<'_>, reference: &HeldReference) {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn no_readers_seam_requires_authorizer_even_with_zero_desired_and_test_sources() {
+    let (env, verified, sources) = fixture();
+    let mut a = backend(&env.sets, &verified, &sources);
+    a.no_readers = None;
+    let plan = a.plan().unwrap();
+    assert_eq!(plan.inventory.desired, 0);
+    assert_eq!(
+        a.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+            .err(),
+        Some(ClosureError::Unavailable(AUTHORIZATION))
+    );
+    assert!(a.drain().is_err(), "desired zero must not authorize drain");
+}
+
+#[test]
+fn no_readers_seam_rejects_enrollment_before_calling_authorizer() {
+    let (env, verified, sources) = fixture();
+    let fake = FakeAuthorizer::new(&sources);
+    let mut plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let Authority::NoReadersAuthorization(object) = plan.binding.authority else {
+        unreachable!()
+    };
+    plan.binding.authority = Authority::ReaderEnrollment(object);
+    let a = Backend::verified(&env.sets, &verified, &plan.binding)
+        .unwrap()
+        .with_no_readers(fake.clone());
+    assert!(matches!(
+        a.verify_no_readers_authorization(&sources.authorization, &verified, &plan),
+        Err(ClosureError::Invalid(_))
+    ));
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn no_readers_seam_projects_k1_target_and_proof_configuration_not_seed_or_plan() {
+    let (env, verified, sources) = fixture();
+    let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let Authority::NoReadersAuthorization(expected) = &plan.binding.authority else {
+        unreachable!()
+    };
+    let fake = FakeAuthorizer::new(&sources);
+    let configuration = "9".repeat(64);
+    fake.respond(Ok((expected.clone(), configuration.clone())));
+    let a = Backend::verified(&env.sets, &verified, &plan.binding)
+        .unwrap()
+        .with_no_readers(fake.clone());
+    let proof = a
+        .verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+        .expect("the frozen B-to-K seam must project an authorized proof");
+    assert_ne!(verified.binding().target_sha256, expected.sha256);
+    assert_ne!(verified.binding().target_sha256, configuration);
+    assert_ne!(configuration, plan.inventory.configuration_sha256);
+    assert_eq!(proof.target_sha256, verified.binding().target_sha256);
+    assert_eq!(proof.configuration_sha256, configuration);
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn no_readers_seam_rechecks_name_sha256_and_etag_on_every_proof() {
+    for field in ["name", "sha256", "etag"] {
+        let (env, verified, sources) = fixture();
+        let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+        let Authority::NoReadersAuthorization(expected) = &plan.binding.authority else {
+            unreachable!()
+        };
+        let fake = FakeAuthorizer::new(&sources);
+        let mut changed = expected.clone();
+        match field {
+            "name" => changed.name.push_str("-changed"),
+            "sha256" => changed.sha256 = "f".repeat(64),
+            "etag" => changed.etag.push_str("-changed"),
+            _ => unreachable!(),
+        }
+        fake.respond(Ok((
+            expected.clone(),
+            plan.inventory.configuration_sha256.clone(),
+        )));
+        fake.respond(Ok((changed, plan.inventory.configuration_sha256.clone())));
+        let a = Backend::verified(&env.sets, &verified, &plan.binding)
+            .unwrap()
+            .with_no_readers(fake.clone());
+        assert!(
+            a.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+                .is_ok(),
+            "first {field} proof"
+        );
+        assert!(
+            matches!(
+                a.verify_no_readers_authorization(&sources.authorization, &verified, &plan),
+                Err(ClosureError::Changed(_))
+            ),
+            "second {field} proof must be checked, never cached"
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn no_readers_seam_passes_each_authorizer_error_through_unchanged() {
+    for error in [
+        ClosureError::Unavailable("C4 pending"),
+        ClosureError::Changed("seed changed"),
+        ClosureError::Invalid("C4 refused"),
+    ] {
+        let (env, verified, sources) = fixture();
+        let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+        let fake = FakeAuthorizer::new(&sources);
+        fake.respond(Err(error.clone()));
+        let a = Backend::verified(&env.sets, &verified, &plan.binding)
+            .unwrap()
+            .with_no_readers(fake.clone());
+        assert_eq!(
+            a.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+                .err(),
+            Some(error)
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn no_readers_seam_absent_finishes_through_authorizer_without_reader_records() {
+    let (env, verified, sources) = fixture();
+    let fake = FakeAuthorizer::new(&sources);
+    let a = backend(&env.sets, &verified, &sources).with_no_readers(fake.clone());
+    let held = start(&a);
+    let resolved = held.finish(&a, &a, &env.sets, &verified).unwrap();
+    assert!(matches!(resolved.kind(), ClosureKind::NoReadersRequired(_)));
+    assert!(fake.calls.load(Ordering::SeqCst) > 1);
+    let ledger = a.read().unwrap().unwrap().0;
+    for digest in ledger.journals {
+        let receipt: ReaderReferenceClosureReceipt =
+            decode(&a.read_journal(&digest).unwrap()).unwrap();
+        assert!(receipt.plan.inventory.old.is_empty());
+        assert!(receipt.plan.inventory.successors.is_empty());
+        assert!(receipt.serving.is_empty());
+        assert!(receipt.drain.settled.is_empty());
+        assert!(receipt.drain.outstanding.is_empty());
+    }
 }
 
 #[test]
@@ -593,7 +822,7 @@ fn live_authority_roster_route_drain_and_archive_changes_stop_replay() {
 }
 
 #[test]
-fn absent_verification_is_unavailable_without_test_seam_and_reader_sources_refuse() {
+fn absent_verification_is_unavailable_without_authorizer_and_reader_sources_refuse() {
     let (env, verified, sources) = fixture();
     let plan = sources.state.lock().unwrap().plan.clone().unwrap();
     let a = Backend::verified(&env.sets, &verified, &plan.binding).unwrap();

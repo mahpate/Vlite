@@ -1,8 +1,9 @@
-//! Retained K3 resource ledger. Unsupported producers refuse; in particular
-//! the B-to-K authorization seam and archive protection consumer are still open.
+//! Retained K3 resource ledger with per-call B-to-K ABSENT authorization.
+//! Unsupported inventory producers and archive protection consumers still refuse.
 #![allow(dead_code)]
 
 use super::*;
+use crate::server::tenant_provisioning::no_readers_seam::NoReadersAuthorizer;
 use cloud::{Cond, ObjectStore, StoreError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,11 +41,20 @@ pub(in crate::server) struct Backend<'a> {
     store: Arc<dyn ObjectStore>,
     root: String,
     installed: Mutex<Option<Owner>>,
+    no_readers: Option<Arc<dyn NoReadersAuthorizer>>,
     #[cfg(test)]
     sources: Option<&'a tests::Sources>,
 }
 
 impl<'a> Backend<'a> {
+    pub(in crate::server) fn with_no_readers(
+        mut self,
+        authorizer: Arc<dyn NoReadersAuthorizer>,
+    ) -> Self {
+        self.no_readers = Some(authorizer);
+        self
+    }
+
     pub(in crate::server) fn verified(
         sets: &cloud::Sets,
         verified: &'a VerifiedEnrollment,
@@ -81,6 +91,7 @@ impl<'a> Backend<'a> {
             store,
             root,
             installed: Mutex::new(None),
+            no_readers: None,
             #[cfg(test)]
             sources: None,
         })
@@ -309,16 +320,26 @@ impl ClosurePort for Backend<'_> {
 
     fn verify_no_readers_authorization(
         &self,
-        _bytes: &[u8],
-        _verified: &VerifiedEnrollment,
-        _plan: &Plan,
+        bytes: &[u8],
+        verified: &VerifiedEnrollment,
+        plan: &Plan,
     ) -> Result<AuthorizedAbsent> {
+        let authorizer = self
+            .no_readers
+            .as_ref()
+            .ok_or(ClosureError::Unavailable(AUTHORIZATION))?;
+        let Authority::NoReadersAuthorization(expected) = &plan.binding.authority else {
+            return Err(ClosureError::Invalid("ABSENT authority"));
+        };
         self.fresh()?;
-        #[cfg(test)]
-        if let Some(sources) = self.sources {
-            return sources.authorize(_bytes, _verified, _plan);
+        let proof = authorizer.authorize(bytes, verified, plan)?;
+        if proof.authorization() != expected {
+            return Err(ClosureError::Changed("no-readers authorization proof"));
         }
-        Err(ClosureError::Unavailable(AUTHORIZATION))
+        Ok(AuthorizedAbsent {
+            target_sha256: verified.binding().target_sha256.clone(),
+            configuration_sha256: proof.configuration_sha256().into(),
+        })
     }
 
     fn pin_names(&self) -> Result<Vec<String>> {
