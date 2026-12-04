@@ -322,34 +322,6 @@ fn successor(
     fixture.start_successor("writer-b", files, "b", transferred, &probes, bound)
 }
 
-/// A scratch copy of attempt `nonce`'s database under `files`' image root, opened with the
-/// library once its writer has exited (rule 9; until request 9). The original is never opened.
-fn scratch_copy(files: &AuthorityFiles, nonce: &str, label: &str) -> vlite::Database {
-    fn find(dir: &std::path::Path, name: &str, depth: u32) -> Vec<std::path::PathBuf> {
-        let mut found = Vec::new();
-        for entry in
-            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
-        {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|file| file == name) {
-                    found.push(path);
-                } else if depth > 0 {
-                    found.extend(find(&path, name, depth - 1));
-                }
-            }
-        }
-        found
-    }
-    let found = find(&files.image_root, &format!("a-{nonce}"), 3);
-    let [attempt] = found.as_slice() else {
-        panic!("exactly one attempt directory a-{nonce}: {found:?}")
-    };
-    let copy = files.dir.join(format!("scratch-{label}.vlite"));
-    std::fs::copy(attempt.join("database.vlite"), &copy).expect("copy the attempt's database");
-    vlite::Database::open(&copy).expect("open the scratch copy")
-}
-
 /// B05's shared start: A's post-bind worker parked at `after-first-head-before-ready@1`, with
 /// its first head H_A at the authority but its receipt not yet applied to the latch.
 struct FirstHeadParked {
@@ -779,14 +751,13 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
     assert_eq!(status.code(), Some(1), "{status:?}");
     let events = a.events_after_exit()?;
     assert_eq!(named_count(&events, "writer_fenced"), 1);
-    let copy = scratch_copy(&files, &r_a.nonce, label);
-    assert!(
-        copy.get(NEW).expect("read the copy").is_some(),
-        "A's copy holds the write"
+    let copy = fixture.attempt_copy(&files, &r_a, "a.vlite")?;
+    assert_eq!(
+        copy.revision(NEW)?,
+        Some(c0 + 1),
+        "A's copy holds the write, at C0+1"
     );
-    let log = copy
-        .export_log(c0, usize::MAX)
-        .expect("the copy's log after C0");
+    let log = copy.log_after(c0)?;
     assert_eq!(
         (log.base_sequence, log.last_sequence, log.head_sequence),
         (c0, c0 + 1, c0 + 1),
@@ -1515,10 +1486,12 @@ s7_test! {
             assert_eq!(status.code(), Some(1), "{status:?}");
             let events = a.events_after_exit()?;
             assert_eq!(named_count(&events, "writer_fenced"), 1);
-            let copy = scratch_copy(&files, &r_a.nonce, "b07");
-            assert!(copy.get(NEW).expect("read the copy").is_none(), "A's copy lacks the write");
-            let log = copy.export_log(c0, usize::MAX).expect("the copy's log after C0");
-            assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0, c0), "the copy is still at C0");
+            let copy = fixture.attempt_copy(&files, &r_a, "a.vlite")?;
+            assert!(copy.record(NEW)?.is_none(), "A's copy lacks the write");
+            assert_eq!(copy.revision(NEW)?, None, "A's copy never put the write's ID");
+            assert_eq!(copy.sequence()?, c0, "A's copy is still at C0");
+            let log = copy.log_after(c0)?;
+            assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0, c0), "no commit after C0");
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A unchanged, and no new claim at E=2");
             let b = successor(fixture, &files, &t_h_a, soon(60))?;
