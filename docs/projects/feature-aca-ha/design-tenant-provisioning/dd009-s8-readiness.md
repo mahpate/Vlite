@@ -252,7 +252,8 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | S6 C1″ (`1cd33b88`, in batch 27): `MAX_LEDGER_BYTES` is 1 MiB | The capacity file's headroom H (decision 31(b)) | Section 8 |
 | Each writer scenario's S and planned snapshots and checkpoints (decision 31(b), with F2d ruling 4's journal term J), and decision 31(c) (S3) | The capacity file's budget check | Declared with the driver steps; re-derived when 31(c) lands (section 8) |
 | The S8 driver steps (23(f): the CI child), after S5 slice E | Every live and refusal row | Run refuses before any scenario step |
-| The run actor's read access to the environment's Log Analytics workspace (coordinator ruling, 2026-12-03: no grant is ever created for it) | Phase 2, and every driver step's output | `Test-VLiteS8LogQueryAccess` (`s8-log-channel.ps1`) reads `ContainerAppConsoleLogs_CL \| take 0` with GETs and checks the columns the output query reads. A failure stops the run before phase 2 with a pinned message, never a grant. Its wiring before phase 2's first write is 35(h)'s, still to come |
+| The qual environment's diagnostic setting `vlite-ha-qual-env-20261128`, an original resource that is read-only to the run (coordinator ruling 1, 2026-12-04) | Phase 2, every driver step's output and every app witness | `Test-VLiteS8LogPreflight` (`s8-log-channel.ps1`) reads the qual environment with Microsoft.App 2024-03-01 and its diagnostic settings with Microsoft.Insights 2021-05-01-preview, both through the injected GET-only ARM reader. The environment must send its logs to `azure-monitor`, with a null `logAnalyticsConfiguration`. It must have exactly one setting, which targets the original workspace's ARM ID (compared case-insensitively) with `ContainerAppConsoleLogs` enabled. Neither resource is written. Every refusal is the pinned preflight message. Its wiring before phase 2's first write is the h-wiring slice's, still to come |
+| The run actor's read access to the original workspace `workspace-vlitehatest202611267IQS`, whose customer ID is the run's input (no grant is ever created for it) | Phase 2, every driver step's output and every app witness | `Test-VLiteS8LogQueryAccess` (`s8-log-channel.ps1`) reads `ContainerAppConsoleLogs \| take 0` with GETs. It checks for `TimeGenerated:datetime`, `JobName:string`, `ContainerGroupName:string`, `Log:string` and `_ResourceId:string`, each exactly once. `Test-VLiteS8LogPreflight` runs it after the two ARM reads. A failure stops the run before phase 2 with the pinned message, never a grant. Its wiring before phase 2's first write is the h-wiring slice's, still to come |
 | S7's scenario rows (decision 29) | The offline rows that cite them | Section 6 names each row's S7 cases |
 
 - **The reader app: absent by decision 32** (coordinator, 2026-12-02). Readers on seeded tenants are absent in this delivery. rd stays refused and uncreated, S8-09 is NOT PASSED, S8-09-set-readers stays the `archive_target_unbound` refusal row, and there is no reader-bytes CLI or driver step. The boundary is CR-HA-R1.
@@ -303,9 +304,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 471 checks | 471 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 534 checks | 534 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 631 checks | 631 checks |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 178 checks | 178 checks |
+| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 171 checks | 171 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service | 325 checks | 325 checks |
-| `s8-log-channel.test.ps1` | `s8-log-channel.ps1`, a driver step's output lines and the Log Analytics preflight (not yet wired), against a fake query API | 349 checks | 349 checks |
+| `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight (not yet wired), against fake query and ARM APIs | 494 checks | 494 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
@@ -419,13 +420,35 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - green: `s8-evidence-store.test.ps1` passes 325 checks on both shells, against a fake Blob service and fake token and HTTP seams;
   - mutants: 50 (E01-E50), all killed on both shells, with the control E00 surviving; the owner re-ran six of them on both shells (E00, E01, E03, E05, E15, E28) with the same outcome;
   - not exercised: the live HttpClient and Azure CLI paths. The service's status codes follow its documentation and were not observed live;
-- **Evidence for the Log Analytics output channel** (decision 36 amendment 1 item 7; the coordinator's ruling 1, 2026-12-03), under the same conditions:
-  - change: `s8-log-channel.ps1`, new and not yet wired. `Read-VLiteS8StepOutput` reads one driver step execution's marker lines from `ContainerAppConsoleLogs_CL` with the query API's GET form only, polls at most 60 times 15 seconds apart, refuses a duplicated, malformed or foreign line, and returns `Pending` with no lines when the bound is spent; the query text and the deciding response are retained create-only. `Test-VLiteS8LogQueryAccess` is ruling 1's preflight: `ContainerAppConsoleLogs_CL | take 0`, at most three GETs after a transient failure, the required columns by exact name and type, and the pinned refusal `s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; phase 2 does not start (no grant is ever created for it)`;
-  - green: `s8-log-channel.test.ps1` passes 349 checks on both shells, against a fake query API;
-  - mutants: 47 (L01-L34 for the output read, P01-P13 for the preflight), all killed on both shells, with the control L00 surviving; the owner re-ran eight of them on both shells (L00, L03, L05, L12, L28, P02, P09, P13) with the same outcome;
-  - assumptions the first rehearsal must confirm, each pinned as a named constant or rule in the module: an execution suffix of 1-16 characters of `[a-z0-9]`, replicas named `<execution>-<suffix>`, `ContainerJobName_s` present once any job has logged to the workspace (so a workspace no job has logged to fails the preflight), a GET URL of up to 2048 characters, `take 0` listing every column, ingestion within 60 polls, a line of up to 16384 printable characters arriving whole, and clock skew of at most 300 seconds;
-  - residual: the log sender, like `New-VLiteS8ArmSender`, reads a response body after its headers arrive, so HttpClient's timeout doesn't bound that read, and a stalled body could hold it. The store's sender reads the whole response within its timeout;
-  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
+- **Evidence for the Log Analytics output channel** (decision 36 amendment 1 item 7; the coordinator's ruling 1, 2026-12-03, and its table ruling 1, 2026-12-04), under the same conditions:
+  - change: `s8-log-channel.ps1`, not yet wired.
+    - `Read-VLiteS8StepOutput` reads the resource-specific `ContainerAppConsoleLogs` table with the query API's GET form only. Its first filter is `_ResourceId =~ '<qual environment ARM ID>'`, followed by:
+      - an exact `JobName`;
+      - `ContainerGroupName startswith_cs '<execution>-'`;
+      - a `Log startswith_cs '<marker> '` for each marker.
+    - It polls at most 60 times, 15 seconds apart. It refuses a duplicated, malformed or foreign row, and returns `Pending`, with no partial lines, when the bound is spent.
+    - It retains create-only the query text, the deciding response, and each marker's measured `ingestion_time() - TimeGenerated` delay in seconds with their maximum.
+    - `ConvertFrom-VLiteS8WitnessConsoleRows` reads the same environment and table through the app columns. It checks the app, its revision and the full replica name exactly, and hands each line to the evidence module's own event and run-identity checks;
+  - preflight: `Test-VLiteS8LogPreflight` takes an injected GET-only ARM reader.
+    - It requires:
+      - the destination `azure-monitor`, with a null `logAnalyticsConfiguration`;
+      - exactly one diagnostic setting, which targets the original workspace (its ARM ID compared case-insensitively) with `ContainerAppConsoleLogs` enabled.
+    - It then runs `Test-VLiteS8LogQueryAccess`: `ContainerAppConsoleLogs | take 0`, at most three GETs after a transient failure, and the five required columns by exact name and type.
+    - Each ARM read returns its exact request, HTTP status, the response bytes' SHA-256 and its deciding fields. The schema query retains its text and its deciding response.
+    - Every failure is the pinned refusal `s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; phase 2 does not start (no grant is ever created for it)`. The preflight creates no resource and no grant;
+  - probe facts, observed by the coordinator on 2026-12-04:
+    - The qual environment's one diagnostic setting targets the original workspace `workspace-vlitehatest202611267IQS`.
+    - The one-off job `vliteha-logprobe-98745657`, since deleted, produced exactly two rows in the resource-specific table: `JobName` was the job, `ContainerGroupName` was `<execution>-<pod>`, `_ResourceId` was the environment's ARM ID in lowercase, and `Log` held the exact echoed line, with no prefix. Its app and revision fields were empty, and its stream was stdout.
+    - The rows were visible 296 seconds after the start (TimeGenerated 08:52:48Z, ingestion 08:56:38Z). The legacy `_CL` query returned none;
+  - assumptions still pinned, each a named constant or rule in the module, which the first rehearsal must confirm:
+    - an execution suffix of 1-16 characters of `[a-z0-9]`;
+    - app replicas named `<app>--<revision suffix>-<hash>-<pod>`;
+    - a GET URL of up to 2048 characters;
+    - `take 0` listing the table's columns;
+    - ingestion within the 60 polls;
+    - a line of up to 16384 printable ASCII characters arriving whole;
+    - clock skew of at most 300 seconds. A negative measured delay within that skew is retained as it is, and a more negative one refuses;
+  - residual: the log sender, like `New-VLiteS8ArmSender`, reads a response body after its headers arrive, so HttpClient's timeout doesn't bound that read, and a stalled body could hold it (ruling 5, in progress). The store's sender reads the whole response within its timeout;
 - **Evidence for H1** (decisions 35(h), 35(c)5 and 36 item 6, coordinator rulings 2026-12-03), under the same conditions:
   - change: the plan adds the evidence container `s8-evidence`, its fourth, with drv's Storage Blob Data Reader and the run actor's Storage Blob Data Contributor on it: 12 resources and 12 grants, and the ten earlier grants keep their exact IDs (section 1). `s8-inputs` version 6 names the run actor in `runActor`, exactly its object ID and its type. The run actor's grant derives its ID from that object ID and binds it with that type, and `-Mode Plan` prints both. At Run, phase 2 refuses before the quota read and any write unless the ARM token's `oid` is `runActor.objectId` exactly. Postflight's principal-wide scan leaves out the run actor alone. The account's creating PUT also turns off local users, SFTP and the hierarchical namespace. Nothing is granted on the original Log Analytics workspace. The C4 worked vectors are unchanged byte for byte: the suite's fixture drops the plan's two evidence grants for its own three, and a new check evaluates the baseline with the plan's real grants;
   - green, on both shells: `qualify-disposable-writer.test.ps1` passes 2321 checks, `s8-scenarios.test.ps1` 597, `s8-arm-transport.test.ps1` 469, `s8-c4-evidence.test.ps1` 534 and `s8-disposable-writer-evidence.test.ps1` 173;
@@ -497,6 +520,32 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 15 edits to `s8-secrets.ps1`: the control object in uppercase (H10), one of the protocols' own objects (H11), or checked at run time with a wider grammar (H28); drv without `archive-policy-g1` (H16), with a fourth secret (H17), or with other policy bytes than w0's (H18); and the policy schema: an unknown field (H19), the archive or disposable-writer block unchecked (H20, H21), the target's keys unchecked (H22), its values unchecked (H23) or compared case-insensitively (H24), `enabled` or `archive.enabled` unchecked (H25, H26), and the policy unchecked (H27);
     - 2 edits to the harness: the retired lineage refused for another reason (H29), and a pre-seed read of `identity.lineage`, which the token guard catches (H30);
     - 13 edits to the product's source and the Dockerfile, which the drift guards catch: seed-publish's allowed flags (R01) and required `--staging-dir` (R02), `ABSENT_V1` (R03), campaign-binding's allowed flags (R04) and required `--admin-dir` (R05), `MAX_DIMENSIONS` (R06), the seed's empty manifest (R07), `valid_object_name`'s protocol objects (R08), the Dockerfile's `/admin` (R09), a policy field (R10), the archive target's no-secret statement (R11), and the policy's target prefix and enabled checks (R12, R13);
+  - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
+- **Evidence for the Log Analytics table** (coordinator ruling 1, 2026-12-04), under the same conditions:
+  - change:
+    - One pinned definition names `ContainerAppConsoleLogs`, its five required columns with their types, and its app-witness columns.
+    - Both query builders put the qual environment's case-insensitive `_ResourceId` filter first.
+    - The preflight reads the environment and its one diagnostic setting before the schema query.
+    - The app reader checks the app, its revision and the full replica name.
+    - A source drift guard covers the output channel and the witness reader, comments included: no legacy table or suffixed column appears in either.
+    - The evidence module's old reader, `ConvertFrom-VLiteS8WitnessRows`, read `ContainerAppConsoleLogs_CL`. It is retired with its seven checks, and `ConvertFrom-VLiteS8WitnessConsoleRows` replaces it.
+    - The workspace's customer ID stays the run's input; the repository names only the workspace;
+  - green, on both shells:
+    - `s8-log-channel.test.ps1` passes 494 checks, against resource-specific query and injected ARM fakes. That is 145 more: the table, the environment filter, the preflight's ARM reads, the delays and the witness reader;
+    - `s8-disposable-writer-evidence.test.ps1` passes 171, with the old reader's seven checks gone;
+    - the other S8 suites keep their counts. The C4 suite's worked vectors are unchanged byte for byte;
+  - red first, the same on both shells: the channel suite passed 349 checks before the change. With only the new resource-specific fake added, the unchanged channel failed with `resource-specific fake: expected Found in 1, got Pending in 60`;
+  - mutants: 58 behavioral changes (L01-L34, P01-P13 and T01-T11), from the suite's own `-Mutants` mode, each in a temporary copy outside the checkout. All are killed on both shells, and the comment-only control L00 survives. The pool ran them, and the owner re-ran all 58 and the control on both shells at this commit's tree, with the same outcome. Among them:
+    - the environment filter dropped (T01), or compared case-sensitively (T02);
+    - the legacy table restored (T03), or a suffixed column (T04);
+    - the destination check dropped (T05);
+    - two diagnostic settings admitted (T06);
+    - the workspace IDs compared case-sensitively (T07);
+    - the category check dropped (T08);
+    - the measured delays lost (T09);
+    - the witness revision check dropped (T10);
+    - the source drift guard skipped (T11);
+  - not exercised: live Azure, the network and token acquisition. The ARM reader's binding to the transport, and the preflight's wiring before phase 2's first write, are the h-wiring slice's;
   - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
