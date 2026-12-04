@@ -37,8 +37,8 @@
 //!
 //! The reduced-v1 classifier is the collector's, not a second ARM evaluator.
 //! Retained packets are checked against the invocation's connected stores.
-//! Production evidence reads remain Pending until ObjectStore supports the
-//! contract's conditional GET; test stores exercise revision-pinned readback.
+//! Evidence uses a bounded GET plus exact returned-ETag equality (amendment 2),
+//! together with the artifact's raw hash and length, in production and tests.
 #![allow(dead_code)]
 
 use super::trusted_invocation::{AbsentRoster, NoReadersCampaign, StorePair, TrustedInvocation};
@@ -172,10 +172,7 @@ fn evidence_error(error: StoreError) -> no_readers::Outcome {
         StoreError::Unknown(_) | StoreError::Failed(_) => {
             unreadable("retained evidence is unreadable")
         }
-        StoreError::TooLarge => no_readers::Outcome::Refused {
-            code: no_readers::Code::Capacity,
-            reason: "retained evidence exceeds its byte budget".into(),
-        },
+        StoreError::TooLarge => changed("retained evidence exceeds its byte budget"),
     }
 }
 
@@ -198,7 +195,7 @@ fn read_artifact(
             "application/json" | "application/x-ndjson" | "text/plain"
         )
     {
-        return Err(unreadable("invalid or unbounded C4 artifact reference"));
+        return Err(changed("invalid or unbounded C4 artifact reference"));
     }
     let blob = store.get(&reference.name, max).map_err(evidence_error)?;
     if blob.etag != reference.retention_revision {
@@ -207,10 +204,8 @@ fn read_artifact(
     if blob.bytes.len() as u64 != reference.byte_length
         || sha256_hex(&blob.bytes) != reference.raw_sha256
     {
-        return Err(unreadable("C4 artifact raw SHA-256 or length differs"));
+        return Err(changed("C4 artifact raw SHA-256 or length differs"));
     }
-    // This port exposes only GET/readback. It cannot send an HTTP If-Match;
-    // see the lane report's unresolved conditional-read requirement.
     Ok(blob.bytes)
 }
 
@@ -455,17 +450,7 @@ struct Evidence<'a> {
 
 impl Evidence<'_> {
     fn read(&self, reference: &ArtifactRef, max: u64) -> no_readers::Result<Vec<u8>> {
-        #[cfg(not(test))]
-        {
-            let _ = (reference, max);
-            Err(unreadable(
-                "ObjectStore has no conditional GET; protected evidence requires If-Match",
-            ))
-        }
-        #[cfg(test)]
-        {
-            read_artifact(self, reference, max)
-        }
+        read_artifact(self, reference, max)
     }
 }
 
@@ -1434,6 +1419,9 @@ fn seed_outcome(error: b1::AuthorizationError) -> ClosureError {
         b1::AuthorizationError::Pending(_) | b1::AuthorizationError::Unsupported(_) => {
             ClosureError::Unavailable("seed authorization unavailable")
         }
+        b1::AuthorizationError::Refused(b1::Code::Configuration) => {
+            ClosureError::Invalid("seed authorization refused: Configuration")
+        }
         b1::AuthorizationError::Refused(_) => ClosureError::Invalid("seed authorization refused"),
     }
 }
@@ -1529,6 +1517,7 @@ impl Operations {
         binding: &CampaignBinding,
         invocation_id: &str,
         stage: &C4Stage,
+        live: &ArtifactRef,
     ) -> no_readers::Result<()> {
         #[derive(Serialize)]
         struct Consumption<'a> {
@@ -1536,6 +1525,7 @@ impl Operations {
             binding_digest: TaggedDigest,
             invocation_id: &'a str,
             stage: &'a C4Stage,
+            live: &'a ArtifactRef,
         }
         if !is_hex(invocation_id, 32) {
             return Err(unreadable(
@@ -1549,6 +1539,7 @@ impl Operations {
             binding_digest,
             invocation_id,
             stage,
+            live,
         })?;
         match self.store.put(&name, &bytes, Cond::Create) {
             Ok(_) | Err(StoreError::Conflict) => {}
@@ -1752,7 +1743,7 @@ impl Operations {
                 }
             }
         }
-        self.consume_c4_invocation(binding, &current.invocation_id, &current.stage)?;
+        self.consume_c4_invocation(binding, &current.invocation_id, &current.stage, live)?;
         Ok(VerifiedCampaignC4 {
             foundation_digest: tagged(C4_FOUNDATION_SCHEMA, &first)?,
             binding_digest: first.binding_digest,

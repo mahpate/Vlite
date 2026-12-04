@@ -37,15 +37,15 @@ fn c4_v1_vectors_pin_every_published_digest() {
         ),
         (
             VECTOR_FOUNDATION,
-            "3526ebf8195589aa52ed9ee65354ccd010a48bc0645172097277be5a97958121",
+            "43cd854315bad1edc328640debbf32f297a9647880b566615af7b8d2097fb833",
             C4_FOUNDATION_SCHEMA,
-            "fc4efc2929c31fd1b05d03f367fec116986d6976710c74cc3e2f5a864bc60e9e",
+            "fa8e0d3441a490a9f831195ed3a44c4114f6bbc87f00809438e6dae57f743784",
         ),
         (
             VECTOR_LIVE,
-            "4daa7131c10e1acb851c7412dc0c9368e48c354151d8b371260f8b7da4895fed",
+            "8d39dba2665a8f1ab4846678ff0536b3ccc43d9b5a4c6f2d344a7475bc785169",
             C4_LIVE_SCHEMA,
-            "70e93bfd524a4c2847fd58ed36d7d0d44cdd0dde32bcc29ea5f2bff20a7c1e28",
+            "df48a1d31608897b189086d0f4436441a67744c03646c156438f1050cc3ba8a9",
         ),
         (
             VECTOR_BYPASS,
@@ -61,7 +61,7 @@ fn c4_v1_vectors_pin_every_published_digest() {
     }
     assert_eq!(
         sha256_hex(VECTOR_OBJECTS),
-        "7c697f5331e9b43fa563bd8eaadb345decce024abe8aef73f547c187bfe74624"
+        "327b826f32271f772c3c82c5aee9173182771470d45f648719b2f144adf98361"
     );
 }
 
@@ -220,11 +220,90 @@ fn decision36_stage_is_closed_and_drops_wire_custody() {
 fn incomplete_c4_is_never_an_inventory_authority() {
     let world = VectorWorld::new();
     let invocation = world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
-    world.evidence.memory.remove(&world.live_ref.name);
+    world
+        .evidence
+        .memory
+        .remove(&format!("retained/{}", world.live_ref.name));
     assert!(matches!(
         world.verify(&invocation),
         Err(no_readers::Outcome::Pending { .. })
     ));
+    for incomplete in [false, true] {
+        let world = VectorWorld::new();
+        let (foundation, mut live) = world.preflight();
+        if incomplete {
+            let mut packet: Live = decode_canonical(
+                &Evidence {
+                    pair: &world.evidence_pair,
+                }
+                .read(&live, MAX_BYTES)
+                .unwrap(),
+            )
+            .unwrap();
+            packet.scans[0].status = C4ScanStatus::Incomplete;
+            live = world.publish(&canonical(&packet).unwrap());
+        } else {
+            world
+                .evidence
+                .memory
+                .fault(Op::Get, &live.name, Fault::Before, 0, 1);
+        }
+        let invocation = world.invocation(&foundation, &live, VECTOR_NOW);
+        assert!(matches!(
+            world.verify(&invocation),
+            Err(no_readers::Outcome::Pending { .. })
+        ));
+    }
+}
+
+#[test]
+fn evidence_read_requires_exact_returned_version_hash_length_and_bounded_name() {
+    let world = VectorWorld::new();
+    let evidence = Evidence {
+        pair: &world.evidence_pair,
+    };
+    let reference = world.publish(b"retained bytes");
+    assert_eq!(evidence.read(&reference, 64).unwrap(), b"retained bytes");
+    for mutation in 0..6 {
+        let world = VectorWorld::new();
+        let evidence = Evidence {
+            pair: &world.evidence_pair,
+        };
+        let reference = world.publish(b"retained bytes");
+        let mut other = reference.clone();
+        let mut max = 64;
+        match mutation {
+            0 => other.retention_revision = "\"changed\"".into(),
+            1 => {
+                world
+                    .evidence
+                    .memory
+                    .set_raw(&format!("retained/{}", other.name), b"rewritten data");
+                other.retention_revision = world
+                    .evidence
+                    .get(&format!("retained/{}", other.name), max)
+                    .unwrap()
+                    .etag;
+            }
+            2 => other.byte_length += 1,
+            3 => max = 1,
+            4 => other.name = format!("../{}", other.name),
+            _ => {
+                other.byte_length = 1;
+                max = 1;
+            }
+        }
+        assert!(
+            matches!(
+                evidence.read(&other, max),
+                Err(no_readers::Outcome::Pending {
+                    category: no_readers::Category::Changed,
+                    ..
+                })
+            ),
+            "evidence mutation {mutation} must be Pending(Changed)"
+        );
+    }
 }
 
 #[test]
@@ -614,6 +693,47 @@ fn live_ledger_must_preserve_exact_complete_foundation_records() {
 }
 
 #[test]
+fn published_ledger_rejects_non_jsonl_wrong_counts_and_rewritten_prefix() {
+    let world = VectorWorld::new();
+    let foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
+    let original: Live = decode_canonical(VECTOR_LIVE).unwrap();
+    let store = Evidence {
+        pair: &world.evidence_pair,
+    };
+    for mutation in 0..3 {
+        let mut live = original.clone();
+        match mutation {
+            0 => {
+                live.ledger = world.publish(b"not-json\n");
+                live.ledger.media_type = "application/x-ndjson".into();
+                live.ledger_records = 1;
+            }
+            1 => live.ledger_records += 1,
+            _ => {
+                let bytes = store.read(&live.ledger, MAX_BYTES).unwrap();
+                let rewritten = [b" ".as_slice(), bytes.as_slice()].concat();
+                live.ledger = world.publish(&rewritten);
+                live.ledger.media_type = "application/x-ndjson".into();
+            }
+        }
+        assert!(
+            matches!(
+                verify_packets(
+                    &store,
+                    &world.binding,
+                    &world.foundation_ref,
+                    &foundation,
+                    &live,
+                    VECTOR_NOW,
+                ),
+                Err(no_readers::Outcome::Pending { .. })
+            ),
+            "published ledger mutation {mutation} must remain Pending"
+        );
+    }
+}
+
+#[test]
 fn changed_errors_remain_changed_at_the_b_to_k_seam() {
     assert!(matches!(
         closure_outcome(changed("owner")),
@@ -657,8 +777,9 @@ fn c4_invocation_journal_adopts_only_the_identical_stage() {
     let memory = Arc::new(Memory::default());
     let ops = Operations::new(memory.clone(), "actual-operation-root");
     let stage = journal_stage(memory.as_ref());
+    let live = retain(memory.as_ref(), b"live");
     let invocation = "a".repeat(32);
-    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage, &live)
         .unwrap();
     let journal: Vec<_> = memory
         .names()
@@ -666,11 +787,19 @@ fn c4_invocation_journal_adopts_only_the_identical_stage() {
         .filter(|name| name.starts_with("actual-operation-root/c4-invocations/"))
         .collect();
     assert_eq!(journal.len(), 1);
-    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage, &live)
         .unwrap();
-    let restarted = Operations::new(memory, "actual-operation-root");
+    let record: serde_json::Value =
+        serde_json::from_slice(&memory.raw(&journal[0]).unwrap()).unwrap();
+    assert_eq!(record["stage"], serde_json::to_value(&stage).unwrap());
+    assert_eq!(record["live"], serde_json::to_value(&live).unwrap());
+    assert_eq!(
+        record["binding_digest"],
+        serde_json::to_value(tagged("vlite.s8-c4-binding/1", &candidate.binding).unwrap()).unwrap()
+    );
+    let restarted = Operations::new(memory.clone(), "actual-operation-root");
     restarted
-        .consume_c4_invocation(&candidate.binding, &invocation, &stage)
+        .consume_c4_invocation(&candidate.binding, &invocation, &stage, &live)
         .unwrap();
     let mut other = stage.clone();
     let C4Stage::SuffixLive(ref mut suffix) = other else {
@@ -678,7 +807,23 @@ fn c4_invocation_journal_adopts_only_the_identical_stage() {
     };
     suffix.fence += 1;
     assert!(matches!(
-        restarted.consume_c4_invocation(&candidate.binding, &invocation, &other),
+        restarted.consume_c4_invocation(&candidate.binding, &invocation, &other, &live),
+        Err(no_readers::Outcome::Refused { .. })
+    ));
+    let mut binding = candidate.binding.clone();
+    binding.run_id = "f".repeat(12);
+    assert!(matches!(
+        restarted.consume_c4_invocation(&binding, &invocation, &stage, &live),
+        Err(no_readers::Outcome::Refused { .. })
+    ));
+    let other_live = retain(memory.as_ref(), b"another live packet");
+    assert!(matches!(
+        restarted.consume_c4_invocation(&candidate.binding, &invocation, &stage, &other_live),
+        Err(no_readers::Outcome::Refused { .. })
+    ));
+    memory.set_raw(&journal[0], b"corrupt");
+    assert!(matches!(
+        restarted.consume_c4_invocation(&candidate.binding, &invocation, &stage, &live),
         Err(no_readers::Outcome::Refused { .. })
     ));
 }
@@ -699,14 +844,15 @@ fn ambiguous_invocation_journal_never_authorizes_a_call() {
         let memory = Arc::new(Memory::default());
         let ops = Operations::new(memory.clone(), "ops");
         let stage = journal_stage(memory.as_ref());
+        let live = retain(memory.as_ref(), b"live");
         let invocation = "a".repeat(32);
         memory.fault(Op::Put, "/c4-invocations/", fault, 0, 1);
         assert!(
-            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage, &live)
                 .is_err()
         );
         if fault == Fault::After {
-            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage, &live)
                 .unwrap();
         }
     }
@@ -893,23 +1039,14 @@ impl VectorWorld {
             );
         }
         let mut live: Live = decode_canonical(VECTOR_LIVE).unwrap();
-        let mut foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
-        let ledger = (0..foundation.ledger_records)
-            .map(|event| format!("{{\"event\":{event}}}\n"))
-            .collect::<String>();
-        let mut reference = self.publish(ledger.as_bytes());
-        reference.media_type = "application/x-ndjson".into();
-        foundation.ledger = reference.clone();
-        live.ledger = reference;
-        live.ledger_records = foundation.ledger_records;
-        let foundation_ref = self.publish(&canonical(&foundation).unwrap());
-        live.foundation = foundation_ref.clone();
-        live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
         live.stage = C4Stage::SeedPreflight {
             seed_intent: seed.clone(),
             seed_receipt: seed,
         };
-        (foundation_ref, self.publish(&canonical(&live).unwrap()))
+        (
+            self.foundation_ref.clone(),
+            self.publish(&canonical(&live).unwrap()),
+        )
     }
 }
 
@@ -922,7 +1059,7 @@ fn c4_v1_vectors_verify_all_retained_packets_and_seed_preflight_end_to_end() {
     );
     let foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
     let live: Live = decode_canonical(VECTOR_LIVE).unwrap();
-    assert!(matches!(verify_packets(
+    verify_packets(
         &Evidence {
             pair: &world.evidence_pair,
         },
@@ -931,12 +1068,45 @@ fn c4_v1_vectors_verify_all_retained_packets_and_seed_preflight_end_to_end() {
         &foundation,
         &live,
         VECTOR_NOW,
-    ), Err(no_readers::Outcome::Pending { reason, .. }) if reason.contains("ledger")));
+    )
+    .expect("published fixed vector bytes must be accepted without ledger repair");
+    let store = Evidence {
+        pair: &world.evidence_pair,
+    };
+    assert_eq!(
+        store.read(&foundation.ledger, MAX_BYTES).unwrap().len(),
+        9685
+    );
+    assert_eq!(store.read(&live.ledger, MAX_BYTES).unwrap().len(), 10127);
+    assert_eq!(foundation.ledger_records, 13);
+    assert_eq!(live.ledger_records, 15);
     let (foundation_ref, preflight) = world.preflight();
     let invocation = world.invocation(&foundation_ref, &preflight, VECTOR_NOW);
     let proof = world
         .verify(&invocation)
         .expect("retained vector preflight should verify");
+    let packet: Live = decode_canonical(
+        &Evidence {
+            pair: &world.evidence_pair,
+        }
+        .read(&preflight, MAX_BYTES)
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        world
+            .operations
+            .store
+            .get(
+                &format!(
+                    "{}/c4-invocations/{}.json",
+                    world.operations.prefix, packet.invocation_id
+                ),
+                MAX_BYTES,
+            )
+            .is_ok(),
+        "verified invocation must be journaled"
+    );
     assert_eq!(
         proof.foundation_digest(),
         &tagged(
@@ -984,7 +1154,7 @@ fn c4_v1_matrix_pages_bindings_and_artifacts_fail_closed() {
         VECTOR_NOW,
     )
     .unwrap();
-    for mutation in 0..25 {
+    for mutation in 0..29 {
         let mut foundation = first.clone();
         let mut live = current.clone();
         match mutation {
@@ -1016,9 +1186,29 @@ fn c4_v1_matrix_pages_bindings_and_artifacts_fail_closed() {
                     }
                     22 => live.scans.iter_mut().find(|scan| scan.kind.starts_with("role-definition:")).unwrap().status = C4ScanStatus::Incomplete,
                     23 => live.scans[0].pages[0].response.name = "foreign/object".into(),
-                    _ => live.bypass.nonempty = false,
+                    24 => live.bypass.nonempty = false,
+                    25 => {
+                        let scan = live.scans.iter().find(|scan| scan.kind.starts_with("identity:")).unwrap().clone();
+                        live.scans.push(scan);
+                        live.scans.sort_by(|left, right| left.kind.cmp(&right.kind));
+                    }
+                    26 => foundation.binding.resource_group_id.push_str("-foreign"),
+                    27 => {
+                        live.scans.push(C4Scan {
+                            kind: format!("unknown:{}/providers/microsoft.app/jobs/job", world.binding.resource_group_id),
+                            ..live.scans[0].clone()
+                        });
+                        live.scans.sort_by(|left, right| left.kind.cmp(&right.kind));
+                    }
+                    _ => {
+                        live.scans.push(C4Scan {
+                            kind: "revisions:/subscriptions/other/resourcegroups/other/providers/microsoft.app/containerapps/app".into(),
+                            ..live.scans[0].clone()
+                        });
+                        live.scans.sort_by(|left, right| left.kind.cmp(&right.kind));
+                    }
                 }
-        if [13, 15, 16].contains(&mutation) {
+        if [13, 15, 16, 26].contains(&mutation) {
             live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
         }
         assert!(
@@ -1169,4 +1359,498 @@ fn c4_v1_closed_findings_report_codes_and_enforce_order_and_disposition() {
             Err(no_readers::Outcome::Pending { .. })
         ));
     }
+}
+
+struct Composition {
+    world: VectorWorld,
+    campaign: NoReadersCampaign,
+    verified: VerifiedEnrollment,
+    plan: closure::Plan,
+    bytes: Vec<u8>,
+}
+
+impl Composition {
+    fn new(wrong_seed_authorization: bool) -> Self {
+        use crate::server::{
+            authority::AuthorityStore, cloud_backup as cloud, credentials,
+            reader_apply::enrollment, tenants, writer_authority::image, writer_fence::first_head,
+        };
+        let mut world = VectorWorld::new();
+        let prefix = world.binding.scope.authority.prefix.clone();
+        let tenant = world.binding.scope.tenant_id.clone();
+        let target_bytes = serde_json::to_vec(&json!({
+            "account": world.binding.archive.account,
+            "container": world.binding.archive.container,
+            "coordination_container": world.binding.scope.authority.container,
+            "prefix": prefix,
+        }))
+        .unwrap();
+        let archive = Arc::new(Memory::default());
+        let sets = cloud::Sets::new(
+            world.authority.clone(),
+            archive.clone(),
+            false,
+            prefix.clone(),
+        );
+        let authority = AuthorityStore::new(world.authority.clone(), prefix.clone());
+        let guards = guard::Guards::new(world.authority.clone(), &prefix);
+        let staging = tempfile::tempdir().unwrap();
+        let config =
+            seed::SeedConfig::new(3, seed::Encryption::None, br#"{"mode":"empty"}"#).unwrap();
+        b1::approved_publish(
+            &seed::bootstrap::Publish {
+                authority: &authority,
+                sets: &sets,
+                guards: &guards,
+                policy: &cloud::fake::policy_capture(),
+                installation: "installation",
+                scope: "scope",
+                staging: staging.path(),
+                seed_id: &"a".repeat(32),
+                config: &config,
+            },
+            &b1::AbsentSeedApproval::new(tenant.clone(), "absent-v1").unwrap(),
+            &target_bytes,
+        )
+        .unwrap();
+        let seeded = authority.read().unwrap();
+        let mut ha = sets
+            .open_archive_ha_at(seeded.record.head.as_ref().unwrap())
+            .unwrap()
+            .manifest;
+        world.binding.scope.lineage = seeded.record.lineage;
+        world.binding.archive_target_digest.value = sha256_hex(&target_bytes);
+
+        let memory = Arc::new(Memory::default());
+        world.operations = Operations::new(
+            memory.clone(),
+            world.binding.scope.operations.prefix.trim_end_matches('/'),
+        );
+        let objects = Objects::new(memory.clone(), "control/state.json");
+        let deployments = Deployments::new(
+            memory.clone(),
+            "control/state.json",
+            &world.operations.prefix,
+        );
+        let (credentials, _) = credentials::tests::issued(&[], 0x77);
+        objects
+            .create(
+                Snapshot::import(
+                    &credentials,
+                    Some(&tenants::Store::for_test(vec![tenants::Tenant::for_test(
+                        &tenant, None,
+                    )])),
+                )
+                .unwrap(),
+                VECTOR_NOW,
+            )
+            .unwrap();
+        let transfer_authority = transfer::Authority::new(
+            world.authority.clone(),
+            &prefix,
+            &format!(
+                "{}/{}",
+                world.binding.scope.authority.endpoint, world.binding.scope.authority.container
+            ),
+        );
+        let report = transfer::report(&objects, &transfer_authority, &tenant).unwrap();
+        let mut target = report["target"].clone();
+        target["target_id"] = "dedicated".into();
+        target["app_resource_id"] = format!(
+            "{}/providers/Microsoft.App/containerApps/writer",
+            world.binding.resource_group_id
+        )
+        .into();
+        target["environment_resource_id"] = format!(
+            "{}/providers/Microsoft.App/managedEnvironments/env",
+            world.binding.resource_group_id
+        )
+        .into();
+        target["route_receipt_digest"] = "a".repeat(64).into();
+        let payload = Payload::Transfer {
+            tenant_id: tenant.clone(),
+            target: serde_json::from_value(target).unwrap(),
+            acknowledgement: TransferAcknowledgement {
+                report_id: report["report"]["report_id"].as_str().unwrap().into(),
+                expected_epoch: DecimalU64::from(report["report"]["epoch"].as_u64().unwrap()),
+                expected_revision: report["report"]["revision"].as_str().unwrap().into(),
+            },
+        };
+        let intent = world
+            .operations
+            .accept("admin", "transfer", &payload, &[], VECTOR_NOW)
+            .unwrap()
+            .intent;
+        let Payload::Transfer { target, .. } = &intent.payload else {
+            unreachable!()
+        };
+        let checked = transfer::check(&transfer_authority, &tenant, target).unwrap();
+        transfer::reserve(&world.operations, &objects, &intent, &checked, VECTOR_NOW).unwrap();
+        transfer::bind(&world.operations, &objects, &transfer_authority, &intent).unwrap();
+        let transferred = transfer::work(
+            deployments.slots(),
+            &world.operations,
+            &transfer_authority,
+            &intent,
+            "prefix",
+        )
+        .unwrap();
+        transfer::record(&world.operations, &intent, &transferred).unwrap();
+        let landed = transfer::landed(&world.operations, &intent)
+            .unwrap()
+            .unwrap();
+        let owned = world
+            .operations
+            .claim_suffix(
+                &objects,
+                &intent,
+                "suffix",
+                &landed,
+                &world
+                    .operations
+                    .suffix_predecessor(&intent.operation_id)
+                    .unwrap(),
+            )
+            .unwrap();
+        let reservation = crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation(
+                (memory.clone(), format!("{}/failover/", world.operations.prefix)),
+                landed.phase_two_id(), target, landed.receipt()).unwrap();
+        let identity = owned
+            .identity(
+                &landed,
+                &IdentityContext {
+                    reservation_id: reservation.reservation_id().into(),
+                    reservation_generation: reservation.generation(),
+                    context_digest: "d".repeat(64),
+                    measurement_profile: "measurement-v1".into(),
+                },
+            )
+            .unwrap();
+        world
+            .operations
+            .append_suffix_event(
+                &owned,
+                &contract::SuffixEvent::LandedBound {
+                    identity,
+                    receipt: contract::ReceiptRef {
+                        locator: "retained-transfer".into(),
+                        digest: landed.receipt().into(),
+                        revision: "native-etag".into(),
+                    },
+                },
+            )
+            .unwrap();
+
+        let prepared = authority.read().unwrap();
+        let (claim, _) = authority.claim(&prepared, VECTOR_NOW).unwrap();
+        let uploads: Vec<_> = ha
+            .manifest
+            .objects
+            .iter()
+            .map(|entry| {
+                cloud::Upload::bytes(
+                    if entry.role == cloud::ROLE_DATABASE {
+                        cloud::ROLE_DATABASE
+                    } else {
+                        cloud::ROLE_BUNDLE
+                    },
+                    archive
+                        .raw(&format!(
+                            "{prefix}sets/{}/objects/{}",
+                            ha.manifest.set_id, entry.sha256
+                        ))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        ha.manifest.set_id = cloud::new_set_id(VECTOR_NOW).unwrap();
+        ha.authority.epoch = claim.epoch;
+        ha.authority.writer_id = claim.writer_id.clone();
+        sets.publish_ha(
+            &authority,
+            &claim,
+            &ha,
+            &uploads,
+            VECTOR_NOW,
+            &cloud::fake::open,
+        )
+        .unwrap();
+        let observed = authority.read().unwrap();
+        let record = &observed.record;
+        let base = record.base.as_ref().unwrap();
+        let receipt = serde_json::to_vec(&image::Receipt {
+            schema: "vlite.writer-image-receipt/1".into(),
+            attempt: image::AttemptRecord {
+                installation_id: record.installation_id.clone(),
+                scope_id: record.scope_id.clone(),
+                lineage: record.lineage.clone(),
+                target: serde_json::from_slice(&target_bytes).unwrap(),
+                epoch: record.epoch,
+                nonce: "b".repeat(32),
+                revision: prepared.record.revision,
+                etag: prepared.etag,
+                base: image::BaseRef {
+                    set_id: base.set_id.clone(),
+                    epoch: base.epoch,
+                    sequence: base.sequence,
+                    manifest_sha256: base.manifest_sha256.clone(),
+                },
+            },
+            writer_id: record.writer_id.clone().unwrap(),
+            claim_epoch: record.epoch,
+            claim_revision: "c".repeat(32),
+            claimed_unix_ms: VECTOR_NOW,
+        })
+        .unwrap();
+        world
+            .authority
+            .put(
+                &image::coordination_name(&prefix, record.epoch, "claim.json"),
+                &receipt,
+                Cond::Create,
+            )
+            .unwrap();
+        let first = first_head::FirstHead {
+            schema: "vlite.writer-first-head/1".into(),
+            epoch: record.epoch,
+            writer_id: record.writer_id.clone().unwrap(),
+            attempt_nonce: "b".repeat(32),
+            claim_receipt_sha256: sha256_hex(&receipt),
+            head: record.head.clone().unwrap(),
+            head_revision: record.revision.clone(),
+            head_etag: observed.etag,
+            memory_binding_generation: 0,
+        }
+        .encode()
+        .unwrap();
+        world
+            .authority
+            .put(
+                &first_head::first_head_name(&prefix, record.epoch),
+                &first,
+                Cond::Create,
+            )
+            .unwrap();
+        let verified =
+            enrollment::verify(&sets, &prefix, &target_bytes, enrollment::Expect::default())
+                .unwrap();
+        let origin = b1::ResolvedSeedOrigin::from_transfer(
+            &sets,
+            &tenant,
+            &target.installation_id,
+            &target.scope_id,
+            &target.lineage,
+            &target_bytes,
+        );
+        let proof = b1::load_no_readers_authorization(&origin).unwrap();
+        let bytes = world.authority.raw(&proof.reference().name).unwrap();
+        let t = verified.target();
+        let plan = closure::Plan {
+            binding: closure::Binding {
+                operation: intent.operation_id.clone(),
+                lifecycle_generation: owned.lifecycle_generation(),
+                epoch: t.epoch,
+                writer: t.writer_id.clone(),
+                nonce: t.startup_attempt_nonce.clone(),
+                binding_generation: t.memory_binding_generation,
+                authority: closure::Authority::NoReadersAuthorization(proof.reference().clone()),
+            },
+            inventory: closure::Inventory {
+                revision: "d".repeat(64),
+                configuration_sha256: proof.configuration_sha256().into(),
+                desired: 0,
+                old: vec![],
+                successors: vec![],
+                current: vec![],
+                replacement: vec![],
+                inflight: vec![],
+                restores: vec![],
+                writer_roots: vec![],
+            },
+            route: closure::Route {
+                generation: 1,
+                sha256: "e".repeat(64),
+                readers: vec![],
+                binding_generation: t.memory_binding_generation,
+            },
+        };
+        let mut foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
+        foundation.binding = world.binding.clone();
+        foundation.binding_digest = tagged("vlite.s8-c4-binding/1", &world.binding).unwrap();
+        foundation.seed_authorization = world.publish(if wrong_seed_authorization {
+            b"another retained authorization"
+        } else {
+            &bytes
+        });
+        world.foundation_ref = world.publish(&canonical(&foundation).unwrap());
+        let mut live: Live = decode_canonical(VECTOR_LIVE).unwrap();
+        live.foundation = world.foundation_ref.clone();
+        live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
+        live.binding_digest = foundation.binding_digest;
+        live.stage = C4Stage::SuffixLive(Box::new(SuffixLiveStage {
+            operation_id: intent.operation_id.clone(),
+            attempt_id: owned.attempt().into(),
+            fence: owned.fence_generation(),
+            reservation: world.publish(&memory.raw(reservation.reservation_id()).unwrap()),
+        }));
+        world.live_ref = world.publish(&canonical(&live).unwrap());
+        let invocation = TrustedInvocation::for_test(
+            &world.operations,
+            VECTOR_NOW,
+            world.binding.clone(),
+            target_bytes,
+            sets,
+            StorePair::for_test(
+                world.authority.clone(),
+                world.binding.scope.authority.clone(),
+            ),
+            StorePair::for_test(memory, world.binding.scope.operations.clone()),
+            StorePair::for_test(archive, world.binding.archive.clone()),
+            world.evidence_pair.clone(),
+            super::super::trusted_invocation::C4Refs::for_test(
+                world.foundation_ref.clone(),
+                world.live_ref.clone(),
+            ),
+        )
+        .unwrap();
+        let campaign = invocation
+            .claimed(objects, intent, landed, owned)
+            .unwrap()
+            .no_readers_campaign();
+        Self {
+            world,
+            campaign,
+            verified,
+            plan,
+            bytes,
+        }
+    }
+
+    fn sources(&self) -> NoReaderSources<'_> {
+        let held = self.campaign.held();
+        let mut sources = self
+            .world
+            .operations
+            .no_reader_sources(held.objects(), held.intent(), held.owned())
+            .unwrap();
+        sources.invocation = Some(self.campaign.invocation());
+        sources
+    }
+}
+
+#[test]
+fn approved_empty_composition_reaches_real_suffix_c4_but_route_history_is_unsupported() {
+    let fixture = Composition::new(false);
+    let invocation = fixture.campaign.invocation();
+    fixture
+        .world
+        .operations
+        .verify_campaign_c4(
+            invocation.evidence().store().as_ref(),
+            invocation.binding(),
+            invocation.c4().foundation(),
+            invocation.c4().live(),
+            C4Expected::SuffixLive {
+                sources: &fixture.sources(),
+            },
+        )
+        .expect("fixture-retained reservation must pass the real resolver and suffix C4");
+    assert!(matches!(
+        fixture.sources().reload_inventory(invocation),
+        Err(no_readers::Outcome::Unsupported { reason }) if reason.contains("provenance")
+    ));
+    let authorizer = fixture
+        .world
+        .operations
+        .no_readers_authorizer(fixture.campaign.clone());
+    assert!(matches!(
+        authorizer.authorize(&fixture.bytes, &fixture.verified, &fixture.plan),
+        Err(ClosureError::Unavailable("no-readers evidence unavailable"))
+    ));
+    fixture
+        .world
+        .evidence
+        .memory
+        .remove(&format!("retained/{}", fixture.world.live_ref.name));
+    assert!(matches!(
+        authorizer.authorize(&fixture.bytes, &fixture.verified, &fixture.plan),
+        Err(ClosureError::Changed(_))
+    ));
+}
+
+#[test]
+#[ignore = "blocked by R's unconditional Unsupported route-history accessor"]
+fn approved_empty_authorizer_composition_reaches_verified_no_readers() {
+    let fixture = Composition::new(false);
+    let authorizer = fixture
+        .world
+        .operations
+        .no_readers_authorizer(fixture.campaign.clone());
+    let proof = authorizer
+        .authorize(&fixture.bytes, &fixture.verified, &fixture.plan)
+        .expect("approved-empty composition must reach VerifiedNoReaders");
+    let closure::Authority::NoReadersAuthorization(expected) = &fixture.plan.binding.authority
+    else {
+        unreachable!()
+    };
+    assert_eq!(proof.authorization(), expected);
+    assert_eq!(
+        proof.configuration_sha256(),
+        fixture.plan.inventory.configuration_sha256
+    );
+}
+
+#[test]
+fn authorizer_refuses_nonempty_current_and_replacement_with_b1_configuration() {
+    let fixture = Composition::new(false);
+    let authorizer = fixture
+        .world
+        .operations
+        .no_readers_authorizer(fixture.campaign.clone());
+    for replacement in [false, true] {
+        let mut plan = fixture.plan.clone();
+        let reference = closure::ReferenceClosure {
+            head: crate::server::authority::AuthorityStore::new(
+                fixture.world.authority.clone(),
+                fixture.world.binding.scope.authority.prefix.clone(),
+            )
+            .read()
+            .unwrap()
+            .record
+            .head
+            .unwrap(),
+            manifest: match &plan.binding.authority {
+                closure::Authority::NoReadersAuthorization(reference) => reference.clone(),
+                _ => unreachable!(),
+            },
+            segments: vec![],
+            index: None,
+        };
+        if replacement {
+            plan.inventory.replacement.push(reference);
+        } else {
+            plan.inventory.current.push(reference);
+        }
+        assert!(matches!(
+            authorizer.authorize(&fixture.bytes, &fixture.verified, &plan),
+            Err(ClosureError::Invalid(
+                "seed authorization refused: Configuration"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn authorizer_compares_c4_seed_authorization_before_inventory_reload() {
+    let fixture = Composition::new(true);
+    let authorizer = fixture
+        .world
+        .operations
+        .no_readers_authorizer(fixture.campaign.clone());
+    assert!(matches!(
+        authorizer.authorize(&fixture.bytes, &fixture.verified, &fixture.plan),
+        Err(ClosureError::Invalid(
+            "C4 binds different seed authorization bytes"
+        ))
+    ));
 }
