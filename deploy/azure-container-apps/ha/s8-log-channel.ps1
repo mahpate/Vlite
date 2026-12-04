@@ -24,15 +24,17 @@ with a fixed bound; an absent line is Pending, never a default.
   marker, a claimed line that breaks those rules, or a row of another job or execution refuses at once.
   Lines that claim no marker, such as campaign-binding's pretty report after its four lines, are ignored.
   Until every marker has its line it polls again; after the bound it returns Pending with no lines.
+  A GET whose body passes the sender's deadline (coordinator ruling 5) is no response: it counts toward the
+  bound and decides nothing, so a bound in which no response came is Pending with response $null.
   The query text (text/plain) and the deciding response's bytes (application/json) are retained through
   the C4 retention context (New-VLiteS8C4Artifact), and their ArtifactRefs are returned.
 - Test-VLiteS8LogQueryAccess is the preflight before phase 2 (the coordinator's ruling: the run actor gets
   no grant on the workspace, and none is ever created for it). One pinned read in the same GET form,
   `ContainerAppConsoleLogs | take 0`, proves that the run actor can query the workspace and that the
-  table has every column the output query reads, by exact name and type. No response (a transport failure),
-  a 408, a 429 or a 5xx is retried within a fixed bound; anything else that is not a pass, the sender's own
-  refusals included, refuses at once. Every failure is one pinned message with nothing appended; a pass
-  returns the read record, retained like the output.
+  table has every column the output query reads, by exact name and type. No response (a transport failure,
+  or a body past the sender's deadline), a 408, a 429 or a 5xx is retried within a fixed bound; anything else
+  that is not a pass, the sender's own refusals included, refuses at once. Every failure is one pinned message
+  with nothing appended; a pass returns the read record, retained like the output.
 
 Researched facts (the coordinator's live probe, 2026-12-04; Microsoft Learn, read 2026-12-03). A fact
 marked ASSUMED is not documented definitively: it is pinned below as a named constant or rule, and the
@@ -85,6 +87,10 @@ $script:VLiteS8LogHost = 'https://api.loganalytics.io'
 $script:VLiteS8LogResource = 'https://api.loganalytics.io'
 # A step's few marker lines are far below this; the API itself returns up to about 100 MiB.
 $script:VLiteS8LogMaxBytes = 16MB
+# Coordinator ruling 5 (2026-12-04): the sender reads its body within this deadline as well as the cap, through the ARM
+# transport's Read-VLiteS8BoundedBody. It is the sender's default timeout, so one GET ends within twice that. A body
+# past it is no response: the read polls on within its bound and ends Pending there, and the preflight retries it.
+$script:VLiteS8LogBodySeconds = 60
 # ASSUMED (fact 2): the longest URL accepted; the longest output URL is 1744 characters.
 $script:VLiteS8LogMaxUrl = 2048
 # ASSUMED (fact 3): the fixed polling bound, 60 GETs with 15 seconds between them.
@@ -203,8 +209,12 @@ function New-VLiteS8LogSender {
     # The live Send(Url) -> @{ StatusCode; Body = <byte[]> }, as New-VLiteS8ArmSender does it: a GET and nothing
     # else. The URL gate runs before the token runner, so a refused URL never uses a token. The Azure CLI token
     # is refreshed every four minutes, held only in this closure and never printed. One bounded HttpClient
-    # request without redirects, read up to VLiteS8LogMaxBytes. TokenRunner(arguments) exists for the suites.
-    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null)
+    # request without redirects, its body read by Read-VLiteS8BoundedBody up to VLiteS8LogMaxBytes and within
+    # BodyDeadlineMilliseconds (coordinator ruling 5). A body past its deadline throws VLiteS8BodyDeadlineError,
+    # which is no response, not one of the sender's refusals. TokenRunner(arguments) and Handler (the
+    # HttpMessageHandler for one request; by default the live HttpClientHandler) exist for the suites.
+    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null, [scriptblock]$Handler = $null,
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8LogBodySeconds)
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -214,7 +224,8 @@ function New-VLiteS8LogSender {
         }
     }
     $limits = @{ AssertUrl = ${function:Assert-VLiteS8LogUrl}; TokenRunner = $TokenRunner; TokenArguments = (Get-VLiteS8LogTokenArguments)
-        MaxBytes = $script:VLiteS8LogMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue }
+        MaxBytes = $script:VLiteS8LogMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
+        ReadBody = ${function:Read-VLiteS8BoundedBody}; BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler }
     return {
         param([string]$Url)
         $uri = & $limits.AssertUrl $Url
@@ -226,8 +237,11 @@ function New-VLiteS8LogSender {
             $limits.TokenAt = [DateTime]::UtcNow
         }
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
-        $handler = [Net.Http.HttpClientHandler]::new()
-        $handler.AllowAutoRedirect = $false
+        if ($null -ne $limits.Handler) { $handler = & $limits.Handler }
+        else {
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+        }
         $client = [Net.Http.HttpClient]::new($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout)
         try {
@@ -236,20 +250,8 @@ function New-VLiteS8LogSender {
             $request.Headers.Accept.ParseAdd('application/json')
             $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             try {
-                $length = $response.Content.Headers.ContentLength
-                if ($null -ne $length -and $length -gt $limits.MaxBytes) { throw 's8_log_refused: oversized' }
-                $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                $memory = [IO.MemoryStream]::new()
-                $buffer = New-Object byte[] 8192
-                try {
-                    while ($true) {
-                        $read = $stream.Read($buffer, 0, $buffer.Length)
-                        if ($read -eq 0) { break }
-                        if ($memory.Length + $read -gt $limits.MaxBytes) { throw 's8_log_refused: oversized' }
-                        $memory.Write($buffer, 0, $read)
-                    }
-                    return @{ StatusCode = [int]$response.StatusCode; Body = [byte[]]$memory.ToArray() }
-                } finally { $memory.Dispose(); $stream.Dispose() }
+                $body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline 's8_log_refused: oversized'
+                return @{ StatusCode = [int]$response.StatusCode; Body = [byte[]]$body }
             } finally { $response.Dispose() }
         } finally { $client.Dispose(); $handler.Dispose() }
     }.GetNewClosure()
@@ -353,9 +355,11 @@ function Find-VLiteS8LogLines($Rows, [string]$JobName, [string]$ExecutionName, [
 }
 
 function Complete-VLiteS8LogRead([string]$Status, $Lines, [string]$Query, [byte[]]$Response, [int]$Attempts, $Retention, $Delays) {
-    # The exact query text and the deciding response's exact bytes, retained create-only as evidence objects.
+    # The exact query text and the deciding response's exact bytes, retained create-only as evidence objects. When no
+    # GET's body came within its deadline there is no deciding response, and response is $null (coordinator ruling 5).
     $queryRef = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes($Query)) 'text/plain' $Retention
-    $responseRef = New-VLiteS8C4Artifact $Response 'application/json' $Retention
+    $responseRef = $null
+    if ($null -ne $Response) { $responseRef = New-VLiteS8C4Artifact $Response 'application/json' $Retention }
     $maximum = $null
     if ($Delays.Count -gt 0) { $maximum = ($Delays.Values | Measure-Object -Maximum).Maximum }
     return @{ status = $Status; lines = $Lines; query = $queryRef; response = $responseRef; attempts = $Attempts
@@ -377,8 +381,11 @@ function Read-VLiteS8StepOutput($Channel, $JobName, $ExecutionName, $Markers, $N
     for ($attempt = 1; $attempt -le $script:VLiteS8LogAttempts; $attempt++) {
         if ($attempt -gt 1) { & $Channel.Sleep $script:VLiteS8LogIntervalSeconds }
         $url = Get-VLiteS8LogUrl $Channel.WorkspaceCustomerId $query (Get-VLiteS8LogTimespan $NotBeforeUtc (& $Channel.Clock))
-        $response = & $Channel.Send $url
+        # A body past its deadline (coordinator ruling 5) is no response: a GET of the bound that decides nothing.
+        $late = $false
+        try { $response = & $Channel.Send $url } catch { if ($_.Exception.Message -cne $script:VLiteS8BodyDeadlineError) { throw }; $late = $true }
         $requests++
+        if ($late) { continue }
         $rows = ConvertFrom-VLiteS8LogResponse $response
         $deciding = $response.Body
         $found = Find-VLiteS8LogLines $rows $JobName $ExecutionName $list
@@ -433,7 +440,7 @@ function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
         $refused = $false
         try { $response = & $Channel.Send $url } catch { $refused = $_.Exception.Message.StartsWith('s8_log_refused: ', [StringComparison]::Ordinal) }
         # The sender's own refusals (its URL gate, its token request, an oversized body) are not transient; a
-        # transport failure, such as a timeout, is no response.
+        # transport failure, such as a timeout or a body past its deadline, is no response.
         if ($refused) { throw $script:VLiteS8LogAccessRefusal }
         if ($null -eq $response) { continue }
         if ($response -isnot [Collections.IDictionary] -or $response.StatusCode -isnot [int] -or $response.Body -isnot [byte[]]) {

@@ -16,7 +16,8 @@ Read-VLiteS8EvidenceObject Target Ref [Send]        -> an ArtifactRef's exact by
 A Send returns @{ StatusCode = <int>; Headers = <case-insensitive map>; Body = <byte[]> }. The live one
 sends only GET and PUT, only to https://<account>.blob.core.windows.net/, with an Azure CLI token for
 https://storage.azure.com/ under the S8 subscription (refreshed every four minutes, never printed, logged
-or put in a message), as one bounded HttpClient request without redirects.
+or put in a message), as one bounded HttpClient request without redirects. It reads the response body
+within a byte cap and a deadline (coordinator ruling 5); a body past its deadline refuses `deadline`.
 
 Publish(name, bytes, media_type), where name is objects/<raw SHA-256 of bytes>, relative to the prefix:
 - PUT https://{account}.blob.core.windows.net/{container}/{prefix}{name} create-only (If-None-Match: *),
@@ -24,8 +25,9 @@ Publish(name, bytes, media_type), where name is objects/<raw SHA-256 of bytes>, 
   the artifact's retention_revision. The readback's bytes, ETag and Content-Type must all match.
 - 409 BlobAlreadyExists (and, defensively, 412 ConditionNotMet) reads the blob: identical bytes and type
   return its ETag, anything else refuses `conflict`. Nothing is overwritten, deleted or renamed.
-- A Send that throws, or a 408, 429 or 5xx, leaves the PUT's outcome unknown: the same readback resolves
-  it, and an absent blob gets another create-only PUT, three PUTs in all, then `unavailable`.
+- A Send that throws (a body past its deadline included), or a 408, 429 or 5xx, leaves the PUT's outcome
+  unknown: the same readback resolves it, and an absent blob gets another create-only PUT, three PUTs in
+  all, then `unavailable`.
 - Any other status refuses `http <status> <x-ms-error-code>`.
 Refusals throw `s8_evidence_refused: <rule>`.
 #>
@@ -41,6 +43,11 @@ $script:VLiteS8EvidenceVersion = '2023-11-03'
 $script:VLiteS8EvidenceResource = 'https://storage.azure.com/'
 # The largest object, and the largest response body the sender reads.
 $script:VLiteS8EvidenceMaxBytes = 16MB
+# Coordinator ruling 5 (2026-12-04): the sender reads a response body within this deadline as well as the cap, through
+# the ARM transport's Read-VLiteS8BoundedBody. It is the sender's default timeout. The live request has its body
+# buffered within its timeout already (ResponseContentRead), so there the deadline is a second bound; a response
+# that stalls after its headers refuses `deadline`, an unknown outcome, as an unreadable body is.
+$script:VLiteS8EvidenceBodySeconds = 60
 # PUTs per publish, the first included, with a fixed backoff between them.
 $script:VLiteS8EvidenceAttempts = 3
 $script:VLiteS8EvidenceBackoffSeconds = 2
@@ -154,29 +161,20 @@ function ConvertFrom-VLiteS8EvidenceResponseHeaders($Response) {
     return $map
 }
 
-function Read-VLiteS8EvidenceResponseBody($Response, [long]$MaxBytes) {
-    # A hard byte cap: a declared length over it refuses before reading, and so does the first read past it.
+function Read-VLiteS8EvidenceResponseBody($Response, [long]$MaxBytes, [int]$DeadlineMilliseconds) {
+    # A hard byte cap and a deadline, through Read-VLiteS8BoundedBody (coordinator ruling 5): a declared length over
+    # the cap refuses before reading, and so does the first read past it; a body past its deadline refuses `deadline`,
+    # its response disposed; any other failure of the read refuses `receive`. No message from below is kept.
     if ($null -eq $Response.Content) { return ,([byte[]]::new(0)) }
     $declared = $Response.Content.Headers.ContentLength
-    if ($null -ne $declared -and $declared -gt $MaxBytes) { throw 's8_evidence_refused: response-size' }
-    $memory = [IO.MemoryStream]::new()
-    $stream = $null
-    try {
-        try { $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult() } catch { throw 's8_evidence_refused: receive' }
-        $buffer = [byte[]]::new(65536)
-        while ($true) {
-            $read = 0
-            try { $read = $stream.Read($buffer, 0, $buffer.Length) } catch { throw 's8_evidence_refused: receive' }
-            if ($read -le 0) { break }
-            if ($memory.Length + $read -gt $MaxBytes) { throw 's8_evidence_refused: response-size' }
-            $memory.Write($buffer, 0, $read)
-        }
-        if ($null -ne $declared -and $memory.Length -ne $declared) { throw 's8_evidence_refused: receive' }
-        return ,$memory.ToArray()
-    } finally {
-        if ($null -ne $stream) { $stream.Dispose() }
-        $memory.Dispose()
+    try { $bytes = Read-VLiteS8BoundedBody $Response $MaxBytes $DeadlineMilliseconds 's8_evidence_refused: response-size' }
+    catch {
+        if ($_.Exception.Message -ceq 's8_evidence_refused: response-size') { throw 's8_evidence_refused: response-size' }
+        if ($_.Exception.Message -ceq $script:VLiteS8BodyDeadlineError) { throw 's8_evidence_refused: deadline' }
+        throw 's8_evidence_refused: receive'
     }
+    if ($null -ne $declared -and $bytes.Length -ne $declared) { throw 's8_evidence_refused: receive' }
+    return ,$bytes
 }
 
 function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte[]]$Body, $Headers) {
@@ -228,7 +226,7 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
         } catch { $response = $null }
         # The exception is dropped, never wrapped: no message from below reaches the caller.
         if ($response -isnot [Net.Http.HttpResponseMessage]) { throw 's8_evidence_refused: send' }
-        $responseBody = Read-VLiteS8EvidenceResponseBody $response $State.MaxBytes
+        $responseBody = Read-VLiteS8EvidenceResponseBody $response $State.MaxBytes $State.BodyDeadline
         return @{ StatusCode = [int]$response.StatusCode; Headers = (ConvertFrom-VLiteS8EvidenceResponseHeaders $response); Body = $responseBody }
     } finally {
         if ($response -is [IDisposable]) { $response.Dispose() }
@@ -240,8 +238,10 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
 
 function New-VLiteS8EvidenceSender {
     # The live Send. TokenRunner (Azure CLI), Exchange (the HttpClient request) and Clock are the suites'
-    # seams; the defaults are the live ones. The token stays in this closure only.
-    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock)
+    # seams; the defaults are the live ones. The token stays in this closure only. BodyDeadlineMilliseconds bounds
+    # each response body's read (coordinator ruling 5); the suites shorten it.
+    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock,
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds)
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -252,7 +252,8 @@ function New-VLiteS8EvidenceSender {
     }
     if ($null -eq $Clock) { $Clock = { [DateTime]::UtcNow } }
     $state = @{ TokenArguments = (Get-VLiteS8EvidenceTokenArguments); TokenRunner = $TokenRunner; Exchange = $Exchange; Clock = $Clock
-        Timeout = $TimeoutSeconds; MaxBytes = $script:VLiteS8EvidenceMaxBytes; Version = $script:VLiteS8EvidenceVersion
+        Timeout = $TimeoutSeconds; MaxBytes = $script:VLiteS8EvidenceMaxBytes; BodyDeadline = $BodyDeadlineMilliseconds
+        Version = $script:VLiteS8EvidenceVersion
         MediaTypes = $script:VLiteS8EvidenceMediaTypes; Token = $null; TokenAt = [DateTime]::MinValue
         Invoke = ${function:Invoke-VLiteS8EvidenceSend} }
     return {
