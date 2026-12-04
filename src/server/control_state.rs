@@ -81,6 +81,10 @@ pub(super) struct Snapshot {
     /// consumer refuses a snapshot that carries it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     writer_profiles: Vec<ProfileMark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transfer_provenance: Vec<suffix::TransferHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    suffix_fences: Vec<suffix::RouteFence>,
 }
 
 /// DD-009 CR-S5-L5: one tenant's creation-time writer profile.
@@ -490,6 +494,8 @@ impl Snapshot {
             candidates: Vec::new(),
             route_epoch_floors: Vec::new(),
             writer_profiles: Vec::new(),
+            transfer_provenance: Vec::new(),
+            suffix_fences: Vec::new(),
         })
     }
 
@@ -530,6 +536,8 @@ impl Snapshot {
         next.candidates = self.candidates.clone();
         next.route_epoch_floors = self.route_epoch_floors.clone();
         next.writer_profiles = self.writer_profiles.clone();
+        next.transfer_provenance = self.transfer_provenance.clone();
+        next.suffix_fences = self.suffix_fences.clone();
         let imported_restrictions = next.credentials.clone();
         for migration in &self.migrations {
             if matches!(
@@ -798,6 +806,7 @@ impl Snapshot {
             || !snapshot.valid_candidates()
             || !snapshot.valid_route_epoch_floors()
             || !snapshot.valid_writer_profiles()
+            || !snapshot.valid_suffix_metadata()
         {
             return Err(Self::invalid());
         }
@@ -2133,6 +2142,8 @@ impl Objects {
             let mut next = change(&current)?;
             next.keep_route_epochs(&current)?;
             next.keep_writer_profiles(&current);
+            current.refuse_unfenced_route_change(&next)?;
+            self.link_transfer_provenance(&current, &mut next)?;
             let (next, bytes) = next.publish(generation, now)?;
             #[cfg(test)]
             prepared_for_test();
@@ -2630,6 +2641,8 @@ impl Feed {
 /// DD-009 E7 packet R: a transfer's no-reader route history.
 #[path = "control_state_suffix.rs"]
 mod suffix;
+
+pub(in crate::server) use suffix::ResourceOwner;
 
 #[cfg(test)]
 mod tests {
