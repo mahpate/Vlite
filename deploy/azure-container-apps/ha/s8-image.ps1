@@ -9,7 +9,7 @@ Phase 1 runs from its own external s8-image-inputs manifest, before the deployme
   pulls use each role's own AcrPull identity in phase 2);
 - it runs `az acr build` of the production Dockerfile target (api, default build arguments,
   linux/amd64) from a byte-exact worktree of candidateSha, and reads the digest back;
-- it writes the image receipt (vlite.s8-image-receipt/2). Phase 2 pins the digest and binds the
+- it writes the image receipt (vlite.s8-image-receipt/3). Phase 2 pins the digest and binds the
   phase-1 plan, registry markers and baseline by hash: it never takes its own baseline (the run
   ACR is tagged by then), it admits this one only by the receipt's hash.
 Every Azure-facing step goes through the injectable transport and runner, so the suites run it
@@ -18,7 +18,7 @@ it to exact-ID cleanup under the phase-1 plan, ledger and baseline.
 #>
 
 $script:VLiteS8ImageInputFields = @('schema', 'version', 'createdAt', 'runId', 'candidateSha', 'harnessSha', 'infrastructure')
-$script:VLiteS8ImageReceiptSchema = 'vlite.s8-image-receipt/2'
+$script:VLiteS8ImageReceiptSchema = 'vlite.s8-image-receipt/3'
 # The production build stage runs the full test suite by default (VLITE_IMAGE_TESTS=1).
 $script:VLiteS8ImageBuildTimeout = '14400'
 
@@ -93,6 +93,16 @@ function Get-VLiteS8ImageShowArguments($Plan) {
         '--subscription', $script:VLiteS8Subscription, '--output', 'json')
 }
 
+function Get-VLiteS8ImageHashArguments($Plan, [string]$Task) {
+    return @('acr', 'run', '--registry', $Plan.image.registryName, '--subscription', $script:VLiteS8Subscription,
+        '--platform', 'linux/amd64', '--timeout', '600', '--no-logs', '--output', 'json', '--file', $Task, '/dev/null')
+}
+
+function Get-VLiteS8ImageHashLogArguments($Plan, [string]$RunId) {
+    return @('acr', 'task', 'logs', '--registry', $Plan.image.registryName, '--run-id', $RunId,
+        '--subscription', $script:VLiteS8Subscription)
+}
+
 function ConvertFrom-VLiteS8AzOutput([string]$Text, [string]$Label) {
     try { $value = ConvertFrom-VLiteS8Json $Text } catch { throw "$Label returned no JSON object" }
     if ($value -isnot [Collections.IDictionary]) { throw "$Label returned no JSON object" }
@@ -134,7 +144,33 @@ function Invoke-VLiteS8ImageBuild {
             $images[0].tag -cne $Plan.image.tag -or $images[0].digest -cne $shown.digest) {
             throw 'the build run did not push exactly the shown image; the run refuses'
         }
-        $result = [ordered]@{ buildRunId = $run.runId; digest = $shown.digest; builtAt = [DateTimeOffset]::UtcNow.ToString('o') }
+        $builtAt = [DateTimeOffset]::UtcNow.ToString('o')
+        $taskPath = Join-Path $buildDir 'binary-hash.yaml'
+        $task = Get-VLiteS8BinaryHashTask -Registry $Plan.image.registryName -Repository $Plan.image.repository -Digest $shown.digest
+        Write-VLiteS8NewFile $taskPath ([Text.UTF8Encoding]::new($false).GetBytes($task))
+        $hashRun = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageHashArguments $Plan $taskPath) `
+            $Repository @() 'az acr run') 'az acr run'
+        if ($hashRun.runId -isnot [string] -or $hashRun.runId -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or
+            [string]::Equals($hashRun.runId, $run.runId, [StringComparison]::Ordinal)) {
+            throw 'binary hash run ID malformed or equals buildRunId'
+        }
+        # BuildStep trims stdout; retain the raw log so a whitespace-prefixed marker still refuses.
+        $captured = @{}
+        $logRunner = {
+            param($File, $Arguments, $WorkingDirectory, $Unset)
+            $output = & $Runner $File $Arguments $WorkingDirectory $Unset
+            $captured.log = $output.Stdout
+            return $output
+        }.GetNewClosure()
+        $null = Invoke-VLiteS8BuildStep $logRunner 'az' (Get-VLiteS8ImageHashLogArguments $Plan $hashRun.runId) `
+            $Repository @() 'az acr task logs'
+        $log = [string]$captured.log
+        if (-not [string]::Equals($hashRun.status, 'Succeeded', [StringComparison]::Ordinal)) {
+            throw 's8_capacity_refused: binary hash run status'
+        }
+        $binaryHash = Read-VLiteS8BinaryHash -Status $hashRun.status -Log $log
+        $result = [ordered]@{ buildRunId = $run.runId; digest = $shown.digest; builtAt = $builtAt
+            binary_sha256 = $binaryHash; binary_run_id = $hashRun.runId }
     } catch {
         $refusal = $_.Exception.Message
         throw
@@ -149,12 +185,34 @@ function Invoke-VLiteS8ImageBuild {
 }
 
 function New-VLiteS8ImageReceipt($Plan, $Intent, $Build, [string]$BaselineSha256) {
-    return [ordered]@{ schema = $script:VLiteS8ImageReceiptSchema; runId = $Plan.runId; candidateSha = $Plan.image.candidateSha
+    $receipt = [ordered]@{ schema = $script:VLiteS8ImageReceiptSchema; runId = $Plan.runId; candidateSha = $Plan.image.candidateSha
         registryId = $Plan.image.registryId; loginServer = $Plan.image.loginServer; repository = $Plan.image.repository
         tag = $Plan.image.tag; digest = $Build.digest; platform = $Plan.image.platform; dockerfile = $Plan.image.dockerfile
         target = $Plan.image.target; buildArgs = @(); buildRunId = $Build.buildRunId; builtAt = $Build.builtAt
         phase1PlanSha256 = $Plan.planSha256; registryOperationId = $Intent.operationId
-        registryBodySha256 = $Intent.desiredBodySha256; registryTags = $Intent.tagsExpected; baselineSha256 = $BaselineSha256 }
+        registryBodySha256 = $Intent.desiredBodySha256; registryTags = $Intent.tagsExpected; baselineSha256 = $BaselineSha256
+        binary_sha256 = $Build.binary_sha256; binary_run_id = $Build.binary_run_id }
+    Assert-VLiteS8ImageReceiptProfile $receipt
+    return $receipt
+}
+
+function Assert-VLiteS8ImageReceiptProfile($Value) {
+    if ($Value -is [string]) {
+        if ($Value.Length -gt 4096 -or $Value -cmatch '[^\x20-\x7e]') { throw 'image receipt outside restricted profile' }
+    } elseif ($Value -is [Collections.IDictionary]) {
+        foreach ($key in $Value.Keys) {
+            if ($key -isnot [string]) { throw 'image receipt outside restricted profile' }
+            Assert-VLiteS8ImageReceiptProfile $key
+            Assert-VLiteS8ImageReceiptProfile $Value[$key]
+        }
+    } elseif ($Value -is [array]) {
+        foreach ($item in $Value) { Assert-VLiteS8ImageReceiptProfile $item }
+    } else { throw 'image receipt outside restricted profile' }
+}
+
+function ConvertTo-VLiteS8ImageReceiptBytes($Receipt) {
+    Assert-VLiteS8ImageReceiptProfile $Receipt
+    return ,([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $Receipt)))
 }
 
 function Invoke-VLiteS8ImagePhase {
@@ -178,7 +236,7 @@ function Invoke-VLiteS8ImagePhase {
     $intent = Invoke-VLiteS8Create $plan $ledger $plan.resources[0] $Transport (New-VLiteS8LedgerWriter $outputs.ledger)
     $build = Invoke-VLiteS8ImageBuild $plan $Repository $BuildRoot $Runner $Remove
     $receipt = New-VLiteS8ImageReceipt $plan $intent $build $baselineSha256
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $receipt) + "`n")
+    $bytes = ConvertTo-VLiteS8ImageReceiptBytes $receipt
     Write-VLiteS8NewFile $outputs['image receipt'] $bytes
     return @{ plan = $plan; ledger = $ledger; baselineSha256 = $baselineSha256; receipt = $receipt
         receiptSha256 = (Get-VLiteS8Sha256 $bytes)

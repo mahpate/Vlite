@@ -1,3 +1,4 @@
+param([switch]$W7Only, [switch]$W7Mutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
@@ -17,6 +18,142 @@ function Refuses([scriptblock]$Action, [string]$Pattern) {
     Assert ($message -match $Pattern) "Expected $Pattern, got '$message'"
 }
 function Copy-Doc($Value) { ConvertFrom-VLiteS8Json ($Value | ConvertTo-Json -Depth 50) }
+$goldenBytes = [IO.File]::ReadAllBytes((Join-Path $script:VLiteS8Repo 'pool-briefs\w7-receipt-v3-golden.json'))
+$golden = ConvertFrom-VLiteS8Json ([Text.Encoding]::ASCII.GetString($goldenBytes))
+$goldenPlan = @{ runId = $golden.runId; planSha256 = $golden.phase1PlanSha256; image = $golden }
+$goldenIntent = @{ operationId = $golden.registryOperationId; desiredBodySha256 = $golden.registryBodySha256; tagsExpected = $golden.registryTags }
+$goldenReceipt = New-VLiteS8ImageReceipt $goldenPlan $goldenIntent $golden $golden.baselineSha256
+Assert ([string]::Equals((ConvertTo-VLiteS8Canonical $goldenReceipt), [Text.Encoding]::ASCII.GetString($goldenBytes), [StringComparison]::Ordinal)) 'W7 golden receipt differs from the 21-field v3 vector'
+Assert ($goldenBytes.Length -eq 1183 -and [string]::Equals((Get-VLiteS8Sha256 $goldenBytes), 'c334a61f7621d7fc5adfe685a678628de291f48ee89a1f15258762a26e1c050e', [StringComparison]::Ordinal)) 'W7 golden bytes/hash differ'
+Assert ([string]::Equals([Convert]::ToBase64String((ConvertTo-VLiteS8ImageReceiptBytes $goldenReceipt)), [Convert]::ToBase64String($goldenBytes), [StringComparison]::Ordinal)) 'W7 writer bytes differ from golden'
+foreach ($bad in @([char]0xfeff, [char]0x200b, [char]0x1f, [char]0x7f, ('x' * 4097), $true, 1, $null)) {
+    $build = Copy-Doc $golden
+    $build.builtAt = $bad
+    Refuses { New-VLiteS8ImageReceipt $goldenPlan $goldenIntent $build $golden.baselineSha256 } 'restricted profile'
+}
+$badKey = Copy-Doc $golden
+$badKey.registryTags[('x' + [char]0xfeff)] = 'value'
+Refuses { ConvertTo-VLiteS8ImageReceiptBytes $badKey } 'restricted profile'
+function Test-W7ReceiptBehaviour {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($root)
+    try {
+        $plan = Copy-Doc $goldenPlan
+        $plan.phase = 'image'; $plan.resources = @(); $plan.grants = @(); $plan.imports = @{}
+        $plan.image.registryName = 'vhas8' + $golden.runId + 'acr'
+        $inputs = @{ runId = $golden.runId; candidateSha = $golden.candidateSha
+            image = @{ reference = "$($golden.loginServer)/$($golden.repository)@$($golden.digest)" } }
+        Test-VLiteS8ImageReceipt $golden $inputs
+        $bad = Copy-Doc $golden; $bad.binary_run_id = $bad.buildRunId
+        Refuses { Test-VLiteS8ImageReceipt $bad $inputs } 'binary_run_id'
+        foreach ($text in @(([Text.Encoding]::ASCII.GetString($goldenBytes) + "`n"), ([string][char]0xfeff + [Text.Encoding]::ASCII.GetString($goldenBytes)))) {
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
+            [IO.File]::WriteAllBytes((Join-Path $root 'receipt.json'), $bytes)
+            Refuses { Read-VLiteS8RecordJson $root @{ path = 'receipt.json'; sha256 = (Get-VLiteS8Sha256 $bytes) } 'image.receipt' } 'canonical|valid JSON'
+        }
+        $script:W7Status = 'Succeeded'
+        $script:W7Log = 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256
+        $runner = {
+            param($File, $Arguments, $WorkingDirectory, $Unset)
+            $line = "$File $($Arguments -join ' ')"
+            $output = ''
+            if ($line -clike 'git -C * worktree add *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]) }
+            elseif ($line -clike 'git -C * rev-parse HEAD') { $output = $golden.candidateSha }
+            elseif ($line -clike 'git -C * worktree remove *') { [IO.Directory]::Delete($Arguments[-1], $true) }
+            elseif ($line -clike 'git -C * status *' -or $line -clike 'git -C * worktree prune') { }
+            elseif ($line -clike 'az acr build *') {
+                $output = ConvertTo-Json -Depth 5 @{ runId = 'cb1'; status = 'Succeeded'; outputImages = @(@{
+                    registry = $golden.loginServer; repository = $golden.repository; tag = $golden.tag; digest = $golden.digest }) }
+            } elseif ($line -clike 'az acr repository show *') { $output = ConvertTo-Json @{ digest = $golden.digest } }
+            elseif ($line -clike 'az acr run *') {
+                $taskPath = Get-VLiteS8ArgumentValue $Arguments '--file'
+                Assert ([string]::Equals([IO.File]::ReadAllText($taskPath), (Get-VLiteS8BinaryHashTask $plan.image.registryName $golden.repository $golden.digest), [StringComparison]::Ordinal)) 'W7 task must hash the DIGEST'
+                $output = ConvertTo-Json @{ runId = 'cb2'; status = $script:W7Status }
+            } elseif ($line -clike 'az acr task logs *') { $output = $script:W7Log }
+            else { throw "unexpected W7 command $line" }
+            return @{ ExitCode = 0; Stdout = $output; Stderr = '' }
+        }
+        $build = Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner
+        Assert ([string]::Equals($build.binary_sha256, $golden.binary_sha256, [StringComparison]::Ordinal)) 'W7 build lost binary hash'
+        $script:W7Status = 'Failed'
+        Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash run status'
+        $script:W7Status = 'Succeeded' + [char]0xfeff
+        Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash run status'
+        $script:W7Status = 'Succeeded'
+        foreach ($log in @((' ' + 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256), ('VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256 + ' '))) {
+            $script:W7Log = $log
+            Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash marker'
+        }
+        foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
+            $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' (@($verb) + @('--registry', $plan.image.registryName, '--subscription', $script:VLiteS8Subscription)) 'binary-hash'
+            Assert-VLiteS8CommandScope $plan @($command)
+            $plan.phase = 'run'
+            Refuses { Assert-VLiteS8CommandScope $plan @($command) } 'runs az beyond'
+            $plan.phase = 'image'
+        }
+    } finally { [IO.Directory]::Delete($root, $true) }
+}
+Test-W7ReceiptBehaviour
+if ($W7Only) { Write-Output "qualify-disposable-writer W7: $script:Checks checks passed"; return }
+if ($W7Mutants) {
+    $changes = @(
+        @('M01', 's8-image.ps1', "ImageReceiptSchema = 'vlite.s8-image-receipt/3'", "ImageReceiptSchema = 'vlite.s8-image-receipt/2'"),
+        @('M02', 's8-image.ps1', 'binary_sha256 = $Build.binary_sha256;', "binary_sha256 = ('00' * 32);"),
+        @('M03', 's8-image.ps1', '.GetBytes((ConvertTo-VLiteS8Canonical $Receipt)))', '.GetBytes((ConvertTo-VLiteS8Canonical $Receipt) + "`n"))'),
+        @('M04', 's8-image.ps1', "if (`$Value.Length -gt 4096 -or `$Value -cmatch '[^\x20-\x7e]')", 'if ($false)'),
+        @('M05', 'qualify-disposable-writer.ps1', 'if (-not [string]::Equals($text, $canonical, [StringComparison]::Ordinal))', 'if ($false)'),
+        @('M06', 'qualify-disposable-writer.ps1', '[string]::Equals($Receipt.binary_run_id, $Receipt.buildRunId, [StringComparison]::Ordinal)', '$false'),
+        @('M07', 's8-image.ps1', '-Digest $shown.digest', '-Digest $Plan.image.tag'),
+        @('M08', 's8-plan-commands.ps1', "`$hash = [string]::Equals(`$Plan.phase, 'image', [StringComparison]::Ordinal)", '$hash = $true'),
+        @('M09', 's8-image.ps1', 'Read-VLiteS8BinaryHash -Status $hashRun.status -Log $log', "Read-VLiteS8BinaryHash -Status 'Succeeded' -Log `$log"),
+        @('M10', 's8-image.ps1', '$captured.log = $output.Stdout', '$captured.log = $output.Stdout.Trim()')
+    )
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-mutants-' + [guid]::NewGuid().ToString('N'))
+    try {
+        & git clone --quiet --local --no-hardlinks $script:VLiteS8Repo $root
+        if ($LASTEXITCODE -ne 0) { throw 'W7 scratch clone failed' }
+        $ha = Join-Path $root 'deploy\azure-container-apps\ha'
+        Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $ha -Force
+        $shell = (Get-Process -Id $PID).Path
+        foreach ($change in ((,@('M00', 's8-image.ps1', '', '')) + $changes)) {
+            $path = Join-Path $ha $change[1]
+            $source = [IO.File]::ReadAllText($path)
+            try {
+                if ([string]::Equals($change[0], 'M00', [StringComparison]::Ordinal)) { $mutated = $source + "`n# W7 comment-only control.`n" }
+                else {
+                    if ([regex]::Matches($source, [regex]::Escape($change[2])).Count -ne 1) { throw "W7 mutant $($change[0]) target is not unique" }
+                    $mutated = $source.Replace($change[2], $change[3])
+                    if ([string]::Equals($change[0], 'M09', [StringComparison]::Ordinal)) {
+                        $mutated = $mutated.Replace("if (-not [string]::Equals(`$hashRun.status, 'Succeeded', [StringComparison]::Ordinal))", 'if ($false)')
+                    }
+                }
+                [IO.File]::WriteAllText($path, $mutated, [Text.UTF8Encoding]::new($false))
+                $process = [Diagnostics.Process]::new()
+                $process.StartInfo.FileName = $shell
+                $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $ha 'qualify-disposable-writer.test.ps1') + '" -W7Only'
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardOutput = $true
+                $process.StartInfo.RedirectStandardError = $true
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $output = $stdout.Result + $stderr.Result
+                $code = $process.ExitCode
+                $process.Dispose()
+                if ([string]::Equals($change[0], 'M00', [StringComparison]::Ordinal)) {
+                    Assert ($code -eq 0) "M00 control failed: $output"
+                    Write-Output 'M00 SURVIVED'
+                } else {
+                    Assert ($code -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) not behaviourally killed: $output"
+                    Write-Output "$($change[0]) KILLED: $($output.Trim())"
+                }
+            } finally { [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false)) }
+        }
+    } finally { if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) } }
+    Write-Output "qualify-disposable-writer W7 mutants: $script:Checks checks passed"
+    return
+}
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory $scratch
 try {
@@ -155,19 +292,19 @@ try {
         infrastructure = @{ subscriptionId = $subscription; resourceGroup = 'vlite-ha-test-20261126'; originals = $originals
             managedGroupId = $managed; environmentId = $environmentId } }
     $phase1Plan = New-VLiteS8ImagePlan $imageInputs
-    $receipt = @{ schema = 'vlite.s8-image-receipt/2'; runId = $runId; candidateSha = $sha; registryId = $registryId
+    $receipt = @{ schema = 'vlite.s8-image-receipt/3'; runId = $runId; candidateSha = $sha; registryId = $registryId
         loginServer = $login; repository = 'vlite-s8'; tag = $sha; digest = $digest; platform = 'linux/amd64'
         dockerfile = 'Dockerfile'; target = 'api'; buildArgs = @(); buildRunId = 'ca1'
         builtAt = [DateTimeOffset]::UtcNow.AddMinutes(-30).ToString('o'); phase1PlanSha256 = $phase1Plan.planSha256
         registryOperationId = 'create-registry'
         registryBodySha256 = (Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null))
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
-        baselineSha256 = ('d' * 64) }
+        baselineSha256 = ('d' * 64); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     $manifest = @{
         schema = 's8-inputs'; version = 6; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
-        image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-JsonRecord 'receipt.json' $receipt) }
+        image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-Record 'receipt.json' (ConvertTo-VLiteS8Canonical $receipt)) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
         protocolVersion = 'p/1'
         flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file',
@@ -254,7 +391,7 @@ try {
     function Set-Receipt($Manifest, [scriptblock]$Change) {
         $copy = Copy-Doc $receipt
         & $Change $copy | Out-Null
-        $Manifest.image.receipt = Write-JsonRecord (New-Name 'receipt') $copy
+        $Manifest.image.receipt = Write-Record (New-Name 'receipt') (ConvertTo-VLiteS8Canonical $copy)
     }
     function Set-Policy($Manifest, [scriptblock]$Change) {
         $copy = Copy-Doc $policy
@@ -271,6 +408,16 @@ try {
     Assert $valid.Valid ($valid.Reasons -join '; ')
     $roundTrip = Test-VLiteS8Inputs (Copy-Doc $manifest) $scratch $local
     Assert $roundTrip.Valid ("JSON round trip invalid: " + ($roundTrip.Reasons -join '; '))
+    $receiptText = ConvertTo-VLiteS8Canonical $receipt
+    foreach ($text in @(($receiptText + "`n"), ([string][char]0xfeff + $receiptText), (' ' + $receiptText),
+        ('{"schema":"' + $receipt.schema + '",' + $receiptText.Substring(1).Replace(',"schema":"' + $receipt.schema + '"', '')))) {
+        $copy = Copy-Doc $manifest
+        $copy.image.receipt = Write-Record (New-Name 'noncanonical-receipt') $text
+        Refuses { Read-VLiteS8RecordJson $scratch $copy.image.receipt 'image.receipt' } 'canonical|valid JSON'
+        Refuses { New-VLiteS8Plan $copy $scratch } 'canonical|valid JSON'
+        $invalid = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $invalid.Valid) 'Inputs admitted a noncanonical receipt'
+    }
     foreach ($variant in @(
         @('zero unarchived budgets (decision 20g)', {
             param($m)
@@ -429,6 +576,13 @@ try {
         @('receipt for another owner', { param($m) Set-Receipt $m { param($r) $r.registryTags.vliteMeasurementOwner = 'someone' } }, 'measurement tags'),
         @('receipt with an unknown field', { param($m) Set-Receipt $m { param($r) $r.features = 'ha-fault-barriers' } }, 'unknown image receipt field'),
         @('receipt schema 1', { param($m) Set-Receipt $m { param($r) $r.schema = 'vlite.s8-image-receipt/1' } }, 'image receipt schema'),
+        @('receipt schema 2', { param($m) Set-Receipt $m { param($r) $r.schema = 'vlite.s8-image-receipt/2' } }, 'image receipt schema'),
+        @('missing binary hash', { param($m) Set-Receipt $m { param($r) $r.Remove('binary_sha256') } }, 'image receipt missing binary_sha256'),
+        @('missing binary run', { param($m) Set-Receipt $m { param($r) $r.Remove('binary_run_id') } }, 'image receipt missing binary_run_id'),
+        @('uppercase binary hash', { param($m) Set-Receipt $m { param($r) $r.binary_sha256 = 'B7' * 32 } }, 'binary_sha256'),
+        @('bad binary run', { param($m) Set-Receipt $m { param($r) $r.binary_run_id = 'cb-2' } }, 'binary_run_id'),
+        @('same binary run', { param($m) Set-Receipt $m { param($r) $r.binary_run_id = $r.buildRunId } }, 'binary_run_id'),
+        @('BOM in schema', { param($m) Set-Receipt $m { param($r) $r.schema += [char]0xfeff } }, 'restricted profile'),
         @('receipt without a plan binding', { param($m) Set-Receipt $m { param($r) $r.phase1PlanSha256 = 'x' } }, 'phase1PlanSha256'),
         # Slice E: phase 2 admits only the baseline phase 1 captured, by the receipt's hash.
         @('receipt without a baseline', { param($m) Set-Receipt $m { param($r) $r.Remove('baselineSha256') } }, 'image receipt missing baselineSha256'),
@@ -2565,6 +2719,14 @@ try {
         if ($line -clike 'git -C * worktree prune') { return $ok }
         if ($line -clike 'az acr build *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject (& $script:E2Run) -Depth 5); Stderr = 'WARNING: Queued a build with ID: ca7' } }
         if ($line -clike 'az acr repository show *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject @{ name = $sha; digest = $script:E2Digest }); Stderr = '' } }
+        if ($line -clike 'az acr run *') {
+            $taskPath = Get-VLiteS8ArgumentValue $Arguments '--file'
+            $taskBytes = [IO.File]::ReadAllBytes($taskPath)
+            Assert ([string]::Equals($utf8.GetString($taskBytes), (Get-VLiteS8BinaryHashTask -Registry "vhas8${runId}acr" -Repository 'vlite-s8' -Digest $script:E2Digest), [StringComparison]::Ordinal)) 'Hash task is not pinned to the readback DIGEST, UTF-8 without BOM'
+            Assert ([string]::Equals([IO.Path]::GetDirectoryName($taskPath), [IO.Path]::GetDirectoryName($script:E2Calls[0].arguments[-2]), [StringComparison]::Ordinal)) 'Hash task is outside the private build directory'
+            return @{ ExitCode = 0; Stdout = '{"runId":"cb2","status":"Succeeded"}'; Stderr = '' }
+        }
+        if ($line -clike 'az acr task logs *') { return @{ ExitCode = 0; Stdout = ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32)); Stderr = '' } }
         throw "unexpected command: $line"
     }
     function Invoke-E2Build([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
@@ -2581,12 +2743,15 @@ try {
         "git -C $e2Worktree rev-parse HEAD", "git -C $e2Worktree status --porcelain --untracked-files=all",
         "az acr build --registry $e2Acr --resource-group vlite-ha-test-20261126 --subscription $subscription --image vlite-s8:$sha --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json $e2Worktree",
         "az acr repository show --name $e2Acr --image vlite-s8:$sha --subscription $subscription --output json",
+        "az acr run --registry $e2Acr --subscription $subscription --platform linux/amd64 --timeout 600 --no-logs --output json --file $(Join-Path ([IO.Path]::GetDirectoryName($e2Worktree)) 'binary-hash.yaml') /dev/null",
+        "az acr task logs --registry $e2Acr --run-id cb2 --subscription $subscription",
         "git -C $repoRoot worktree remove --force $e2Worktree", "git -C $repoRoot worktree prune")
     Assert ((@($script:E2Calls | ForEach-Object { $_.line }) -join "`n") -ceq ($e2Expected -join "`n")) "Image build commands differ:`n$(@($script:E2Calls | ForEach-Object { $_.line }) -join "`n")"
     Assert ($script:E2Calls[3].directory -ceq $e2Worktree -and @($script:E2Calls | Where-Object { @($_.unset).Count }).Count -eq 0) 'The image build ran outside its worktree or cleared variables'
     Assert ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($e2Worktree)) -ceq $toolBuildRoot -and
         (Split-Path -Leaf ([IO.Path]::GetDirectoryName($e2Worktree))) -cmatch "\Avlite-s8-build-$runId-[0-9a-f]{32}\z") 'The image build did not use a fresh run-owned directory'
-    Assert ((@($e2Build.Keys) -join ',') -ceq 'buildRunId,digest,builtAt' -and $e2Build.buildRunId -ceq 'ca7' -and $e2Build.digest -ceq $script:E2Digest -and
+    Assert ([string]::Equals((@($e2Build.Keys) -join ','), 'buildRunId,digest,builtAt,binary_sha256,binary_run_id', [StringComparison]::Ordinal) -and
+        [string]::Equals($e2Build.binary_sha256, ('b7' * 32), [StringComparison]::Ordinal) -and [string]::Equals($e2Build.binary_run_id, 'cb2', [StringComparison]::Ordinal) -and $e2Build.buildRunId -ceq 'ca7' -and $e2Build.digest -ceq $script:E2Digest -and
         $null -ne (ConvertTo-VLiteS8InputTime $e2Build.builtAt)) "The build facts differ: $(ConvertTo-VLiteS8Canonical $e2Build)"
     Assert (@(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'The image build left its build directory'
     $e2Images = { param($Images) $run = & $script:E2Run; $run.outputImages = $Images; ConvertTo-Json -InputObject $run -Depth 5 }
@@ -2648,14 +2813,14 @@ try {
     $e2 = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2Transport @e2Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
     $e2ReceiptBytes = [IO.File]::ReadAllBytes($e2Paths.ReceiptPath)
     $e2BodySha = Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null)
-    Assert ($utf8.GetString($e2ReceiptBytes) -ceq ((ConvertTo-VLiteS8Canonical $e2.receipt) + "`n") -and $e2.receiptSha256 -ceq (Get-VLiteS8Sha256 $e2ReceiptBytes)) 'The receipt file is not the canonical receipt'
+    Assert ([string]::Equals($utf8.GetString($e2ReceiptBytes), (ConvertTo-VLiteS8Canonical $e2.receipt), [StringComparison]::Ordinal) -and $e2ReceiptBytes[-1] -eq 125 -and $e2ReceiptBytes[0] -eq 123 -and $e2.receiptSha256 -ceq (Get-VLiteS8Sha256 $e2ReceiptBytes)) 'The receipt file is not canonical v3 without BOM or trailing LF'
     $e2Receipt = ConvertFrom-VLiteS8Json ($utf8.GetString($e2ReceiptBytes))
-    $e2Expect = [ordered]@{ schema = 'vlite.s8-image-receipt/2'; runId = $runId; candidateSha = $sha; registryId = $registryId; loginServer = $login
+    $e2Expect = [ordered]@{ schema = 'vlite.s8-image-receipt/3'; runId = $runId; candidateSha = $sha; registryId = $registryId; loginServer = $login
         repository = 'vlite-s8'; tag = $sha; digest = $script:E2Digest; platform = 'linux/amd64'; dockerfile = 'Dockerfile'; target = 'api'
         buildArgs = @(); buildRunId = 'ca7'; builtAt = $e2Receipt.builtAt; phase1PlanSha256 = $phase1Plan.planSha256
         registryOperationId = 'create-registry'; registryBodySha256 = $e2BodySha
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
-        baselineSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2Paths.BaselinePath))) }
+        baselineSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2Paths.BaselinePath))); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     Assert ((ConvertTo-VLiteS8Canonical $e2Receipt) -ceq (ConvertTo-VLiteS8Canonical $e2Expect)) "The receipt differs: $($utf8.GetString($e2ReceiptBytes))"
     Assert ($e2.baselineSha256 -ceq $e2Expect.baselineSha256 -and $e2.reference -ceq "$login/vlite-s8@$($script:E2Digest)") 'Phase 1 returned another baseline hash or image reference'
     Assert ((ConvertTo-VLiteS8Canonical (Read-VLiteS8BaselineFile $e2Paths.BaselinePath $phase1Plan)) -ceq
@@ -2669,7 +2834,7 @@ try {
         $e2Put.tags.vliteMeasurementPlan -ceq $phase1Plan.planSha256 -and $e2Put.tags.vliteMeasurementBody -ceq $e2BodySha) 'The registry PUT is not the marked phase-1 body'
     $e2FirstWrite = [array]::IndexOf(@($e2Arm.Requests), $e2Writes[0])
     Assert (@($e2Arm.Requests | Select-Object -First $e2FirstWrite | Where-Object { $_.path -clike '*/resources?*' }).Count -ge 1) 'The baseline was not read before the registry create'
-    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 2) 'Phase 1 ran another az command'
+    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 4) 'Phase 1 ran another az command'
     $e2Manifest = Copy-Doc $manifest
     $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
     $e2Manifest.image.reference = $e2.reference
@@ -2743,6 +2908,30 @@ try {
     Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $phase1Plan $e2FailBaseline $e2FailLedger $e2FailTransport)) -ceq
         '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}' -and -not $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not clean up to 7/0/1/0'
     Assert ((@($e2FailArm.Requests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) }) -join ',') -ceq $registryId) 'Phase-1 cleanup deleted anything but its ACR by exact ID'
+    foreach ($case in @(
+        @('failed hash status', 'az acr run *', '{"runId":"cb2","status":"Failed"}', 0, 'binary hash run status'),
+        @('no marker', 'az acr task logs *', 'no hash', 0, 'binary hash marker'),
+        @('two markers', 'az acr task logs *', (('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + "`n") * 2), 0, 'binary hash marker'),
+        @('prefixed marker', 'az acr task logs *', ('prefix VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
+        @('space-prefixed marker', 'az acr task logs *', (' VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
+        @('space-suffixed marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + ' '), 0, 'binary hash marker'),
+        @('uppercase marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('B7' * 32)), 0, 'binary hash marker'),
+        @('bad run ID', 'az acr run *', '{"runId":"cb-2","status":"Succeeded"}', 0, 'binary hash run ID'),
+        @('same run ID', 'az acr run *', '{"runId":"ca7","status":"Succeeded"}', 0, 'binary hash run ID'),
+        @('hash command failure', 'az acr run *', '', 3, 'az acr run failed'),
+        @('logs command failure', 'az acr task logs *', '', 3, 'az acr task logs failed')
+    )) {
+        $arm = New-VLiteS8FakeArm
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) }
+        $paths = @{ LedgerPath = (Join-Path $scratch (New-Name 'hash-ledger')); BaselinePath = (Join-Path $scratch (New-Name 'hash-baseline'))
+            ReceiptPath = (Join-Path $scratch (New-Name 'hash-receipt')) }
+        $script:E2Change = @{ $case[1] = @{ ExitCode = $case[3]; Stdout = $case[2]; Stderr = 'fixture failure' } }
+        $script:E2Calls.Clear()
+        Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $transport @paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } $case[4]
+        Assert (-not [IO.File]::Exists($paths.ReceiptPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) "Hash refusal ($($case[0])) left a receipt or build directory"
+        Assert ($script:E2Calls[-2].line -clike 'git -C * worktree remove --force *' -and $script:E2Calls[-1].line -clike 'git -C * worktree prune') "Hash refusal ($($case[0])) skipped worktree cleanup"
+    }
+    $script:E2Change = @{}
     # Phase 1 refuses before any Azure call: an existing output, an output in the checkout, bad inputs.
     # No case inherits the failed build above, so each refuses for its own reason.
     Assert ($script:E2Change.Count -eq 0) 'A phase-1 refusal case would inherit a forced runner result'
@@ -2807,7 +2996,7 @@ try {
     Assert (((ConvertTo-E3Lines $e3OneRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3ImageCommands) -join "`n")) "Phase 1's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3OneRequests) -join "`n")"
     $e3Worktree = $e3OneCalls[0].arguments[-2]
     $e3Local = @(foreach ($command in @($e3ImageCommands | Where-Object { $_.method -ceq 'RUN' -and $_.purpose -cne 'arm-token' })) {
-        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree) }) -join ' ')
+        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree).Replace('<binary-hash-task>', (Join-Path ([IO.Path]::GetDirectoryName($e3Worktree)) 'binary-hash.yaml')).Replace('<binary-run-id>', 'cb2') }) -join ' ')
     })
     Assert ((@($e3OneCalls | ForEach-Object { $_.line }) -join "`n") -ceq ($e3Local -join "`n")) "Phase 1's local commands differ from its command list:`n$($e3Local -join "`n")"
     $e3ImagePut = @($e3ImageCommands | Where-Object { $_.method -ceq 'PUT' })
@@ -2918,6 +3107,21 @@ try {
     # only on the S8 subscription and run ACR, the pinned tool only for keygen.
     Assert-VLiteS8CommandScope $e3Two.plan $e3TwoCommands
     Assert-VLiteS8CommandScope $phase1Plan $e3ImageCommands
+    foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
+        $argsForHash = @($verb) + @('--registry', $e2Acr, '--subscription', $subscription)
+        $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' $argsForHash 'binary-hash'
+        Assert-VLiteS8CommandScope $phase1Plan @($command)
+        Refuses { Assert-VLiteS8CommandScope $e3Two.plan @($command) } 'runs az beyond'
+        foreach ($badArgs in @(
+            (@($verb) + @('--registry', 'foreignacr', '--subscription', $subscription)),
+            (@($verb) + @('--registry', $e2Acr)),
+            (@($verb) + @('--registry', $e2Acr, '--subscription', '00000000-0000-0000-0000-000000000000')),
+            (@($verb) + @('--registry', ($e2Acr + [char]0xfeff), '--subscription', $subscription)),
+            (@($verb) + @('--registry', $e2Acr, '--subscription', ($subscription + [char]0xfeff)))
+        )) {
+            Refuses { Assert-VLiteS8CommandScope $phase1Plan @((New-VLiteS8LocalCommand 'image' 'image-build' 'az' $badArgs 'binary-hash')) } 'runs az beyond'
+        }
+    }
     $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }
     foreach ($case in @(
         @($e3Two.plan, 'a PUT to the original app', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' "$($originals[0].id)?api-version=2024-03-01" 'create' $e3Body), 'writes beyond'),
