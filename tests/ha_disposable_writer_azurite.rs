@@ -55,6 +55,7 @@ use ha_disposable_writer::process::{
 use ha_disposable_writer::refusals::{
     self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_IMAGE_BASE_MISSING,
 };
+use ha_disposable_writer::successor::{self, SuccessorProbes};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
@@ -74,7 +75,8 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 74] = [
+const EXPECTED_TESTS: [&str; 77] = [
+    "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -144,6 +146,8 @@ const EXPECTED_TESTS: [&str; 74] = [
     "stdout_and_stderr_drain_on_separate_threads",
     "stdout_protocol_holds_for_each_childs_whole_stream",
     "success_removes_only_the_owned_tree",
+    "successor_oracles_are_exact",
+    "successor_starts_at_the_next_epoch_from_the_frozen_base",
     "terminate_and_kill_reap_and_record_the_exit_status",
     "uncertain_container_creates_are_retained_and_never_deleted",
     "unwatched_children_are_reaped_inline_within_a_bound",
@@ -4725,6 +4729,321 @@ s7_test! {
         });
     }
 }
+/// A synthetic data-port answer.
+fn synthetic_answer(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpObservation {
+    HttpObservation {
+        status,
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: body.to_vec(),
+        request_id: "7-1".into(),
+        counter: 1,
+    }
+}
+
+/// A synthetic attempt at `epoch`, restored from `base`, with `outcome`.
+fn synthetic_attempt(epoch: u64, base: &bootstrap::Head, outcome: AttemptOutcome) -> AttemptView {
+    AttemptView {
+        installation_id: "0123456789abcdef".into(),
+        scope_id: "s7-succ".into(),
+        lineage: "0123456789abcdef".into(),
+        epoch,
+        nonce: "n1".into(),
+        base_set_id: base.set_id.clone(),
+        base_epoch: base.epoch,
+        base_sequence: base.sequence,
+        outcome,
+    }
+}
+
+/// A synthetic claim at `epoch`.
+fn synthetic_claim(epoch: u64) -> AttemptClaim {
+    AttemptClaim {
+        claim_epoch: epoch,
+        claim_revision: "f".repeat(32),
+        writer_id_prefix: "0123456789ab".into(),
+        claimed_unix_ms: 1,
+    }
+}
+
+s7_test! {
+    /// Request 13's oracles, on synthetic answers, records, tags, attempts and records of the
+    /// authority: each passes exactly what rule 11 asks, and refuses every single deviation.
+    fn successor_oracles_are_exact() {
+        // Rule 2's answer: the status, the refusal's code or no error, and exactly one epoch.
+        let refusal = br#"{"error":{"code":"not_found","message":"m"}}"#;
+        assert_eq!(successor::check_answer("GET /ready", &synthetic_answer(200, &[("X-VLite-Epoch", "3")], b"{\"ready\":true}"), 200, None, 3), Ok(()));
+        assert_eq!(successor::check_answer("GET", &synthetic_answer(404, &[("x-vlite-epoch", "3")], refusal), 404, Some("not_found"), 3), Ok(()));
+        assert_eq!(successor::check_answer("PUT", &synthetic_answer(204, &[("x-vlite-epoch", "3")], b""), 204, None, 3), Ok(()));
+        let deviations: Vec<(&str, HttpObservation, u16, Option<&str>)> = vec![
+            ("another status", synthetic_answer(503, &[("x-vlite-epoch", "3")], b"{}"), 200, None),
+            ("a success with an error body", synthetic_answer(200, &[("x-vlite-epoch", "3")], refusal), 200, None),
+            ("another refusal code", synthetic_answer(404, &[("x-vlite-epoch", "3")], br#"{"error":{"code":"gone","message":"m"}}"#), 404, Some("not_found")),
+            ("a refusal without an error body", synthetic_answer(404, &[("x-vlite-epoch", "3")], b"{}"), 404, Some("not_found")),
+            ("no epoch", synthetic_answer(200, &[], b"{}"), 200, None),
+            ("two epochs", synthetic_answer(200, &[("x-vlite-epoch", "3"), ("X-VLite-Epoch", "3")], b"{}"), 200, None),
+            ("another epoch", synthetic_answer(200, &[("x-vlite-epoch", "2")], b"{}"), 200, None),
+        ];
+        for (why, answer, status, code) in deviations {
+            let refused = successor::check_answer(why, &answer, status, code, 3).expect_err(why);
+            assert!(refused.starts_with(why), "{refused}");
+        }
+        // A record read back: its ID, and its vector exactly, as f32 bits.
+        let record = |id: &str, vector: &str| {
+            synthetic_answer(200, &[], format!(r#"{{"id":"{id}","vector":{vector},"payload_base64":"","metadata":{{}}}}"#).as_bytes())
+        };
+        let vector = [0.1f32, -1.5, 3.0];
+        assert_eq!(successor::check_record("GET", &record("7", "[0.1,-1.5,3.0]"), 7, &vector), Ok(()));
+        let deviations = [
+            ("another ID", record("8", "[0.1,-1.5,3.0]")),
+            ("a numeric ID", synthetic_answer(200, &[], br#"{"id":7,"vector":[0.1,-1.5,3.0]}"#)),
+            ("a shorter vector", record("7", "[0.1,-1.5]")),
+            ("a longer vector", record("7", "[0.1,-1.5,3.0,0.0]")),
+            ("one f32 step off", record("7", "[0.100000009,-1.5,3.0]")),
+            ("a string element", record("7", r#"[0.1,"-1.5",3.0]"#)),
+            ("not JSON", synthetic_answer(200, &[], b"<html>")),
+        ];
+        for (why, answer) in deviations {
+            assert!(successor::check_record(why, &answer, 7, &vector).is_err(), "{why}");
+        }
+        // One strong ETag.
+        let tagged = |tags: &[&str]| synthetic_answer(204, &tags.iter().map(|tag| ("ETag", *tag)).collect::<Vec<_>>(), b"");
+        assert_eq!(successor::strong_etag("PUT", &tagged(&["\"r2-x\""])), Ok("\"r2-x\"".to_owned()));
+        for tags in [&[][..], &["\"a\"", "\"a\""][..], &["W/\"a\""][..], &["a"][..], &["\"\""][..]] {
+            assert!(successor::strong_etag("PUT", &tagged(tags)).is_err(), "{tags:?}");
+        }
+        // The designated record read back: its record, and the PUT's tag on the GET.
+        let read = |tag: &str| {
+            let mut answer = record("7", "[0.1,-1.5,3.0]");
+            answer.headers.push(("ETag".into(), tag.into()));
+            answer
+        };
+        assert_eq!(successor::check_read_back("GET", &tagged(&["\"t1\""]), &read("\"t1\""), 7, &vector), Ok(()));
+        assert!(successor::check_read_back("GET", &tagged(&["\"t1\""]), &read("\"t2\""), 7, &vector).is_err(), "another tag");
+        assert!(successor::check_read_back("GET", &tagged(&[]), &read("\"t1\""), 7, &vector).is_err(), "an untagged PUT");
+        assert!(successor::check_read_back("GET", &tagged(&["\"t1\""]), &record("7", "[0.1,-1.5,3.0]"), 7, &vector).is_err(), "an untagged GET");
+        assert!(successor::check_read_back("GET", &tagged(&["\"t1\""]), &read("\"t1\""), 8, &vector).is_err(), "another record");
+        // R_B and no Q_B: one attempt, claimed at E+1, restored from X.
+        let sha = |digit: char| digit.to_string().repeat(64);
+        let x_json = json!({"epoch": 2, "set_id": "20261203T000000Z-0123456789abcdef", "manifest_sha256": sha('a'), "index_sha256": null, "sequence": 9, "chain_sha256": sha('c')});
+        let x = bootstrap::Head::parse(&x_json).unwrap();
+        let claimed = synthetic_attempt(3, &x, AttemptOutcome::Claimed(synthetic_claim(3)));
+        assert_eq!(successor::check_attempt(std::slice::from_ref(&claimed), 3, &x), Ok(claimed.clone()));
+        let restored = |set: &str, epoch: u64, sequence: u64| AttemptView { base_set_id: set.into(), base_epoch: epoch, base_sequence: sequence, ..claimed.clone() };
+        let deviations: Vec<(&str, Vec<AttemptView>)> = vec![
+            ("no attempt", vec![]),
+            ("two attempts", vec![claimed.clone(), AttemptView { nonce: "n2".into(), ..claimed.clone() }]),
+            ("claimed at another epoch", vec![AttemptView { outcome: AttemptOutcome::Claimed(synthetic_claim(2)), ..claimed.clone() }]),
+            ("quarantined", vec![AttemptView { outcome: AttemptOutcome::Quarantined { reason: "r".into(), stage: "claimed".into(), claim: Some(synthetic_claim(3)), quarantined_unix_ms: 2 }, ..claimed.clone() }]),
+            ("unresolved", vec![AttemptView { outcome: AttemptOutcome::Unresolved { stage: None }, ..claimed.clone() }]),
+            ("another base set", vec![restored("20261203T000000Z-fedcba9876543210", 2, 9)]),
+            ("another base epoch", vec![restored(&x.set_id, 1, 9)]),
+            ("another base sequence", vec![restored(&x.set_id, 2, 8)]),
+        ];
+        for (why, attempts) in deviations {
+            assert!(successor::check_attempt(&attempts, 3, &x).is_err(), "{why}");
+        }
+        // X: the record a transfer left, recovering, with no writer, naming a base.
+        let transferred = AuthorityView::parse(&json!({
+            "schema": bootstrap::RECORD_SCHEMA, "installation_id": "0123456789abcdef", "scope_id": "s7-succ",
+            "lineage": "0123456789abcdef", "epoch": 3, "revision": "f".repeat(32), "phase": "recovering",
+            "writer_present": false, "base": x_json, "head": null, "writer_profile": "disposable-v1", "etag": "\"0x3\"",
+        }))
+        .unwrap();
+        assert_eq!(successor::successor_base(&transferred), Ok(x.clone()));
+        let deviations = [
+            ("serving", AuthorityView { phase: Phase::Serving, ..transferred.clone() }),
+            ("a writer present", AuthorityView { writer_present: true, ..transferred.clone() }),
+            ("no base", AuthorityView { base: None, ..transferred.clone() }),
+        ];
+        for (why, view) in deviations {
+            assert!(successor::successor_base(&view).is_err(), "{why}");
+        }
+        // S_B: the same authority serving at E+1 with a writer, X still its base, and H_B at E+1.
+        let h_b = bootstrap::Head::parse(&json!({"epoch": 3, "set_id": "20261203T000001Z-fedcba9876543210", "manifest_sha256": sha('b'), "index_sha256": null, "sequence": 9, "chain_sha256": sha('d')})).unwrap();
+        let serving = AuthorityView { revision: "e".repeat(32), phase: Phase::Serving, writer_present: true, head: Some(h_b.clone()), etag: Some("\"0x4\"".into()), ..transferred.clone() };
+        assert_eq!(successor::check_serving(&transferred, &serving), Ok(h_b.clone()));
+        let deviations = [
+            ("another installation", AuthorityView { installation_id: "fedcba9876543210".into(), ..serving.clone() }),
+            ("another scope", AuthorityView { scope_id: "s7-other".into(), ..serving.clone() }),
+            ("another lineage", AuthorityView { lineage: "fedcba9876543210".into(), ..serving.clone() }),
+            ("another profile", AuthorityView { writer_profile: None, ..serving.clone() }),
+            ("another epoch", AuthorityView { epoch: 4, ..serving.clone() }),
+            ("still recovering", AuthorityView { phase: Phase::Recovering, ..serving.clone() }),
+            ("no writer", AuthorityView { writer_present: false, ..serving.clone() }),
+            ("another base", AuthorityView { base: Some(h_b.clone()), ..serving.clone() }),
+            ("no base", AuthorityView { base: None, ..serving.clone() }),
+            ("no head", AuthorityView { head: None, ..serving.clone() }),
+            ("a head at the old epoch", AuthorityView { head: Some(bootstrap::Head { epoch: 2, ..h_b.clone() }), ..serving.clone() }),
+        ];
+        for (why, view) in deviations {
+            assert!(successor::check_serving(&transferred, &view).is_err(), "{why}");
+        }
+    }
+}
+
+s7_test! {
+    /// Request 13 against the real binary. A at E=2 publishes its initial base H_A, and its
+    /// monitor is parked. A transfer to E=3 freezes X = H_A. B starts at E=3, with no control,
+    /// on its own root `b/`, and reaches S_B(3,H_B;H_A), while A still serves at E=2. Unparked,
+    /// A's monitor fences A, which exits 1 and leaves the record exactly S_B. A second start on
+    /// B's root, and a start from a record with no base, are refused with nothing started.
+    fn successor_starts_at_the_next_epoch_from_the_frozen_base() {
+        run_case("successor", |fixture| {
+            let files = fixture.authority_files("succ")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let epoch = boot.epoch();
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            let capability = fixture.capability("succ")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let a_port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let served = fixture.show("show-served", &files)?;
+            let h_a = served.head.clone().expect("A's initial base");
+            assert_eq!((served.epoch, served.phase, h_a.epoch), (epoch, Phase::Serving, epoch));
+            control.park(ParkTask::Monitor, soon(15))?;
+            // Rule 6: A's park ends within the control timeout (30 s), so everything it waits
+            // for, B's whole start included, stays inside 25 s of it.
+            let unpark_by = Instant::now() + Duration::from_secs(25);
+            let transfer = control.prepare_transfer(&served)?;
+            let transferred = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&served, &transfer, &transferred), Ok(()));
+            assert_eq!((transferred.epoch, transferred.base.as_ref()), (epoch + 1, Some(&h_a)));
+            // A record with no base starts nothing.
+            let bare = AuthorityView { base: None, ..transferred.clone() };
+            let probes = SuccessorProbes { absent: 4_000_000_001, seeds: vec![], designated: 7, vector: vec![0.25, -1.5, 3.0] };
+            let refused = fixture.start_successor("writer-b0", &files, "b", &bare, &probes, unpark_by).expect_err("no base");
+            assert!(refused.kind() == Kind::Fixture && refused.message().contains("nothing was started"), "{refused}");
+            assert!(!files.dir.join("b").exists(), "no root was created");
+            // B's root is 1-8 of [a-z0-9], created new: anything else, A's existing `a/`
+            // included, is refused, and creates nothing.
+            let before = entry_names(&files.dir);
+            for bad in ["a", "", "B", "b-1", "b.1", "123456789", "..", "b/c"] {
+                let refused = files.writer_root(bad).expect_err(bad);
+                assert_eq!(refused.kind(), Kind::Fixture, "{bad:?}: {refused}");
+            }
+            assert_eq!(entry_names(&files.dir), before, "a refused root creates nothing");
+            let b = fixture.start_successor("writer-b", &files, "b", &transferred, &probes, unpark_by)?;
+            assert_eq!((b.epoch, &b.base, &b.attempt.base_set_id), (epoch + 1, &h_a, &h_a.set_id));
+            assert_eq!(b.files.image_root, files.dir.join("b").join("writer-images"));
+            let mode = std::fs::symlink_metadata(files.dir.join("b")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // S_B(3,H_B;H_A): serving at E+1 with B's own head, H_A still the base.
+            assert_eq!((b.record.epoch, b.record.phase, b.record.writer_present, b.record.base.as_ref()), (epoch + 1, Phase::Serving, true, Some(&h_a)));
+            assert_eq!((b.record.head.as_ref(), b.head.epoch), (Some(&b.head), epoch + 1));
+            assert!(b.head.set_id != h_a.set_id, "H_B is B's own head: {:?}", b.head);
+            // B took its own root's generated capacity file (C2d).
+            assert_eq!(fixture.generated_capacity(&b.files.image_root)?.path, files.dir.join("capacity-b.json"));
+            // A still serves at E=2 while its monitor is parked.
+            let ready = a_port.call(&RequestSpec::get("/ready"), unpark_by)?;
+            assert_eq!(successor::check_answer("A's GET /ready", &ready, 200, None, epoch), Ok(()));
+            assert!(Instant::now() < unpark_by, "B's start stayed inside the park's bound");
+            // Unparked, A's monitor sees E+1 and fences A, which leaves the record exactly S_B.
+            control.unpark(ParkTask::Monitor)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?.fields;
+            assert_eq!((fenced["local_epoch"].as_u64(), fenced["observed_epoch"].as_u64()), (Some(epoch), Some(epoch + 1)), "{fenced}");
+            assert_eq!(a.wait_exit(soon(30))?.code(), Some(1));
+            assert_eq!(fixture.show("show-after-a", &files)?, b.record, "the record stays exactly S_B");
+            // B's root is created new: a second start on it starts nothing.
+            let again = fixture.start_successor("writer-b2", &files, "b", &transferred, &probes, soon(10)).expect_err("B's root exists");
+            assert_eq!(again.kind(), Kind::Fixture, "{again}");
+            // B's start made exactly its four calls: /ready, the absent ID, the PUT and its GET.
+            let ready = b.port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!(successor::check_answer("B's GET /ready", &ready, 200, None, epoch + 1), Ok(()));
+            assert_eq!(ready.counter, 5, "{ready:?}");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 12. A private copy of H1's database serves a legacy writer on an existing file,
+    /// with group commit, and the original stays byte for byte as H1 published it. The copy is
+    /// created new and owner-only; a taken or bad name, a directory, a link or a missing source
+    /// is refused, with nothing written. The writer passes no `--create-if-missing`, so a
+    /// missing file refuses its start, and nothing creates it.
+    fn a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates() {
+        run_case("private-copy", |fixture| {
+            let files = fixture.authority_files("copy")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let original = boot.seed.database();
+            let published = std::fs::read(&original).unwrap();
+            let copy = fixture.private_copy(&original, "h1.vlite")?;
+            let copies = fixture.root().join("copies");
+            assert_eq!(copy, copies.join("h1.vlite"));
+            assert_eq!(std::fs::read(&copy).unwrap(), published);
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(&copy)), (0o700, 0o600));
+            let link = fixture.root().join("h1-link");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let long = "a".repeat(65);
+            let missing = copies.join("gone.vlite");
+            // `/proc/self/mem` is a regular file whose read at offset 0 fails (EIO): a copy that
+            // fails mid-way leaves nothing behind.
+            let unreadable = Path::new("/proc/self/mem");
+            let refusals = [
+                (original.as_path(), "h1.vlite", "File exists"),
+                (original.as_path(), "", "is not 1-64"),
+                (original.as_path(), ".h1", "is not 1-64"),
+                (original.as_path(), "-h1", "is not 1-64"),
+                (original.as_path(), "H1.vlite", "is not 1-64"),
+                (original.as_path(), "h1.Vlite", "is not 1-64"),
+                (original.as_path(), "h1/x", "is not 1-64"),
+                (original.as_path(), "..", "is not 1-64"),
+                (original.as_path(), long.as_str(), "is not 1-64"),
+                (files.dir.as_path(), "dir.vlite", "not a regular file"),
+                (link.as_path(), "link.vlite", "not a regular file"),
+                (missing.as_path(), "missing.vlite", "No such file"),
+                (unreadable, "mem.vlite", "copy into"),
+            ];
+            for (source, name, why) in refusals {
+                let refused = fixture.private_copy(source, name).expect_err(name);
+                assert!(refused.kind() == Kind::Fixture && refused.message().contains(why), "{name:?}: {refused}");
+            }
+            assert_eq!(entry_names(&copies), ["h1.vlite"], "a refused copy writes nothing");
+            assert_eq!(std::fs::read(&copy).unwrap(), published, "nor touches the taken one");
+            assert!(fixture.private_copy(&original, &"a".repeat(64))?.is_file(), "64 bytes is a name");
+            // A legacy writer on the existing copy, with group commit.
+            let spec = WriterSpec::legacy_existing(&copy).group_commit(8, 0);
+            let args: Vec<String> = spec.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args[0], copy.to_string_lossy());
+            assert!(!args.iter().any(|arg| arg == "--create-if-missing" || arg == "--create-format"), "{args:?}");
+            let group = ["--group-commit", "--group-commit-requests", "8", "--group-commit-delay-ms", "0"];
+            assert!(args.windows(5).any(|window| window == group), "{args:?}");
+            for pair in [["--serve-mode", "writer"], ["--durability", "full"], ["--bind", "127.0.0.1:0"]] {
+                assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+            }
+            assert!(args.iter().any(|arg| arg == "--insecure-local"), "{args:?}");
+            let mut writer = fixture.spawn_writer("legacy-copy", spec)?;
+            let port = writer.wait_listening(soon(30))?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let get = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((get.status, &get.json()?["vector"]), (200, &json!([0.5, 1.0, -2.0])), "{get:?}");
+            let termination = writer.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            assert!(std::fs::metadata(&copy).unwrap().len() > published.len() as u64, "the PUT grew the copy");
+            assert_eq!(std::fs::read(&original).unwrap(), published, "H1's file is unchanged");
+            // A missing database refuses the start, and nothing creates it.
+            let absent = copies.join("absent.vlite");
+            let refused = fixture.spawn_writer("legacy-absent", WriterSpec::legacy_existing(&absent))?;
+            let status = refused.wait_exit(soon(30))?;
+            assert!(!status.success() && !listening(&refused), "{status:?}");
+            refused.wait_event(soon(10), "startup_or_shutdown_failure", |_| true)?;
+            assert!(!absent.exists(), "the start created nothing");
+            Ok(())
+        });
+    }
+}
+
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -4842,6 +5161,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 74);
+        assert_eq!(EXPECTED_TESTS.len(), 77);
     }
 }

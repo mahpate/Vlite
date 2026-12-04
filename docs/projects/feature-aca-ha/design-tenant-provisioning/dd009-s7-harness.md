@@ -365,7 +365,7 @@ Report delivery does not make runtime validation pass. No server/emulator proces
 4. **Capability file.** `control/<run>.capability` is opened with `create_new` and `O_NOFOLLOW`, set to mode 0600 with `fchmod`, and holds exactly `{"run","token"}`: a fresh nonzero 32-byte token and a run ID `s7-<label>-<8 hex>` (1-64 of `[A-Za-z0-9-]`). The file is then verified to be regular, 0600, singly linked and owned by the effective user. A refused `create_new` never touches the existing file. A child gets only the path (`VLITE_HA_CONTROL`). `Debug` redacts the token, and drained output is redacted before it is logged. `finish` removes the file, and so does the last handle's drop.
 5. **Process guard.** `WriterProcess::spawn` installs the guard (the owned `ChildCell` and its exit watcher) before any fallible step; the self-test's injected failure fires after it. The watcher waits with `waitid(WEXITED | WNOWAIT)` and reaps under the lock that every signal takes, so a reaped PID is never signalled. If the watcher's `waitid` fails with ECHILD, something else reaped the child and its PID may be reused. The child is then lost and never signalled again. After any other failure the owner kills the child and reaps it within 5 s. Verification only observes (`observe_child`, with `WNOHANG | WNOWAIT`), and a self-test reaches a child only through its owner (`owner_of`) (review fix F3). Without a watcher, every wait reaps inline by polling `try_wait` under the lock. The drop therefore stays bounded, and a child still unreaped after it stays owned and is reported (review fix F6). stdout and stderr drain on separate threads through 16 KiB frame readers into 8 MiB private logs and a 512-frame, 512 KiB ring that reports its dropped and truncated counts. The stdout drain, the stream's single consumer, validates every stdout frame of the whole stream. The waits and `finish` surface the first violation (review fix F9, which replaced S7a's bounded event queue). `WriterSpec::legacy_local` runs the real `vlite-server` (`env!("CARGO_BIN_EXE_vlite-server")`) as `<db> --create-if-missing 2 --create-format 4 --serve-mode writer --durability full --insecure-local --bind 127.0.0.1:0`, without authority, archive, gateway, gRPC or control. `wait_listening` validates the loopback port and returns a `DataPort`. The port serializes calls and refuses a second call while one is pending. It validates each `x-request-id` as `<pid>-<next counter>`. After a mismatch, or an exchange with an unknown outcome, it refuses every later call and never resynchronizes. `terminate` sends TERM, waits a bounded grace, then sends KILL. `terminate` and `kill` reap the child, and record how it stopped and its exit status (S7b). A stop is observed with `wait_stopped`, never assumed (review fix F8). `Drop` kills at once, waits at most 5 s for the reap and 2 s for the drains, and never panics. Each fixture's watchdog (default budget 60 s) terminates and reaps every watched child (TERM, 5 s, KILL, 5 s), and its firing fails the case.
 6. **Frames (synthetic only at S7a).** `parse_listening` and `parse_control_ready` accept only exact, canonical lines. `StdoutProtocol` allows one data listener and one distinct control port. S7a accepted them in any order. Review fix F9 makes the order the child's: a child spawned with a control capability announces `CONTROL_READY` before any `LISTENING`, and one spawned without never announces it. The order-free form serves synthetic frames only. It never trusts a truncated, unterminated or stderr protocol line. `parse_announced_site`, `parse_journal_frame` and `announced_site` require exact keys, a nonzero lowercase 32-hex-digit nonce, the expected tenant and E, a null request, and the expected run and PID. By inspection, these shapes match `src/server/writer_authority/barrier/control.rs` at `b417e420`: `CONTROL_READY {port}`, the journal object (`schema` `vlite.ha-control/1`, `event`, `run`, `pid`, `id`, `site`, `command`, `detail`), and `WireSite` (`tenant`, `attempt`, `epoch`, `request`). `site` is null until an attempt is announced, and `attempt_announced` carries the same site in `site` and `detail`. S7a parsed no real control frame; S7b does.
-7. **Registry.** `registered_tests_match_the_static_expectation` lists the binary's tests with and without `--ignored`, and requires exactly the sorted names in `EXPECTED_TESTS`: 32 at S7a, 49 with S7b, 50 with the refusal list, 57 with R02 and its support step, 67 with tranche 2a, 72 with tranche 2b, 73 with the probe-driven capacity test, and 74 with C2d's flip. A row lands by adding its name there.
+7. **Registry.** `registered_tests_match_the_static_expectation` lists the binary's tests with and without `--ignored`, and requires exactly the sorted names in `EXPECTED_TESTS`: 32 at S7a, 49 with S7b, 50 with the refusal list, 57 with R02 and its support step, 67 with tranche 2a, 72 with tranche 2b, 73 with the probe-driven capacity test, 74 with C2d's flip, 76 with request 13, and 77 with request 12. A row lands by adding its name there.
 
 Deviations from section 3's original sketch, which now uses these names: `Fixture::with_options(case, FixtureOptions)` and `run_case` replace `Fixture::new(case, deadline)`. `wait_listening` returns the `DataPort` rather than a URL, and `call` and `begin_call` live on it. `terminate` and `kill` replace `kill_and_reap`; by ruling, both reap the child and record its exit status (S7b). S7b adds the control client: `wait_control`, then `Control`'s `go`, `wait_attempt` (the sketch's `announced_attempt`), `arm`, `continue_attempt`, `wait_arrival`, `release` and `disarm`. It also adds `journal_event` (the sketch's `wait_event`). Still unimplemented, because they need D0-D5: `park_monitor_and_shutdown`, `trigger_archive`, `transfer_once`, `bootstrap_epoch_two`, the authority observation and `AttemptView`.
 
@@ -817,6 +817,109 @@ The environment, Azurite and the target command are as in S7a's ledger.
 | **EXECUTED** | fmt, clippy, MSRV and Windows | On the final tree: `cargo +1.100.0 fmt --all -- --check` and `git diff --check` are clean. Clippy 1.100.1 (workspace, all targets, all features, `-D warnings`) and `cargo +1.89.0 check` of the target on Linux report no warning. The Windows `cargo check --locked --features server,ha-fault-barriers --tests` is warning-free. |
 | **EXECUTED** | `python tests/ci_workflows.py` and the HA PowerShell suites | `ci_workflows.py`: 72 tests, OK, on the final tree. Every suite of CI's HA PowerShell job passes on this tree, on pwsh and on Windows PowerShell 5.1, **except `s8-scenarios.test.ps1`**. That suite fails identically at S2's `b651e6b9` alone: its fingerprint of `prepare_image`'s gates ("re-derive S8-03's refusals") does not know C2d's new gates (`NEEDS_CAPACITY`, `CapacityFile::load`, and the platform and ledger checks). At HA `ee1d9ac7` it passes 568 checks. Its owner must re-derive S8-03's refusals for C2d; that is outside this scope. A scratch copy with only that assertion skipped passes the other 567 checks on both shells with this tree and section. |
 | **EXECUTED** | CI replay | On the final tree, the job's build, run and sanitize scripts, verbatim from `ci.yml` with S7a's substitutions. **Build:** the existing targets built with `server`, and S7's and S2's `authority_bootstrap_azurite` with `server,ha-fault-barriers`, with no warning. **Run**, with `HA_AZURITE_TARGETS=cloud_backup_azurite ha_disposable_writer_azurite authority_bootstrap_azurite`: `All 3 HA Azurite targets passed.` (1, 74 and 2 tests, in 47, 117 and 9 s). No fixture root of the run or `dd009` container remained. **Sanitize:** passed, and a directory named `*.key` still fails the step (exit 1). |
+
+## Request 13: the successor B
+
+**Status (2026-12-03): EXECUTED on Linux.** This is S3's request 13: the successor B of rule 11 in S3's section, which S3's B04-B09 and S7a's B01-B03 and B10 share. It is built on the branch at `0475d889`, which is `a3b40378` (C2d's flip) plus one lane change. That change touches only `ci.yml`'s ha-azurite job and `tests/ci_workflows.py`. It runs S3's `ha_disposable_writer_admission` exactly as this target: built with `server,ha-fault-barriers`, and run with `--ignored --test-threads=1` and `VLITE_HA_S7_EVIDENCE_DIR=$logs/$target`. No file outside the support layer, the target and this document changes here.
+
+### Delivered
+
+| Path | Content |
+|---|---|
+| `tests/support/ha_disposable_writer/successor.rs` | New. `SuccessorProbes`, `Successor` and `Fixture::start_successor`. Its pure oracles are `successor_base`, `check_answer`, `check_record`, `strong_etag`, `check_read_back`, `check_attempt` and `check_serving`. |
+| `fixture.rs` | `AuthorityFiles::writer_root(root)`: the authority's files for another writer, on its own image root `<root>/writer-images`. |
+| `mod.rs` | `pub mod successor`. |
+| `tests/ha_disposable_writer_azurite.rs` | 76 tests. New: `successor_oracles_are_exact` and `successor_starts_at_the_next_epoch_from_the_frozen_base`. |
+
+### Contracts as implemented
+
+1. **X.** `start_successor(label, files, root, transferred, probes, deadline)` takes `transferred`, which is `authority show` after the transfer. That record must be recovering, have no writer, and name a base, X (`successor_base`). Otherwise the call fails with `Kind::Fixture` ("…; nothing was started") before it creates a root or spawns anything.
+2. **B's root.** `files.writer_root(root)` creates `<authority dir>/<root>`, new and owner-only (0700). B's image root is `<root>/writer-images`, beside A's `a/` (section 1: ordinary A/B cases share no image state). `root` is 1-8 of `[a-z0-9]`. Any other name is refused with `Kind::Fixture`, and so is any existing root, A's `a/` included; nothing is created. B's start takes its root's generated capacity file, `capacity-<root>.json`, under C2d's contract 1.
+3. **S_B, in order.** B is `files.disposable()` with no control, so it has no go gate. The helper waits for `LISTENING`, then for `writer_archive_baseline_confirmed`. Then it makes one call at a time through B's data port:
+   - `GET /ready`: 200.
+   - `GET /v1/vectors/{absent}`: 404 `not_found`.
+   - Each seed's `GET`: 200 with its vector.
+   - The designated `PUT`: 204 with one strong `ETag`.
+   - Its `GET`: 200 with that vector and the same `ETag`.
+
+   Every answer carries exactly one `x-vlite-epoch`, equal to E+1 (`check_answer`, rule 2). Vectors are compared as `f32` bits. IDs are decimal strings, as the server prints them.
+4. **R_B and no Q_B.** On B's root, at E+1 and with the seed's lineage, the server's offline reader must find exactly one attempt. It is claimed at E+1 and restored from X's set, epoch and sequence (`check_attempt`). A quarantined or unresolved attempt fails the check.
+5. **The record.** `show`, run as the operator `show-<label>`, must be S_B(E+1,H_B;X) (`check_serving`). That is: the same installation, scope, lineage and profile; epoch E+1; serving, with a writer present; base X; and a head at E+1, H_B. `Successor` returns the record as `record` and H_B as `head`. A row then compares a later `show` with `record` exactly.
+6. **Failure.** The first oracle B fails comes back as `Kind::Protocol` ("successor <label> at E=<n>: …"), with B's PID. B stays owned by the fixture, which reaps it at finish. `deadline` bounds B's waits and data calls; the operator `show` keeps the operator budget.
+7. **Rule 6.** A row that starts B while A is parked must keep B's start inside the control timeout. The self-test bounds everything after A's park, B's whole start included, to 25 s.
+
+### Behaviour observed on the real binary
+
+The self-test bootstraps E=2 and starts A with a control. It waits for A's `writer_archive_initial_base_published`; `show` then names A's initial base H_A, at E=2. The test parks A's monitor and transfers to E=3 from A's control host, and the record is exactly T(H_A). Then:
+
+- A record with no base starts nothing. The root names `a`, the empty name, `B`, `b-1`, `b.1`, `123456789`, `..` and `b/c` are each refused, and the authority directory is unchanged.
+- B starts on `b/` and reaches S_B(3,H_B;H_A):
+  - Its designated `PUT` of ID 7 is 204 with an `ETag`. The `GET` returns that `ETag` and the vector `[0.25, -1.5, 3.0]` bit for bit.
+  - R_B is restored from H_A. H_B is at E=3 and is not H_A.
+  - `b/` is 0700, and B took `capacity-b.json`.
+- A, still parked, answers `GET /ready` with 200 at E=2.
+- Unparked, A's monitor fences A (`writer_fenced`, `local_epoch` 2, `observed_epoch` 3), and A exits 1. `show` is still exactly B's S_B, revision and ETag included.
+- A second start on `b/` is refused with `Kind::Fixture` and spawns nothing.
+- B's next request is its fifth, so its start made exactly its four calls.
+
+### Not yet exercised
+
+- **Seeds.** No live run restores a seed record yet. H1 is empty, and S3's rows need none (rule 14). `check_record` runs live on the designated read-back, and on synthetic records. The seed loop runs live once E=3 seeding lands, with S7a's B01-B03 and B10.
+- **Unkillable steps.** Two kinds of step cannot be killed against a correct server, which always satisfies them:
+  - The wait for B's baseline. Without it the probes race the latch rather than fail.
+  - Any one of the helper's oracle calls. Dropping a call changes nothing while the server is correct.
+
+  Those oracles are killed in the pure self-test instead.
+
+### Evidence ledger
+
+The environment, Azurite and the target command are as in S7a's ledger.
+
+| Label | Check | Result and boundary |
+|---|---|---|
+| **EXECUTED** | Red | The two new tests ran, in a mirror only, against a skeleton: every oracle accepts anything, `start_successor` starts nothing, and `writer_root` creates nothing. Both failed. `successor_oracles_are_exact` failed at its first deviation ("another status" was accepted). The live test failed at its no-base refusal ("successor writer-b0: not implemented"). `check_serving` came after that run, so its red is its mutants, V33-V39. |
+| **EXECUTED** | Green | The full verify ran on a scratch merge of this commit with S3's `18ef86c3` (below): 76 passed in 130.68 s, with no warning. The tree on its own, before the commit's comment-only last edits, also passed 76 in 150.36 s. No fixture root of these runs and no `dd009` container remained. The other roots in `/tmp` were S2's and S3's. |
+| **EXECUTED** | Mutants | V01-V39: 39 of 39 were killed on the first attempt, each for its own reason, and no stray process was left. Two runner instances ran on separate mirrors and target directories. **Oracle mutants** (V01-V22 and V33-V39) each fail `successor_oracles_are_exact` at their own deviation. One example: V07, a case-sensitive epoch header, refuses the valid `X-VLite-Epoch` answer. Another: V15, a read-back that never reads the PUT's tag, passes "another tag". **Live mutants** (V23-V32) each fail the live test. V23 (B on A's root) fails the image-root assertion, after B started on `a/writer-images`. V24 and V25 (a probe dropped) fail the call count, 4 rather than 5. V26 (the attempt read at E=2) fails with "B's root holds 0 attempts". V27 (B held to E=2) fails because `/ready`'s `x-vlite-epoch` is `["3"]`. V28 (the root created before the record check) fails "no root was created". V29 (an existing root reused) accepts `a`. V30 (the default mode) fails the mode assertion with `0755`. The server accepts that parent, so only the harness's check catches it. V31 and V32 (a nine-character name, or any byte but a slash) accept `123456789` and `B`. All 318 mutant anchors apply (`--check`). |
+| **EXECUTED** | fmt, clippy, MSRV and Windows | On the final tree, `cargo +1.100.0 fmt --all -- --check` and `git diff --check` are clean. On the scratch merge, clippy 1.100.1 (workspace, all targets, all features, `-D warnings`) reports no warning, and neither does `cargo +1.89.0 check` of the target on Linux. The Windows `cargo check --locked --features server,ha-fault-barriers --tests` is warning-free. |
+| **EXECUTED** | `python tests/ci_workflows.py` and the HA PowerShell suites | `ci_workflows.py`: 72 tests, OK. Every suite of CI's HA PowerShell job passes on this tree, on pwsh and on Windows PowerShell 5.1, except `s8-scenarios.test.ps1`. That suite fails as it did for C2d's flip, on S8-03's `prepare_image` fingerprint; the coordinator re-derives it in batch 35. A scratch copy with only that assertion removed passes its other 567 checks on both shells, with this section in the document. |
+| **EXECUTED** | CI replay | This ran on a scratch merge of this commit with S3's `18ef86c3`, as batch 35 pairs them; the merge was never pushed. It used the job's build, run and sanitize scripts, verbatim from `ci.yml` with S7a's substitutions. **Build:** every `HA_AZURITE_TARGETS` entry built with no warning, S3's `ha_disposable_writer_admission` included. **Run**, with `HA_AZURITE_TARGETS=cloud_backup_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite`: `All 4 HA Azurite targets passed.` They ran 1, 76, 6 and 2 tests, in 48, 180, 33 and 6 s. No fixture root of the run and no `dd009` container remained. **Sanitize:** passed, and a directory named `*.key` still fails the step (exit 1). Before the lane change `0475d889` was pushed, it was replayed the same way on its own merge with `18ef86c3`: the same four targets passed, with 1, 74, 6 and 2 tests. |
+
+## Request 12: a legacy writer on an existing file, and group commit
+
+**Status (2026-12-03): EXECUTED on Linux.** This is S3's request 12, for A02. After request 13 (`e5ee4e93`), the branch merged HA `8c422bb1` (batch 35, which carries `a3b40378` and `0475d889`), and this step's checks ran on that merge. With S3's target now in the branch, the lane's replay runs on the branch itself. No file outside the support layer, the target and this document changes.
+
+### Delivered
+
+| Path | Content |
+|---|---|
+| `tests/support/ha_disposable_writer/process.rs` | `WriterSpec::legacy_existing(database)` and `WriterSpec::group_commit(requests, delay_ms)`. |
+| `fixture.rs` | `Fixture::private_copy(source, name)`. |
+| `tests/ha_disposable_writer_azurite.rs` | 77 tests. New: `a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates`. |
+
+### Contracts as implemented
+
+1. **A legacy writer on an existing file.** `WriterSpec::legacy_existing(database)` is `legacy_local` without `--create-if-missing` and `--create-format`: `<database> --serve-mode writer --durability full --insecure-local --bind 127.0.0.1:0`. The server opens the file as it is. A missing file fails the start, with `startup_or_shutdown_failure`, a nonzero exit and no listener, and nothing creates it.
+2. **Group commit.** `group_commit(requests, delay_ms)` appends `--group-commit --group-commit-requests <requests> --group-commit-delay-ms <delay_ms>`, with the limits after the flag, as the server requires. It applies to any writer spec; the server refuses it only for a reader. A02's grouped test puts it on a disposable A. A spec takes it once, because the server refuses a second `--group-commit`.
+3. **Private copies.** `private_copy(source, name)` copies a regular file to `copies/<name>` in the fixture's root. The directory is 0700, and the file is created new, 0600 and synced. `name` is 1-64 of `[a-z0-9.-]`, starting with a letter or a digit. The following are refused with `Kind::Fixture`, and leave no copy: a taken name, any other name, a link, a directory, a missing source, and a read that fails. A row works on the copy, never the original; A02's calibration serves a copy of `seed.database()`. The copy is in the fixture's tree, so it is retained with a failed case's evidence and removed with a passing one. Request 9's scratch copy of an attempt's database will use the same helper.
+
+### Behaviour observed on the real binary
+
+- A private copy of H1's database, with group commit (8 requests, delay 0), serves a legacy writer. `PUT` of ID 1 with an 8-byte payload is 204, and its `GET` returns the vector. The copy grows, and H1's original stays byte for byte as published.
+- A legacy writer on a missing file exits nonzero with `startup_or_shutdown_failure` and no listener, and the file still does not exist afterwards.
+- `/proc/self/mem` is a regular file whose read at offset 0 fails (EIO). Its copy is refused, and leaves nothing behind.
+
+### Evidence ledger
+
+The environment, Azurite and the target command are as in S7a's ledger.
+
+| Label | Check | Result and boundary |
+|---|---|---|
+| **EXECUTED** | Red | The new test ran, in a mirror only, against skeletons: `legacy_existing` as `legacy_local`, `group_commit` doing nothing, and `private_copy` returning its source. It failed at its first assertion: the copy's path was H1's original. |
+| **EXECUTED** | Green | The full verify on the branch, with HA `8c422bb1` merged: 77 passed in 145.79 s, with no warning. The new test also passed alone, with the registry test, in the tranche-2 mirror. No fixture root of these runs and no `dd009` container remained. The other roots in `/tmp` were S2's and S3's. |
+| **EXECUTED** | Mutants | U01-U12: 12 of 12 were killed on the first attempt, each for its own reason, and no stray process was left. U01 (a missing database created), U02 (the limits without the flag) and U03 (the delay dropped) fail the exact argv assertions. U04 (a taken name overwritten), U07 (an uppercase byte after the first), U08 (a leading dot) and U09 (a 65-byte name) are each accepted where they must be refused. U05 (a 0644 copy) and U11 (a 0755 `copies/`) fail the mode assertion. U06 (no type check) lets a directory reach the copy, which then fails as "Is a directory" instead of the type check's refusal. U10 (the copy in the fixture's root) fails the path assertion. U12 (a failed copy left behind) leaves `mem.vlite` in `copies/`. All 330 mutant anchors apply (`--check`). |
+| **EXECUTED** | fmt, clippy, MSRV and Windows | On the final tree, `cargo +1.100.0 fmt --all -- --check` and `git diff --check` are clean. Clippy 1.100.1 (workspace, all targets, all features, `-D warnings`) reports no warning, and neither does `cargo +1.89.0 check` of the target on Linux. The Windows `cargo check --locked --features server,ha-fault-barriers --tests` is warning-free. |
+| **EXECUTED** | `python tests/ci_workflows.py` and the HA PowerShell suites | `ci_workflows.py`: 72 tests, OK. Every suite of CI's HA PowerShell job passes on this tree, on pwsh and on Windows PowerShell 5.1. `s8-scenarios.test.ps1` passes 584 checks now that batch 35 re-derived S8-03's guard for C2d. |
+| **EXECUTED** | CI replay | On the branch itself, the job's build, run and sanitize scripts ran verbatim from `ci.yml`, with S7a's substitutions. **Build:** every `HA_AZURITE_TARGETS` entry built with no warning. **Run**, with `HA_AZURITE_TARGETS=cloud_backup_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite`: `All 4 HA Azurite targets passed.` They ran 1, 77, 6 and 2 tests, in 108, 257, 39 and 11 s, at a load average of up to 25 from other sessions' builds. No fixture root of the run and no `dd009` container remained. **Sanitize:** passed, and a directory named `*.key` still fails the step (exit 1). |
 
 ## S7 rows (S3)
 

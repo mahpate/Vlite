@@ -90,6 +90,30 @@ impl AuthorityFiles {
         WriterSpec::disposable(&self.image_root, &self.target, &self.key, &self.policy)
     }
 
+    /// These files for another writer of the same authority, on its own
+    /// image root `<root>/writer-images` beside A's `a/` (section 1:
+    /// ordinary A/B cases share no image state). `root` is one to eight of
+    /// `[a-z0-9]`, and is created new, owner-only, so an existing root,
+    /// A's `a/` included, is refused.
+    pub fn writer_root(&self, root: &str) -> HarnessResult<AuthorityFiles> {
+        let valid = (1..=8).contains(&root.len())
+            && root
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("writer root {root:?} is not 1-8 of [a-z0-9]"),
+            ));
+        }
+        let dir = self.dir.join(root);
+        private_dir(&dir)?;
+        Ok(AuthorityFiles {
+            image_root: dir.join("writer-images"),
+            ..self.clone()
+        })
+    }
+
     /// `--target-file <target> --shared-key-file <key>`: the store options
     /// of an operator command.
     pub fn store_args(&self) -> Vec<OsString> {
@@ -797,6 +821,66 @@ impl Fixture {
     /// token, to everything it redacts and scans for.
     pub fn add_secret(&mut self, label: &str, bytes: Vec<u8>) {
         self.secrets.add(label, bytes);
+    }
+
+    /// A private copy of the regular file `source`, as `copies/<name>` in
+    /// this fixture's root: created new and synced, the file 0600 and the
+    /// directory 0700. A row works on the copy, never the original: A02's
+    /// calibration serves a copy of H1's database. `name` is 1-64 of
+    /// `[a-z0-9.-]`, starting with a letter or a digit. A source that is a
+    /// link or not a regular file, a taken name and any other name are
+    /// refused with `Kind::Fixture`, and no copy is left.
+    pub fn private_copy(&self, source: &Path, name: &str) -> HarnessResult<PathBuf> {
+        let valid = name.len() <= 64
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
+            });
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("copy name {name:?} is not 1-64 of [a-z0-9.-] from a letter or a digit"),
+            ));
+        }
+        let refused = |why: &str| {
+            HarnessError::new(Kind::Fixture, format!("copy {}: {why}", source.display()))
+        };
+        match fs::symlink_metadata(source) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(refused("not a regular file")),
+            Err(error) => return Err(refused(&error.to_string())),
+        }
+        let dir = self.root.join("copies");
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(refused("copies/ is not a directory")),
+            Err(error) if error.kind() == ErrorKind::NotFound => private_dir(&dir)?,
+            Err(error) => return Err(HarnessError::io(Kind::Fixture, "inspect copies/", &error)),
+        }
+        let path = dir.join(name);
+        let io = |what: &str, error: std::io::Error| {
+            HarnessError::io(Kind::Fixture, &format!("{what} {}", path.display()), &error)
+        };
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source)
+            .map_err(|error| refused(&error.to_string()))?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)
+            .map_err(|error| io("create", error))?;
+        if let Err(error) = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all()) {
+            let _ = fs::remove_file(&path);
+            return Err(io("copy into", error));
+        }
+        Ok(path)
     }
 
     /// Spawns a child the fixture and its watchdog own. A disposable-v1
