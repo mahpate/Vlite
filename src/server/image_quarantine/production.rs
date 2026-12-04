@@ -1,31 +1,12 @@
-//! DD-009 E7, packet V (S2/S6): S6's production round adapters and E5's
-//! classification port.
-//!
-//! - [`ClassificationAdapter`] is E5's `ClassificationPort`.
-//!   - Its roster is the closed operation volume membership, with every
-//!     registered and retained attempt. An inaccessible known member stays
-//!     in the roster.
-//!   - Each round is assessed through S6's `assess` over fresh producers.
-//!   - Every `Unknown` maps to Pending with its member refs and reasons.
-//!     `Committed` is returned only after S6's opaque receipt is read back
-//!     from the indexed ledger and its full lifecycle is validated.
-//!   - An empty roster never completes.
-//! - [`RoundSources`] holds S6's production inventory, authority,
-//!   protection and process views for one round.
-//!   - Every call revalidates the full expected round.
-//!   - Native revision strings are bound unchanged (D7).
-//!   - Durable counters are used, never hashes or truncations.
-//!   - The capacity ledger and `ObjectRecordStore` are reused, with the
-//!     ledger head fenced at takeover.
-//!
-//! Item 0 scaffold (`dd009-e7-scope.md`): every method refuses until
-//! packet V implements it. Nothing deletes, renames, truncates, reuses or
-//! refunds anything.
+//! DD-009 E7 packet V: the missing production inputs remain explicit Pending.
+//! Authoritative closed fleet membership and live round producers are not
+//! exposed on this base. A local history scan cannot replace them, and no
+//! complete classification or empty fleet is manufactured here. Resource
+//! fencing and exact indexed readback live in `records`.
 #![allow(dead_code)]
 
 use super::*;
 use crate::server::{
-    ApiError,
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
         driver::{ClassificationPort, PortError, VolumeOutcome},
@@ -33,16 +14,22 @@ use crate::server::{
     reader_apply::closure,
 };
 
-const UNWIRED: &str = "DD-009 E7 packet V: production S6 sources are not implemented yet";
-
-fn unwired(verb: &str) -> PortError {
-    PortError::Refused(ApiError::new(
-        axum::http::StatusCode::CONFLICT,
-        "qualification_missing",
-        format!(
-            "DD-009 E7 packet V: the production {verb} is not implemented yet, so the steps after T do not run"
+fn pending(reason: Unknown, subject: &str) -> contract::PendingReason {
+    let (category, detail) = match reason {
+        Unknown::Missing(detail) => ("Missing", detail),
+        Unknown::Unreadable(detail) => ("Unreadable", detail),
+        Unknown::Invalid(detail) => ("Invalid", detail),
+        Unknown::Changed => ("Changed", "round boundary changed"),
+        Unknown::Persistence => (
+            "Persistence",
+            "indexed classification could not be resolved",
         ),
-    ))
+        Unknown::Capacity => ("Capacity", "capacity evidence could not be resolved"),
+    };
+    contract::PendingReason {
+        category: category.into(),
+        subject: format!("{subject}: {detail}"),
+    }
 }
 
 /// E5's `ClassificationPort` for one suffix-owned transfer (packet V).
@@ -63,16 +50,24 @@ impl ClassificationPort for ClassificationAdapter {
         &self,
         _: &contract::SuffixIdentity,
     ) -> Result<Vec<contract::VolumeRoundRef>, PortError> {
-        Err(unwired("volume roster"))
+        Err(PortError::Pending(pending(
+            Unknown::Missing("authoritative closed operation volume membership"),
+            "volume roster",
+        )))
     }
 
     fn assess(
         &self,
         _: &contract::SuffixIdentity,
-        _: &contract::VolumeRoundRef,
+        round: &contract::VolumeRoundRef,
         _: &closure::ResolvedClosure,
     ) -> Result<VolumeOutcome, PortError> {
-        Err(unwired("volume classification"))
+        Ok(VolumeOutcome::Pending(vec![pending(
+            Unknown::Missing(
+                "trusted current lifecycle, inventory, protections and process evidence",
+            ),
+            &format!("volume {} round {}", round.volume, round.round),
+        )]))
     }
 }
 
@@ -91,29 +86,43 @@ impl RoundSources {
 
 impl AttemptInventory for RoundSources {
     fn roster(&self) -> Evidence<Roster> {
-        Err(Unknown::Missing(UNWIRED))
+        Err(Unknown::Missing(
+            "authoritative closed operation attempt inventory",
+        ))
     }
 }
 
 impl AuthorityView for RoundSources {
     fn authority(&self) -> Evidence<Authority> {
-        Err(Unknown::Missing(UNWIRED))
+        Err(Unknown::Missing("current successor authority and base"))
     }
 
     fn dependencies(&self) -> Evidence<Dependencies> {
-        Err(Unknown::Missing(UNWIRED))
+        Err(Unknown::Missing(
+            "current full lifecycle and durable dependency counters",
+        ))
     }
 }
 
 impl ProtectionView for RoundSources {
     fn protections(&self) -> Evidence<Vec<Protection>> {
-        Err(Unknown::Missing(UNWIRED))
+        Err(Unknown::Missing(
+            "complete native head, base and protection object tuples",
+        ))
     }
 }
 
 impl ProcessWitness for RoundSources {
     fn owner(&self, _: &AttemptKey) -> Evidence<OwnerWitness> {
-        Err(Unknown::Missing(UNWIRED))
+        Err(Unknown::Missing(
+            "qualified exact process and volume lifetime witness",
+        ))
+    }
+
+    fn provisional_owner(&self, _: &ProvisionalKey) -> Evidence<OwnerWitness> {
+        Err(Unknown::Missing(
+            "qualified provisional process and volume lifetime witness",
+        ))
     }
 }
 
