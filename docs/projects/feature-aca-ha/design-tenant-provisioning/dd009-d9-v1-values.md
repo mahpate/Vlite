@@ -4,7 +4,7 @@
 - both sides' golden vectors match byte for byte;
 - the coordinator lands the addendum.
 
-It changes no W6 envelope field. It names the steps, the request flags, each step's closed `values`, and the trusted input each envelope field is checked against.
+It changes no W6 envelope field. It names the steps, the request flags, each step's closed `values`, and the trusted input each envelope field is checked against. The coordinator ruled on its open points on 2026-12-04 (section F). It becomes decision 41's section 1.8 addendum when it lands.
 
 ## A. Steps and request flags
 
@@ -125,8 +125,8 @@ Section 13's order is unchanged: connect, the held-transfer checks, B, the stage
 |---|---|---|---|
 | `d9` | `--tenant` = `candidate.binding.scope.tenant_id` | `candidate.binding.run_id` | the binding's tagged digest = `candidate.c4.binding_digest` = B's verified `binding_digest()` |
 | `suffix` | `--tenant` = the operation's tenant = `binding.scope.tenant_id` | `binding.run_id` | the binding's tagged digest = B's verified `binding_digest()` |
-| `xfer` | `--tenant` | form only | form only |
-| `work`, `stage` | `--tenant` = the operation's tenant | form only | form only |
+| `xfer` | `--tenant` | form only (R-W6-1) | form only (R-W6-1) |
+| `work`, `stage` | `--tenant` = the operation's tenant | form only (R-W6-1) | form only (R-W6-1) |
 
 Every step checks `step` and `n` against its own step and flag.
 
@@ -138,19 +138,21 @@ Every step checks `step` and `n` against its own step and flag.
 4. Write the single-use marker (P6): create-only `{operations prefix}requests/v1/consumed/{step}/{n}.json`, holding the request's raw SHA-256, with an exact readback. It is written before the verb's first write: B's consumption record, a claim, or a submit. A restarted job finds the marker and refuses.
 5. Run the verb's flow. The B-verified binding digest is compared once B has verified the stage's C4.
 
-## F. Open points for the coordinator
+## F. Coordinator rulings (2026-12-04) and open points
 
-1. **Binding-less steps** (`xfer`, `work`, `stage`) have no trusted source for `run_id` or `binding_digest`, so v1 checks only their form.
-   - Their effects are anchored by the live state they act on: the tenant, the operation, the slot and the report digest. The single-use marker and the actor-only container bound them.
-   - A stronger anchor exists: the tenant's D9 acceptance, whose key derives from `run_id` and the live product half. Proposed for a later round, unless the coordinator rules it into P5.
-2. **`--tenant` on `work`, `transfer-stage` and the staged run** is new (section A).
-3. **Scenario rows after the checkpoint** use the `xfer` shape, `{request: ArtifactRef}`:
+1. **Binding-less steps: ACCEPTED, with the acceptance anchor deferred (not in P5).** `xfer`, `work` and `stage` have no trusted source for `run_id` or `binding_digest`, so v1 checks only their form. `d9` and `suffix` check every envelope field against trusted inputs (section D).
+   - **Residual R-W6-1:** binding-less steps don't bind the campaign run. Their effects are anchored by the live state they act on (the tenant, the operation, the slot and the report digest), by the actor-only container and by the single-use marker. The suffix stays gated by G.
+   - Reading the tenant's D9 acceptance, whose key derives from `run_id` and the live product half, is a post-S8 hardening item.
+   - The coordinator amends W6's sentence in `dd009-d9-v1.md` to match.
+2. **`--tenant` on `work`, `transfer-stage` and the staged run: ACCEPTED.** It is fixed in those job templates and admitted only with a request flag. The request's `tenant_id` must equal it (section A).
+3. **The five steps: ACCEPTED** (section A). P6 (pool plan `a06055d1`) was briefed with four `STEPS`. P5 adds `"suffix"` to `drv_request::STEPS` when it wires P6.
+4. **Scenario rows after the checkpoint: ACCEPTED.** They use the `xfer` shape, `{request: ArtifactRef}`:
    - ruling 3's second `transfer` is step `xfer` at another `n`;
    - S8-09's `readers` would be step `rdrs`;
    - S8-14's verb is the CI child's to enumerate.
 
    P5 lands `xfer`. `rdrs` and S8-14's step land with their scenario rows, with no shape change.
-4. **For the CI child to confirm:** the evidence prefix is per run. If so, a request of another run cannot be at a step's locator, and the form-only `run_id` of the binding-less steps is bounded by location.
+5. **Open, for the CI child to confirm:** the evidence prefix is per run. If so, a request of another run cannot be at a step's locator, and the form-only `run_id` of the binding-less steps is bounded by location.
 
 ## G. Golden vectors (draft)
 
