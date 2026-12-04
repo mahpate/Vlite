@@ -646,9 +646,33 @@ impl Fixture {
         )))
     }
 
-    /// Producer 1's frozen wire format (dd009-s2-membership.md section 3):
-    /// this attempt linked as member 1 of E, under an open head, with its
-    /// claim request holding exactly the local twin's bytes.
+    /// Producer 1 links an attempt of E with `nonce`, as a start does
+    /// before its reservation (dd009-s2-membership.md section 6), on the
+    /// real ledger in the fixture's coordination store.
+    fn register(&self, nonce: &str, context: Context) -> Membership<'_> {
+        let (member, _) = self.member();
+        let membership =
+            Membership::open(self.memory.as_ref(), &self.target.prefix, member.epoch).unwrap();
+        membership
+            .register(membership::MemberDraft {
+                nonce: nonce.into(),
+                context,
+                volume: member.volume,
+                provenance: Provenance {
+                    process: member.process,
+                    replica: member.replica,
+                    binary_sha256: member.binary_sha256,
+                },
+                expected: member.expected,
+                registered_unix_ms: member.registered_unix_ms,
+            })
+            .unwrap();
+        membership
+    }
+
+    /// Producer 1's frozen wire format (dd009-s2-membership.md section 3),
+    /// written by hand: this attempt linked as member 1 of E under an open
+    /// head, with its claim request holding exactly the local twin's bytes.
     fn link_member(&self) {
         let (member, request) = self.member();
         let membership =
@@ -808,12 +832,9 @@ fn claim_evidence_must_name_the_receipts_attempt() {
     }
 }
 
-/// `MembershipClaimHistory` over producer 1's frozen wire format: a member
-/// linked under an open head corroborates the receipt with the local
-/// binding. Until the ledger's internals land (pool 5ad00ab8), the frozen
-/// scaffold's `lookup` is exactly Missing ("membership unwired"), so the
-/// claim stays Pending; anything else fails. When they land, the unwired
-/// branch goes.
+/// `MembershipClaimHistory` over producer 1's frozen wire format, written by
+/// hand: a member linked under an open head corroborates the receipt with
+/// exactly the local binding (S2's R3-1: no other answer passes).
 #[test]
 fn membership_history_corroborates_a_linked_member() {
     let f = Fixture::new();
@@ -821,20 +842,68 @@ fn membership_history_corroborates_a_linked_member() {
         .claim()
         .unwrap_or_else(|_| panic!("the local history corroborates"));
     f.link_member();
-    match f.central().claim(f.landed.landed()) {
-        Ok(binding) => assert_eq!(binding, local),
-        Err(PortError::Pending(reason)) => assert!(
-            reason.category == "Missing" && reason.subject.contains("membership unwired"),
-            "{} {}",
-            reason.category,
-            reason.subject
-        ),
-        Err(_) => panic!("neither the local binding nor the unwired scaffold"),
-    }
+    let central = f
+        .central()
+        .claim(f.landed.landed())
+        .unwrap_or_else(|_| panic!("the linked member corroborates"));
+    assert_eq!(central, local);
 }
 
-/// A nonce the ledger has not linked is Pending Missing, and the
-/// observation writes nothing.
+/// `MembershipClaimHistory` over producer 1's real ledger (S2's R3-2): this
+/// attempt, registered and with its claim request published as a start
+/// publishes them, corroborates the receipt with exactly the local binding.
+#[test]
+fn membership_history_corroborates_a_registered_member() {
+    let f = Fixture::new();
+    let local = f
+        .claim()
+        .unwrap_or_else(|_| panic!("the local history corroborates"));
+    let (_, request) = f.member();
+    f.register(&f.receipt.attempt.nonce, f.context.clone())
+        .request_claim(&request)
+        .unwrap();
+    let central = f
+        .central()
+        .claim(f.landed.landed())
+        .unwrap_or_else(|_| panic!("the registered member corroborates"));
+    assert_eq!(central, local);
+}
+
+/// The real ledger's other answers. Another attempt's member does not stand
+/// in for this one (Missing); a member without its claim request is
+/// Missing `claim request`; a member under another context is Invalid
+/// `claim history`. Each is Pending.
+#[test]
+fn membership_history_pends_on_an_unlinked_unrequested_or_foreign_member() {
+    let pending =
+        |f: &Fixture, category: &str, subject: &str| match f.central().claim(f.landed.landed()) {
+            Err(PortError::Pending(reason)) => {
+                assert_eq!((&*reason.category, &*reason.subject), (category, subject));
+            }
+            _ => panic!("expected Pending({category} {subject})"),
+        };
+    let f = Fixture::new();
+    f.register(&"34".repeat(16), f.context.clone());
+    pending(&f, "Missing", "membership nonce");
+    f.register(&f.receipt.attempt.nonce, f.context.clone());
+    pending(&f, "Missing", "claim request");
+
+    let f = Fixture::new();
+    let mut context = f.context.clone();
+    context
+        .measurement
+        .as_mut()
+        .unwrap()
+        .capacity_profile_digest = "e".repeat(64);
+    let (_, request) = f.member();
+    f.register(&f.receipt.attempt.nonce, context)
+        .request_claim(&request)
+        .unwrap();
+    pending(&f, "Invalid", "claim history");
+}
+
+/// A nonce the ledger has not linked (an empty ledger here) is Pending
+/// Missing, and the observation writes nothing.
 #[test]
 fn membership_history_is_pending_until_the_member_is_linked() {
     let f = Fixture::new();

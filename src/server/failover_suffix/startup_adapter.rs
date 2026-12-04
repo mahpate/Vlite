@@ -118,9 +118,8 @@ impl ClaimHistory for LocalClaimHistory {
 /// ledger in the adapter's own trusted coordination store, read with
 /// `Membership::lookup` (open or sealed; no seal needed). On ACA the suffix
 /// runs on the control side, so it cannot read the successor's volume. A
-/// nonce the ledger has not linked (and the unwired scaffold) is `Missing`,
-/// which S answers as Pending, or as the fence once the authority is past E
-/// (S-3).
+/// nonce the ledger has not linked is `Missing`, which S answers as Pending,
+/// or as the fence once the authority is past E (S-3).
 pub(super) struct MembershipClaimHistory {
     sets: cloud::Sets,
     epoch: u64,
