@@ -749,6 +749,7 @@ fn typed_startup_refusals_name_their_code_and_status() {
         (image::base_missing(), 409),
         (image::root_unverified("unverified"), 409),
         (image::attempt_exists("directory"), 409),
+        (image::membership::sealed_refusal(2), 409),
         (image::check_space(Path::new("."), u64::MAX).unwrap_err(), 507),
         (
             image::capacity::CapacityFile::parse(b"{}").unwrap_err(),
@@ -2203,6 +2204,241 @@ mod flow {
         }
     }
 
+    /// Decision 38 (producer 1): epoch E's membership ledger in the
+    /// authority store, under `writer-attempts/v1/e-<E:020>/members/`.
+    fn membership(fixture: &Fixture) -> image::membership::Membership<'_> {
+        image::membership::Membership::open(&*fixture.env.meta, PREFIX, fixture.record().epoch)
+            .unwrap()
+    }
+
+    /// Decision 38: a start registers its attempt in its epoch's membership
+    /// ledger after its nonce and before its reservation, its first effect
+    /// on the volume. The member names what the history registration names.
+    #[test]
+    fn a_start_registers_its_member_before_its_reservation() {
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        let observed = fixture.record();
+        let epoch = fixture.epoch_dir();
+        let members = membership(&fixture);
+        image::queue_nonce([0x6a; 16]);
+        let nonce = hex(0x6a);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sees = seen.clone();
+        let ledger = fixture
+            .root
+            .join(image::capacity::CAPACITY_DIR)
+            .join("ledger.json");
+        let registered = epoch.join(history::HISTORY).join(format!("{nonce}.json"));
+        fixture
+            .env
+            .meta
+            .hook(Op::Put, &members.member_name(1), move || {
+                *sees.lock().unwrap() = Some((
+                    json_file(&ledger)["reservations"].clone(),
+                    registered.exists(),
+                ));
+            });
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let (reservations, registered) =
+            seen.lock().unwrap().take().expect("the member was written");
+        assert_eq!(
+            reservations,
+            json!([]),
+            "the member precedes the reservation"
+        );
+        assert!(!registered, "the member precedes the history registration");
+        let bytes = fixture
+            .env
+            .meta
+            .raw(&members.member_name(1))
+            .expect("member 1");
+        let head: image::membership::Head =
+            serde_json::from_slice(&fixture.env.meta.raw(&members.head_name()).expect("a head"))
+                .unwrap();
+        assert_eq!(
+            head,
+            image::membership::Head {
+                schema: image::membership::HEAD_SCHEMA.into(),
+                epoch: 2,
+                tip: Some(sha_hex(&bytes)),
+                count: 1,
+                seal: None,
+            }
+        );
+        let member: image::membership::Member = serde_json::from_slice(&bytes).unwrap();
+        let registration = history::read(&epoch).unwrap().remove(0).registration;
+        assert_eq!(
+            member,
+            image::membership::Member {
+                schema: image::membership::MEMBER_SCHEMA.into(),
+                seq: 1,
+                prior: None,
+                epoch: 2,
+                nonce: nonce.clone(),
+                operation_id: registration.operation_id.clone(),
+                child: registration.child.clone(),
+                context: registration.context.clone(),
+                volume: registration.volume.clone(),
+                replica: registration.replica.clone(),
+                process: registration.process.clone(),
+                binary_sha256: registration.binary_sha256.clone(),
+                expected: image::membership::Expected {
+                    revision: observed.revision.clone(),
+                    etag: registration.attempt.etag.clone(),
+                    base: registration.attempt.base.clone(),
+                },
+                registered_unix_ms: member.registered_unix_ms,
+            }
+        );
+        assert!(member.registered_unix_ms <= registration.registered_unix_ms);
+        assert_eq!(fixture.puts(), 0, "no claim");
+    }
+
+    /// Decision 38: a start in an epoch whose membership is sealed refuses
+    /// with 409 `writer_image_membership_sealed` before any effect: nothing
+    /// is reserved, registered or allocated, no member is written, and the
+    /// authority is unchanged.
+    #[test]
+    fn a_start_in_a_sealed_epoch_refuses_before_any_effect() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let members = membership(&fixture);
+        let sealed = serde_json::to_vec(&image::membership::Head {
+            schema: image::membership::HEAD_SCHEMA.into(),
+            epoch: 2,
+            tip: None,
+            count: 0,
+            seal: Some(image::membership::Seal {
+                operation_id: "op-retired".into(),
+                lifecycle_generation: 1,
+                fence: 1,
+                transfer_digest: "d".repeat(64),
+                successor_epoch: 3,
+                sealed_unix_ms: 1,
+            }),
+        })
+        .unwrap();
+        fixture.env.meta.set_raw(&members.head_name(), &sealed);
+        let before = fixture.env.meta.raw(AUTHORITY);
+        image::queue_nonce([0x6c; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_membership_sealed");
+        assert_eq!(tree(&fixture.root), LEDGER);
+        assert_eq!(fixture.ledger()["reservations"], json!([]));
+        assert_eq!(fixture.env.meta.raw(&members.head_name()), Some(sealed));
+        assert_eq!(fixture.env.meta.raw(&members.member_name(1)), None);
+        assert_eq!(fixture.env.meta.raw(AUTHORITY), before);
+        assert_eq!((fixture.gets(), fixture.puts()), (1, 0));
+        assert!(authority.image_paths().is_none());
+    }
+
+    /// Decision 38: a registration the ledger cannot settle, refused or
+    /// unknown, refuses with 503 `writer_authority_unavailable` before any
+    /// effect.
+    #[test]
+    fn a_member_that_cannot_be_registered_refuses_before_any_effect() {
+        // One nonce per start: a barrier build registers each attempt's
+        // restore once per test process (`inject::register`).
+        for (byte, fault) in [(0x6d, Fault::Refuse), (0x6e, Fault::Before)] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            let members = membership(&fixture);
+            fixture
+                .env
+                .meta
+                .fault(Op::Put, "/members/", fault, 0, usize::MAX);
+            let before = fixture.env.meta.raw(AUTHORITY);
+            image::queue_nonce([byte; 16]);
+            let mut authority = fixture.authority(BUDGET);
+            let error = authority.prepare_image(&fixture.root).unwrap_err();
+            refused(&error, "writer_authority_unavailable");
+            assert_eq!(tree(&fixture.root), LEDGER, "{fault:?}");
+            assert_eq!(fixture.ledger()["reservations"], json!([]), "{fault:?}");
+            assert_eq!(
+                fixture.env.meta.raw(&members.head_name()),
+                None,
+                "{fault:?}"
+            );
+            assert_eq!(fixture.env.meta.raw(AUTHORITY), before, "{fault:?}");
+            assert_eq!(fixture.puts(), 0, "{fault:?}");
+        }
+    }
+
+    /// Decision 38: the central claim request is published with exactly the
+    /// local request's bytes, after the local one and before the one claim
+    /// CAS.
+    #[test]
+    fn the_central_claim_request_precedes_the_claim_cas_with_the_local_bytes() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let epoch = fixture.epoch_dir();
+        let members = membership(&fixture);
+        image::queue_nonce([0x6f; 16]);
+        let nonce = hex(0x6f);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let central = members.claim_name(&nonce);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let sees = seen.clone();
+        let meta = fixture.env.meta.clone();
+        let name = central.clone();
+        fixture.env.meta.hook(Op::Put, AUTHORITY, move || {
+            *sees.lock().unwrap() = Some(meta.raw(&name));
+        });
+        enroll(authority).unwrap();
+        assert_eq!(fixture.puts(), 1, "exactly one claim");
+        let at_the_cas = seen.lock().unwrap().take().expect("the claim CAS ran");
+        let local = std::fs::read(
+            epoch
+                .join(history::HISTORY)
+                .join(format!("{nonce}.claim.json")),
+        )
+        .unwrap();
+        assert_eq!(at_the_cas, Some(local.clone()), "published before the CAS");
+        assert_eq!(fixture.env.meta.raw(&central), Some(local));
+    }
+
+    /// Decision 38: a central claim request that cannot be published sends
+    /// no claim CAS, and the attempt is quarantined at `restored`, as for
+    /// its local twin: other bytes already there are
+    /// `writer_image_attempt_exists`, and a refused write is
+    /// `writer_authority_unavailable`.
+    #[test]
+    fn a_central_claim_request_that_cannot_be_published_sends_no_claim() {
+        for (byte, code) in [
+            (0x8a, "writer_image_attempt_exists"),
+            (0x8b, "writer_authority_unavailable"),
+        ] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            let members = membership(&fixture);
+            image::queue_nonce([byte; 16]);
+            let nonce = hex(byte);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            let central = members.claim_name(&nonce);
+            if byte == 0x8a {
+                fixture.env.meta.set_raw(&central, b"planted");
+            } else {
+                fixture
+                    .env
+                    .meta
+                    .fault(Op::Put, &central, Fault::Refuse, 0, usize::MAX);
+            }
+            let error = enroll(authority).err().unwrap();
+            refused(&error, code);
+            let attempt = fixture.attempt(&nonce);
+            quarantined(&attempt, code, "restored");
+            assert_eq!(fixture.puts(), 0, "{code}: no claim CAS");
+            assert!(fixture.record().writer_id.is_none(), "{code}");
+            assert!(!attempt.join("receipt.json").exists(), "{code}");
+            if byte == 0x8a {
+                assert_eq!(
+                    fixture.env.meta.raw(&central).as_deref(),
+                    Some(&b"planted"[..])
+                );
+            }
+        }
+    }
+
     /// A data store whose downloads fail with the text of a full local
     /// volume, though no local write failed.
     struct SaysFullVolume(Arc<Memory>);
@@ -2579,21 +2815,23 @@ mod flow {
             let mut authority = fixture.authority(BUDGET);
             authority.prepare_image(&fixture.root).unwrap();
             let meta = fixture.env.meta.clone();
+            // The receipt's exact name: the central claim request
+            // (`members/<nonce>.claim.json`) also ends in `claim.json`.
             match case {
                 "rival" => meta.set_raw(CLAIM, b"{\"rival\":true}"),
-                "lost" => meta.fault(Op::Put, "claim.json", Fault::Before, 0, 1),
-                "refused" => meta.fault(Op::Put, "claim.json", Fault::Refuse, 0, 1),
+                "lost" => meta.fault(Op::Put, CLAIM, Fault::Before, 0, 1),
+                "refused" => meta.fault(Op::Put, CLAIM, Fault::Refuse, 0, 1),
                 "unreadable" => {
-                    meta.fault(Op::Put, "claim.json", Fault::After, 0, 1);
-                    meta.fault(Op::Get, "claim.json", Fault::Refuse, 0, 1);
+                    meta.fault(Op::Put, CLAIM, Fault::After, 0, 1);
+                    meta.fault(Op::Get, CLAIM, Fault::Refuse, 0, 1);
                 }
                 "overwritten" => {
                     let store = meta.clone();
-                    meta.hook(Op::Get, "claim.json", move || {
+                    meta.hook(Op::Get, CLAIM, move || {
                         store.set_raw(CLAIM, b"{\"other\":true}");
                     });
                 }
-                _ => meta.fault(Op::Put, "claim.json", Fault::After, 0, 1),
+                _ => meta.fault(Op::Put, CLAIM, Fault::After, 0, 1),
             }
             let attempt = fixture.attempt(&hex(byte));
             let result = enroll(authority);

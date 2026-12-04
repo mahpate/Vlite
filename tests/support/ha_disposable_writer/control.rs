@@ -271,6 +271,9 @@ struct LedgerState {
     parks: [Option<TaskState>; 2],
     /// Archive triggers the server accepted.
     archive_triggers: u32,
+    /// The one storage-full injection: sent, refused, unresolved, armed or
+    /// consumed.
+    injection: Option<&'static str>,
 }
 
 fn site_json(site: &Site) -> Value {
@@ -352,6 +355,7 @@ impl Ledger {
             "transfer": state.transfer,
             "parks": parks,
             "archive_triggers": state.archive_triggers,
+            "injection": state.injection,
             "barriers": state
                 .barriers
                 .iter()
@@ -689,6 +693,63 @@ pub fn trigger_consumed(
     })
 }
 
+/// The restore write an `inject-storage-full` fails once with a real
+/// `StorageFull` (decision 22(b), S2d), in fault-barrier builds only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageFullPhase {
+    /// A write of the base database's download into the attempt's staging
+    /// directory.
+    DownloadWrite,
+    /// A write applying an archived frame to the downloaded database.
+    ReplayWrite,
+}
+
+impl StorageFullPhase {
+    /// The wire name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DownloadWrite => "download-write",
+            Self::ReplayWrite => "replay-write",
+        }
+    }
+}
+
+/// An injection the server armed for the announced attempt: of its writes
+/// of `phase` counted from the arming, the `occurrence`-th fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Injection {
+    pub phase: StorageFullPhase,
+    pub occurrence: NonZeroU32,
+    /// The journal index of its `storage_full_armed`.
+    pub armed: usize,
+}
+
+/// The journal index of the first `name` event (`storage_full_armed` or
+/// `storage_full_consumed`) at journal index `from` or later, once
+/// journaled. Its detail must be exactly `phase` and `occurrence`.
+pub fn storage_full_event(
+    events: &[JournalEvent],
+    from: usize,
+    name: &str,
+    phase: StorageFullPhase,
+    occurrence: NonZeroU32,
+) -> Option<Result<usize, String>> {
+    let (index, event) = events
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, event)| event.event == name)?;
+    let expected = json!({"phase": phase.name(), "occurrence": occurrence.get()});
+    Some(if event.detail == expected {
+        Ok(index)
+    } else {
+        Err(format!(
+            "journal event {index}, {name}, names {}, not {expected}",
+            clip(&event.detail.to_string())
+        ))
+    })
+}
+
 /// A park the server applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parked {
@@ -711,6 +772,7 @@ pub struct Control {
     site: Option<Site>,
     continued: bool,
     transfer_sent: bool,
+    injection_sent: bool,
     /// Each task's current park, by `ParkTask::index`.
     parks: [Option<Parked>; 2],
 }
@@ -763,6 +825,7 @@ impl Control {
             site: None,
             continued: false,
             transfer_sent: false,
+            injection_sent: false,
             parks: [None; 2],
         })
     }
@@ -1400,5 +1463,78 @@ impl Control {
             "archive_trigger_consumed at the attempt's site",
             |events| trigger_consumed(events, from, &site),
         )
+    }
+
+    /// Sends `inject-storage-full` for the announced attempt (decision
+    /// 22(b), S2d): of its restore's `phase` writes counted from the arming,
+    /// the `occurrence`-th fails once with a real `StorageFull`. The server
+    /// takes one injection per control channel, so this is sent once and
+    /// never retried. Waits, until `deadline`, for the journal's
+    /// `storage_full_armed` of exactly this injection, which the server
+    /// journals before it replies.
+    pub fn inject_storage_full(
+        &mut self,
+        phase: StorageFullPhase,
+        occurrence: NonZeroU32,
+        deadline: Instant,
+    ) -> HarnessResult<Injection> {
+        let Some(site) = self.site.clone() else {
+            return Err(self.local("an injection names the announced attempt; wait for it first"));
+        };
+        if self.injection_sent {
+            return Err(
+                self.local("an injection is one-shot: it was already sent and is never retried")
+            );
+        }
+        let from = self.journal_cursor();
+        self.injection_sent = true;
+        self.ledger.lock().injection = Some("sent");
+        let fields = format!(
+            "\"op\":\"inject-storage-full\",\"site\":{},\"phase\":\"{}\",\"occurrence\":{occurrence}",
+            site_json(&site),
+            phase.name()
+        );
+        let reply = self.client.command(&fields);
+        self.ledger.lock().injection = Some(match &reply {
+            Ok(_) => "answered",
+            Err(error) if definite(error) => "refused",
+            Err(_) => "unresolved",
+        });
+        reply.map_err(|error| self.failed("inject-storage-full", error))?;
+        let armed = self.decide(deadline, "storage_full_armed for the injection", |events| {
+            storage_full_event(events, from, "storage_full_armed", phase, occurrence)
+        })?;
+        self.ledger.lock().injection = Some("armed");
+        Ok(Injection {
+            phase,
+            occurrence,
+            armed,
+        })
+    }
+
+    /// Waits, until `deadline`, for the journal's `storage_full_consumed` of
+    /// `injection`: its write failed with `StorageFull`. Returns its journal
+    /// index. The journal is read as captured, so this holds after the
+    /// child's exit too.
+    pub fn wait_storage_full_consumed(
+        &self,
+        injection: &Injection,
+        deadline: Instant,
+    ) -> HarnessResult<usize> {
+        let consumed = self.decide(
+            deadline,
+            "storage_full_consumed for the injection",
+            |events| {
+                storage_full_event(
+                    events,
+                    injection.armed + 1,
+                    "storage_full_consumed",
+                    injection.phase,
+                    injection.occurrence,
+                )
+            },
+        )?;
+        self.ledger.lock().injection = Some("consumed");
+        Ok(consumed)
     }
 }
