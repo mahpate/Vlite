@@ -47,9 +47,257 @@ fn assert_code<T>(result: Result<T>, code: Code) {
 }
 
 fn private_staging(env: &Env) -> PathBuf {
-    env.dir
-        .path()
-        .join(format!("{}.seed-absent-v1", env.input().seed_id))
+    request_staging(env, TARGET)
+}
+
+fn request_staging(env: &Env, target_bytes: &[u8]) -> PathBuf {
+    let target: Target = serde_json::from_slice(target_bytes).unwrap();
+    let input = env.input();
+    let request = Request {
+        schema: "vlite.seed-absent-request/1".into(),
+        tenant_id: TENANT.into(),
+        installation_id: input.installation.into(),
+        scope_id: input.scope.into(),
+        seed_id: input.seed_id.into(),
+        seed_configuration_digest: input.config.digest(),
+        archive_target: Locator::from(&target),
+        archive_target_sha256: sha256_hex(target_bytes),
+        no_readers_approval: approval(),
+    };
+    let digest = sha256_hex(&canonical(&request).unwrap());
+    input.staging.join(format!(
+        "{}.seed-absent-v1-{}",
+        input.seed_id,
+        &digest[..32]
+    ))
+}
+
+fn n5_add_history(env: &Env, history: &str) {
+    match history {
+        "owner" => env.input().sets.ensure_owner("installation", 1).unwrap(),
+        "sets" => env.meta.set_raw(
+            "seed/sets/19700101T000000Z-0123456789abcdef/record.json",
+            b"history",
+        ),
+        "tombstones" => env.meta.set_raw(
+            "seed/sets/19700101T000000Z-0123456789abcdef/tombstone",
+            b"history",
+        ),
+        "reader-pins" => env.meta.set_raw("seed/reader-pins/prior", b"history"),
+        "writer-attempts" => env.meta.set_raw("seed/writer-attempts/prior", b"history"),
+        _ => panic!("unknown history fixture"),
+    }
+}
+
+fn n5_before_authority(new_intent: bool) -> Env {
+    use cloud::fake::{Fault, Op};
+    let env = Env::new();
+    env.meta.fault(
+        Op::Put,
+        if new_intent {
+            "seed-intent.json"
+        } else {
+            "authority.json"
+        },
+        Fault::Before,
+        0,
+        1,
+    );
+    assert_eq!(
+        run(&env),
+        Err(AuthorizationError::Pending(Pending::Readback))
+    );
+    assert_eq!(
+        env.meta.raw(&names("seed/", TENANT)[2]).is_none(),
+        new_intent
+    );
+    env
+}
+
+fn n5_history_refuses(new_intent: bool) {
+    for history in [
+        "owner",
+        "sets",
+        "tombstones",
+        "reader-pins",
+        "writer-attempts",
+    ] {
+        let env = n5_before_authority(new_intent);
+        n5_add_history(&env, history);
+        let before = remote_bytes(&env);
+        assert_code(run(&env), Code::LegacyOrigin);
+        assert!(matches!(
+            env.input().authority.read(),
+            Err(crate::server::authority::AuthorityError::Missing)
+        ));
+        let after = remote_bytes(&env);
+        for object in &before {
+            assert!(
+                after.contains(object),
+                "{history}: existing evidence changed"
+            );
+        }
+        assert!(
+            after.iter().all(|object| before.contains(object)
+                || (new_intent && object.0 == names("seed/", TENANT)[2])),
+            "{history}: only intent retention may precede the history refusal"
+        );
+        assert!(env.data.names().is_empty(), "{history}: no genesis upload");
+        assert!(!approved_local_receipt(&env).exists());
+        for index in [3, 4] {
+            assert!(env.meta.raw(&names("seed/", TENANT)[index]).is_none());
+        }
+    }
+}
+
+#[test]
+fn n5_new_intent_rechecks_all_history_before_authority() {
+    n5_history_refuses(true);
+}
+
+#[test]
+fn n5_resume_rechecks_all_history_before_authority() {
+    n5_history_refuses(false);
+}
+
+#[test]
+fn n5_missing_authority_with_empty_history_resumes_both_windows() {
+    for new_intent in [false, true] {
+        let env = n5_before_authority(new_intent);
+        run(&env).unwrap();
+        load(&env).unwrap();
+        assert_eq!(env.input().authority.read().unwrap().record.epoch, 1);
+    }
+}
+
+#[test]
+fn n5_lost_authority_never_republishes_existing_genesis() {
+    let env = Env::new();
+    run(&env).unwrap();
+    env.meta.remove("seed/authority.json");
+    let before = remote_bytes(&env);
+    let local = std::fs::read(approved_local_receipt(&env)).unwrap();
+    assert_code(run(&env), Code::LegacyOrigin);
+    assert_eq!(remote_bytes(&env), before);
+    assert_eq!(std::fs::read(approved_local_receipt(&env)).unwrap(), local);
+}
+
+#[test]
+fn n5_request_digest_keys_staging_and_other_target_rechecks_pristine() {
+    use cloud::fake::Op;
+    let env = Env::new();
+    {
+        let _fault = local_fault::arm(local_fault::Site::OwnStagingSync);
+        assert_unreadable(run(&env));
+    }
+    let first = request_staging(&env, TARGET);
+    assert!(
+        first.is_dir(),
+        "S' must be keyed by canonical request bytes"
+    );
+    let retained = env.meta.raw(&names("seed/", TENANT)[0]).unwrap();
+    assert_eq!(
+        first.file_name().unwrap().to_str().unwrap(),
+        format!(
+            "{}.seed-absent-v1-{}",
+            env.input().seed_id,
+            &sha256_hex(&retained)[..32]
+        )
+    );
+    let other = Env::new();
+    let target = br#"{"account":"otheraccount","container":"data","coordination_container":"meta","prefix":"seed/"}"#;
+    let second = request_staging(&env, target);
+    assert_ne!(first, second, "same tenant, different archive target");
+    let memory = other.meta.clone();
+    other.meta.hook(Op::Put, "approval-request.json", move || {
+        memory.set_raw("seed/writer-attempts/prior", b"history");
+    });
+    let input = bootstrap::Publish {
+        staging: env.dir.path(),
+        ..other.input()
+    };
+    assert_code(
+        approved_publish(
+            &input,
+            &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+            target,
+        ),
+        Code::LegacyOrigin,
+    );
+    assert!(first.is_dir());
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+    assert!(
+        !second.exists(),
+        "post-request pristine must run before mkdir"
+    );
+    assert_eq!(std::fs::read_dir(env.dir.path()).unwrap().count(), 1);
+    assert!(other.data.names().is_empty());
+    assert!(other.meta.raw(&names("seed/", TENANT)[2]).is_none());
+    other.meta.remove("seed/writer-attempts/prior");
+    approved_publish(
+        &input,
+        &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+        target,
+    )
+    .unwrap();
+    assert!(second.is_dir());
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(env.dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn n5_legacy_unkeyed_directory_is_preserved_and_refused() {
+    for request_present in [false, true] {
+        let env = Env::new();
+        if request_present {
+            let _fault = local_fault::arm(local_fault::Site::OwnStagingSync);
+            assert_unreadable(run(&env));
+            std::fs::remove_dir(private_staging(&env)).unwrap();
+        }
+        let legacy = env
+            .dir
+            .path()
+            .join(format!("{}.seed-absent-v1", env.input().seed_id));
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("preserve"), b"legacy").unwrap();
+        let before = remote_bytes(&env);
+        assert_code(run(&env), Code::LegacyOrigin);
+        assert_eq!(std::fs::read(legacy.join("preserve")).unwrap(), b"legacy");
+        assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), 1);
+        let after = remote_bytes(&env);
+        assert!(after.iter().all(|object| before.contains(object)
+            || (request_present && object.0 == names("seed/", TENANT)[0])));
+    }
+}
+
+#[test]
+fn n5_authority_and_history_recheck_read_failures_keep_status_mapping() {
+    use cloud::fake::{Fault, Op};
+    for new_intent in [false, true] {
+        for (op, root) in [
+            (Op::Get, "authority.json"),
+            (Op::Get, "owner.json"),
+            (Op::List, "sets/"),
+            (Op::List, "reader-pins/"),
+            (Op::List, "writer-attempts/"),
+        ] {
+            let env = n5_before_authority(new_intent);
+            let before = remote_bytes(&env);
+            env.meta.fault(op, root, Fault::Before, 0, 1);
+            assert_unreadable(run(&env));
+            let after = remote_bytes(&env);
+            assert!(after.iter().all(|object| before.contains(object)
+                || (new_intent && object.0 == names("seed/", TENANT)[2])));
+            assert!(env.data.names().is_empty());
+            assert!(!approved_local_receipt(&env).exists());
+            run(&env).unwrap();
+        }
+        let env = n5_before_authority(new_intent);
+        env.data.fault(Op::List, "sets/", Fault::Before, 0, 1);
+        assert_unreadable(run(&env));
+        assert!(env.data.names().is_empty());
+        run(&env).unwrap();
+    }
 }
 
 fn approved_local_receipt(env: &Env) -> PathBuf {
@@ -89,9 +337,13 @@ fn authority_read_error_unresolved_is_pending() {
 fn pristine_unsearchable_staging_is_pending() {
     let env = Env::new();
     let _fault = local_fault::arm(local_fault::Site::PristinePresent);
-    assert_unreadable(pristine(&env.input(), &names("seed/", TENANT)[0]));
+    assert_unreadable(pristine(
+        &env.input(),
+        &names("seed/", TENANT)[0],
+        &"0".repeat(32),
+    ));
     assert!(remote_bytes(&env).is_empty());
-    pristine(&env.input(), &names("seed/", TENANT)[0]).unwrap();
+    pristine(&env.input(), &names("seed/", TENANT)[0], &"0".repeat(32)).unwrap();
 }
 
 #[test]
@@ -527,9 +779,9 @@ fn fix_r5_changed_engine_receipt_refuses_before_publication_receipts() {
     use cloud::fake::Op;
     let env = Env::new();
     let staging = env.dir.path().to_path_buf();
+    let private = private_staging(&env);
     let seed_id = env.input().seed_id.to_owned();
     env.meta.hook(Op::Put, "seed-intent.json", move || {
-        let private = staging.join(format!("{seed_id}.seed-absent-v1"));
         let directory = if private.is_dir() { private } else { staging };
         let path = paths(&directory, &seed_id).unwrap().1;
         let mut bytes = std::fs::read(&path).unwrap();
@@ -1759,3 +2011,5 @@ fn b1_new_records_have_independent_canonical_goldens() {
         }
     }
 }
+#[path = "no_readers_authorization_k4_tests.rs"]
+mod k4_composition;
