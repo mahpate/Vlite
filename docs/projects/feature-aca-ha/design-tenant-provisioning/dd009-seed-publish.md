@@ -85,6 +85,11 @@ implies approval. Admission validates the pair before connecting and the
 disposable policy before any write. The ordinary engine configuration and
 engine `/1` receipt are unchanged, as are legacy publication `/1` bytes.
 
+Installation ID (batch 45, S7a finding 1): `--installation-id` must be 16
+lowercase hexadecimal characters, the archive runtime's format; any other is
+refused (`invalid_arguments`) before the target is read or anything is
+approved, seeded or written.
+
 Approved local effects use the private real directory
 `S' = {staging}/{seed_id}.seed-absent-v1-{d}/`, where `d` is the first
 32 lowercase hex characters of SHA-256 of the canonical approval-request
@@ -183,9 +188,9 @@ publication refusal.
 |---|---|
 | Before request | No approved origin; fresh preflight is required. |
 | Request, before `S'` | Exact request alone cannot resume effects: post-request pristine, create real `S'`, sync parent. Ambiguous legacy/history states remain refused on every retry. |
-| `S'`, before/during seed | Resume only inside the real directory; torn artifacts remain refused. |
+| `S'`, before/during seed | Resume only inside the real directory; torn artifacts remain refused. If the authority is missing, R2's history predicate runs again before it is created (N5). |
 | Seed, before intent | Verify the seed inside `S'`, retain its exact receipt and finalize intent. |
-| Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. |
+| Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. If the authority is missing, R2's history predicate runs again before it is created (N5). |
 | Claimed, no head | Refuse; only managed headless transfer can clear the claim. |
 | Head, before local/remote receipt | Verify the unextended seed baseline, without another claim/publication. |
 | Receipt, before authorization | Retain only the identical chain, then finalize authorization. |
@@ -888,3 +893,25 @@ strengthening and was not changed by it.
 (this worker is Windows), live Azure qualification, the full library suite,
 and older non-N5 mutation campaigns. No commit, push or branch switch was
 performed. **Gates stay NOT PASSED.**
+
+### Reviews and residuals
+
+S3's first-pass owner review accepted N5 with no High, Medium or Low finding,
+re-running the seed and seed_publication selector (189 passed, with and
+without `ha-fault-barriers`), `server_cli` (35) and its own mutants N5a-1 and
+N5b-2 (both killed). S5's final check approved it for landing.
+
+- **RN5-1 (accepted, no code change).** `publish_seed`'s own authority create
+  has no history predicate. It is reached only after the guarded resume read,
+  or if the authority is deleted externally *and* new history appears inside
+  the window between a passing predicate and `publish_seed`'s read.
+- **RN5-2 (outside N5; PRD owner's backlog).** The legacy unapproved flow still
+  creates a missing authority without R2, by its contract (Legacy step 2).
+  `legacy_preflight` refuses any prefix that holds a seed-origin object, so no
+  managed DD-009 target reaches it. Changing it would change the legacy
+  contract.
+- **Upgrade note.** An approved publication started before N5 cannot resume
+  after it: its unkeyed `S'` refuses with `LegacyOrigin` and is preserved
+  (`n5_legacy_unkeyed_directory_is_preserved_and_refused`). This fails closed,
+  and is acceptable because no production installation exists. An S8
+  environment holding such a run must use a fresh prefix.
