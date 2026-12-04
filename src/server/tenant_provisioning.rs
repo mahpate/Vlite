@@ -2934,6 +2934,8 @@ mod campaign_binding;
 // DD-009 decision 41: the D9 v1 readers behind G's `LiveBindings`.
 mod d9_readers;
 mod digest;
+// DD-009 decision 41 W6: post-checkpoint drv requests at fixed locators.
+mod drv_request;
 pub(super) mod guard;
 // DD-009 E7 packet B: the production no-reader sources (K3's `Sources`).
 pub(super) mod no_reader_sources;
