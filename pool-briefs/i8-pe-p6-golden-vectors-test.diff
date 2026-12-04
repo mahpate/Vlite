@@ -1,0 +1,80 @@
+diff --git a/src/server/tenant_provisioning/drv_request_tests.rs b/src/server/tenant_provisioning/drv_request_tests.rs
+index 00ad8716..61e4eaf1 100644
+--- a/src/server/tenant_provisioning/drv_request_tests.rs
++++ b/src/server/tenant_provisioning/drv_request_tests.rs
+@@ -521,3 +521,74 @@ fn marker_readback_store_errors_are_mapped_without_retry() {
+         assert_eq!(operations.0.lock().unwrap().puts, 1);
+     }
+ }
++
++
++// ---- coordinator verification only (never committed): S5's frozen golden envelopes ----
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CoordRef {
++    byte_length: u64,
++    media_type: String,
++    name: String,
++    raw_sha256: String,
++    retention_revision: String,
++}
++
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CoordXfer {
++    request: CoordRef,
++}
++
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CoordOp {
++    operation_id: String,
++}
++
++#[derive(Debug, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CoordD9 {
++    c4_packet: CoordRef,
++    candidate: CoordRef,
++    expected_candidate_digest: TaggedDigest,
++    idempotency_key: String,
++}
++
++fn coord_golden<V: serde::de::DeserializeOwned + Serialize>(step: &str, line: &str, len: usize, sha: &str) {
++    let bytes = line.as_bytes().to_vec();
++    assert_eq!(bytes.len(), len, "{step} length");
++    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha, "{step} sha256");
++    let memory = Memory::default();
++    memory.0.lock().unwrap().objects.insert(
++        format!("ev/requests/v1/{step}/0.json"),
++        (bytes, "\"etag\"".into()),
++    );
++    let b1 = TaggedDigest {
++        algorithm: "sha256".into(),
++        domain: "vlite.s8-c4-binding/1".into(),
++        value: "b1".repeat(32),
++    };
++    let request = read::<V>(
++        &memory,
++        "ev/",
++        &Expected {
++            run_id: "0123456789ab",
++            tenant_id: "0123456789abcdef0123456789abcdef",
++            binding_digest: &b1,
++            step,
++            n: 0,
++        },
++    )
++    .unwrap_or_else(|e| panic!("{step}: {}", e.message));
++    assert_eq!(request.raw_sha256, sha, "{step}");
++}
++
++#[test]
++fn coordinator_golden_vectors_are_accepted_byte_for_byte() {
++    coord_golden::<CoordD9>("d9", r##"{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"d9","tenant_id":"0123456789abcdef0123456789abcdef","values":{"c4_packet":{"byte_length":2048,"media_type":"application/json","name":"objects/c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4","raw_sha256":"c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4","retention_revision":"0x8DD0000000000001"},"candidate":{"byte_length":16384,"media_type":"application/json","name":"objects/cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca","raw_sha256":"cacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacaca","retention_revision":"0x8DD0000000000001"},"expected_candidate_digest":{"algorithm":"sha256","domain":"vlite.dd009-d9-candidate/1","value":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"},"idempotency_key":"1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"}}"##, 1071, "42102318c87c45c2766d61f11f5b98b93a549b998b0e168014921c04e700d5b4");
++    coord_golden::<CoordXfer>("xfer", r##"{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"xfer","tenant_id":"0123456789abcdef0123456789abcdef","values":{"request":{"byte_length":1024,"media_type":"application/json","name":"objects/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e","raw_sha256":"7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e","retention_revision":"0x8DD0000000000001"}}}"##, 552, "cda66f93e9ab57b530f20aad64c3240380b85120950e782989848a739d816a98");
++    coord_golden::<CoordOp>("work", r##"{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"work","tenant_id":"0123456789abcdef0123456789abcdef","values":{"operation_id":"fedcba9876543210fedcba9876543210"}}"##, 335, "2b10ee17a5b2201ba06dd118cbfb9c9664fa8194f272345f6815f147134e0358");
++    coord_golden::<CoordOp>("stage", r##"{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"stage","tenant_id":"0123456789abcdef0123456789abcdef","values":{"operation_id":"fedcba9876543210fedcba9876543210"}}"##, 336, "d9e562d47b67e879a77f9d4df2fe645e8c81fb677afc5fdad9df53df028ee97f");
++    coord_golden::<CoordXfer>("xfer", r##"{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"xfer","tenant_id":"0123456789abcdef0123456789abcdef","values":{"request":{"byte_length":1024,"media_type":"application/json","name":"objects/7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e","raw_sha256":"7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e","retention_revision":"\"0x8DD0000000000001\""}}}"##, 556, "7ae8e30e42a340cfa7435eab7e088cb1a8ebf9e9a0e9fc5c0fb84293f369d563");
++}
+\ No newline at end of file
