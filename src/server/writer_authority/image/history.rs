@@ -564,10 +564,11 @@ impl History {
     }
 
     /// Publishes this attempt's claim request, immediately before its one
-    /// claim CAS. A refusal sends no CAS; the caller quarantines the attempt.
-    /// A published request is write-ahead: the CAS may or may not follow
-    /// (pool review 5f67da02 F2).
-    pub(in crate::server) fn request_claim(&self, now_ms: u64) -> Result<(), String> {
+    /// claim CAS, and returns it: decision 38 publishes the same request,
+    /// with the same bytes, as its central twin. A refusal sends no CAS; the
+    /// caller quarantines the attempt. A published request is write-ahead:
+    /// the CAS may or may not follow (pool review 5f67da02 F2).
+    pub(in crate::server) fn request_claim(&self, now_ms: u64) -> Result<ClaimRequest, String> {
         let attempt = &self.registration.attempt;
         let request = ClaimRequest {
             schema: CLAIM_REQUEST_SCHEMA.into(),
@@ -583,7 +584,8 @@ impl History {
             &format!("{}.claim.json", attempt.nonce),
             &bytes,
             "claim request",
-        )
+        )?;
+        Ok(request)
     }
 
     /// Writes `name` create-new in the staging directory and syncs it, then

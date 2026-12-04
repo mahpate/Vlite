@@ -160,10 +160,10 @@ The request is write-ahead: the CAS may have been sent, and an absent receipt is
 
 ## 6. Start-side wiring (S2, decision 38 item 3d)
 
-1. After the nonce and its paths, and before the reservation: `Membership::open(authority store, prefix, E)?.register(draft)?`.
-   - This adds one `?` exit to `prepare_image`, so S8-03's pinned exit list is re-derived in the same batch.
+1. After the nonce, the announcement and the `Context`, and before the reservation: `register_member(...)?`, which opens epoch E's `Membership` and registers the draft.
+   - This adds one `?` exit to `prepare_image`, after the base check. S8-03's guard (`s8-scenarios.test.ps1`) pins `prepare_image`'s exits only up to the base check, so its list is unchanged. The design note's expected re-derivation is not needed, and the guard is run to confirm it.
    - `refusal_status` maps `writer_image_membership_sealed` to 409, and gets its cross-check entry, its HA-ACA runbook row and its interface section 10 row.
-2. Before the claim CAS, and after the local `history/<nonce>.claim.json`: `request_claim(&request)`. A refusal is handled as the local twin's refusal at that step is (quarantine at `restored`).
+2. Before the claim CAS, and after the local `history/<nonce>.claim.json`: `request_claim(&request)`, where `request` is the local request that `History::request_claim` now returns, so both objects hold the same bytes. A refusal is handled as the local twin's refusal at that step is (quarantine at `restored`, no CAS).
 3. The claimant's own member is in E's chain before it claims. Its central claim request is published before its CAS.
 
 ## 7. Work split
