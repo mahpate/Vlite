@@ -71,7 +71,7 @@ function Get-VLiteS8GetCommand([string]$Phase, [string]$Step, [string]$Id, [stri
 
 function Get-VLiteS8OperationCommand([string]$Phase, [string]$Step) {
     $command = New-VLiteS8ArmCommand $Phase $Step 'GET' "/subscriptions/$script:VLiteS8Subscription/<validated-operation-path-and-query>" 'until-operation-terminal'
-    $command.when = '201/202 operation header: Azure-AsyncOperation by status until Succeeded, Failed or Canceled, else Location by 202 until 200/204; validate the ARM HTTPS URL and journal it with its kind before bounded polls; refuse a failure'
+    $command.when = '201/202 operation header: Azure-AsyncOperation by status until Succeeded, Failed or Canceled, else Location by 202 until 200/204; validate the ARM HTTPS URL and journal it with its kind before bounded polls; refuse a failure except the known terminal Failed job creates covered by the two conditional retry branches'
     return $command
 }
 
@@ -101,10 +101,38 @@ function Get-VLiteS8CreateCommands([string]$Phase, $Plan, $Entry) {
     $path = Get-VLiteS8ArmExactPath $Entry.id
     $put = New-VLiteS8ArmCommand $Phase $operation 'PUT' $path 'create' $body
     $put.headers = @{ 'If-None-Match' = '*' }
-    return ,@((New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'absence'), $put,
+    $commands = @((New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'absence'), $put,
         (Get-VLiteS8OperationCommand $Phase $operation),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'until-present'),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'readback'))
+    if ($Entry.type -ceq 'Microsoft.App/jobs') { $commands += Get-VLiteS8JobRetryCommands $Phase $Entry $body }
+    return ,$commands
+}
+
+function Get-VLiteS8JobRetryCommands([string]$Phase, $Entry, $Body) {
+    $base = Get-VLiteS8OperationId $Entry
+    $path = Get-VLiteS8ArmExactPath $Entry.id
+    return ,@(foreach ($retry in 1, 2) {
+        $operation = "$base-retry$retry"
+        $bodyCopy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Body)
+        $bodyCopy.operationId = $operation
+        $delete = New-VLiteS8ArmCommand $Phase $operation 'DELETE' $path 'delete'
+        $delete.headers = @{ 'If-Match' = '<last-ownership-readback-etag-if-returned>' }
+        $put = New-VLiteS8ArmCommand $Phase $operation 'PUT' $path 'create' $bodyCopy
+        $put.headers = @{ 'If-None-Match' = '*' }
+        foreach ($command in @((Get-VLiteS8GetCommand $Phase $operation $Entry.id 'readback'), $delete,
+            (Get-VLiteS8OperationCommand $Phase $operation),
+            (Get-VLiteS8GetCommand $Phase $operation $Entry.id 'until-absent'),
+            (Get-VLiteS8GetCommand $Phase $operation $Entry.id 'absence'),
+            (Get-VLiteS8GetCommand $Phase $operation $Entry.id 'absence'), $put,
+            (Get-VLiteS8OperationCommand $Phase $operation),
+            (Get-VLiteS8GetCommand $Phase $operation $Entry.id 'until-present'),
+            (Get-VLiteS8GetCommand $Phase $operation $Entry.id 'readback'))) {
+            $command.retry = $retry
+            $command.condition = "Only after known terminal Failed attempt $retry; retain both bodies, ledger conditional deletion, confirm exact 404 before another Planned/Dispatched PUT; never replay on resume"
+            $command
+        }
+    })
 }
 
 function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
@@ -131,10 +159,11 @@ function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
     $put.headers = @{ 'If-None-Match' = '*' }
     $delete = New-VLiteS8ArmCommand 'step' $operation 'DELETE' $path 'delete'
     $delete.headers = @{ 'If-Match' = '<last-ownership-readback-etag-if-returned>' }
-    return ,@((New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence'), $put,
+    return ,(@((New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence'), $put,
         (Get-VLiteS8OperationCommand 'step' $operation),
         (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'until-present'),
-        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'readback'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'readback')) +
+        (Get-VLiteS8JobRetryCommands 'step' $entry $body) + @(
         (New-VLiteS8ArmCommand 'step' $operation 'POST' (Get-VLiteS8ArmJobPath $entry.id 'start') 'start'),
         (New-VLiteS8ArmCommand 'step' $operation 'GET' $list 'until-listed'),
         (New-VLiteS8ArmCommand 'step' $operation 'GET' $execution 'execution'),
@@ -145,7 +174,7 @@ function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
         (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'readback'), $delete,
         (Get-VLiteS8OperationCommand 'step' $operation),
         (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'until-absent'),
-        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence'))
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence')))
 }
 
 function Get-VLiteS8RunLedgerOrder($Plan) {
