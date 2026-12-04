@@ -112,6 +112,8 @@ pub use writer_authority::image::probe::command as writer_image_probe;
 pub use writer_authority::{WriterAuthority, authority_command};
 
 #[doc(hidden)]
+pub use writer_authority::image::membership::harness::membership_azurite_race;
+#[doc(hidden)]
 pub use writer_authority::image::reader::{
     AttemptClaim, AttemptOutcome, AttemptView, read_attempt, read_attempts,
 };

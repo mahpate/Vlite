@@ -500,7 +500,8 @@ class Policy(unittest.TestCase):
         targets = re.search(r"\n      HA_AZURITE_TARGETS: (.+)\n", job).group(1).split()
         self.assertEqual(targets, ["cloud_backup_azurite", "gateway_azurite", "reader_apply_azurite",
                                    "writer_authority_azurite", "ha_chaos_azurite", "ha_disposable_writer_azurite",
-                                   "ha_disposable_writer_admission", "authority_bootstrap_azurite"])
+                                   "ha_disposable_writer_admission", "authority_bootstrap_azurite",
+                                   "writer_membership_azurite"])
         steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
         # The legacy targets keep their ordinary `server` build; only the S7 target, S3's S7 rows target (which
         # loads the S7 harness) and the S7 bootstrap target (`authority prepare-transfer`, a barrier-only verb)

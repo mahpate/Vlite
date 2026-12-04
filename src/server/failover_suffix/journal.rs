@@ -136,6 +136,14 @@ fn suffix_owned(journal: &Journal, owned: &SuffixOwned) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// The log moved past the reference a single-flight step validated.
+fn tail_changed() -> ApiError {
+    conflict(
+        "suffix_tail_changed",
+        "the suffix log changed after it was validated; read it again",
+    )
+}
+
 fn uncancelled(owned: &SuffixOwned) -> Result<(), ApiError> {
     if owned.cancellation_requested() {
         return Err(conflict(
@@ -333,6 +341,31 @@ impl Operations {
         owned: &SuffixOwned,
         event: &contract::SuffixEvent,
     ) -> Result<contract::EventRef, ApiError> {
+        self.append_suffix_event_at(owned, event, None)
+    }
+
+    /// The E7 entry requirement (E6 review 8323edf5 ruling 3, per-grant
+    /// single flight): [`Self::append_suffix_event`], only while the log's
+    /// last reference is still exactly `tail`, the one the caller
+    /// validated. No event the same grant appends meanwhile can come
+    /// between that validation and `event`. A lost acknowledgement is
+    /// adopted only as `tail`'s direct successor. Anything else refuses
+    /// `suffix_tail_changed` and writes nothing.
+    pub(in crate::server) fn append_suffix_event_after(
+        &self,
+        owned: &SuffixOwned,
+        event: &contract::SuffixEvent,
+        tail: &contract::EventRef,
+    ) -> Result<contract::EventRef, ApiError> {
+        self.append_suffix_event_at(owned, event, Some(tail))
+    }
+
+    fn append_suffix_event_at(
+        &self,
+        owned: &SuffixOwned,
+        event: &contract::SuffixEvent,
+        tail: Option<&contract::EventRef>,
+    ) -> Result<contract::EventRef, ApiError> {
         if !identity_matches(event.identity(), &owned.intent, &owned.state)?
             || event.identity().attempt != owned.attempt()
             || event.identity().fence != owned.fence_generation()
@@ -347,6 +380,12 @@ impl Operations {
                 suffix_owned(journal, owned)?;
                 let log = self.suffix_log(journal)?;
                 if let Some(last) = log.events.last().filter(|last| last.event == *event) {
+                    if tail.is_some_and(|tail| {
+                        last.reference.parent.as_ref() != Some(&tail.digest)
+                            || last.reference.sequence != tail.sequence + 1
+                    }) {
+                        return Err(tail_changed());
+                    }
                     return Ok((
                         None,
                         contract::EventRef {
@@ -366,6 +405,9 @@ impl Operations {
                         "suffix_capacity",
                         "the suffix event history is full",
                     ));
+                }
+                if tail.is_some_and(|tail| log.references.last() != Some(tail)) {
+                    return Err(tail_changed());
                 }
                 let payload = contract::EventPayload {
                     schema: contract::EVENT_SCHEMA.to_owned(),
@@ -474,10 +516,18 @@ impl Operations {
         Ok(contract::SuffixLog { references, events })
     }
 
+    /// Closes the suffix `owned` holds with `completion`, over exactly the
+    /// `SealPrepared` reference `sealed` that the seal committed or
+    /// validated. Inside the journal's compare-and-swap, that event must
+    /// still be the log's last, and be this owner's (the E7 entry
+    /// requirement, per-grant single flight). An event the same grant
+    /// appended after it refuses `suffix_tail_changed`, so the suffix never
+    /// closes over a tail its seal did not validate.
     pub(in crate::server) fn close_transfer_suffix(
         &self,
         owned: &SuffixOwned,
         completion: &ResolvedSuffixCompletion,
+        sealed: &contract::EventRef,
     ) -> Result<(), ApiError> {
         uncancelled(owned)?;
         if !contract::digest(completion.digest()) {
@@ -485,7 +535,7 @@ impl Operations {
         }
         self.update_journal_at(owned.operation_id(), Some(owned.fence.epoch), |journal| {
             suffix_owned(journal, owned)?;
-            self.suffix_log(journal)?;
+            let log = self.suffix_log(journal)?;
             if journal
                 .steps
                 .iter()
@@ -495,6 +545,15 @@ impl Operations {
                     "prior_action_unknown",
                     "settle every action before closing the suffix",
                 ));
+            }
+            let owners_seal = matches!(
+                log.events.last().map(|payload| &payload.event),
+                Some(contract::SuffixEvent::SealPrepared { identity, .. })
+                    if identity.attempt == owned.attempt()
+                        && identity.fence == owned.fence_generation()
+            );
+            if !owners_seal || log.references.last() != Some(sealed) {
+                return Err(tail_changed());
             }
             let mut next = journal.clone();
             next.closed = true;
