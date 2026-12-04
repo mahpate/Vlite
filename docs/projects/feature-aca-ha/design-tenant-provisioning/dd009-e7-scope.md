@@ -68,7 +68,7 @@ The pool implements R, S, K, B, V and G on item 0. I reviews each lane as owner 
 
 | Lane (accountable) | Exclusive new files | Exclusive hunks in existing files |
 |---|---|---|
-| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs` | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
+| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs` | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `failover_phase_two.rs` (S5's own file): the journal-only claim check the resolver shares with the driver (section 7). In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
 | **R** (S5) | `control_state_suffix.rs`, `tenant_provisioning/guard_suffix.rs`, `failover_suffix/route_adapter.rs`, `failover_suffix/route_adapter_tests.rs` | In `control_state.rs`, beyond item 0's declaration: the optional transfer provenance and resource-fence state, the E4 and reservation atomic linkage, the takeover and history accessor, the conditional-write integration, and focused inline tests. In `tenant_provisioning/guard.rs`, beyond the declaration: the fence-aware handoff helper and version envelope, with no change to the generic guard's semantics. |
 | **S** (S2 C) | `failover_suffix/startup_adapter.rs`, `failover_suffix/startup_adapter_tests.rs` | None. No edit to S2's in-flight C2c, C2d or startup files; a missing producer accessor is S2's serialized follow-up. |
 | **A** (S3 B2) | `failover_suffix/admission_adapter_tests.rs` | None. S3's `Adapter` is the port, with no duplicate and no `writer_admission.rs` change. Its route binding generation comes from the trusted plan and profile, never L or A. |
@@ -298,7 +298,7 @@ From the design's section 7. Its hour ranges are inferred effort, not dates.
 | `...::suffix::qualification::tests::item0_every_d9_literal_is_closed` | each literal, changed, is refused |
 | `...::suffix::qualification::tests::item0_the_d9_wire_denies_unknown_fields_and_other_prerequisite_counts` | an extra field at ten levels, and two or four prerequisites, are refused |
 | `...::suffix::qualification::tests::item0_the_record_api_and_the_verifier_refuse` | `acceptance_key`, `publish_acceptance`, `read_acceptance` and `verify` refuse `qualification_missing` |
-| `...::suffix::production::tests::item0_the_reservation_resolver_refuses` | I's reservation resolver refuses |
+| `...::suffix::production::tests::item0_the_reservation_resolver_refuses` | I's reservation resolver refuses (superseded by lane I's tests, section 7) |
 
 `...` is `failover::operations::phase_two::lifecycle`.
 
@@ -309,3 +309,51 @@ From the design's section 7. Its hour ranges are inferred effort, not dates.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean.
 - `node --test tests/admin_tools.test.cjs`, `python tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass.
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 568 passed.
+
+## 7. Lane I: the reservation context
+
+`resolve_suffix_reservation`, frozen by item 0, now resolves the reservation T ran under. It is history, never a grant: it writes nothing and returns no dispatch, reservation or authority capability.
+- It reads the phase-two journal object of `phase_two_id`. The SHA-256 of its exact bytes must equal T's receipt, `TransferLanded::receipt()`.
+- It decodes the record and validates it with the journal's own validation, which checks the seal. The record must carry a `TransferPrepared` terminal and its execution.
+- The sealed reservation's target must equal `expected_target`, including its lifecycle generation.
+- It re-reads the retained claim through `claim_holds`. The claim must be exactly the sealed reservation, at a generation nothing in the target's reservation directory supersedes.
+- It returns the claim's name and the generation.
+
+A read that cannot settle now is 503 `transfer_indeterminate`; every other refusal is 409 `transfer_refused`. Either way the suffix takes no step and custody stays held.
+
+**No production phase-two adapter.** `Driver::check_claim` and `Driver::check_superseded` now delegate to the journal-only free functions `claim_holds` and `not_superseded` in `failover_phase_two.rs`. Their bodies moved unchanged. The resolver calls them directly, so nothing implements `OfflineAdapter` outside tests.
+
+**Tests**, under `server::failover::operations::phase_two::lifecycle::suffix::production`: 6. Item 0's `item0_the_reservation_resolver_refuses` is superseded; its file now holds these.
+
+| Test | Pins |
+|---|---|
+| `lane_i_resolves_the_reservation_t_ran_under` | the claim's name and generation, for the fixture's real landed T |
+| `lane_i_refuses_another_receipt_or_target` | another receipt, target ID or lifecycle generation is 409, and nothing is written |
+| `lane_i_refuses_a_record_t_did_not_seal` | the dispatched `Reconciling` record, under its own digest, is 409 (the stage reader accepts it as dispatched) |
+| `lane_i_refuses_a_forged_seal` | a `TransferPrepared` whose terminal digest does not verify, under its own digest, is 409 |
+| `lane_i_refuses_a_missing_corrupt_foreign_or_superseded_claim` | each of five claim tamperings is 409 |
+| `lane_i_an_unreadable_record_or_claim_is_indeterminate` | an unknown read of the record, the claim directory or the claim is 503; the authentic inputs then resolve |
+
+**Red.**
+- Tests first, against item 0's refusing stub: the success test and `lane_i_refuses_another_receipt_or_target` failed with `qualification_missing`. The three refusal tests then asserted only `is_err`, and passed, as a refusing stub must.
+- LI-STUB replays the stub against the final tests, which assert the exact status and code. All 6 fail by assertion.
+
+**Mutants.** Each is one exact text replacement (`mutate2.ps1`, `mutations-lanei.ps1` in the S5 session files), run under `server::failover::operations::phase_two`. Killed means a test assertion failed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| LI-STUB | the resolver's body back to item 0's refusal | all 6 `lane_i_` tests |
+| LI-M1 | `if format!("{:x}", Sha256::digest(&blob.bytes)) != receipt {` → `if false && ...` | `lane_i_refuses_another_receipt_or_target` |
+| LI-M2 | `let (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) =` → `let (_, Some(execution)) =` | `lane_i_refuses_a_record_t_did_not_seal` |
+| LI-M3 | `if reservation.target != *expected_target {` → `if false && ...` | `lane_i_refuses_another_receipt_or_target` |
+| LI-M4 | drop `claim_holds(journal, reservation)?;` | `lane_i_refuses_a_missing_corrupt_foreign_or_superseded_claim`, `lane_i_an_unreadable_record_or_claim_is_indeterminate` |
+| LI-M5 | drop `validate_record(&record, id)?;` | `lane_i_refuses_a_forged_seal` |
+| LI-M6 | `Error::Indeterminate`/`Journal(Indeterminate \| Unavailable)` arm → `_ if false =>` (every error 409) | `lane_i_an_unreadable_record_or_claim_is_indeterminate` |
+| LI-M7 | `generation: reservation.generation,` → `generation: reservation.generation + 1,` | `lane_i_resolves_the_reservation_t_ran_under` |
+| LI-M8 | in `claim_holds` (shared with the driver), drop `not_superseded(journal, expected)?;` | 10: the two `lane_i_` claim tests, and 8 phase-two tests, including `phase_two_every_acting_transition_rechecks_the_reservation_claim` and `phase_two_superseded_or_tampered_generation_refuses_every_step` |
+
+**Validation**, run as `4a71dadc`; the amend that recorded it changed only this paragraph:
+- `cargo test --locked --features server --lib --no-fail-fast`: 3667 passed, 0 failed, 10 ignored.
+- `cargo test --locked --features server --test server_guard_differential`: 23 passed.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean.
+- `node --test tests/admin_tools.test.cjs`, `python tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass.

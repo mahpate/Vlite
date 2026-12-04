@@ -6,12 +6,12 @@
 //! validation; it adds no decoder of its own. Its result is history, never
 //! a grant: no dispatch, reservation or authority-mutation capability.
 //!
-//! Item 0 scaffold (`dd009-e7-scope.md`): the resolver refuses until lane I
-//! implements it.
+//! It has no production caller yet: lane I's runner composes it.
 #![allow(dead_code)]
 
 use super::*;
 use crate::server::{ApiError, cloud_backup::ObjectStore};
+use axum::http::StatusCode;
 use std::sync::Arc;
 
 /// The reservation T ran under, observed read-only. Only
@@ -43,18 +43,71 @@ impl SuffixReservation {
 ///   reservation, and no newer generation may exist in the target's
 ///   reservation directory.
 ///
-/// Returns the reservation, or refuses. Refuses until lane I implements
-/// it.
+/// Returns the reservation, or refuses: `transfer_indeterminate` (503)
+/// when a read cannot settle now, otherwise `transfer_refused` (409).
+/// Either way the suffix takes no step and custody stays held.
 pub(in crate::server) fn resolve_suffix_reservation(
     journal: (Arc<dyn ObjectStore>, String),
     phase_two_id: &str,
     expected_target: &TargetBinding,
     exact_landed_digest: &str,
 ) -> Result<SuffixReservation, ApiError> {
-    let _ = (journal, phase_two_id, expected_target, exact_landed_digest);
-    Err(ApiError::new(
-        axum::http::StatusCode::CONFLICT,
-        "qualification_missing",
-        "DD-009 E7 lane I: the suffix reservation resolver is not implemented yet, so the steps after T do not run",
-    ))
+    let (store, prefix) = journal;
+    let journal = OperationJournal::new(store, prefix).map_err(|error| unresolved(error.into()))?;
+    resolve(&journal, phase_two_id, expected_target, exact_landed_digest).map_err(unresolved)
+}
+
+fn resolve(
+    journal: &OperationJournal,
+    id: &str,
+    expected_target: &TargetBinding,
+    receipt: &str,
+) -> Result<SuffixReservation, Error> {
+    let name = journal.object_name(id)?;
+    let blob = journal
+        .store
+        .get(&name, super::super::MAX_RECORD_BYTES)
+        .map_err(|error| match error {
+            StoreError::NotFound => Error::MissingProof,
+            StoreError::Unknown(_) => Error::Indeterminate,
+            _ => Error::Journal(OperationError::Unavailable),
+        })?;
+    // T's receipt is the digest of these exact sealed bytes.
+    if format!("{:x}", Sha256::digest(&blob.bytes)) != receipt {
+        return Err(Error::Binding);
+    }
+    let record = super::super::decode_record(&blob.bytes)?;
+    validate_record(&record, id)?;
+    let (Some(TerminalOutcome::TransferPrepared { .. }), Some(execution)) =
+        (&record.status.terminal, &record.execution)
+    else {
+        return Err(Error::Invalid);
+    };
+    let reservation = &execution.reservation;
+    if reservation.target != *expected_target {
+        return Err(Error::Binding);
+    }
+    claim_holds(journal, reservation)?;
+    Ok(SuffixReservation {
+        reservation_id: reservation_name(&journal.prefix, reservation)?,
+        generation: reservation.generation,
+    })
+}
+
+fn unresolved(error: Error) -> ApiError {
+    match error {
+        Error::Indeterminate
+        | Error::Journal(OperationError::Indeterminate | OperationError::Unavailable) => {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transfer_indeterminate",
+                "the reservation T ran under could not be read now; the suffix takes no step and custody stays held",
+            )
+        }
+        _ => ApiError::new(
+            StatusCode::CONFLICT,
+            "transfer_refused",
+            "the sealed record and its retained reservation claim do not name the reservation T ran under (missing, unsealed, foreign or superseded); the suffix takes no step and custody stays held",
+        ),
+    }
 }
