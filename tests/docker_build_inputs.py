@@ -1,5 +1,6 @@
 """Keep Rust build-script, protobuf and workspace inputs available to container builds."""
 from pathlib import Path
+import posixpath
 import re
 import tomllib
 import unittest
@@ -80,6 +81,24 @@ class DockerInputs(unittest.TestCase):
                 self.assertTrue(any(
                     needed == rule or (rule.endswith("/**") and needed.startswith(rule[:-2])) for rule in allowed))
 
+    def test_test_stage_copies_every_embedded_file(self):
+        # include_bytes! and include_str! read their files at compile time, so the test stage needs every one.
+        stages = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n").split("FROM source AS test\n")[0]
+        copied = [match.group(1) for line in stages.splitlines() if (match := re.fullmatch(r"COPY (\S+) \./\1", line.strip()))]
+        allowed = [rule[1:] for rule in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines() if rule.startswith("!")]
+        embedded = set()
+        for directory in ("src", "tests", "crates"):
+            for path in (ROOT / directory).rglob("*.rs"):
+                base = path.relative_to(ROOT).parent.as_posix()
+                for literal in re.findall(r'include_(?:bytes|str)!\(\s*"([^"]+)"\s*,?\s*\)', path.read_text(encoding="utf-8")):
+                    embedded.add(posixpath.normpath(posixpath.join(base, literal)))
+        self.assertGreater(len(embedded), 40, "the include scan found too few files; check the pattern")
+        for needed in sorted(embedded):
+            with self.subTest(embedded=needed):
+                self.assertTrue((ROOT / needed).is_file())
+                self.assertTrue(any(needed == source or needed.startswith(source + "/") for source in copied))
+                self.assertTrue(any(
+                    needed == rule or (rule.endswith("/**") and needed.startswith(rule[:-2])) for rule in allowed))
     def test_release_images_build_only_the_shipped_binaries(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("ARG VLITE_IMAGE_BINS=all\n", dockerfile.replace("\r\n", "\n"))
