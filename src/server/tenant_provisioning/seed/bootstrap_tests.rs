@@ -14,10 +14,10 @@ const ID: &str = "0123456789abcdef0123456789abcdef";
 const PREFIX: &str = "seed/";
 const KEY: &str = "seed/authority.json";
 
-struct Env {
-    dir: tempfile::TempDir,
-    meta: Arc<Memory>,
-    data: Arc<Memory>,
+pub(super) struct Env {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) meta: Arc<Memory>,
+    pub(super) data: Arc<Memory>,
     authority: AuthorityStore,
     sets: Sets,
     guards: Guards,
@@ -26,7 +26,7 @@ struct Env {
 }
 
 impl Env {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let meta = Arc::new(Memory::default());
         let data = Arc::new(Memory::default());
         Self {
@@ -41,7 +41,7 @@ impl Env {
         }
     }
 
-    fn input(&self) -> Publish<'_> {
+    pub(super) fn input(&self) -> Publish<'_> {
         Publish {
             authority: &self.authority,
             sets: &self.sets,

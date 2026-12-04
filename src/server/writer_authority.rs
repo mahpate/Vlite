@@ -27,6 +27,7 @@ pub(in crate::server) mod image;
 /// DD-009 decision 22(d): a REST request's fault-barrier site.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(in crate::server) mod request_site;
+mod seed_publication;
 
 /// DD-009 S7 bootstrap: `prepare-transfer` and its flags exist only in test
 /// and fault-barrier builds, so a release build's usage never names them.
@@ -49,7 +50,7 @@ macro_rules! bootstrap_usage {
 const AUTHORITY_USAGE: &str = concat!(
     "vlite-server authority init|show|seed-publish",
     bootstrap_usage!(verb),
-    " --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>]",
+    " --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]",
     bootstrap_usage!(flags),
 );
 
@@ -143,6 +144,8 @@ fn authority_command_with(
                 "--staging-dir",
                 "--seed-id",
                 "--dimensions",
+                "--tenant-id",
+                "--approve-no-readers",
             ]),
             #[cfg(any(test, feature = "ha-fault-barriers"))]
             "prepare-transfer" => allowed.extend(bootstrap::FLAGS),
@@ -150,7 +153,7 @@ fn authority_command_with(
         }
         let mut values = flags(&args[1..], &allowed, AUTHORITY_USAGE)?;
         if verb == "seed-publish" {
-            return seed_publish(values, connect);
+            return seed_publication::command(values, connect);
         }
         #[cfg(any(test, feature = "ha-fault-barriers"))]
         if verb == "prepare-transfer" {
@@ -204,75 +207,6 @@ fn authority_command_with(
         json!({"event": "authority_command", "verb": verb, "outcome": outcome}).to_string(),
     );
     result
-}
-
-/// `authority seed-publish` (DD-009 S5 23(c)): every input is validated and
-/// the archive policy admitted against the connected target before the
-/// facade seeds or writes anything. The lineage and the writer ID are the
-/// protocol's outputs, so neither is an input, and the seed is never
-/// encrypted. It prints the facade's receipt; nothing serves or listens.
-fn seed_publish(
-    mut values: std::collections::BTreeMap<&'static str, OsString>,
-    connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
-) -> Result<Value, String> {
-    let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {AUTHORITY_USAGE}");
-    let api = |error: ApiError| format!("{}: {}", error.code, error.message);
-    let mut required = |name: &str| {
-        values
-            .remove(name)
-            .ok_or_else(|| usage(&format!("{name} is required")))
-    };
-    let target = PathBuf::from(required("--target-file")?);
-    let installation = utf8("--installation-id", required("--installation-id")?)?;
-    let scope = utf8("--scope-id", required("--scope-id")?)?;
-    let policy = PathBuf::from(required("--archive-policy-file")?);
-    let staging = PathBuf::from(required("--staging-dir")?);
-    let seed_id = required("--seed-id")?
-        .into_string()
-        .ok()
-        .filter(|id| super::tenant_provisioning::is_hex(id, 32))
-        .ok_or_else(|| usage("--seed-id must be 32 lowercase hexadecimal characters"))?;
-    // Any run of digits parses; one too large for usize is refused below as
-    // unsupported dimensions, like any other count out of range.
-    let dimensions = required("--dimensions")?
-        .into_string()
-        .ok()
-        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
-        .ok_or_else(|| usage("--dimensions must be a decimal integer"))?
-        .parse::<usize>()
-        .unwrap_or(usize::MAX);
-    let publication = super::tenant_provisioning::SeedPublication::new(
-        installation,
-        scope,
-        staging,
-        seed_id,
-        dimensions,
-    )
-    .map_err(api)?;
-    let key = values.remove("--shared-key-file").map(PathBuf::from);
-    let authority = connect(&target, key.as_deref())?;
-    // Admitted as a disposable writer's start admits it (CR-S3-1), and
-    // captured as its runtime captures it, with this admission as the
-    // revision.
-    let policy = super::backup_policy::read_writer_policy(&policy).map_err(|e| e.to_string())?;
-    super::backup_policy::check_writer_target(&policy.target, &authority.target).map_err(api)?;
-    if policy.disposable_writer.is_none() {
-        return Err("invalid_arguments: archive_policy_invalid: seed publication needs a disposable writer policy (disposable_writer.max_unarchived_commits and max_unarchived_bytes)".into());
-    }
-    let capture = super::backup_policy::Admitted {
-        policy,
-        revision: Some(super::admin::now_ms() as u64),
-    }
-    .capture()
-    .map_err(api)?;
-    publication
-        .publish(
-            &authority.store,
-            &authority.sets,
-            &Guards::of(&authority.store),
-            &capture,
-        )
-        .map_err(api)
 }
 
 /// Unclaimed authority connection used only by the server binary.
