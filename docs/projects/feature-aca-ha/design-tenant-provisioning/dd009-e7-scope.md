@@ -440,8 +440,8 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     K's ABSENT `plan()`:
     - `A` is the checkpointed plan's when K's ledger has one, because resume and `check_sources` require that exact plan. Otherwise it is `control_generation() + 1`. Only inside the adapter's `supersede` is `A` planned afresh, as `control_generation() + 1`, which must exceed the checkpointed `A`.
     - `route.sha256` is `control_state::route_digest(target_route(startup))`, for the `startup` K received in `binding(identity, startup)`. `readers` is empty, and `binding_generation` comes from the binding.
-    - The inventory is exactly the closures K3's `authenticate` requires: the base in current, and the head (K1's anchor) in replacement.
-    - `desired` is 0 and every list is empty. Holds are K-ledger only (AB2), and `hold()` stays `Unavailable` for `ReaderEnrollment`.
+    - ~~The inventory is exactly the closures K3's `authenticate` requires: the base in current, and the head (K1's anchor) in replacement.~~ **Superseded by note 2:** the ABSENT inventory is WP-B1's approved-empty inventory, with `current` and `replacement` empty too.
+    - `desired` is 0 and every list is empty. ~~Holds are K-ledger only (AB2)~~ (an ABSENT plan holds nothing, note 2), and `hold()` stays `Unavailable` for `ReaderEnrollment`.
     - `live_route()` serves `route()` and `check_route`.
   - **V (lane V request 2).**
 
@@ -508,13 +508,13 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
   - B reads every `ArtifactRef` through `evidence()` under its prefix, with `If-Match: retention_revision`.
   - The binding is unchanged.
 - **The coordinator's rulings on lane K round 1, recorded.**
-  - **AB2, for ABSENT only.** Holds are K-ledger only: create-only, with a fixed ID, released only after Drained. Residual: GC is not hold-aware.
+  - **AB2, for ABSENT only.** Holds are K-ledger only: create-only, with a fixed ID, released only after Drained. Residual: GC is not hold-aware. *(Withdrawn for ABSENT by note 2: an ABSENT plan names no closure, so it holds nothing.)*
   - **AB3.**
     - B's single use is keyed by `invocation_id` and bound to exactly one `SuffixLiveStage`, the grant's.
     - Re-verification within the grant (the same `invocation_id` and identical stage bytes) adopts the existing journal record after an exact readback. Anything else refuses.
     - Freshness (300 s, with 30 s skew) is re-checked on every call.
     - B adds one test, and K one with a real authorizer.
-  - **AB4.** `archive_reference` becomes production for ABSENT only. The Handoff domain stays gated until the archive owner states completeness. **The completeness statement** is defined here:
+  - **AB4.** `archive_reference` becomes production for ABSENT only. The Handoff domain stays gated until the archive owner states completeness. *(Note 2 withdraws the ABSENT use: an ABSENT plan reads no closure. `Sets::ha_head_objects` and the completeness statement stay, for Handoff.)* **The completeness statement** is defined here:
     - For a head H, a reader of H reads exactly `manifest.json`, `objects/{d}` for each object the manifest names, each checkpoint's segment and bundle, and the index.
     - Its executable check copies only those objects into an empty store, opens it at H, and reads everything.
     - GC must protect unreleased K-ledger holds before Handoff relies on them.
@@ -572,6 +572,60 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     | A3-M32: the stage's operation ID unchecked | `if !stage_id(operation_id) \|\| !stage_id(attempt_id) \|\| …` → the same without `!stage_id(operation_id) \|\|` | `the_transfer_stage_is_in_the_packets_grammar` |
     | A3-M33: fence 0 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(0..=MAX_SAFE_INTEGER).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
     | A3-M34: fences above 2^53-1 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(1..=u64::MAX).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
+
+**Amendment 3, note 1 (decision 39): the suffix custody owns V's membership seal.** This settles S2's V round 2 finding V2-1 (Medium; liveness, not safety; reproduced by S2).
+- **The finding.** V's `ClassificationAdapter::sealed()` called `custody.check(inputs.lifecycle)` before `Membership::seal`. `check` accepts only a lifecycle that `expected_lifecycle` returned, and that needs a `VolumeRoundRef`, which exists only after the seal. So no conforming custody could accept it, and `rounds()` and `assess` stayed Pending.
+- **S2's ruling is adopted, with two bindings added.** The shape is frozen in `trusted_invocation.rs`:
+
+  ```rust
+  trait SuffixCustody: RecordOwnership + MembershipOwnership + Send + Sync {
+      fn expected_lifecycle(&self, identity: &contract::SuffixIdentity, round: &contract::VolumeRoundRef,
+          readers: &closure::ResolvedClosure) -> Evidence<image_quarantine::Lifecycle>;   // unchanged
+  }
+  // writer_authority::image::membership, frozen by S2 (producer 1):
+  trait MembershipOwnership { fn check(&self, seal: &Seal) -> Evidence<()>; }
+  ```
+
+  - **The custody's `MembershipOwnership::check(seal)`** (item 8) accepts exactly a seal whose `operation_id`, `lifecycle_generation` (L), `fence` and `transfer_digest` (T) are the held grant's, and whose `successor_epoch` is T's landed epoch (E+1). It accepts only while live custody holds: `Operations::suffix_holds`, the tenant's slot at L still the transfer's, and the retained reservation. These are `RecordOwnership::check`'s conditions without the per-round fields, and every `Seal` field is a `Lifecycle` fact (S2's M6). Every read is fresh; any error is Pending, and custody stays held. `sealed_unix_ms` belongs to the ledger and is not compared.
+  - **V** (round 3):
+    - passes the custody as `Membership::seal`'s ownership (`&*custody` upcasts to `&dyn MembershipOwnership`);
+    - builds the seal's facts from the identity and from the observed startup, whose epoch is E+1, and compares them;
+    - drops the pre-round `check(inputs.lifecycle)`.
+
+    `assess` keeps its per-round `expected_lifecycle` comparison through `RecordOwnership`. Both supertraits name their method `check`, so a direct call on a `dyn SuffixCustody` names its trait.
+  - **Binding 1, on producer 1.** `Membership::seal` must refuse a seal whose `successor_epoch` is not its own `epoch() + 1`. It must call `ownership.check` with the requested seal around its effect, and compare any stored seal for idempotence only after that. Otherwise a check that sees only the seal could seal the wrong epoch, and a later attempt at a higher fence could never pass a check made against the stored seal.
+  - **Binding 2, on item 8.** Item 8 opens the membership V seals over the invocation's authority pair (`authority()`'s store and prefix), at epoch `successor_epoch - 1`, and nowhere else.
+  - The alternative, `check` accepting the held lifecycle modulo the round, is rejected as weaker (S2).
+- **Code.** `SuffixCustody` gains the supertrait. The scaffold refuses both checks, which `amendment3_v_suffix_custody_refuses_until_item_8` pins, together with the upcast `Membership::seal` takes.
+
+**Amendment 3, note 2 (decision 40, amendment 1): the ABSENT plan is WP-B1's approved-empty inventory.** It corrects AB1 and replaces K4's F1. The coordinator confirmed it after verifying the defect independently (`pool-briefs/dd009-decision-40a.md`).
+- **The contradiction.**
+  - WP-B1's `verify_no_readers_authorization` (`seed/no_readers_authorization.rs`) refuses `Configuration` unless `desired` is 0 and every inventory list is empty, `current` and `replacement` included, and the route names no reader.
+  - The frozen B-to-K seam has B's authorizer run that verifier on K's plan in every K3 call.
+  - K3's `authenticate` requires K1's anchor and the authority's current head in `replacement`, and the base in `current`, whatever the authority.
+  - So AB1's plan fails WP-B1, and an empty plan fails the anchor check. With B's real authorizer, `begin` never reaches Prepared, so E4 never publishes the route. K3's tests passed because their fake authorizer omits WP-B1's inventory predicate.
+- **The ruling** (K4's scope):
+  1. **ABSENT `plan()`:**
+     - `revision` and `configuration_sha256` come from `roster()`;
+     - `desired` is 0, and `old`, `successors`, `current`, `replacement`, `inflight`, `restores` and `writer_roots` are empty;
+     - the route is `{A, route_digest(target_route(startup)), readers: [], binding_generation}`, with A as AB1 rules;
+     - it reads no authority base or head.
+  2. **`authenticate`, `NoReadersAuthorization` arm.** After the authorization's digest and ETag and B's verification (WP-B1 and C4), it requires `current` and `replacement` to be empty (`Invalid` otherwise). It skips the anchor, base and current-head checks, which protect readers that ABSENT proves absent.
+     - The K1 binding check before the arm is unchanged, and so is the `ReaderEnrollment` arm.
+     - `kind()` already requires no raw pins when `desired` is 0, so `check_sources`' pin check stays vacuous.
+  3. **ABSENT `hold()` and `closure()` refuse `Invalid("an ABSENT plan names no closure")`.** An empty inventory never reaches them, and a non-empty ABSENT inventory fails loudly.
+     - AB2's and AB4's ABSENT parts are withdrawn. No protection is lost: GC never read K-ledger holds (AB2's residual).
+     - `Sets::ha_head_objects` stays, for Handoff's completeness. The K3 review's F2 (a per-run (name, ETag) verification cache) and F3 (corruption is `Invalid`) are deferred to a later K5 on the Handoff path: ABSENT never calls `closure()`, and `ReaderEnrollment` stays `Unavailable` in production, so neither is reachable in the ACA-first minimum. RK1 stays open for Handoff.
+  4. **K3-F1 is resolved by construction.** The plan no longer reads the moving head, so it is byte-stable across `begin`, `finish`, resume and `supersede` without a descent rule.
+  5. **K4** (pool 954e2a2c) composes a positive run through WP-B1's real verifier: an authorizer that runs `verify_no_readers_authorization` on K's actual plan over WP-B1's test seed origin, from `begin` through Prepared to Closed. The test lives in a child module of WP-B1's test module (`seed/no_readers_authorization_k4_tests.rs`). Mutants K4-1 to K4-7:
+     - a base back in `current`;
+     - a head back in `replacement`;
+     - the anchor check reapplied to ABSENT;
+     - the empty-lists check dropped, killed by a K-side accepting authorizer while the composition shows that WP-B1 refuses too;
+     - `hold()` returning `Ok`;
+     - `closure()` returning `Ok`;
+     - the authority re-read.
+  6. **B round 3** (pool 56d63689) pins the approved-empty plan, and the negative that a non-empty `current` or `replacement` is refused with WP-B1's `Configuration` through B's authorizer. Neither WP-B1 nor B is relaxed.
 
 ## 5. Sequence
 
