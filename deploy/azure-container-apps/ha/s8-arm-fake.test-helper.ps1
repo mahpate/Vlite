@@ -8,7 +8,17 @@ throws, so an unexpected request fails the test that made it. Nothing here reach
 Like ARM, it spells IDs with "resourcegroups" and one resource type in lower case, pages lists
 through nextLink, returns inherited management-group and subscription grants from the group-scope
 assignment list, reports creates and deletes in progress for a few reads, answers 404 with the
-provider's code, and removes children with their parent.
+provider's code, and removes children with their parent. An app's or job's readback keeps its
+identity, each user-assigned identity keyed in that spelling with its principal and client IDs.
+
+Jobs start (item 5): a POST to a job's start, with no template, adds one execution and answers 202
+with no body, like the Location-only response (or 200 naming it, with StartStatus 200). The
+execution reads Running for ExecutionPolls exact reads, then ExecutionOutcome. Its template is the
+job's containers without their mounts, as JobExecutionContainer has none, and ARM's ephemeral
+storage. The reused environment's usages list its consumption-core quota (Usages).
+Faults answer instead of a request; an applied fault answers after the request took effect, like a
+create whose response was lost. Hooks run an action before a request is answered, or after it
+took effect, so a suite can change ARM's state at an exact point.
 #>
 
 $script:VLiteS8FakeArmTypes = [ordered]@{
@@ -65,8 +75,15 @@ function New-VLiteS8FakeArm {
         Storages = [Collections.Generic.List[object]]::new()
         Dapr = [Collections.Generic.List[object]]::new()
         Requests = [Collections.Generic.List[object]]::new()
-        # @{ method; path (-clike pattern); status; body; times }
+        # @{ method; path (-clike pattern); status; body; times; apply (optional) }
         Faults = [Collections.Generic.List[object]]::new()
+        # @{ method; path (-clike pattern); times; skip (optional); after (optional); action = { param($Arm) } }
+        Hooks = [Collections.Generic.List[object]]::new()
+        Usages = [Collections.Generic.List[object]]::new()
+        ExecutionPolls = 2
+        ExecutionOutcome = 'Succeeded'
+        ExecutionCount = 0
+        StartStatus = 202
         PageSize = 3
         PutDelay = 2
         DeleteDelay = 2
@@ -131,6 +148,9 @@ function New-VLiteS8FakeArm {
             roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c" } })
     $arm.Storages.Add(@{ id = "$($script:VLiteS8EnvironmentId)/storages/qual-share"; name = 'qual-share'
         properties = @{ azureFile = @{ accountName = 'vlitehaqualfiles'; shareName = 'share'; accessMode = 'ReadOnly' } } })
+    # The Jobs spec's ManagedEnvironmentUsages_List example (api-version 2024-03-01).
+    $arm.Usages.Add(@{ name = @{ value = 'ManagedEnvironmentConsumptionCores'; localizedValue = 'Managed Environment Consumption Cores' }
+        currentValue = 0.5; limit = 10; unit = 'Count' })
     $arm.Send = { param($Method, $Path, $Body, $Headers) Invoke-VLiteS8FakeArm $arm $Method $Path $Body $Headers }.GetNewClosure()
     return $arm
 }
@@ -150,6 +170,15 @@ function Get-VLiteS8FakeArmDocument($Item, [string]$State) {
         foreach ($secret in @($doc.properties.configuration.secrets)) {
             if ($secret -is [Collections.IDictionary]) { $secret.Remove('value') }
         }
+    }
+    # A job's readback also carries what ARM derives: each container's ephemeral storage and an endpoint.
+    if ($Item.type -ceq 'Microsoft.App/jobs' -and $doc.properties.template -is [Collections.IDictionary]) {
+        foreach ($container in @($doc.properties.template.containers)) {
+            if ($container -is [Collections.IDictionary] -and $container.resources -is [Collections.IDictionary]) {
+                $container.resources.ephemeralStorage = '2Gi'
+            }
+        }
+        $doc.properties.eventStreamEndpoint = 'https://westus2.azurecontainerapps.dev/fake/eventstream'
     }
     return $doc
 }
@@ -214,21 +243,100 @@ function Get-VLiteS8FakeArmList($Arm, [string]$Resource) {
         return @('2022-04-01', @(@($Arm.Inherited) + $own))
     }
     foreach ($pair in @(@('httpRouteConfigs', '2026-07-01', 'Routes'), @('storages', '2024-03-01', 'Storages'),
-        @('daprComponents', '2024-03-01', 'Dapr'))) {
+        @('daprComponents', '2024-03-01', 'Dapr'), @('usages', '2024-03-01', 'Usages'))) {
         if ($Resource -ceq "$environment/$($pair[0])") { return @($pair[1], @($Arm[$pair[2]])) }
     }
     return $null
 }
 
+function Invoke-VLiteS8FakeArmHooks($Arm, [string]$Method, [string]$Path, [bool]$After) {
+    foreach ($hook in @($Arm.Hooks)) {
+        if ([bool]$hook.after -ne $After -or $hook.method -cne $Method -or $Path -cnotlike $hook.path) { continue }
+        if ($hook.skip -gt 0) { $hook.skip--; continue }
+        if ($hook.times -gt 0) {
+            $hook.times--
+            $null = & $hook.action $Arm
+        }
+    }
+}
+
 function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Body, $Headers = @{}) {
     if ($null -eq $Headers) { $Headers = @{} }
     $Arm.Requests.Add([ordered]@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
+    Invoke-VLiteS8FakeArmHooks $Arm $Method $Path $false
+    $response = $null
     foreach ($fault in $Arm.Faults) {
         if ($fault.times -gt 0 -and $fault.method -ceq $Method -and $Path -clike $fault.path) {
             $fault.times--
-            return @{ StatusCode = $fault.status; Body = $fault.body }
+            # An applied fault answers after the request took effect, like a lost response.
+            if ($fault.apply) { $null = Invoke-VLiteS8FakeArmRequest $Arm $Method $Path $Body $Headers }
+            $response = @{ StatusCode = $fault.status; Body = $fault.body }
+            break
         }
     }
+    if ($null -eq $response) { $response = Invoke-VLiteS8FakeArmRequest $Arm $Method $Path $Body $Headers }
+    Invoke-VLiteS8FakeArmHooks $Arm $Method $Path $true
+    return $response
+}
+
+function Get-VLiteS8FakeArmExecution($Execution) {
+    return [ordered]@{ name = $Execution.name; id = $Execution.id; type = 'Microsoft.App/jobs/executions'
+        properties = [ordered]@{ status = $Execution.status; startTime = $Execution.startTime; endTime = $Execution.endTime
+            template = (Copy-VLiteS8FakeArmValue $Execution.template) } }
+}
+
+function Invoke-VLiteS8FakeArmJob($Arm, [string]$Method, [string]$Job, [string]$Rest, $Query, [string]$Body) {
+    # A job's start, its executions list and one execution (Jobs_Start, JobsExecutions_List, JobExecution).
+    if ($Query['api-version'] -cne $script:VLiteS8FakeArmApi['Microsoft.App/jobs']) {
+        throw "fake ARM: wrong api-version $($Query['api-version']) for a job's $Rest"
+    }
+    if (-not $Arm.Items.ContainsKey($Job)) { return (New-VLiteS8FakeArmAbsent $Arm $Job 'Microsoft.App/jobs') }
+    $item = $Arm.Items[$Job]
+    if (-not $item.ContainsKey('executions')) { $item.executions = [Collections.Generic.List[object]]::new() }
+    $prefix = $item.id -replace '/resourceGroups/', '/resourcegroups/'
+    if ($Rest -ceq 'start') {
+        if ($Method -cne 'POST') { throw "fake ARM: unexpected method $Method for a job's start" }
+        if (-not [string]::IsNullOrEmpty($Body)) { throw 'fake ARM: a job start here carries no template override' }
+        $Arm.ExecutionCount++
+        $name = '{0}-{1:x7}' -f $item.doc.name, $Arm.ExecutionCount
+        # An execution's containers show no mounts or probes (JobExecutionContainer), and ARM adds ephemeral storage.
+        $containers = [Collections.Generic.List[object]]::new()
+        foreach ($container in @($item.doc.properties.template.containers)) {
+            $copy = Copy-VLiteS8FakeArmValue $container
+            $copy.Remove('volumeMounts')
+            $copy.Remove('probes')
+            if ($copy.resources -is [Collections.IDictionary]) { $copy.resources.ephemeralStorage = '2Gi' }
+            $containers.Add($copy)
+        }
+        $item.executions.Add(@{ name = $name; id = "$prefix/executions/$name"; reads = $Arm.ExecutionPolls; status = 'Running'
+            startTime = '2026-12-03T00:00:00Z'; endTime = $null; template = @{ containers = $containers.ToArray(); initContainers = $null } })
+        if ($Arm.StartStatus -eq 200) { return (New-VLiteS8FakeArmResponse 200 @{ name = $name; id = "$prefix/executions/$name" }) }
+        return (New-VLiteS8FakeArmResponse 202 $null)
+    }
+    if ($Method -cne 'GET') { throw "fake ARM: unexpected method $Method for a job's $Rest" }
+    if ($Rest -ceq 'executions') {
+        $skip = $(if ($Query.ContainsKey('$skiptoken')) { [int]$Query['$skiptoken'] } else { 0 })
+        $executions = @(foreach ($execution in $item.executions) { Get-VLiteS8FakeArmExecution $execution })
+        return (New-VLiteS8FakeArmPage $Arm "$Job/executions" $script:VLiteS8FakeArmApi['Microsoft.App/jobs'] $executions $skip)
+    }
+    $name = $Rest.Substring('executions/'.Length)
+    $found = @($item.executions | Where-Object { $_.name -ceq $name })
+    if ($found.Count -ne 1) {
+        return (New-VLiteS8FakeArmResponse 404 @{ error = @{ code = 'ResourceNotFound'; message = "fake ARM: execution $name was not found" } })
+    }
+    $execution = $found[0]
+    if ($execution.status -ceq 'Running') {
+        if ($execution.reads -gt 0) { $execution.reads-- }
+        else {
+            $execution.status = $Arm.ExecutionOutcome
+            $execution.endTime = '2026-12-03T00:05:00Z'
+        }
+    }
+    return (New-VLiteS8FakeArmResponse 200 (Get-VLiteS8FakeArmExecution $execution))
+}
+
+function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [string]$Body, $Headers = @{}) {
+    if ($null -eq $Headers) { $Headers = @{} }
     $mark = $Path.IndexOf('?')
     if ($mark -lt 0) { throw "fake ARM: request without a query: $Method $Path" }
     $resource = $Path.Substring(0, $mark)
@@ -280,6 +388,13 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
         }
     }
     $type = $null
+    if ($resource -imatch '\A(?<job>.+/providers/Microsoft\.App/jobs/[^/]+)/(?<rest>start|executions(?:/[^/]+)?)\z') {
+        $job = $Matches['job']
+        $rest = $Matches['rest']
+        if ($job.StartsWith("$($Arm.Root)/providers/", [StringComparison]::OrdinalIgnoreCase)) {
+            return (Invoke-VLiteS8FakeArmJob $Arm $Method $job $rest $query $Body)
+        }
+    }
     if ($resource.StartsWith("$($Arm.Root)/providers/", [StringComparison]::OrdinalIgnoreCase)) {
         foreach ($candidate in $script:VLiteS8FakeArmTypes.Keys) {
             if ($resource -imatch $script:VLiteS8FakeArmTypes[$candidate]) { $type = $candidate; break }
@@ -326,7 +441,21 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
         }
         $existed = $Arm.Items.ContainsKey($resource)
         $oldStamp = if ($existed) { Copy-VLiteS8FakeArmValue $Arm.Items[$resource].doc.systemData } else { $null }
-        Add-VLiteS8FakeArmItem $Arm $resource $type @{ name = $name; location = $request.location; tags = $tags; properties = $properties }
+        $doc = @{ name = $name; location = $request.location; tags = $tags; properties = $properties }
+        if ($type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs') -and $request.identity -is [Collections.IDictionary]) {
+            $identity = @{ type = $request.identity.type }
+            if ($request.identity.userAssignedIdentities -is [Collections.IDictionary]) {
+                $assigned = @{}
+                foreach ($key in @($request.identity.userAssignedIdentities.Keys)) {
+                    $leaf = ([string]$key).Substring(([string]$key).LastIndexOf('/') + 1)
+                    $assigned[([string]$key -replace '/resourceGroups/', '/resourcegroups/')] = @{
+                        principalId = (New-VLiteS8FakeArmGuid "principal|$leaf"); clientId = (New-VLiteS8FakeArmGuid "client|$leaf") }
+                }
+                $identity.userAssignedIdentities = $assigned
+            }
+            $doc.identity = $identity
+        }
+        Add-VLiteS8FakeArmItem $Arm $resource $type $doc
         if ($existed) {
             foreach ($field in @('createdAt', 'createdBy', 'createdByType')) { $Arm.Items[$resource].doc.systemData[$field] = $oldStamp[$field] }
         }
