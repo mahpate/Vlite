@@ -13,10 +13,9 @@ function Get-VLiteS8CapacityConstants {
         MAX_LINE_BYTES = [uint64]65536
         SUMMARY_MAX_BYTES = [uint64]16777216
         S7_FIXTURE_PROFILE_ID = 's7-harness-fixture-v1'
-        # The product's own test profile IDs (owner review), each drift-guarded from its test source:
-        # never an approved measurement profile, fixture path or not.
-        PRODUCT_TEST_PROFILE_IDS = @('test-profile.1', 'test-only-measurement', 'probe-round-trip', 'measured-profile',
-            's2-fixture.1', 'bootstrap-azurite.1', 'cli-fixture.1')
+        # S6's writer_profile fixture in the image-quarantine tests, refused as a measurement profile as well
+        # (owner review). The product's own measurement profiles come from Get-VLiteS8ProductTestProfileIds.
+        WRITER_PROFILE_FIXTURE_IDS = @('measured-profile')
         InputFields = @('schema', 'writer_profile', 'measurement_profile_id', 'measurement_sha256',
             'platform', 'budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'restore_envelope')
         PlatformFields = @('os', 'architecture', 'filesystem', 'binary_sha256')
@@ -274,6 +273,36 @@ function Read-VLiteS8Measurement([string]$Log, [string]$BinarySha256, $Platform)
     return $measurement
 }
 
+# Each checkout's product test profiles, read once per process by Get-VLiteS8ProductTestProfileIds.
+$script:VLiteS8ProductTestProfileCache = @{}
+
+function Get-VLiteS8ProductTestProfileIds([string]$CheckoutRoot) {
+    # The measurement profiles the product's own tests use (owner review; 24(d) admits no test value): every
+    # string literal that a Rust source under src or tests gives a measurement_profile_id, as a JSON member, a
+    # struct field or an assignment, plus WRITER_PROFILE_FIXTURE_IDS. They are read from the checkout this
+    # module sits in, the candidate's own sources, so a lane's new test profile refuses with no list to keep.
+    # A checkout without src, tests or any such literal refuses: the read never fails open. CheckoutRoot exists
+    # for the suite.
+    if (-not $CheckoutRoot) { $CheckoutRoot = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent }
+    $root = [IO.Path]::GetFullPath($CheckoutRoot)
+    if ($script:VLiteS8ProductTestProfileCache.ContainsKey($root)) { return $script:VLiteS8ProductTestProfileCache[$root] }
+    $ids = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($directory in @('src', 'tests')) {
+        $base = Join-Path $root $directory
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { throw 's8_capacity_refused: product test profiles' }
+        foreach ($file in @(Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object { $_.Extension -ceq '.rs' })) {
+            foreach ($match in [regex]::Matches([IO.File]::ReadAllText($file.FullName), 'measurement_profile_id"?\s*[:=]\s*"([^"\\]*)"')) {
+                $null = $ids.Add($match.Groups[1].Value)
+            }
+        }
+    }
+    if ($ids.Count -eq 0) { throw 's8_capacity_refused: product test profiles' }
+    foreach ($id in (Get-VLiteS8CapacityConstants).WRITER_PROFILE_FIXTURE_IDS) { $null = $ids.Add($id) }
+    $list = [string[]]@($ids)
+    $script:VLiteS8ProductTestProfileCache[$root] = $list
+    return $list
+}
+
 function Assert-VLiteS8CapacityRecordFields($Record, [switch]$AllowFixture) {
     $constants = Get-VLiteS8CapacityConstants
     Assert-VLiteS8CapacityFields $Record @('schema', 'measurement_profile_id', 'budget_bytes',
@@ -286,7 +315,7 @@ function Assert-VLiteS8CapacityRecordFields($Record, [switch]$AllowFixture) {
     if (-not $AllowFixture -and $Record.measurement_profile_id -match '\A(?:s7-harness-fixture|s8-fixture)') {
         throw 's8_capacity_refused: measurement_profile_id fixture'
     }
-    if (@($constants.PRODUCT_TEST_PROFILE_IDS | Where-Object { $_ -ieq $Record.measurement_profile_id }).Count -gt 0) {
+    if (@(Get-VLiteS8ProductTestProfileIds | Where-Object { $_ -ieq $Record.measurement_profile_id }).Count -gt 0) {
         throw 's8_capacity_refused: measurement_profile_id product test'
     }
     foreach ($field in @('budget_bytes', 'overhead_bytes', 'free_reserve_bytes', 'largest_spool_bytes')) {

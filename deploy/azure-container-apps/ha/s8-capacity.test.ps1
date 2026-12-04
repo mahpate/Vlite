@@ -172,48 +172,62 @@ Check 'record schema is versioned independently of backup record' {
 Check 'drift S7 fixture profile declaration' {
     Equal (Get-VLiteS8CapacityConstants).S7_FIXTURE_PROFILE_ID (Rust-Constant $fixtureSource 'PROFILE_ID')
 }
-# Owner review: the product's own test profile IDs, each read from the exact line of its product test
-# (at ebde7d0c: capacity/tests.rs:8, contract_tests.rs:34 and :271, probe/tests.rs:97,
-# image_quarantine/tests.rs:26, disposable/tests.rs:287, authority_bootstrap_azurite.rs:278 and
-# server_writer_authority_cli.rs:51), so a renamed test ID fails here rather than slipping past the refusal.
-foreach ($spec in @(
-    @('test-profile.1', 'src\server\writer_authority\image\capacity\tests.rs', '"measurement_profile_id": "test-profile.1",'),
-    @('test-only-measurement', 'src\server\image_quarantine\contract_tests.rs', 'measurement_profile_id: "test-only-measurement".into(),'),
-    @('probe-round-trip', 'src\server\writer_authority\image\probe\tests.rs', '"measurement_profile_id": "probe-round-trip",'),
-    @('measured-profile', 'src\server\image_quarantine\tests.rs', 'writer_profile: "measured-profile".into(),'),
-    @('s2-fixture.1', 'src\server\writer_authority\disposable\tests.rs', '"measurement_profile_id": "s2-fixture.1",'),
-    @('bootstrap-azurite.1', 'tests\authority_bootstrap_azurite.rs', '"measurement_profile_id": "bootstrap-azurite.1",'),
-    @('cli-fixture.1', 'tests\server_writer_authority_cli.rs', '"measurement_profile_id": "cli-fixture.1",')
-)) {
-    Check "drift product test profile [$($spec[0])] from its test source" {
-        $lines = @((Source $spec[1]) -split "`r?`n" | ForEach-Object { $_.Trim() })
-        Assert ($lines -ccontains $spec[2]) "The product test no longer declares $($spec[0])"
-    }
-}
-Check 'the refused product test profiles are exactly the seven drift-guarded IDs' {
-    Equal ((Get-VLiteS8CapacityConstants).PRODUCT_TEST_PROFILE_IDS -join ',') 'test-profile.1,test-only-measurement,probe-round-trip,measured-profile,s2-fixture.1,bootstrap-azurite.1,cli-fixture.1'
-}
-# Owner review: every string literal that the product's Rust sources (src and tests) give a
-# measurement_profile_id, as a JSON member, a struct field or an assignment, is a refused test
-# profile, except two values that are not profiles: the contract tests' changed measurement and the
-# history tests' 128-character boundary, "m".repeat(128). A new test profile fails here until the
-# module refuses it.
-Check 'every measurement profile literal in the product sources is refused or a named non-profile' {
-    $refused = @((Get-VLiteS8CapacityConstants).PRODUCT_TEST_PROFILE_IDS)
-    $nonProfiles = @('src\server\image_quarantine\contract_tests.rs|other', 'src\server\writer_authority\image\history\tests.rs|m')
-    $found = @(foreach ($dir in 'src', 'tests') {
-        $base = (Get-Item -LiteralPath (Join-Path $CheckoutRoot $dir)).FullName.TrimEnd('\', '/')
-        foreach ($file in @(Get-ChildItem -LiteralPath $base -Recurse -File | Where-Object { $_.Extension -ceq '.rs' })) {
-            foreach ($match in [regex]::Matches([IO.File]::ReadAllText($file.FullName), 'measurement_profile_id"?\s*[:=]\s*"([^"\\]*)"')) {
-                $dir + '\' + $file.FullName.Substring($base.Length + 1) + '|' + $match.Groups[1].Value
+# Owner review: the refused product test profiles are read from this checkout's own Rust sources (24(d)
+# admits no test value), so a lane's new test profile needs no edit here. The suite re-derives them with its
+# own traversal and checks the read on scratch checkouts whose contents it knows.
+$script:ProfileScratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-capacity-profiles-' + [Guid]::NewGuid().ToString('N'))
+function Get-SuiteProductProfiles([string]$Root) {
+    $ids = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($directory in 'src', 'tests') {
+        foreach ($path in [IO.Directory]::GetFiles((Join-Path $Root $directory), '*', [IO.SearchOption]::AllDirectories)) {
+            if (-not $path.EndsWith('.rs', [StringComparison]::Ordinal)) { continue }
+            foreach ($match in [regex]::Matches([IO.File]::ReadAllText($path), 'measurement_profile_id"?\s*[:=]\s*"([^"\\]*)"')) {
+                $null = $ids.Add($match.Groups[1].Value)
             }
         }
-    })
-    $values = @($found | ForEach-Object { ($_ -split '\|', 2)[1] })
-    foreach ($id in @($refused | Where-Object { $_ -cne 'measured-profile' })) { Assert ($values -ccontains $id) "The scan misses $id" }
-    foreach ($nonProfile in $nonProfiles) { Assert ($found -ccontains $nonProfile) "Stale non-profile exception $nonProfile" }
-    $unclassified = @($found | Where-Object { $refused -cnotcontains ($_ -split '\|', 2)[1] -and $nonProfiles -cnotcontains $_ })
-    Assert ($unclassified.Count -eq 0) "Unclassified product measurement profiles: $($unclassified -join ', ')"
+    }
+    $null = $ids.Add('measured-profile')
+    return [string[]]@($ids)
+}
+function Get-Refusal([scriptblock]$Action) {
+    try { $null = & $Action } catch { return $_.Exception.Message }
+    return ''
+}
+function New-ProfileCheckout([string]$Name, [hashtable]$Files) {
+    $root = Join-Path $script:ProfileScratch $Name
+    foreach ($relative in $Files.Keys) {
+        $path = Join-Path $root $relative
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent)
+        [IO.File]::WriteAllText($path, $Files[$relative])
+    }
+    return $root
+}
+Check 'product test profiles are this checkout''s own, re-derived independently' {
+    $module = @(Get-VLiteS8ProductTestProfileIds)
+    Equal ($module -join ',') ((Get-SuiteProductProfiles $CheckoutRoot) -join ',')
+    Assert ($module.Count -ge 2) 'The checkout yields no product test profile'
+    Assert ($module -ccontains 'measured-profile') 'measured-profile is not refused'
+}
+Check 'product test profiles: every literal form, both trees, recursively, and nothing else' {
+    $forms = @('let x = json!({', '    "measurement_profile_id": "json-1",', '});',
+        'Profile { measurement_profile_id: "field-1".into() };', 'm.measurement_profile_id = "assign-1".into();',
+        'Profile {', '    measurement_profile_id:', '        "wrapped-1".into(),', '};',
+        'assert_eq!(m.measurement_profile_id, "compared-1");') -join "`n"
+    $root = New-ProfileCheckout 'forms' @{ 'src\a.rs' = $forms; 'tests\deep\er\b.rs' = '"measurement_profile_id": "tests-1",'
+        'src\notes.txt' = '"measurement_profile_id": "text-1",'; 'src\c.rsx' = '"measurement_profile_id": "rsx-1",' }
+    Equal ((Get-VLiteS8ProductTestProfileIds -CheckoutRoot $root) -join ',') 'assign-1,field-1,json-1,measured-profile,tests-1,wrapped-1'
+}
+Check 'product test profiles: a checkout without src, tests or any literal refuses' {
+    $refusal = 's8_capacity_refused: product test profiles'
+    Equal (Get-Refusal { Get-VLiteS8ProductTestProfileIds -CheckoutRoot (New-ProfileCheckout 'none' @{ 'src\a.rs' = 'fn main() {}'; 'tests\b.rs' = 'fn t() {}' }) }) $refusal
+    Equal (Get-Refusal { Get-VLiteS8ProductTestProfileIds -CheckoutRoot (New-ProfileCheckout 'no-tests' @{ 'src\a.rs' = '"measurement_profile_id": "x-1",' }) }) $refusal
+    Equal (Get-Refusal { Get-VLiteS8ProductTestProfileIds -CheckoutRoot (New-ProfileCheckout 'no-src' @{ 'tests\a.rs' = '"measurement_profile_id": "x-1",' }) }) $refusal
+}
+Check 'product test profiles: each checkout reads its own' {
+    $one = New-ProfileCheckout 'one' @{ 'src\a.rs' = '"measurement_profile_id": "one-1",'; 'tests\b.rs' = '' }
+    $two = New-ProfileCheckout 'two' @{ 'src\a.rs' = '"measurement_profile_id": "two-1",'; 'tests\b.rs' = '' }
+    Equal ((Get-VLiteS8ProductTestProfileIds -CheckoutRoot $one) -join ',') 'measured-profile,one-1'
+    Equal ((Get-VLiteS8ProductTestProfileIds -CheckoutRoot $two) -join ',') 'measured-profile,two-1'
 }
 # Owner review: k, the maximal lines one journal segment holds, derives from the pinned constants,
 # min(ENTRIES_PER_SEGMENT, floor(SEGMENT_MAX_BYTES / MAX_LINE_BYTES)); it is 16 today.
@@ -491,20 +505,36 @@ foreach ($profile in @('a', ('a' * 128), 'Production_1.2-3', 'xs8-fixture-approv
         Equal (Read-Record $doc).measurement_profile_id $profile
     }
 }
-# Owner review: a product test profile ID never names an approved measurement, in any case, and not
-# even on the offline fixture path; IDs that only resemble one stay legitimate.
-foreach ($profile in @('test-profile.1', 'test-only-measurement', 'probe-round-trip', 'measured-profile', 's2-fixture.1',
-    'bootstrap-azurite.1', 'cli-fixture.1', 'Probe-Round-Trip', 'MEASURED-PROFILE', 'CLI-Fixture.1')) {
-    Check "record refuses a product test profile [$profile]" {
-        $doc = Record-Document; $doc.measurement_profile_id = $profile
-        Refuses { Read-Record $doc }
-        Refuses { Measure-VLiteS8CapacityBudget -Record $doc -Rows @() }
+# Owner review: no product test profile of this checkout names an approved measurement, in any case, and
+# not even on the offline fixture path; one character more makes a legitimate ID again.
+Check 'record refuses every product test profile of this checkout, in any case and on both paths' {
+    foreach ($profile in @(Get-SuiteProductProfiles $CheckoutRoot)) {
+        Assert ($profile -is [string]) 'A product test profile is not one string'
+        # The grammar and the fixture prefixes refuse such an ID first, on the approved path.
+        if ($profile -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z' -or $profile -match '\A(?:s7-harness-fixture|s8-fixture)') { continue }
+        foreach ($variant in @($profile, $profile.ToUpperInvariant(), $profile.ToLowerInvariant())) {
+            $doc = Record-Document; $doc.measurement_profile_id = $variant
+            Equal (Get-Refusal { Read-Record $doc }) 's8_capacity_refused: measurement_profile_id product test'
+            Equal (Get-Refusal { Measure-VLiteS8CapacityBudget -Record $doc -Rows @() }) 's8_capacity_refused: measurement_profile_id product test'
+        }
     }
 }
-foreach ($profile in @('test-profile.10', 'test-profile', 'probe-round-trip-2', 'measured-profile.v2', 'test-only-measurement-approved')) {
-    Check "record legitimate profile near a product test profile [$profile]" {
+Check 'record admits one character more than a product test profile' {
+    $profiles = @(Get-SuiteProductProfiles $CheckoutRoot)
+    foreach ($profile in $profiles) {
+        Assert ($profile -is [string]) 'A product test profile is not one string'
+        $near = $profile + 'x'
+        if ($near -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z' -or $near -match '\A(?:s7-harness-fixture|s8-fixture)' -or
+            $profiles -icontains $near) { continue }
+        $doc = Record-Document; $doc.measurement_profile_id = $near
+        Equal (Read-Record $doc).measurement_profile_id $near
+    }
+}
+foreach ($profile in @('measured-profile', 'MEASURED-PROFILE')) {
+    Check "record refuses S6's writer_profile fixture [$profile]" {
         $doc = Record-Document; $doc.measurement_profile_id = $profile
-        Equal (Read-Record $doc).measurement_profile_id $profile
+        Equal (Get-Refusal { Read-Record $doc }) 's8_capacity_refused: measurement_profile_id product test'
+        Equal (Get-Refusal { Measure-VLiteS8CapacityBudget -Record $doc -Rows @() }) 's8_capacity_refused: measurement_profile_id product test'
     }
 }
 foreach ($text in @('', '{', '[]', 'null', '{"schema":}', '{"schema":"x",}',
@@ -885,6 +915,7 @@ Check 'errors never echo image root input' {
     Refuses { Assert-VLiteS8ImageRoot -Root ('/data/' + $script:Sentinel + '/') }
 }
 
+if (Test-Path -LiteralPath $script:ProfileScratch) { Remove-Item -LiteralPath $script:ProfileScratch -Recurse -Force }
 Write-Host "s8-capacity: $script:Checks checks, $script:Failures failed"
 if ($script:Failures -gt 0) { exit 1 }
 exit 0
