@@ -59,6 +59,109 @@ struct Token {
     expires_at: u64,
 }
 
+// DD-009 decision 41: P5 wires the D9 acceptor
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::server) struct ManagedIdentityClaims {
+    pub directory_id: String,
+    pub object_id: String,
+    pub client_id: String,
+}
+
+// DD-009 decision 41: P5 wires the D9 acceptor
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::server) fn managed_identity_claims(
+    target: &Target,
+    identity: IdentitySource,
+) -> Result<ManagedIdentityClaims, ApiError> {
+    if target.auth != AuthMode::ManagedIdentity {
+        return Err(claims_missing("managed identity authentication required"));
+    }
+    let http = client(true).map_err(|_| claims_missing("identity HTTP client unavailable"))?;
+    let authorization = bearer(
+        &identity,
+        target.client_id.as_deref(),
+        &http,
+        &Mutex::new(None),
+        RESOURCE,
+    )
+    .map_err(|_| claims_missing("storage token acquisition failed"))?;
+    claims_from_bearer(&authorization, target.client_id.as_deref())
+}
+
+// DD-009 decision 41: P5 wires the D9 acceptor
+#[cfg_attr(not(test), allow(dead_code))]
+fn claims_from_bearer(
+    authorization: &str,
+    expected_client_id: Option<&str>,
+) -> Result<ManagedIdentityClaims, ApiError> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let token = authorization
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| claims_missing("token shape"))?;
+    let mut segments = token.split('.');
+    segments.next();
+    let payload = segments
+        .next()
+        .ok_or_else(|| claims_missing("token shape"))?;
+    if segments.next().is_none() || segments.next().is_some() {
+        return Err(claims_missing("token shape"));
+    }
+    if payload.len() > 16 * 1024 {
+        return Err(claims_missing("token claims size"));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| claims_missing("token base64"))?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| claims_missing("token claims object"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| claims_missing("token claims object"))?;
+    let uuid = |value: Option<&Value>, check| -> Result<String, ApiError> {
+        let text = value
+            .and_then(Value::as_str)
+            .ok_or_else(|| claims_missing(check))?;
+        if text.len() != 36
+            || !text.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+        {
+            return Err(claims_missing(check));
+        }
+        Ok(text.to_ascii_lowercase())
+    };
+    let directory_id = uuid(object.get("tid"), "tid claim must be a UUID")?;
+    let object_id = uuid(object.get("oid"), "oid claim must be a UUID")?;
+    let client_id = uuid(
+        object.get("appid").or_else(|| object.get("azp")),
+        "client ID claim must be a UUID",
+    )?;
+    if expected_client_id.is_some_and(|expected| !expected.eq_ignore_ascii_case(&client_id)) {
+        return Err(claims_missing("client ID mismatch"));
+    }
+    Ok(ManagedIdentityClaims {
+        directory_id,
+        object_id,
+        client_id,
+    })
+}
+
+// DD-009 decision 41: P5 wires the D9 acceptor
+#[cfg_attr(not(test), allow(dead_code))]
+fn claims_missing(check: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "qualification_missing",
+        format!("DD-009 D9 v1 managed_identity_claims: {check}"),
+    )
+}
+
 enum Credential {
     SharedKey {
         account: String,
@@ -1192,6 +1295,204 @@ mod tests {
             credential.authorization("GET", &url, &[], 0).unwrap(),
             "Bearer tok123"
         );
+    }
+
+    const CLAIM_ID: &str = "abcdef00-0000-0000-0000-000000000001";
+
+    fn claims_token(payload: &[u8]) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "Bearer header.{}.signature",
+            URL_SAFE_NO_PAD.encode(payload)
+        )
+    }
+
+    fn valid_claims() -> Value {
+        serde_json::json!({"tid": CLAIM_ID, "oid": CLAIM_ID, "appid": CLAIM_ID})
+    }
+
+    fn claims_refused(header: &str, client_id: Option<&str>, check: &str) {
+        let error = claims_from_bearer(header, client_id).unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "qualification_missing");
+        assert!(
+            error
+                .message
+                .starts_with("DD-009 D9 v1 managed_identity_claims: ")
+        );
+        assert!(error.message.contains(check), "{}", error.message);
+        assert!(!error.message.contains(CLAIM_ID));
+        assert!(!error.message.contains("sensitive"));
+    }
+
+    #[test]
+    fn d9_claims_refuse_malformed_jwt_and_payload() {
+        for header in [
+            "",
+            "Basic sensitive",
+            "Bearer one",
+            "Bearer one.two",
+            "Bearer one.two.three.four",
+        ] {
+            claims_refused(header, None, "token shape");
+        }
+        claims_refused("Bearer h.!.s", None, "token base64");
+        claims_refused("Bearer h.e30=.s", None, "token base64");
+        claims_refused(
+            &format!("Bearer h.{}.s", "a".repeat(16 * 1024 + 1)),
+            None,
+            "token claims size",
+        );
+        claims_refused(
+            &claims_token(b"sensitive-not-json"),
+            None,
+            "token claims object",
+        );
+        for payload in [b"[]".as_slice(), b"null", b"true", b"\"text\""] {
+            claims_refused(&claims_token(payload), None, "token claims object");
+        }
+    }
+
+    #[test]
+    fn d9_claims_require_uuid_tid_oid_and_selected_client_claim() {
+        for field in ["tid", "oid", "appid"] {
+            for invalid in [
+                None,
+                Some(serde_json::json!("sensitive-not-a-uuid")),
+                Some(serde_json::json!(42)),
+                Some(serde_json::json!(null)),
+                Some(serde_json::json!("abcdef00_0000-0000-0000-000000000001")),
+            ] {
+                let mut payload = valid_claims();
+                if let Some(invalid) = invalid {
+                    payload[field] = invalid;
+                } else {
+                    payload.as_object_mut().unwrap().remove(field);
+                }
+                claims_refused(
+                    &claims_token(&serde_json::to_vec(&payload).unwrap()),
+                    None,
+                    if field == "appid" {
+                        "client ID claim"
+                    } else {
+                        field
+                    },
+                );
+            }
+        }
+        let mut payload = valid_claims();
+        payload.as_object_mut().unwrap().remove("appid");
+        for invalid in [
+            serde_json::json!("invalid"),
+            serde_json::json!(null),
+            serde_json::json!(1),
+        ] {
+            payload["azp"] = invalid;
+            claims_refused(
+                &claims_token(&serde_json::to_vec(&payload).unwrap()),
+                None,
+                "client ID claim",
+            );
+        }
+    }
+
+    #[test]
+    fn d9_claims_appid_presence_never_falls_back_to_azp() {
+        for invalid in [
+            serde_json::json!("invalid"),
+            serde_json::json!(null),
+            serde_json::json!(7),
+        ] {
+            let mut payload = valid_claims();
+            payload["appid"] = invalid;
+            payload["azp"] = serde_json::json!(CLAIM_ID);
+            claims_refused(
+                &claims_token(&serde_json::to_vec(&payload).unwrap()),
+                None,
+                "client ID claim",
+            );
+        }
+    }
+
+    #[test]
+    fn d9_claims_normalize_v1_and_v2_and_enforce_selected_client_id() {
+        for v2 in [false, true] {
+            let mut payload = serde_json::json!({
+                "tid": CLAIM_ID.to_ascii_uppercase(), "oid": CLAIM_ID.to_ascii_uppercase(),
+                "azp": "00000000-0000-0000-0000-000000000002",
+                "appid": CLAIM_ID.to_ascii_uppercase(),
+            });
+            if v2 {
+                payload.as_object_mut().unwrap().remove("appid");
+                payload["azp"] = serde_json::json!(CLAIM_ID.to_ascii_uppercase());
+            }
+            let token = claims_token(&serde_json::to_vec(&payload).unwrap());
+            let expected = ManagedIdentityClaims {
+                directory_id: CLAIM_ID.into(),
+                object_id: CLAIM_ID.into(),
+                client_id: CLAIM_ID.into(),
+            };
+            assert_eq!(claims_from_bearer(&token, None).unwrap(), expected);
+            assert_eq!(
+                claims_from_bearer(&token, Some(&CLAIM_ID.to_ascii_uppercase())).unwrap(),
+                expected
+            );
+            claims_refused(
+                &token,
+                Some("00000000-0000-0000-0000-000000000002"),
+                "client ID mismatch",
+            );
+        }
+    }
+
+    #[test]
+    fn d9_claims_shared_key_never_authenticates_acceptor() {
+        let error =
+            managed_identity_claims(&target(AuthMode::EmulatorSharedKey), IdentitySource::Imds)
+                .unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "qualification_missing");
+        assert!(
+            error
+                .message
+                .contains("managed identity authentication required")
+        );
+    }
+
+    #[test]
+    fn d9_claims_use_storage_audience_and_target_identity_endpoint() {
+        let token = claims_token(&serde_json::to_vec(&valid_claims()).unwrap());
+        let body = serde_json::json!({
+            "access_token": token.strip_prefix("Bearer ").unwrap(), "expires_on": "99999999999"
+        })
+        .to_string();
+        let (address, handle) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let mut target = target(AuthMode::ManagedIdentity);
+        target.client_id = Some(CLAIM_ID.into());
+        let observed = managed_identity_claims(
+            &target,
+            IdentitySource::Platform {
+                endpoint: format!("{address}/msi/token"),
+                header: "hdr-secret".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed,
+            ManagedIdentityClaims {
+                directory_id: CLAIM_ID.into(),
+                object_id: CLAIM_ID.into(),
+                client_id: CLAIM_ID.into(),
+            }
+        );
+        let head = handle.join().unwrap().to_ascii_lowercase();
+        assert!(head.starts_with("get /msi/token?api-version=2019-08-01"));
+        assert!(head.contains("resource=https%3a%2f%2fstorage.azure.com%2f"));
+        assert!(head.contains(&format!("client_id={CLAIM_ID}")));
+        assert!(head.contains("x-identity-header: hdr-secret"));
     }
 
     #[test]
