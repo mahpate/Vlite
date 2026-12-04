@@ -1742,11 +1742,14 @@ mod tests {
     async fn reader_response_with_matching_identity_is_returned_unchanged() {
         let writer = upstream(StatusCode::OK, HeaderMap::new(), Duration::ZERO).await;
         let reader = upstream(StatusCode::ACCEPTED, reader_headers(), Duration::ZERO).await;
-        let (gateway, token) = routed_gateway(
+        let (mut gateway, token) = routed_gateway(
             &writer.endpoint,
             &reader.endpoint,
             control_state::ReadRouting::Readers,
         );
+        // The subject is the reader's identity, not the upstream timeout: under CPU load the
+        // local round trip can outlast the helpers' 100 ms and answer backend_timeout.
+        Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(10);
         let response = routed_request(gateway, &token, false).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         for (name, value) in &reader_headers() {
@@ -1762,7 +1765,14 @@ mod tests {
         assert_eq!(reader.requests.lock().unwrap().len(), 1);
     }
 
-    async fn assert_reader_fallback(status: StatusCode, headers: HeaderMap, delay: Duration) {
+    /// `upstream_timeout` bounds both the reader and the writer attempt; it is per call because
+    /// the head-timeout test needs the short 100 ms that a loaded machine can outlast.
+    async fn assert_reader_fallback(
+        status: StatusCode,
+        headers: HeaderMap,
+        delay: Duration,
+        upstream_timeout: Duration,
+    ) {
         // A writer's 503 is final even when its headers would fail reader validation.
         let writer = upstream(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1771,11 +1781,12 @@ mod tests {
         )
         .await;
         let reader = upstream(status, headers, delay).await;
-        let (gateway, token) = routed_gateway(
+        let (mut gateway, token) = routed_gateway(
             &writer.endpoint,
             &reader.endpoint,
             control_state::ReadRouting::Readers,
         );
+        Arc::get_mut(&mut gateway).unwrap().upstream_timeout = upstream_timeout;
         let response = routed_request(gateway, &token, false).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let writer_requests = writer.requests.lock().unwrap();
@@ -1796,19 +1807,23 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             reader_headers(),
             Duration::ZERO,
+            Duration::from_millis(100),
         )
         .await;
     }
 
     #[tokio::test]
     async fn missing_or_mismatched_reader_lineage_falls_back_to_writer() {
+        // The subject is the lineage check, not the upstream timeout: under CPU load the local
+        // round trips can outlast the helpers' 100 ms and answer backend_timeout.
+        let timeout = Duration::from_secs(10);
         for lineage in [None, Some("0000000000005678")] {
             let mut headers = reader_headers();
             headers.remove("x-vlite-lineage");
             if let Some(lineage) = lineage {
                 headers.insert("x-vlite-lineage", lineage.parse().unwrap());
             }
-            assert_reader_fallback(StatusCode::OK, headers, Duration::ZERO).await;
+            assert_reader_fallback(StatusCode::OK, headers, Duration::ZERO, timeout).await;
         }
     }
 
@@ -1820,13 +1835,26 @@ mod tests {
             if let Some(generation) = generation {
                 headers.insert("x-vlite-binding-generation", generation.parse().unwrap());
             }
-            assert_reader_fallback(StatusCode::OK, headers, Duration::ZERO).await;
+            assert_reader_fallback(
+                StatusCode::OK,
+                headers,
+                Duration::ZERO,
+                Duration::from_millis(100),
+            )
+            .await;
         }
     }
 
     #[tokio::test]
     async fn reader_response_head_timeout_falls_back_to_writer() {
-        assert_reader_fallback(StatusCode::OK, reader_headers(), Duration::from_secs(1)).await;
+        // The subject is the head timeout, so it stays short: the reader's 1 s head outlasts it.
+        assert_reader_fallback(
+            StatusCode::OK,
+            reader_headers(),
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1984,17 +2012,20 @@ mod tests {
 
     #[tokio::test]
     async fn stale_missing_or_invalid_reader_epoch_falls_back_to_writer() {
+        // The subject is the epoch check, not the upstream timeout: under CPU load the local
+        // round trips can outlast the helpers' 100 ms and answer backend_timeout.
+        let timeout = Duration::from_secs(10);
         for epoch in [None, Some("4"), Some("05"), Some("malformed")] {
             let mut headers = reader_headers();
             headers.remove("x-vlite-epoch");
             if let Some(epoch) = epoch {
                 headers.insert("x-vlite-epoch", epoch.parse().unwrap());
             }
-            assert_reader_fallback(StatusCode::OK, headers, Duration::ZERO).await;
+            assert_reader_fallback(StatusCode::OK, headers, Duration::ZERO, timeout).await;
         }
         let mut nominated = reader_headers();
         nominated.insert("connection", "x-vlite-epoch".parse().unwrap());
-        assert_reader_fallback(StatusCode::OK, nominated, Duration::ZERO).await;
+        assert_reader_fallback(StatusCode::OK, nominated, Duration::ZERO, timeout).await;
     }
 
     #[tokio::test]
