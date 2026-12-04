@@ -31,6 +31,7 @@ use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestSpec}
 use ha_disposable_writer::image_root;
 use ha_disposable_writer::process::{WriterProcess, WriterSpec};
 use ha_disposable_writer::refusals::{self, WRITER_AUTHORITY_UNAVAILABLE};
+use ha_disposable_writer::successor::{Successor, SuccessorProbes};
 use ha_disposable_writer::{HarnessResult, registered_tests, s7_test};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -300,77 +301,25 @@ fn transferred_to(current: &AuthorityView, x: &Head, after: &AuthorityView) -> A
     }
 }
 
-/// Rule 11's successor B: no control, at the transferred epoch, from the base
-/// the transfer froze. It reaches S_B(E+1,H_B;X): `LISTENING`, its confirmed
-/// baseline, `/ready` 200, the absent read 404 and a write read back, each
-/// with the new epoch; then `show` is exactly S_B, and R_B is its one
-/// attempt. B keeps serving until the fixture stops it; its data port and
-/// S_B are returned with it.
+/// Rule 11's successor B (S7a's request 13): no control, on its own image root `b/` (section
+/// 1), at the transferred epoch, from the base X the transfer froze. `start_successor` returns B
+/// at S_B(E+1,H_B;X), or the first of rule 11's oracles it failed: `LISTENING`, its confirmed
+/// baseline, `/ready` 200, the absent read 404 and the designated write read back, each with the
+/// new epoch; R_B, restored from X, as the one attempt on B's root; then `show` exactly S_B.
+/// `bound` bounds B's whole start. B keeps serving until the fixture stops it.
 fn successor(
     fixture: &mut Fixture,
     files: &AuthorityFiles,
-    lineage: &str,
     transferred: &AuthorityView,
-) -> HarnessResult<(WriterProcess, DataPort, AuthorityView)> {
-    let epoch = transferred.epoch;
-    let x = transferred.base.clone().expect("the transfer froze a base");
-    let mut b = fixture.spawn_writer("writer-b", files.disposable())?;
-    let port = b.wait_listening(soon(60))?;
-    let confirmed = b
-        .wait_event(soon(60), "writer_archive_baseline_confirmed", |_| true)?
-        .fields;
-    assert_eq!(confirmed["epoch"].as_u64(), Some(epoch), "{confirmed}");
-    let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
-    assert_eq!(
-        answer(&ready),
-        expect(200, None, epoch),
-        "B's /ready: {ready:?}"
-    );
-    let absent = port.call(&RequestSpec::get(&vector(ABSENT)), soon(10))?;
-    assert_eq!(
-        answer(&absent),
-        expect(404, Some("not_found"), epoch),
-        "{absent:?}"
-    );
-    let put = RequestSpec::put_json(&vector(SUCCESSOR_PUT), &json!({"vector": [1.0, 2.0, 3.0]}));
-    let put = port.call(&put, soon(10))?;
-    assert_eq!(answer(&put), expect(204, None, epoch), "{put:?}");
-    let read = port.call(&RequestSpec::get(&vector(SUCCESSOR_PUT)), soon(10))?;
-    assert_eq!(answer(&read), expect(200, None, epoch), "{read:?}");
-    let served = fixture.show("show-successor", files)?;
-    let h_b = served.head.clone().expect("H_B");
-    let s_b = AuthorityView {
-        phase: Phase::Serving,
-        writer_present: true,
-        head: Some(h_b.clone()),
-        revision: served.revision.clone(),
-        etag: served.etag.clone(),
-        ..transferred.clone()
+    bound: Instant,
+) -> HarnessResult<Successor> {
+    let probes = SuccessorProbes {
+        absent: ABSENT,
+        seeds: Vec::new(),
+        designated: SUCCESSOR_PUT,
+        vector: vec![1.0, 2.0, 3.0],
     };
-    assert_eq!(served, s_b, "S_B(E+1,H_B;X)");
-    assert!(h_b.epoch == epoch && h_b.set_id != x.set_id, "{h_b:?}");
-    let r_b = the_claimed_attempt(files, lineage, epoch)?;
-    assert_eq!(
-        (&r_b.base_set_id, r_b.base_epoch, r_b.base_sequence),
-        (&x.set_id, x.epoch, x.sequence),
-        "R_B restored X"
-    );
-    Ok((b, port, s_b))
-}
-
-/// `files` with its own image root, `<authority>/<name>/writer-images`, laid out as the fixture
-/// lays out A's (section 1). B08 and B09 start B while A still runs, so B never shares A's root.
-fn own_root(files: &AuthorityFiles, name: &str) -> AuthorityFiles {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = files.dir.join(name);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .unwrap_or_else(|error| panic!("create {}: {error}", dir.display()));
-    AuthorityFiles {
-        image_root: dir.join("writer-images"),
-        ..files.clone()
-    }
+    fixture.start_successor("writer-b", files, "b", transferred, &probes, bound)
 }
 
 /// A scratch copy of attempt `nonce`'s database under `files`' image root, opened with the
@@ -761,6 +710,8 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
     let size = database_size(&port)?;
     let listed = listing(fixture)?;
     let monitor = control.park(ParkTask::Monitor, soon(15))?;
+    // Rule 6: everything up to the monitor's unpark fits the control timeout (30 s).
+    let bound = soon(25);
     assert!(monitor.entered.is_some(), "the monitor parks: {monitor:?}");
     let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
     assert_eq!(
@@ -780,11 +731,10 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
     );
     let t_h_a = transferred_to(&s_a, &h_a, &after);
     assert_eq!(after, t_h_a, "T(H_A)");
-    let b_files = own_root(&files, "b");
-    let (_b, b_port, s_b) = successor(fixture, &b_files, &lineage, &t_h_a)?;
+    let b = successor(fixture, &files, &t_h_a, bound)?;
     let missing = || RequestSpec::get(&vector(NEW));
-    probe(&b_port, missing(), 404, Some("not_found"), epoch + 1)?;
-    let b_size = database_size(&b_port)?;
+    probe(&b.port, missing(), 404, Some("not_found"), epoch + 1)?;
+    let b_size = database_size(&b.port)?;
     // Step 3: released, A commits locally, and its acknowledgement check fences it.
     control.release(&parked, soon(30))?;
     let answered = pending.finish(soon(30))?;
@@ -812,8 +762,8 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
         grown.0 > size.0,
         "A committed into its own file: {size:?} to {grown:?}"
     );
-    assert_eq!(database_size(&b_port)?, b_size, "B's file is untouched");
-    probe(&b_port, missing(), 404, Some("not_found"), epoch + 1)?;
+    assert_eq!(database_size(&b.port)?, b_size, "B's file is untouched");
+    probe(&b.port, missing(), 404, Some("not_found"), epoch + 1)?;
     // Step 5: A refuses every route and exits 1; only then is its database copied.
     for request in fenced_probes() {
         probe(
@@ -844,7 +794,7 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
     );
     assert_eq!(
         fixture.show("show-after-a", &files)?,
-        s_b,
+        b.record,
         "still S_B(3,H_B;H_A)"
     );
     assert_eq!(
@@ -1170,7 +1120,7 @@ s7_test! {
             // After A: T(H1) until B claims, and R_A still claimed with no Q_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h1)?;
+            successor(fixture, &files, &t_h1, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B04")?;
             Ok(())
@@ -1251,7 +1201,7 @@ s7_test! {
             }
             assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h1)?;
+            successor(fixture, &files, &t_h1, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B04 post-bind")?;
             Ok(())
@@ -1309,7 +1259,7 @@ s7_test! {
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B05 late")?;
             Ok(())
@@ -1361,7 +1311,7 @@ s7_test! {
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B05 fenced")?;
             Ok(())
@@ -1430,8 +1380,8 @@ s7_test! {
             // After A: T(H_A) until B claims; B, from H_A, lacks A's unarchived write.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            let (_b, b_port, _) = successor(fixture, &files, &lineage, &t_h_a)?;
-            probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            let b = successor(fixture, &files, &t_h_a, soon(60))?;
+            probe(&b.port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B06 checkpoint, after B")?;
             Ok(())
@@ -1508,7 +1458,7 @@ s7_test! {
             // After A: T(H_A) until B claims, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B06 snapshot, after B")?;
             Ok(())
@@ -1571,8 +1521,8 @@ s7_test! {
             assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0, c0), "the copy is still at C0");
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A unchanged, and no new claim at E=2");
-            let (_b, b_port, _) = successor(fixture, &files, &lineage, &t_h_a)?;
-            probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            let b = successor(fixture, &files, &t_h_a, soon(60))?;
+            probe(&b.port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
             nothing_deleted(fixture, &listed, "B07")?;
             Ok(())
         });
