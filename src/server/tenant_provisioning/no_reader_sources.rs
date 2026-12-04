@@ -996,6 +996,13 @@ pub(in crate::server) enum C4Expected<'a> {
     /// D9's publication: the tenant's WP-B1 seed-origin chain in the
     /// target's coordination store `coordination`.
     SeedPreflight { invocation: &'a TrustedInvocation },
+    /// Pre-claim C4 for G's qualification, bound to trusted staged arguments.
+    StagedSuffix {
+        invocation: &'a TrustedInvocation,
+        intent: &'a Intent,
+        attempt_id: &'a str,
+        fence: u64,
+    },
     /// A suffix producer call: B's own live sources for the suffix-owned
     /// transfer.
     SuffixLive { sources: &'a NoReaderSources<'a> },
@@ -1099,6 +1106,71 @@ fn source_error(error: ApiError) -> no_readers::Outcome {
     }
 }
 
+fn live_transfer_target(ops: &Operations, intent: &Intent) -> no_readers::Result<TargetBinding> {
+    let current = ops.load(&intent.operation_id).map_err(source_error)?;
+    if current.intent != *intent {
+        return Err(changed("retained Transfer intent changed"));
+    }
+    let Payload::Transfer {
+        target, tenant_id, ..
+    } = &current.intent.payload
+    else {
+        return Err(invalid_history(
+            "no-readers custody requires an authentic Transfer",
+        ));
+    };
+    let binding = ops
+        .binding(&intent.operation_id)
+        .map_err(source_error)?
+        .ok_or_else(|| changed("Transfer target binding is missing"))?;
+    if tenant_id != &intent.tenant_id
+        || binding.target != *target
+        || binding.tenant != intent.tenant_id
+        || binding.request_digest != intent.request_digest
+    {
+        return Err(changed("Transfer target or lifecycle generation changed"));
+    }
+    Ok(target.clone())
+}
+
+fn verify_suffix_stage(
+    ops: &Operations,
+    invocation: &TrustedInvocation,
+    intent: &Intent,
+    target: &TargetBinding,
+    store: &Evidence<'_>,
+    stage: &SuffixLiveStage,
+) -> no_readers::Result<()> {
+    let landed = transfer::landed(ops, intent)
+        .map_err(source_error)?
+        .ok_or_else(|| unreadable("landed Transfer is missing"))?;
+    let binding = invocation.binding();
+    if intent.tenant_id != binding.scope.tenant_id
+        || target.installation_id != binding.scope.installation_id
+        || target.scope_id != binding.scope.scope_id
+        || target.lineage != binding.scope.lineage
+        || target.authority_store_id
+            != format!(
+                "{}/{}",
+                binding.scope.authority.endpoint, binding.scope.authority.container
+            )
+        || target.authority_prefix != binding.scope.authority.prefix
+    {
+        return Err(invalid_history(
+            "C4 suffix scope differs from the held Transfer",
+        ));
+    }
+    let reservation = crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation(
+        (invocation.operations().store().clone(), format!("{}failover/", invocation.operations().scope().prefix)),
+        landed.phase_two_id(), target, landed.receipt()).map_err(source_error)?;
+    compare_product(
+        invocation.operations().store().as_ref(),
+        reservation.reservation_id(),
+        store,
+        &stage.reservation,
+    )
+}
+
 /// `no_readers::Sources` for one suffix-owned transfer (packet B).
 pub(in crate::server) struct NoReaderSources<'a> {
     ops: &'a Operations,
@@ -1153,32 +1225,11 @@ impl NoReaderSources<'_> {
     }
 
     fn live_transfer(&self) -> no_readers::Result<TargetBinding> {
-        let current = self
-            .ops
-            .load(&self.intent.operation_id)
-            .map_err(source_error)?;
-        if current.intent != *self.intent || self.owned.operation_id() != self.intent.operation_id {
+        if self.owned.operation_id() != self.intent.operation_id {
             return Err(changed("retained Transfer intent changed"));
         }
-        let Payload::Transfer {
-            target, tenant_id, ..
-        } = &current.intent.payload
-        else {
-            return Err(invalid_history(
-                "no-readers custody requires an authentic Transfer",
-            ));
-        };
-        let binding = self
-            .ops
-            .binding(&self.intent.operation_id)
-            .map_err(source_error)?
-            .ok_or_else(|| changed("Transfer target binding is missing"))?;
-        if tenant_id != &self.intent.tenant_id
-            || binding.target != *target
-            || binding.tenant != self.intent.tenant_id
-            || binding.request_digest != self.intent.request_digest
-            || binding.lifecycle_generation != self.owned.lifecycle_generation()
-        {
+        let target = live_transfer_target(self.ops, self.intent)?;
+        if target.lifecycle_generation != self.owned.lifecycle_generation().into() {
             return Err(changed("Transfer target or lifecycle generation changed"));
         }
         self.ops.suffix_holds(self.owned).map_err(source_error)?;
@@ -1198,7 +1249,7 @@ impl NoReaderSources<'_> {
                 && entry.generation == self.owned.lifecycle_generation() => {}
             _ => return Err(changed("Transfer slot, L or cancellation changed")),
         }
-        Ok(target.clone())
+        Ok(target)
     }
 }
 
@@ -1658,7 +1709,8 @@ impl Operations {
         expected: C4Expected<'_>,
     ) -> no_readers::Result<VerifiedCampaignC4> {
         let invocation = match &expected {
-            C4Expected::SeedPreflight { invocation } => *invocation,
+            C4Expected::SeedPreflight { invocation }
+            | C4Expected::StagedSuffix { invocation, .. } => *invocation,
             C4Expected::SuffixLive { sources } => sources
                 .invocation
                 .ok_or_else(|| unreadable("suffix sources lack the trusted invocation"))?,
@@ -1690,6 +1742,26 @@ impl Operations {
             invocation.now_unix_ms().map_err(source_error)?,
         )?;
         match expected {
+            C4Expected::StagedSuffix {
+                intent,
+                attempt_id,
+                fence,
+                ..
+            } => {
+                let C4Stage::SuffixLive(stage) = &current.stage else {
+                    return Err(invalid_history("C4 expected suffix-live"));
+                };
+                if stage.operation_id != intent.operation_id
+                    || stage.attempt_id != attempt_id
+                    || stage.fence != fence
+                {
+                    return Err(invalid_history(
+                        "C4 suffix stage differs from staged arguments",
+                    ));
+                }
+                let target = live_transfer_target(self, intent)?;
+                verify_suffix_stage(self, invocation, intent, &target, &store, stage)?;
+            }
             C4Expected::SeedPreflight { .. } => {
                 let C4Stage::SeedPreflight {
                     seed_intent,
@@ -1720,34 +1792,8 @@ impl Operations {
                     return Err(invalid_history("C4 expected suffix-live"));
                 };
                 let before = sources.verify_stage_grant(stage)?;
-                let landed = transfer::landed(self, sources.intent)
-                    .map_err(source_error)?
-                    .ok_or_else(|| unreadable("landed Transfer is missing"))?;
                 let target = sources.live_transfer()?;
-                if sources.intent.tenant_id != binding.scope.tenant_id
-                    || target.installation_id != binding.scope.installation_id
-                    || target.scope_id != binding.scope.scope_id
-                    || target.lineage != binding.scope.lineage
-                    || target.authority_store_id
-                        != format!(
-                            "{}/{}",
-                            binding.scope.authority.endpoint, binding.scope.authority.container
-                        )
-                    || target.authority_prefix != binding.scope.authority.prefix
-                {
-                    return Err(invalid_history(
-                        "C4 suffix scope differs from the held Transfer",
-                    ));
-                }
-                let reservation = crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation(
-                    (invocation.operations().store().clone(), format!("{}failover/", invocation.operations().scope().prefix)),
-                    landed.phase_two_id(), &target, landed.receipt()).map_err(source_error)?;
-                compare_product(
-                    invocation.operations().store().as_ref(),
-                    reservation.reservation_id(),
-                    &store,
-                    &stage.reservation,
-                )?;
+                verify_suffix_stage(self, invocation, sources.intent, &target, &store, stage)?;
                 if sources.custody()? != before {
                     return Err(changed("custody changed during C4 verification"));
                 }
