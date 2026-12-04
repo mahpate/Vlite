@@ -402,7 +402,7 @@ A start that a row expects to fail must exit nonzero without binding a data list
 |---|---|---|
 | `writer_authority_claimed` | 409 | R02's B, before it allocates (decision 22(f)) |
 | `writer_authority_conflict` | 409 | B03's A, R01's loser and both of R03's stale claims |
-| `writer_authority_unavailable` | 503 | B04's A as the code stands: a transfer during its pre-bind park fails the archive policy's ownership check before it binds. S3 has asked for B04 to be re-frozen (S3's point 1). |
+| `writer_authority_unavailable` | 503 | B04's A at `@1`, its pre-bind park: a transfer during that park fails the archive policy's ownership check before A binds. This is B04's re-frozen `@1` oracle (the coordinator's ruling on S3's `b14ee0a8`, point 1). |
 | `writer_image_attempt_exists` | 409 | N01's B (item 3 of the S2d requirements) |
 | `writer_image_space_insufficient` | 507 | F01's and F02's A |
 | `writer_image_base_missing` | 409 | S7b's self-test, which has no base |
@@ -602,7 +602,7 @@ The environment, Azurite and the target command are as in S7a's ledger.
    - `events_after_exit()` is the complete list, for absence and count checks. It is refused while the child runs, before its drains finish, and when any event was missed.
 4. **Policy.** `PolicyOptions` sets the snapshot and archive intervals and the disposable writer's caps. The policy and archiving are always enabled, `retention_enabled` is always false and `drill_every` is 0. The defaults are a one-day interval for both and caps of 32 commits and 8 MiB. The server validates the document at every disposable start and seed publication (`read_writer_policy`); mutants P26-P28 show the seed-publish test fails on a policy the server refuses. The policy has no installation field.
 5. **Image root.** `image_root::tree(root)` maps every path under a root to a directory, a JSON witness with its exact bytes, or another file by name only. A link, a special file, a witness over 1 MiB or more than 4096 entries fails it, rather than giving a partial view. It never follows a link and never writes. `image_root::attempts(files, lineage, epoch)` is the server's own offline reader (D5). Request 9's scratch copy of an attempt's database comes in the next push, readable only after that attempt's writer has exited.
-6. **Refusal.** `WRITER_AUTHORITY_UNAVAILABLE` (503) is B04's A's refusal as the code stands: a transfer during its pre-bind park fails the archive policy's ownership check before it binds. S3 has asked for B04 to be re-frozen (S3's point 1). The pair is checked against the server like the others.
+6. **Refusal.** `WRITER_AUTHORITY_UNAVAILABLE` (503) is B04's A's refusal at `@1`, its pre-bind park: a transfer during that park fails the archive policy's ownership check before A binds. The coordinator has re-frozen B04 with this as its `@1` oracle (its ruling on S3's `b14ee0a8`, point 1). The pair is checked against the server like the others.
 7. **Finish-time kill.** S7b's ledger left this to the first arming row, but R02 releases its barrier before finish. A live child with an armed or releasing barrier at finish is killed at once, never sent TERM, and finish fails with "still had outstanding barriers at finish, so it was killed" and retains the evidence. A parked disposable start ignores TERM: with finish's KILL replaced by TERM then KILL (mutant X05), finish waits the whole 20-second TERM grace. The manifest's `signals` (`["KILL"]`, never `["TERM","KILL"]`) is the evidence.
 
 ### R02
