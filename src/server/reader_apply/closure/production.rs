@@ -1,111 +1,598 @@
-//! DD-009 E7, packet K (CR-S4-1): the trusted K3 backend.
-//!
-//! [`Backend`] is K3's production `ClosurePort` and `ClosureIndex` for one
-//! binding. Its resource protocol is a retained per-binding CAS ledger. The
-//! authoritative head of that ledger holds the current owner and fence, the
-//! index chain, and the hold and release state, and immutable payloads are
-//! indexed through it.
-//! - Takeover changes that same head before it returns, so an older
-//!   owner's admitted append, hold or release loses its compare-and-swap.
-//! - A release compares the exact content and the current owner atomically
-//!   at the ledger. A separate check followed by an unconditional delete is
-//!   forbidden.
-//! - A source that cannot honour this fence leaves its branch Unavailable.
-//!
-//! Item 0 scaffold (`dd009-e7-scope.md`): construction and every method
-//! refuse (`Unavailable`) until packet K implements them. K3's algorithms
-//! and encodings above are unchanged.
+//! Retained K3 resource ledger. Unsupported producers refuse; in particular
+//! the B-to-K authorization seam and archive protection consumer are still open.
 #![allow(dead_code)]
 
 use super::*;
+use cloud::{Cond, ObjectStore, StoreError};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
-const UNWIRED: &str = "DD-009 E7 packet K: the trusted K3 backend is not implemented yet";
+const LEDGER_SCHEMA: &str = "vlite.reader-closure-resource/1";
+const INDEX_SCHEMA: &str = "vlite.reader-closure-index/1";
+const SOURCES: &str = "authenticated closed selection/work/root inventory unavailable";
+const AUTHORIZATION: &str = "B-to-K verified seed ABSENT and live C4 seam unavailable";
 
-/// K3's production ports for one binding (packet K). Only
-/// [`Backend::verified`] makes one.
-pub(in crate::server) struct Backend {
-    _verified: (),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hold {
+    plan: Plan,
+    reference: HeldReference,
+    released: bool,
 }
 
-impl Backend {
-    /// K's verified construction (frozen by item 0). The trusted backend
-    /// for `binding`'s index, checkpoints and holds over the connected
-    /// archive `sets`. It keeps K1's opaque `verified` proof and the
-    /// binding's tagged authority, and it re-verifies sources on every
-    /// call. Refuses until packet K implements it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    schema: String,
+    binding: Binding,
+    owner: Owner,
+    entries: Vec<Entry>,
+    journals: BTreeSet<String>,
+    holds: BTreeMap<String, Hold>,
+}
+
+pub(in crate::server) struct Backend<'a> {
+    sets: cloud::Sets,
+    verified: &'a VerifiedEnrollment,
+    binding: Binding,
+    store: Arc<dyn ObjectStore>,
+    root: String,
+    installed: Mutex<Option<Owner>>,
+    #[cfg(test)]
+    sources: Option<&'a tests::Sources>,
+}
+
+impl<'a> Backend<'a> {
     pub(in crate::server) fn verified(
         sets: &cloud::Sets,
-        verified: &VerifiedEnrollment,
+        verified: &'a VerifiedEnrollment,
         binding: &Binding,
     ) -> Result<Self> {
-        let _ = (sets, verified, binding);
-        Err(ClosureError::Unavailable(UNWIRED))
+        verified
+            .reverify(sets)
+            .map_err(|_| ClosureError::Changed("verified enrollment"))?;
+        let target = verified.target();
+        let object = match &binding.authority {
+            Authority::ReaderEnrollment(object) | Authority::NoReadersAuthorization(object) => {
+                object
+            }
+        };
+        if binding.operation.is_empty()
+            || binding.lifecycle_generation == 0
+            || binding.epoch != target.epoch
+            || binding.writer != target.writer_id
+            || binding.nonce != target.startup_attempt_nonce
+            || binding.binding_generation != target.memory_binding_generation
+            || !valid_object(object)
+        {
+            return Err(ClosureError::Changed("backend binding"));
+        }
+        let (store, prefix) = sets.coordination();
+        let root = format!(
+            "{prefix}reader-closures/{}/",
+            cloud::sha_hex(&encode(binding)?)
+        );
+        Ok(Self {
+            sets: sets.clone(),
+            verified,
+            binding: binding.clone(),
+            store,
+            root,
+            installed: Mutex::new(None),
+            #[cfg(test)]
+            sources: None,
+        })
     }
 
-    /// K's fenced takeover (frozen by item 0). Installs `owner` at the
-    /// binding's ledger head, retiring every older owner's admitted
-    /// writes, and reads it back before any replay. Refuses until packet K
-    /// implements it.
+    fn fresh(&self) -> Result<()> {
+        self.verified
+            .reverify(&self.sets)
+            .map_err(|_| ClosureError::Changed("verified enrollment"))
+    }
+
+    fn head_key(&self) -> String {
+        format!("{}head.json", self.root)
+    }
+
+    fn payload_key(&self, digest: &str) -> Result<String> {
+        if !sha(digest) {
+            return Err(ClosureError::Invalid("payload digest"));
+        }
+        Ok(format!("{}checkpoints/{digest}.json", self.root))
+    }
+
+    fn read(&self) -> Result<Option<(Ledger, String)>> {
+        self.fresh()?;
+        let blob = match self.store.get(&self.head_key(), MAX_BYTES as u64) {
+            Ok(blob) => blob,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(_) => return Err(ClosureError::Unavailable("closure ledger")),
+        };
+        let ledger: Ledger = decode(&blob.bytes)?;
+        if ledger.schema != LEDGER_SCHEMA
+            || ledger.binding != self.binding
+            || !valid_owner(&ledger.owner)
+            || blob.etag.is_empty()
+        {
+            return Err(ClosureError::Invalid("closure ledger"));
+        }
+        let mut previous = None;
+        let mut prior_owner: Option<&Owner> = None;
+        for entry in &ledger.entries {
+            if entry.schema != INDEX_SCHEMA
+                || entry.binding != self.binding
+                || entry.previous != previous
+                || !valid_owner(&entry.owner)
+                || entry.owner.fence > ledger.owner.fence
+                || (entry.owner.fence == ledger.owner.fence && entry.owner != ledger.owner)
+                || prior_owner.is_some_and(|prior| {
+                    entry.owner.fence < prior.fence
+                        || (entry.owner.fence == prior.fence && entry.owner != *prior)
+                })
+            {
+                return Err(ClosureError::Invalid("closure ledger chain"));
+            }
+            if let Event::Checkpoint { digest } = &entry.event
+                && !ledger.journals.contains(digest)
+            {
+                return Err(ClosureError::Invalid("unadmitted checkpoint"));
+            }
+            previous = Some(cloud::sha_hex(&encode(entry)?));
+            prior_owner = Some(&entry.owner);
+        }
+        if ledger.journals.iter().any(|digest| !sha(digest)) {
+            return Err(ClosureError::Invalid("closure ledger payload"));
+        }
+        for (id, hold) in &ledger.holds {
+            validate_plan(&hold.plan)?;
+            let reason = format!("lifecycle:{}", self.binding.operation);
+            let old = hold
+                .plan
+                .inventory
+                .current
+                .contains(&hold.reference.closure)
+                && hold_id(&self.binding, "old", &hold.reference.closure, &reason)? == *id;
+            let replacement = hold
+                .plan
+                .inventory
+                .replacement
+                .contains(&hold.reference.closure)
+                && hold_id(
+                    &self.binding,
+                    "replacement",
+                    &hold.reference.closure,
+                    &reason,
+                )? == *id;
+            if hold.plan.binding != self.binding
+                || hold.reference.id != *id
+                || hold.reference.reason != reason
+                || !(old || replacement)
+                || (replacement && hold.released)
+            {
+                return Err(ClosureError::Invalid("closure ledger hold"));
+            }
+        }
+        Ok(Some((ledger, blob.etag)))
+    }
+
+    fn admitted(&self) -> Result<(Ledger, String)> {
+        let (ledger, etag) = self
+            .read()?
+            .ok_or(ClosureError::Unavailable("closure ledger owner"))?;
+        let installed = self
+            .installed
+            .lock()
+            .map_err(|_| ClosureError::Unavailable("installed closure owner"))?;
+        if installed.as_ref() != Some(&ledger.owner) {
+            return Err(ClosureError::Changed("closure owner or fence"));
+        }
+        Ok((ledger, etag))
+    }
+
+    fn commit(&self, ledger: &Ledger, etag: Option<&str>) -> Result<()> {
+        let bytes = encode(ledger)?;
+        let outcome = self.store.put(
+            &self.head_key(),
+            &bytes,
+            etag.map_or(Cond::Create, Cond::Match),
+        );
+        // Never retry with a newly read ETag: takeover retires this exact CAS.
+        let blob = self
+            .store
+            .get(&self.head_key(), MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("closure ledger readback"))?;
+        if blob.bytes != bytes || blob.etag.is_empty() {
+            return Err(match outcome {
+                Err(StoreError::Conflict) => ClosureError::Changed("closure resource CAS"),
+                _ => ClosureError::Unavailable("closure ledger commit"),
+            });
+        }
+        self.fresh()
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Ledger) -> Result<()>) -> Result<()> {
+        // The resource version is captured BEFORE the final owner check.
+        let (mut ledger, etag) = self.admitted()?;
+        change(&mut ledger)?;
+        self.fresh()?;
+        let installed = self
+            .installed
+            .lock()
+            .map_err(|_| ClosureError::Unavailable("installed closure owner"))?;
+        if installed.as_ref() != Some(&ledger.owner) {
+            return Err(ClosureError::Changed("closure owner or fence"));
+        }
+        drop(installed);
+        self.commit(&ledger, Some(&etag))
+    }
+
     pub(in crate::server) fn take_over(&self, owner: &Owner) -> Result<()> {
-        let _ = owner;
-        Err(ClosureError::Unavailable(UNWIRED))
+        if !valid_owner(owner) {
+            return Err(ClosureError::Invalid("closure owner"));
+        }
+        let prior = self.read()?;
+        let (mut ledger, etag) = match prior {
+            Some((ledger, etag)) => {
+                if owner != &ledger.owner && owner.fence <= ledger.owner.fence {
+                    return Err(ClosureError::Changed("closure takeover fence"));
+                }
+                (ledger, Some(etag))
+            }
+            None => (
+                Ledger {
+                    schema: LEDGER_SCHEMA.into(),
+                    binding: self.binding.clone(),
+                    owner: owner.clone(),
+                    entries: vec![],
+                    journals: BTreeSet::new(),
+                    holds: BTreeMap::new(),
+                },
+                None,
+            ),
+        };
+        ledger.owner = owner.clone();
+        self.fresh()?;
+        self.commit(&ledger, etag.as_deref())?;
+        *self
+            .installed
+            .lock()
+            .map_err(|_| ClosureError::Unavailable("installed closure owner"))? =
+            Some(owner.clone());
+        Ok(())
+    }
+
+    fn exact_object(&self, name: &str, expected: &ObjectRef) -> Result<(Vec<u8>, String)> {
+        self.fresh()?;
+        if name != expected.name {
+            return Err(ClosureError::Changed("authority object locator"));
+        }
+        let blob = self
+            .store
+            .get(name, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("authority object"))?;
+        if cloud::sha_hex(&blob.bytes) != expected.sha256 || blob.etag != expected.etag {
+            return Err(ClosureError::Changed("authority object content"));
+        }
+        Ok((blob.bytes, blob.etag))
     }
 }
 
-impl ClosurePort for Backend {
+fn valid_owner(owner: &Owner) -> bool {
+    sha(&owner.owner_digest) && owner.fence > 0
+}
+
+impl ClosurePort for Backend<'_> {
     fn plan(&self) -> Result<Plan> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        self.fresh()?;
+        #[cfg(test)]
+        if let Some(sources) = self.sources {
+            return sources.plan(&self.binding);
+        }
+        Err(ClosureError::Unavailable(SOURCES))
     }
-    fn enrollment(&self, _: &str) -> Result<(Vec<u8>, String)> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn enrollment(&self, name: &str) -> Result<(Vec<u8>, String)> {
+        match &self.binding.authority {
+            Authority::ReaderEnrollment(object) => self.exact_object(name, object),
+            Authority::NoReadersAuthorization(_) => Err(ClosureError::Invalid("K2b on ABSENT")),
+        }
     }
+
+    fn no_readers_authorization(&self, name: &str) -> Result<(Vec<u8>, String)> {
+        match &self.binding.authority {
+            Authority::NoReadersAuthorization(object) => self.exact_object(name, object),
+            Authority::ReaderEnrollment(_) => Err(ClosureError::Invalid("ABSENT authority")),
+        }
+    }
+
+    fn verify_no_readers_authorization(
+        &self,
+        _bytes: &[u8],
+        _verified: &VerifiedEnrollment,
+        _plan: &Plan,
+    ) -> Result<AuthorizedAbsent> {
+        self.fresh()?;
+        #[cfg(test)]
+        if let Some(sources) = self.sources {
+            return sources.authorize(_bytes, _verified, _plan);
+        }
+        Err(ClosureError::Unavailable(AUTHORIZATION))
+    }
+
     fn pin_names(&self) -> Result<Vec<String>> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        self.fresh()?;
+        let (_, prefix) = self.sets.coordination();
+        let root = format!("{prefix}reader-pins/");
+        let mut names = vec![];
+        let mut marker = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let page = self
+                .store
+                .list_page(&root, marker.as_deref(), 256)
+                .map_err(|_| ClosureError::Unavailable("raw pin inventory"))?;
+            if page.names.iter().any(|name| !name.starts_with(&root))
+                || page.names.len() > 256
+                || page.names.windows(2).any(|pair| pair[0] >= pair[1])
+                || names
+                    .last()
+                    .zip(page.names.first())
+                    .is_some_and(|(a, b)| a >= b)
+                || (page.next_marker.is_some() && page.names.is_empty())
+                || names.len().saturating_add(page.names.len()) > 16_384
+            {
+                return Err(ClosureError::Invalid("raw pin inventory"));
+            }
+            names.extend(page.names);
+            let Some(next) = page.next_marker else {
+                break;
+            };
+            if next.is_empty() || !seen.insert(next.clone()) {
+                return Err(ClosureError::Invalid("raw pin continuation"));
+            }
+            marker = Some(next);
+        }
+        Ok(names)
     }
-    fn pin_object(&self, _: &str) -> Result<(Vec<u8>, String)> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn pin_object(&self, name: &str) -> Result<(Vec<u8>, String)> {
+        self.fresh()?;
+        let (_, prefix) = self.sets.coordination();
+        if !name.starts_with(&format!("{prefix}reader-pins/")) {
+            return Err(ClosureError::Invalid("raw pin locator"));
+        }
+        let blob = self
+            .store
+            .get(name, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("raw pin object"))?;
+        if blob.etag.is_empty() {
+            return Err(ClosureError::Invalid("raw pin ETag"));
+        }
+        Ok((blob.bytes, blob.etag))
     }
-    fn closure(&self, _: &HeadRef) -> Result<ReferenceClosure> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn closure(&self, _head: &HeadRef) -> Result<ReferenceClosure> {
+        self.fresh()?;
+        #[cfg(test)]
+        if let Some(sources) = self.sources {
+            return sources.closure(&self.sets, _head);
+        }
+        Err(ClosureError::Unavailable(
+            "complete archive object references",
+        ))
     }
-    fn hold(&self, _: &str, _: &ReferenceClosure, _: &str) -> Result<HeldReference> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn hold(&self, id: &str, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference> {
+        let plan = self.plan()?;
+        // No production source is admitted until protection consumers understand
+        // this ledger. A ledger-only hold is not an archive GC pin.
+        if self.closure(&closure.head)? != *closure {
+            return Err(ClosureError::Changed("hold archive closure"));
+        }
+        let old = plan.inventory.current.contains(closure)
+            && hold_id(&self.binding, "old", closure, reason)? == id;
+        let replacement = plan.inventory.replacement.contains(closure)
+            && hold_id(&self.binding, "replacement", closure, reason)? == id;
+        if reason != format!("lifecycle:{}", self.binding.operation) || !(old || replacement) {
+            return Err(ClosureError::Invalid("hold identity or content"));
+        }
+        let reference = HeldReference {
+            id: id.into(),
+            reason: reason.into(),
+            closure: closure.clone(),
+        };
+        let hold = Hold {
+            plan,
+            reference: reference.clone(),
+            released: false,
+        };
+        self.update(|ledger| match ledger.holds.get(id) {
+            Some(prior) if prior == &hold => Ok(()),
+            Some(_) => Err(ClosureError::Changed("create-only hold content")),
+            None => {
+                ledger.holds.insert(id.into(), hold);
+                Ok(())
+            }
+        })?;
+        Ok(reference)
     }
-    fn held(&self, _: &str) -> Result<Option<HeldReference>> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn held(&self, id: &str) -> Result<Option<HeldReference>> {
+        let (ledger, _) = self.admitted()?;
+        Ok(ledger
+            .holds
+            .get(id)
+            .filter(|hold| !hold.released)
+            .map(|hold| hold.reference.clone()))
     }
-    fn release(&self, _: &HeldReference, _: &Binding, _: &Owner) -> Result<()> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn release(&self, reference: &HeldReference, binding: &Binding, owner: &Owner) -> Result<()> {
+        if binding != &self.binding {
+            return Err(ClosureError::Changed("release binding"));
+        }
+        let plan = self.plan()?;
+        self.update(|ledger| {
+            if &ledger.owner != owner {
+                return Err(ClosureError::Changed("release owner"));
+            }
+            let history = journal::load(self, self, binding, owner)?;
+            let receipt = history
+                .receipt
+                .ok_or(ClosureError::Changed("release without Drained"))?;
+            if receipt.phase != Phase::Drained
+                || receipt.plan != plan
+                || !receipt.old_holds.contains(reference)
+                || receipt
+                    .replacement_holds
+                    .iter()
+                    .any(|held| held.id == reference.id)
+                || !history.intents.contains(&reference.id)
+            {
+                return Err(ClosureError::Changed("release intent or role"));
+            }
+            let hold = ledger
+                .holds
+                .get_mut(&reference.id)
+                .ok_or(ClosureError::Changed("unexplained old hold"))?;
+            if hold.reference != *reference
+                || hold.plan.binding != *binding
+                || hold.plan.inventory != plan.inventory
+            {
+                return Err(ClosureError::Changed("release content"));
+            }
+            hold.released = true;
+            Ok(())
+        })
     }
+
     fn serving(&self, _: &str) -> Result<Serving> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        self.fresh()?;
+        Err(ClosureError::Unavailable(
+            "authenticated reader serving identity",
+        ))
     }
+
     fn route(&self) -> Result<Route> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        self.fresh()?;
+        #[cfg(test)]
+        if let Some(sources) = self.sources {
+            return sources.route();
+        }
+        Err(ClosureError::Unavailable(
+            "live exact E4 route and slot receipt",
+        ))
     }
+
     fn drain(&self) -> Result<DrainProof> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        let plan = self.plan()?;
+        if !matches!(plan.binding.authority, Authority::NoReadersAuthorization(_)) {
+            return Err(ClosureError::Unavailable(SOURCES));
+        }
+        authenticate(self, &self.sets, self.verified, &plan)?;
+        check_route(self, &plan)?;
+        if self.plan()? != plan {
+            return Err(ClosureError::Changed("empty roster readback"));
+        }
+        Ok(DrainProof {
+            inventory_revision: plan.inventory.revision,
+            settled: vec![],
+            outstanding: vec![],
+        })
     }
+
     fn read_drain(&self) -> Result<DrainProof> {
-        Err(ClosureError::Unavailable(UNWIRED))
+        self.drain()
     }
-    fn journal(&self, _: &str, _: &[u8]) -> Result<()> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn journal(&self, digest: &str, bytes: &[u8]) -> Result<()> {
+        let key = self.payload_key(digest)?;
+        if cloud::sha_hex(bytes) != digest || bytes.len() > MAX_BYTES {
+            return Err(ClosureError::Invalid("checkpoint bytes"));
+        }
+        let receipt: ReaderReferenceClosureReceipt = decode(bytes)?;
+        receipt.validate()?;
+        if receipt.plan.binding != self.binding {
+            return Err(ClosureError::Changed("checkpoint binding"));
+        }
+        self.admitted()?;
+        let outcome = self.store.put(&key, bytes, Cond::Create);
+        let blob = self
+            .store
+            .get(&key, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("checkpoint readback"))?;
+        if blob.bytes != bytes {
+            return Err(match outcome {
+                Err(StoreError::Conflict) => ClosureError::Changed("checkpoint content"),
+                _ => ClosureError::Unavailable("checkpoint write"),
+            });
+        }
+        self.update(|ledger| {
+            ledger.journals.insert(digest.into());
+            Ok(())
+        })
     }
-    fn read_journal(&self, _: &str) -> Result<Vec<u8>> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn read_journal(&self, digest: &str) -> Result<Vec<u8>> {
+        let key = self.payload_key(digest)?;
+        let (ledger, _) = self.admitted()?;
+        if !ledger.journals.contains(digest) {
+            return Err(ClosureError::Changed("unadmitted checkpoint"));
+        }
+        let blob = self
+            .store
+            .get(&key, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("checkpoint object"))?;
+        if cloud::sha_hex(&blob.bytes) != digest {
+            return Err(ClosureError::Changed("checkpoint digest"));
+        }
+        Ok(blob.bytes)
     }
 }
 
-impl ClosureIndex for Backend {
-    fn owner(&self, _: &Binding) -> Result<Owner> {
-        Err(ClosureError::Unavailable(UNWIRED))
+impl ClosureIndex for Backend<'_> {
+    fn owner(&self, binding: &Binding) -> Result<Owner> {
+        if binding != &self.binding {
+            return Err(ClosureError::Changed("index binding"));
+        }
+        Ok(self
+            .read()?
+            .ok_or(ClosureError::Unavailable("closure ledger owner"))?
+            .0
+            .owner)
     }
-    fn entries(&self, _: &Binding) -> Result<Vec<Entry>> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn entries(&self, binding: &Binding) -> Result<Vec<Entry>> {
+        if binding != &self.binding {
+            return Err(ClosureError::Changed("index binding"));
+        }
+        Ok(self.admitted()?.0.entries)
     }
-    fn append(&self, _: &Entry) -> Result<()> {
-        Err(ClosureError::Unavailable(UNWIRED))
+
+    fn append(&self, entry: &Entry) -> Result<()> {
+        self.update(|ledger| {
+            let previous = ledger
+                .entries
+                .last()
+                .map(encode)
+                .transpose()?
+                .map(|bytes| cloud::sha_hex(&bytes));
+            if entry.schema != INDEX_SCHEMA
+                || entry.binding != self.binding
+                || entry.owner != ledger.owner
+                || entry.previous != previous
+            {
+                return Err(ClosureError::Changed("index append binding or predecessor"));
+            }
+            if let Event::Checkpoint { digest } = &entry.event
+                && !ledger.journals.contains(digest)
+            {
+                return Err(ClosureError::Changed("unadmitted checkpoint"));
+            }
+            ledger.entries.push(entry.clone());
+            Ok(())
+        })
     }
 }
 
