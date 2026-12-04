@@ -1720,7 +1720,10 @@ try {
         $entry = ConvertFrom-VLiteS8Json $line
         $d3History[$entry.resourceId] = @($d3History[$entry.resourceId] | Where-Object { $_ }) + @($entry.result)
     }
-    foreach ($id in $d3Ids) { Assert (($d3History[$id] -join ',') -ceq 'Planned,Dispatched,Confirmed') "Ledger history of $id is not Planned, Dispatched, Confirmed" }
+    foreach ($id in $d3Ids) {
+        $expected = if ($id -ceq $jobId) { 'Planned,Dispatched,Dispatched,Dispatched,Confirmed,Confirmed' } else { 'Planned,Dispatched,Confirmed' }
+        Assert (($d3History[$id] -join ',') -ceq $expected) "Ledger history of $id differs: $($d3History[$id] -join ',')"
+    }
     $appPuts = @($d3.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.Substring(0, $_.path.IndexOf('?')) -cin $d3Ids })
     Assert ($appPuts.Count -eq 3) 'Not one PUT per app'
     $seedPuts = @($d3.Arm.Requests | Where-Object { $null -ne $_.body -and $_.body.Contains($d3Seed) })
@@ -2685,6 +2688,7 @@ try {
     function ConvertTo-E3Lines($Requests) {
         $lines = [Collections.Generic.List[string]]::new()
         foreach ($request in @($Requests)) {
+            if ($request.retry) { continue }
             if ($request.method -ceq 'RUN' -or $request.path -clike '*%24skiptoken=*') { continue }
             if ($request.purpose -ceq 'until-operation-terminal' -or $request.path -clike '*/providers/Microsoft.Test/operations/*') { continue }
             $line = "$($request.method) $($request.path)"
@@ -2796,7 +2800,7 @@ try {
     # Each planned body is the ledger's: hash and operation, an identity grant's principal from its
     # identity's readback, the run actor's grant's principal and type as the plan's runActor names
     # them (decision 36 item 6), an app's secret names (the values exist only in its PUT).
-    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
+    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' -and -not $_.retry })) {
         $id = $command.path.Substring(0, $command.path.IndexOf('?'))
         $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
         Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
@@ -2951,9 +2955,12 @@ try {
     $f2gOwned = @(foreach ($entry in @($f2gPlan.resources) + @($f2gPlan.grants)) { $entry.id })
     $f2gCleanup = Copy-Doc $cleanup
     $f2gCleanup.planSha256 = $f2gPlan.planSha256
-    function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10) {
+    function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10, [int]$JobFailures = 0,
+        [switch]$WithoutDrv, [string]$JobOperationKind = 'AzureAsyncOperation') {
         # A run through slice D3 (D2 creates, keygen, the apps and the driver job) on its own fake ARM.
         $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = $JobFailures
+        $arm.JobCreateOperationKind = $JobOperationKind
         $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } `
             -PollSeconds $PollSeconds -DeadlineSeconds $Deadline
         $baseline = Read-VLiteS8Baseline $f2gPlan $transport
@@ -2967,7 +2974,8 @@ try {
             Ledger = [Collections.Generic.List[object]]::new() }
         Invoke-VLiteS8Provision $f2gPlan $run.Ledger $run.Transport $run.Persist
         $run.Material = Invoke-D3Keygen $f2gPlan
-        $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $script:VLiteS8AppOrder $run.Material $run.Transport $run.Persist
+        $roles = if ($WithoutDrv) { @('w0', 'gw') } else { $script:VLiteS8AppOrder }
+        $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $roles $run.Material $run.Transport $run.Persist
         $run.Start = $arm.Requests.Count
         return $run
     }
@@ -2978,6 +2986,173 @@ try {
         })
     }
     function Get-F2gWrites($Run) { @($Run.Arm.Requests | Select-Object -Skip $Run.Start | Where-Object { $_.method -cin @('POST', 'DELETE') }) }
+
+    # Coordinator ruling 2: every failed job attempt is retained and deleted before a bounded retry.
+    function Assert-JobRetryEvidence($Run, [string]$Id, [int]$Failures) {
+        $attempts = @($Run.Ledger | Where-Object { $_.resourceId -ceq $Id })
+        Assert ($attempts.Count -eq $Failures + 1) 'Job retry: wrong attempt count'
+        for ($i = 0; $i -lt $Failures; $i++) {
+            $op = $attempts[$i]
+            Assert ($op.jobCreate.outcome -ceq 'Failed' -and $op.jobCreate.operationBody -match '"status":\s*"Failed"' -and
+                $op.jobCreate.operationSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($op.jobCreate.operationBody))) 'Job retry: failed operation body not retained with its hash'
+            Assert ($op.jobCreate.readbackBody -match '"triggerType":\s*"Schedule"' -and
+                $op.jobCreate.readbackSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($op.jobCreate.readbackBody))) 'Job retry: failed GET body not retained with its hash'
+            Assert ($op.result -ceq 'Absent' -and $op.cleanupState -ceq 'Confirmed') 'Job retry: failed attempt not deleted'
+            $expected = (Get-VLiteS8OperationId (Get-VLiteS8OwnedEntry $f2gPlan $Id)) + "-retry$($i + 1)"
+            Assert ($attempts[$i + 1].operationId -ceq $expected) 'Job retry: non-deterministic operation ID'
+        }
+        $writes = @($Run.Arm.Requests | Where-Object { $_.path -clike "$Id[?]*" -and $_.method -cin @('PUT', 'DELETE') })
+        Assert (($writes[0..($Failures * 2)] | ForEach-Object { $_.method }) -join ',' -ceq
+            ((@(for ($i = 0; $i -lt $Failures; $i++) { 'PUT'; 'DELETE' }) + @('PUT')) -join ',')) 'Job retry: re-create without delete'
+        Assert (@($writes | Where-Object { $_.method -ceq 'DELETE' -and -not $_.headers['If-Match'] }).Count -eq 0) 'Job retry: missing conditional delete'
+        $text = [IO.File]::ReadAllText($Run.Path)
+        foreach ($value in (Get-VLiteS8SecretValues $f2gPlan 'drv' $Run.Material (Get-D2Op $Run $identityId.drv).clientId).Values) {
+            Assert (-not $text.Contains($value)) 'Job retry: retained a secret value'
+        }
+        Assert ((Read-VLiteS8Ledger $Run.Path $f2gPlan).Count -eq $Run.Ledger.Count) 'Job retry: ledger cannot reload attempts'
+    }
+    $retryDrv = New-F2gRun 'retry-drv' -JobFailures 1
+    Assert-JobRetryEvidence $retryDrv $jobId 1
+    $retryLocation = New-F2gRun 'retry-location' -JobFailures 1 -JobOperationKind Location
+    $locationAttempts = @($retryLocation.Ledger | Where-Object { $_.resourceId -ceq $jobId })
+    Assert ($locationAttempts.Count -eq 2 -and $locationAttempts[0].jobCreate.outcome -ceq 'Failed' -and
+        $locationAttempts[0].jobCreate.operationBody -ceq 'operation complete' -and
+        $locationAttempts[0].jobCreate.operationSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes('operation complete')) -and
+        $locationAttempts[0].jobCreate.readbackBody -match '"triggerType":\s*"Schedule"' -and $locationAttempts[1].jobCreate.matched) `
+        'Job retry: Location failed resource outcome or opaque terminal body was lost'
+    Assert ((Read-VLiteS8Ledger $retryLocation.Path $f2gPlan).Count -eq $retryLocation.Ledger.Count) 'Job retry: opaque Location evidence cannot reload'
+    $retryStep = New-F2gRun 'retry-step'
+    $retryStep.Arm.JobCreateFailures = 2
+    $null = Invoke-VLiteS8DriverStep $f2gPlan $retryStep.Ledger 'show' @{} $retryStep.Material $retryStep.Transport $retryStep.Persist
+    Assert-JobRetryEvidence $retryStep $f2gJob.show 2
+    Assert (@($retryStep.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 1) 'Job retry: did not start exactly once'
+    $retryLimit = New-F2gRun 'retry-limit'
+    $retryLimit.Arm.JobCreateFailures = 4
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryLimit.Ledger 'show' @{} $retryLimit.Material $retryLimit.Transport $retryLimit.Persist } `
+        'job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID'
+    Assert (@($retryLimit.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show }).Count -eq 3 -and
+        @($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: exceeded limit or started Failed'
+    $interruptedDelete = Copy-Doc @($retryLimit.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show } | Select-Object -Last 1)[0]
+    $interruptedDelete.cleanupState = 'Dispatched'
+    $beforeDeleteReplay = @($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count
+    Refuses { Remove-VLiteS8LedgeredResource $f2gPlan $interruptedDelete $retryLimit.Transport { param($Record) } } 'no delete replay or re-create'
+    Assert (@($retryLimit.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq $beforeDeleteReplay) 'Job retry: interrupted failed-job delete replayed'
+    Remove-VLiteS8Run $f2gPlan $retryLimit.Ledger $retryLimit.Baseline $retryLimit.Transport $f2gCleanup $retryLimit.Persist
+    Assert (-not $retryLimit.Arm.Items.ContainsKey($f2gJob.show)) 'Job retry: normal cleanup did not delete final failure'
+    $retryMismatch = New-F2gRun 'retry-mismatch' -WithoutDrv
+    $retryMismatch.Arm.Hooks.Add(@{ method = 'PUT'; path = "$jobId[?]*"; times = 1; after = $true
+        action = { param($Arm) $Arm.Items[$jobId].doc.properties.configuration.replicaTimeout = 1 }.GetNewClosure() })
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryMismatch.Ledger (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $retryMismatch.Transport $retryMismatch.Persist `
+        -Injection @{ material = $retryMismatch.Material; ledger = $retryMismatch.Ledger } } 'differs from the admitted body'
+    Assert (@($retryMismatch.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: mismatched drv started'
+    Remove-VLiteS8Run $f2gPlan $retryMismatch.Ledger $retryMismatch.Baseline $retryMismatch.Transport $f2gCleanup $retryMismatch.Persist
+    Assert (-not $retryMismatch.Arm.Items.ContainsKey($jobId)) 'Job retry: mismatched drv was not cleaned up'
+    $retryNo404 = New-F2gRun 'retry-no-404'
+    $retryNo404.Arm.JobCreateFailures = 1
+    $retryInner = $retryNo404.Transport
+    $retryFlags = @{ deleted = $false }
+    $retryNo404Transport = {
+        param($Request)
+        if ($Request.action -ceq 'GetExact' -and $retryFlags.deleted -and $Request.id -ceq $f2gJob.show) {
+            return @{ id = $Request.id; status = 'Present'; settled = $true }
+        }
+        $result = & $retryInner $Request
+        if ($Request.action -ceq 'DeleteExact') { $retryFlags.deleted = $true }
+        return $result
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryNo404.Ledger 'show' @{} $retryNo404.Material $retryNo404Transport $retryNo404.Persist } 'cleanup absence not confirmed'
+    Assert (@($retryNo404.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show }).Count -eq 1 -and
+        @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: re-created without exact 404'
+    $beforeDeleteReplay = @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count
+    $retryNo404Reloaded = Read-VLiteS8Ledger $retryNo404.Path $f2gPlan
+    $retryNo404Op = @($retryNo404Reloaded | Where-Object { $_.resourceId -ceq $f2gJob.show })[0]
+    Remove-VLiteS8LedgeredResource $f2gPlan $retryNo404Op $retryNo404.Transport $retryNo404.Persist
+    Assert ($retryNo404Op.result -ceq 'Absent' -and @($retryNo404.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq $beforeDeleteReplay) `
+        'Job retry: accepted interrupted deletion did not reconcile without replay'
+    $retryUnknown = New-F2gRun 'retry-unknown'
+    $retryUnknown.Arm.Faults.Add(@{ method = 'PUT'; path = "$($f2gJob.show)[?]*"; status = 500
+        body = '{"error":{"code":"InternalServerError"}}'; times = 1 })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryUnknown.Ledger 'show' @{} $retryUnknown.Material $retryUnknown.Transport $retryUnknown.Persist } 'Unknown.*no retry'
+    Assert ((Get-D2Op $retryUnknown $f2gJob.show).result -ceq 'Unknown' -and
+        @($retryUnknown.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$($f2gJob.show)[?]*" }).Count -eq 1) 'Job retry: Unknown was retried'
+    $retryUnknownOperation = New-F2gRun 'retry-unknown-operation'
+    $retryUnknownOperation.Arm.JobCreateFailures = 1
+    $retryUnknownOperation.Arm.Hooks.Add(@{ method = 'PUT'; path = "$($f2gJob.show)[?]*"; times = 1; after = $true
+        action = { param($Arm) foreach ($op in $Arm.Operations.Values) { $op.outcome = 'Unknown' } } })
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryUnknownOperation.Ledger 'show' @{} $retryUnknownOperation.Material `
+        $retryUnknownOperation.Transport $retryUnknownOperation.Persist } 'operation not settled before the deadline'
+    Assert (@($retryUnknownOperation.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$($f2gJob.show)[?]*" }).Count -eq 1 -and
+        @($retryUnknownOperation.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: unknown operation replayed'
+    $retryApp = New-F2gRun 'retry-app'
+    # A step-independent container app has the same existing Failed/no-retry behavior.
+    Remove-VLiteS8LedgeredResource $f2gPlan (Get-D2Op $retryApp $appId.w0) $retryApp.Transport $retryApp.Persist
+    $retryAppLedger = [Collections.Generic.List[object]]::new()
+    foreach ($op in $retryApp.Ledger) { if ($op.resourceId -cne $appId.w0) { $retryAppLedger.Add($op) } }
+    $retryApp.Arm.Outcome = 'Failed'
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryAppLedger (Get-VLiteS8OwnedEntry $f2gPlan $appId.w0) $retryApp.Transport { param($Record) } `
+        -Injection @{ material = $retryApp.Material; ledger = $retryAppLedger } } 'provisioned Failed; the run stops'
+    Assert (@($retryAppLedger | Where-Object { $_.resourceId -ceq $appId.w0 }).Count -eq 1) 'Job retry: applied retry to app'
+    # Every durable prefix represents a process dying immediately after that flushed record.
+    foreach ($crashed in @(@{ run = $retryStep; id = $f2gJob.show }, @{ run = $retryDrv; id = $jobId }, @{ run = $retryUnknown; id = $f2gJob.show })) {
+        $lines = [IO.File]::ReadAllLines($crashed.run.Path)
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $record = ConvertFrom-VLiteS8Json $lines[$i]
+            if ($record.resourceId -cne $crashed.id) { continue }
+            $prefix = Join-Path $scratch 'retry-crash-prefix.jsonl'
+            [IO.File]::WriteAllText($prefix, (($lines[0..$i] -join "`n") + "`n"), $utf8)
+            $resumed = Read-VLiteS8Ledger $prefix $f2gPlan
+            $before = $crashed.run.Arm.Requests.Count
+            $newMaterial = Invoke-D3Keygen $f2gPlan
+            if ($crashed.id -ceq $jobId) {
+                Refuses { Invoke-VLiteS8Create $f2gPlan $resumed (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $crashed.run.Transport $crashed.run.Persist `
+                    -Injection @{ material = $newMaterial; ledger = $resumed } } 'never resumes or replays'
+            } else {
+                Refuses { Invoke-VLiteS8DriverStep $f2gPlan $resumed 'show' @{} $newMaterial $crashed.run.Transport $crashed.run.Persist } 'already ran|never resume'
+            }
+            Assert ($crashed.run.Arm.Requests.Count -eq $before) 'Job retry: resumed durable prefix replayed a request'
+        }
+    }
+    foreach ($change in @(@{ outcome = 'Failed' }, @{ matched = $false }, @{ provisioningState = 'Failed' })) {
+        $gate = Copy-Doc @($retryDrv.Ledger | Where-Object { $_.resourceId -ceq $jobId } | Select-Object -Last 1)[0]
+        $gate.resourceId = $f2gJob.show; $gate.executionStatus = 'Dispatched'
+        foreach ($key in $change.Keys) { $gate.jobCreate[$key] = $change[$key] }
+        $gateLedger = [Collections.Generic.List[object]]::new(); $gateLedger.Add($gate)
+        Refuses { Invoke-VLiteS8Transport Transport { throw 'Failed job reached StartJob' } `
+            @{ action = 'StartJob'; id = $f2gJob.show; ledger = $gateLedger } $f2gPlan $gate } 'a start needs its confirmed step job'
+    }
+    $retryCommands = Get-VLiteS8DriverStepCommands $f2gPlan 'show'
+    foreach ($retry in 1, 2) {
+        $branch = @($retryCommands | Where-Object { $_.retry -eq $retry })
+        Assert (($branch | ForEach-Object { "$($_.method) $($_.purpose)" }) -join ',' -ceq
+            'GET readback,DELETE delete,GET until-operation-terminal,GET until-absent,GET absence,GET absence,PUT create,GET until-operation-terminal,GET until-present,GET readback') 'Job retry: missing planned request'
+    }
+    $retryAccepted = New-F2gRun 'retry-accepted-crash' -WithoutDrv
+    $retryAccepted.Arm.JobCreateFailures = 1
+    $acceptedWriter = $retryAccepted.Persist
+    $acceptedCrash = @{ once = $true }
+    $crashWriter = {
+        param($Record)
+        & $acceptedWriter $Record
+        if ($Record.operationUrl -and $acceptedCrash.once) { $acceptedCrash.once = $false; throw 'process stopped after accepted record' }
+    }.GetNewClosure()
+    Refuses { Invoke-VLiteS8Create $f2gPlan $retryAccepted.Ledger (Get-VLiteS8OwnedEntry $f2gPlan $jobId) $retryAccepted.Transport $crashWriter `
+        -Injection @{ material = $retryAccepted.Material; ledger = $retryAccepted.Ledger } } 'Unknown; no retry'
+    $acceptedLines = [IO.File]::ReadAllLines($retryAccepted.Path)
+    $retryAccepted.Path = Join-Path $scratch 'retry-accepted-crash-prefix.jsonl'
+    [IO.File]::WriteAllText($retryAccepted.Path, (($acceptedLines[0..($acceptedLines.Count - 2)] -join "`n") + "`n"), $utf8)
+    $retryAccepted.Persist = New-VLiteS8LedgerWriter $retryAccepted.Path
+    $retryAccepted.Transport = New-VLiteS8ArmTransport -Send $retryAccepted.Arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) `
+        -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $reconciled = Read-VLiteS8Ledger $retryAccepted.Path $f2gPlan
+    $reconciledJob = @($reconciled | Where-Object { $_.resourceId -ceq $jobId })[0]
+    $null = Resolve-VLiteS8Operation $f2gPlan $reconciledJob $retryAccepted.Transport $retryAccepted.Persist
+    Assert ($reconciledJob.result -ceq 'Confirmed' -and $reconciledJob.jobCreate.outcome -ceq 'Failed' -and
+        $reconciledJob.jobCreate.operationBody -match '"status":\s*"Failed"' -and $reconciledJob.jobCreate.readbackBody -match '"triggerType":\s*"Schedule"') `
+        'Job retry: resumed accepted create did not retain failed operation and GET for cleanup'
+    Assert (@($retryAccepted.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$jobId[?]*" }).Count -eq 1) `
+        'Job retry: reconciliation replayed accepted create'
+    Remove-VLiteS8Run $f2gPlan $reconciled $retryAccepted.Baseline $retryAccepted.Transport $f2gCleanup $retryAccepted.Persist
+    Assert (-not $retryAccepted.Arm.Items.ContainsKey($jobId)) 'Job retry: reconciled failed create was not cleaned up'
 
     # Condition 1: one plan-owned job per step after the driver job, deleted at the jobs' cleanup
     # rank before any identity, and checked absent by postflight.
@@ -3121,9 +3296,9 @@ try {
     $f2gShape = @('GET absence', 'PUT create', 'GET until-operation-terminal', 'GET until-present', 'GET readback', 'POST start', 'GET until-listed', 'GET execution',
         'GET job-after-start', 'GET until-ended', 'GET job-after-execution', 'GET executions', 'GET readback', 'DELETE delete', 'GET until-operation-terminal',
         'GET until-absent', 'GET absence')
-    Assert ((@($f2gCommands | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.purpose)" }) -join ',') -ceq
+    Assert ((@($f2gCommands | Where-Object { -not $_.retry } | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.purpose)" }) -join ',') -ceq
         (@($f2gShape | ForEach-Object { "step create-job-drv-status $_" }) -join ',')) 'A step''s command list is not its create with its operation polls, one start, the checks, the wait and the delete with its operation polls'
-    $f2gPlanned = @($f2gCommands | ForEach-Object { @{ method = $_.method; path = $_.path.Replace('<execution>', $f2gResult.execution); purpose = $_.purpose } })
+    $f2gPlanned = @($f2gCommands | Where-Object { -not $_.retry } | ForEach-Object { @{ method = $_.method; path = $_.path.Replace('<execution>', $f2gResult.execution); purpose = $_.purpose } })
     Assert (((ConvertTo-E3Lines $f2gRequests) -join "`n") -ceq ((ConvertTo-E3Lines $f2gPlanned) -join "`n")) "The step's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $f2gRequests) -join "`n")"
     Assert-VLiteS8CommandScope $f2gPlan $f2gCommands
     $f2gPut = @($f2gRequests | Where-Object { $_.method -ceq 'PUT' })
@@ -3161,7 +3336,8 @@ try {
     # poll (owner review S1), so the Dispatched delete is recorded twice: before the DELETE, then
     # with its receipt, which the final record keeps.
     $f2gHistory = Get-F2gHistory $f2g $f2gJob.status
-    Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
+    Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False',
+        'Dispatched|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
         'Confirmed|NotStarted|Dispatched|False||False', 'Confirmed|NotStarted|Running|True||False', 'Confirmed|NotStarted|Succeeded|True||False',
         'Confirmed|NotStarted|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True|Location|True',
         'Absent|Confirmed|Succeeded|True|Location|True') -join "`n")) "The step job's ledger history differs:`n$($f2gHistory -join "`n")"
@@ -3170,7 +3346,7 @@ try {
     # the delete's accepted operation is journaled with its kind before its first poll, then polled
     # at that URL to its end before the absence reads (F6). The command list says each.
     $f2gPlannedPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
-    $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' })[0]
+    $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' -and -not $_.retry })[0]
     Assert ($f2gPut[0].headers['If-None-Match'] -ceq '*' -and (ConvertTo-VLiteS8Canonical $f2gPlannedPut.headers) -ceq '{"If-None-Match":"*"}') 'The step job''s create is not conditional (If-None-Match), or its command list does not say so'
     Assert (-not [string]::IsNullOrEmpty([string]$f2gOp.etag) -and $f2gRequests[$f2gDelete[0]].headers['If-Match'] -ceq $f2gOp.etag -and
         (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete is not conditional on its last ownership readback''s ETag, or its command list does not say so'
@@ -3304,7 +3480,7 @@ try {
         @('markers', $true, { param($Arm) $Arm.Items[$f2gShowId].doc.tags.vliteMeasurementOperation = 'create-job-drv-other' }.GetNewClosure(),
             "\Adriver step job vha-s8-$runId-drv-show is foreign: foreign/conflicting readback identity or body; the run stops, and the job is not deleted\z"),
         @('normal path', $null, { param($Arm) $Arm.Items[$f2gShowId].doc.properties.template.volumes[0].secrets = @() }.GetNewClosure(),
-            "\Adriver step job vha-s8-$runId-drv-show is foreign: its readback after its create differs from the admitted body at template\.volumes\[0\]\.secrets; the run stops, and the job is not deleted\z")
+            '\Aits readback after its create differs from the admitted body at template\.volumes\[0\]\.secrets\z')
     )) {
         $run = New-F2gRun "f2g-foreign-$($case[0].Replace(' ', '-'))"
         if ($null -ne $case[1]) { $run.Arm.Faults.Add(@{ method = 'PUT'; path = $f2gShowPath; status = 500; body = $f2gLost; times = 1; apply = $case[1] }) }
@@ -3313,6 +3489,13 @@ try {
         try { $null = Invoke-VLiteS8DriverStep $f2gPlan $run.Ledger 'show' @{} $run.Material $run.Transport $run.Persist } catch { $message = $_.Exception.Message }
         Assert ($message -cmatch $case[3]) "A foreign step job ($($case[0])) was not refused as foreign: $message"
         $op = Get-D2Op $run $f2gJob.show
+        if ($case[0] -ceq 'normal path') {
+            Assert ((Get-F2gWrites $run).Count -eq 0 -and $op.result -ceq 'Confirmed' -and -not $op.jobCreate.matched -and
+                $null -eq $op.executionStatus) 'A known successful but mismatched step job was started or lost ownership'
+            Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist
+            Assert (-not $run.Arm.Items.ContainsKey($f2gJob.show)) 'Cleanup did not delete the known mismatched step job'
+            continue
+        }
         Assert ((Get-F2gWrites $run).Count -eq 0 -and $run.Arm.Items.ContainsKey($f2gJob.show) -and $op.result -ceq 'Unknown' -and $op.cleanupState -ceq 'NotStarted' -and
             $null -eq $op.executionStatus) "The foreign step job ($($case[0])) was started or deleted, or its operation settled"
         Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'

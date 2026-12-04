@@ -436,11 +436,11 @@ function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument) {
         principalId = $properties.principalId; clientId = $properties.clientId
         roleDefinitionId = $properties.roleDefinitionId; scope = $properties.scope }
     # The whole response document, for a caller that compares it with an admitted body.
-    if ($WithDocument) { $readback.document = $document }
+    if ($WithDocument) { $readback.document = $document; $readback.rawBody = $response.Body }
     return $readback
 }
 
-function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument) {
+function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument, [string]$Label = 'readback') {
     # An exact readback that waits out a create or delete still in progress: absent, or present and settled.
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
@@ -448,7 +448,7 @@ function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument) {
         if ($readback.settled -eq $true) { return $readback }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
-    throw 'readback not settled before the deadline'
+    throw "$Label not settled before the deadline"
 }
 
 function Wait-VLiteS8ArmState($State, [string]$Id, [string]$Want) {
@@ -480,7 +480,7 @@ function Get-VLiteS8ArmOperationPath([string]$Url) {
     return $uri.PathAndQuery
 }
 
-function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers = @{}, [switch]$AllowFailure) {
+function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers = @{}, [switch]$AllowFailure, [switch]$JobCreate) {
     # Owner review S1 (coordinator, 2026-12-03). An Azure-AsyncOperation URL answers a status:
     # Succeeded, Failed and Canceled (or the spelling Cancelled) end it, compared without case, and
     # every other status means running until the deadline. A Location URL answers 202 while running,
@@ -512,12 +512,19 @@ function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers 
         $Headers = $response.Headers
         if ($Kind -ceq 'Location') {
             if ($code -eq 202) { continue }
-            if ($code -eq 200 -or $code -eq 204) { $null = $State.Settled.Add($Url); return 'Succeeded' }
+            if ($code -eq 200 -or $code -eq 204) {
+                if ($JobCreate) { $State.TerminalBodies[$Url] = $response.Body }
+                $null = $State.Settled.Add($Url); return 'Succeeded'
+            }
         } elseif ($code -eq 200 -or $code -eq 202) {
             $doc = Read-VLiteS8ArmDocument $response 'operation'
             if ($doc.status -isnot [string] -or $doc.status.Length -eq 0) { throw 'malformed ARM operation status' }
-            if ($doc.status -ieq 'Succeeded') { $null = $State.Settled.Add($Url); return 'Succeeded' }
+            if ($doc.status -ieq 'Succeeded') {
+                if ($JobCreate) { $State.TerminalBodies[$Url] = $response.Body }
+                $null = $State.Settled.Add($Url); return 'Succeeded'
+            }
             if ($doc.status -inotin @('Failed', 'Canceled', 'Cancelled')) { continue }
+            if ($JobCreate -and $doc.status -ieq 'Failed') { $State.TerminalBodies[$Url] = $response.Body; return 'Failed' }
             if ($AllowFailure) { return 'Failed' }
             throw "ARM operation $($doc.status); refusing"
         }
@@ -542,7 +549,14 @@ function Complete-VLiteS8ArmResponse($State, $Response, $Request) {
     if ($Request.onAccepted -is [scriptblock] -and ($url -or $Request.action -ceq 'DeleteExact')) { $null = & $Request.onAccepted $url $kind }
     if ($url) {
         $State.Operations[$Request.id] = @{ url = $url; kind = $kind }
-        $null = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers
+        $job = $Request.action -ceq 'CreateExact' -and (Get-VLiteS8ArmType $Request.id) -ceq 'Microsoft.App/jobs'
+        $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -JobCreate:$job
+        if ($job) {
+            if ($kind -ceq 'AzureAsyncOperation' -and $Request.onTerminal -is [scriptblock]) {
+                $null = & $Request.onTerminal $outcome $State.TerminalBodies[$url]
+            }
+            return $outcome
+        }
         $State.Operations.Remove($Request.id)
     }
 }
@@ -554,8 +568,25 @@ function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body, $Request) {
     if ($response.StatusCode -notin @(200, 201, 202)) {
         throw "CreateExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
     }
-    Complete-VLiteS8ArmResponse $State $response $Request
-    return (Wait-VLiteS8ArmState $State $Id 'Present')
+    $outcome = Complete-VLiteS8ArmResponse $State $response $Request
+    if ($type -cne 'Microsoft.App/jobs') { return (Wait-VLiteS8ArmState $State $Id 'Present') }
+    $readback = Wait-VLiteS8ArmSettled $State $Id -WithDocument -Label 'Present state'
+    if (-not $outcome) {
+        $outcome = $readback.provisioningState
+        if ($outcome -cnotin @('Succeeded', 'Failed')) { throw 'job create has no known terminal outcome' }
+        if ($Request.onTerminal -is [scriptblock]) { $null = & $Request.onTerminal $outcome $readback.rawBody }
+    }
+    # A Location's terminal HTTP answer delegates its outcome to the exact resource readback.
+    if ($State.Operations.ContainsKey($Id) -and $State.Operations[$Id].kind -ceq 'Location') {
+        $outcome = $readback.provisioningState
+        if ($outcome -cnotin @('Succeeded', 'Failed')) { throw 'job create has no known terminal outcome' }
+        if ($Request.onTerminal -is [scriptblock]) {
+            $null = & $Request.onTerminal $outcome $State.TerminalBodies[$State.Operations[$Id].url]
+        }
+    }
+    $State.Operations.Remove($Id)
+    $readback.operationOutcome = $outcome
+    return $readback
 }
 
 function Invoke-VLiteS8ArmDelete($State, [string]$Id, $Request) {
@@ -683,7 +714,7 @@ function New-VLiteS8ArmTransport {
         if ([string]::IsNullOrWhiteSpace($token) -or $token.Length -lt 8) { throw 'run reference tokens must be specific' }
     }
     $state = @{ Send = $Send; Owned = $owned; Known = $known; KnownTypes = $knownTypes; RunTokens = @($RunTokens); Sleep = $Sleep
-        PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}
+        PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}; TerminalBodies = @{}
         Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
     return {
         param([Collections.IDictionary]$Request)
@@ -701,12 +732,18 @@ function New-VLiteS8ArmTransport {
                 $url = $state.Operations[$Request.id].url; $kind = $state.Operations[$Request.id].kind
             }
             $outcome = $null
+            $jobCreate = $Request.jobCreate -eq $true -and (Get-VLiteS8ArmType $Request.id) -ceq 'Microsoft.App/jobs'
             if ($url) {
-                $outcome = Wait-VLiteS8ArmOperation $state $url $kind -AllowFailure:($Request.reconcile -eq $true)
+                $outcome = Wait-VLiteS8ArmOperation $state $url $kind -AllowFailure:($Request.reconcile -eq $true) -JobCreate:$jobCreate
+                if ($jobCreate -and $kind -ceq 'AzureAsyncOperation') { $null = & $Request.onTerminal $outcome $state.TerminalBodies[$url] }
                 $state.Operations.Remove($Request.id)
             }
             if ($Request.settle -eq $true) { $readback = Wait-VLiteS8ArmSettled $state $Request.id -WithDocument:($Request.document -eq $true) }
             else { $readback = Get-VLiteS8ArmExact $state $Request.id -WithDocument:($Request.document -eq $true) }
+            if ($jobCreate -and $url -and $kind -ceq 'Location') {
+                $outcome = $readback.provisioningState
+                $null = & $Request.onTerminal $outcome $state.TerminalBodies[$url]
+            }
             if ($null -ne $outcome) { $readback.operationOutcome = $outcome }
             return $readback
         }

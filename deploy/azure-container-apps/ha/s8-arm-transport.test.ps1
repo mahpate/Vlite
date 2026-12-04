@@ -1196,6 +1196,37 @@ try {
             -not $sender.Contains('GetString(')) 'C4 the live sender does not decode through ConvertFrom-VLiteS8ArmBodyBytes'
     }
     if ($safetyFailures.Count) { throw "S8 safety: $($safetyFailures.Count) failing checks: $($safetyFailures -join '; ')" }
+    # Ruling 2: only a terminal Failed operation (or the resolved resource outcome) is retryable.
+    foreach ($kind in 'AzureAsyncOperation', 'Location', 'Resource') {
+        $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = 1
+        $arm.JobCreateOperationKind = if ($kind -ceq 'Resource') { 'AzureAsyncOperation' } else { $kind }
+        if ($kind -ceq 'Resource') {
+            $arm.Hooks.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; after = $true
+                action = { param($Arm) $Arm.Items[$ids.job].pending = 0 }.GetNewClosure() })
+            $arm.Faults.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; apply = $true; status = 201; body = '{}' })
+        }
+        $terminal = [Collections.Generic.List[object]]::new()
+        $capture = { param($Outcome, $Body) $terminal.Add(@{ outcome = $Outcome; body = $Body }) }.GetNewClosure()
+        $transport = New-TestTransport $arm
+        $result = & $transport @{ action = 'CreateExact'; id = $ids.job
+            body = '{"properties":{"configuration":{"secrets":[{"name":"only-name","value":"never-retain-me"}]},"template":{"containers":[]}}}'
+            onTerminal = $capture }
+        Assert ($result.operationOutcome -ceq 'Failed' -and $terminal.Count -eq 1 -and $terminal[0].outcome -ceq 'Failed') "Job terminal $kind failure was not resolved"
+        Assert ($result.rawBody -match '"triggerType":\s*"Schedule"' -and -not $result.rawBody.Contains('never-retain-me')) "Job terminal $kind lost its skeleton GET or retained a secret"
+        Assert (@($arm.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "Transport replayed $kind job create"
+    }
+    foreach ($status in 'Canceled', 'Cancelled', 'Unknown') {
+        $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = 1
+        $arm.Hooks.Add(@{ method = 'PUT'; path = "$($ids.job)[?]*"; times = 1; after = $true
+            action = { param($Arm) foreach ($op in $Arm.Operations.Values) { $op.outcome = $status } }.GetNewClosure() })
+        $terminal = [Collections.Generic.List[object]]::new()
+        $capture = { param($Outcome, $Body) $terminal.Add($Outcome) }.GetNewClosure()
+        $transport = New-TestTransport $arm
+        Refuses { & $transport @{ action = 'CreateExact'; id = $ids.job; body = '{"properties":{}}'; onTerminal = $capture } } 'refusing|not settled before the deadline'
+        Assert ($terminal.Count -eq 0 -and @($arm.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "Job $status was treated as retryable Failed"
+    }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
