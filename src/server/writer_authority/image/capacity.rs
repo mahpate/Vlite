@@ -1084,5 +1084,6 @@ fn native_measure(_: &Path) -> Evidence<Usage> {
     ))
 }
 
+pub(in crate::server) mod generator;
 #[cfg(test)]
 mod tests;
