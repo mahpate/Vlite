@@ -140,11 +140,14 @@ Phase 1 (`Invoke-VLiteS8ImagePhase`, `s8-image.ps1`) runs from its own manifest,
    - `git worktree add --detach <worktree> <candidateSha>`, with HEAD verified and the tree clean.
    - `az acr build --registry vhas8Racr --image vlite-s8:<candidateSha> --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json <worktree>`. It uses the production target with default build arguments, so the image's build stage runs its tests (decision 20(b)).
    - `az acr repository show` reads the digest. The run must have pushed exactly that image, and nothing else.
+   - A separate ACR run hashes `/usr/local/bin/vlite-server` against that digest, never the tag. Its successful status and single hash marker are required (below).
    - The worktree is then removed.
-5. **Receipt** `vlite.s8-image-receipt/2`. It records:
+5. **Receipt** `vlite.s8-image-receipt/3`. It records:
    - the run ID, candidate, registry ID, login server, repository, tag, digest and platform;
    - the Dockerfile and target, `buildArgs: []`, the build's run ID and time;
-   - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256.
+   - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256;
+   - `binary_sha256`, the lowercase SHA-256 of `/usr/local/bin/vlite-server`, and `binary_run_id`, the hash run's ACR ID (distinct from the build run).
+   The 21 fields use canonical JSON: ordinal key order, printable-ASCII strings of at most 4096 bytes, arrays and objects only. No BOM or trailing LF. Phase 2 accepts only these exact v3 bytes; v2 refuses.
 
 ### Phase 2: the deployment
 
@@ -924,7 +927,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   2. `az acr task logs --registry vhas8Racr --run-id <run ID> --subscription <S8 subscription>`.
   - The `api` target is based on `debian:bookworm-slim`, so `sh` and `sha256sum` are present. The step runs the production image unchanged (20(b)) and creates no resource.
   - The run must have succeeded, and its log must hold exactly one marker line with 64 lowercase hex characters. Anything else refuses.
-  - The image receipt (then version 3) records the run ID, the hash and the task file's SHA-256. `-Mode Plan` prints both commands, and `Assert-VLiteS8CommandScope` admits them for the run ACR only.
+  - The v3 image receipt records `binary_run_id` and `binary_sha256`. The task file is derived from the digest, so its hash adds nothing (decision 41 W7). `-Mode Plan` prints both commands, and `Assert-VLiteS8CommandScope` admits them for the run ACR and S8 subscription in the image phase only.
 - **The capacity probe** (Q2), a new phase-2 step:
   - **What it is.** S2 builds it in slice C2, as the pool slice C2a frozen in `dd009-s2-c2-split.md`: `vlite-server writer-image-probe --writer-image-root <dir>`, a top-level verb (S2's agent decision 1, confirmed by the coordinator's item 5 rulings; C2a `27fb9ac4`). It prints one compact JSON line, schema `vlite.writer-image-measurement/1`. Its `platform` has exactly the capacity file's four keys, so the generator copies them, and its `volume` has `measured` (`root` or `parent`) and statvfs's total and available bytes and inodes. It writes nothing and reads no authority or environment. An error goes to stderr as one `{"error":…}` line, with exit 1. The generator follows C2a's code for the exact command and fields.
     - It runs before any writer exists, so its measurement never includes a ledger. The ledger and its temporary copy are budgeted by H alone (the coordinator's F2b ruling: the measurement excludes the ledger).
