@@ -3,8 +3,11 @@
 //! answer ends at its headers) and the serialized data port of one writer,
 //! which sends any of six methods with a JSON body or none and tracks the
 //! writer's generated `x-request-id` counter (`<pid>-<counter>`,
-//! `src/server.rs`) across all of them.
+//! `src/server.rs`) across all of them. A pending call shown by a barrier's
+//! arrival to have reached the server lets calls be made beside it (S3's
+//! request 7), each with its own expected ID.
 
+use super::control::Arrival;
 use super::{HarnessError, HarnessResult, Kind};
 use serde_json::Value;
 use std::fmt;
@@ -429,11 +432,24 @@ impl RequestCounter {
     }
 
     pub fn accept(&mut self, header: Option<&str>) -> HarnessResult<u64> {
+        let counter = self.check(header, self.next())?;
+        self.last = counter;
+        Ok(counter)
+    }
+
+    /// Request 7: the answer of a pending call shown to have reached the
+    /// server must carry exactly its own `predicted` counter, which calls
+    /// beside it have already moved past.
+    pub fn accept_predicted(&self, header: Option<&str>, predicted: u64) -> HarnessResult<u64> {
+        self.check(header, predicted)
+    }
+
+    fn check(&self, header: Option<&str>, expected: u64) -> HarnessResult<u64> {
         let refuse = |why: String| HarnessError::new(Kind::DataPort, why);
+        let expected_id = format!("{}-{expected}", self.pid);
         let header = header.ok_or_else(|| {
             refuse(format!(
-                "the response carried no x-request-id; expected {}",
-                self.next_id()
+                "the response carried no x-request-id; expected {expected_id}"
             ))
         })?;
         let parsed = header
@@ -450,14 +466,13 @@ impl RequestCounter {
                 self.pid
             )));
         }
-        if counter != self.next() {
+        if counter != expected {
             return Err(refuse(format!(
-                "x-request-id {header} is not the next counter {}: a request bypassed the \
-                 serialized data port, or a response was lost",
-                self.next_id()
+                "x-request-id {header} is not the expected counter {expected_id}: a request \
+                 bypassed the serialized data port, a response was lost, or a call was made \
+                 beside a pending one that had not reached the server"
             )));
         }
-        self.last = counter;
         Ok(counter)
     }
 }
@@ -477,9 +492,11 @@ struct PortState {
 }
 
 /// The serialized data port of one writer. A call is refused, never queued,
-/// while another is pending. Once an exchange's outcome is uncertain or a
-/// counter mismatches, every later call is refused: the counter is never
-/// silently resynchronized.
+/// while another is pending, until that one is shown to have reached the
+/// server (`PendingHttp::arrived`): calls beside it then take the IDs after
+/// its own, and it must still answer with its own. Once an exchange's
+/// outcome is uncertain or a counter mismatches, every later call is
+/// refused: the counter is never silently resynchronized.
 #[derive(Clone)]
 pub struct DataPort {
     address: SocketAddr,
@@ -545,7 +562,7 @@ impl DataPort {
     }
 
     pub fn call(&self, request: &RequestSpec, deadline: Instant) -> HarnessResult<HttpObservation> {
-        let bytes = self.admit(request)?;
+        let (bytes, _) = self.admit(request)?;
         let result = exchange_framed(
             self.address,
             &bytes,
@@ -553,16 +570,18 @@ impl DataPort {
             MAX_RESPONSE,
             request.framing(),
         );
-        self.settle(result)
+        self.settle(result, None)
     }
 
-    /// Starts a call on a worker thread; the port stays busy until `finish`.
+    /// Starts a call on a worker thread; the port stays busy until `finish`,
+    /// or until the call is shown to have reached the server
+    /// (`PendingHttp::arrived`).
     pub fn begin_call(
         &self,
         request: &RequestSpec,
         deadline: Instant,
     ) -> HarnessResult<PendingHttp> {
-        let bytes = self.admit(request)?;
+        let (bytes, predicted) = self.admit(request)?;
         let framing = request.framing();
         let (sender, receiver) = mpsc::sync_channel(1);
         let address = self.address;
@@ -583,6 +602,8 @@ impl DataPort {
                 receiver,
                 handle: Some(handle),
                 settled: false,
+                predicted,
+                proven: false,
             }),
             Err(error) => {
                 self.state().busy = false;
@@ -595,7 +616,9 @@ impl DataPort {
         }
     }
 
-    fn admit(&self, request: &RequestSpec) -> HarnessResult<Vec<u8>> {
+    /// Admits one call: its request bytes, and the counter the writer will
+    /// give it.
+    fn admit(&self, request: &RequestSpec) -> HarnessResult<(Vec<u8>, u64)> {
         let bytes = request.encode(self.address)?;
         let mut state = self.state();
         if let Some(why) = &state.poisoned {
@@ -606,18 +629,29 @@ impl DataPort {
                 Kind::DataPort,
                 format!(
                     "the data port {} is busy: calls are serialized, so a pending call must \
-                     finish first",
+                     finish first, or be shown to have reached the server",
                     self.address
                 ),
             ));
         }
         state.busy = true;
-        Ok(bytes)
+        Ok((bytes, state.counter.next()))
     }
 
-    fn settle(&self, result: Result<RawResponse, ExchangeError>) -> HarnessResult<HttpObservation> {
+    /// Settles one exchange. A call that holds the port clears its busy
+    /// flag and takes the next counter. A pending call shown to have reached
+    /// the server (`proven`, its predicted counter) no longer holds the port,
+    /// so it leaves the flag to whichever call does, and must carry exactly
+    /// its predicted ID.
+    fn settle(
+        &self,
+        result: Result<RawResponse, ExchangeError>,
+        proven: Option<u64>,
+    ) -> HarnessResult<HttpObservation> {
         let mut state = self.state();
-        state.busy = false;
+        if proven.is_none() {
+            state.busy = false;
+        }
         let response = match result {
             Ok(response) => response,
             Err(failure) => {
@@ -641,7 +675,13 @@ impl DataPort {
                 ));
             }
         };
-        match state.counter.accept(request_id.as_deref()) {
+        let accepted = match proven {
+            Some(predicted) => state
+                .counter
+                .accept_predicted(request_id.as_deref(), predicted),
+            None => state.counter.accept(request_id.as_deref()),
+        };
+        match accepted {
             Ok(counter) => Ok(HttpObservation {
                 status: response.status,
                 headers: response.headers,
@@ -656,9 +696,14 @@ impl DataPort {
         }
     }
 
-    fn abandon(&self, why: &str) {
+    /// Refuses the port after a call whose outcome is unknown. A call shown
+    /// to have reached the server (`proven`) no longer holds the port, so it
+    /// leaves the busy flag to whichever call does.
+    fn abandon(&self, why: &str, proven: bool) {
         let mut state = self.state();
-        state.busy = false;
+        if !proven {
+            state.busy = false;
+        }
         state.poisoned.get_or_insert_with(|| why.to_owned());
     }
 }
@@ -670,9 +715,86 @@ pub struct PendingHttp {
     receiver: Receiver<Result<RawResponse, ExchangeError>>,
     handle: Option<JoinHandle<()>>,
     settled: bool,
+    /// The counter the writer gives this call: the port's next when it began.
+    predicted: u64,
+    /// Shown by a barrier's arrival to have reached the server.
+    proven: bool,
 }
 
 impl PendingHttp {
+    /// `<pid>-<counter>`: the ID the writer gives this call, for a
+    /// request-scoped barrier on it. Arm the barrier before the call begins.
+    pub fn request_id(&self) -> String {
+        format!("{}-{}", self.port.pid, self.predicted)
+    }
+
+    /// Request 7: `arrival` shows that this call reached the server, because
+    /// a request-scoped barrier on this call's own ID paused it. The port no
+    /// longer waits for it: calls beside it take the IDs after this one's,
+    /// and this call, once finished, must still carry its own. An arrival of
+    /// another request or child, or at the attempt's own site, is refused,
+    /// and the port stays busy.
+    pub fn arrived(&mut self, arrival: &Arrival) -> HarnessResult<()> {
+        match arrival.request() {
+            Some(request) if request == self.request_id() => self.reserve(arrival),
+            Some(request) => Err(self.refuse(format!(
+                "the arrival names request {request}, not this call's {}",
+                self.request_id()
+            ))),
+            None => Err(self.refuse(
+                "the arrival is at the attempt's own site, which names no request; a row that \
+                 knows no other request can reach that site says so with \
+                 arrived_at_exclusive_site"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Request 7: as [`Self::arrived`], for an arrival at the attempt's own
+    /// site that, by the row's design, only this call can reach (A01's
+    /// `after-first-head-before-ready`, reached only through its pending
+    /// `POST /v1/admin/cloud-backup/run`). The harness cannot check that
+    /// claim. A wrong one shows up when a call beside this one answers with
+    /// this call's ID, which refuses the port. A request-scoped arrival is
+    /// refused: [`Self::arrived`] checks it.
+    pub fn arrived_at_exclusive_site(&mut self, arrival: &Arrival) -> HarnessResult<()> {
+        if let Some(request) = arrival.request() {
+            return Err(self.refuse(format!(
+                "the arrival names request {request}; arrived checks a request-scoped arrival"
+            )));
+        }
+        self.reserve(arrival)
+    }
+
+    fn reserve(&mut self, arrival: &Arrival) -> HarnessResult<()> {
+        if arrival.pid() != self.port.pid {
+            return Err(self.refuse(format!(
+                "the arrival is pid {}'s, not this writer's",
+                arrival.pid()
+            )));
+        }
+        if self.proven {
+            return Err(self.refuse("its arrival was already shown".into()));
+        }
+        let mut state = self.port.state();
+        if let Some(why) = &state.poisoned {
+            return Err(self.port.refused(why));
+        }
+        state.busy = false;
+        state.counter.last = self.predicted;
+        drop(state);
+        self.proven = true;
+        Ok(())
+    }
+
+    fn refuse(&self, why: String) -> HarnessError {
+        HarnessError::new(
+            Kind::DataPort,
+            format!("pending call {}: {why}", self.request_id()),
+        )
+        .with_pid(self.port.pid)
+    }
+
     pub fn finish(mut self, deadline: Instant) -> HarnessResult<HttpObservation> {
         self.settled = true;
         match self
@@ -683,11 +805,14 @@ impl PendingHttp {
                 if let Some(handle) = self.handle.take() {
                     let _ = handle.join();
                 }
-                self.port.settle(result)
+                self.port
+                    .settle(result, self.proven.then_some(self.predicted))
             }
             Err(_) => {
-                self.port
-                    .abandon("a pending call that missed its deadline (outcome unknown)");
+                self.port.abandon(
+                    "a pending call that missed its deadline (outcome unknown)",
+                    self.proven,
+                );
                 Err(HarnessError::new(
                     Kind::DataPort,
                     format!(
@@ -703,8 +828,10 @@ impl PendingHttp {
 impl Drop for PendingHttp {
     fn drop(&mut self) {
         if !self.settled {
-            self.port
-                .abandon("a pending call dropped without finish (outcome unknown)");
+            self.port.abandon(
+                "a pending call dropped without finish (outcome unknown)",
+                self.proven,
+            );
         }
     }
 }
