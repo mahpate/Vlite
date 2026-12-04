@@ -3596,6 +3596,90 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (h) **Sequence.** The report's section 7 is adopted with this predicate. Its step 8 stop-with-a-capability-witness rule applies only to a product-path witness, not to w0 or drv.
     - The plan change is the S8 owner's: drop w1; add the evidence container and the drv-step job set; set the storage-account properties; thread `-AttestExclusiveResourceGroup` through.
   - Gates stay NOT PASSED.
+
+# Decision 36: the C4 packet wire, v1 (amends 35(e))
+
+**Context.** Report 879c99a7's §4.2 packet shapes assume three things that don't exist: an Ed25519 envelope, a B-issued challenge, and producer contracts (`expected_scan_matrix`, `provider_operation_catalogue`, `credential_history`, `continuity_controls`). The C4 collector (`mahpate-ha-s8-c4` 3ebfa0d3) implements a reduced v1. Item 0's scope doc lets lane B and the producer rename packet fields before any packet exists, and none exists yet. This decision fixes the v1 wire that both sides implement. Where it differs from report §4.2 or from item 0's `SuffixLiveStage`, this decision wins.
+
+**(a) One binding.**
+- A C4 packet's `binding` is exactly lane G's frozen `CampaignBinding` (item 0, `qualification.rs`; report §4.1). It has the same canonical bytes as the D9 candidate's binding, so `binding_digest` is identical in D9 and C4.
+- The common types are item 0's: `ArtifactRef` (with `retention_revision`), `Principal`, `WorkloadPrincipal` (with `incarnation`), `Scope`, `TrustedStoreScope`, `SemanticDigest`, `TaggedDigest` and `Platform`.
+- The collector's `account_id` and `archive_container_id` are derived from `binding.archive` (`account_resource_id`, `container`), and its `evidence_container_id` moves to the foundation.
+
+**(b) Labelled digests.**
+- `binding_digest`, `foundation_digest`, the live packet's digest and `bypass.digest` are each a `TaggedDigest {algorithm:"sha256", domain, value}`.
+- The domains are `vlite.s8-c4-binding/1`, `vlite.s8-c4-foundation/1`, `vlite.s8-c4-live/1` and `vlite.s8-c4-bypass/1`, using §4.3's `frame`/`H` construction.
+- A `raw_sha256` (a hash of exact artifact bytes) and a `TaggedDigest` are never substituted for each other.
+
+**(c) Scans and pages.**
+- `Scan = {kind, request_sha256, pages:[Page], status:"complete"|"incomplete"}`.
+- `Page = {ordinal:SafeUInt, request:ArtifactRef, response:ArtifactRef, status_code:SafeUInt, continuation: {kind:"terminal"} | {kind:"next", request_sha256:Hash}}`.
+- Rules:
+  - ordinals are contiguous from 0;
+  - page 0's request `raw_sha256` equals `scan.request_sha256`;
+  - each `next.request_sha256` equals the following page's request `raw_sha256`;
+  - the last page is terminal;
+  - a scan has at most 50 pages;
+  - every page of a complete scan has `status_code` 200, unless the collector's contract names a kind-specific terminal code. Anything else makes the scan incomplete.
+- Request artifacts are canonical `{method:"GET", path:ExactRelativePath}`. Scan kinds, finding codes and their order are as in `dd009-s8-c4-evidence.md`.
+
+**(d) The foundation, v1.**
+- Fields: `{schema:"vlite.s8-c4-foundation/1", predicate:"no-legitimate-unretained-reader/1", binding:CampaignBinding, binding_digest:TaggedDigest, seed_authorization:ArtifactRef, producer_policy_approval:ArtifactRef, evidence_container_id:ArmId, ledger:ArtifactRef, ledger_records:SafeUInt, scans:[Scan], bypass:{digest:TaggedDigest, nonempty:Boolean}, observed_from:Time, observed_to:Time, result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}`.
+- `seed_authorization` holds the exact bytes of WP-B1's retained authorization. The foundation is taken after seed genesis (report §7, steps 7-8), and B compares its `raw_sha256` with the authorization WP-B1's verifier resolves.
+- Dropped from §4.2 in v1:
+  - `collector_identity`: it is `binding.principals.run`;
+  - `scope_chain` and `expected_scan_matrix`: B derives them from the binding;
+  - `evaluator_policy`: it is the predicate plus the closed finding-code set;
+  - `provider_operation_catalogue`, `credential_history`, `protected_retention`, `LedgerEvidence`'s sub-artifacts, `collected_at` and `expires_at`.
+
+**(e) The live packet, v1.**
+- Fields: `{schema:"vlite.s8-c4-live/1", predicate, foundation:ArtifactRef, foundation_digest:TaggedDigest, binding_digest:TaggedDigest, invocation_id:Hex32, stage:Stage, ledger:ArtifactRef, ledger_records:SafeUInt, scans:[Scan], bypass, observed_from, observed_to, result, findings}`.
+- `Stage = {kind:"seed-preflight", seed_intent:ArtifactRef, seed_receipt:ArtifactRef} | {kind:"suffix-live", operation_id, attempt_id, fence:PositiveSafeUInt, reservation:ArtifactRef}`, exactly as decision 35(e) states.
+- Item 0's `custody_before`, `custody_after` and `route_history` are removed:
+  - B re-checks custody itself before and after its own call;
+  - the harness reads the stage before it starts the scan (the stage's read time is at most `observed_from`). A monotonic fence that is equal at both ends therefore proves custody didn't change in between;
+  - route history is lane R's, and B reads it.
+- There is no B-issued challenge. `invocation_id` is generated by the harness (16 CSPRNG bytes), and B journals it single-use (create-only, before any effect).
+- There are no `continuity_controls`.
+
+**(f) What B checks in v1, on every producer call.**
+- **Shape:** canonical bytes (`C(parsed)` equals the wire bytes) and closed shapes.
+- **Integrity:**
+  - each referenced artifact, read from the evidence store, has the right `raw_sha256` and length;
+  - the tagged digests and their domains are right;
+  - the packet's binding exactly equals the trusted `CampaignBinding`;
+  - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation.
+- **Ledger:** the first `foundation.ledger_records` records of the live ledger are byte-identical to the foundation's ledger.
+- **Stage:** it equals the stage B derives from `C4Expected`.
+- **Freshness:**
+  - `now - live.observed_from <= 300 s`;
+  - `live.observed_to <= now + 30 s`;
+  - `live.observed_from >= foundation.observed_to`.
+- **Single use:** the `invocation_id` journal.
+- **Scan matrix:**
+  - B derives the static matrix from the binding. It is `resources`, `account`, `containers`, `rg-assignments`, `eligibility`, `local-users`, `apps`, `jobs`, `container:` and `container-assignments:` for the archive container, `identity:` and `federation:` for w0, gw and drv, and `principal-assignments:` for w0, gw, drv and run;
+  - the static matrix must be present and complete;
+  - any dynamic scan present (`role-definition:`, `revisions:`, `executions:`) must be complete;
+  - page chains follow (c).
+- **Result:** both packets must be CANDIDATE with no findings, and the result must be consistent with the findings.
+  - REFUSED refuses `c4_reader_capable_credential`, naming the codes.
+  - INCOMPLETE, or any doubt, is Pending.
+- B does not re-run the classifier in v1. It relies on the run actor's evaluation of authentic retained bytes. A second, independent evaluator is a later version, and this is recorded as a residual.
+
+**(g) The producer and the residuals.**
+- The CI child conforms the collector in its owner-review commit:
+  - binding = `CampaignBinding`;
+  - `TaggedDigest` for the labelled digests;
+  - `Page`;
+  - `seed_authorization` and `evidence_container_id`;
+  - strict UTF-8 decoding. An invalid body makes the scan incomplete, and nothing altered is retained.
+- Recorded residuals:
+  - a live packet precomputed within the 300 s window;
+  - no continuity controls;
+  - no in-product re-evaluation of the classifier;
+  - the product cannot verify storage immutability without ARM.
+- Production C4 stays NOT PASSED.
+
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
