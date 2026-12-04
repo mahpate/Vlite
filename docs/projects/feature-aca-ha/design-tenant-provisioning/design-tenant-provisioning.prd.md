@@ -3596,6 +3596,160 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - (h) **Sequence.** The report's section 7 is adopted with this predicate. Its step 8 stop-with-a-capability-witness rule applies only to a product-path witness, not to w0 or drv.
     - The plan change is the S8 owner's: drop w1; add the evidence container and the drv-step job set; set the storage-account properties; thread `-AttestExclusiveResourceGroup` through.
   - Gates stay NOT PASSED.
+
+# Decision 36: the C4 packet wire, v1 (amends 35(e))
+
+**Context.** Report 879c99a7's §4.2 packet shapes assume three things that don't exist: an Ed25519 envelope, a B-issued challenge, and producer contracts (`expected_scan_matrix`, `provider_operation_catalogue`, `credential_history`, `continuity_controls`). The C4 collector (`mahpate-ha-s8-c4` 3ebfa0d3) implements a reduced v1. Item 0's scope doc lets lane B and the producer rename packet fields before any packet exists, and none exists yet. This decision fixes the v1 wire that both sides implement. Where it differs from report §4.2 or from item 0's `SuffixLiveStage`, this decision wins.
+
+**(a) One binding.**
+- A C4 packet's `binding` is exactly lane G's frozen `CampaignBinding` (item 0, `qualification.rs`; report §4.1). It has the same canonical bytes as the D9 candidate's binding, so `binding_digest` is identical in D9 and C4.
+- The common types are item 0's: `ArtifactRef` (with `retention_revision`), `Principal`, `WorkloadPrincipal` (with `incarnation`), `Scope`, `TrustedStoreScope`, `SemanticDigest`, `TaggedDigest` and `Platform`.
+- The collector's `account_id` and `archive_container_id` are derived from `binding.archive` (`account_resource_id`, `container`), and its `evidence_container_id` moves to the foundation.
+
+**(b) Labelled digests.**
+- `binding_digest`, `foundation_digest`, the live packet's digest and `bypass.digest` are each a `TaggedDigest {algorithm:"sha256", domain, value}`.
+- The domains are `vlite.s8-c4-binding/1`, `vlite.s8-c4-foundation/1`, `vlite.s8-c4-live/1` and `vlite.s8-c4-bypass/1`, using §4.3's `frame`/`H` construction.
+- A `raw_sha256` (a hash of exact artifact bytes) and a `TaggedDigest` are never substituted for each other.
+
+**(c) Scans and pages.**
+- `Scan = {kind, request_sha256, pages:[Page], status:"complete"|"incomplete"}`.
+- `Page = {ordinal:SafeUInt, request:ArtifactRef, response:ArtifactRef, status_code:SafeUInt, continuation: {kind:"terminal"} | {kind:"next", request_sha256:Hash}}`.
+- Rules:
+  - ordinals are contiguous from 0;
+  - page 0's request `raw_sha256` equals `scan.request_sha256`;
+  - each `next.request_sha256` equals the following page's request `raw_sha256`;
+  - the last page is terminal;
+  - a scan has at most 50 pages;
+  - every page of a complete scan has `status_code` 200, unless the collector's contract names a kind-specific terminal code. Anything else makes the scan incomplete.
+- Request artifacts are canonical `{method:"GET", path:ExactRelativePath}`. Scan kinds, finding codes and their order are as in `dd009-s8-c4-evidence.md`.
+
+**(d) The foundation, v1.**
+- Fields: `{schema:"vlite.s8-c4-foundation/1", predicate:"no-legitimate-unretained-reader/1", binding:CampaignBinding, binding_digest:TaggedDigest, seed_authorization:ArtifactRef, producer_policy_approval:ArtifactRef, evidence_container_id:ArmId, ledger:ArtifactRef, ledger_records:SafeUInt, scans:[Scan], bypass:{digest:TaggedDigest, nonempty:Boolean}, observed_from:Time, observed_to:Time, result:"CANDIDATE"|"REFUSED"|"INCOMPLETE", findings:[Finding]}`.
+- `seed_authorization` holds the exact bytes of WP-B1's retained authorization. The foundation is taken after seed genesis (report §7, steps 7-8), and B compares its `raw_sha256` with the authorization WP-B1's verifier resolves.
+- Dropped from §4.2 in v1:
+  - `collector_identity`: it is `binding.principals.run`;
+  - `scope_chain` and `expected_scan_matrix`: B derives them from the binding;
+  - `evaluator_policy`: it is the predicate plus the closed finding-code set;
+  - `provider_operation_catalogue`, `credential_history`, `protected_retention`, `LedgerEvidence`'s sub-artifacts, `collected_at` and `expires_at`.
+
+**(e) The live packet, v1.**
+- Fields: `{schema:"vlite.s8-c4-live/1", predicate, foundation:ArtifactRef, foundation_digest:TaggedDigest, binding_digest:TaggedDigest, invocation_id:Hex32, stage:Stage, ledger:ArtifactRef, ledger_records:SafeUInt, scans:[Scan], bypass, observed_from, observed_to, result, findings}`.
+- `Stage = {kind:"seed-preflight", seed_intent:ArtifactRef, seed_receipt:ArtifactRef} | {kind:"suffix-live", operation_id, attempt_id, fence:PositiveSafeUInt, reservation:ArtifactRef}`, exactly as decision 35(e) states.
+- Item 0's `custody_before`, `custody_after` and `route_history` are removed:
+  - B re-checks custody itself before and after its own call;
+  - the harness reads the stage before it starts the scan (the stage's read time is at most `observed_from`). A monotonic fence that is equal at both ends therefore proves custody didn't change in between;
+  - route history is lane R's, and B reads it.
+- There is no B-issued challenge. `invocation_id` is generated by the harness (16 CSPRNG bytes), and B journals it single-use (create-only, before any effect).
+- There are no `continuity_controls`.
+
+**(f) What B checks in v1, on every producer call.**
+- **Shape:** canonical bytes (`C(parsed)` equals the wire bytes) and closed shapes.
+- **Integrity:**
+  - each referenced artifact, read from the evidence store, has the right `raw_sha256` and length;
+  - the tagged digests and their domains are right;
+  - the packet's binding exactly equals the trusted `CampaignBinding`;
+  - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation.
+- **Ledger:** the first `foundation.ledger_records` records of the live ledger are byte-identical to the foundation's ledger.
+- **Stage:** it equals the stage B derives from `C4Expected`.
+- **Freshness:**
+  - `now - live.observed_from <= 300 s`;
+  - `live.observed_to <= now + 30 s`;
+  - `live.observed_from >= foundation.observed_to`.
+- **Single use:** the `invocation_id` journal.
+- **Scan matrix:**
+  - B derives the static matrix from the binding. It is `resources`, `account`, `containers`, `rg-assignments`, `eligibility`, `local-users`, `apps`, `jobs`, `container:` and `container-assignments:` for the archive container, `identity:` and `federation:` for w0, gw and drv, and `principal-assignments:` for w0, gw, drv and run;
+  - the static matrix must be present and complete;
+  - any dynamic scan present (`role-definition:`, `revisions:`, `executions:`) must be complete;
+  - page chains follow (c).
+- **Result:** both packets must be CANDIDATE with no findings, and the result must be consistent with the findings.
+  - REFUSED refuses `c4_reader_capable_credential`, naming the codes.
+  - INCOMPLETE, or any doubt, is Pending.
+- B does not re-run the classifier in v1. It relies on the run actor's evaluation of authentic retained bytes. A second, independent evaluator is a later version, and this is recorded as a residual.
+
+**(g) The producer and the residuals.**
+- The CI child conforms the collector in its owner-review commit:
+  - binding = `CampaignBinding`;
+  - `TaggedDigest` for the labelled digests;
+  - `Page`;
+  - `seed_authorization` and `evidence_container_id`;
+  - strict UTF-8 decoding. An invalid body makes the scan incomplete, and nothing altered is retained.
+- Recorded residuals:
+  - a live packet precomputed within the 300 s window;
+  - no continuity controls;
+  - no in-product re-evaluation of the classifier;
+  - the product cannot verify storage immutability without ARM.
+- Production C4 stays NOT PASSED.
+
+# Decision 36, amendment 1: the binding's product half, scan keys, pages and producer rules
+
+**Context.** S5's item-0 amendment 2 (`mahpate-ha-s5-e7-seam` 20952d5d) changed `CampaignBinding`'s product half. The CI child's conformance of the collector needs exact scan keys before lane B derives its matrix. This amendment changes decision 36(a), (c), (f) and (g). Where it differs from decision 36, this amendment wins.
+
+**(a) The binding's product half (amends 36(a)).**
+- `Scope = {installation_id, scope_id, tenant_id, lineage, authority, operations}`. There is no incarnation: the product has none, and every seed genesis mints a random lineage. The D9 acceptance key drops it too.
+- `TrustedStoreScope = {resolver_id, endpoint, account, container, prefix}`, used for `scope.authority`, `scope.operations` and `archive`.
+  - `resolver_id` is the closed literal `vlite.trusted-store/1`.
+  - `endpoint` is decision 23(a)'s canonical form (`failover_lifecycle::canonical_store`).
+  - `account` is the validated storage account name.
+- `archive_target_digest = ArchiveTargetDigest {protocol: "vlite.archive-target-sha256/1", value}`.
+  - `protocol` is a closed literal.
+  - `value` is the SHA-256 of drv's exact archive-target file bytes. It is never K1's claim-scoped `target_sha256`.
+- Only one source supplies the product half (`scope`, `archive`, `archive_target_digest`) and the exact `seed_authorization` bytes: the read-only verb `vlite-server tenant-deployment campaign-binding`. It prints two stdout lines:
+  - `vlite.dd009-product-binding/1 <JCS>`;
+  - `vlite.dd009-seed-authorization/1 <JCS>`.
+
+  The lines are pinned by `campaign_binding::tests::amendment2_the_two_lines_are_frozen`. The harness copies them verbatim and never re-derives them.
+- The harness runs seed-publish, campaign-binding and every transfer verb with drv's one byte-exact archive-target file.
+- This replaces 36(a)'s third bullet. With `B = binding`:
+  - `account_id = {B.resource_group_id}/providers/Microsoft.Storage/storageAccounts/{B.archive.account}`;
+  - `archive_container_id = {account_id}/blobServices/default/containers/{B.archive.container}`.
+
+**(b) Scan keys (amends 36(f), the scan matrix).**
+- A scan's `kind` is either a family name, or `family:key`. Each key is the ASCII-lowercased value given below.
+- B derives the static matrix exactly. Each static kind appears exactly once.
+  - Unkeyed: `resources`, `account`, `containers`, `rg-assignments`, `eligibility`, `local-users`, `apps`, `jobs`.
+  - `container:` and `container-assignments:`, each followed by lower(`archive_container_id`).
+  - For each X in w0, gw and drv: `identity:` and `federation:`, each followed by lower(`principals.X.resource_id`).
+  - For each X in w0, gw, drv and run: `principal-assignments:` followed by lower(object ID).
+    - The object ID is `principals.X.principal.object_id` for w0, gw and drv, and `principals.run.object_id` for run.
+    - Principal-filtered scans use these bound object IDs, never a live identity read.
+
+**(c) Dynamic scans (amends 36(f)).**
+- Besides the static matrix, a packet may carry only the keyed families below, with at most one scan per kind. Each must be complete; an incomplete dynamic scan is Pending.
+  - `role-definition:`, followed by a lowercased role-definition ID: `/subscriptions/{sub}/providers/microsoft.authorization/roledefinitions/{guid}` or `/providers/microsoft.authorization/roledefinitions/{guid}`.
+  - `revisions:` and `executions:`, followed by a lowercased app or job ARM ID.
+  - `container:` and `container-assignments:`, followed by a lowercased container ARM ID. These are the run's other containers: authority, control and evidence.
+  - `identity:` and `federation:`, followed by a lowercased user-assigned identity ARM ID. These are other user-assigned identities found in the RG.
+- Every key except a role definition's must start with lower(`binding.resource_group_id`) + `/`.
+- Any of the following refuses as a closed-shape violation:
+  - any other family;
+  - a malformed or out-of-RG key;
+  - a duplicate kind.
+
+**(d) Pages (amends 36(c)).**
+- `next.request_sha256` is the SHA-256 of the exact canonical bytes of the next request artifact, `{method:"GET", path}`.
+  - `path` is the page's `nextLink` with its scheme and host removed: the path and query exactly as returned.
+  - It must equal the next page's `request.raw_sha256`.
+- A scan of one exact GET is a single terminal page.
+- In v1 no kind has a terminal status other than 200. Every page of a complete scan has `status_code` 200, and 36(c)'s kind-specific exception is unused, so B accepts only 200.
+- An incomplete scan's last page may be `next`. Every other chain rule still applies to the pages present.
+
+**(e) The producer (amends 36(g)).**
+- The binding is a run input, built once and shared byte for byte with D9. It is built from:
+  - the verb's product half;
+  - each identity's incarnation, which is the exact ARM readback bytes of the identity, retained create-only;
+  - the run inputs: `tool_sha256` (the host tool's SHA-256, report §7 step 2), the platform, and the phase-1 and phase-2 plan refs.
+- The foundation and live collections take the binding as input. When a complete `identity:` scan's principalId, clientId or tenantId differs from the bound principal, the classifier records finding `c4_binding_mismatch`, and the result is REFUSED.
+- **Retention.** One injected create-only publisher (`If-None-Match: *`) writes every `ArtifactRef`: request and response pages, ledgers, incarnations and packets.
+  - `retention_revision` is exactly the ETag the PUT returns.
+  - Re-publishing identical content-addressed bytes reads the existing blob, verifies its exact bytes, and reuses its ETag. Different bytes refuse.
+- **Strict UTF-8** lives in `New-VLiteS8ArmSender`, so every ARM response decode fails closed. The collector also re-encodes strictly.
+
+**(f) The lanes.**
+- Lane B's v1 round (pool 512445d7) started on the pre-amendment shapes. A lane B follow-up applies (a)-(d).
+- Lane G's round (pool 150ceb93) is reconciled in S5's owner review if the delta is only fixtures and constructors. Otherwise a lane G follow-up applies.
+
+The residuals are unchanged, and production C4 stays NOT PASSED.
+
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.

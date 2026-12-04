@@ -2627,6 +2627,10 @@ impl Feed {
     }
 }
 
+/// DD-009 E7 packet R: a transfer's no-reader route history.
+#[path = "control_state_suffix.rs"]
+mod suffix;
+
 #[cfg(test)]
 mod tests {
     use super::super::cloud_backup::fake::{Fault, Memory, Op};

@@ -342,8 +342,9 @@ pub(in crate::server) struct RestorePermit {
 impl RestorePermit {
     /// Refuses `Unknown::Invalid` for an all-zero nonce, E = 0, a base that
     /// does not precede E, an empty reservation id, sample revision 0 or no
-    /// inode; and `Unknown::Capacity` for a peak below `plan.needed()`
-    /// (equality admitted).
+    /// inode; and `Unknown::Capacity` for a peak below the plan's exact
+    /// peak (equality admitted), or for a plan whose exact peak exceeds
+    /// `u64` (`exact_peak`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::server) fn new(
         attempt: AttemptNonce,
@@ -362,8 +363,9 @@ impl RestorePermit {
         {
             return Err(Unknown::Invalid("restore permit reservation"));
         }
-        if reservation.peak.additional_bytes < plan.needed() {
-            return Err(Unknown::Capacity);
+        match exact_peak(&plan) {
+            Some(needed) if reservation.peak.additional_bytes >= needed => {}
+            _ => return Err(Unknown::Capacity),
         }
         Ok(Self {
             attempt,
@@ -374,6 +376,18 @@ impl RestorePermit {
             destination,
         })
     }
+}
+
+/// The exact peak `RestorePlan::needed` estimates, 2(D + S_seg) + B and the
+/// margin, or `None` past `u64`, where that estimate saturates (pool review
+/// 852b99d6). A permit's plan therefore never saturates, and its later
+/// space checks may use the estimate.
+fn exact_peak(plan: &RestorePlan) -> Option<u64> {
+    plan.database
+        .checked_add(plan.segments)?
+        .checked_mul(2)?
+        .checked_add(plan.bundle)?
+        .checked_add(super::RESTORE_SPACE_MARGIN)
 }
 
 /// How a download or a replay checks its space.

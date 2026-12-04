@@ -1284,6 +1284,62 @@ fn b2_a_restore_permit_binds_the_attempt_and_covers_the_plan() {
     );
 }
 
+/// Pool review 852b99d6: the permit's own boundary takes the plan's exact
+/// peak, 2(D + S_seg) + B + 64 MiB, never `RestorePlan::needed`'s
+/// saturating estimate. Whatever the reservation, a peak past `u64::MAX` is
+/// `Unknown::Capacity`, wherever its sum overflows; a peak of exactly
+/// `u64::MAX` is admitted by a reservation of `u64::MAX` and no less.
+#[test]
+fn b2_a_restore_permit_refuses_a_peak_beyond_u64() {
+    let base = HeadRef {
+        epoch: 3,
+        set_id: "20250101T000000Z-0123456789abcdef".into(),
+        manifest_sha256: "a".repeat(64),
+        index_sha256: None,
+        sequence: 9,
+        chain_sha256: "b".repeat(64),
+    };
+    let permit = |plan: RestorePlan, reserved: u64| {
+        RestorePermit::new(
+            AttemptNonce::new([7; 16]),
+            4,
+            base.clone(),
+            plan,
+            reservation("r", 1, reserved, 1),
+            PathBuf::from("download"),
+        )
+        .err()
+    };
+    let plan = |database: u64, segments: u64, bundle: u64| RestorePlan {
+        database,
+        bundle,
+        segments,
+    };
+    let margin = crate::server::cloud_backup::RESTORE_SPACE_MARGIN;
+    // 2 * top + 1 + margin == u64::MAX.
+    let top = (u64::MAX - margin - 1) / 2;
+    assert_eq!(permit(plan(top, 0, 1), u64::MAX), None, "exactly u64::MAX");
+    assert_eq!(
+        permit(plan(top, 0, 1), u64::MAX - 1),
+        Some(Unknown::Capacity),
+        "one byte short of u64::MAX"
+    );
+    for (over, why) in [
+        (plan(u64::MAX, 1, 0), "D + S_seg (the review's probe)"),
+        (plan(1 << 63, 0, 0), "2(D + S_seg)"),
+        (plan(top, 0, margin + 2), "the bundle"),
+        (plan(top, 0, 2), "the margin, one byte past u64::MAX"),
+        (plan(top, 1, 0), "the margin, with S_seg counted twice"),
+    ] {
+        assert_eq!(over.needed(), u64::MAX, "{why}: the estimate saturates");
+        assert_eq!(
+            permit(over, u64::MAX),
+            Some(Unknown::Capacity),
+            "overflow at {why}"
+        );
+    }
+}
+
 /// A disposable writer whose head has checkpoints over a baseline larger
 /// than its bundle: the first baseline, a larger second one, then a
 /// checkpoint. Returns the head and its plan.

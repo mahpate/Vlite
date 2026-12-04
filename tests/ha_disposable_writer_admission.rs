@@ -29,19 +29,23 @@ use ha_disposable_writer::fixture::{AuthorityFiles, Fixture, PolicyOptions, run_
 use ha_disposable_writer::frames::{self, AttemptExpectation, Stream};
 use ha_disposable_writer::http::{DataPort, HttpObservation, Method, RequestSpec};
 use ha_disposable_writer::image_root;
-use ha_disposable_writer::process::WriterProcess;
+use ha_disposable_writer::process::{WriterProcess, WriterSpec};
 use ha_disposable_writer::refusals::{self, WRITER_AUTHORITY_UNAVAILABLE};
+use ha_disposable_writer::successor::{Successor, SuccessorProbes};
 use ha_disposable_writer::{HarnessResult, registered_tests, s7_test};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use vlite::server::{AttemptOutcome, AttemptView};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 10] = [
+const EXPECTED_TESTS: [&str; 15] = [
     "a01_admission_before_baseline",
+    "a02_byte_cap_is_exact",
+    "a02_byte_cap_is_exact_grouped",
     "a02_count_cap_is_exact",
     "a02_zero_caps_admit_no_write",
     "b04_claim_is_not_readiness",
@@ -50,6 +54,9 @@ const EXPECTED_TESTS: [&str; 10] = [
     "b05_late_first_receipt_never_opens_the_latch",
     "b06_uploaded_checkpoint_is_not_a_head",
     "b06_uploaded_snapshot_is_not_a_head",
+    "b07_new_write_admission_obeys_the_fence",
+    "b08_commit_check_residual_answers_outcome_unknown",
+    "b09_flush_residual_answers_outcome_unknown",
     "registered_tests_match_the_static_expectation",
 ];
 
@@ -79,6 +86,15 @@ fn vector(id: u64) -> String {
 /// `PUT /v1/vectors/{id}` with a seed-dimension vector.
 fn put(id: u64) -> RequestSpec {
     RequestSpec::put_json(&vector(id), &json!({"vector": [1.0, 2.0, 3.0]}))
+}
+
+/// [`put`] with a payload of `len` zero bytes (`payload_base64`).
+fn put_payload(id: u64, len: usize) -> RequestSpec {
+    let payload = "AAAA".repeat(len / 3) + ["", "AA==", "AAA="][len % 3];
+    RequestSpec::put_json(
+        &vector(id),
+        &json!({"vector": [1.0, 2.0, 3.0], "payload_base64": payload}),
+    )
 }
 
 fn search() -> RequestSpec {
@@ -285,62 +301,53 @@ fn transferred_to(current: &AuthorityView, x: &Head, after: &AuthorityView) -> A
     }
 }
 
-/// Rule 11's successor B: no control, at the transferred epoch, from the base
-/// the transfer froze. It reaches S_B(E+1,H_B;X): `LISTENING`, its confirmed
-/// baseline, `/ready` 200, the absent read 404 and a write read back, each
-/// with the new epoch; then `show` is exactly S_B, and R_B is its one
-/// attempt. B keeps serving until the fixture stops it; its data port is
-/// returned with it.
+/// Rule 11's successor B (S7a's request 13): no control, on its own image root `b/` (section
+/// 1), at the transferred epoch, from the base X the transfer froze. `start_successor` returns B
+/// at S_B(E+1,H_B;X), or the first of rule 11's oracles it failed: `LISTENING`, its confirmed
+/// baseline, `/ready` 200, the absent read 404 and the designated write read back, each with the
+/// new epoch; R_B, restored from X, as the one attempt on B's root; then `show` exactly S_B.
+/// `bound` bounds B's whole start. B keeps serving until the fixture stops it.
 fn successor(
     fixture: &mut Fixture,
     files: &AuthorityFiles,
-    lineage: &str,
     transferred: &AuthorityView,
-) -> HarnessResult<(WriterProcess, DataPort)> {
-    let epoch = transferred.epoch;
-    let x = transferred.base.clone().expect("the transfer froze a base");
-    let mut b = fixture.spawn_writer("writer-b", files.disposable())?;
-    let port = b.wait_listening(soon(60))?;
-    let confirmed = b
-        .wait_event(soon(60), "writer_archive_baseline_confirmed", |_| true)?
-        .fields;
-    assert_eq!(confirmed["epoch"].as_u64(), Some(epoch), "{confirmed}");
-    let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
-    assert_eq!(
-        answer(&ready),
-        expect(200, None, epoch),
-        "B's /ready: {ready:?}"
-    );
-    let absent = port.call(&RequestSpec::get(&vector(ABSENT)), soon(10))?;
-    assert_eq!(
-        answer(&absent),
-        expect(404, Some("not_found"), epoch),
-        "{absent:?}"
-    );
-    let put = RequestSpec::put_json(&vector(SUCCESSOR_PUT), &json!({"vector": [1.0, 2.0, 3.0]}));
-    let put = port.call(&put, soon(10))?;
-    assert_eq!(answer(&put), expect(204, None, epoch), "{put:?}");
-    let read = port.call(&RequestSpec::get(&vector(SUCCESSOR_PUT)), soon(10))?;
-    assert_eq!(answer(&read), expect(200, None, epoch), "{read:?}");
-    let served = fixture.show("show-successor", files)?;
-    let h_b = served.head.clone().expect("H_B");
-    let s_b = AuthorityView {
-        phase: Phase::Serving,
-        writer_present: true,
-        head: Some(h_b.clone()),
-        revision: served.revision.clone(),
-        etag: served.etag.clone(),
-        ..transferred.clone()
+    bound: Instant,
+) -> HarnessResult<Successor> {
+    let probes = SuccessorProbes {
+        absent: ABSENT,
+        seeds: Vec::new(),
+        designated: SUCCESSOR_PUT,
+        vector: vec![1.0, 2.0, 3.0],
     };
-    assert_eq!(served, s_b, "S_B(E+1,H_B;X)");
-    assert!(h_b.epoch == epoch && h_b.set_id != x.set_id, "{h_b:?}");
-    let r_b = the_claimed_attempt(files, lineage, epoch)?;
-    assert_eq!(
-        (&r_b.base_set_id, r_b.base_epoch, r_b.base_sequence),
-        (&x.set_id, x.epoch, x.sequence),
-        "R_B restored X"
-    );
-    Ok((b, port))
+    fixture.start_successor("writer-b", files, "b", transferred, &probes, bound)
+}
+
+/// A scratch copy of attempt `nonce`'s database under `files`' image root, opened with the
+/// library once its writer has exited (rule 9; until request 9). The original is never opened.
+fn scratch_copy(files: &AuthorityFiles, nonce: &str, label: &str) -> vlite::Database {
+    fn find(dir: &std::path::Path, name: &str, depth: u32) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in
+            std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|file| file == name) {
+                    found.push(path);
+                } else if depth > 0 {
+                    found.extend(find(&path, name, depth - 1));
+                }
+            }
+        }
+        found
+    }
+    let found = find(&files.image_root, &format!("a-{nonce}"), 3);
+    let [attempt] = found.as_slice() else {
+        panic!("exactly one attempt directory a-{nonce}: {found:?}")
+    };
+    let copy = files.dir.join(format!("scratch-{label}.vlite"));
+    std::fs::copy(attempt.join("database.vlite"), &copy).expect("copy the attempt's database");
+    vlite::Database::open(&copy).expect("open the scratch copy")
 }
 
 /// B05's shared start: A's post-bind worker parked at `after-first-head-before-ready@1`, with
@@ -502,6 +509,300 @@ fn worker_baseline(fixture: &mut Fixture, label: &str) -> HarnessResult<Baseline
 fn set_record(fixture: &Fixture, name: &str) -> HarnessResult<Value> {
     let blob = fixture.get_blob(fixture.containers().coord(), name)?;
     Ok(serde_json::from_slice(&blob.bytes).expect("a set record is JSON"))
+}
+
+/// The probes a fenced A answers with 503 `writer_authority_unavailable` (rule 5).
+fn fenced_probes() -> [RequestSpec; 3] {
+    [
+        RequestSpec::get(&vector(ABSENT)),
+        put(NEW),
+        RequestSpec::get("/ready"),
+    ]
+}
+
+/// How much `database_size` grew from `before` to `after`, in both of its fields.
+fn grown(before: (u64, u64), after: (u64, u64)) -> (u64, u64) {
+    let grew = |from: u64, to: u64| {
+        to.checked_sub(from)
+            .unwrap_or_else(|| panic!("shrank: {before:?} to {after:?}"))
+    };
+    (grew(before.0, after.0), grew(before.1, after.1))
+}
+
+/// A02's calibration (request 12): f, how much one PUT with an 8-byte payload grows H1's file.
+/// A legacy writer serves a private copy of `h1` and takes, through the same `put_in` path, the
+/// PUTs A will append, with the same IDs: ids 1 and 2 with 8 bytes, then id 3 with 7. Each frame
+/// is fixed-width, so ids 1 and 2 must each grow the file by the same f, and id 3 by f - 1. A
+/// mismatch fails the row; nothing is adjusted to fit. The legacy writer answers without an
+/// epoch, and stops before A starts.
+fn calibrate(fixture: &mut Fixture, h1: &Path) -> HarnessResult<u64> {
+    let copy = fixture.private_copy(h1, "h1.vlite")?;
+    let mut legacy = fixture.spawn_writer("calibrate", WriterSpec::legacy_existing(&copy))?;
+    let port = legacy.wait_listening(soon(30))?;
+    let mut growth = Vec::new();
+    for (id, len) in [(1, 8), (2, 8), (3, 7)] {
+        let before = database_size(&port)?;
+        let response = port.call(&put_payload(id, len), soon(10))?;
+        assert_eq!(
+            answer(&response),
+            (204, None, None),
+            "calibration PUT {id}: {response:?}"
+        );
+        growth.push(grown(before, database_size(&port)?));
+    }
+    let f = growth[0].0;
+    assert_eq!(
+        growth,
+        [(f, f), (f, f), (f - 1, f - 1)],
+        "f per 8-byte PUT, f - 1 for 7 bytes"
+    );
+    println!("A02 calibration: f = {f} bytes per 8-byte PUT");
+    let stopped = legacy.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+    assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+    Ok(f)
+}
+
+/// Writes `caps` as `files`' archive policy, in place. A02's byte cap comes from the
+/// calibration, which needs H1's file and so follows the bootstrap; A reads the policy only at
+/// its start. H1's set keeps the capture of the policy it was published under.
+fn write_policy(files: &AuthorityFiles, caps: &PolicyOptions) {
+    let target: Value = serde_json::from_slice(&std::fs::read(&files.target).unwrap()).unwrap();
+    let policy = serde_json::to_vec_pretty(&caps.policy(&target)).unwrap();
+    std::fs::write(&files.policy, policy).expect("rewrite the archive policy");
+}
+
+/// A02's byte caps, `grouped` with `--group-commit --group-commit-requests 8
+/// --group-commit-delay-ms 0`. After the calibration, A runs with caps of 64 commits and
+/// 3f - 1 bytes and takes its worker's baseline H_A at C0. Two 8-byte PUTs grow its file by
+/// exactly f each. A third 8-byte PUT passes request admission (backlog 2f, below the cap), but
+/// its frame's reservation projects 3f and refuses it before any byte is appended; a 7-byte PUT
+/// projects exactly 3f - 1 and is admitted. At the cap, `/ready` and a 1-byte PUT answer 503
+/// `writer_unarchived_budget_exceeded` until the manual run's snapshot moves the head to C0+3.
+/// A stops cleanly, having confirmed its baseline once, and nothing is deleted.
+fn byte_cap(fixture: &mut Fixture, label: &str, grouped: bool) -> HarnessResult<()> {
+    let files = fixture.authority_files(label)?;
+    let boot = fixture.bootstrap("boot", &files)?;
+    let (epoch, lineage, c0) = (
+        boot.epoch(),
+        boot.lineage().to_owned(),
+        boot.base().sequence,
+    );
+    // Step 1: calibrate, then A's caps: 64 commits and 3f - 1 bytes.
+    let f = calibrate(fixture, &boot.seed.database())?;
+    let caps = PolicyOptions {
+        max_unarchived_commits: 64,
+        max_unarchived_bytes: 3 * f - 1,
+        ..PolicyOptions::default()
+    };
+    write_policy(&files, &caps);
+    let spec = if grouped {
+        files.disposable().group_commit(8, 0)
+    } else {
+        files.disposable()
+    };
+    let mut a = fixture.spawn_writer("writer-a", spec)?;
+    let port = a.wait_listening(soon(30))?;
+    // Rule 13: a baseline from the worker.
+    a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+    a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+    let served = fixture.show("show-baseline", &files)?;
+    let h_a = served.head.clone().expect("H_A");
+    let claimed = AuthorityView {
+        writer_present: true,
+        ..boot.recovering.clone()
+    };
+    let s_a = serving(&claimed, &h_a, &served);
+    assert_eq!(served, s_a, "S_A(2,H_A)");
+    assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0));
+    let r_a = the_claimed_attempt(&files, &lineage, epoch)?;
+    let listed = listing(fixture)?;
+    // Step 2: two 8-byte PUTs, each exactly f.
+    for id in [1, 2] {
+        let before = database_size(&port)?;
+        probe(&port, put_payload(id, 8), 204, None, epoch)?;
+        assert_eq!(
+            grown(before, database_size(&port)?),
+            (f, f),
+            "PUT {id} appends f"
+        );
+    }
+    // Step 3: an 8-byte PUT 3 would reach 3f, past the cap: refused before its append.
+    let size = database_size(&port)?;
+    probe(&port, put_payload(3, 8), 503, EXCEEDED, epoch)?;
+    assert_eq!(database_size(&port)?, size, "no frame was appended");
+    probe(
+        &port,
+        RequestSpec::get(&vector(3)),
+        404,
+        Some("not_found"),
+        epoch,
+    )?;
+    probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+    // Step 4: a 7-byte PUT 3 reaches the cap exactly, and equality is admitted.
+    probe(&port, put_payload(3, 7), 204, None, epoch)?;
+    assert_eq!(
+        grown(size, database_size(&port)?),
+        (f - 1, f - 1),
+        "PUT 3 appends f - 1"
+    );
+    // Step 5: at the cap, request admission refuses.
+    probe(&port, RequestSpec::get("/ready"), 503, EXCEEDED, epoch)?;
+    let size = database_size(&port)?;
+    probe(&port, put_payload(4, 1), 503, EXCEEDED, epoch)?;
+    assert_eq!(database_size(&port)?, size, "no frame was appended");
+    probe(
+        &port,
+        RequestSpec::get(&vector(4)),
+        404,
+        Some("not_found"),
+        epoch,
+    )?;
+    assert_eq!(
+        fixture.show("show-exhausted", &files)?,
+        s_a,
+        "still S_A(2,H_A)"
+    );
+    // Step 6: a snapshot receipt frees the budget.
+    let run = probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?.json()?;
+    let snapshot = fixture.show("show-snapshot", &files)?;
+    let h_a2 = snapshot.head.clone().expect("H_A2");
+    assert_eq!(snapshot, serving(&claimed, &h_a2, &snapshot), "S_A(2,H_A2)");
+    assert_eq!((h_a2.epoch, h_a2.sequence), (epoch, c0 + 3), "{h_a2:?}");
+    assert_eq!(run["set_id"].as_str(), Some(h_a2.set_id.as_str()), "{run}");
+    probe(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+    probe(&port, put_payload(4, 1), 204, None, epoch)?;
+    // A stops cleanly: one baseline confirmation, never fenced.
+    let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+    assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+    let events = a.events_after_exit()?;
+    assert_eq!(named_count(&events, "writer_archive_baseline_confirmed"), 1);
+    assert_eq!(named_count(&events, "writer_fenced"), 0);
+    assert_eq!(
+        the_claimed_attempt(&files, &lineage, epoch)?,
+        r_a,
+        "R_A and no Q_A"
+    );
+    nothing_deleted(fixture, &listed, label)
+}
+
+/// B08 and B09: after the worker's baseline H_A, with A's monitor and shutdown parked, a PUT
+/// parks at `barrier` on its own request, after its commit check and before its local commit
+/// (B08) or its append and sync (B09), holding A's database lock. The control transfers the
+/// authority to T(H_A), and B, on its own root, reaches S_B(3,H_B;H_A) while A holds the PUT.
+/// Released, A commits into its own file and its acknowledgement check fences it (2, 3): the
+/// PUT answers 502 `write_outcome_unknown`. B's file and its 404 for the ID are untouched. A
+/// refuses every route and exits 1; only then does a scratch copy of its database show the
+/// write as its only commit after C0, while `show` stays S_B.
+fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) -> HarnessResult<()> {
+    let Baselined {
+        files,
+        lineage,
+        epoch,
+        a,
+        mut control,
+        port,
+        s_a,
+        h_a,
+        r_a,
+    } = worker_baseline(fixture, label)?;
+    let c0 = h_a.sequence;
+    // Step 1: A's file before the write (rule 12: never read while the PUT holds the lock).
+    let size = database_size(&port)?;
+    let listed = listing(fixture)?;
+    let monitor = control.park(ParkTask::Monitor, soon(15))?;
+    // Rule 6: everything up to the monitor's unpark fits the control timeout (30 s).
+    let bound = soon(25);
+    assert!(monitor.entered.is_some(), "the monitor parks: {monitor:?}");
+    let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+    assert_eq!(
+        shutdown.entered, None,
+        "the shutdown parks only once A stops"
+    );
+    let request = port.next_request_id()?;
+    let parked = control.arm(barrier, BarrierScope::Request(request), NonZeroU32::MIN)?;
+    let pending = port.begin_call(&put(NEW), soon(90))?;
+    control.wait_arrival(&parked, soon(30))?;
+    // Step 2: T(H_A), and B from H_A while A holds the PUT.
+    let transfer = control.prepare_transfer(&s_a)?;
+    let after = fixture.show("show-transferred", &files)?;
+    assert_eq!(
+        bootstrap::check_transferred(&s_a, &transfer, &after),
+        Ok(())
+    );
+    let t_h_a = transferred_to(&s_a, &h_a, &after);
+    assert_eq!(after, t_h_a, "T(H_A)");
+    let b = successor(fixture, &files, &t_h_a, bound)?;
+    let missing = || RequestSpec::get(&vector(NEW));
+    probe(&b.port, missing(), 404, Some("not_found"), epoch + 1)?;
+    let b_size = database_size(&b.port)?;
+    // Step 3: released, A commits locally, and its acknowledgement check fences it.
+    control.release(&parked, soon(30))?;
+    let answered = pending.finish(soon(30))?;
+    assert_eq!(
+        answer(&answered),
+        expect(502, Some("write_outcome_unknown"), epoch),
+        "{answered:?}"
+    );
+    let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+    let observed = (
+        fenced.fields["local_epoch"].as_u64(),
+        fenced.fields["observed_epoch"].as_u64(),
+    );
+    assert_eq!(
+        observed,
+        (Some(epoch), Some(epoch + 1)),
+        "{}",
+        fenced.fields
+    );
+    control.unpark(ParkTask::Monitor)?;
+    // Step 4: A's file grew; B's did not, and B still lacks the write.
+    control.wait_parked(ParkTask::Shutdown, soon(15))?;
+    let grown = database_size(&port)?;
+    assert!(
+        grown.0 > size.0,
+        "A committed into its own file: {size:?} to {grown:?}"
+    );
+    assert_eq!(database_size(&b.port)?, b_size, "B's file is untouched");
+    probe(&b.port, missing(), 404, Some("not_found"), epoch + 1)?;
+    // Step 5: A refuses every route and exits 1; only then is its database copied.
+    for request in fenced_probes() {
+        probe(
+            &port,
+            request,
+            503,
+            Some("writer_authority_unavailable"),
+            epoch,
+        )?;
+    }
+    control.unpark(ParkTask::Shutdown)?;
+    let status = a.wait_exit(soon(30))?;
+    assert_eq!(status.code(), Some(1), "{status:?}");
+    let events = a.events_after_exit()?;
+    assert_eq!(named_count(&events, "writer_fenced"), 1);
+    let copy = scratch_copy(&files, &r_a.nonce, label);
+    assert!(
+        copy.get(NEW).expect("read the copy").is_some(),
+        "A's copy holds the write"
+    );
+    let log = copy
+        .export_log(c0, usize::MAX)
+        .expect("the copy's log after C0");
+    assert_eq!(
+        (log.base_sequence, log.last_sequence, log.head_sequence),
+        (c0, c0 + 1, c0 + 1),
+        "the write is the copy's only commit after C0"
+    );
+    assert_eq!(
+        fixture.show("show-after-a", &files)?,
+        b.record,
+        "still S_B(3,H_B;H_A)"
+    );
+    assert_eq!(
+        the_claimed_attempt(&files, &lineage, epoch)?,
+        r_a,
+        "R_A unchanged"
+    );
+    nothing_deleted(fixture, &listed, label)
 }
 
 s7_test! {
@@ -691,6 +992,26 @@ s7_test! {
 }
 
 s7_test! {
+    /// A02's byte cap, at 64 commits and 3f - 1 bytes, where f is the calibrated growth of one
+    /// 8-byte PUT (see `byte_cap`): the frame's reservation refuses a projected excess before its
+    /// append, and admits reaching the cap exactly.
+    fn a02_byte_cap_is_exact() {
+        run_case("a02-bytes", |fixture| byte_cap(fixture, "a02b", false));
+    }
+}
+
+s7_test! {
+    /// A02's byte cap under group commit (`--group-commit-requests 8 --group-commit-delay-ms 0`).
+    /// One PUT at a time, each PUT is its own group, so the refusal and the equality are decided
+    /// by the frame's reservation inside a group, under the database lock (see `byte_cap`).
+    /// Several queued frames sharing one group stay covered in-process
+    /// (`server::writer_fence::meter_tests::disposable_group_and_queued_writes_cannot_oversubscribe`).
+    fn a02_byte_cap_is_exact_grouped() {
+        run_case("a02-bytes-grouped", |fixture| byte_cap(fixture, "a02g", true));
+    }
+}
+
+s7_test! {
     /// A02 with caps 0 and 0: the worker's baseline confirms, and reads stay open, but no write
     /// is ever admitted. Every PUT and `/ready` answer 503 `writer_unarchived_budget_exceeded`;
     /// the manual run is still admitted (decision 12a) and frees nothing, because nothing is
@@ -799,7 +1120,7 @@ s7_test! {
             // After A: T(H1) until B claims, and R_A still claimed with no Q_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h1)?;
+            successor(fixture, &files, &t_h1, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B04")?;
             Ok(())
@@ -880,7 +1201,7 @@ s7_test! {
             }
             assert_eq!(fixture.show("show-after-a", &files)?, t_h1, "T(H1) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h1)?;
+            successor(fixture, &files, &t_h1, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B04 post-bind")?;
             Ok(())
@@ -938,7 +1259,7 @@ s7_test! {
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B05 late")?;
             Ok(())
@@ -990,7 +1311,7 @@ s7_test! {
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B05 fenced")?;
             Ok(())
@@ -1059,8 +1380,8 @@ s7_test! {
             // After A: T(H_A) until B claims; B, from H_A, lacks A's unarchived write.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            let (_b, b_port) = successor(fixture, &files, &lineage, &t_h_a)?;
-            probe(&b_port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            let b = successor(fixture, &files, &t_h_a, soon(60))?;
+            probe(&b.port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B06 checkpoint, after B")?;
             Ok(())
@@ -1137,11 +1458,92 @@ s7_test! {
             // After A: T(H_A) until B claims, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
-            successor(fixture, &files, &lineage, &t_h_a)?;
+            successor(fixture, &files, &t_h_a, soon(60))?;
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "B leaves R_A as it was");
             nothing_deleted(fixture, &listed, "B06 snapshot, after B")?;
             Ok(())
         });
+    }
+}
+
+s7_test! {
+    /// B07: new request admission obeys the fence. After the worker's baseline H_A, A's monitor
+    /// and shutdown are parked, and a PUT parks at `before-new-write-admission@1` on its own
+    /// request, authorized but not yet admitted by the writer. The control transfers the
+    /// authority to T(H_A), and the unparked monitor fences A (2, 3). Released, the writer's
+    /// admission refuses the PUT with 503 `writer_authority_unavailable`: no frame is appended,
+    /// and the read of its ID is refused too. Once A exits 1, a scratch copy of its database lacks
+    /// the write and is still at C0, R_A is unchanged with no new claim, and B, from H_A, reaches
+    /// S_B(3,H_B;H_A) without the write.
+    fn b07_new_write_admission_obeys_the_fence() {
+        run_case("b07", |fixture| {
+            let Baselined { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = worker_baseline(fixture, "b07")?;
+            let c0 = h_a.sequence;
+            // Step 1: A's file before the write; park the monitor and the shutdown.
+            let size = database_size(&port)?;
+            let listed = listing(fixture)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            // Step 2: the PUT parks, authorized, before the writer's admission.
+            let request = port.next_request_id()?;
+            let parked = control.arm(BarrierPoint::BeforeNewWriteAdmission, BarrierScope::Request(request), NonZeroU32::MIN)?;
+            let pending = port.begin_call(&put(NEW), soon(60))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 3: T(H_A); the unparked monitor fences A.
+            let transfer = control.prepare_transfer(&s_a)?;
+            let after = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&s_a, &transfer, &after), Ok(()));
+            let t_h_a = transferred_to(&s_a, &h_a, &after);
+            assert_eq!(after, t_h_a, "T(H_A)");
+            control.unpark(ParkTask::Monitor)?;
+            let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+            let observed = (fenced.fields["local_epoch"].as_u64(), fenced.fields["observed_epoch"].as_u64());
+            assert_eq!(observed, (Some(epoch), Some(epoch + 1)), "{}", fenced.fields);
+            // Step 4: released, the writer's admission refuses the PUT.
+            control.release(&parked, soon(30))?;
+            let answered = pending.finish(soon(30))?;
+            assert_eq!(answer(&answered), expect(503, Some("writer_authority_unavailable"), epoch), "{answered:?}");
+            // Step 5: no frame was appended, and the write is not readable.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(database_size(&port)?, size, "no frame was appended");
+            probe(&port, RequestSpec::get(&vector(NEW)), 503, Some("writer_authority_unavailable"), epoch)?;
+            // Step 6: A exits 1; its copy lacks the write; B, from H_A, lacks it too.
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            assert_eq!(named_count(&events, "writer_fenced"), 1);
+            let copy = scratch_copy(&files, &r_a.nonce, "b07");
+            assert!(copy.get(NEW).expect("read the copy").is_none(), "A's copy lacks the write");
+            let log = copy.export_log(c0, usize::MAX).expect("the copy's log after C0");
+            assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0, c0), "the copy is still at C0");
+            assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
+            assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A unchanged, and no new claim at E=2");
+            let b = successor(fixture, &files, &t_h_a, soon(60))?;
+            probe(&b.port, RequestSpec::get(&vector(NEW)), 404, Some("not_found"), epoch + 1)?;
+            nothing_deleted(fixture, &listed, "B07")?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B08: the commit-check residual answers an unknown outcome. The PUT parks at
+    /// `after-commit-check-before-local-mutation@1`, without group commit, so the direct leg runs
+    /// (see `commit_residual`).
+    fn b08_commit_check_residual_answers_outcome_unknown() {
+        run_case("b08", |fixture| commit_residual(fixture, "b08", BarrierPoint::AfterCommitCheckBeforeLocalMutation));
+    }
+}
+
+s7_test! {
+    /// B09: the flush residual answers an unknown outcome. With `--durability full`, the PUT
+    /// parks at `before-local-flush@1`, which `Meter::admit` reaches after the frame's
+    /// reservation and before its append and sync (see `commit_residual`).
+    fn b09_flush_residual_answers_outcome_unknown() {
+        run_case("b09", |fixture| commit_residual(fixture, "b09", BarrierPoint::BeforeLocalFlush));
     }
 }
 
