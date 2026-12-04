@@ -76,8 +76,7 @@ function New-Fixture {
     $product = ConvertFrom-VLiteS8C4ProductLines $lines
     $expected.binding = New-VLiteS8C4CampaignBinding $expected $product $incarnations
     $seedAuthorization = New-VLiteS8C4Artifact $product.seed_authorization.bytes 'application/json' $retention
-    $baseGrants = Get-VLiteS8PlanGrants $expected.runId
-    $grants = @($baseGrants | Where-Object { $_.assigneeRole -cne 'w1' })
+    $grants = Get-VLiteS8PlanGrants $expected.runId
     foreach ($role in @('w0', 'drv', 'run')) {
         $roleName = 'Storage Blob Data Reader'
         if ($role -ceq 'run') { $roleName = 'Storage Blob Data Contributor' }

@@ -27,10 +27,11 @@ harness's own tool build (D3 ruling 1) and slice F's retired configuration recor
   build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
   its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
   never takes its own baseline, and starts only from that one plus exactly the run ACR.
-- (a, decision 23, ruling A) w0 and w1 are both disposable-v1 writers on the one seeded tenant:
+- (a, decision 23, ruling A) w0 is the disposable-v1 writer on the one seeded tenant:
   seed-publish creates the marked record and no legacy writer runs on one, so body admission
-  refuses a legacy w0. The driver keeps the writer not in use at 0 replicas (deactivate, then
-  activate, as for scale 0<->1), so exactly one writer contends for each claim after a transfer.
+  refuses a legacy w0. The second writer w1 is deferred (decision 35(h)): the seeded bootstrap
+  is the tenant's only transfer, so the plan has no w1 identity, app, grant, body or secret set,
+  and w0 alone contends for the bootstrap claim. CR-HA-R3 adds w1 back.
 - (h) The writer profile comes from the authority marker: identity carries the
   installationId/scopeId/lineage/writerProfile for `authority init --writer-profile`,
   and S5 maps profileMarker and managedTransfer. There is no profile file.
@@ -48,8 +49,8 @@ harness's own tool build (D3 ruling 1) and slice F's retired configuration recor
   SHA-256, with the build receipt as tools.vliteServerBuild.
 - (D3 ruling 4, slice F) The hash-only configurations.writer, archiveAuthority and
   trustGateway records are retired, and a manifest that still has one refuses: the bodies,
-  documents, identity and keygen supersede each, so nothing remains to bind. The writers'
-  command lines are bodies.w0/w1, and every file they read is a document, the archive policy
+  documents, identity and keygen supersede each, so nothing remains to bind. The writer's
+  command line is bodies.w0, and every file it reads is a document, the archive policy
   or the in-run key bundle; the archive authority is documents.archive-target plus identity;
   the gateway trust is documents.gateway-config and backend-trust, with keys generated in-run.
 Records map path/sha256, relative to the external manifest directory. Source mappings
@@ -80,6 +81,7 @@ is Confirmed. Each body is the admitted redacted body plus the run tags and the 
 with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
 (s8-secrets.ps1) from this process's keygen material, so app creation never resumes in another
 process. The plan has no reader app, and provisioning refuses rd: readers on seeded tenants are absent in this delivery (decision 32).
+Nor has it a second writer, and provisioning refuses w1: decision 35(h) defers it (boundary CR-HA-R3).
 Cleanup preconditions are trusted controller observations bound to planSha256
 and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
@@ -140,8 +142,8 @@ $script:VLiteS8RequiredArtifacts = @{
     S6 = @('quarantine')
     S7 = @('twoProcess', 'template', 'integration', 'barrierMatrix')
 }
-$script:VLiteS8AppRoles = @('w0', 'w1', 'gw')
-$script:VLiteS8IdentityRoles = @('w0', 'w1', 'gw', 'drv')
+$script:VLiteS8AppRoles = @('w0', 'gw')
+$script:VLiteS8IdentityRoles = @('w0', 'gw', 'drv')
 $script:VLiteS8Containers = @('s8-data', 's8-authority', 's8-control')
 $script:VLiteS8BuiltInRoles = @{
     'AcrPull' = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
@@ -153,13 +155,15 @@ $script:VLiteS8BuiltInRoles = @{
 # control state and operations (s8-control), the authority (s8-authority) and, for seed-publish,
 # the archive data (s8-data). It has no ARM right. F2e ruling 1 (decision 32): the absent
 # reader's four grants, its control container and the driver's grant on that are dropped.
+# Decision 35(h): so are the deferred second writer's four (AcrPull, its two Contributors and
+# its Reader on s8-control).
 $script:VLiteS8GrantMatrix = @(
-    @('AcrPull', 'registry', 'w0'), @('AcrPull', 'registry', 'w1'),
+    @('AcrPull', 'registry', 'w0'),
     @('AcrPull', 'registry', 'gw'), @('AcrPull', 'registry', 'drv'),
-    @('Storage Blob Data Contributor', 's8-data', 'w0'), @('Storage Blob Data Contributor', 's8-data', 'w1'),
-    @('Storage Blob Data Contributor', 's8-authority', 'w0'), @('Storage Blob Data Contributor', 's8-authority', 'w1'),
+    @('Storage Blob Data Contributor', 's8-data', 'w0'),
+    @('Storage Blob Data Contributor', 's8-authority', 'w0'),
     @('Storage Blob Data Contributor', 's8-authority', 'drv'),
-    @('Storage Blob Data Reader', 's8-control', 'w0'), @('Storage Blob Data Reader', 's8-control', 'w1'),
+    @('Storage Blob Data Reader', 's8-control', 'w0'),
     @('Storage Blob Data Reader', 's8-control', 'gw'), @('Storage Blob Data Contributor', 's8-control', 'drv'),
     @('Storage Blob Data Contributor', 's8-data', 'drv')
 )
@@ -490,9 +494,9 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     Assert-VLiteS8SecretProjection $Role $secretNames $volumes $container $label
     $arguments = @($container.args)
     switch ($Role) {
-        # Ruling A: both writers are disposable-v1. Decision 23 retired the legacy seed writer of
-        # 20(a): seed-publish creates the marked record, and no legacy writer runs on one.
-        { $_ -ceq 'w0' -or $_ -ceq 'w1' } {
+        # Ruling A: w0 is disposable-v1. Decision 23 retired the legacy seed writer of 20(a):
+        # seed-publish creates the marked record, and no legacy writer runs on one.
+        { $_ -ceq 'w0' } {
             $root = [array]::IndexOf($arguments, '--writer-image-root')
             if (-not (Test-VLiteS8ArgPair $arguments '--writer-profile' 'disposable-v1') -or
                 -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $root -lt 0 -or $root + 1 -ge $arguments.Count -or
@@ -589,7 +593,7 @@ function Test-VLiteS8Inputs {
         }
         # D3 ruling 4 (slice F): hash-only records that the bodies, documents and identity supersede.
         $retired = [ordered]@{
-            writer = 'bodies.w0 and w1 carry the writers'' command lines, and the documents, configurations.budget and the in-run key bundle every file they read'
+            writer = 'bodies.w0 carries the writer''s command line, and the documents, configurations.budget and the in-run key bundle every file it reads'
             archiveAuthority = 'documents.archive-target and identity carry the authority store, prefix and lineage'
             trustGateway = 'documents.gateway-config and backend-trust carry the trust, with its keys generated in-run'
         }
@@ -705,11 +709,16 @@ function Test-VLiteS8Inputs {
         if ($Inputs.bodies -is [Collections.IDictionary] -and @($Inputs.bodies.Keys) -ccontains 'rd') {
             throw 'bodies.rd is retired (decision 32, F2f): readers on seeded tenants are absent, so the plan has no reader app'
         }
-        Check-Exact $Inputs.bodies @('w0', 'w1', 'gw', 'drv') 'bodies'
+        # Decision 35(h): the second writer is deferred with the blocked second-transfer rows, so
+        # its body is a deferred input until CR-HA-R3 adds w1 back.
+        if ($Inputs.bodies -is [Collections.IDictionary] -and @($Inputs.bodies.Keys) -ccontains 'w1') {
+            throw 'bodies.w1 is deferred (decision 35(h)): the seeded bootstrap is the tenant''s only transfer, so the plan has no second writer until CR-HA-R3'
+        }
+        Check-Exact $Inputs.bodies @('w0', 'gw', 'drv') 'bodies'
         $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
             maxReplicas = $Inputs.limits.maxReplicas }
         $admitted = @{}
-        foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+        foreach ($role in 'w0', 'gw', 'drv') {
             $admitted[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
             Assert-VLiteS8Body $role $admitted[$role] $context
         }
@@ -1192,8 +1201,9 @@ function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Trans
     return $baseline
 }
 
-# Slice E3: the apps and the driver job, in creation order (the reader is absent, decision 32).
-$script:VLiteS8AppOrder = @('w0', 'w1', 'gw', 'drv')
+# Slice E3: the apps and the driver job, in creation order (the reader is absent, decision 32, and
+# the second writer deferred, decision 35(h)).
+$script:VLiteS8AppOrder = @('w0', 'gw', 'drv')
 
 function Invoke-VLiteS8PhaseTwo {
     # Phase 2 up to the scenario steps, offline-testable: the transport and the keygen runner are
@@ -1429,6 +1439,7 @@ function Get-VLiteS8AppHashedBody($Plan, $Entry, $StepValues) {
     if ($Entry.type -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw 'not an app or the driver job' }
     $role = $Entry.role
     if ($role -ceq 'rd') { throw 'the reader app is absent by decision 32: readers on seeded tenants stay refused and uncreated (boundary CR-HA-R1)' }
+    if ($role -ceq 'w1') { throw 'the second writer w1 is deferred by decision 35(h): the seeded bootstrap is the tenant''s only transfer, so w1 stays refused and uncreated (boundary CR-HA-R3)' }
     $hashed = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Plan.bodies[$role])
     $tags = @{}
     if ($hashed.Contains('tags')) { $tags = $hashed.tags }
@@ -1604,7 +1615,8 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($role in $Roles) {
         if ($role -ceq 'rd') { throw 'the reader app is absent by decision 32: readers on seeded tenants stay refused and uncreated (boundary CR-HA-R1)' }
-        if ($role -cnotin @('w0', 'w1', 'gw', 'drv') -or -not $seen.Add($role)) { throw 'app roles are w0, w1, gw and drv, each at most once' }
+        if ($role -ceq 'w1') { throw 'the second writer w1 is deferred by decision 35(h): the seeded bootstrap is the tenant''s only transfer, so w1 stays refused and uncreated (boundary CR-HA-R3)' }
+        if ($role -cnotin @('w0', 'gw', 'drv') -or -not $seen.Add($role)) { throw 'app roles are w0, gw and drv, each at most once' }
     }
     foreach ($intent in $Ledger) {
         if ($intent.result -cne 'Confirmed' -or $intent.cleanupState -cne 'NotStarted') {

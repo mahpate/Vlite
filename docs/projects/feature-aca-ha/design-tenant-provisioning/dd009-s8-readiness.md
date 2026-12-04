@@ -1,6 +1,6 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), F2g, the per-command driver jobs, rebased onto it, and the C4 collector's owner review and conformance to decision 36. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), F2g, the per-command driver jobs, rebased onto it, the C4 collector's owner review and conformance to decision 36, and the second writer's drop (decision 35(h)). `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
@@ -47,7 +47,6 @@
 |---|---|---|---|
 | Registry (phase 1) | `Microsoft.ContainerRegistry/registries/vhas8Racr` | yes | 5 |
 | Identity of w0 | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-w0` | yes | 3 |
-| Identity of w1 | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-w1` | yes | 3 |
 | Identity of gw | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-gw` | yes | 3 |
 | Identity of drv | `Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-R-id-drv` | yes | 3 |
 | Storage account | `Microsoft.Storage/storageAccounts/vhas8R` | yes | 6 |
@@ -55,14 +54,14 @@
 | Coordination container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-authority` | no | 4 |
 | Control container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-control` | no | 4 |
 | Writer app w0 | `Microsoft.App/containerApps/vha-s8-R-w0` | yes | 2 |
-| Writer app w1 | `Microsoft.App/containerApps/vha-s8-R-w1` | yes | 2 |
 | Gateway app gw | `Microsoft.App/containerApps/vha-s8-R-gw` | yes | 2 |
 | Driver job drv | `Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
 
-- **Counts.** 13 resources, plus 14 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee, so a retried run derives the same exact IDs.
+- **Counts.** 11 resources, plus 10 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee, so a retried run derives the same exact IDs.
 - **Driver step jobs** (item 5, F2g; section 8). One more job per driver command line, `Microsoft.App/jobs/vha-s8-R-drv-<step>`, after the driver job in plan order, tagged, at rank 1. Each is plan-owned, so cleanup and postflight cover it, but only as a backstop: its step creates it just in time and deletes it by exact ID once its execution ends. The step catalog stays empty until the driver slice binds its command lines, so today's plan has none and the counts above don't change. A step name is lowercase letters and digits in hyphen-separated words, at most 8 characters with `R`'s 12, because the job name must fit the Container Apps grammar (2-32 characters, starting with a letter and ending alphanumeric). A step that can't fit refuses the plan in every mode, phase 1's too, and no name is ever truncated or hashed.
 - **Nothing else.** No environment, workspace, network, file share or environment storage binding is created, and the reused environment is never written.
 - **No reader** (decision 32; F2e ruling 1). Readers on seeded tenants are absent, so the plan has no reader identity, app, grant, body or secret set, and no reader control container. CR-HA-R1 adds back what it needs (section 2).
+- **No second writer** (decision 35(h); coordinator ruling 2026-12-03). The seeded bootstrap is the tenant's only transfer, so the plan has no w1 identity, app, grant, body or secret set, and w0 is its one writer. w1 is deferred with the BLOCKED second-transfer rows, and CR-HA-R3 adds it back (section 2).
 - **Phases.** Phase 1's plan owns only the registry. Phase 2 imports it by its receipt and creates the rest.
 - **Bodies.** The registry is Basic with no admin user. The account is StorageV2 `Standard_ZRS`, HTTPS only, TLS 1.2, with shared-key and public blob access disabled. The containers have no public access. The apps and the job are the admitted bodies described under Inputs.
 - The suite `s8-scenarios.test.ps1` checks that this table and the next equal the plan.
@@ -74,12 +73,12 @@ Built-in roles only, with no conditions, each at the exact registry or container
 | Identity | AcrPull on the registry | Storage Blob Data Contributor | Storage Blob Data Reader |
 |---|---|---|---|
 | w0 | yes | `s8-data`, `s8-authority` | `s8-control` |
-| w1 | yes | `s8-data`, `s8-authority` | `s8-control` |
 | gw | yes | | `s8-control` |
 | drv | yes | `s8-data`, `s8-authority`, `s8-control` | |
 
 - **The driver** gets only container-scope data roles, for the containers the decision-23 verbs and seed-publish write (25(b)). It has no ARM right.
 - **The reader's grants are dropped** (F2e ruling 1): AcrPull, Contributor on `s8-authority` (decision 26 Q9: the product keeps reader pins there), and Reader on `s8-data` and `s8-reader-control`. So are that container and the driver's Contributor on it, which nothing in S8 reaches (section 6, finding 11).
+- **w1's grants are dropped** (decision 35(h)): AcrPull, Contributor on `s8-data` and `s8-authority`, and Reader on `s8-control`.
 
 ### Inputs (`s8-inputs` version 5)
 
@@ -104,13 +103,13 @@ Built-in roles only, with no conditions, each at the exact registry or container
   - `commitBudget` and `byteBudget` are nonnegative (zero is valid). Each equals the archive policy's `disposable_writer` block (`configurations.budget`), which must also set `drill_every: 0` and `retention_enabled: false` (12b).
   - `reserveBytes`, `maxReplicas`, `costUsd`, `activeSeconds` and `cleanupSeconds` must be positive. Nothing enforces the last three yet: that is the driver's.
 - **Configurations.** Exactly `lifecycleFault`, `capacity`, `budget` and `localImageHelp`. `configurations.reader` (decision 26) and `writer`, `archiveAuthority` and `trustGateway` (section 7) are retired, and each refuses with its reason.
-- **Bodies** (`Assert-VLiteS8Body`). One redacted body per role (w0, w1, gw, drv), carrying secret names only. A `bodies.rd` refuses as retired (decision 32, F2f).
+- **Bodies** (`Assert-VLiteS8Body`). One redacted body per role (w0, gw, drv), carrying secret names only. A `bodies.rd` refuses as retired (decision 32, F2f), and a `bodies.w1` as deferred (decision 35(h)).
   - Each body is in the reused environment and `westus2`, uses only its own run identity and pulls only the phase-1 digest. It sets no registry (the harness binds the run ACR) and carries no measurement tag.
   - No file share (volumes are Secret or EmptyDir), no public ingress, no `VLITE_HA_CONTROL` (barriers are S7-only, 20(b)) and no secret read from an environment variable.
   - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`).
   - Its container's `command` is exactly `["/usr/local/bin/vlite-server"]`: no shell and no flag outside `args`, so the role checks below see the server's whole command line (F2d).
-  - w0 and w1 run `--writer-profile disposable-v1 --serve-mode writer`, with `--writer-image-root` under `/data` (ruling A). They configure no memory bindings, by flag or environment variable (`--memory-bindings-file`, `VLITE_MEMORY_BINDINGS_FILE`; decision 27(a), F2 ruling 4),   and the product's startup refusal stays the backstop. gw runs `gateway`.
-    - The driver job is one manual execution: parallelism 1, completions 1, retries 0 and no ingress. Writers have at most one replica. gw has at most `limits.maxReplicas`, which must equal `documents.gateway-config`'s `max_replicas`.
+  - w0 runs `--writer-profile disposable-v1 --serve-mode writer`, with `--writer-image-root` under `/data` (ruling A). It configures no memory bindings, by flag or environment variable (`--memory-bindings-file`, `VLITE_MEMORY_BINDINGS_FILE`; decision 27(a), F2 ruling 4), and the product's startup refusal stays the backstop. gw runs `gateway`.
+    - The driver job is one manual execution: parallelism 1, completions 1, retries 0 and no ingress. The writer has at most one replica. gw has at most `limits.maxReplicas`, which must equal `documents.gateway-config`'s `max_replicas`.
 - **Documents** (decision 25). `archive-target`, `backend-trust`, `control-target` and `gateway-config`, projected as secrets. The targets must name the run account and its containers.
 - **Tools** (D3 ruling 1). `tools.vliteServer` is the harness's own build of `candidateSha` (Tool mode), pinned by SHA-256. Its build receipt, `tools.vliteServerBuild`, is checked again against the binary (section 5).
 - **Retention and approvals.** The evidence location, duration, ACL and reviewer, and the approvals record by hash.
@@ -148,14 +147,14 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - The ruling says "before go". No Azure read happens before the coordinator's go, so the check is phase 2's first step after the start inventory, before its first write. The evidence is the quota's name, limit and current value, and the demand.
    - The demand assumes no two revisions of an app run at once: the driver activates and deactivates revisions (ruling A) and never changes an app's template. A driver step that does would add that app's overlap.
 5. **Import** (`Import-VLiteS8Registry`). The ACR must read back `Succeeded`, with the receipt's operation, plan and body markers and its tags. It is ledgered as `IMPORT`.
-6. **Creates** (`Invoke-VLiteS8Provision`), in plan order: the four identities, the account, the three containers, then the 14 grants. A grant binds the principal that its identity's readback recorded.
-7. **The capacity probe** (designed in section 8 and ruled on there, F2d rulings 1-3; not implemented). Once S2's slice C2 lands, the driver job is created first, and one execution of its own template runs the probe on the writers' volume spec. Like all of phase 2, it waits only for Run's go. The collector reads the probe's manifest, and the capacity file is generated before any writer exists. The order in step 8 then becomes drv, w0, w1, gw (F2d ruling 3).
-8. **Apps and the job** (`Invoke-VLiteS8ProvisionApps`), in the order w0, w1, gw, drv, once every create above is `Confirmed`.
+6. **Creates** (`Invoke-VLiteS8Provision`), in plan order: the three identities, the account, the three containers, then the 10 grants. A grant binds the principal that its identity's readback recorded.
+7. **The capacity probe** (designed in section 8 and ruled on there, F2d rulings 1-3; not implemented). Once S2's slice C2 lands, the driver job is created first, and one execution of its own template runs the probe on the writers' volume spec. Like all of phase 2, it waits only for Run's go. The collector reads the probe's manifest, and the capacity file is generated before any writer exists. The order in step 8 then becomes drv, w0, gw (F2d ruling 3).
+8. **Apps and the job** (`Invoke-VLiteS8ProvisionApps`), in the order w0, gw, drv, once every create above is `Confirmed`.
    - Each body is the admitted body plus the run tags and the run ACR, pulled with the role's own identity. The ledger hashes that body, and only the PUT adds the secret values.
    - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
-   - The plan has no reader app, and provisioning refuses rd (decision 32, section 2).
+   - The plan has no reader app, and provisioning refuses rd (decision 32, section 2). Nor has it a second writer, and provisioning refuses w1 (decision 35(h), section 2).
 
-A complete phase 2 ledgers 27 operations: the import and 26 creates. `-Mode Plan` prints the usages read after the start inventory, and for each create the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
+A complete phase 2 ledgers 21 operations: the import and 20 creates. `-Mode Plan` prints the usages read after the start inventory, and for each create the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
 
 ### Inventory (decision 20(e))
 
@@ -232,8 +231,8 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | S5 slice E (23(e)) | Every driver execution, so every transfer and every row that uses the driver | Those rows require it, and `Assert-VLiteS8Scenarios` refuses a driver row that doesn't |
 | K2b (decision 26 addendum 2) | S8-09-set-readers | That row requires it |
 | A producer of the reader's `generate_dd009` document (absent by decision 32; boundary CR-HA-R1) | The reader app and S8-09, absent in this delivery | No row uses rd (`Assert-VLiteS8Scenarios`), and S8-09 is NOT PASSED. The plan has no reader identity, app, grant, body, secret set or control container (F2f), and `Get-VLiteS8AppHashedBody`, `Invoke-VLiteS8ProvisionApps` and `Get-VLiteS8SecretValues` refuse rd |
-| S6 slice C, wired by S2's slice C2 (24(d)) | Every disposable writer start, so w0 and w1 | Not yet encoded: `configurations.capacity` stays hash-only. Section 8 designs the generator |
-| The capacity secret in `templates.ps1` | The writers' secret sets, which are exactly `templates.ps1`'s generation-1 sets (D3 ruling 1) | Section 8 |
+| S6 slice C, wired by S2's slice C2 (24(d)) | Every disposable writer start, so w0's | Not yet encoded: `configurations.capacity` stays hash-only. Section 8 designs the generator |
+| The capacity secret in `templates.ps1` | The writer's secret set, which is exactly `templates.ps1`'s generation-1 set (D3 ruling 1) | Section 8 |
 | S2's capacity probe (slice C2, F2 ruling Q2) and an approved capacity record | The capacity file: the probe gives the platform and the volume, the record the budget and envelope (24(d)) | Section 8 |
 | S6 C1″ (`1cd33b88`, in batch 27): `MAX_LEDGER_BYTES` is 1 MiB | The capacity file's headroom H (decision 31(b)) | Section 8 |
 | Each writer scenario's S and planned snapshots and checkpoints (decision 31(b), with F2d ruling 4's journal term J), and decision 31(c) (S3) | The capacity file's budget check | Declared with the driver steps; re-derived when 31(c) lands (section 8) |
@@ -248,6 +247,11 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
   - **Its footprint is dropped** (F2e ruling 1, coordinator, 2026-12-03): the rd identity, its four grants (including the Contributor on `s8-authority` that no process used), the `bodies.rd` input and its body rule, and rd's secret set with its `reader.json` projection. The reader control container `s8-reader-control` and the driver's Contributor on it went too, because nothing in S8 reaches them (section 6, finding 11). That takes the plan from 5 identities, 4 containers and 19 grants to 4, 3 and 14. The phase-1 baseline and postflight's end state stay 7/0/1/0. CR-HA-R1 adds back what it needs.
   - **An entry requirement for CR-HA-R1** (F2e ruling 2, coordinator, 2026-12-03). Any CR-HA-R1 binder must either go through `bind()` or extend the bind drift guard (section 6, ruling B) to cover itself, with a test. Otherwise a binder outside `bind()` could bind a seeded tenant's archive target without tripping the guard, and S8-09-set-readers' premise would go stale silently. The premise itself is unchanged, and the live row still fails closed on its exact code.
 - **Second transfers: blocked by decision 33(d)** (amending 23(f), 2026-12-03). On Container Apps the seeded bootstrap lands and serves, but its suffix stays `Pending` with custody held (33(b)), and the held slot refuses the tenant's next transfer. So the bootstrap is the only transfer S8 runs. S8-05, S8-06A, S8-08, S8-11 and S8-12 are BLOCKED / NOT EXECUTED, and slice E alone doesn't unblock them (section 6, finding 12).
+- **The second writer: deferred by decision 35(h)** (coordinator ruling, 2026-12-03). The seeded bootstrap is the tenant's only transfer, so no row that isn't BLOCKED can activate w1. Kept idle, w1 would hold a writer-capable archive credential that the S8 C4 evidence would have to list and justify (decision 34(d)).
+  - So its footprint is dropped, the way F2f dropped the reader's: the w1 identity and app, its AcrPull, its Contributors on `s8-data` and `s8-authority` and its Reader on `s8-control`, `bodies.w1` and its body rule, its secret set, and S8-01's and S8-02's observations of it at 0 replicas. That takes the plan from 4 identities, 3 apps and 14 grants to 3, 2 and 10. The phase-1 baseline and postflight's end state stay 7/0/1/0.
+  - w1 is deferred with the BLOCKED second-transfer rows, S8-05, S8-06A, S8-08, S8-11 and S8-12, and CR-HA-R3 adds it back. Decision 35(c)1 records w1 as absent.
+  - A `bodies.w1` refuses as deferred, and `Get-VLiteS8AppHashedBody`, `Invoke-VLiteS8ProvisionApps`, `Get-VLiteS8SecretValues` and `Assert-VLiteS8Scenarios` refuse w1, each with its own pinned decision-35(h) message.
+  - The S8 owner confirmed that the later live refusal of a second transfer doesn't need w1: a transfer request names its target app only as a resource-ID string, and the product makes no ARM call.
 - **The safety rules' live behaviour.** `dd009-s8-safety.md` lists, for each ARM type the harness creates, what only a live call can show: whether the provider accepts and honours the conditional headers, whether it returns `systemData` with `createdAt` equal to `lastModifiedAt` on a genuine create, and which operation header each create and DELETE returns. All of it is unverified offline. The coordinator's planned rehearsal of phase 1 and phase 2's creates fills that table on run-owned resources only; a rehearsal is never S8 evidence.
 - **The capacity flag.** Since batch 35, S2's C2d part 1 (`8d8ca300`, on S6 slice C1's parser, on HA since batch 26) makes every disposable-v1 writer start require `--writer-image-capacity-file`. Without it the start refuses `invalid_arguments` before anything else, and `prepare_image` loads the file, checks its platform and opens the volume's capacity ledger before it reads the authority (section 6, S8-03's drift guard). So w0's body must carry the file section 8's generator writes, or no S8-03 refusal row reaches the read; the driver wiring (F2d) adds it.
 - **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
@@ -278,9 +282,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2282 checks | 2282 checks |
-| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 584 checks | 584 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 472 checks | 472 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2152 checks | 2152 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 596 checks | 596 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 466 checks | 466 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 459 checks | 459 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
@@ -354,6 +358,24 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - green: `s8-c4-evidence.test.ps1` passes 459 checks and `s8-arm-transport.test.ps1` 472, on both shells. With S5's item-0 sources absent, the C4 suite passes 448: its drift guard then checks the pinned `20952d5d` line instead;
   - red first, the same on both shells: against v0, the final C4 suite evaluated 91 checks, with 52 failing and 116 throwing; against the base transport, exactly its 2 new safety blocks fail;
   - mutants: 45 in the C4 suite's harness, all killed on both shells, with the control C00 surviving. In the repository runner, 9 more for the encoder and the decoder, each with the outcome predicted for its shell;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+- **Evidence for the w1 drop** (decision 35(h), coordinator ruling 2026-12-03), under the same conditions:
+  - change: the plan drops the deferred second writer's footprint, the way F2f dropped the reader's (section 2): w1's identity and app, its AcrPull, its Contributors on `s8-data` and `s8-authority` and its Reader on `s8-control`, its body rule and its secret set, and S8-01's and S8-02's observations of it at 0 replicas. A `bodies.w1` refuses as deferred, and so do the app body, the provisioning, the secret values and the scenario table, each with a pinned decision-35(h) message. The five blocked rows' notes record w1 as deferred with them, and a platform fault targets w0 or gw. The C4 collector keeps its `c4_w1_present` refusal, and its worked vectors are unchanged byte for byte: its suite's fixture now takes the plan's grants as they are, with no w1 filter;
+  - green, on both shells: `qualify-disposable-writer.test.ps1` passes 2152 checks, `s8-scenarios.test.ps1` 596, `s8-arm-transport.test.ps1` 466, `s8-c4-evidence.test.ps1` 459 and `s8-disposable-writer-evidence.test.ps1` 173;
+  - the counts, compared call site by call site with an instrumented copy of each suite run against the base, `a58df27f`:
+    - `qualify-disposable-writer.test.ps1` has 130 fewer. 133 come from loops over fewer entries: one check per ARM call (44), and 89 per-create, per-grant, per-app and per-secret checks over w1's identity, app, four grants and five secrets. Eight went with four w1 body cases that repeated w0's. Ten are replaced one for one: the grant count, the faulted create's two checks (its PUTs are now w0's and gw's), the app PUT count, the last ledger entries, the secret-set pin, and the four capacity checks, at 2.5 cores instead of 3. Eleven are new: the `bodies.w1` case (two checks), no resource and no grant for w1, its app ID refusing as not plan-owned, the fabricated w1 app entry, the secret values' refusal, the w1 secret-set check and the reader's, now on its own, and the two provisioning refusals;
+    - `s8-scenarios.test.ps1` has 12 more: the five blocked rows' deferred records, four decision-35(h) assertions (no row uses or faults w1, S8-01's and S8-02's apps, the fault targets, and no other row naming w1), w1 as a refused fault target and as a refused scope, and five mutation cases, less the four fault-action checks on w1;
+    - `s8-arm-transport.test.ps1` has 6 fewer: one check per plan entry (27 to 21). Its w1 cases only moved: to gw's app, the slow create to the job, and the settling readback to w0's app;
+  - red first: the final suites, with their assertions made non-fatal, run against the base `a58df27f`:
+    - `qualify-disposable-writer.test.ps1` refuses the new manifest at once, because the base still requires `bodies.w1`. On pwsh it evaluated 1417 checks: 527 failed and 217 threw. On Windows PowerShell 5.1 the counts were 1416, 526 and 218: one check that fails on pwsh throws there;
+    - `s8-scenarios.test.ps1` evaluated 596 checks on both shells, and 39 failed, with nothing thrown: the pinned table, the five deferred records, the four new assertions, six fault-target refusals and 17 scope refusals with the base's message or none (w1's), the table's own scope refusal, and the five new mutation cases;
+    - `s8-c4-evidence.test.ps1` evaluated 459 checks on both shells, and 50 failed, with nothing thrown. The base plan's four w1 grants enter the fixture with no principal, so the baseline is Pending, not a candidate, the cases built on it fail with it, and three worked vectors differ (foundation, live and objects);
+    - `s8-arm-transport.test.ps1` (472) and `s8-disposable-writer-evidence.test.ps1` (173) pass there on both shells: their cases only moved to other apps or names;
+  - mutants: 31, each run on pwsh in five scratch worktrees in parallel, one at a time in each, with each file restored byte for byte and re-hashed after its run. All are killed except the three controls, P00 and S00 (comments) and D00 (prose):
+    - 13 edits to the harness, against `qualify-disposable-writer.test.ps1`: w1's identity or app back (W01, W02), each of its four grants back (W03-W06), `bodies.w1` required again (W07), each pinned refusal dropped (the body W08, the app body W09, the provisioning W10 and the secret values W11), its secret set back (W12), and the app order with w1 (W13). Without its refusal, each of those four still refuses w1, but with another message, so the pinned message kills it;
+    - 7 edits to `s8-scenarios.ps1`, against its suite: S8-01 or S8-02 using w1 again, which the refusal stops (S01, S02) and, with the refusal dropped too, the pinned table catches (S04, S05); the refusal dropped (S03); w1 a fault target again (S06); and S8-05's deferred record dropped (S07);
+    - 4 edits to the tables, which the mirrors catch: w1's identity row (D01) and app row (D02) in section 1's resources, its grants row (D03), and w1 among S8-01's apps in section 6 (D04);
+    - the four grant edits again (C03-C06), against `s8-c4-evidence.test.ps1`: each makes the baseline refuse, with the collector's `c4_w1_present` among the findings;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
@@ -433,18 +455,19 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - `not-passed`: a product gate the campaign reports NOT PASSED. No S8 result claims it.
   - `blocked`: decision 33(d) blocks it in this delivery, so it is NOT EXECUTED. It uses no app and names no prerequisite, fault, code or covering suite. Its note keeps its design.
 - **Transfers.** `transfer` names the tenant transfer a row runs at or after: none, the bootstrap transfer (E=1 to E=2, S8-03) or the second, which decision 33(d) blocks.
-- **Writers** (ruling A). w0 and w1 are both disposable-v1 writers on the one seeded tenant. Decision 23 retired 20(a)'s legacy seed writer: seed-publish creates the marked record, and no legacy writer runs on one, so body admission refuses a legacy w0. The driver keeps the writer not in use at 0 replicas, with the same deactivate and activate actions as scale 0↔1, so exactly one writer contends for each claim after a transfer. w0 claims at the bootstrap transfer. w1 stays at 0 replicas, because its activation was the second transfer, which decision 33(d) blocks.
+- **Writers** (ruling A). w0 is the one writer, disposable-v1 on the one seeded tenant. Decision 23 retired 20(a)'s legacy seed writer: seed-publish creates the marked record, and no legacy writer runs on one, so body admission refuses a legacy w0. w0 alone contends for the bootstrap transfer's claim. The second writer w1, which a second transfer would start, is deferred with the blocked second-transfer rows (decision 35(h)); CR-HA-R3 adds it back. Each of those rows' notes records it.
 - **Rulings, checked from each row's fields** (`Assert-VLiteS8Scenarios`), not row by row:
   - every second transfer of the tenant is blocked, and only a second transfer is (decision 33(d), amending 23(f)). On Container Apps the seeded bootstrap stays `Pending` with custody held (33(b)), so the held slot refuses the next transfer, and slice E alone doesn't unblock it. A second transfer that isn't blocked refuses, whatever its other fields say;
   - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer that runs is on the driver;
   - no row uses the reader app: readers on seeded tenants are absent in this delivery (decision 32; boundary CR-HA-R1). The bootstrap transfer runs the no-reader path. Its closure's only source is decision 32(b)'s authentic seeded-ABSENT proof, valid only while C1-C6 hold (section 2); without it the closure stays `Pending`;
-  - a platform fault targets w0, w1 or gw, never the driver job (F6), and only an app its row uses.
+  - no row uses the second writer w1: the seeded bootstrap is the tenant's only transfer (decision 35(h); boundary CR-HA-R3). A row that uses it refuses with that decision, whatever its disposition;
+  - a platform fault targets w0 or gw, never the driver job (F6), and only an app its row uses.
 - **Platform faults** (decision 20(b)).
   - ARM's replica operations are get and list only; there is no replica delete. The EmptyDir volume lives with its replica.
   - So replica deletion and EmptyDir loss are both revision restarts. Scale 0↔1 is deactivate, then activate, of the same revision.
-  - Each action is a POST to `<app>/revisions/<revision>/{restart|deactivate|activate}?api-version=2024-03-01` on this run's w0, w1 or gw. The run reads the active revision first.
-  - `Get-VLiteS8FaultActions` refuses an unknown fault, or a target other than w0, w1 or gw, on its own; the live driver will call it directly.
-  - `Assert-VLiteS8FaultActionScope` refuses anything else: the driver job, the reader, an original, another run or group, another action, method or API version, a lowercase method, a case variant, a concrete revision name, or anything before the ID or after the API version.
+  - Each action is a POST to `<app>/revisions/<revision>/{restart|deactivate|activate}?api-version=2024-03-01` on this run's w0 or gw. The run reads the active revision first.
+  - `Get-VLiteS8FaultActions` refuses an unknown fault, or a target other than w0 or gw, on its own; the live driver will call it directly.
+  - `Assert-VLiteS8FaultActionScope` refuses anything else: the driver job, the reader, the deferred w1, an original, another run or group, another action, method or API version, a lowercase method, a case variant, a concrete revision name, or anything before the ID or after the API version.
 - **Status today.** Run refuses until the go, so every live and refusal row is `refused`. Each waits for `go` plus its own prerequisites. A blocked row prints as `blocked` and waits for nothing the run supplies.
 
 | Row | Disposition | Apps | Waits for, beyond the go | Codes, coverage or faults |
@@ -452,8 +475,8 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | campaign-driver | live | drv | S5 slice E | Executions only. D3 creates the job; it is never faulted (F6). |
 | campaign-create-primitive | not-passed | | | `create_primitive_unproven` |
 | campaign-od-006 | not-passed | | | `qualification_missing`, `quota_unproven`, `budget_unapproved` |
-| S8-01 | live, bootstrap transfer | w0, w1, gw, drv | S5 slice E | All four faults on w0; each repetition records the exact identities and Pending (33(d)) |
-| S8-02 | live | w0, w1, gw | | ARM projections; capacity file (24(d)) |
+| S8-01 | live, bootstrap transfer | w0, gw, drv | S5 slice E | All four faults on w0; each repetition records the exact identities and Pending (33(d)) |
+| S8-02 | live | w0, gw | | ARM projections; capacity file (24(d)) |
 | S8-02-isolation | incomplete | | | Needs an in-container read; no exec (E4 ruling 5) |
 | S8-03 | live, bootstrap transfer | w0, drv | S5 slice E | The seeded install (23(c)) |
 | S8-03-authority-missing | refusal | w0 | | `writer_authority_missing`, first |
@@ -544,7 +567,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 - **Findings and rulings.** The coordinator ruled on each E4 finding (2026-12-02), and E4b implements the rulings.
   1. **A true fresh install isn't live-qualified** (E4 ruling 1).
-     - w0 and w1 share one authority target, so the run has one tenant, and that tenant is the seeded one.
+     - The run's one authority target is w0's, so the run has one tenant, and that tenant is the seeded one.
      - `authority init --writer-profile disposable-v1` there would create the record with the inputs' lineage, and seed-publish would then refuse it (`authority_identity_mismatch`).
      - The row stays offline, covered by S2's fresh-install case (`writer_authority/disposable/tests.rs`), and is recorded as not live-qualified. No second tenant is provisioned for it.
   2. **On the seeded path, w0 refuses `writer_authority_missing`, then `writer_authority_claimed`** (E4 ruling 2 and ruling A).
@@ -598,7 +621,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
       - S8-05's revision restart of w0 went with it. S8-01 still injects that fault, and the restarted writer refuses `writer_authority_claimed` (explicit failover is required, 33(b)).
       - S8-01's fault repetitions record the exact app, revision, replica and container identities and Pending; nothing is inferred as disposal (33(a)). Its note no longer says a transfer follows.
       - No row expects the bootstrap's suffix to complete. S8-03's and S8-09's notes name 32(b)'s closure source (section 2) instead of slice E's closure from empty inventories, which was the old premise.
-      - w1 is now never activated, because its activation was the second transfer. The plan keeps it, and S8-01 and S8-02 still observe its app and revision at 0 replicas. Two questions for the coordinator: whether to keep w1 at all, and whether to add a live refusal row for a second transfer, with its code derived from the product's source order as S8-03's are.
+      - **w1 is deferred** (decision 35(h); the coordinator's ruling of 2026-12-03 on this finding's question whether to keep it). Its activation was the second transfer, so no row that isn't BLOCKED can activate it, and kept idle it would hold a writer-capable archive credential that the S8 C4 evidence would have to list and justify (decision 34(d)). Its footprint is dropped as F2f dropped the reader's (section 2), and with it S8-01's and S8-02's observations of its app and revision at 0 replicas. It is deferred with the five BLOCKED rows, whose notes each record it, and CR-HA-R3 adds it back. The later live refusal row for a second transfer doesn't need w1: the S8 owner confirmed that a transfer request names its target app only as a resource-ID string, and the product makes no ARM call.
 
 ## 7. Retired configuration records (slice F, D3 ruling 4)
 
@@ -608,7 +631,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Record | Superseded by | Why nothing is left to bind |
 |---|---|---|
-| `writer` | `bodies.w0` and `bodies.w1`; `documents.archive-target`, `backend-trust` and `control-target`; `configurations.budget` | The bodies hold each writer's exact command line, which body admission checks per role. Every file a writer reads under `/run/vlite` is one of those documents, the archive policy (`configurations.budget`) or the public key bundle generated in-run. The disposable profile itself comes from the authority marker, not a file (decision 20(h)). |
+| `writer` | `bodies.w0`; `documents.archive-target`, `backend-trust` and `control-target`; `configurations.budget` | The body holds the writer's exact command line, which body admission checks for its role. Every file the writer reads under `/run/vlite` is one of those documents, the archive policy (`configurations.budget`) or the public key bundle generated in-run. The disposable profile itself comes from the authority marker, not a file (decision 20(h)). |
 | `archiveAuthority` | `documents.archive-target`; `identity` | The target names the run account, the data and coordination containers, the prefix and managed identity. `identity` holds the installation, scope, lineage and writer profile that seed-publish records. |
 | `trustGateway` | `documents.gateway-config` and `documents.backend-trust`; gateway-keygen | The two documents hold the gateway's and the writers' trust settings. The signing key and public bundle are generated in-run (D3 ruling 2), so no input file can hold them. |
 
@@ -629,7 +652,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - **F2d rulings** (coordinator, 2026-12-03; all five confirmed):
   1. The probe template: drv's admitted body is the probe's command line, started with no template override. Admission pins drv's `args` to the probe, and its `vlite-data` volume, mount and `resources` to the writers'. Later driver executions that need `/run/vlite` run as per-command step jobs (item 5, below).
   2. The gate: the probe waits only for Run's go.
-  3. The create order: drv, w0, w1, gw.
+  3. The create order: drv, w0, gw. The ruling named w1 too, before decision 35(h) deferred it.
   4. The volume fit: C + free_reserve ≤ min(the probe's available bytes, the per-replica ephemeral allotment for the writers' vCPUs). C must also meet 31(b) with the journal term: C ≥ U₀ + E + (S+1)·L + H + J. J is in the generator's check.
   5. C is an approved ceiling that must satisfy that bound, not the bound itself.
 - **Item 5 rulings** (coordinator, 2026-12-03, on F2f's proposal):
@@ -717,7 +740,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - So a segment holds at least k = min(`ENTRIES_PER_SEGMENT`, ⌊`SEGMENT_MAX_BYTES` / `MAX_LINE_BYTES`⌋) lines. For N = 5·snapshots + 2·checkpoints, the generator charges J = n·ℓ + r·σ, with ℓ = `MAX_LINE_BYTES`, σ = `SUMMARY_MAX_BYTES`, n = N lines and r = max(0, ⌈N/k⌉ − 1) rotations. A planned failed append adds one line and one rotation.
     - That charge is conservative, because each line and each summary counts at its maximum. A row with 10 snapshots and 60 checkpoints (N = 170) is charged 170·ℓ + (⌈170/k⌉ − 1)·σ, which is about 171 MiB at C2b's frozen values, against about 51 KB at S3's estimate. A tighter charge needs a per-item summary bound from C2b, which is a question for S2 when the generator is built.
 - **S per scenario** (31(b)).
-  - Every live or refusal row whose apps include w0 or w1 declares S and its planned snapshots and checkpoints (for J), and the generator refuses a row without them. It checks the bound for each row, so the row with the largest S and J sets the one file both writers get.
+  - Every live or refusal row whose apps include w0 declares S and its planned snapshots and checkpoints (for J), and the generator refuses a row without them. It checks the bound for each row, so the row with the largest S and J sets the one file w0 gets.
   - Until decision 31(c) lands (S3), S counts every snapshot the writer takes in the scenario. After it, S is 1 plus the scenario's failed or unknown snapshots, because superseded confirmed spools are then reclaimed.
   - The rows gain S and those counts with the driver steps (section 2), and are re-derived when 31(c) lands.
 - **The admission inequalities** (24(d), C1″'s `admit`), in checked arithmetic with equality allowed: U+R+P+H ≤ C, R+P+free_reserve ≤ the available bytes, and the reserved inodes plus the peak's ≤ the available inodes.
@@ -737,7 +760,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - **Where it runs.** In phase 2, after the probe and before the writers, from the image receipt, the probe's manifest, the capacity record and the scenario table's S. ValidateInputs still refuses a bad capacity record before any Azure call. `-Mode Plan` prints the probe's start request, but not the file, which depends on the probe. The file's SHA-256 and bytes, which are not secret, go into the evidence.
 - **How the writers get it.**
   - It is projected like the archive policy, as the secret `templates.ps1` names for it (proposed: `writer-image-capacity-g1`, at `/run/vlite/writer-image-capacity.json`).
-  - Body admission requires `--writer-image-capacity-file` with that path in w0's and w1's arguments, and refuses it for gw and drv.
+  - Body admission requires `--writer-image-capacity-file` with that path in w0's arguments, and refuses it for gw and drv.
   - The writers' secret allowlist gains the name only when `templates.ps1`'s generation-1 set does (D3 ruling 1).
 - **Evidence.** The probe execution's name and status, the manifest's bytes and SHA-256, the capacity record's SHA-256 and approval, the file's SHA-256 and bytes, the ACR run's ID and marker line, and each writer start's outcome: serving, or the drift refusal.
 - **Tests when it is implemented**, red first, then mutants:
@@ -759,4 +782,4 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - No slice made an Azure call (not even a read), dispatched CI or changed a PRD.
 - No live inventory was taken. The originals and the `ME_` group are decision 20(e)'s, from the coordinator's read-only baseline at 2026-12-02T09:14:46Z, and phase 1 reads them again before its first create. Current quota, permissions and prices are unverified.
 - The scenario driver, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8). The driver step jobs are implemented and tested offline (F2g, section 8), but their catalog stays empty until the driver slice binds its command lines. The reader is absent by decision 32, and F2f dropped its footprint from the plan (section 2).
-- Decision 33(d) blocks the second-transfer rows (S8-05, S8-06A, S8-08, S8-11 and S8-12), so the bootstrap is the only transfer S8 runs, and its suffix stays `Pending` (section 6, finding 12).
+- Decision 33(d) blocks the second-transfer rows (S8-05, S8-06A, S8-08, S8-11 and S8-12), so the bootstrap is the only transfer S8 runs, and its suffix stays `Pending` (section 6, finding 12). The second writer w1, which a second transfer would start, is deferred with them by decision 35(h), and its footprint is dropped from the plan; CR-HA-R3 adds it back (section 2).
