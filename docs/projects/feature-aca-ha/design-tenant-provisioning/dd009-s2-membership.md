@@ -53,7 +53,7 @@ Lane S has the same need on ACA: the `work` CLI runs on the control side and can
 - `sample` is one `CapacitySample` of the attempt's image volume, taken under the volume ledger's shared lock after the restore's release, so nothing of the attempt is reserved.
 - It must agree with its member: E, nonce and volume (the sample's too), the writer profile, the measurement (the sample's, and the digest of the file, which parses as a capacity file with that measurement), and the file's budget, overhead and free reserve as the sample's limits. `sampled_unix_ms` is positive.
 - A restored attempt publishes it after its restore's release and before its local and central claim requests (`Membership::publish_capacity`): create-only, confirmed by an exact-bytes readback whatever the write returned. Other bytes there are 409 `writer_image_attempt_exists`; a record that disagrees with its member, or a write or readback that cannot be confirmed, is 503; a volume that cannot be measured is 507. Each sends no claim request and no CAS, and the attempt is quarantined at `restored`.
-- D9's capacity readers read it back (`Membership::capacity`) for the member a claim receipt names, verified against that member; absent is `None`.
+- D9's capacity readers read it back (`Membership::capacity`) for the member a claim receipt names, verified against that member; absent is `None`. The readers are in `dd009-s2-d9-readers.md`.
 
 Every object is at most `MAX_OBJECT_BYTES` (64 KiB), and every walk is bounded by `MAX_MEMBERS` (4096).
 
