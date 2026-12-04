@@ -1642,3 +1642,45 @@ The coordinator's C1 status for C2 (2026-12-03) left C2 three operational items 
     - the 507 row, the `writer_image_capacity_invalid` row and the `writer_attempt_work_unavailable` row;
     - the spool paragraph, which says a dead attempt's files are never touched.
   - **Later design:** reclaiming by owner nonce needs a liveness proof, for example a lock held for the attempt's life. That comes after S8, beside producer 4's classification of dead attempts.
+
+## C1″ review ruling 6: a full capacity ledger is 503, not 507
+
+S3's review of C1″, ruling 6 (coordinator, 2026-12-03), was assigned to C2: a ledger write over `MAX_LEDGER_BYTES` refuses `Invalid("capacity ledger full")`, which maps to 503, instead of `Capacity` (507). The PRD and `dd009-s3-admission.md` already recorded the ruling, but it never landed in code.
+
+What happened before this fix:
+- C1's `write_ledger` still answered `Capacity`.
+- So a start whose reservation would pass the bound refused 507 `writer_image_space_insufficient` ("no reservable space").
+- That code's runbook action is to grow or free the volume, which cannot clear a full ledger.
+
+The fix:
+- **C1** (`capacity.rs`, `write_ledger`): the over-bound write refuses `Invalid("capacity ledger full")` before any file is written. The constant is unchanged (1 MiB).
+- **Startup** (`image::capacity_refusal`): an explicit arm maps it to 503 `writer_attempt_work_unavailable`. Without that arm, the generic `Invalid` arm would answer 409 `writer_image_root_unverified` ("the ledger is unproven"), which is not the cause.
+- **The work port** (`cloud_backup::work::refusal`) already maps every answer but `Capacity` to 503, so it needs no change.
+- **Runbook:** `docs/HA-ACA.md`'s 503 row now names a full ledger at a start as a cause that no retry clears. Its remedy for such causes, a new volume, applies.
+
+Tests:
+- `oversized_ledger_write_is_refused_before_any_file_is_written` (C1) now expects `Invalid("capacity ledger full")`.
+- `a_full_capacity_ledger_refuses_the_reservation_with_503` (new, nonces 0xd8 and 0xd9):
+  - a failed restore leaves one real charge;
+  - copies of it, of one byte and one inode each, fill the ledger until one more charge would pass the bound;
+  - the next start refuses 503 before its attempt, and nothing under the root changes.
+- `a_release_that_finds_its_record_gone_quarantines_the_restored_attempt` (new, nonce 0xda): agent decision 28, below.
+
+**Red,** on `9649e679` (the two tests alone; Linux, WSL, rustc 1.99.1): `0 passed; 2 failed`. C1's test got `Err(Capacity)`. The start refused `writer_image_space_insufficient: the image volume has no reservable space to reserve the restore's peak`.
+
+**Green,** on `b6a85143`: the two tests pass 2/0, and the capacity and disposable modules pass 97/0.
+
+**Mutants** (Linux; each compiled from the pristine tree, then restored). All are killed:
+
+| Mutant | Edit | Killed by |
+|---|---|---|
+| FL1 | `write_ledger` answers `Capacity` again (the red state) | both tests |
+| FL2 | the startup arm never matches, so the generic `Invalid` arm answers 409 | the start test |
+| FL3 | the startup arm answers 507 | the start test |
+| FL4 | a restore release that finds its record gone counts as done | the release test |
+
+**Agent decisions, for confirmation:**
+- 28. At a start, a restore release that finds its record gone (`Missing`) answers 409 `writer_image_root_unverified`, and the attempt is quarantined at `restored`. It does not answer 503.
+  - Ruling 5 makes it an error, never success (`dd009-s3-admission.md`), though the coordinator's ruling message also said 503.
+  - This start created the record, and nothing in C2 removes it except this one release. So its absence means the ledger was changed outside C2: the ledger is unproven, and 503's "start again" would never clear it.
+  - On a running writer's port, a settle that finds its record gone is a failed settle. It is logged (`writer_attempt_work_unsettled`), and the spool is never offered for reclamation (`backup_policy.rs`).

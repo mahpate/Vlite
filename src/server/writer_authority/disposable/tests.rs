@@ -1681,6 +1681,46 @@ mod flow {
         assert_eq!(fixture.puts(), 0);
     }
 
+    /// S3's review of C1'' (ruling 5) and agent decision 28: a restore release
+    /// that finds its record gone (`Missing`) is an error, never success. The
+    /// restored attempt is not served: it is quarantined at `restored` with
+    /// 409 `writer_image_root_unverified`, because the ledger lost a record
+    /// this start created, and starting again would not clear that. Nothing
+    /// is written to the ledger after the record went.
+    #[test]
+    fn a_release_that_finds_its_record_gone_quarantines_the_restored_attempt() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let ledger = fixture
+            .root
+            .join(image::capacity::CAPACITY_DIR)
+            .join("ledger.json");
+        let edited = ledger.clone();
+        fixture.env.data.hook(Op::Get, "/objects/", move || {
+            let mut value: Value =
+                serde_json::from_slice(&std::fs::read(&edited).unwrap()).unwrap();
+            value["reservations"] = json!([]);
+            std::fs::write(&edited, serde_json::to_vec(&value).unwrap()).unwrap();
+        });
+        image::queue_nonce([0xda; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_root_unverified");
+        assert!(
+            error.contains("release") && error.contains("capacity reservation"),
+            "{error}"
+        );
+        quarantined(
+            &fixture.attempt(&hex(0xda)),
+            "writer_image_root_unverified",
+            "restored",
+        );
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        assert_eq!(ledger["revision"], 2, "initialized, reserved, then nothing");
+        assert!(authority.image_paths().is_none());
+        assert_eq!(fixture.puts(), 0);
+    }
+
     /// S3's review of C1'' (4): a release whose write is durable but whose
     /// answer is lost (`Persistence`) is never retried. The restored attempt
     /// is quarantined with 503 `writer_attempt_work_unavailable` and not
