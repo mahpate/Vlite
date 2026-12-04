@@ -199,3 +199,33 @@ The vectors come from an encoder written to G's restricted profile. The CI child
 - an ArtifactRef whose `name` is not its content address, or whose `byte_length` is 0 or 1 MiB + 1;
 - a `d9` `idempotency_key` that is not the stem of `acceptance_key(candidate.binding)`;
 - an envelope over 16 KiB.
+
+## H. Proposed amendment 1: `successor_route` (S5, 2026-12-04)
+
+**Status: proposed.** It needs the coordinator's ruling and the CI child's mirror. Sections A to G are unchanged, and remain exactly what the CI child mirrored.
+
+**Why.** CR-I8-2 (approved 2026-12-04 10:32) gives the staged run `--successor-route-file`. Its addition 5 has the harness bake that file into the job at creation. Decision 41 came later and conflicts with that:
+- it fixes drv's projected files at four, so a baked fifth file isn't among them;
+- it moves every value used after the checkpoint into W6's request (section 1.8, W6).
+
+Addition 5 already has the harness retain the route's exact bytes create-only in the evidence store before the transfer step. A content-addressed ArtifactRef to those bytes means the verb reads exactly the retained evidence, so no second copy can diverge from it.
+
+**The change, if accepted:**
+1. **Section C:** `suffix` gains a closed field.
+
+   | Field | Type | Rule |
+   |---|---|---|
+   | `successor_route` | ArtifactRef | The successor's route (CR-I8-2): a `control_state::Route` with no unknown fields. Read once, with `byte_length` at most 16384 (CR-I8-2's 16 KiB bound, inside the ArtifactRef's 1 MiB), decoded strictly as UTF-8 JSON with no duplicate keys. The error names the field and never echoes the contents. CR-I8-2's checks 1-3 and its URL rules apply to the bytes read, before the staged claim, where the flag's checks ran. |
+
+2. **Section A:** `--suffix-request` is also mutually exclusive with `--successor-route-file`. The file flag stays for operator runs without W6.
+3. **Section G:** the fixture's `suffix` gains `successor_route` `5e` × 32, 512. The `suffix` vector becomes **1503 bytes, sha256 `fafa5e559eed0b511c35e3d91b1380fb10122cfed0f6735a25521ca065e6e644`**, replacing the 1229-byte vector in the vectors file. The other five vectors are unchanged.
+4. **Section G's negatives** gain a `successor_route` whose `byte_length` is 16 KiB + 1.
+5. **CR-I8-2's addition 5** reads: the CI child builds the route file from the ARM readback of the successor app's `properties.configuration.ingress.fqdn`, and retains its exact bytes create-only in the evidence store before the transfer step. Each `suffix` request references those bytes as `successor_route`. Nothing is baked into a job.
+
+**The amended `suffix` envelope** (one line; no trailing LF):
+
+```text
+{"binding_digest":{"algorithm":"sha256","domain":"vlite.s8-c4-binding/1","value":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"},"n":0,"run_id":"0123456789ab","schema":"vlite.s8-drv-request/1","step":"suffix","tenant_id":"0123456789abcdef0123456789abcdef","values":{"c4_foundation":{"byte_length":8192,"media_type":"application/json","name":"objects/f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0","raw_sha256":"f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0","retention_revision":"0x8DD0000000000001"},"c4_live":{"byte_length":2048,"media_type":"application/json","name":"objects/1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e","raw_sha256":"1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e","retention_revision":"0x8DD0000000000001"},"campaign_binding":{"byte_length":4096,"media_type":"application/json","name":"objects/bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd","raw_sha256":"bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd","retention_revision":"0x8DD0000000000001"},"operation_id":"fedcba9876543210fedcba9876543210","successor_route":{"byte_length":512,"media_type":"application/json","name":"objects/5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","raw_sha256":"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e","retention_revision":"0x8DD0000000000001"},"suffix_attempt":"worker-0123456789abcdef0123456789abcdef","suffix_fence":2}}
+```
+
+**The alternative, if rejected:** keep the baked file as a fifth projected file on the `suffix` jobs only, with the fixed arg `--successor-route-file /run/vlite/successor-route.json`. That amends decision 41's four files and the CI child's `suffix` job template, and section A then allows that flag together with `--suffix-request`. The evidence copy and the baked copy are then two writes of the same bytes, and nothing checks that they agree.
