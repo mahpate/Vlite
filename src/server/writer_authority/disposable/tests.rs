@@ -2439,6 +2439,156 @@ mod flow {
         }
     }
 
+    /// Decision 41 (P2a): after its restore's release and before its claim
+    /// request, local or central, a start publishes its capacity record: its
+    /// exact capacity file and one sample of its volume with nothing
+    /// reserved, which reads back verified against its member.
+    #[test]
+    fn a_start_publishes_its_capacity_record_before_its_claim_request() {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let epoch = fixture.epoch_dir();
+        let members = membership(&fixture);
+        image::queue_nonce([0x9a; 16]);
+        let nonce = hex(0x9a);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        let capacity = members.capacity_name(&nonce);
+        let central = members.claim_name(&nonce);
+        let local = epoch
+            .join(history::HISTORY)
+            .join(format!("{nonce}.claim.json"));
+        let at_capacity = Arc::new(std::sync::Mutex::new(None));
+        let at_central = Arc::new(std::sync::Mutex::new(None));
+        let (first, second) = (at_capacity.clone(), at_central.clone());
+        let meta = fixture.env.meta.clone();
+        let (capacity_name, central_name) = (capacity.clone(), central.clone());
+        fixture.env.meta.hook(Op::Put, &capacity, move || {
+            *first.lock().unwrap() = Some((local.exists(), meta.raw(&central_name).is_some()));
+            let next = meta.clone();
+            meta.hook(Op::Put, &central_name, move || {
+                *second.lock().unwrap() = Some(next.raw(&capacity_name).is_some());
+            });
+        });
+        enroll(authority).unwrap();
+        assert_eq!(fixture.puts(), 1, "exactly one claim");
+        assert_eq!(
+            at_capacity.lock().unwrap().take(),
+            Some((false, false)),
+            "the record precedes the local and the central claim request"
+        );
+        assert_eq!(
+            at_central.lock().unwrap().take(),
+            Some(true),
+            "the record is there at the central claim request"
+        );
+        let record: image::membership::ClaimCapacity =
+            serde_json::from_slice(&fixture.env.meta.raw(&capacity).expect("the record"))
+                .unwrap();
+        let (member, _) = members.lookup(&nonce).unwrap();
+        assert_eq!(members.capacity(&member), Ok(Some(record.clone())));
+        let file = std::fs::read(&fixture.capacity).unwrap();
+        assert_eq!(BASE64_STANDARD.decode(&record.capacity_file).unwrap(), file);
+        assert_eq!(record.capacity_file_sha256, sha_hex(&file));
+        assert_eq!(
+            (record.epoch, record.nonce.as_str(), record.volume.as_str()),
+            (2, nonce.as_str(), member.volume.as_str())
+        );
+        assert_eq!(
+            (record.sample.reserved, record.sample.reserved_inodes),
+            (0, 0),
+            "the restore's reservation was released"
+        );
+        assert_eq!(
+            (
+                record.sample.used,
+                record.sample.available_bytes,
+                record.sample.available_inodes
+            ),
+            (0, CAPACITY_BUDGET, 1 << 20)
+        );
+        let receipt = image::decode_claim_receipt(
+            &fixture
+                .env
+                .meta
+                .raw(&image::coordination_name(PREFIX, 2, image::CLAIM_FILE))
+                .expect("the claim receipt"),
+        )
+        .unwrap();
+        assert!(record.sampled_unix_ms <= receipt.claimed_unix_ms);
+    }
+
+    /// Decision 41 (P2a): a capacity record that cannot be published sends
+    /// no claim request and no claim CAS, and the attempt is quarantined at
+    /// `restored`: other bytes already there are
+    /// `writer_image_attempt_exists`, and a refused write is
+    /// `writer_authority_unavailable`.
+    #[test]
+    fn a_capacity_record_that_cannot_be_published_sends_no_claim() {
+        for (byte, code) in [
+            (0x9b, "writer_image_attempt_exists"),
+            (0x9c, "writer_authority_unavailable"),
+        ] {
+            let fixture = Fixture::transferred(DISPOSABLE, false);
+            let epoch = fixture.epoch_dir();
+            let members = membership(&fixture);
+            image::queue_nonce([byte; 16]);
+            let nonce = hex(byte);
+            let mut authority = fixture.authority(BUDGET);
+            authority.prepare_image(&fixture.root).unwrap();
+            let capacity = members.capacity_name(&nonce);
+            if byte == 0x9b {
+                fixture.env.meta.set_raw(&capacity, b"planted");
+            } else {
+                fixture
+                    .env
+                    .meta
+                    .fault(Op::Put, &capacity, Fault::Refuse, 0, usize::MAX);
+            }
+            let error = enroll(authority).err().unwrap();
+            refused(&error, code);
+            quarantined(&fixture.attempt(&nonce), code, "restored");
+            assert_eq!(fixture.puts(), 0, "{code}: no claim CAS");
+            assert!(fixture.record().writer_id.is_none(), "{code}");
+            assert!(
+                !epoch
+                    .join(history::HISTORY)
+                    .join(format!("{nonce}.claim.json"))
+                    .exists(),
+                "{code}: no local claim request"
+            );
+            assert_eq!(
+                fixture.env.meta.raw(&members.claim_name(&nonce)),
+                None,
+                "{code}: no central claim request"
+            );
+        }
+    }
+
+    /// Decision 41 (P2a): a volume that cannot be measured for the capacity
+    /// record fails closed, 507 `writer_image_space_insufficient`, before any
+    /// claim request or claim.
+    #[test]
+    fn a_volume_that_cannot_be_sampled_before_the_claim_sends_no_claim() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let members = membership(&fixture);
+        image::queue_nonce([0x9d; 16]);
+        let nonce = hex(0x9d);
+        let mut authority = fixture.authority(BUDGET);
+        authority.prepare_image(&fixture.root).unwrap();
+        fixture.measure(None);
+        let error = enroll(authority).err().unwrap();
+        refused(&error, "writer_image_space_insufficient");
+        quarantined(
+            &fixture.attempt(&nonce),
+            "writer_image_space_insufficient",
+            "restored",
+        );
+        assert_eq!(fixture.puts(), 0, "no claim CAS");
+        assert_eq!(fixture.env.meta.raw(&members.capacity_name(&nonce)), None);
+        assert_eq!(fixture.env.meta.raw(&members.claim_name(&nonce)), None);
+    }
+
     /// A data store whose downloads fail with the text of a full local
     /// volume, though no local write failed.
     struct SaysFullVolume(Arc<Memory>);

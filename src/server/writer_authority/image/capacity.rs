@@ -57,6 +57,9 @@ pub(in crate::server) struct CapacityFile {
     pub free_reserve_bytes: u64,
     pub restore_envelope: RestoreEnvelope,
     pub file_sha256: String,
+    /// The exact bytes parsed, which `file_sha256` hashes (decision 41: a
+    /// restored attempt publishes them before its claim).
+    bytes: Vec<u8>,
 }
 
 impl CapacityFile {
@@ -129,7 +132,13 @@ impl CapacityFile {
             free_reserve_bytes: input.free_reserve_bytes,
             restore_envelope: input.restore_envelope,
             file_sha256: digest(bytes),
+            bytes: bytes.to_vec(),
         })
+    }
+
+    /// The exact bytes this file was parsed from.
+    pub(in crate::server) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(in crate::server) fn measurement(&self) -> MeasurementProfile {
@@ -192,6 +201,19 @@ pub(in crate::server) fn observe_platform(root: &Path) -> Evidence<Platform> {
         filesystem,
         binary_sha256: running_binary_sha256().ok_or(mismatch)?,
     })
+}
+
+/// DD-009 decision 41 (s2-c): the S2 C protocol this binary implements: C1's
+/// capacity file, ledger and volume records, the probe's measurement
+/// manifest, C2's work journal, attempt history and membership records, and
+/// their admission rules. Bump it with any change to one of them; an accepted
+/// policy entry names it.
+pub(in crate::server) const S2C_PROTOCOL: &str = "vlite.s2-c/1";
+
+/// DD-009 decision 41: the SHA-256 of the running binary's file, hashed
+/// afresh on every call for D9's `runtime()` reader, never from the memo.
+pub(in crate::server) fn fresh_binary_sha256() -> Option<String> {
+    running_binary_sha256()
 }
 
 /// The SHA-256 of the running binary's file, hashed once per process: the
@@ -545,6 +567,20 @@ impl Volume {
         &self.0.id
     }
 
+    /// The capacity file this volume was opened with.
+    pub(in crate::server) fn file(&self) -> &CapacityFile {
+        &self.0.file
+    }
+
+    /// One sample of the volume under its ledger's shared lock: its measured
+    /// usage, the ledger's outstanding charges and the capacity file's limits.
+    pub(in crate::server) fn sample(&self) -> Evidence<CapacitySample> {
+        let _guard = self.locked(false)?;
+        let ledger = self.read_ledger()?;
+        self.check_binding(&ledger)?;
+        self.sample_with(&ledger, measure(&self.0.root)?)
+    }
+
     pub(in crate::server) fn work(&self, owner: &str, work: &str) -> Work {
         Work {
             volume: self.clone(),
@@ -701,11 +737,7 @@ fn totals(ledger: &Ledger) -> Evidence<(u64, u64)> {
 
 impl CapacityReservation for Work {
     fn sample(&self) -> Evidence<CapacitySample> {
-        let _guard = self.volume.locked(false)?;
-        let ledger = self.volume.read_ledger()?;
-        self.volume.check_binding(&ledger)?;
-        self.volume
-            .sample_with(&ledger, measure(&self.volume.0.root)?)
+        self.volume.sample()
     }
 
     fn reserve_atomic(&self, sample: &CapacitySample, peak: &Peak) -> Evidence<Reservation> {

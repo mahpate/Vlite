@@ -66,6 +66,7 @@ fn parser_accepts_exact_bytes() {
         file.file_sha256,
         crate::server::cloud_backup::sha_hex(&bytes)
     );
+    assert_eq!(file.bytes(), bytes.as_slice());
 }
 
 #[test]
@@ -768,6 +769,34 @@ fn platform_checks_binary_filesystem_os_and_architecture() {
             Err(Unknown::Invalid(_))
         ));
     }
+}
+
+thread_local! {
+    static EXECUTABLE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`fresh_binary_sha256`]'s test seam: this thread's stand-in executable.
+pub(super) fn executable() -> Option<PathBuf> {
+    EXECUTABLE.with(|executable| executable.borrow().clone())
+}
+
+/// Decision 41: D9's `runtime()` hashes the executable on every call, so a
+/// changed file changes the hash; the start's per-process memo is never
+/// consulted. Without a stand-in both hash the same running binary.
+#[test]
+fn the_fresh_binary_hash_reads_the_executable_on_every_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vlite-server");
+    fs::write(&path, b"first").unwrap();
+    EXECUTABLE.with(|executable| *executable.borrow_mut() = Some(path.clone()));
+    let first = fresh_binary_sha256();
+    fs::write(&path, b"second").unwrap();
+    let second = fresh_binary_sha256();
+    EXECUTABLE.with(|executable| *executable.borrow_mut() = None);
+    assert_eq!(first, Some(digest(b"first")));
+    assert_eq!(second, Some(digest(b"second")));
+    assert_eq!(fresh_binary_sha256(), running_binary_sha256());
+    assert!(fresh_binary_sha256().is_some_and(|digest| hex(&digest, 64)));
 }
 #[test]
 fn parser_rejects_unknown_duplicate_and_oversized_documents() {
