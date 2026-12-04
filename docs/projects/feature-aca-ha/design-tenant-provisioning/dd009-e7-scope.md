@@ -795,3 +795,64 @@ The follow-up is test-only:
 | CB-10a | `let authorization = read_exact(store.as_ref(), verified.reference())?;` → `let authorization = store.get(&verified.reference().name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by `render_reads_each_printed_object_again_by_its_digest_and_etag`: other bytes give 409 `seed_publish_receipt_mismatch` |
 | CB-10b | `let intent = read_exact(store.as_ref(), &chain.seed_intent)?;` → `let intent = store.get(&chain.seed_intent.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed intent is printed (`Ok`) |
 | CB-10c | `let receipt = read_exact(store.as_ref(), &chain.seed_receipt)?;` → `let receipt = store.get(&chain.seed_receipt.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed receipt is printed (`Ok`) |
+
+## 9. Lane I: the transfer-stage verb (item 8)
+
+Item 8 implements amendment 3 P3's read-only `transfer-stage` verb, in place of item 0's refusal:
+
+```text
+vlite-server tenant-deployment transfer-stage --operation <32 hex>
+    --authority-target-file <file> [--authority-shared-key-file <file>]
+    --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]
+```
+
+- **The CLI** (`admin.rs`) connects the authority target as the other transfer verbs do (`connect(files)`). It takes a fresh attempt without an execution label (`worker::attempt_id(None)`), so the attempt is in the live packet's grammar. `transfer-stage` is in the verb list and the usage text, and admits only `--operation` beside the authority flags.
+- **The verb** (`campaign_binding::transfer_stage_verb`) refuses a malformed operation ID 404 `operation_not_found` before any store request. It then loads the operation and takes its stage from `transfer::suffix_stage`, which reads, in this order:
+  1. the transfer's target and that target's authority names (`authority.names`): another authority is `lifecycle_target_mismatch`;
+  2. T landed and sealed (`landed`), else 409 `transfer_not_landed`;
+  3. a transfer that does not end at T (`ends_at_t`): the unrouted headless transfer is 409 `suffix_headless`;
+  4. the reservation T ran under, through `resolve_suffix_reservation` over the phase-two journal;
+  5. that reservation claim's exact bytes and ETag, by its name (`SuffixReservation::reservation_id()`), **through the operation records' store**, bounded at 64 KiB. A missing claim is 409 `transfer_refused`; any other failure is 503 `transfer_indeterminate`;
+  6. the reservation resolved again, so the claim read still holds: exactly the sealed reservation, with no newer generation. A refusal passes through. The reservation itself cannot differ, because both resolutions read it from the sealed `TransferPrepared` record, which T's receipt pins byte for byte;
+  7. the fence the next suffix claim takes: the suffix journal's predecessor fence plus one (`SuffixPredecessor::fence`, a new read-only accessor in `failover_suffix/journal.rs`).
+- It renders the one `vlite.dd009-c4-stage/1` line with amendment 3's frozen `transfer_stage` and `line`, writes it once, and returns a JSON summary. It writes no object and authorizes nothing; B derives the expected stage from the held grant and the operation records' store itself.
+
+**Tests**, under `server::tenant_provisioning::campaign_binding`. `transferred(head)` performs T over a served disposable-v1 authority in a store of its own (`Landed::over`).
+
+| Test | Pins |
+|---|---|
+| `e7_transfer_stage_prints_the_stage_the_next_claim_takes` | the line names the transfer, the attempt, the journal's fence plus one, and T's reservation claim by name, ETag and exact bytes, read through the operation records' store. Nothing is written, and the next claim from that predecessor takes exactly that fence |
+| `e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation` | another authority prefix is `lifecycle_target_mismatch`, an unrouted headless transfer `suffix_headless`, and an unknown operation `operation_not_found`. A malformed operation ID is `operation_not_found` while every read of the operation records' store refuses, so it is refused before any store request. Nothing is printed |
+| `e7_transfer_stage_resolves_the_reservation_again_after_reading_its_claim` | a first world pins the claim's read count (one per resolution, and the verb's own); then the second resolution cannot read the claim: 503 `transfer_indeterminate`, and nothing is printed |
+| `e7_the_cli_stage_verb_takes_the_operation_and_the_authority_target` | the CLI requires `--operation` and `--authority-target-file`, refuses any other option, and reads the authority target before the admin directory is touched |
+
+**Red.** The 4 tests were written first, against a stub verb that refused 409 `transfer_stage_unavailable` and a CLI without the verb. All 4 failed by assertion (`ts-red.txt`, 0 passed, 4 failed):
+- the CLI test: "invalid_arguments: the verb is not recognized";
+- the success and re-resolution tests: `unwrap()` on `Err(transfer_stage_unavailable)`;
+- the refusal test: `transfer_stage_unavailable` where `lifecycle_target_mismatch` was expected.
+
+**Green.** `server::tenant_provisioning::campaign_binding`: 19 passed, 0 failed.
+
+**Mutants.** Each is one exact replacement (`mutations-ts.ps1` over `mutate2.ps1` in the S5 session files), run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::campaign_binding` after a genuine baseline (`Compiling vlite`, 20 passed). Each file is then restored and its SHA-256 checked.
+
+All compiled, and all are killed by a failed assertion:
+
+| Id | Patch | Killed by |
+|---|---|---|
+| TS-1 | `authority.names(target)?;` deleted: any authority | `refuses_another_authority_...`: another authority's stage is printed (`unwrap_err` on `Ok`) |
+| TS-2 | `if ends_at_t(` → `if false && ends_at_t(` | `refuses_another_authority_...`: the headless transfer's stage is printed |
+| TS-3 | the second `resolve()?;` deleted | `resolves_the_reservation_again_after_reading_its_claim`: the pinned world's claim reads drop to two, so the armed fault is still pending after the verb |
+| TS-4 | `.checked_add(1)` → `.checked_add(0)` | `prints_the_stage_the_next_claim_takes`: the line names the journal's own fence, not the next claim's |
+| TS-5 | `ops.store.get(` → `authority.store.get(`: the claim read through the authority's store | `prints_the_stage_the_next_claim_takes` and `resolves_the_reservation_again_after_reading_its_claim`: 409 `transfer_refused`, the claim is not there |
+| TS-6 | `if !super::is_hex(operation, 32) {` → `if false {` | `refuses_another_authority_...`: `operation_store_unavailable` where `operation_not_found` |
+
+Two rows were strengthened during the campaign; the first-round logs are kept as `TS-3-r1.log` and `TS-6-r1.log`:
+- **TS-6 first survived** (20 passed). `Operations::load` also answers `operation_not_found` for a malformed ID, but only after a store request. The refusal test now refuses every read of the operation records' store before the malformed-ID call, and the rerun kills TS-6.
+- **TS-3** first replaced `if resolve()? != reservation {` with `if false && resolve()? != reservation {`, and was killed by the read-count pin. That comparison cannot fail, as step 6 explains, so the code is now `resolve()?;`, and TS-3 deletes it. It is killed again on the rerun.
+
+**Validation:**
+- `cargo test --locked --features server --lib --no-fail-fast`, with HA `73cb100d` (batch 47) merged: 3904 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo +1.100.0 fmt --check`: clean.
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`, which pins `admin.rs`'s `Command::Work`, `work(` and `work_with(`: 596 checks passed.
+
+**Residual, NOT RUN.** Connecting to a live authority is not exercised offline, as for section 8. No Azure call was made.

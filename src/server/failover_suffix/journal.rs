@@ -42,6 +42,14 @@ pub(in crate::server) struct SuffixPredecessor {
     generation: u64,
 }
 
+impl SuffixPredecessor {
+    /// The journal's fence when it was read: the next suffix claim takes
+    /// this plus one (`transfer-stage`, item 0 amendment 3 P3).
+    pub(in crate::server) fn fence(&self) -> u64 {
+        self.fence
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::server) struct SuffixOwned {
     operation_id: String,
