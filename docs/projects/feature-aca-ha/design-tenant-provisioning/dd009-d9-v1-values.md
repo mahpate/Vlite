@@ -121,6 +121,34 @@ It is a reference, not inline, because the verb consumes the request's exact byt
 
 Section 13's order is unchanged: connect, the held-transfer checks, B, the stage check, G, then the claim. Only the source of these values changes. CR-I8-2's checks 1-3 and its URL rules apply to `successor_route`'s bytes before the claim, where they applied to the flag's file.
 
+**`successor_route`'s bytes (CR-I8-2's checks, for the harness).** The decoder is `serde_json::from_slice` into `control_state::Route`, which is `deny_unknown_fields`.
+- Any key order and any whitespace are accepted. Refused: a BOM, a duplicate key, an unknown field, non-UTF-8, more than 16384 bytes.
+- The bytes need not be canonical, and can't always be C(x). `lineage` is a random nonzero u64 (`format.rs:552`), usually above 2^53-1, so it's written as its exact decimal digits, never through a double.
+
+Check 1: every field holds exactly, or `invocation_binding_mismatch`.
+
+| Field | Value |
+|---|---|
+| `tenant` | the request's `tenant_id` |
+| `kind` | `"dedicated"` |
+| `writer` | check 2 |
+| `reader` | absent |
+| `audience` | a bootstrap: the successor writer's envelope audience (operator-trusted, CR-I8-2's residual); a routed tenant: check 3 |
+| `lineage` | the authority record's lineage, as a u64. `connect` already requires it to equal the binding's `scope.lineage` (`trusted_invocation.rs:404-420`). For a routed tenant, also check 3. |
+| `epoch` | T's landed epoch (E+1), which R's `target` and `startup.epoch` must equal |
+| `authority_mode` | absent |
+| `binding_generation` | `0` (disposable-v1) |
+| `read_routing` | `"writer_only"` |
+
+Check 2, `writer`:
+- it is exactly `"https://"` plus the host, with nothing after the host (no `/`, userinfo, port, query or fragment);
+- the host is ASCII lowercase and at most 253 characters;
+- each label is 1-63 characters of `[a-z0-9-]`, and doesn't start or end with `-`;
+- the first label equals the last segment of the transfer target's `app_resource_id`, compared ASCII-lowercase;
+- at least two labels follow it. An `.internal.` FQDN is admitted.
+
+Check 3: a routed tenant's `audience` and `lineage` equal those of the slot's anchored predecessor route, the record whose digest is `expected_route`.
+
 ## D. The trusted input for each envelope field
 
 | Step | `tenant_id` | `run_id` | `binding_digest` |
@@ -186,6 +214,14 @@ The sixth vector is `xfer`'s with `retention_revision` `"\"0x8DD0000000000001\""
 
 The vectors come from an encoder written to G's restricted profile. The CI child's harness encoder (`ConvertTo-VLiteS8C4Canonical`) reproduces all six byte for byte, on pwsh and on Windows PowerShell 5.1. P6's and P5's tests must reproduce them with the product's own encoder.
 
+**The route vector** (section C's `successor_route` bytes; it's not an envelope, so it isn't in the vectors file). The CI child mirrored it byte for byte on pwsh 7 and Windows PowerShell 5.1, with `lineage` emitted as the exact decimal of a UInt64. Its fixture `lineage` is 0xfedcba9876543210, deliberately above 2^53-1. It's 300 bytes, sha256 `86ea844371be6f8676170a6c3765591a202db9b53e99cc3ccb13a5f1a3f06120`:
+
+```text
+{"audience":"backend-0123456789abcdef0123456789abcdef","binding_generation":0,"epoch":2,"kind":"dedicated","lineage":18364758544493064720,"read_routing":"writer_only","tenant":"0123456789abcdef0123456789abcdef","writer":"https://vha-s8-0123456789ab-w1.bluesky-0a1b2c3d.westus3.azurecontainerapps.io"}
+```
+
+CR-I8-2's tests must accept it with the product's decoder, and must accept a reordered, whitespace-padded copy of it.
+
 **Negative vectors**, frozen together with the CI child: each refuses before any write.
 - whitespace added, a BOM prefix, or a trailing LF;
 - keys out of order;
@@ -223,5 +259,6 @@ Addition 5 already has the harness retain the route's exact bytes create-only in
 
 **Harness side (the CI child):**
 - The successor app is a plan-owned phase-2 create. Its `ingress.fqdn` comes from that ledgered ARM readback, never from an input.
-- The run actor publishes the route create-only (`If-None-Match: *`, an exact readback, and the PUT's ETag as `retention_revision`) and ledgers it before the first `suffix` request.
+- The run actor builds the route after T lands, from T's verified outcome (`epoch`), the binding's `scope.lineage`, the plan's audience for the successor writer, and `https://` plus that FQDN (`writer`). It applies check 2 itself before publishing.
+- It publishes the route create-only (`If-None-Match: *`, an exact readback, and the PUT's ETag as `retention_revision`) and ledgers it before the first `suffix` request. The encoding is sorted keys, no whitespace, no BOM and no LF.
 - Every `suffix` request, at any `n`, references the same ArtifactRef.
